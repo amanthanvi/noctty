@@ -362,6 +362,19 @@ pub fn add(
     step.addIncludePath(b.path("src/stb"));
     step.addCSourceFiles(.{ .files = &.{"src/stb/stb.c"} });
 
+    if (target.result.os.tag == .windows) {
+        const sdk = try std.zig.WindowsSdk.find(b.allocator, target.result.cpu.arch);
+        defer sdk.free(b.allocator);
+        const installation = sdk.windows10sdk orelse return error.WindowsSdkNotFound;
+        step.addSystemIncludePath(.{ .cwd_relative = try std.fs.path.join(b.allocator, &.{
+            installation.path, "Include", installation.version, "winrt",
+        }) });
+        step.addCSourceFile(.{
+            .file = b.path("src/apprt/win32_acrylic.cpp"),
+            .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" },
+        });
+    }
+
     if (self.config.renderer_test_tools and target.result.os.tag == .windows) {
         step.addCSourceFile(.{ .file = b.path("src/renderer/readback.c"), .flags = &.{} });
     }

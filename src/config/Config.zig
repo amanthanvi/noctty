@@ -1110,11 +1110,23 @@ palette: Palette = .{},
 ///     cause strange rendering and performance issues.
 ///
 /// On Windows 11 build 22621 and later, enables Desktop Acrylic behind
-/// the translucent background. Use the OpenGL renderer to keep text opaque.
-/// Acrylic includes system tinting; Windows chooses the blur intensity,
-/// so every positive intensity selects the same material. Older Windows
-/// builds ignore the setting and log a warning.
+/// the translucent background. Use OpenGL to keep text opaque. With the
+/// Windows App SDK Runtime 1.8 or 2.x and its staged bootstrap DLL, the native
+/// Microsoft controller keeps Acrylic active when this window loses focus.
+/// Without that runtime, the system Acrylic fallback follows Windows' focus
+/// policy and logs a warning. Microsoft does not expose this material's blur
+/// radius: every positive intensity enables the same blur. Tint and luminosity
+/// have separate settings below. Older Windows builds ignore blur.
 @"background-blur": BackgroundBlur = .false,
+
+/// Additional Acrylic tint opacity on Windows, from 0 to 1. The terminal's
+/// background-opacity already supplies its background color over the material.
+@"background-blur-tint-opacity": f32 = 0,
+
+/// Acrylic luminosity layer opacity on Windows, from 0 to 1. Zero preserves
+/// the brightness of the blurred desktop; higher values add the material's
+/// luminosity layer. This does not change the blur radius.
+@"background-blur-luminosity-opacity": f32 = 0,
 
 /// The opacity level (opposite of transparency) of an unfocused split.
 /// Unfocused splits by default are slightly faded out to make it easier to see
@@ -5760,6 +5772,9 @@ pub fn finalize(self: *Config) !void {
     // Clamp our mouse scroll multiplier
     self.@"mouse-scroll-multiplier".precision = @min(10_000.0, @max(0.01, self.@"mouse-scroll-multiplier".precision));
     self.@"mouse-scroll-multiplier".discrete = @min(10_000.0, @max(0.01, self.@"mouse-scroll-multiplier".discrete));
+
+    self.@"background-blur-tint-opacity" = std.math.clamp(self.@"background-blur-tint-opacity", 0, 1);
+    self.@"background-blur-luminosity-opacity" = std.math.clamp(self.@"background-blur-luminosity-opacity", 0, 1);
 
     // Clamp our split opacity
     self.@"unfocused-split-opacity" = @min(1.0, @max(0.15, self.@"unfocused-split-opacity"));
@@ -13084,6 +13099,29 @@ test "a config shared with upstream 1.4 on macOS or Linux loads its platform key
     try testing.expect(cfg._diagnostics.empty());
     try testing.expectEqual(DragHandle.never, cfg.@"drag-handle");
     try testing.expect(!cfg.@"scrollback-compression");
+}
+
+test "Acrylic config loads material parameters and clamps them" {
+    const alloc = std.testing.allocator;
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    var reader: std.Io.Reader = .fixed(
+        "background-opacity = 0.65\nbackground-blur = true\n" ++
+            "background-blur-tint-opacity = 0.3\nbackground-blur-luminosity-opacity = 0.7\n",
+    );
+    try cfg.loadReader(alloc, &reader, "C:\\noctty-test\\config.ghostty");
+    try std.testing.expect(cfg._diagnostics.empty());
+    try std.testing.expect(cfg.@"background-blur".enabled());
+    try std.testing.expectEqual(@as(f64, 0.65), cfg.@"background-opacity");
+    try std.testing.expectEqual(@as(f32, 0.3), cfg.@"background-blur-tint-opacity");
+    var copy = try cfg.clone(alloc);
+    defer copy.deinit();
+    try std.testing.expectEqual(@as(f32, 0.7), copy.@"background-blur-luminosity-opacity");
+    copy.@"background-blur-tint-opacity" = -1;
+    copy.@"background-blur-luminosity-opacity" = 2;
+    try copy.finalize();
+    try std.testing.expectEqual(@as(f32, 0), copy.@"background-blur-tint-opacity");
+    try std.testing.expectEqual(@as(f32, 1), copy.@"background-blur-luminosity-opacity");
 }
 
 test "default quit-after-last-window-closed is enabled in the Windows fork" {

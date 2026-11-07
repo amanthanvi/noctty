@@ -1744,8 +1744,22 @@ region lets DWM keep the alpha the renderer draws, and the tab strip, the title
 bar, dividers, the search bar, overlays and controls stay solid (the chrome's
 own background in the terminal lane takes the opacity too). What is behind the
 window shows through unblurred by default. On Windows 11 build 22621 or
-later, `background-blur = true` enables Desktop Acrylic, including its system
-tint. Windows chooses the blur intensity. A window with
+later, `background-blur = true` enables Desktop Acrylic. The native Microsoft
+`DesktopAcrylicController` keeps its input-active material policy when the window
+loses focus. It requires Windows App SDK Runtime 1.8 or 2.x and the bootstrap DLL
+beside `noctty.exe`. Stage the pinned bootstrap after a local build with
+`scripts/stage-acrylic-bootstrap.ps1 -Architecture x64 -Destination zig-out/bin -CacheRoot .zig-cache/acrylic`.
+This adds a dependency to this process only; it does not install a runtime.
+Without the runtime or bootstrap, noctty logs a warning and uses the previous
+DWM Acrylic fallback, whose inactive appearance is controlled by Windows.
+
+Microsoft does not expose the material's blur radius: `true` and every positive
+numeric `background-blur` select the same blur. `background-blur-tint-opacity`
+and `background-blur-luminosity-opacity` tune the controller's tint and luminosity
+layers independently, from 0 to 1. Both default to 0 so `background-opacity`
+remains the terminal background's own color and alpha over the blurred desktop.
+The tint color is the configured `background`. These two parameters apply to the
+native controller, not the DWM fallback. A window with
 a pane on the D3D11 beta fades as a whole instead, as a layered window, because
 DirectComposition presents that pane with its alpha ignored; once every pane
 runs OpenGL (after a fallback), only the background is translucent again.

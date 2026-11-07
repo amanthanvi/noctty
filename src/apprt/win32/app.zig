@@ -1828,6 +1828,12 @@ pub const App = struct {
         if (self.hasSessionWindows()) self.saveSessionAsItEnds();
         self.releaseSessionOwnership();
         self.destroyAllWindows();
+        if (!builtin.is_test) {
+            const acrylic = struct {
+                extern fn noctty_acrylic_shutdown() callconv(.c) void;
+            };
+            acrylic.noctty_acrylic_shutdown();
+        }
         if (self.shell_runtime_initialized) {
             self.shell_runtime.deinit();
             self.shell_runtime_initialized = false;

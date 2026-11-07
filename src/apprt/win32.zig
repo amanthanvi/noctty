@@ -5115,15 +5115,43 @@ test "TABLINE the active tab's label reads on mid-tone terminal backgrounds" {
 pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *const configpkg.Config, os_build: u32) void {
     const caption_color = titlebarCaptionColor(theme, config);
     const text_color = titlebarTextColor(theme, config);
+    const high_contrast = isHighContrastActive();
+    const supported = supportsDwmSystemBackdropAttribute(os_build);
+    const requested = config.@"background-blur".win32BlurRequested() and !high_contrast;
+    const native = struct {
+        extern fn noctty_acrylic_apply(HWND, bool, bool, u32, f32, f32) callconv(.c) i32;
+    };
     win32_theme.WindowThemeAdapter.applyHost(
         hwnd,
         theme.*,
-        isHighContrastActive(),
+        high_contrast,
         caption_color,
         text_color,
-        if (config.@"background-blur".win32BlurRequested()) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE,
-        supportsDwmSystemBackdropAttribute(os_build),
+        if (builtin.is_test and requested) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE,
+        supported,
     );
+    if (!builtin.is_test and supported) {
+        const hr = native.noctty_acrylic_apply(
+            hwnd,
+            requested,
+            theme.is_dark,
+            rgb(config.background.r, config.background.g, config.background.b),
+            config.@"background-blur-tint-opacity",
+            config.@"background-blur-luminosity-opacity",
+        );
+        if (hr < 0) {
+            log.warn("Microsoft Acrylic controller unavailable hr=0x{x}; using system Acrylic", .{@as(u32, @bitCast(hr))});
+            win32_theme.WindowThemeAdapter.applyHost(
+                hwnd,
+                theme.*,
+                high_contrast,
+                caption_color,
+                text_color,
+                if (requested) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE,
+                supported,
+            );
+        }
+    }
 }
 
 pub fn quickSelectNameThunk(ctx: *anyopaque, buf: []u8) []const u8 {

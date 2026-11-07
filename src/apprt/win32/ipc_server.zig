@@ -752,6 +752,8 @@ pub fn forwardedKeyAllowed(key: []const u8) bool {
 /// `normalizeForwardedStartupArg`).
 const forwarded_argv_app_wide_keys = [_][]const u8{
     "background-blur",
+    "background-blur-tint-opacity",
+    "background-blur-luminosity-opacity",
     "window-theme",
     "accent-follow-system",
     "window-titlebar-background",
@@ -2541,6 +2543,8 @@ test "win32 forwarded new-window argv refuses everything off the allowlist" {
     // be accepted and do nothing.
     for ([_][]const u8{
         "background-blur",
+        "background-blur-tint-opacity",
+        "background-blur-luminosity-opacity",
         "window-theme",
         "accent-follow-system",
         "window-titlebar-background",
