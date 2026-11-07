@@ -943,8 +943,7 @@ pub const App = struct {
     com_initialized: bool = false,
     /// Kernel build number from `RtlGetVersion`. 0 if probe failed.
     /// 22000 = Win11 21H2; 22621 = Win11 22H2 (the floor for
-    /// `DWMWA_SYSTEMBACKDROP_TYPE`, which host windows always write as
-    /// `DWMSBT_NONE` — see `applyDwmThemeWithBuild`).
+    /// `DWMWA_SYSTEMBACKDROP_TYPE`; see `applyDwmThemeWithBuild`).
     /// Future chrome gates read this directly; no runtime config flag,
     /// per §12 Q1.
     os_build: u32 = 0,
@@ -1168,7 +1167,6 @@ pub const App = struct {
                 .{},
             );
         }
-        if (self.config.@"background-blur".win32BlurRequested()) logBackgroundBlurUnsupported();
         warnPortableIgnoredLocalData(core_app.alloc);
         // Snapshot the CLI --config-file override BEFORE any code has
         // a chance to chdir. See the field comment above.
@@ -1271,6 +1269,7 @@ pub const App = struct {
         // integrated-titlebar path; older builds stay on the stock
         // non-client caption/buttons path.
         self.os_build = probeWindowsBuild();
+        if (self.os_build < c.OS_BUILD_WIN11_22H2 and self.config.@"background-blur".win32BlurRequested()) logBackgroundBlurUnsupported();
         self.use_integrated_titlebar = shouldUseIntegratedTitlebar(
             self.os_build,
             self.config.@"window-show-tab-bar",
@@ -4190,7 +4189,7 @@ pub const App = struct {
                         self.config.deinit();
                         self.config = config;
                         self.restoreSettingsPreview();
-                        if (background_blur_newly_requested) logBackgroundBlurUnsupported();
+                        if (self.os_build < c.OS_BUILD_WIN11_22H2 and background_blur_newly_requested) logBackgroundBlurUnsupported();
                         self.config_revision +%= 1;
                         if (self.config_revision == 0) self.config_revision = 1;
                         // Also with no Host open: a discovery still running

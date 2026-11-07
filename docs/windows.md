@@ -1743,7 +1743,9 @@ renderer. The window is not layered: `DwmEnableBlurBehindWindow` with an empty
 region lets DWM keep the alpha the renderer draws, and the tab strip, the title
 bar, dividers, the search bar, overlays and controls stay solid (the chrome's
 own background in the terminal lane takes the opacity too). What is behind the
-window shows through unblurred; `background-blur` has no effect. A window with
+window shows through unblurred by default. On Windows 11 build 22621 or
+later, `background-blur = true` enables Desktop Acrylic, including its system
+tint. Windows chooses the blur intensity. A window with
 a pane on the D3D11 beta fades as a whole instead, as a layered window, because
 DirectComposition presents that pane with its alpha ignored; once every pane
 runs OpenGL (after a fallback), only the background is translucent again.

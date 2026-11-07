@@ -48,7 +48,7 @@ comptime {
 /// What Windows does with a config key that it accepts but does not honour
 /// in full. The keys are the ones `docs/windows-capability-matrix.md` lists
 /// under "Settings accepted without effect" (a contract test keeps the two
-/// the same), which include the two whose Settings controls are disabled as
+/// the same), which include the key whose Settings control is disabled as
 /// "not supported on Windows" (`field_model.Support`).
 pub const WindowsNote = struct {
     /// A `Config` field name: `_xdg-terminal-exec` is internal and has no row.
@@ -60,7 +60,6 @@ const no_effect = "Has no effect on Windows.";
 const gtk_only = "Has no effect on Windows: it belongs to the Linux GTK runtime, which this build does not have. It is kept so a shared config file still loads.";
 
 pub const windows_notes = [_]WindowsNote{
-    .{ .key = "background-blur", .note = "Has no effect on Windows: no window here can show a blur behind it. Setting it logs a warning." },
     .{ .key = "link-previews", .note = "On Windows, links open, but no preview pops up." },
     .{ .key = "bell-features", .note = "On Windows, the border feature has no effect; the others work." },
     .{ .key = "focus-follows-mouse", .note = no_effect },
@@ -919,9 +918,9 @@ test "settings reference rows carry the effective value, its count and the locat
     try unread_model.writeLocation(&writer, &unread_model.rows[index(.@"font-size")]);
     try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "Not set in {s}. Line 1 of {s} mentions it, and does not take effect.", .{ path, path }), writer.buffered());
 
-    // A key Windows does not honour says so in what the search reads.
-    const blur = &model.rows[index(.@"background-blur")];
-    try testing.expect(std.mem.indexOf(u8, blur.search, "has no effect on windows") != null);
+    // Unsupported settings explain their limitation in search.
+    const previews = &model.rows[index(.@"link-previews")];
+    try testing.expect(std.mem.indexOf(u8, previews.search, "no preview pops up") != null);
 }
 
 test "settings reference a config that sets nothing has no key away from its default" {

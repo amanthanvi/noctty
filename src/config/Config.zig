@@ -1075,7 +1075,7 @@ palette: Palette = .{},
 /// is translucent. At 0 the window chrome's own background between and
 /// around the panes keeps 1/255 of its color: effectively, not exactly,
 /// transparent. High Contrast shows every window opaque, and
-/// `background-blur` has no effect (see below).
+/// Acrylic blur is available on Windows 11 build 22621 and later (see below).
 @"background-opacity": f64 = 1.0,
 
 /// Applies background opacity to cells with an explicit background color
@@ -1109,12 +1109,11 @@ palette: Palette = .{},
 ///     reasonable for a good looking blur. Higher blur intensities may
 ///     cause strange rendering and performance issues.
 ///
-/// In the Windows-only fork this setting is accepted but has no effect on
-/// any Windows build, and enabling it logs a warning. noctty asks DWM for no
-/// backdrop material such as Mica or Acrylic, so the background
-/// `background-opacity` makes translucent shows what is behind the window
-/// unblurred (and a window with a Direct3D 11 pane fades as a whole), and
-/// blur intensities are ignored along with the rest of the setting.
+/// On Windows 11 build 22621 and later, enables Desktop Acrylic behind
+/// the translucent background. Use the OpenGL renderer to keep text opaque.
+/// Acrylic includes system tinting; Windows chooses the blur intensity,
+/// so every positive intensity selects the same material. Older Windows
+/// builds ignore the setting and log a warning.
 @"background-blur": BackgroundBlur = .false,
 
 /// The opacity level (opposite of transparency) of an unfocused split.
@@ -12288,9 +12287,7 @@ pub const BackgroundBlur = union(enum) {
         };
     }
 
-    /// Windows has no blur mechanism at all (see the `background-blur` docs),
-    /// so this only answers whether the user asked for blur; any positive
-    /// radius means the same thing as `true`.
+    /// Windows chooses Acrylic intensity; every positive radius enables it.
     pub fn win32BlurRequested(self: BackgroundBlur) bool {
         return self.enabled();
     }
