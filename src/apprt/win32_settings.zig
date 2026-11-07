@@ -16233,13 +16233,12 @@ test "settings Enter in the search goes to the first setting found, on another p
             try std.testing.expectEqual(Section.privacy, settings.active_section);
             try std.testing.expectEqual(settings.fields.combo_clipboard_read.?, GetFocus().?);
 
-            // A setting Windows does not support cannot take the focus: its
-            // page's rail button does.
+            // Blur is editable and search focuses its checkbox.
             _ = SetFocus(search);
             typeSearch(settings, "blur");
             try std.testing.expect(settings.handleAccelerator(search, WM_KEYDOWN, VK_RETURN, 0));
             try std.testing.expectEqual(Section.appearance, settings.active_section);
-            try std.testing.expectEqual(settings.btn_section_appearance.?, GetFocus().?);
+            try std.testing.expectEqual(settings.fields.chk_bg_blur.?, GetFocus().?);
         }
     }.body);
 }
@@ -17907,7 +17906,7 @@ test "settings dropdowns list the text of their labels in order" {
     }.body);
 }
 
-test "settings background blur is shown but cannot be changed" {
+test "settings background blur can be changed" {
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
             const fixture = try dialog_test.Fixture.start();
@@ -17915,13 +17914,13 @@ test "settings background blur is shown but cannot be changed" {
             const settings = &fixture.settings;
             const blur = settings.fields.chk_bg_blur.?;
 
-            try std.testing.expect(sys.IsWindowEnabled(blur) == 0);
+            try std.testing.expect(sys.IsWindowEnabled(blur) != 0);
             var wide: [128]u16 = undefined;
             const n = sys.GetWindowTextW(blur, &wide, @intCast(wide.len));
             var utf8: [256]u8 = undefined;
             const len = try std.unicode.utf16LeToUtf8(&utf8, wide[0..@intCast(n)]);
             try std.testing.expectEqualStrings(background_blur_label, utf8[0..len]);
-            try std.testing.expect(std.mem.indexOf(u8, background_blur_label, "not supported on Windows") != null);
+            try std.testing.expectEqualStrings("Background blur", background_blur_label);
             // The section blurb no longer promises it.
             try std.testing.expect(std.mem.indexOf(u8, Section.appearance.placeholderText(), "blur") == null);
         }
@@ -18563,7 +18562,7 @@ test "CHROME unsupported settings are disabled and UIA names explain why" {
             const settings = &fixture.settings;
             dialog_test.makeAllSections(settings);
 
-            for ([_]HWND{ settings.fields.chk_bg_blur.?, settings.fields.combo_link_previews.? }) |control| {
+            for ([_]HWND{settings.fields.combo_link_previews.?}) |control| {
                 try std.testing.expect(sys.IsWindowEnabled(control) == 0);
                 const provider = settings.control_uia_providers[settings.controlIndex(control).?].?;
                 var name = com.VARIANT.empty();
@@ -20100,10 +20099,6 @@ test "settings a context menu that is no row's stays the window's own" {
             const at: LPARAM = @bitCast(@as(usize, @as(u16, @bitCast(@as(i16, @intCast(point.x))))) | (@as(usize, @as(u16, @bitCast(@as(i16, @intCast(point.y))))) << 16));
             try std.testing.expect(!settings.showRowMenu(viewport, at));
             try std.testing.expectEqual(@as(usize, 0), calls);
-            // Background blur keeps no room for a Reset button, so just right
-            // of it is no row either.
-            const blur = childRectIn(viewport, settings.fields.chk_bg_blur.?).?;
-            try std.testing.expectEqual(@as(?usize, null), settings.rowAtPoint(.{ .x = blur.right + settings.px(settings_reset_gap) + 2, .y = blur.top + 2 }));
             // A row's own window always has its menu.
             try std.testing.expect(settings.showRowMenu(settings.fields.edit_font_size.?, -1));
             try std.testing.expectEqual(@as(usize, 1), calls);
@@ -20151,8 +20146,8 @@ fn rectsOverlap(a: RECT, b: RECT) bool {
     return a.left < b.right and b.left < a.right and a.top < b.bottom and b.top < a.bottom;
 }
 
-test "settings palette row for background blur says it cannot be changed and focus stays on the section" {
-    try std.testing.expect(std.mem.indexOf(u8, paletteDescriptor(.background_blur).item.subtitle, "not supported") != null);
+test "settings palette row for background blur opens its editor" {
+    try std.testing.expectEqualStrings("Setting", paletteDescriptor(.background_blur).item.subtitle);
     try std.testing.expectEqualStrings("Setting", paletteDescriptor(.font_size).item.subtitle);
 
     try dialog_test.onHiddenDesktop(struct {
@@ -20163,7 +20158,7 @@ test "settings palette row for background blur says it cannot be changed and foc
 
             try settings.openField(.background_blur);
             try std.testing.expectEqual(Section.appearance, settings.active_section);
-            try std.testing.expectEqual(settings.sectionButton(.appearance).?, sys.GetFocus().?);
+            try std.testing.expectEqual(settings.fields.chk_bg_blur.?, sys.GetFocus().?);
         }
     }.body);
 }
@@ -26456,11 +26451,11 @@ test "settings F2 on the All settings page edits a key on its own page, and a ke
 
             // A setting Windows does not support has a control, disabled: no
             // Edit, and its Windows note says why rather than the read-only line.
-            window = try selectReferenceKey(settings, .@"background-blur");
+            window = try selectReferenceKey(settings, .@"link-previews");
             try std.testing.expectEqual(@as(i32, 0), list.ensureMetrics().?.edit_width);
-            const blur_help = referenceUiaRowHelp(list, list.selectedPosition().?, &text);
-            try std.testing.expect(std.mem.indexOf(u8, blur_help, "F2 edits") == null);
-            try std.testing.expect(std.mem.indexOf(u8, blur_help, reference_read_only_note) == null);
+            const unsupported_help = referenceUiaRowHelp(list, list.selectedPosition().?, &text);
+            try std.testing.expect(std.mem.indexOf(u8, unsupported_help, "F2 edits") == null);
+            try std.testing.expect(std.mem.indexOf(u8, unsupported_help, reference_read_only_note) == null);
             _ = fixture.pumpKey(@intCast(VK_F2));
             try std.testing.expectEqual(Section.reference, settings.active_section);
             _ = sys.SendMessageW(window, WM_CONTEXTMENU, @intFromPtr(window), keyboard);
