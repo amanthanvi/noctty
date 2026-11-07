@@ -5118,9 +5118,7 @@ pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *co
     const high_contrast = isHighContrastActive();
     const supported = supportsDwmSystemBackdropAttribute(os_build);
     const requested = config.@"background-blur".win32BlurRequested() and !high_contrast;
-    const native = struct {
-        extern fn noctty_acrylic_apply(HWND, bool, bool, u32, f32, f32) callconv(.c) i32;
-    };
+    const acrylic_native = @import("win32_acrylic.zig");
     win32_theme.WindowThemeAdapter.applyHost(
         hwnd,
         theme.*,
@@ -5131,7 +5129,7 @@ pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *co
         supported,
     );
     if (!builtin.is_test and supported) {
-        const hr = native.noctty_acrylic_apply(
+        const hr = acrylic_native.apply(
             hwnd,
             requested,
             theme.is_dark,

@@ -1829,10 +1829,8 @@ pub const App = struct {
         self.releaseSessionOwnership();
         self.destroyAllWindows();
         if (!builtin.is_test) {
-            const acrylic = struct {
-                extern fn noctty_acrylic_shutdown() callconv(.c) void;
-            };
-            acrylic.noctty_acrylic_shutdown();
+            const acrylic_native = @import("../win32_acrylic.zig");
+            acrylic_native.shutdown();
         }
         if (self.shell_runtime_initialized) {
             self.shell_runtime.deinit();
@@ -6572,9 +6570,7 @@ pub const App = struct {
         const ex_style: u32 = acrylic: {
             if (builtin.is_test or self.os_build < c.OS_BUILD_WIN11_22H2 or
                 config.renderer != .opengl or !config.@"background-blur".win32BlurRequested()) break :acrylic 0;
-            const native = struct {
-                extern fn noctty_acrylic_probe(*i32, *i32, i32, i32, u32) callconv(.c) i32;
-            };
+            const acrylic_native = @import("../win32_acrylic.zig");
             var probe_x = window_x;
             var probe_y = window_y;
             const source_monitor = start.plan.position == null and start.plan.source != null;
@@ -6583,7 +6579,7 @@ pub const App = struct {
                 probe_x = work.left + @divTrunc(work.right - work.left, 2);
                 probe_y = work.top + @divTrunc(work.bottom - work.top, 2);
             }
-            const hr = native.noctty_acrylic_probe(&probe_x, &probe_y, if (source_monitor) 16 else 1280, if (source_monitor) 16 else 800, if (source_monitor) c.WS_POPUP else start.plan.style);
+            const hr = acrylic_native.probe(&probe_x, &probe_y, if (source_monitor) 16 else 1280, if (source_monitor) 16 else 800, if (source_monitor) c.WS_POPUP else start.plan.style);
             if (hr < 0) {
                 log.warn("Acrylic GPU preflight unavailable hr=0x{x}; using the system backdrop", .{@as(u32, @bitCast(hr))});
                 break :acrylic 0;

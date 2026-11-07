@@ -1260,10 +1260,8 @@ fn beginBackgroundAlpha(hwnd: HWND) bool {
 
 fn acrylicComposesHost(hwnd: HWND) bool {
     if (builtin.is_test) return false;
-    const native = struct {
-        extern fn noctty_acrylic_composes_host(HWND) callconv(.c) bool;
-    };
-    return native.noctty_acrylic_composes_host(hwnd);
+    const acrylic_native = @import("../win32_acrylic.zig");
+    return acrylic_native.composesHost(hwnd);
 }
 
 fn endBackgroundAlpha(hwnd: HWND) void {
@@ -1328,10 +1326,8 @@ fn setLayered(hwnd: HWND, alpha: ?u8) !void {
 /// (`solidifies`).
 fn solidChild(child: HWND, solid: LPARAM) callconv(.winapi) BOOL {
     if (!builtin.is_test) {
-        const acrylic = struct {
-            extern fn noctty_acrylic_preserve_child(HWND) callconv(.c) bool;
-        };
-        if (acrylic.noctty_acrylic_preserve_child(child)) return 1;
+        const acrylic_native = @import("../win32_acrylic.zig");
+        if (acrylic_native.preserveChild(child)) return 1;
     }
     var name: [64]u16 = undefined;
     const len = sys.GetClassNameW(child, &name, name.len);

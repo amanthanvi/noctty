@@ -181,6 +181,7 @@ pub fn build(b: *std.Build) !void {
         exe.?.install();
         if (resources) |r| r.install();
         if (config.target.result.os.tag == .windows) {
+            @import("src/build/AcrylicRuntime.zig").install(b, config.target);
             const TerminalHandoffProxy = @import("src/build/TerminalHandoffProxy.zig");
             const handoff_proxy = try TerminalHandoffProxy.init(b, &config);
             handoff_proxy.install();
@@ -189,6 +190,38 @@ pub fn build(b: *std.Build) !void {
                 ConptyRedist.install(b, config.target);
             }
         }
+    }
+
+    if (config.target.result.os.tag == .windows) {
+        const acrylic_test = b.addTest(.{ .name = "acrylic-test", .root_module = b.createModule(.{
+            .root_source_file = b.path("src/apprt/win32_acrylic.zig"),
+            .target = config.target,
+            .optimize = .Debug,
+            .link_libc = true,
+        }) });
+        inline for (.{ "user32", "gdi32", "comctl32", "uxtheme", "dwmapi" }) |library| acrylic_test.linkSystemLibrary(library);
+        try @import("src/build/GhosttyExe.zig").addWindowsResource(b, &config, acrylic_test);
+        const files = b.addWriteFiles();
+        const test_exe = files.addCopyFile(acrylic_test.getEmittedBin(), "acrylic-test.exe");
+        if (acrylic_test.producesPdbFile()) _ = files.addCopyFile(acrylic_test.getEmittedPdb(), "acrylic-test.pdb");
+        _ = files.addCopyFile(@import("src/build/AcrylicRuntime.zig").artifact(b, config.target), "TerminalThemeHelpers.dll");
+        const run = std.Build.Step.Run.create(b, "run native Acrylic tests");
+        run.addFileArg(test_exe);
+        run.setEnvironmentVariable("NOCTTY_ACRYLIC_NATIVE_TEST", "1");
+        run.step.dependOn(&files.step);
+        const native_step = b.step("test-acrylic", "Test the native Acrylic scene on a private desktop");
+        native_step.dependOn(&run.step);
+        if (config.emit_exe and config.app_runtime != .none) {
+            const app_run = std.Build.Step.Run.create(b, "test Acrylic in the actual application");
+            app_run.addFileArg(test_exe);
+            app_run.setEnvironmentVariable("NOCTTY_ACRYLIC_NATIVE_TEST", "1");
+            app_run.step.dependOn(&files.step);
+            app_run.setEnvironmentVariable("NOCTTY_ACRYLIC_TEST_APP", b.getInstallPath(.bin, ""));
+            app_run.step.dependOn(b.getInstallStep());
+            b.step("test-acrylic-app", "Verify Acrylic chrome and native controls in an isolated noctty process").dependOn(&app_run.step);
+        }
+        const stage_test = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/build/stage_acrylic.zig"), .target = b.graph.host, .optimize = .Debug }) });
+        native_step.dependOn(&b.addRunArtifact(stage_test).step);
     }
 
     // Run step. With an installed exe, launch the zig-out layout rather

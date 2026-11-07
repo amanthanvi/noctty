@@ -1753,9 +1753,12 @@ contains each pane's Acrylic brush and swap-chain panel, plus the existing
 GDI chrome as a `WriteableBitmap` image. Pane rectangles are transparent in
 that image, so chrome neither covers terminal pixels nor tints their backdrop.
 Existing native controls retain their own input and accessibility providers. This path requires the driver's GPU sharing extension and the
-pinned `TerminalThemeHelpers.dll` used by Windows Terminal. Stage it after a
-local build with
-`scripts/stage-acrylic-runtime.ps1 -Architecture x64 -Destination zig-out/bin -CacheRoot .zig-cache/acrylic`.
+pinned `TerminalThemeHelpers.dll` used by Windows Terminal. `zig build` downloads,
+verifies and stages that helper automatically. The scene, WinRT ABI and GPU
+transport are implemented in Zig; no C++/WinRT bridge is compiled.
+`zig build test-acrylic` checks native material and resource handling;
+`zig build test-acrylic-app` also checks the actual executable on a private
+desktop. Composed DWM pixels still require a visible run.
 No Windows App SDK runtime installation is required. Before creating each window, noctty tests the helper, XAML and GPU sharing
 on its destination monitor. A failed preflight logs the HRESULT and selects
 the previous DWM Acrylic fallback, whose inactive appearance Windows controls.

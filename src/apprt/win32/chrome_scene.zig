@@ -879,11 +879,8 @@ pub const HostScene = struct {
         var ps: PAINTSTRUCT = undefined;
         const window_hdc = sys.BeginPaint(hwnd, &ps) orelse return;
         defer _ = sys.EndPaint(hwnd, &ps);
-        const acrylic = struct {
-            extern fn noctty_acrylic_begin_chrome(HWND, HDC) callconv(.c) HDC;
-            extern fn noctty_acrylic_end_chrome(HWND) callconv(.c) i32;
-        };
-        const target_hdc = if (@import("builtin").is_test) window_hdc else acrylic.noctty_acrylic_begin_chrome(hwnd, window_hdc);
+        const acrylic_native = @import("../win32_acrylic.zig");
+        const target_hdc = if (@import("builtin").is_test) window_hdc else acrylic_native.beginChrome(hwnd, window_hdc);
         // The XAML child clips the parent DC. Its GDI raster needs the
         // original dirty region, or the full client for an internal paint.
         var paint_rect = ps.rcPaint;
@@ -891,7 +888,7 @@ pub const HostScene = struct {
             if (has_update_rect) paint_rect = update_rect else _ = sys.GetClientRect(hwnd, &paint_rect);
         }
         defer if (!@import("builtin").is_test) {
-            const hr = acrylic.noctty_acrylic_end_chrome(hwnd);
+            const hr = acrylic_native.endChrome(hwnd);
             if (hr < 0) log.warn("Acrylic chrome presentation failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
         };
 

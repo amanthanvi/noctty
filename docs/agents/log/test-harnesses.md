@@ -2,6 +2,8 @@
 
 Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
 
+- 2026-11-07: Acrylic tests and helper staging now use Zig build steps. The three added cmd runners, their C++ drivers and the separate PowerShell staging script were removed. `test-acrylic` stages the hash-pinned helper beside a native test executable and sets the opt-in native-test environment flag; `test-acrylic-app` also supplies the installed build directory. The actual-app fixture uses its own portable directory, redirected APPDATA/LOCALAPPDATA, explicit private lpDesktop and kill-on-close job, cmd for all panes, and clipboard sequence metadata only. A private-desktop fallback is reported as a skip of the native app assertions, not a pass. Keep the test PDB beside the copied test exe, otherwise return traces contain addresses without source lines.
+
 - 2026-11-07: Concurrent Acrylic harnesses received the same two-value `%RANDOM%` directory suffix (`16997-30998`), so two runs exited at `mkdir` before compiling. A fulfilled process-start promise was not a successful test. The three Acrylic runners now use a PowerShell-generated GUID; their independently captured exit codes and final PASS lines distinguish execution from setup failure.
 
 Corrected in other files:
