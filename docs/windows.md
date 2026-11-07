@@ -1744,22 +1744,33 @@ region lets DWM keep the alpha the renderer draws, and the tab strip, the title
 bar, dividers, the search bar, overlays and controls stay solid (the chrome's
 own background in the terminal lane takes the opacity too). What is behind the
 window shows through unblurred by default. On Windows 11 build 22621 or
-later, `background-blur = true` enables Desktop Acrylic. The native Microsoft
-`DesktopAcrylicController` keeps its input-active material policy when the window
-loses focus. It requires Windows App SDK Runtime 1.8 or 2.x and the bootstrap DLL
-beside `noctty.exe`. Stage the pinned bootstrap after a local build with
-`scripts/stage-acrylic-bootstrap.ps1 -Architecture x64 -Destination zig-out/bin -CacheRoot .zig-cache/acrylic`.
-This adds a dependency to this process only; it does not install a runtime.
-Without the runtime or bootstrap, noctty logs a warning and uses the previous
-DWM Acrylic fallback, whose inactive appearance is controlled by Windows.
+later, `background-blur = true` uses the same OS `AcrylicBrush` as Windows
+Terminal, with `BackgroundSource::Backdrop` to retain blur without focus.
+The finished OpenGL frame reaches a XAML `SwapChainPanel` through
+`WGL_NV_DX_interop` and a premultiplied DXGI swap chain. No terminal pixels
+are read back through the CPU. The host is created with `WS_EX_NOREDIRECTIONBITMAP`. A single XAML canvas
+contains each pane's Acrylic brush and swap-chain panel, plus the existing
+GDI chrome as a `WriteableBitmap` image. Pane rectangles are transparent in
+that image, so chrome neither covers terminal pixels nor tints their backdrop.
+Existing native controls retain their own input and accessibility providers. This path requires the driver's GPU sharing extension and the
+pinned `TerminalThemeHelpers.dll` used by Windows Terminal. Stage it after a
+local build with
+`scripts/stage-acrylic-runtime.ps1 -Architecture x64 -Destination zig-out/bin -CacheRoot .zig-cache/acrylic`.
+No Windows App SDK runtime installation is required. Before creating each window, noctty tests the helper, XAML and GPU sharing
+on its destination monitor. A failed preflight logs the HRESULT and selects
+the previous DWM Acrylic fallback, whose inactive appearance Windows controls.
+The native host style cannot be changed after creation: enabling this path
+requires a new window. Turning blur off retains GPU composition with a clear
+background. A later presentation failure retries native composition with a
+bounded delay; it cannot switch that HWND back to ordinary WGL presentation.
 
-Microsoft does not expose the material's blur radius: `true` and every positive
+Microsoft does not expose the brush's blur radius: `true` and every positive
 numeric `background-blur` select the same blur. `background-blur-tint-opacity`
-and `background-blur-luminosity-opacity` tune the controller's tint and luminosity
-layers independently, from 0 to 1. Both default to 0 so `background-opacity`
-remains the terminal background's own color and alpha over the blurred desktop.
-The tint color is the configured `background`. These two parameters apply to the
-native controller, not the DWM fallback. A window with
+and `background-blur-luminosity-opacity` tune the brush's tint and luminosity
+layers, from 0 to 1. Both default to 0 so `background-opacity` remains the
+terminal background's own color and alpha over the blurred desktop. The tint
+color is the configured `background`. These parameters do not apply to the
+DWM fallback. A window with
 a pane on the D3D11 beta fades as a whole instead, as a layered window, because
 DirectComposition presents that pane with its alpha ignored; once every pane
 runs OpenGL (after a fallback), only the background is translucent again.

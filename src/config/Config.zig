@@ -1109,14 +1109,16 @@ palette: Palette = .{},
 ///     reasonable for a good looking blur. Higher blur intensities may
 ///     cause strange rendering and performance issues.
 ///
-/// On Windows 11 build 22621 and later, enables Desktop Acrylic behind
-/// the translucent background. Use OpenGL to keep text opaque. With the
-/// Windows App SDK Runtime 1.8 or 2.x and its staged bootstrap DLL, the native
-/// Microsoft controller keeps Acrylic active when this window loses focus.
-/// Without that runtime, the system Acrylic fallback follows Windows' focus
-/// policy and logs a warning. Microsoft does not expose this material's blur
-/// radius: every positive intensity enables the same blur. Tint and luminosity
-/// have separate settings below. Older Windows builds ignore blur.
+/// On Windows 11 build 22621 and later, uses Windows Terminal's AcrylicBrush
+/// with BackgroundSource::Backdrop, so losing focus does not change the material.
+/// The OpenGL driver must support WGL_NV_DX_interop, and the pinned
+/// TerminalThemeHelpers.dll must be staged beside the exe. Finished OpenGL
+/// frames share GPU textures with a XAML SwapChainPanel; text remains opaque.
+/// Preflight failure selects the DWM fallback with Windows' focus policy.
+/// Enabling native composition requires a new window; disabling blur keeps
+/// composition and clears the material. The Windows material has a fixed
+/// blur radius: every positive intensity enables the same blur. Tint and
+/// luminosity have separate settings below. Older Windows builds ignore blur.
 @"background-blur": BackgroundBlur = .false,
 
 /// Additional Acrylic tint opacity on Windows, from 0 to 1. The terminal's

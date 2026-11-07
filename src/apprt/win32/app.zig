@@ -6567,13 +6567,42 @@ pub const App = struct {
             try appendOwnedString(self.core_app.alloc, &host.selected_profile_key, key);
         }
 
+        var window_x: i32 = if (start.plan.position) |at| at.x else c.CW_USEDEFAULT;
+        var window_y: i32 = if (start.plan.position) |at| at.y else c.CW_USEDEFAULT;
+        const ex_style: u32 = acrylic: {
+            if (builtin.is_test or self.os_build < c.OS_BUILD_WIN11_22H2 or
+                config.renderer != .opengl or !config.@"background-blur".win32BlurRequested()) break :acrylic 0;
+            const native = struct {
+                extern fn noctty_acrylic_probe(*i32, *i32, i32, i32, u32) callconv(.c) i32;
+            };
+            var probe_x = window_x;
+            var probe_y = window_y;
+            const source_monitor = start.plan.position == null and start.plan.source != null;
+            if (source_monitor) {
+                const work = start.plan.source.?.monitor.info.rcWork;
+                probe_x = work.left + @divTrunc(work.right - work.left, 2);
+                probe_y = work.top + @divTrunc(work.bottom - work.top, 2);
+            }
+            const hr = native.noctty_acrylic_probe(&probe_x, &probe_y, if (source_monitor) 16 else 1280, if (source_monitor) 16 else 800, if (source_monitor) c.WS_POPUP else start.plan.style);
+            if (hr < 0) {
+                log.warn("Acrylic GPU preflight unavailable hr=0x{x}; using the system backdrop", .{@as(u32, @bitCast(hr))});
+                break :acrylic 0;
+            }
+            // CW_USEDEFAULT is resolved by the temporary window: reuse that
+            // exact location so the real context selects the probed adapter.
+            if (start.plan.position == null and !source_monitor) {
+                window_x = probe_x;
+                window_y = probe_y;
+            }
+            break :acrylic c.WS_EX_NOREDIRECTIONBITMAP;
+        };
         const hwnd = sys.CreateWindowExW(
-            0,
+            ex_style,
             host_class_name,
             title,
             start.plan.style,
-            if (start.plan.position) |at| at.x else c.CW_USEDEFAULT,
-            if (start.plan.position) |at| at.y else c.CW_USEDEFAULT,
+            window_x,
+            window_y,
             1280,
             800,
             null,

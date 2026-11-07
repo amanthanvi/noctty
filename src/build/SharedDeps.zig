@@ -369,10 +369,15 @@ pub fn add(
         step.addSystemIncludePath(.{ .cwd_relative = try std.fs.path.join(b.allocator, &.{
             installation.path, "Include", installation.version, "winrt",
         }) });
+        step.addSystemIncludePath(.{ .cwd_relative = try std.fs.path.join(b.allocator, &.{
+            installation.path, "Include", installation.version, "cppwinrt",
+        }) });
         step.addCSourceFile(.{
             .file = b.path("src/apprt/win32_acrylic.cpp"),
-            .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" },
+            .flags = &.{ "-std=c++20", "-fexceptions", "-fcxx-exceptions", "-fno-rtti", "-Wno-unused-command-line-argument" },
         });
+        step.linkSystemLibrary("runtimeobject");
+        step.linkSystemLibrary("windowsapp");
     }
 
     if (self.config.renderer_test_tools and target.result.os.tag == .windows) {

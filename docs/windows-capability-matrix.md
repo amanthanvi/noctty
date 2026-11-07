@@ -325,28 +325,34 @@ D3D11 surface ignores them. See
 ### Background blur
 
 `background-blur = true` requests Desktop Acrylic on Windows 11 build 22621
-or later. With Windows App SDK Runtime 1.8 or 2.x and the staged
-`Microsoft.WindowsAppRuntime.Bootstrap.dll`, noctty uses Microsoft's native
-`DesktopAcrylicController` and keeps `SystemBackdropConfiguration.IsInputActive`
-true when the terminal loses focus. No XAML island or custom blur graph is used.
-See the bootstrap staging command in [Windows notes](windows.md).
+or later. The OpenGL path uses Windows Terminal's OS `AcrylicBrush` with
+`BackgroundSource::Backdrop`, and shares the completed GPU frame with a XAML
+`SwapChainPanel`. Blur remains active without focus. The driver must support
+`WGL_NV_DX_interop`, and the pinned `TerminalThemeHelpers.dll` must be staged
+beside the exe; see [Windows notes](windows.md). This path does not require
+Windows App SDK Runtime. The host uses `WS_EX_NOREDIRECTIONBITMAP` from creation. One XAML canvas
+contains the pane grids and their swap-chain panels. The original GDI chrome
+paints into a bitmap image above them, with transparent holes for pane pixels.
 
-Set `background-opacity` below 1 and use OpenGL for a translucent background
-with opaque text. The material's radius is fixed by Microsoft: every positive
-configured radius enables the same blur. `background-blur-tint-opacity` and
+Set `background-opacity` below 1 for a translucent background with opaque text.
+The material's radius is fixed by Microsoft: every positive configured radius
+enables the same blur. `background-blur-tint-opacity` and
 `background-blur-luminosity-opacity` control its additional tint and luminosity
 layers, each clamped to 0..1 and defaulting to 0. The tint uses `background`.
-When the controller cannot be created, a warning identifies the HRESULT and
-noctty falls back to `DWMSBT_TRANSIENTWINDOW`; that system fallback can change
-appearance without focus and ignores the two controller properties.
+If the per-window preflight on the destination monitor cannot initialize
+GPU sharing, the helper or XAML, a warning identifies the HRESULT and noctty
+selects `DWMSBT_TRANSIENTWINDOW` before creating the host; that system fallback
+can change appearance without focus and ignores the brush parameters.
 High Contrast disables the backdrop. Older Windows builds ignore the request
 and log a warning. D3D11 retains its whole-window opacity fallback.
 
-The OpenGL path enables `DwmEnableBlurBehindWindow` with an empty region to
-preserve framebuffer alpha; the independent controller supplies Acrylic.
-The GDI chrome uses `chrome_scene.AlphaPaint` to preserve its own alpha.
-The native probe verifies attachment, policy and property readback on a private
-desktop; the composed appearance needs a visible manual check.
+The native path needs a new window when enabled, because the host style is
+immutable. Disabling blur retains native composition with a clear brush.
+Presentation failures retry native composition instead of attempting an
+incompatible WGL fallback on that HWND. The GDI chrome uses
+`chrome_scene.AlphaPaint` to preserve its own alpha. Private-desktop checks
+cover material properties, context ownership, chrome and recovery; composed
+pixels require the visible secondary-monitor fixture.
 
 Before #640, when every translucent window was layered, this was measured on
 Windows 11 build 26200 over a finely striped desktop, which a real

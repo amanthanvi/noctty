@@ -2125,9 +2125,28 @@ pub const Surface = struct {
         return true;
     }
 
-    pub fn swapGLBuffers(self: *Surface) !void {
+    pub fn swapGLBuffers(self: *Surface, vsync: bool) !void {
         const hdc = self.hdc orelse return error.NoDeviceContext;
         _ = self.hglrc orelse return error.NoOpenGLContext;
+
+        if (!builtin.is_test) {
+            const acrylic = struct {
+                extern fn noctty_acrylic_present(HWND, bool) callconv(.c) i32;
+                extern fn noctty_acrylic_composes_host(HWND) callconv(.c) bool;
+            };
+            if (self.hwnd) |hwnd| {
+                const hr = acrylic.noctty_acrylic_present(hwnd, vsync);
+                if (hr == 0) {
+                    self.noteSuccessfulPresent();
+                    return;
+                }
+                if (hr > 1) return; // DXGI occlusion/status is not a successful content present.
+                if (hr < 0) {
+                    log.warn("Acrylic GPU presentation failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
+                }
+                if (acrylic.noctty_acrylic_composes_host(hwnd)) return;
+            }
+        }
 
         if (sys.SwapBuffers(hdc) == 0) {
             const err = windows.kernel32.GetLastError();
@@ -5133,6 +5152,15 @@ pub const Surface = struct {
     /// DC was never released. A missing stage fails the run closed, which is
     /// the intended outcome when cleanup did not happen.
     pub fn releaseGL(self: *Surface) void {
+        if (!builtin.is_test) {
+            const acrylic = struct {
+                extern fn noctty_acrylic_release_pane(HWND) callconv(.c) i32;
+            };
+            if (self.hwnd) |hwnd| {
+                const hr = acrylic.noctty_acrylic_release_pane(hwnd);
+                if (hr < 0) log.warn("Acrylic pane teardown failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
+            }
+        }
         if (self.hglrc) |hglrc| {
             if (self.clearGLContextCurrentChecked()) {
                 self.noteBenchmarkMemoryStage(.wgl_context_unbound, null);

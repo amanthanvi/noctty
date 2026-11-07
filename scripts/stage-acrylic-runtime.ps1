@@ -7,10 +7,10 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$pin = Get-Content -Raw (Join-Path $PSScriptRoot "..\dist\windows\acrylic-bootstrap.json") | ConvertFrom-Json
+$pin = Get-Content -Raw (Join-Path $PSScriptRoot "..\dist\windows\acrylic-runtime.json") | ConvertFrom-Json
 function Assert-Hash([string]$Path, [string]$Expected) {
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() -ne $Expected) {
-        throw "Acrylic bootstrap SHA256 mismatch."
+        throw "Acrylic helper SHA256 mismatch."
     }
 }
 [IO.Directory]::CreateDirectory($CacheRoot) | Out-Null
@@ -31,16 +31,16 @@ if (-not (Test-Path -LiteralPath $package)) {
     }
 }
 Assert-Hash $package $pin.sha256
-$entryPin = $pin.bootstrap.$Architecture
+$entryPin = $pin.files.$Architecture
 $archive = [IO.Compression.ZipFile]::OpenRead($package)
 [IO.Directory]::CreateDirectory($Destination) | Out-Null
-$temporary = Join-Path $Destination ([Guid]::NewGuid().ToString() + ".bootstrap")
+$temporary = Join-Path $Destination ([Guid]::NewGuid().ToString() + ".acrylic-helper")
 try {
     $entry = $archive.GetEntry($entryPin.entry)
-    if (-not $entry) { throw "Acrylic bootstrap entry missing." }
+    if (-not $entry) { throw "Acrylic helper entry missing." }
     [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $temporary)
     Assert-Hash $temporary $entryPin.sha256
-    Copy-Item -LiteralPath $temporary -Destination (Join-Path $Destination "Microsoft.WindowsAppRuntime.Bootstrap.dll") -Force
+    Copy-Item -LiteralPath $temporary -Destination (Join-Path $Destination "TerminalThemeHelpers.dll") -Force
 } finally {
     $archive.Dispose()
     Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue

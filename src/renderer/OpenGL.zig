@@ -662,7 +662,7 @@ pub fn present(self: *OpenGL, target: Target) !void {
 
         if (target.texture) |texture| if (self.presentComposed(texture, target.composed_dim, dst_width, dst_height)) {
             self.last_target = target;
-            if (apprt.runtime == apprt.win32) try self.rt_surface.swapGLBuffers();
+            if (apprt.runtime == apprt.win32) try self.rt_surface.swapGLBuffers(self.vsync_enabled);
             return;
         };
 
@@ -684,7 +684,7 @@ pub fn present(self: *OpenGL, target: Target) !void {
     self.last_target = target;
 
     if (apprt.runtime == apprt.win32) {
-        try self.rt_surface.swapGLBuffers();
+        try self.rt_surface.swapGLBuffers(self.vsync_enabled);
     }
 }
 

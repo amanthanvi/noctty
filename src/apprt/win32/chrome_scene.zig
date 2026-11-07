@@ -874,14 +874,34 @@ pub const HostScene = struct {
 
     pub fn paintChrome(self: *Host) void {
         const hwnd = self.hwnd orelse return;
+        var update_rect: RECT = undefined;
+        const has_update_rect = sys.GetUpdateRect(hwnd, &update_rect, 0) != 0;
         var ps: PAINTSTRUCT = undefined;
-        const target_hdc = sys.BeginPaint(hwnd, &ps) orelse return;
+        const window_hdc = sys.BeginPaint(hwnd, &ps) orelse return;
         defer _ = sys.EndPaint(hwnd, &ps);
+        const acrylic = struct {
+            extern fn noctty_acrylic_begin_chrome(HWND, HDC) callconv(.c) HDC;
+            extern fn noctty_acrylic_end_chrome(HWND) callconv(.c) i32;
+        };
+        const target_hdc = if (@import("builtin").is_test) window_hdc else acrylic.noctty_acrylic_begin_chrome(hwnd, window_hdc);
+        // The XAML child clips the parent DC. Its GDI raster needs the
+        // original dirty region, or the full client for an internal paint.
+        var paint_rect = ps.rcPaint;
+        if (target_hdc != window_hdc) {
+            if (has_update_rect) paint_rect = update_rect else _ = sys.GetClientRect(hwnd, &paint_rect);
+        }
+        defer if (!@import("builtin").is_test) {
+            const hr = acrylic.noctty_acrylic_end_chrome(hwnd);
+            if (hr < 0) log.warn("Acrylic chrome presentation failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
+        };
 
         const alloc = self.app.core_app.alloc;
         const theme = &self.app.resolved_theme;
 
-        var alpha_paint = AlphaPaint.begin(self, target_hdc, ps.rcPaint);
+        var alpha_paint = if (target_hdc != window_hdc)
+            AlphaPaint.beginBuffered(target_hdc, paint_rect, theme.chrome_bg, self.chrome_alpha orelse 255)
+        else
+            AlphaPaint.begin(self, target_hdc, paint_rect);
         defer alpha_paint.end();
         const hdc = alpha_paint.hdc;
 
@@ -908,8 +928,8 @@ pub const HostScene = struct {
             .bottom = @max(client_rect.top, content_rect.top),
         };
         // The window's update region, which a buffer's DC does not have.
-        const paint_top = paintRectVisible(target_hdc, ps.rcPaint, top_rect);
-        const paint_content = paintRectVisible(target_hdc, ps.rcPaint, content_rect);
+        const paint_top = paintRectVisible(target_hdc, paint_rect, top_rect);
+        const paint_content = paintRectVisible(target_hdc, paint_rect, content_rect);
 
         self.paintChromeTabBar(hdc, client_rect, tab_h, bands.overlay_top, paint_top, theme);
         if (!self.paintChromeOverlay(hdc, alloc, client_rect, tab_h, bands, paint_top, theme)) return;

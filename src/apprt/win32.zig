@@ -5140,7 +5140,12 @@ pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *co
             config.@"background-blur-luminosity-opacity",
         );
         if (hr < 0) {
-            log.warn("Microsoft Acrylic controller unavailable hr=0x{x}; using system Acrylic", .{@as(u32, @bitCast(hr))});
+            const restart: u32 = 0x80070000 | @as(u32, @intFromEnum(windows.Win32Error.RESTART_APPLICATION));
+            if (@as(u32, @bitCast(hr)) == restart) {
+                log.warn("native Acrylic requires a newly created window; using system Acrylic until then", .{});
+            } else {
+                log.warn("Microsoft Acrylic window unavailable hr=0x{x}; using system Acrylic", .{@as(u32, @bitCast(hr))});
+            }
             win32_theme.WindowThemeAdapter.applyHost(
                 hwnd,
                 theme.*,

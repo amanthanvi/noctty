@@ -1,16 +1,15 @@
 @echo off
 setlocal
-if not defined WindowsSdkDir exit /b 1
-if not exist "%~1" (
-    echo Pass the staged Microsoft.WindowsAppRuntime.Bootstrap.dll as the first argument.
-    exit /b 1
+if "%~1"=="" (
+    echo Usage: hidden-win11-acrylic.cmd path-to-TerminalThemeHelpers.dll
+    exit /b 2
 )
-set "ACRYLIC_TEST_DIR=%TEMP%\noctty-acrylic-%RANDOM%-%RANDOM%"
-mkdir "%ACRYLIC_TEST_DIR%" || exit /b 1
-cl /nologo /std:c++17 /MT /GR- /I "%WindowsSdkDir%Include\%WindowsSDKVersion%winrt" "%~dp0native-acrylic.cpp" /Fo:"%ACRYLIC_TEST_DIR%\test.obj" /Fe:"%ACRYLIC_TEST_DIR%\test.exe" /link user32.lib comctl32.lib || exit /b 1
-rem A missing bootstrap must be a recoverable HRESULT, without runtime UI.
-"%ACRYLIC_TEST_DIR%\test.exe"
-if not "%errorlevel%"=="3" exit /b 1
-copy /y "%~1" "%ACRYLIC_TEST_DIR%\Microsoft.WindowsAppRuntime.Bootstrap.dll" >nul || exit /b 1
-"%ACRYLIC_TEST_DIR%\test.exe"
-exit /b %errorlevel%
+set "probe="
+for /f %%G in ('powershell.exe -NoProfile -NonInteractive -Command "[guid]::NewGuid().ToString()"') do set "probe=%TEMP%\noctty-acrylic-%%G"
+if not defined probe exit /b 1
+mkdir "%probe%" || exit /b 1
+copy /y "%~dp0..\..\dist\windows\noctty.manifest" "%probe%\app.manifest" >nul || exit /b 1
+cl /nologo /std:c++20 /EHsc /MT /GR- /I "%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /I "%WindowsSdkDir%Include\%WindowsSDKVersion%winrt" "%~dp0native-acrylic.cpp" /Fo:"%probe%\probe.obj" /Fe:"%probe%\probe.exe" /link user32.lib gdi32.lib comctl32.lib dwmapi.lib uxtheme.lib opengl32.lib runtimeobject.lib windowsapp.lib /MANIFEST:EMBED /MANIFESTINPUT:"%probe%\app.manifest"
+if errorlevel 1 exit /b 1
+"%probe%\probe.exe" "%~1"
+exit /b %ERRORLEVEL%

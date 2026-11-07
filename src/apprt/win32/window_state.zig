@@ -1120,6 +1120,8 @@ fn applyWindowStyle(host: *Host) !void {
 /// fail, and it is applied last, after everything the window shows is set.
 fn applyBackgroundOpacity(host: *Host) !void {
     const hwnd = host.hwnd orelse return;
+    const composed = acrylicComposesHost(hwnd);
+    if (composed) _ = setBlurBehind(hwnd, false);
     if (builtin.is_test) {
         test_background_opacity_applies += 1;
         test_background_opacity_applied = host.top_level.opacity;
@@ -1136,7 +1138,7 @@ fn applyBackgroundOpacity(host: *Host) !void {
         // Asserted again while it is on, a DWM call per apply while
         // translucent: nothing is known to reset it, but a window that
         // lost it would draw its panes' alpha dark.
-        const kept = if (host.chrome_alpha != null) setBlurBehind(hwnd, true) else beginBackgroundAlpha(hwnd);
+        const kept = if (composed and host.chrome_alpha != null) true else if (host.chrome_alpha != null) setBlurBehind(hwnd, true) else beginBackgroundAlpha(hwnd);
         if (!kept) {
             host.blur_behind_failed = true;
             log.warn("win32 blur-behind failed; this window's background-opacity fades it whole until the system theme changes", .{});
@@ -1223,7 +1225,8 @@ var test_system_inputs: ?SystemInputs = null;
 /// A child control `host`'s window made: made solid while the window's
 /// background alone is translucent (`solidChild`).
 pub fn childCreated(host: *const Host, child: HWND) void {
-    if (host.chrome_alpha != null) _ = solidChild(child, 1);
+    const composed = if (host.hwnd) |hwnd| acrylicComposesHost(hwnd) else false;
+    if (host.chrome_alpha != null or composed) _ = solidChild(child, 1);
 }
 
 /// Whether every pane of `host` whose renderer runs draws with OpenGL
@@ -1247,12 +1250,20 @@ fn panesDrawAlpha(host: *Host) bool {
 /// changed, if it cannot.
 fn beginBackgroundAlpha(hwnd: HWND) bool {
     if (sys.BufferedPaintInit() < 0) return false;
-    if (!setBlurBehind(hwnd, true)) {
+    if (!acrylicComposesHost(hwnd) and !setBlurBehind(hwnd, true)) {
         _ = sys.BufferedPaintUnInit();
         return false;
     }
     _ = sys.EnumChildWindows(hwnd, solidChild, 1);
     return true;
+}
+
+fn acrylicComposesHost(hwnd: HWND) bool {
+    if (builtin.is_test) return false;
+    const native = struct {
+        extern fn noctty_acrylic_composes_host(HWND) callconv(.c) bool;
+    };
+    return native.noctty_acrylic_composes_host(hwnd);
 }
 
 fn endBackgroundAlpha(hwnd: HWND) void {
@@ -1316,6 +1327,12 @@ fn setLayered(hwnd: HWND, alpha: ?u8) !void {
 /// `chrome_scene.AlphaPaint` gives their `WM_DRAWITEM` its alpha
 /// (`solidifies`).
 fn solidChild(child: HWND, solid: LPARAM) callconv(.winapi) BOOL {
+    if (!builtin.is_test) {
+        const acrylic = struct {
+            extern fn noctty_acrylic_preserve_child(HWND) callconv(.c) bool;
+        };
+        if (acrylic.noctty_acrylic_preserve_child(child)) return 1;
+    }
     var name: [64]u16 = undefined;
     const len = sys.GetClassNameW(child, &name, name.len);
     const style: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(child, c.GWL_STYLE))));
@@ -1353,6 +1370,9 @@ fn solidChild(child: HWND, solid: LPARAM) callconv(.winapi) BOOL {
 /// alpha, and not a terminal pane, which draws its own alpha.
 fn solidifies(class: []const u16, style: u32) bool {
     if (std.mem.eql(u16, class, win32.class_name)) return false;
+    // XAML owns these composition surfaces; they do not paint with GDI.
+    const xaml_prefix = "WINDOWS.UI.";
+    if (class.len >= xaml_prefix.len and classIs(class[0..xaml_prefix.len], xaml_prefix)) return false;
     if (classIs(class, "BUTTON")) return style & 0xF != c.BS_OWNERDRAW;
     if (classIs(class, "STATIC")) return style & 0x1F != c.SS_OWNERDRAW;
     return true;
@@ -3364,6 +3384,8 @@ test "win32 a translucent background makes solid the child controls that paint t
     try std.testing.expect(!solidifies(ascii("Static"), c.SS_OWNERDRAW));
     try std.testing.expect(!solidifies(ascii("STATIC"), c.SS_OWNERDRAW | c.WS_CHILD));
     try std.testing.expect(!solidifies(win32.class_name, 0));
+    try std.testing.expect(!solidifies(ascii("Windows.UI.Composition.DesktopWindowContentBridge"), c.WS_CHILD));
+    try std.testing.expect(!solidifies(ascii("Windows.UI.Input.InputSite.WindowClass"), c.WS_CHILD));
 }
 
 test "win32 a size limit on the active pane of a minimized window leaves it minimized" {
