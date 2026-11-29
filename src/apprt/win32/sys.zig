@@ -1672,7 +1672,8 @@ pub const GetFinalPathNameByHandleError = error{
 
 /// The path of `handle` as it was opened, with a DOS volume name and no `\\?\`
 /// prefix (`C:\dir\file`, `\\server\share\file`), written into `out_buffer`:
-/// the form std 0.15.2's `GetFinalPathNameByHandle(.{})` returned.
+/// the form std's `GetFinalPathNameByHandle(.{})` returns (0.17's
+/// `std.Io.Threaded` one, which `realPath` calls).
 ///
 /// **The flags.** `FILE_NAME_OPENED | VOLUME_NAME_DOS` (0x8). Std read the name
 /// the handle was opened by (`NtQueryObject`'s object name) and only mapped its
@@ -1684,7 +1685,7 @@ pub const GetFinalPathNameByHandleError = error{
 /// Case is not kept: the file system gives its own case for the name
 /// (measured on NTFS, 2026-11-26: `PRESENT FILE.TXT` opened, `present
 /// file.txt` returned), and so does std's object name: 0.17's `realPath`,
-/// which reads it (`QueryObjectName`, the call 0.15.2's form used), gives
+/// which reads it (`QueryObjectName`, through that form), gives
 /// the same text for a case variant and for an 8.3 alias (the test below
 /// compares the two exactly; council T6). Both callers compare without case,
 /// with Windows' rules.
@@ -1814,7 +1815,7 @@ pub fn lockFile(
 pub const UnlockFileError = error{ RangeNotLocked, Unexpected };
 
 /// `NtUnlockFile` with std's former status mapping. `key` is the ULONG the
-/// call documents (Zig 0.15's binding declared a pointer, passed as null).
+/// call documents, as 0.17's binding declares it.
 pub fn unlockFile(
     file_handle: HANDLE,
     io_status_block: *windows.IO_STATUS_BLOCK,
@@ -2176,9 +2177,9 @@ fn expectFinalPathAsOpened(path: []const u8) !void {
     var real: [std.fs.max_path_bytes]u8 = undefined;
     const real_text = real[0..try file.realPath(io, &real)];
     errdefer std.debug.print("opened {s}\nfinal  {s}\nreal   {s}\n", .{ path, got_text, real_text });
-    // std's form exactly: 0.17's `realPath` still reads the handle's object
-    // name (`QueryObjectName`), as 0.15.2's `GetFinalPathNameByHandle(.{})`
-    // did (council T6).
+    // std's form exactly: 0.17's `realPath` reads the handle's object name
+    // (`QueryObjectName`, through `GetFinalPathNameByHandle(.{})`; council
+    // T6).
     try std.testing.expectEqualStrings(real_text, got_text);
     // The opened path, without case.
     if (!std.ascii.eqlIgnoreCase(path, got_text)) return error.TestExpectedEqual;
