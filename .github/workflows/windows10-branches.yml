@@ -27,7 +27,12 @@ jobs:
   server-2022:
     name: Windows Server 2022 (build below 22000)
     runs-on: windows-2022
-    timeout-minutes: 90
+    # 125, sized on the 1B branch (QR-73, 2026-11-27) from run 45995712109 attempt 2, cut at 90 in the D3D11
+    # build: the suite 44.7 min (unsharded then), the exe 2.8, the serial per-test run 36.9 and 1.5 for the
+    # steps up to the D3D11 build; that build took 7.3 and the WARP smoke 1.2 in test.yml's D3D11 job (run
+    # 45995711729): about 95 min, +25% rounded up. The sharded suite below should take less; the limit
+    # stays until a sharded run here is measured. Main took 27 (run 45119693059).
+    timeout-minutes: 125
 
     steps:
       - name: Checkout code
@@ -76,8 +81,10 @@ jobs:
       - name: Full Zig test suite
         shell: pwsh
         run: |
-          # 240 s, as test.yml's full suite step says why (ZIG017-DEBUG-TEST-TIME-01).
-          zig build test -Demit-test-exe=true -Dcustom-shaders=true --summary all --test-timeout 240s 2>&1 | Tee-Object -FilePath zig-test.log
+          # 240 s, as test.yml's full suite step says why (ZIG017-DEBUG-TEST-TIME-01). -Dtest-shards=4, as
+          # test.yml's suite: four processes of the one executable on the runner's four cores, each test once,
+          # the Build Summary adding their counts (QR-73: unsharded, the suite took 44.7 min of the job here).
+          zig build test -Demit-test-exe=true -Dcustom-shaders=true -Dtest-shards=4 --summary all --test-timeout 240s 2>&1 | Tee-Object -FilePath zig-test.log
           $code = $LASTEXITCODE
           $summary = Select-String -Path zig-test.log -Pattern 'tests passed' | Select-Object -Last 1
           "Zig suite on build ${env:windows_build}: $($summary.Line)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
