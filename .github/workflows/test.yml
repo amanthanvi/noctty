@@ -164,9 +164,9 @@ jobs:
         shell: pwsh
         run: |
           $inventory = Join-Path $env:RUNNER_TEMP 'lock-inventory'
-          python -I ci/lock_inventory20.py . $inventory ci/lock-inventory-threads.tsv HEAD=1a
+          python -I ci/lock_inventory20.py . $inventory ci/lock-inventory-threads.tsv HEAD=1b
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I ci/thread_gate15.py check . HEAD 1a ci/lock-inventory-threads.tsv ci/lock-inventory-allow.txt $inventory ci/thread-entries.tsv ci/thread-anchors.tsv --arm-renderer-demand
+          python -I ci/thread_gate15.py check . HEAD 1b ci/lock-inventory-threads.tsv ci/lock-inventory-allow.txt $inventory ci/thread-entries.tsv ci/thread-anchors.tsv --arm-renderer-demand
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Thread role source checks

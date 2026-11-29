@@ -173,7 +173,7 @@ jobs:
               throw "$case must symbolise exactly one app dump."
             }
             $PSNativeCommandUseErrorActionPreference = $false
-            $compare = @(python -I ci/role_compare3.py --runs ci/role-runs.tsv --run composite --compiler 0.17 $manifest ci/lock-inventory-threads.tsv $symbolised --table-scope 1a 2>&1)
+            $compare = @(python -I ci/role_compare3.py --runs ci/role-runs.tsv --run composite --compiler 0.17 $manifest ci/lock-inventory-threads.tsv $symbolised --table-scope 1b 2>&1)
             $code = $LASTEXITCODE
             $failures = @($compare | Where-Object { $_ -clike 'FAIL *' })
             $summary = ($compare | Where-Object { $_ -cmatch '^RESULT (PASS|FAIL|ADVISORY) \(\d+ failures\)( [A-Z-]+=\d+)*$' }) -join ' '

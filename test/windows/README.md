@@ -1144,7 +1144,7 @@ $env:NOCTTY_THREAD_ROLE_IMAGES = '<dir holding the copy''s noctty.exe and noctty
 $env:NOCTTY_THREAD_ROLE_SOURCE_ROOT = '<the build''s checkout>\'
 zig-out\bin\ghostty-test.exe
 python -I ci/role_compare3.py --runs ci/role-runs.tsv --run soak-releasesafe --compiler 0.17 `
-    <run>\role-manifest.tsv ci/lock-inventory-threads.tsv <symbolised dir> --table-scope 1a
+    <run>\role-manifest.tsv ci/lock-inventory-threads.tsv <symbolised dir> --table-scope 1b
 ```
 
 `ci/soak_judge.py` fails a run by the process rules (a gone, changed or hung
