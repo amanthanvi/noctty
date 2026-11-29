@@ -637,14 +637,29 @@ pub const StreamHandler = struct {
         cmd: *terminal.kitty.graphics.Command,
     ) ?terminal.kitty.graphics.Response {
         if (comptime !kitty_animation_available) {
-            switch (self.kitty_animation_refusal.check(cmd)) {
+            const storage = &self.terminal.screens.active.kitty_images;
+            // A chunked load in progress that is a static image's, which every
+            // load is while the refusal stores no frame load.
+            const static_load = if (storage.loading) |loading| loading.frame == null else false;
+            switch (self.kitty_animation_refusal.check(cmd, static_load)) {
                 .pass => {},
-                // With Kitty graphics off the terminal answers nothing, as
-                // upstream's `kitty.graphics.execute` does.
-                .refused => |reply| return if (self.terminal.screens.active.kitty_images.enabled())
-                    reply
-                else
-                    null,
+                .refused => |reply| {
+                    // Upstream's `execute` abandons a chunked load for a
+                    // transmit with another medium before it dispatches the
+                    // command, so a refused one abandons it too.
+                    if (cmd.transmission()) |t| {
+                        if (t.medium != .direct) {
+                            if (storage.loading) |loading| {
+                                loading.destroy(self.alloc);
+                                storage.loading = null;
+                            }
+                        }
+                    }
+
+                    // With Kitty graphics off the terminal answers nothing,
+                    // as upstream's `kitty.graphics.execute` does.
+                    return if (storage.enabled()) reply else null;
+                },
             }
         }
         return self.terminal.kittyGraphics(global.io(), self.alloc, cmd);
@@ -1116,6 +1131,10 @@ pub const StreamHandler = struct {
     ) !void {
         self.terminal.fullReset();
         try self.setMouseShape(.text);
+
+        // RIS abandons a chunked Kitty graphics load (`Screen.reset` rebuilds
+        // the image storage), so it ends the animation refusal's latch too.
+        self.kitty_animation_refusal = .{};
 
         // Full reset clears Kitty clipboard session grants.
         self.kitty_clipboard_grants.deinit(self.alloc);
@@ -2258,7 +2277,14 @@ pub const StreamHandler = struct {
 /// `q>=1` replaces it. A transmit chunk with another medium abandons the latch,
 /// as upstream abandons a load, and is handled as a new command. Other actions
 /// (queries, placements, deletes, `a=a`, `a=c`) are handled as usual while it
-/// is latched, and leave the latch on.
+/// is latched, and leave the latch on. RIS ends it, as RIS abandons upstream's
+/// load (`StreamHandler.fullReset`).
+///
+/// Static images behave as upstream's: a direct-medium `a=f` chunk that
+/// arrives during a static image's chunked load joins that load, as upstream's
+/// does, so it passes through; a refused `a=f` with another medium abandons
+/// the load, as upstream's `execute` does before it dispatches the command
+/// (`StreamHandler.kittyGraphics`).
 const KittyAnimationRefusal = struct {
     latch: ?Latch = null,
 
@@ -2281,7 +2307,9 @@ const KittyAnimationRefusal = struct {
         refused: ?graphics.Response,
     };
 
-    fn check(self: *KittyAnimationRefusal, cmd: *const graphics.Command) Outcome {
+    /// `static_load`: the terminal has a static image's chunked load in
+    /// progress.
+    fn check(self: *KittyAnimationRefusal, cmd: *const graphics.Command, static_load: bool) Outcome {
         if (self.latch) |*latch| latched: {
             const t = switch (cmd.control) {
                 .transmit,
@@ -2313,10 +2341,15 @@ const KittyAnimationRefusal = struct {
         };
         switch (cmd.control) {
             .transmit_animation_frame => |f| {
+                const t = f.transmission;
+                // Upstream joins a direct `a=f` chunk to a static image's
+                // load in progress (`transmitAnimationFrame` hands it to
+                // `transmit`), which makes no frame, so it passes through.
+                if (static_load and t.medium == .direct) return .pass;
+
                 // As upstream's errors for `a=f` do, the reply echoes the
                 // client's frame number.
                 response.frame = f.edit_frame;
-                const t = f.transmission;
                 if (t.medium == .direct and t.more_chunks) {
                     self.latch = .{ .response = response, .quiet = cmd.quiet };
                     return .{ .refused = null };
@@ -3977,6 +4010,100 @@ test "KITTYANIM: a t=f command abandons a latched a=f load and runs" {
     try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=3;OK\x1b\\");
     try expectNoTermioMessage(&h);
     try std.testing.expect(storage.imageById(3) != null);
+    try expectKittyTestImageKept(&h, 1);
+}
+
+/// Sends a static three-chunk a=T for image 2 with `kittyTestImage`'s pixels
+/// and expects it loaded, answered on its last chunk, and drawn.
+fn expectKittyStaticLoad(h: *TestStream) !void {
+    const storage = &h.term.screens.active.kitty_images;
+    h.stream.nextSlice("\x1b_Ga=T,f=24,s=3,v=1,i=2,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(h);
+    try std.testing.expect(storage.loading != null);
+    h.stream.nextSlice("\x1b_Gm=1;////\x1b\\");
+    try expectNoTermioMessage(h);
+    h.stream.nextSlice("\x1b_Gm=0;AAD/\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=2;OK\x1b\\");
+    try expectNoTermioMessage(h);
+    try std.testing.expect(storage.loading == null);
+    const img = storage.imageById(2) orelse return error.KittyTestImageMissing;
+    try std.testing.expectEqualSlices(u8, &kitty_test_pixels, img.data.bytes().?);
+    try expectKittyImageDrawn(h, 2);
+}
+
+test "KITTYANIM: RIS ends a latched a=f load, as it abandons upstream's, and a static a=T loads after it" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    try expectKittyTestImageKept(&h, 1);
+
+    // RIS rebuilds the image storage, which abandons upstream's load. What it
+    // reports itself (the mode 2031 report) is not this test's.
+    h.stream.nextSlice("\x1bc");
+    dropTermioMessages(&h);
+    try std.testing.expect(h.term.screens.active.kitty_images.imageById(1) == null);
+
+    // The next chunks are a load of their own, not the latch's.
+    try expectKittyStaticLoad(&h);
+}
+
+test "KITTYANIM: a direct a=f chunk during a static chunked load joins it, as upstream's" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+
+    // The middle chunk repeats a=f: upstream's transmitAnimationFrame hands it
+    // to transmit, which continues the static load with its data.
+    h.stream.nextSlice("\x1b_Ga=T,f=24,s=3,v=1,i=2,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    h.stream.nextSlice("\x1b_Ga=f,m=1;////\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading != null);
+    h.stream.nextSlice("\x1b_Gm=0;AAD/\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=2;OK\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading == null);
+
+    const img = storage.imageById(2) orelse return error.KittyTestImageMissing;
+    try std.testing.expectEqualSlices(u8, &kitty_test_pixels, img.data.bytes().?);
+    try std.testing.expect(img.animation == null);
+    try expectKittyImageDrawn(&h, 2);
+}
+
+test "KITTYANIM: an a=f with another medium abandons a static chunked load, as upstream's, and is refused" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    try kittyTestImage(&h, 1);
+
+    storage.image_limits.file = true;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const payload = try kittyFilePayload(alloc, tmp_dir.dir, &.{ 1, 2, 3 });
+    defer alloc.free(payload);
+
+    h.stream.nextSlice("\x1b_Ga=T,f=24,s=3,v=1,i=2,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading != null);
+
+    // Upstream's execute abandons the load for a file command before it
+    // dispatches the a=f, which the refusal then refuses.
+    const file_cmd = try std.fmt.allocPrint(alloc, "\x1b_Ga=f,t=f,i=1,f=24,s=1,v=1;{s}\x1b\\", .{payload});
+    defer alloc.free(file_cmd);
+    h.stream.nextSlice(file_cmd);
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading == null);
+    try std.testing.expect(storage.imageById(2) == null);
     try expectKittyTestImageKept(&h, 1);
 }
 
