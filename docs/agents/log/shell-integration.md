@@ -1,6 +1,6 @@
 # Self-Correction Log: Shell integration scripts
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 See also:
 - Whether the prompt-time resets (`CSI <99u`, `CSI >4;0m`, `CSI ?5522l`) reach noctty depends on the console host: the bundled pair passes each on as written, alone and in each shipped prompt string, and the in-box conhost passes them on ahead of the text written with them. `test/windows/hidden-win11-conpty-passthru.ps1` reads the prompt strings from `integration.ps1`, `noctty-shell-integration.lua` and `cmd_prompt_prefix` at run time and runs at each ConPTY pin bump; a change to their form stops it with exit 2: the 2026-11-27 CONPTY-PASSTHRU-01 entry in conpty.md.

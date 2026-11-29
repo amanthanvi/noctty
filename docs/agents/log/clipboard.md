@@ -1,6 +1,6 @@
 # Self-Correction Log: Clipboard, paste protection, OSC 52 and drag-and-drop
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - 2026-11-26 KITTY-PASTE-EVENTS-01, trap (5): the shell integrations send `CSI ?5522l` beside `CSI <99u` and `CSI >4;0m` since the 2026-11-27 PASTE-EVENTS-RESET-01 entry (QR-61) in shell-integration.md.

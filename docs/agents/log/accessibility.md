@@ -1,6 +1,6 @@
 # Self-Correction Log: UI Automation and accessibility
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - 2026-10-15 "The UIA echo queue" (UIA-ECHO-01), item (5): a test of its own is not enough when that test itself unrolls `stream.nextSlice` in nested `inline for` loops, which still exceeds the comptime branch quota; rewrite them as runtime loops: the 2026-10-30 upstream VT port entry in terminal-core.md.

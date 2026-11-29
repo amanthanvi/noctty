@@ -42,10 +42,10 @@ reviews:
         This repository is noctty, a Windows-focused Ghostty fork. Review against amanthanvi/noctty, not ghostty-org/ghostty. Do not suggest reintroducing the removed macos/ Xcode app or src/apprt/gtk runtime. Prefer minimal Zig changes, targeted `zig build test -Dtest-filter=<name>` validation, and `zig fmt` on touched Zig files.
     - path: "src/apprt/win32*.zig"
       instructions: |
-        Win32 UI fixes should preserve child HWND invalidation, split-pane focus tracking, and repaint coalescing semantics documented in the Self-Correction Log (docs/agents/log/, indexed by AGENTS.md). Flag stale paint, lifetime, and message-ordering regressions over stylistic nits.
+        Win32 UI fixes should preserve child HWND invalidation, split-pane focus tracking, and repaint coalescing semantics documented in the Self-Correction Log (docs/agents/log/, indexed by docs/agents/log/README.md). Flag stale paint, lifetime, and message-ordering regressions over stylistic nits.
     - path: "src/apprt/win32/*.zig"
       instructions: |
-        Win32 UI fixes should preserve child HWND invalidation, split-pane focus tracking, and repaint coalescing semantics documented in the Self-Correction Log (docs/agents/log/, indexed by AGENTS.md). Flag stale paint, lifetime, and message-ordering regressions over stylistic nits.
+        Win32 UI fixes should preserve child HWND invalidation, split-pane focus tracking, and repaint coalescing semantics documented in the Self-Correction Log (docs/agents/log/, indexed by docs/agents/log/README.md). Flag stale paint, lifetime, and message-ordering regressions over stylistic nits.
   tools:
     github-checks:
       enabled: true

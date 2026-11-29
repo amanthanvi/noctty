@@ -2,7 +2,30 @@
   "files": [
     {
       "path": "AGENTS.md",
-      "description": "Repository-specific agent instructions: commands, running noctty safely, Win32 FFI, fork-targeting rules, and the index of the Self-Correction Log area files."
+      "description": "Repository-specific agent instructions: commands, evidence rules, running noctty safely, Win32 FFI, fork-targeting rules, and pointers to the documents under docs/agents/. Size-budgeted: scripts/check-source-format.ps1 fails above 16384 bytes."
+    },
+    {
+      "path": "docs/agents/build-and-test.md",
+      "description": "Agent reference: the full build and test commands, their traps and libghostty-vt.",
+      "scope": [
+        "build.zig",
+        "build.zig.zon",
+        "src/build/**",
+        "scripts/dev-windows.cmd"
+      ]
+    },
+    {
+      "path": "docs/agents/running-noctty.md",
+      "description": "Agent reference: running noctty and its harnesses safely, and what evidence a change needs.",
+      "scope": [
+        "test/windows/**",
+        "scripts/interactive-win11*.ps1",
+        "scripts/windows-harness-history.ps1"
+      ]
+    },
+    {
+      "path": "docs/agents/log/README.md",
+      "description": "Self-Correction Log: the index of the area files by path and symbol, how to use the log and how to add an entry."
     },
     {
       "path": "docs/agents/log/conpty.md",

@@ -1,6 +1,6 @@
 # Self-Correction Log: Docked search bar and overlay scrollbar
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 See also:
 - A terminal pane answers `HTTRANSPARENT` within 3 DIP of a split divider so the host can take the drag, except over its own overlay scrollbar's band (`Surface.scrollbarBandAtScreen`, the hover width at the pane's right edge, while the pane can scroll), which keeps the mouse: trap (1) of the 2026-11-08 PANE-DRAG-01 entry in tabs-panes.md.

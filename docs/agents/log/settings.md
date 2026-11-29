@@ -1,6 +1,6 @@
 # Self-Correction Log: Settings window
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - 2026-10-11 "Every Settings live-preview keystroke ran `App.reconfigureTheme`", its parenthesis "(the host's layered alpha is the only thing that shows it)": a window whose panes all draw with OpenGL shows the previewed opacity under blur-behind and in its panes' renderers (`TopLevel.shows`); only a window with a D3D11 pane is layered: the 2026-11-05 OPACITY-640 entry in window-frame.md.

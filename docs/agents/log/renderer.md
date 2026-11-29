@@ -1,6 +1,6 @@
 # Self-Correction Log: Renderer, GPU and fonts
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - 2026-11-21 STATE-MUTEX-01, trap (2): its "In ReleaseSafe, where the layer is on, the function is inline, so its relock is keyed to its caller there; nothing compares that key" no longer holds on Zig 0.17.1: the symboliser names a site by its first inline frame outside the wrapper (`symbolise.Session.locateSite`), so the relock is keyed to `surfaceMessageWriter` in ReleaseSafe as in Debug (inferred from the inline frames that entry measured, not run), and `names_checked` holds in ReleaseSafe: trap (1) of the 2026-11-26 ROLE-SYMBOLISE-017-01 entry in test-harnesses.md.

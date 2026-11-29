@@ -1,6 +1,6 @@
 # Self-Correction Log: Zig, PowerShell and Win32 FFI traps; git, gh and agent tooling
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 See also:
 - A function pointer cast from `GetProcAddress`'s (or `wglGetProcAddress`'s) alignment-1 `*const anyopaque` takes `@ptrCast(@alignCast(...))`: an aarch64 build rejects a bare `@ptrCast` ("increases pointer alignment", a function being aligned 4 there) and an x86_64 build does not check, so only the ARM64 job sees it. The last item of review round 2 in the 2026-11-08 TEAROFF-01 entry in tabs-panes.md; it recurred in `src/sync/symbolise.zig` `loadApi` (1A.2(d), caught by the ARM64 probe run on `stone-1a`).

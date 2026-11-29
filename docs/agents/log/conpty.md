@@ -1,6 +1,6 @@
 # Self-Correction Log: ConPTY, pty I/O and resize
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - 2026-11-26 ZIG017-STACK-01, item (3): its "noctty's instance (`src/global.zig` `io_impl`) sets no `stack_size` and no limits" and "decision 19's bound of 4 is not applied" no longer hold, and its 16 MiB commit per worker holds only for std's default: the global `Io`'s pool (`global.io_pool`) takes decision 19's limits (async 2, concurrent 4) and a 1 MiB `stack_size`, so each worker commits 1 MiB plus three guard pages in a 16 MiB reserve and a task can still grow its stack to 16 MiB (measured on x64; ARM64's guard is not measured, and the test's 64 KiB bound for it is inferred: trap (4) of the 2026-11-26 STATE-MUTEX-017-01 entry in renderer.md).
