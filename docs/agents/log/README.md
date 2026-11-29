@@ -25,6 +25,11 @@ are long (several hundred lines in the largest).
    each Win32 API you will newly call, and the error you are chasing (the
    error name, such as `AccessDenied`): an entry can cover a second subject
    filed elsewhere. Read the entries it finds, in the file they are in.
+   Also search the kind of work, not only its symbols: an index item can
+   govern a topic your new names will not match (adding a native widget
+   brings the rules in `accessibility.md`). For each matching area, `git grep
+   -n -i <topic word>` its file (`widget`, `focus`, `resize`, `clipboard`),
+   or read the entries whose first line names the topic.
 4. A function an entry calls load-bearing may have lost its callers since:
    re-verify call sites before relying on it.
 

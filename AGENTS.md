@@ -193,8 +193,10 @@ change, diagnose or measure anything, check it for the code you will touch:
    older entries.
 3. Run `git grep -n <term> docs/agents/log/` for each symbol you will change,
    each Win32 API you will newly call and the error you are chasing (an error
-   name such as `AccessDenied`), and read the entries it finds. Do not read
-   whole area files; the largest run to hundreds of lines.
+   name such as `AccessDenied`), and read the entries it finds. Also search
+   the kind of work (a topic word such as `widget`, `focus` or `resize`) in
+   each matching area file, because new symbols will not match an old rule.
+   Do not read whole area files; the largest run to hundreds of lines.
 
 When two entries disagree, the newer date wins, and when that is unclear the
 code decides. A comment that cites AGENTS.md (a date, an issue number, a
