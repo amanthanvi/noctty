@@ -394,6 +394,11 @@ same change from both sides.
    commit, or its verified equivalent, and that commit is an ancestor of the
    revision being merged. Otherwise the entry says "fork behaviour removed",
    with a reason, or the hunk is restored.
+7. **A port beside its original.** A clean hunk can bring upstream's original
+   in beside the fork's port of it, both doing the work, where a review of
+   what the merge dropped cannot see it: after the merge, read each such port's
+   places and check that only one form does the work (the 2026-11-29
+   PORT-BESIDE-ORIGINAL-01 entry in `docs/agents/log/conpty.md`).
 
 ## What the tree may hold after a merge
 

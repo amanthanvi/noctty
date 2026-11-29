@@ -1,6 +1,9 @@
 # 1B floor mappings (PLAN.md §3.2): an upstream floor test of v1.4.0 (83fb95624; the plan's 4,472-name
 # tests-v140-floor-scoped.txt) that the branch runs under another name, the replacing test checked OK, or an
 # approved SKIP, in the 1B.8 pin bdaab78df's ran lists in the C: layout (RAN-LIST-01) (e8T for R1B, 2026-11-29).
+# Re-checked at the 1B.8 exit head 27017a399 (e8R for R1B, 2026-11-29): every replacing test below still runs OK
+# or an approved SKIP. The floor there maps 4,413 of 4,472: 4,332 OK and 74 approved SKIP by exact name (among
+# them A-6's five ssh tests, which run OK under upstream's names) and these 7; 35 are corrected and 24 absent.
 # Columns: floor test<TAB>suite<TAB>qualified name at the tip<TAB>reason.
 src/config/Config.zig :: Keybinds :: parseCLI reset clears tables	ghostty-test	config.Config.Keybinds.test.parseCLI reset clears custom tables and restores default tables	the fork's own test replaces it, from before the cut (1A's mapping; fork 77d368791, residual R-ef54ef19a87f4f67)
 src/os/TempDir.zig :: close retains temporary directory	ghostty-test	os.TempDir.test.close retains the temporary directory	the fork's port of upstream 2b32b5b75 (9ddd6c5e1, #326, PKG-23) under its own name; it asserts the same retained directory plus that both handles closed (plans/1b/resolution-ledger.tsv, src/os/TempDir.zig hunk 4/4: a stronger oracle than upstream's; residual R-580ea6a133e65476)
