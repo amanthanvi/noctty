@@ -90,7 +90,7 @@ pub const CloseHandle = windows.CloseHandle;
 pub const HWND = windows.HWND;
 pub const HMODULE = windows.HMODULE;
 /// Zig 0.17 dropped std's `KNOWNFOLDERID`, `FOLDERID_LocalAppData`,
-/// `KF_FLAG_DONT_VERIFY` and `S_OK`; these are 0.15.2's values.
+/// `KF_FLAG_DONT_VERIFY` and `S_OK`; these are the SDK's values.
 pub const KNOWNFOLDERID = windows.GUID;
 pub const FOLDERID_Profile = windows.GUID.parse("{5E6C858F-0E22-4760-9AFE-EA3317B67173}");
 pub const FOLDERID_LocalAppData = windows.GUID.parse("{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}");

@@ -512,8 +512,8 @@ fn openedFile(handle: windows.HANDLE) std.Io.File {
 }
 
 fn lookup(alloc: Allocator, path: []const u8, how: How) Lookup {
-    // Zig's `sliceToPrefixedFileW` (0.15.2's, and 0.17's in `std.Io.Threaded`)
-    // writes past its fixed buffer for a longer path; a WTF-8 byte is at most
+    // Zig's `sliceToPrefixedFileW` (0.17's, in `std.Io.Threaded`) writes past
+    // its fixed buffer for a longer path; a WTF-8 byte is at most
     // one unit, so this always fits.
     if (path.len > windows.PATH_MAX_WIDE) return .refused;
     const root_len = localRoot(path) orelse return .refused;
@@ -1015,7 +1015,7 @@ test "local path open refuses links to a share before opening them, and tells a 
 
 test "local path open refuses a path past PATH_MAX_WIDE before converting it" {
     const alloc = std.testing.allocator;
-    // Zig (0.15.2, and 0.17.1's `std.Io.Threaded.sliceToPrefixedFileW`)
+    // Zig (0.17.1's `std.Io.Threaded.sliceToPrefixedFileW`)
     // converts a path into a fixed buffer of PATH_MAX_WIDE units without
     // checking that it fits, and a longer name overflows the walk's 16-bit
     // name length: either panic ends the process.
@@ -1928,8 +1928,9 @@ test "link target: a link through a symlink to a share is never stat-ed" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     tmp.dir.symLink(io, "\\\\pkg42-no-such-host\\share", "link", .{ .is_directory = true }) catch |err| switch (err) {
-        // No symlink privilege: Zig 0.17 reports STATUS_PRIVILEGE_NOT_HELD as
-        // PermissionDenied, where 0.15.2 said AccessDenied.
+        // No symlink privilege: Zig 0.17's `symLink` reports
+        // STATUS_PRIVILEGE_NOT_HELD as PermissionDenied and
+        // STATUS_ACCESS_DENIED as AccessDenied.
         error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
         else => return err,
     };

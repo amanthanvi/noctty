@@ -2447,8 +2447,8 @@ pub fn ntOpenDontReparse(
     options: windows.ULONG,
     handle: *windows.HANDLE,
 ) ?windows.NTSTATUS {
-    // Zig's `sliceToPrefixedFileW` (0.15.2's, and 0.17's in `std.Io.Threaded`)
-    // writes past its fixed buffer for a longer path; a WTF-8 byte is at most
+    // Zig's `sliceToPrefixedFileW` (0.17's, in `std.Io.Threaded`) writes past
+    // its fixed buffer for a longer path; a WTF-8 byte is at most
     // one unit, so this always fits.
     if (path.len > windows.PATH_MAX_WIDE) return null;
     var wide = std.Io.Threaded.sliceToPrefixedFileW(null, path, .{}) catch return null;
@@ -5480,8 +5480,9 @@ test "appExecLinkTarget reads the third string and rejects a cut, foreign or odd
 test "ntOpenDontReparse refuses a path past PATH_MAX_WIDE before converting it" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    // Zig 0.15.2 converts a path into a fixed buffer of PATH_MAX_WIDE units
-    // without checking that it fits, and a panic there ends the process.
+    // Zig 0.17's `std.Io.Threaded.sliceToPrefixedFileW` converts a path into a
+    // fixed buffer of PATH_MAX_WIDE units without checking that it fits, and
+    // a panic there ends the process.
     for ([_]usize{ windows.PATH_MAX_WIDE + 1, 40000 }) |len| {
         const path = try alloc.alloc(u8, len);
         defer alloc.free(path);
@@ -7316,9 +7317,9 @@ test "utf8-console cmd preamble preserves option-only switches" {
 
 test "held file: the PATH search goes past a candidate another handle holds (re-check item 34)" {
     // Profile discovery's PATH search (`internal_os.path.expand`) keeps std's
-    // retry on its worker: a candidate held without read sharing was
-    // `AccessDenied` on Zig 0.15 and skipped; 0.17 waits about four seconds
-    // and reports `FileBusy`, which is skipped the same way.
+    // retry on its worker: for a candidate held without read sharing, 0.17's
+    // open waits about four seconds and reports `FileBusy`, which is skipped
+    // as `AccessDenied` is.
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
