@@ -73,7 +73,8 @@ emit_webdata: bool = false,
 emit_unicode_table_gen: bool = false,
 
 /// Feature gates for libghostty-vt artifacts (-Dvt-features). The full
-/// Ghostty application ignores this and always enables everything.
+/// Ghostty application ignores this and enables every feature but the
+/// glyph protocol (terminalOptions).
 vt_features: TerminalBuildOptions.Features = .{},
 
 /// True when Ghostty is being built as a dependency of another project
@@ -609,10 +610,14 @@ pub fn terminalOptions(
         .simd = self.simd,
         .oniguruma = true,
         .c_abi = false,
-        // The application requires every feature; only lib artifacts
-        // may trim them.
+        // The application requires every feature but the glyph protocol;
+        // only lib artifacts may trim them. noctty turns the glyph protocol
+        // off for the app (PLAN.md §9.8, G3-6): upstream's protocol stores
+        // and acknowledges registered glyphs, and no renderer draws them.
+        // libghostty-vt keeps upstream's default unless -Dvt-features
+        // trims it.
         .features = switch (artifact) {
-            .ghostty => .{},
+            .ghostty => .{ .glyph_protocol = false },
             .lib => self.vt_features,
         },
         .version = switch (artifact) {
@@ -725,6 +730,38 @@ pub const ReleaseChannel = enum {
     /// Stable tagged releases.
     stable,
 };
+
+test "the app build has the glyph protocol off, and libghostty-vt keeps upstream's default" {
+    // This test executable's terminal module is the app's (SharedDeps.add
+    // gives it terminalOptions(.ghostty)), so it has the protocol off.
+    const terminal_options = @import("terminal_options");
+    switch (terminal_options.artifact) {
+        .ghostty => try std.testing.expect(!terminal_options.glyph_protocol),
+        // A lib-vt build's value is its -Dvt-features set's.
+        .lib => {},
+    }
+
+    // The options each artifact gets: the app every feature but the glyph
+    // protocol, whatever -Dvt-features says; libghostty-vt its
+    // -Dvt-features set, every feature by default.
+    var config: Config = undefined;
+    config.simd = true;
+    config.vt_features = .{};
+    config.version = .{ .major = 1, .minor = 2, .patch = 3 };
+    config.lib_version = .{ .major = 0, .minor = 1, .patch = 0 };
+    const app: TerminalBuildOptions.Features = .{ .glyph_protocol = false };
+    try std.testing.expectEqual(app, config.terminalOptions(.ghostty, .debug).features);
+    try std.testing.expectEqual(
+        TerminalBuildOptions.Features{},
+        config.terminalOptions(.lib, .debug).features,
+    );
+    config.vt_features = try .parse("-glyph-protocol,-snapshot");
+    try std.testing.expectEqual(
+        TerminalBuildOptions.Features{ .glyph_protocol = false, .snapshot = false },
+        config.terminalOptions(.lib, .debug).features,
+    );
+    try std.testing.expectEqual(app, config.terminalOptions(.ghostty, .debug).features);
+}
 
 test "the test executable runs in its -Dtest-optimize mode" {
     // build_options declares its own copy of the enum, so compare the names.
