@@ -717,9 +717,13 @@ pub const LoadingImage = struct {
             self.data.items,
             max_size,
             size_hint,
-        ) catch |err| {
-            log.warn("failed to decompress image data err={}", .{err});
-            return error.DecompressionFailed;
+        ) catch |err| switch (err) {
+            // Answered ENOMEM, as upstream's 4b86e3594 does, not as bad data.
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WuffsError, error.Overflow => {
+                log.warn("failed to decompress image data err={}", .{err});
+                return error.DecompressionFailed;
+            },
         };
 
         // Replace our compressed data with the decompressed data
@@ -2609,6 +2613,28 @@ test "image load: zlib data with bytes after the stream is refused" {
     // The same stream without the extra byte loads.
     var image = try loadZlibRgba(alloc, fixed_huffman_frame, 160, 120, 4096);
     image.deinit(alloc);
+}
+
+test "image load: an allocation failure while loading zlib data is out of memory" {
+    const testing = std.testing;
+
+    // Upstream's 4b86e3594 answers a failed allocation in the zlib decoder
+    // as OutOfMemory, which the reply encodes as "ENOMEM: out of memory"
+    // (graphics_exec.zig's encodeError), not as "EINVAL: decompression
+    // failed". Fail each allocation of one load in turn until it succeeds.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        try testing.expect(fail_index < 10_000);
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        if (loadZlibRgba(alloc, fixed_huffman_frame, 160, 120, 4096)) |loaded| {
+            var image = loaded;
+            image.deinit(alloc);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }
 
 test "wuffs zlib: a size hint cannot reserve more than the input can produce" {
