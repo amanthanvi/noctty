@@ -732,7 +732,7 @@ comptime {
             if (matches != 1) @compileError("Owned Settings descriptor needs exactly one adapter");
         }
     }
-    for (std.meta.fieldNames(@TypeOf(field_adapters))) |adapter_name| {
+    for (comptime std.meta.fieldNames(@TypeOf(field_adapters))) |adapter_name| {
         var matches: usize = 0;
         for (field_model.form_fields) |row| {
             if (std.mem.eql(u8, adapter_name, row.native.binding)) matches += 1;
@@ -16741,9 +16741,9 @@ test "settings later labeled checkbox starts a layout run" {
 
 test "settings forgetting form clears every generated HWND" {
     var settings: SettingsWindow = undefined;
-    inline for (std.meta.fieldNames(FieldWindows)) |field_name| @field(settings.fields, field_name) = @ptrFromInt(1);
+    inline for (comptime std.meta.fieldNames(FieldWindows)) |field_name| @field(settings.fields, field_name) = @ptrFromInt(1);
     settings.forgetFormWindows();
-    inline for (std.meta.fieldNames(FieldWindows)) |field_name| try std.testing.expect(@field(settings.fields, field_name) == null);
+    inline for (comptime std.meta.fieldNames(FieldWindows)) |field_name| try std.testing.expect(@field(settings.fields, field_name) == null);
 }
 
 test "settings labeled checkbox arrow group never visits its static label" {
