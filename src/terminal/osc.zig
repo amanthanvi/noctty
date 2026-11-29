@@ -1045,11 +1045,6 @@ pub const Parser = struct {
     /// const cmd = p.end(std.ascii.control_code.can); // null
     /// ```
     ///
-    /// A program can also cancel a sequence partway through by sending CAN
-    /// or SUB instead of a terminator. The VT parser passes that byte as
-    /// `terminator_ch`, and the sequence is then discarded whatever command
-    /// it contained, as xterm does.
-    ///
     /// The returned pointer is only valid until the next call to the parser.
     /// Copy out any data you need to keep.
     pub fn end(self: *Parser, terminator_ch: ?u8) ?*Command {
