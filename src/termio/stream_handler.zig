@@ -1154,6 +1154,24 @@ pub const StreamHandler = struct {
         self.progressReport(.{ .state = .remove });
     }
 
+    /// The reset the `reset` binding starts (`Surface.performBindingAction`),
+    /// which the pty does not see. It runs on the UI thread with the renderer
+    /// state mutex held, which the reader also holds while it runs this
+    /// handler.
+    pub fn resetFromBinding(self: *StreamHandler) void {
+        // ConPTY asks for Win32 input mode once per session and again only
+        // after a RIS it parsed itself (adaptDispatch.cpp `HardReset`,
+        // `InjectionType::RIS`), so the mode it asked for survives a reset
+        // the user started.
+        const win32_input = self.terminal.modes.get(.win32_input);
+        self.terminal.fullReset();
+        self.terminal.modes.set(.win32_input, win32_input);
+
+        // The reset abandons a chunked Kitty graphics load, as RIS does
+        // (`fullReset` above), so it ends the animation refusal's latch too.
+        self.kitty_animation_refusal = .{};
+    }
+
     /// Record a Kitty clipboard protocol session grant so future
     /// requests with this password skip the permission prompt.
     pub fn kittyClipboardGrant(
@@ -4049,6 +4067,29 @@ test "KITTYANIM: RIS ends a latched a=f load, as it abandons upstream's, and a s
     try std.testing.expect(h.term.screens.active.kitty_images.imageById(1) == null);
 
     // The next chunks are a load of their own, not the latch's.
+    try expectKittyStaticLoad(&h);
+}
+
+test "KITTYANIM: the reset binding ends a latched a=f load, and a static a=T loads after it" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    try expectKittyTestImageKept(&h, 1);
+
+    // What Surface's `reset` binding runs under the renderer state mutex. It
+    // keeps the Win32 input mode ConPTY asked for.
+    h.term.modes.set(.win32_input, true);
+    h.stream.handler.resetFromBinding();
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(h.term.modes.get(.win32_input));
+    try std.testing.expect(h.term.screens.active.kitty_images.imageById(1) == null);
+
+    // The program's next image is a load of its own, not the latch's chunks.
     try expectKittyStaticLoad(&h);
 }
 

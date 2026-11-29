@@ -8233,14 +8233,9 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             {
                 self.renderer_state.mutex.lockUncancelable();
                 defer self.renderer_state.mutex.unlock();
-                const t = self.renderer_state.terminal;
-                // The pty does not see this reset. ConPTY asks for Win32 input
-                // mode once per session and again only after a RIS it parsed
-                // itself (adaptDispatch.cpp `HardReset`, `InjectionType::RIS`),
-                // so the mode it asked for survives a reset the user started.
-                const win32_input = t.modes.get(.win32_input);
-                t.fullReset();
-                t.modes.set(.win32_input, win32_input);
+                // The pty does not see this reset; it keeps the Win32 input
+                // mode ConPTY asked for (`StreamHandler.resetFromBinding`).
+                self.io.terminal_stream.handler.resetFromBinding();
             }
             // ConPTY's own buffer still holds the old screen and cursor.
             self.queueIo(.{ .pty_clear = .{ .keep_cursor_row = false } }, .unlocked);
