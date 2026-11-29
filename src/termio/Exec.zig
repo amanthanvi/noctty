@@ -841,6 +841,9 @@ pub const Config = struct {
     /// passed to CreateProcess unchanged when the argv finally run is exactly
     /// its split. See `windows_shell.verbatimCommandLine`.
     command_line: ?[]const u8 = null,
+    /// The environment for the subprocess. init takes ownership of this
+    /// whether or not it succeeds, so the caller must not free it after
+    /// calling init.
     env: EnvMap,
     env_override: configpkg.RepeatableStringMap = .{},
     shell_integration: configpkg.Config.ShellIntegration = .detect,
