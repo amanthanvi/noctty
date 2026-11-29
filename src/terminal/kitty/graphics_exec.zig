@@ -1795,6 +1795,7 @@ test "kittygfx retransmit same id removes existing placements" {
     }
     try testing.expectEqual(@as(usize, 0), storage.placements.count());
     try testing.expectEqual(tracked, t.screens.active.pages.countTrackedPins());
+    try testing.expect(storage.imageById(1) != null);
 
     // a=T creates one new placement after deleting the previous image and
     // placements, so repeated redraws remain bounded at one placement.
