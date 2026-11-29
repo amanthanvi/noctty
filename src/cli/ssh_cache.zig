@@ -5,6 +5,7 @@ const args = @import("args.zig");
 const global = @import("../global.zig");
 const actionpkg = @import("action.zig");
 const Duration = @import("../config.zig").Config.Duration;
+const terminfopkg = @import("../terminfo/main.zig");
 pub const Entry = @import("ssh-cache/Entry.zig");
 pub const DiskCache = @import("ssh-cache/DiskCache.zig");
 
@@ -193,7 +194,12 @@ pub fn runInner(
     }
 
     if (opts.add) |dest| {
-        cache.add(alloc, dest, std.Io.Timestamp.now(global.io(), .real).toSeconds()) catch |err| switch (err) {
+        cache.add(
+            alloc,
+            dest,
+            terminfopkg.version,
+            std.Io.Timestamp.now(global.io(), .real).toSeconds(),
+        ) catch |err| switch (err) {
             error.InvalidCacheKey => {
                 try stderr.print(
                     "Error: invalid destination '{s}' (expected hostname or user@hostname)\n",
@@ -598,4 +604,60 @@ test "runInner fails cleanly when the cache is unusable" {
         const code = try runInner(alloc, o, null, cache, &stdout.writer, &stderr.writer);
         try testing.expectEqual(@as(u8, 1), code);
     }
+}
+
+test "a cache file from before versioned entries reads as unversioned entries" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    // The fork's cache before 69b9abf09: `add` wrote the literal
+    // `xterm-ghostty` as every entry's version, and an older line may have
+    // no version field at all (`Entry.parse` reads it as `xterm-ghostty`).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var file = try tmp.dir.createFile(io, "ssh_cache", .{});
+        defer file.close(io);
+        var buf: [256]u8 = undefined;
+        var file_writer = file.writer(io, &buf);
+        try file_writer.interface.writeAll(
+            "user@example.com|1700000000|xterm-ghostty\n" ++
+                "example.org|1700000000\n",
+        );
+        try file_writer.interface.flush();
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "ssh_cache", alloc);
+    defer alloc.free(path);
+    const cache: DiskCache = .{ .path = path };
+
+    // It reads without an error, and keeps both entries.
+    {
+        var entries = try cache.list(alloc);
+        defer DiskCache.deinitEntries(alloc, &entries);
+        try testing.expectEqual(@as(u32, 2), entries.count());
+        try testing.expectEqualStrings("xterm-ghostty", entries.get("user@example.com").?.terminfo_version);
+        try testing.expectEqualStrings("xterm-ghostty", entries.get("example.org").?.terminfo_version);
+    }
+
+    // As upstream treats an entry written for another terminfo: it is not
+    // an install of this one, so `+ssh` installs again.
+    try testing.expect(!std.mem.eql(u8, terminfopkg.version, "xterm-ghostty"));
+    try testing.expect(!try cache.contains(alloc, "user@example.com", terminfopkg.version));
+    try testing.expect(!try cache.contains(alloc, "example.org", terminfopkg.version));
+
+    // The shell wrappers' positional query does not compare versions, so the
+    // hosts they recorded still answer as cached.
+    var stdout: std.Io.Writer.Allocating = .init(alloc);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(alloc);
+    defer stderr.deinit();
+    try testing.expectEqual(@as(u8, 0), try runInner(alloc, .{}, "user@example.com", cache, &stdout.writer, &stderr.writer));
+    try testing.expect(std.mem.startsWith(u8, stdout.written(), "user@example.com  "));
+    try testing.expectEqualStrings("", stderr.written());
+
+    // An add (after an install) records the current version over the old one.
+    try testing.expectEqual(@as(u8, 0), try runInner(alloc, .{ .add = "user@example.com" }, null, cache, &stdout.writer, &stderr.writer));
+    try testing.expect(try cache.contains(alloc, "user@example.com", terminfopkg.version));
+    try testing.expect(!try cache.contains(alloc, "example.org", terminfopkg.version));
 }
