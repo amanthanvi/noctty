@@ -55,7 +55,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `readLinkTarget`; and the stacks of the global `Io.Threaded` instance's
   workers, `src/global.zig` `io_impl`) and write pool in
   `termio/Exec.zig`, `ResizePseudoConsole` and the renderer lock
-  `Termio.resize` holds across it, in-box conhost
+  `Termio.resize` holds across it (and its test seam
+  `Exec.test_resize_hook`), in-box conhost
   versus the bundled `conpty.dll`/`OpenConsole.exe`
   (`scripts/stage-conpty-redist.ps1`), what ConPTY's buffer holds after a
   resize, minimize, clear or undo and the column reflow that has to match it
@@ -91,7 +92,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `cmd_prompt_prefix`).
 - [terminal-core.md](terminal-core.md): `src/terminal/` (VT
   parser limits, `PageList` and its page serials (`page_serial_epoch`,
-  `nodeIsValid`, the source renewal in `PageList.split`), `PageList.Node`'s
+  `nodeIsValid`, the source renewal in `PageList.split`; the cursor page a
+  resize holds, `resize_cursor_page`, and `discardResizeCursorPage`),
+  `PageList.Node`'s
   accessors (`page()`, `rows()`, `cols()`, `capacity()`, `Node.Data`, and
   from the stepping-stone merge upstream's `pageIfResident()`,
   `pagePreservingState()`, `pageAssumeResident()`, `storage()` and
@@ -139,7 +142,8 @@ Each item names an area file and the paths and symbols its entries cover.
   and `ShellExecute*` calls queued for the message loop
   (`App.deferShellRequest`, `drainDeferredOpens`).
 - [renderer.md](renderer.md): `src/renderer/` and
-  `src/renderer.zig` (OpenGL/WGL,
+  `src/renderer.zig` (OpenGL/WGL and its debug callback behind the
+  comptime-false `enable_gl_debug_output`,
   the D3D11 beta and GL-to-D3D11 fallback, who frees the config of a failed
   `Renderer.init` in core `Surface.init`, frame pacing, the cursor blink
   and their timers in `Pacer.zig` (`Pacer.turn`, `Pacer.Clock`, the port
@@ -691,7 +695,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `clearOpenGLStartupFailure`) and the process's handle count a test
   compares (`GetProcessHandleCount`, which the IPC handle test in
   `src/apprt/win32/ipc_server.zig`, `testProcessHandleCount`, reads in an
-  isolated child), PSReadLine history isolation
+  isolated child), the per-user paths a redirected `LOCALAPPDATA` isolates
+  (`src/os/xdg.zig`: `dir`, `nonEmpty`), PSReadLine history isolation
   (`scripts/windows-harness-history.ps1`), the shell a fixture starts (the
   config line `Get-InteractiveWin11HostedPolicyConfig` writes, the shared
   helper's legacy `--command=cmd.exe`), a bash
