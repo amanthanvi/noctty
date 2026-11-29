@@ -119,6 +119,16 @@ pub const StreamHandler = struct {
     /// True if we have tmux control mode built in.
     pub const tmux_enabled = terminal.options.tmux_control_mode;
 
+    /// Whether DEC mode 2033 (`report_visibility`) and its query
+    /// `CSI ? 998 n` are available. They are not in Phase 1B (PLAN.md §3.6
+    /// and §9.7): a set or reset of 2033 is ignored, DECRQM 2033 is answered
+    /// as not recognized, `CSI ? 998 n` gets no reply, and no visibility
+    /// report is written (`Termio.visibilityReportBytes`). A shell gets a
+    /// report as typed text, and with no prompt-time reset a mode one program
+    /// set would send the next shell one on every tab switch or minimize.
+    /// G3-5's Phase 3 PR flips it, with those resets (PLAN.md §9.1, §9.7).
+    pub const report_visibility_available = false;
+
     pub fn deinit(self: *StreamHandler) void {
         self.apc.deinit();
         self.dcs.deinit();
@@ -707,6 +717,10 @@ pub const StreamHandler = struct {
     }
 
     fn requestMode(self: *StreamHandler, mode: terminal.Mode) !void {
+        // An unavailable mode is answered as one this terminal does not know.
+        if (mode == .report_visibility and !report_visibility_available) {
+            return self.sendModeReport(.{ .tag = .fromMode(mode), .state = .not_recognized });
+        }
         self.sendModeReport(self.terminal.modes.getReport(.fromMode(mode)));
     }
 
@@ -797,6 +811,10 @@ pub const StreamHandler = struct {
         {
             return;
         }
+
+        // While mode 2033 is unavailable its set and reset are ignored, so it
+        // stays off and a set sends no report.
+        if (mode == .report_visibility and !report_visibility_available) return;
 
         // We first always set the raw mode on our mode state.
         self.terminal.modes.set(mode, enabled);
@@ -1026,7 +1044,8 @@ pub const StreamHandler = struct {
 
             .color_scheme => self.messageWriter(.{ .color_scheme_report = .{ .force = true } }),
 
-            .visibility => self.messageWriter(.{ .visibility_report = .{
+            // Dropped, with no reply, while mode 2033 is unavailable.
+            .visibility => if (report_visibility_available) self.messageWriter(.{ .visibility_report = .{
                 .visible = self.terminal.flags.visible,
                 .force = true,
             } }),
@@ -3423,6 +3442,104 @@ test "glyph APC gets no reply from the app stream handler" {
     try std.testing.expect(h.termio_mailbox.spsc.queue.pop(std.testing.io) == null);
 
     // A supported request still reaches the same reply queue.
+    h.stream.nextSlice("\x1b[?6n");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b[?1;1;1R");
+}
+
+/// Fails the test when the handler queued a termio message.
+fn expectNoTermioMessage(h: *TestStream) !void {
+    const message = h.termio_mailbox.spsc.queue.pop(std.testing.io) orelse return;
+    message.deinit();
+    return error.UnexpectedTermioMessage;
+}
+
+/// Drops every queued termio message.
+fn dropTermioMessages(h: *TestStream) void {
+    while (h.termio_mailbox.spsc.queue.pop(std.testing.io)) |message| message.deinit();
+}
+
+// The VISGATE tests are §3.6's rows for mode 2033 and `CSI ? 998 n` while
+// `StreamHandler.report_visibility_available` is off. Each fails with it on.
+
+test "VISGATE: a set or reset of mode 2033 is ignored, and the set sends no report" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try h.init(alloc, .{});
+    defer h.deinit(alloc);
+
+    // A set leaves the mode off and queues no report (upstream's set sends
+    // one at once, forced).
+    h.stream.nextSlice("\x1b[?2033h");
+    try std.testing.expect(!h.term.modes.get(.report_visibility));
+    try expectNoTermioMessage(&h);
+
+    // A reset leaves the mode as it found it, shown on a set mode, which the
+    // stream cannot make while 2033 is unavailable.
+    h.term.modes.set(.report_visibility, true);
+    h.stream.nextSlice("\x1b[?2033l");
+    try std.testing.expect(h.term.modes.get(.report_visibility));
+    try expectNoTermioMessage(&h);
+}
+
+test "VISGATE: DECRQM 2033 is answered as not recognized" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try h.init(alloc, .{});
+    defer h.deinit(alloc);
+
+    h.stream.nextSlice("\x1b[?2033$p");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b[?2033;0$y");
+
+    // Also after a set, which is ignored.
+    h.stream.nextSlice("\x1b[?2033h");
+    dropTermioMessages(&h);
+    h.stream.nextSlice("\x1b[?2033$p");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b[?2033;0$y");
+
+    // Another mode is still answered from its state.
+    h.stream.nextSlice("\x1b[?2004$p");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b[?2004;2$y");
+}
+
+test "VISGATE: an occlusion change after CSI ? 2033 h sends nothing" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try h.init(alloc, .{});
+    defer h.deinit(alloc);
+
+    // What the set itself sends is the first VISGATE test's.
+    h.stream.nextSlice("\x1b[?2033h");
+    dropTermioMessages(&h);
+
+    var buf: [terminal.device_status.max_visibility_report_encode_size]u8 = undefined;
+    for ([_]bool{ false, true }) |visible| {
+        // What Surface.occlusionCallback asks of the IO thread, under the
+        // renderer state mutex: no report to queue.
+        const report = termio.Termio.occlusionReport(&h.term, visible);
+        try std.testing.expect(report == null);
+        // The change is still recorded for synchronous queries.
+        try std.testing.expectEqual(visible, h.term.flags.visible);
+        // And the IO thread writes no bytes for it.
+        try std.testing.expect(try termio.Termio.visibilityReportBytes(&h.term, visible, false, &buf) == null);
+    }
+}
+
+test "VISGATE: CSI ? 998 n is dropped" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try h.init(alloc, .{});
+    defer h.deinit(alloc);
+
+    h.stream.nextSlice("\x1b[?998n");
+    try expectNoTermioMessage(&h);
+
+    // Also after a set of 2033, which is ignored.
+    h.stream.nextSlice("\x1b[?2033h");
+    dropTermioMessages(&h);
+    h.stream.nextSlice("\x1b[?998n");
+    try expectNoTermioMessage(&h);
+
+    // A supported query still reaches the same reply queue.
     h.stream.nextSlice("\x1b[?6n");
     try expectIssue149Write(&h.termio_mailbox, "\x1b[?1;1;1R");
 }
