@@ -1,6 +1,6 @@
 # Self-Correction Log: Keyboard, mouse, IME and keybindings
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - 2026-11-08 CHAIN-CLOSE-UAF, "tab moves only reorder": `move_tab_to_new_window` moves its tab to another window, queued for the pump's next turn, so the pane stays in a live tab for the rest of the chain: review round 16 of the 2026-11-08 TEAROFF-01 entry in tabs-panes.md.

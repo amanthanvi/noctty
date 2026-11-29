@@ -1,6 +1,6 @@
 # Self-Correction Log: Default shell, process launch, WSL, terminfo, paths and links
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - The 2026-10-15 PKG-42 WinSta0 no-copy rule has one hosted-only exception: test-harnesses.md 2026-11-18 DIRECT-UPDATE-720-CONTROLS permits a fixed clipboard write on a disposable GitHub runner after noctty exits and its normal counter comparison passes, behind hosted/station/desktop gates. Developer-machine writes remain forbidden.

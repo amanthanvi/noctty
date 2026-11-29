@@ -1,6 +1,6 @@
 # Self-Correction Log: App lifecycle, CLI, state files, IPC and notifications
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - The 2026-10-16 portable-copy OpenGL32 trap is qualified for older binaries: the 2026-11-18 DIRECT-UPDATE-720 entry in test-harnesses.md records application-local Mesa on 1.3.125; builds with the System32 pin require another route.

@@ -1,6 +1,6 @@
 # Self-Correction Log: Shell integration scripts
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 See also:
 - A new reporting mode (2033, and 5522 if it is built) needs its prompt-time reset beside the keyboard-mode resets: a stale mode's report reaches PSReadLine as typed text (`[?999;2n` at the prompt): item (5) of the 2026-11-18 REPLY-PATH-01 entry in conpty.md.
