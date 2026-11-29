@@ -4707,6 +4707,9 @@ inline fn createPage(
         if (layout.total_size > std_size) break :recycle;
 
         self.recycle_node = null;
+        // Rebuilt in place, the node no longer holds Screen.resize's
+        // temporary cursor references, as if it had been destroyed.
+        self.discardResizeCursorPage(node);
 
         // The pool guarantees that buffers it hands out are zeroed.
         // A pool-owned page dirties only its Page.memory prefix of
@@ -16632,6 +16635,37 @@ test "PageList resize reflow more cols creates multiple pages" {
         // ever goes false we need to adjust this test.
         try testing.expect(count > 1);
     }
+}
+
+test "PageList resize reflow clears resize_cursor_page when it recycles that page" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // A wider page holds fewer rows, so widening makes more destination
+    // pages than there were source pages, and createPage rebuilds a finished
+    // source page in place as a later one (recycle_node).
+    const cap = try std_capacity.adjust(.{ .cols = 100 });
+    var s = try init(alloc, .{ .cols = cap.cols, .rows = cap.rows });
+    defer s.deinit();
+    try s.growRows(@as(usize, cap.rows) * 2);
+    try testing.expect(s.totalPages() >= 3);
+
+    // Screen.resize points this at the cursor's page for the resize.
+    const first = s.pages.first.?;
+    s.resize_cursor_page = first;
+    const newcap = try cap.adjust(.{ .cols = cap.cols + 100 });
+    try testing.expect(newcap.rows < cap.rows);
+    try s.resize(.{ .cols = newcap.cols, .reflow = true });
+
+    // The first page now holds other rows, so the pointer must not name it
+    // (terminal-core.md, 2026-11-21, page generations).
+    var recycled = false;
+    var it = s.pages.first;
+    while (it) |node| : (it = node.next) {
+        if (node == first) recycled = true;
+    }
+    try testing.expect(recycled);
+    try testing.expect(s.resize_cursor_page == null);
 }
 
 test "PageList resize reflow more cols wrap across page boundary" {

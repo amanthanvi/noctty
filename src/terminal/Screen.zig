@@ -9357,6 +9357,52 @@ test "Screen: resize cursor references when node is replaced" {
     }
 }
 
+test "Screen: resize cursor references when the reflow recycles the cursor's page" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    // A full first page and a second page holding most of the active area,
+    // with the cursor at the top of the active area, on the first page.
+    // Widening makes more, shorter destination pages, so the reflow rebuilds
+    // the finished first page in place as a later one (recycle_node).
+    var s = try init(io, alloc, .{
+        .cols = 215,
+        .rows = 215,
+        .max_scrollback_bytes = 10 * 1024 * 1024,
+    });
+    defer s.deinit();
+    const page_rows = s.pages.pages.first.?.capacity().rows;
+    const second_rows = page_rows * 3 / 4;
+    for (0..@as(usize, s.pages.rows) - 1 + second_rows) |_| try s.testWriteString("\n");
+    try testing.expectEqual(@as(usize, 2), s.pages.totalPages());
+    s.cursorAbsolute(0, 0);
+    const original_node = s.cursor.page_pin.node;
+    try testing.expect(original_node == s.pages.pages.first.?);
+
+    try s.setAttribute(.bold);
+    try s.startHyperlink("https://example.com/", "recycle");
+    try s.testWriteString("a");
+
+    try s.resize(.{ .cols = 430, .rows = 215 });
+
+    // The original page is live again, holding other rows. Its temporary
+    // references went with its old contents, so none may be released from
+    // it, and the cursor's page counts the cell and the cursor once each.
+    var recycled = false;
+    var it = s.pages.pages.first;
+    while (it) |node| : (it = node.next) {
+        if (node == original_node) recycled = true;
+    }
+    try testing.expect(recycled);
+    try testing.expect(s.cursor.page_pin.node != original_node);
+    const page = s.cursor.page_pin.node.page();
+    try testing.expectEqual(2, page.styles.refCount(page.memory, s.cursor.style_id));
+    try testing.expectEqual(2, page.hyperlink_set.refCount(page.memory, s.cursor.hyperlink_id));
+    var node_it = s.pages.pages.first;
+    while (node_it) |node| : (node_it = node.next) try node.page().verifyIntegrity(alloc);
+}
+
 test "Screen: resize more rows and cols with wrapping" {
     const testing = std.testing;
     const alloc = testing.allocator;
