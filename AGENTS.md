@@ -730,7 +730,9 @@ that govern each symbol you change, or that none does.
   `src/extra/pkg-config.zig`, and the two checks that no build file copies
   the environment into a step, `Contracts.21-BuildEnvironment.ps1` and
   `scripts/check-configure-environment.ps1`; which files `test-lib-vt` parses and
-  compiles), the ARM64 build's aarch64-only compile fixes (the handoff
+  compiles; the opt-in ConPTY host spike `src/conpty_host.zig`, which
+  test.yml's `Build ConPTY host spike` step builds, and the global state its
+  `serve` lacks), the ARM64 build's aarch64-only compile fixes (the handoff
   proxy's `sanitize_c` in `src/build/TerminalHandoffProxy.zig`, the
   `std_options` of highway's library root `pkg/highway/src/detect.zig`,
   the early `<stdint.h>` in `pkg/dcimgui/ext.cpp`), the
