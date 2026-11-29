@@ -5041,9 +5041,6 @@ fn maybeHandleBinding(
                 .insp_ev = insp_ev,
             }, pop_once_table);
 
-            // Setup the next set we'll look at only after all fallible work.
-            self.keyboard.sequence_set = set;
-
             // Start or continue our key sequence
             _ = self.rt_app.performAction(
                 .{ .surface = self },
