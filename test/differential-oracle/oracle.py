@@ -721,6 +721,11 @@ def shipped_profile(profile, identity):
         kitty_graphics=True,
         tmux_control_mode=True,
     )
+    # The app compiles the glyph protocol out (Config.terminalOptions(.ghostty),
+    # GLYPH-GATE-01). A profile without the option (before v1.4.0) keeps its
+    # assessment, so its own capture's recorded assessment stays current.
+    if "glyph_protocol" in expected_options:
+        expected_options["glyph_protocol"] = False
     expected = {
         "target": profile["target"].split("-")[0] + "-windows-msvc",
         "optimize": "ReleaseFast",
@@ -1785,6 +1790,19 @@ def controls(args):
         [d["option"] for d in non_shipped["shipped_profile"]["differences"]]
         == ["terminal_options.simd"]
     )
+    glyph = control_profile()
+    for value, expected in ((False, []), (True, ["terminal_options.glyph_protocol"])):
+        glyph["terminal_options"]["glyph_protocol"] = value
+        check(
+            [
+                d["option"]
+                for d in shipped_profile(glyph, {"terminal_source": "app"})[
+                    "differences"
+                ]
+            ]
+            == expected
+        )
+    checks.append("the shipped app profile expects the glyph protocol compiled out")
     for run in ("run-1", "run-2"):
         (roots[0].parent / run / "manifest.json").write_text(
             json.dumps(non_shipped), encoding="utf-8"
