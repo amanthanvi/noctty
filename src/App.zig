@@ -271,6 +271,15 @@ pub fn focusedSurface(self: *const App) ?*Surface {
     return surface;
 }
 
+test "a drained redraw is not logged, other messages are" {
+    // The 1B.1 merge dropped this arm without a trace (renderer.md's
+    // 2026-10-10 drainMailbox entry): Win32 sends one redraw per frame.
+    // Never dereferenced: only the message's tag is read.
+    const surface: *apprt.Surface = @ptrFromInt(0x10000);
+    try std.testing.expect(!logsMailboxMessage(.{ .redraw_surface = surface }));
+    try std.testing.expect(logsMailboxMessage(.{ .open_config = .os_open }));
+}
+
 test "automation-action safety rejects terminal input and crash actions" {
     try std.testing.expect(isSafeAutomationAction(.new_tab));
     try std.testing.expect(isSafeAutomationAction(.{ .launch_layout = "demo" }));
@@ -450,14 +459,21 @@ pub fn needsConfirmQuit(self: *const App) bool {
     return false;
 }
 
+/// Whether a debug build logs `message` as it drains it.
+fn logsMailboxMessage(message: Message) bool {
+    return switch (message) {
+        // these tend to be way too verbose for normal debugging (on Win32 a
+        // redraw arrives once per frame)
+        .redraw_surface => false,
+        else => true,
+    };
+}
+
 /// Drain the mailbox.
 fn drainMailbox(self: *App, rt_app: *apprt.App, mode: MailboxTickMode) !void {
     while (try self.modal_mailbox.next(self.alloc, &self.mailbox, mode)) |message| {
         if (comptime std.log.logEnabled(.debug, .app)) {
-            switch (message) {
-                // these tend to be way too verbose for normal debugging
-                else => log.debug("mailbox message={t}", .{message}),
-            }
+            if (logsMailboxMessage(message)) log.debug("mailbox message={t}", .{message});
         }
         const handled = switch (message) {
             .open_config => |v| self.performAction(
