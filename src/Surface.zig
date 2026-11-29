@@ -5688,17 +5688,12 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
 
     // Update the terminal state for synchronous queries, then notify the IO
     // thread so it can emit a mode 2033 report when enabled (termio gates
-    // the mode; it stays off by default).
+    // the mode, which cannot be set while 2033 is unavailable:
+    // `termio.StreamHandler.report_visibility_available`).
     self.renderer_state.mutex.lockUncancelable();
-    self.io.terminal.flags.visible = visible;
-    const report_visibility = self.io.terminal.modes.get(.report_visibility);
+    const report = termio.Termio.occlusionReport(&self.io.terminal, visible);
     self.renderer_state.mutex.unlock();
-    if (report_visibility) {
-        self.queueIo(.{ .visibility_report = .{
-            .visible = visible,
-            .force = false,
-        } }, .unlocked);
-    }
+    if (report) |message| self.queueIo(message, .unlocked);
 
     self.renderer_thread.send(.{
         .visible = visible,

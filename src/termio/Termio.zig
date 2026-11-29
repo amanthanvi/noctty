@@ -1500,17 +1500,50 @@ pub fn visibilityReport(
     self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
 
-    if (!force and !self.renderer_state.terminal.modes.get(.report_visibility)) {
-        return;
-    }
-
     var buf: [terminalpkg.device_status.max_visibility_report_encode_size]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buf);
+    const report = try visibilityReportBytes(
+        self.renderer_state.terminal,
+        visible,
+        force,
+        &buf,
+    ) orelse return;
+    try self.queueWrite(td, report, false);
+}
+
+/// What an occlusion change of the surface asks of the IO thread
+/// (`Surface.occlusionCallback`): records `visible` for synchronous queries,
+/// and returns the visibility report to queue, which an occlusion change
+/// sends only while mode 2033 is set. The caller holds the renderer state
+/// mutex. With `visibilityReportBytes` it is the seam from an occlusion
+/// change to the bytes the pty gets.
+pub fn occlusionReport(t: *terminalpkg.Terminal, visible: bool) ?termio.Message {
+    t.flags.visible = visible;
+    if (!t.modes.get(.report_visibility)) return null;
+    return .{ .visibility_report = .{
+        .visible = visible,
+        .force = false,
+    } };
+}
+
+/// The bytes of a visibility report, or null when none is due: an unforced
+/// report needs mode 2033 set, and while 2033 is unavailable
+/// (`StreamHandler.report_visibility_available`) no report is written. The
+/// caller holds the renderer state mutex.
+pub fn visibilityReportBytes(
+    t: *const terminalpkg.Terminal,
+    visible: bool,
+    force: bool,
+    buf: *[terminalpkg.device_status.max_visibility_report_encode_size]u8,
+) std.Io.Writer.Error!?[]const u8 {
+    if (!StreamHandler.report_visibility_available) return null;
+    if (!force and !t.modes.get(.report_visibility)) return null;
+
+    var writer: std.Io.Writer = .fixed(buf);
     try terminalpkg.device_status.encodeVisibilityReport(
         &writer,
         if (visible) .potentially_visible else .not_visible,
     );
-    try self.queueWrite(td, writer.buffered(), false);
+    return writer.buffered();
 }
 
 /// ThreadData is the data created and stored in the termio thread
