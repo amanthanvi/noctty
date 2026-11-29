@@ -78,64 +78,17 @@ pub fn run(alloc_gpa: Allocator) !u8 {
     var stderr_writer = stderr_file.writer(global.io(), &stderr_buffer);
     const stderr = &stderr_writer.interface;
 
-    // The cache is queried by a positional destination (`user@host` or a
-    // bare `host`). `args.parse` rejects non-`--` tokens, so we lift the
-    // positional out here and parse only the remaining flags. `--host=X`
-    // is accepted as a deprecated spelling of the positional (it was the
-    // original shipped flag name).
-    var query: ?[]const u8 = null;
-    var flags: std.ArrayList([]const u8) = .empty;
-    {
+    const query = query: {
         var iter = try args.argsIterator(alloc_gpa, global.args());
         defer iter.deinit();
-        while (iter.next()) |arg| {
-            const is_host_flag = std.mem.startsWith(u8, arg, "--host=");
-            if (is_host_flag) {
-                try stderr.print(
-                    "Warning: --host is deprecated; pass the destination " ++
-                        "directly, e.g. `noctty +ssh-cache {s}`.\n",
-                    .{arg["--host=".len..]},
-                );
-            }
-            const dest: ?[]const u8 = if (is_host_flag)
-                arg["--host=".len..]
-            else if (!std.mem.startsWith(u8, arg, "-"))
-                arg
-            else
-                null;
-
-            if (dest) |d| {
-                if (query != null) {
-                    try stderr.print(
-                        "Error: only one destination may be specified.\n",
-                        .{},
-                    );
-                    stderr.flush() catch {};
-                    return 2;
-                }
-                query = try alloc.dupe(u8, d);
-            } else {
-                try flags.append(alloc, try alloc.dupe(u8, arg));
-            }
-        }
-    }
-
-    {
-        var iter = args.sliceIterator(flags.items);
-        args.parse(Options, alloc_gpa, &opts, &iter) catch |err| switch (err) {
-            error.InvalidField => {
-                try stderr.print("Error: unknown flag.\n", .{});
-                stderr.flush() catch {};
-                return 2;
-            },
-            error.InvalidValue, error.ValueRequired => {
-                try stderr.print("Error: invalid flag value.\n", .{});
+        break :query parseArgs(alloc_gpa, alloc, &iter, &opts, stderr) catch |err| switch (err) {
+            error.Usage => {
                 stderr.flush() catch {};
                 return 2;
             },
             else => return err,
         };
-    }
+    };
 
     // Setup our disk cache to the standard location
     const cache_path = defaultCachePath(alloc) catch |err| {
@@ -160,6 +113,74 @@ pub fn run(alloc_gpa: Allocator) !u8 {
     stdout.flush() catch {};
     stderr.flush() catch {};
     return result;
+}
+
+/// Read the command line from `iter` (the action already skipped): its
+/// flags go into `opts`, and a positional destination is returned as the
+/// query. A command line that is wrong has its error written to `stderr`
+/// and gives `error.Usage`, which exits 2.
+///
+/// The fork's shell wrappers call `+ssh-cache <target>` and
+/// `+ssh-cache --add=<target>` (README.md in src/shell-integration); this is
+/// the seam their tests drive those forms through.
+fn parseArgs(
+    alloc_gpa: Allocator,
+    alloc: Allocator,
+    iter: anytype,
+    opts: *Options,
+    stderr: *std.Io.Writer,
+) !?[]const u8 {
+    // The cache is queried by a positional destination (`user@host` or a
+    // bare `host`). `args.parse` rejects non-`--` tokens, so we lift the
+    // positional out here and parse only the remaining flags. `--host=X`
+    // is accepted as a deprecated spelling of the positional (it was the
+    // original shipped flag name).
+    var query: ?[]const u8 = null;
+    var flags: std.ArrayList([]const u8) = .empty;
+    while (iter.next()) |arg| {
+        const is_host_flag = std.mem.startsWith(u8, arg, "--host=");
+        if (is_host_flag) {
+            try stderr.print(
+                "Warning: --host is deprecated; pass the destination " ++
+                    "directly, e.g. `noctty +ssh-cache {s}`.\n",
+                .{arg["--host=".len..]},
+            );
+        }
+        const dest: ?[]const u8 = if (is_host_flag)
+            arg["--host=".len..]
+        else if (!std.mem.startsWith(u8, arg, "-"))
+            arg
+        else
+            null;
+
+        if (dest) |d| {
+            if (query != null) {
+                try stderr.print(
+                    "Error: only one destination may be specified.\n",
+                    .{},
+                );
+                return error.Usage;
+            }
+            query = try alloc.dupe(u8, d);
+        } else {
+            try flags.append(alloc, try alloc.dupe(u8, arg));
+        }
+    }
+
+    var flag_iter = args.sliceIterator(flags.items);
+    args.parse(Options, alloc_gpa, opts, &flag_iter) catch |err| switch (err) {
+        error.InvalidField => {
+            try stderr.print("Error: unknown flag.\n", .{});
+            return error.Usage;
+        },
+        error.InvalidValue, error.ValueRequired => {
+            try stderr.print("Error: invalid flag value.\n", .{});
+            return error.Usage;
+        },
+        else => return err,
+    };
+
+    return query;
 }
 
 pub fn runInner(
@@ -697,4 +718,87 @@ test "a cache file from before versioned entries reads as unversioned entries" {
     try testing.expectEqual(@as(u8, 0), try runInner(alloc, .{ .add = "user@example.com" }, null, cache, &stdout.writer, &stderr.writer));
     try testing.expect(try cache.contains(alloc, "user@example.com", terminfopkg.version));
     try testing.expect(!try cache.contains(alloc, "example.org", terminfopkg.version));
+}
+
+/// Run `+ssh-cache` on `cache` as a shell wrapper calls it: `line` is the
+/// command line after the program name, the action included.
+fn runCommandLine(
+    alloc: Allocator,
+    line: []const u8,
+    cache: DiskCache,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    const general = try std.process.Args.IteratorGeneral(.{}).init(arena_alloc, line);
+    var iter: args.ArgsIterator(@TypeOf(general)) = .{ .iterator = general };
+    defer iter.deinit();
+
+    var opts: Options = .{};
+    defer opts.deinit();
+    const query = parseArgs(arena_alloc, arena_alloc, &iter, &opts, stderr) catch |err| switch (err) {
+        error.Usage => return 2,
+        else => return err,
+    };
+    return runInner(alloc, opts, query, cache, stdout, stderr);
+}
+
+test "+ssh-cache answers the shell wrappers' call forms" {
+    // The bash, zsh, fish, nushell and elvish wrappers run
+    // `noctty +ssh-cache <target>` and take exit 0 as cached, and after an
+    // install `noctty +ssh-cache --add=<target>`; PowerShell runs the first
+    // and reads $LASTEXITCODE. A target is `user@hostname` from `ssh -G`, or
+    // the bare hostname when it names no user (bash, PowerShell), and never
+    // carries a port.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const cache_path = try std.fs.path.join(alloc, &.{ tmp_path, "ssh_cache" });
+    defer alloc.free(cache_path);
+    const cache: DiskCache = .{ .path = cache_path };
+
+    var stdout: std.Io.Writer.Allocating = .init(alloc);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(alloc);
+    defer stderr.deinit();
+
+    const targets = [_][]const u8{ "user@example.com", "example.org", "user@2001:db8::1" };
+    for (targets) |target| {
+        const query = try alloc.print("+ssh-cache {s}", .{target});
+        defer alloc.free(query);
+        const add = try alloc.print("+ssh-cache --add={s}", .{target});
+        defer alloc.free(add);
+
+        // A miss exits 1 and prints nothing.
+        stdout.clearRetainingCapacity();
+        stderr.clearRetainingCapacity();
+        try testing.expectEqual(@as(u8, 1), try runCommandLine(alloc, query, cache, &stdout.writer, &stderr.writer));
+        try testing.expectEqualStrings("", stdout.written());
+        try testing.expectEqualStrings("", stderr.written());
+
+        // The add exits 0 and prints nothing.
+        try testing.expectEqual(@as(u8, 0), try runCommandLine(alloc, add, cache, &stdout.writer, &stderr.writer));
+        try testing.expectEqualStrings("", stdout.written());
+        try testing.expectEqualStrings("", stderr.written());
+
+        // A hit exits 0 and prints one line, the saved destination first.
+        try testing.expectEqual(@as(u8, 0), try runCommandLine(alloc, query, cache, &stdout.writer, &stderr.writer));
+        try testing.expect(std.mem.startsWith(u8, stdout.written(), target));
+        try testing.expectEqual(@as(u8, ' '), stdout.written()[target.len]);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, stdout.written(), "\n"));
+        try testing.expectEqualStrings("", stderr.written());
+    }
+
+    // Another user on a cached host is a miss.
+    stdout.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 1), try runCommandLine(alloc, "+ssh-cache root@example.com", cache, &stdout.writer, &stderr.writer));
+    try testing.expectEqualStrings("", stdout.written());
 }

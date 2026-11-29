@@ -271,6 +271,14 @@ test "ssh CLI refuses Windows before parsing arguments" {
     );
 }
 
+test "+ssh's session code is compiled on Windows too" {
+    // runWithStderr refuses +ssh on Windows before it reaches runInner, so
+    // nothing else on this target references runInner, and the compiler
+    // would not check its body or the functions only it calls
+    // (resolveDestination, installRemoteTerminfo, childExec).
+    _ = &runInner;
+}
+
 fn runInner(
     gpa: Allocator,
     opts: *const Options,
