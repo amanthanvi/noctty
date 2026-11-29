@@ -972,11 +972,6 @@ pub fn resize(
         self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
 
-        // Resizing the pty can immediately wake the shell with SIGWINCH.
-        // Hold the same lock used by processOutput before notifying it, so
-        // its redraw cannot be parsed against the old terminal dimensions.
-        try self.backend.resize(grid_size, size.terminal());
-
         // Resizing the pty can make the shell, or the pseudo console's host,
         // redraw at once. Hold the same lock used by processOutput before
         // notifying it, so that redraw cannot be parsed against the old
