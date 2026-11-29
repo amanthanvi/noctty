@@ -588,9 +588,9 @@ pub fn saveState(path: []const u8, state: *const State) !void {
         try writer.flush();
         try file.sync(updateIo());
     }
-    // Dir.rename selects Windows' POSIX rename semantics at our 1809 floor.
-    // On Zig 0.15 std.fs.renameAbsolute always used MoveFileExW, even at that
-    // floor; on 0.17 both take the same path.
+    // Dir.rename selects Windows' POSIX rename semantics at our 1809 floor
+    // (0.17's `std.Io.Threaded` tries `FileRenameInformationEx` with
+    // POSIX_SEMANTICS first).
     try std.Io.Dir.cwd().rename(temp_path, std.Io.Dir.cwd(), path, updateIo());
 }
 

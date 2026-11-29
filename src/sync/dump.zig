@@ -62,8 +62,8 @@
 //!
 //! Opening runs on whichever thread records first, possibly the pty reader,
 //! so its path, name and header buffers are static, behind one lock, and no
-//! `std.fs` path conversion runs (each costs several hundred KiB of stack in
-//! Zig 0.15.2: conpty.md, 2026-10-31 SURFACE-STACK).
+//! std path conversion runs (each costs several hundred KiB of stack, more
+//! in Debug: conpty.md, 2026-11-26 ZIG017-STACK-01).
 
 const std = @import("std");
 const win32_sys = @import("../apprt/win32/sys.zig");

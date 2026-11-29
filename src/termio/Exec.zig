@@ -304,9 +304,8 @@ pub fn threadEnter(
     // Create our pipe that we'll use to kill our read thread.
     // pipe[0] is the read end, pipe[1] is the write end.
     const pipe = try internal_os.pipe();
-    // Win32 handles: 0.15.2's posix.close was CloseHandle; 0.17's
-    // posix.system.close is the C runtime's, which takes no HANDLE
-    // (conpty-io-boundary 4.3).
+    // Win32 handles, closed with CloseHandle: 0.17's posix.system.close is
+    // the C runtime's, which takes no HANDLE (conpty-io-boundary 4.3).
     errdefer _ = windows.exp.kernel32.CloseHandle(pipe[0]);
     errdefer _ = windows.exp.kernel32.CloseHandle(pipe[1]);
 
