@@ -113,8 +113,11 @@ pub fn add(
     // Lock
     // Causes a compile failure in the Zig std library on Windows, see:
     // https://github.com/ziglang/zig/issues/18430
-    if (comptime builtin.os.tag != .windows) _ = file.tryLock(global.io(), .exclusive) catch return error.CacheLocked;
-    defer if (comptime builtin.os.tag != .windows) file.unlock(global.io());
+    if (comptime builtin.target.os.tag != .windows) _ = file.tryLock(
+        global.io(),
+        .exclusive,
+    ) catch return error.CacheLocked;
+    defer if (comptime builtin.target.os.tag != .windows) file.unlock(global.io());
 
     var entries = try readEntries(alloc, file);
     defer deinitEntries(alloc, &entries);
@@ -196,8 +199,11 @@ pub fn remove(
     // Lock
     // Causes a compile failure in the Zig std library on Windows, see:
     // https://github.com/ziglang/zig/issues/18430
-    if (comptime builtin.os.tag != .windows) _ = file.tryLock(global.io(), .exclusive) catch return error.CacheLocked;
-    defer if (comptime builtin.os.tag != .windows) file.unlock(global.io());
+    if (comptime builtin.target.os.tag != .windows) _ = file.tryLock(
+        global.io(),
+        .exclusive,
+    ) catch return error.CacheLocked;
+    defer if (comptime builtin.target.os.tag != .windows) file.unlock(global.io());
 
     // Read existing entries
     var entries = try readEntries(alloc, file);
@@ -246,8 +252,11 @@ pub fn prune(
     // Lock
     // Causes a compile failure in the Zig std library on Windows, see:
     // https://github.com/ziglang/zig/issues/18430
-    if (comptime builtin.os.tag != .windows) _ = file.tryLock(global.io(), .exclusive) catch return error.CacheLocked;
-    defer if (comptime builtin.os.tag != .windows) file.unlock(global.io());
+    if (comptime builtin.target.os.tag != .windows) _ = file.tryLock(
+        global.io(),
+        .exclusive,
+    ) catch return error.CacheLocked;
+    defer if (comptime builtin.target.os.tag != .windows) file.unlock(global.io());
 
     // Read existing entries
     var entries = try readEntries(alloc, file);
@@ -308,7 +317,7 @@ pub fn contains(
 
 fn fixupPermissions(file: std.Io.File) !void {
     // Windows does not support chmod
-    if (comptime builtin.os.tag == .windows) return;
+    if (comptime builtin.target.os.tag == .windows) return;
 
     // Ensure file has correct permissions (readable/writable by
     // owner only)
