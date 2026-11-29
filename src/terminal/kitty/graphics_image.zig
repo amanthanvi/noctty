@@ -2255,7 +2255,6 @@ test "image load: png rejects oversized Wuffs image before allocation" {
     if (sys.decode_png == null) return error.SkipZigTest;
 
     const testing = std.testing;
-    const alloc = testing.allocator;
 
     // Turn the small test PNG into a 32768x32767 image. Its decoded RGBA
     // size is just under Wuffs' 4 GiB package limit but over Kitty's 400 MiB
@@ -2264,6 +2263,11 @@ test "image load: png rejects oversized Wuffs image before allocation" {
     std.mem.writeInt(u32, data[16..20], 32768, .big);
     std.mem.writeInt(u32, data[20..24], 32767, .big);
     std.mem.writeInt(u32, data[29..33], std.hash.Crc32.hash(data[12..29]), .big);
+
+    // Refuse, and record, any request over the limit that gets past the
+    // decoder's own limit to the test's allocator.
+    var outer: LimitedAllocator = .init(testing.allocator, max_size);
+    const alloc = outer.allocator();
 
     const cmd: command.Command = .{
         .control = .{ .transmit = .{
@@ -2276,6 +2280,7 @@ test "image load: png rejects oversized Wuffs image before allocation" {
     defer loading.deinit(alloc);
 
     try testing.expectError(error.InvalidData, loading.complete(alloc));
+    try testing.expect(!outer.limit_exceeded);
 }
 
 test "limits: direct medium always allowed" {

@@ -1795,6 +1795,7 @@ test "kittygfx retransmit same id removes existing placements" {
     }
     try testing.expectEqual(@as(usize, 0), storage.placements.count());
     try testing.expectEqual(tracked, t.screens.active.pages.countTrackedPins());
+    try testing.expect(storage.imageById(1) != null);
 
     // a=T creates one new placement after deleting the previous image and
     // placements, so repeated redraws remain bounded at one placement.
@@ -1960,7 +1961,10 @@ test "kittygfx placement bounds cursor movement for untrusted dimensions" {
     try testing.expectEqual(@as(usize, 1), t.screens.active.kitty_images.placements.count());
     // Reaching the bottom takes four rows, then scrolling is capped to one
     // screen (five rows), matching Kitty's bounded screen-scroll behavior.
+    // The image reaches the right edge, so the cursor wraps to the first
+    // column.
     try testing.expectEqual(@as(usize, 10), t.screens.active.pages.scrollbar().total);
+    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
 }
 
 test "kittygfx placement moves cursor past a tall image" {
@@ -2031,6 +2035,7 @@ test "kittygfx placement moves cursor past a tall image" {
         second_pin.*,
     ).?.screen.y;
     try testing.expectEqual(first_y + 8, second_y);
+    try testing.expectEqual(@as(usize, 0), second_pin.x);
 }
 
 test "kittygfx unknown format responds with EINVAL" {

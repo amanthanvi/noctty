@@ -4651,6 +4651,7 @@ test "storage: scroll without margins moves placement into scrollback" {
     ) == null);
     const pt = t.screens.active.pages.pointFromPin(.screen, p.location.pin.*).?;
     try testing.expectEqual(point.Coordinate{ .x = 0, .y = 0 }, pt.coord());
+    try testing.expectEqual(@as(u32, 0), p.source_height);
 }
 
 test "storage: scroll margins large scroll deletes inside placement" {
