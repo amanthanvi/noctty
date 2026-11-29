@@ -145,6 +145,11 @@ const InternalOptions = struct {
     default_subdir: []const u8,
 };
 
+fn nonEmpty(value: ?[]const u8) ?[]const u8 {
+    const v = value orelse return null;
+    return if (v.len == 0) null else v;
+}
+
 /// Unified helper to get XDG directories that follow a common pattern.
 fn dir(
     io: std.Io,
@@ -168,9 +173,11 @@ fn dir(
     }
 
     // First check the env var. On Windows we treat `LOCALAPPDATA` as a
-    // fallback for `XDG_CONFIG_HOME`
+    // fallback for `XDG_CONFIG_HOME`, and an empty XDG value as an unset
+    // one, so a process given an empty XDG value still follows a redirected
+    // LOCALAPPDATA rather than the profile's known folder below.
     const env = switch (builtin.target.os.tag) {
-        .windows => environ_map.get(internal_opts.env) orelse environ_map.get(internal_opts.windows_env) orelse "",
+        .windows => nonEmpty(environ_map.get(internal_opts.env)) orelse environ_map.get(internal_opts.windows_env) orelse "",
         else => environ_map.get(internal_opts.env) orelse "",
     };
 
@@ -392,6 +399,38 @@ test "fallback when xdg env empty" {
         defer alloc.free(actual);
 
         try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "an empty XDG value on Windows follows LOCALAPPDATA" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const DirCase = struct {
+        name: [:0]const u8,
+        func: fn (std.Io, Allocator, *const std.process.Environ.Map, Options) anyerror![]u8,
+    };
+    const cases = [_]DirCase{
+        .{ .name = "XDG_CONFIG_HOME", .func = config },
+        .{ .name = "XDG_CACHE_HOME", .func = cache },
+        .{ .name = "XDG_STATE_HOME", .func = state },
+    };
+
+    // A scratch run redirects LOCALAPPDATA (AGENTS.md "Running noctty"); an
+    // empty XDG value must not send it to the real profile's known folder.
+    // Only the path is computed: nothing is opened.
+    const scratch = "C:\\noctty-xdg-test\\localappdata";
+    inline for (cases) |case| {
+        var environ_map = try std.testing.environ.createMap(alloc);
+        defer environ_map.deinit();
+        try environ_map.put("LOCALAPPDATA", scratch);
+        try environ_map.put(case.name, "");
+
+        const actual = try case.func(io, alloc, &environ_map, .{ .subdir = "noctty" });
+        defer alloc.free(actual);
+        try std.testing.expectEqualStrings(scratch ++ "\\noctty", actual);
     }
 }
 
