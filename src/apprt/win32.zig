@@ -4275,7 +4275,7 @@ comptime {
         .{ terminal.formatter.TerminalFormatter.Extra, &want_terminal },
         .{ terminal.formatter.ScreenFormatter.Extra, &want_screen },
     }) |pair| {
-        const names = @typeInfo(pair[0]).@"struct".field_names;
+        const names = std.meta.fieldNames(pair[0]);
         if (names.len != pair[1].len) @compileError("the undo snapshot does not place every formatter extra");
         for (names, pair[1]) |name, want| {
             if (!std.mem.eql(u8, name, want)) @compileError("the undo snapshot does not place formatter extra " ++ name);
