@@ -331,7 +331,12 @@ that govern each symbol you change, or that none does.
   `kitty/graphics_exec.zig`, the file reads of `kitty/graphics_image.zig`
   `readFile`, and tmux control mode in `tmux/`: `control.Parser`,
   `Layout.max_depth`, the `Viewer`), `os/file.zig` `allocTmpDir` and
-  `os/TempDir.zig`, OSC 7 and OSC 9;9 cwd reports
+  `os/TempDir.zig`, termio's default-off gates (the Kitty animation
+  refusal and its chunked `a=f` latch: `KittyAnimationRefusal`,
+  `kitty_animation_available`; mode 2033 and `CSI ? 998 n`:
+  `report_visibility_available`, with the occlusion seam
+  `Termio.occlusionReport` and `visibilityReportBytes`), OSC 7 and OSC 9;9
+  cwd reports
   (`termio/stream_handler.zig`, `os.hostname.isLocal`, `os/local_path.zig`
   `pwd`, and the stored-pwd spellings in `os/path.zig`), `src/Surface.zig`
   locking around links (the left release: `linkAtLocked`, `processLinks`,
