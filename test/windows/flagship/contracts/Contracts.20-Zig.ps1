@@ -36,7 +36,7 @@ function Get-UnreviewedRendererLocks {
 
     $genericCode = Get-RendererLockCode $GenericText
     $scopes = [ordered]@{
-        'Thread.zig Frame' = Get-RendererLockScope (Get-RendererLockCode $ThreadText) '(?m)^[ \t]*const Frame\s*=\s*struct\s*\{' 'Thread.zig Frame'
+        'Thread.zig Frame' = Get-RendererLockScope (Get-RendererLockCode $ThreadText) '(?m)^[ \t]*(?:pub\s+)?const Frame\s*=\s*struct\s*\{' 'Thread.zig Frame'
         'Pacer.zig' = Get-RendererLockCode $PacerText
         'generic.zig updateFrame' = Get-RendererLockScope $genericCode '(?m)^[ \t]*pub fn updateFrame\s*\([^{}]*\)\s*[^{}]*\{' 'generic.zig updateFrame'
     }
