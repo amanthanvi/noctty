@@ -732,7 +732,7 @@ comptime {
             if (matches != 1) @compileError("Owned Settings descriptor needs exactly one adapter");
         }
     }
-    for (comptime std.meta.fieldNames(@TypeOf(field_adapters))) |adapter_name| {
+    for (std.meta.fieldNames(@TypeOf(field_adapters))) |adapter_name| {
         var matches: usize = 0;
         for (field_model.form_fields) |row| {
             if (std.mem.eql(u8, adapter_name, row.native.binding)) matches += 1;
