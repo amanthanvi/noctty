@@ -3363,11 +3363,7 @@ fn trimTrailingBlankRows(
             return trimmed;
         }
 
-        // No text, we can trim this row. The row can still carry
-        // metadata (e.g. a blank prompt continuation line) and
-        // background-colored cells. The retired storage is re-exposed by
-        // the grow() fast path without any clearing, so it must be left
-        // in the default state.
+        // No text, we can trim this row.
         if (row_pin.node.rows() > 1 and invalidated_node != row_pin.node) {
             // Shrinking a retained page changes its valid row-coordinate range.
             self.invalidateNodeLayout(row_pin.node);
