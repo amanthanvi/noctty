@@ -2595,6 +2595,22 @@ test "wuffs zlib: output is capped at the limit" {
     );
 }
 
+test "image load: zlib data with bytes after the stream is refused" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Upstream's decoder (4b86e3594) refuses a stream that does not end the
+    // payload, and a static image loads as upstream's does.
+    const trailing = try std.mem.concat(alloc, u8, &.{ fixed_huffman_frame, "\x00" });
+    defer alloc.free(trailing);
+    try testing.expectError(error.WuffsError, wuffs.zlib.decompress(alloc, trailing, 160 * 120 * 4, null));
+    try testing.expectError(error.DecompressionFailed, loadZlibRgba(alloc, trailing, 160, 120, 4096));
+
+    // The same stream without the extra byte loads.
+    var image = try loadZlibRgba(alloc, fixed_huffman_frame, 160, 120, 4096);
+    image.deinit(alloc);
+}
+
 test "wuffs zlib: a size hint cannot reserve more than the input can produce" {
     const testing = std.testing;
 

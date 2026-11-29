@@ -115,7 +115,15 @@ fn decompressWithInitialCapacity(
         );
         list.items.len = dest_buffer.meta.wi;
 
-        if (c.wuffs_base__status__is_ok(&status)) break;
+        if (c.wuffs_base__status__is_ok(&status)) {
+            // The stream must be the whole input, as upstream's decoder
+            // requires: bytes after its Adler-32 trailer are refused.
+            if (source_buffer.meta.ri != data.len) {
+                log.warn("decode err=bytes after the zlib stream len={d}", .{data.len - source_buffer.meta.ri});
+                return error.WuffsError;
+            }
+            break;
+        }
         if (!c.wuffs_base__status__is_suspension(&status)) {
             try check(&status);
             unreachable;
