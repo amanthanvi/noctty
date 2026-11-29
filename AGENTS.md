@@ -737,7 +737,9 @@ that govern each symbol you change, or that none does.
   Zig global cache a build uses (`ZIG_GLOBAL_CACHE_DIR`, which
   `scripts/dev-windows.cmd` keeps when set and otherwise sets to
   `%LOCALAPPDATA%\zig`), the Windows target floor (`src/build/Config.zig`,
-  `-Dtarget` `win10`/`win10_rs5`, and the std APIs it gates), packaging
+  `-Dtarget` `win10`/`win10_rs5`, and the std APIs it gates), the
+  terminal features each artifact builds (`Config.terminalOptions`: the
+  app's `glyph_protocol = false`, libghostty-vt's `-Dvt-features`), packaging
   (`scripts/package-windows.ps1`, `dist/windows/noctty.iss`, what Setup's
   `CloseApplications` closes, and what it installs and deletes; the
   runtime staging contract and its controls,
