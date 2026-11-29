@@ -32,12 +32,15 @@ pub const Options = struct {
 /// manages the cache of successful installations to avoid redundant uploads.
 ///
 /// The cache stores destinations (a hostname or user@hostname) along with
-/// timestamps.
+/// timestamps. A destination on a port other than 22 carries it as a
+/// `:port` suffix (`user@hostname:2222`, or `user@[2001:db8::1]:2222` for an
+/// IPv6 address), since each port can be a different machine.
 ///
 /// A positional destination queries the cache: `user@hostname` shows that
 /// exact entry, while a bare `hostname` shows every cached entry for that
-/// host regardless of user. With no destination and no action, the entire
-/// cache is listed. A query that matches nothing exits 1.
+/// host regardless of user and port, and a bare `hostname:port` every entry
+/// for that port. With no destination and no action, the entire cache is
+/// listed. A query that matches nothing exits 1.
 ///
 /// At most one action (`--clear`, `--add`, `--remove`, or `--prune`) may be
 /// specified, and not together with a positional destination; combining them
@@ -48,13 +51,15 @@ pub const Options = struct {
 /// `--prune=6h`, `--prune=1y`.
 ///
 /// Examples:
-///   noctty +ssh-cache                           # List all cached destinations
-///   noctty +ssh-cache user@example.com          # Show that destination
-///   noctty +ssh-cache example.com               # Show all users on that host
-///   noctty +ssh-cache --add=user@example.com    # Manually add a destination
-///   noctty +ssh-cache --remove=user@example.com # Remove a destination
-///   noctty +ssh-cache --prune=30d               # Remove entries older than 30 days
-///   noctty +ssh-cache --clear                   # Clear entire cache
+///
+///     noctty +ssh-cache                           # List all cached destinations
+///     noctty +ssh-cache user@example.com          # Show that destination
+///     noctty +ssh-cache example.com               # Show all users on that host
+///     noctty +ssh-cache user@example.com:2222     # Show that destination on port 2222
+///     noctty +ssh-cache --add=user@example.com    # Manually add a destination
+///     noctty +ssh-cache --remove=user@example.com # Remove a destination
+///     noctty +ssh-cache --prune=30d               # Remove entries older than 30 days
+///     noctty +ssh-cache --clear                   # Clear entire cache
 pub fn run(alloc_gpa: Allocator) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc_gpa);
     defer arena.deinit();
@@ -202,7 +207,7 @@ pub fn runInner(
         ) catch |err| switch (err) {
             error.InvalidCacheKey => {
                 try stderr.print(
-                    "Error: invalid destination '{s}' (expected hostname or user@hostname)\n",
+                    "Error: invalid destination '{s}' (expected [user@]hostname[:port])\n",
                     .{dest},
                 );
                 return 2;
@@ -222,7 +227,7 @@ pub fn runInner(
         const removed = cache.remove(alloc, dest) catch |err| switch (err) {
             error.InvalidCacheKey => {
                 try stderr.print(
-                    "Error: invalid destination '{s}' (expected hostname or user@hostname)\n",
+                    "Error: invalid destination '{s}' (expected [user@]hostname[:port])\n",
                     .{dest},
                 );
                 return 2;
@@ -277,7 +282,7 @@ pub fn runInner(
     if (query) |q| {
         if (!DiskCache.isValidCacheKey(q)) {
             try stderr.print(
-                "Error: invalid destination '{s}' (expected hostname or user@hostname)\n",
+                "Error: invalid destination '{s}' (expected [user@]hostname[:port])\n",
                 .{q},
             );
             return 2;
@@ -366,17 +371,25 @@ fn listEntries(
 }
 
 /// Whether a cache `key` matches a positional `query`. A `user@host` query
-/// (containing `@`) matches one exact key; a bare `host` query matches every
-/// key on that host regardless of user, comparing against the key's host
-/// component (everything after its first `@`, or the whole key if userless).
+/// (containing `@`) matches one exact destination; a bare `host` query
+/// matches every key on that host regardless of user and port, and a bare
+/// `host:port` query every key on that host and port regardless of user.
+/// A missing port is the same as port 22.
 fn matchesQuery(key: []const u8, query: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, query, '@') != null) {
-        return std.mem.eql(u8, key, query);
+    const key_at = std.mem.indexOfScalar(u8, key, '@');
+    const query_at = std.mem.indexOfScalar(u8, query, '@');
+    if (query_at) |i| {
+        const key_user = if (key_at) |j| key[0..j] else return false;
+        if (!std.mem.eql(u8, key_user, query[0..i])) return false;
     }
 
-    const at = std.mem.indexOfScalar(u8, key, '@');
-    const host = if (at) |i| key[i + 1 ..] else key;
-    return std.mem.eql(u8, host, query);
+    const key_hp = DiskCache.splitHostPort(if (key_at) |i| key[i + 1 ..] else key);
+    const query_hp = DiskCache.splitHostPort(if (query_at) |i| query[i + 1 ..] else query);
+    if (!std.mem.eql(u8, key_hp.host, query_hp.host)) return false;
+
+    // Only a bare host query matches every port.
+    if (query_at == null and query_hp.port == null) return true;
+    return std.mem.eql(u8, key_hp.port orelse "22", query_hp.port orelse "22");
 }
 
 test matchesQuery {
@@ -392,6 +405,30 @@ test matchesQuery {
     try testing.expect(matchesQuery("root@example.com", "example.com"));
     try testing.expect(matchesQuery("example.com", "example.com"));
     try testing.expect(!matchesQuery("user@other.com", "example.com"));
+
+    // Bare host: every port on that host too.
+    try testing.expect(matchesQuery("user@example.com:2222", "example.com"));
+    try testing.expect(matchesQuery("user@[::1]:2222", "::1"));
+    try testing.expect(matchesQuery("user@::1", "::1"));
+
+    // Bare host:port: that port only, any user.
+    try testing.expect(matchesQuery("user@example.com:2222", "example.com:2222"));
+    try testing.expect(matchesQuery("root@example.com:2222", "example.com:2222"));
+    try testing.expect(!matchesQuery("user@example.com", "example.com:2222"));
+    try testing.expect(!matchesQuery("user@example.com:2223", "example.com:2222"));
+    try testing.expect(matchesQuery("user@[::1]:2222", "[::1]:2222"));
+
+    // Exact user@host:port.
+    try testing.expect(matchesQuery("user@example.com:2222", "user@example.com:2222"));
+    try testing.expect(!matchesQuery("user@example.com", "user@example.com:2222"));
+    try testing.expect(!matchesQuery("user@example.com:2222", "user@example.com"));
+
+    // A missing port is port 22.
+    try testing.expect(matchesQuery("user@example.com", "example.com:22"));
+    try testing.expect(matchesQuery("user@example.com", "user@example.com:22"));
+    try testing.expect(matchesQuery("user@example.com:22", "user@example.com"));
+    try testing.expect(matchesQuery("user@[::1]:22", "user@::1"));
+    try testing.expect(!matchesQuery("user@example.com:2222", "example.com:22"));
 }
 
 /// Format a Unix timestamp as an ISO-8601 UTC string
