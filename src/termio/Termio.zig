@@ -1889,3 +1889,82 @@ test "issue149 config change writes exactly one color scheme report" {
     try issue149QueuedWrites(&td, &written);
     try testing.expectEqualStrings("\x1B[?997;2n\x1B[?997;1n", written.items);
 }
+
+test "Termio.resize resizes the pty once, and the terminal when the pty refuses" {
+    // The 1B.1 merge took upstream's pty resize as a clean hunk beside the
+    // fork's port of it, so each resize resized the pty twice, the first time
+    // with a `try` that returned a refusal before the grid moved (conpty.md,
+    // 2026-10-30). Both resizes go into one summary, so a failure shows each.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // `resize` runs on the IO thread.
+    const role = thread_role.fixture(.termio);
+    defer role.exit();
+
+    const Probe = struct {
+        var calls: usize = 0;
+        var refuse = false;
+        fn resize() error{ResizeRefused}!void {
+            calls += 1;
+            if (refuse) return error.ResizeRefused;
+        }
+    };
+    termio.Exec.test_resize_hook = &Probe.resize;
+    defer termio.Exec.test_resize_hook = null;
+
+    // Only what `resize` reaches is set up. Mode 2048 is off, so the thread
+    // data is never read.
+    var io: Termio = undefined;
+    io.alloc = alloc;
+    io.backend = .{ .exec = undefined };
+    io.terminal = try terminalpkg.Terminal.init(std.testing.io, alloc, .{ .cols = 80, .rows = 24 });
+    defer io.terminal.deinit(alloc);
+
+    var renderer_mutex: renderer.StateMutex = .{};
+    var renderer_state: renderer.State = undefined;
+    renderer_state.mutex = &renderer_mutex;
+    renderer_state.terminal = &io.terminal;
+    renderer_state.wake_sources = .init(0);
+    io.renderer_state = &renderer_state;
+
+    // No renderer runs, so its wakeup only latches.
+    var wakeup = try xev.Async.init();
+    defer wakeup.deinit();
+    io.renderer_wakeup = &wakeup;
+    const mailbox = try renderer.Thread.Mailbox.create(alloc);
+    defer mailbox.destroy(alloc);
+    io.renderer_mailbox = mailbox;
+
+    var td: ThreadData = undefined;
+    var summary: std.ArrayList(u8) = .empty;
+    defer summary.deinit(alloc);
+    const Step = struct { refuse: bool, cols: u32, rows: u32 };
+    for ([_]Step{
+        .{ .refuse = false, .cols = 100, .rows = 30 },
+        .{ .refuse = true, .cols = 120, .rows = 40 },
+    }) |step| {
+        Probe.calls = 0;
+        Probe.refuse = step.refuse;
+        const result = io.resize(&td, .{
+            .screen = .{ .width = step.cols * 10, .height = step.rows * 20 },
+            .cell = .{ .width = 10, .height = 20 },
+            .padding = .{},
+        });
+        var messages: usize = 0;
+        while (mailbox.pop(testing.io)) |_| messages += 1;
+        try summary.print(alloc, "{s}: pty resizes {d}, {s}, grid {d}x{d}, renderer messages {d}; ", .{
+            if (step.refuse) "refused" else "accepted",
+            Probe.calls,
+            if (result) |_| "ok" else |err| @errorName(err),
+            io.terminal.cols,
+            io.terminal.rows,
+            messages,
+        });
+    }
+    try testing.expectEqualStrings(
+        "accepted: pty resizes 1, ok, grid 100x30, renderer messages 1; " ++
+            "refused: pty resizes 1, ok, grid 120x40, renderer messages 1; ",
+        summary.items,
+    );
+}

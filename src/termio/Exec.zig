@@ -505,11 +505,22 @@ pub fn focusGained(
     }
 }
 
+/// A test's stand-in for the pty resize. Set, `resize` calls it in place of
+/// the subprocess's before reading any field, so a partial Termio with
+/// `.backend = .{ .exec = undefined }` can count its pty resizes. Only
+/// "Termio.resize resizes the pty once, and the terminal when the pty
+/// refuses" in Termio.zig sets it; other builds have no hook.
+pub var test_resize_hook: if (builtin.is_test) ?*const fn () error{ResizeRefused}!void else void =
+    if (builtin.is_test) null else {};
+
 pub fn resize(
     self: *Exec,
     grid_size: renderer.GridSize,
     screen_size: renderer.ScreenSize,
 ) !void {
+    if (comptime builtin.is_test) {
+        if (test_resize_hook) |hook| return hook();
+    }
     return try self.subprocess.resize(grid_size, screen_size);
 }
 
