@@ -4,7 +4,7 @@
   callPackage,
   git,
   pkg-config,
-  zig_0_15,
+  zig_0_17,
   revision ? "dirty",
   optimize ? "Debug",
   simd ? true,
@@ -39,7 +39,7 @@ stdenv.mkDerivation (finalAttrs: {
   nativeBuildInputs = [
     git
     pkg-config
-    zig_0_15
+    zig_0_17
   ];
 
   buildInputs = [];
@@ -75,11 +75,13 @@ stdenv.mkDerivation (finalAttrs: {
   postFixup = ''
     substituteInPlace "$dev/share/pkgconfig/libghostty-vt.pc" \
       --replace "$out" "$dev"
+    substituteInPlace "$dev/share/pkgconfig/libghostty-vt-static.pc" \
+      --replace-fail "$out" "$dev"
   '';
 
   meta = {
     homepage = "https://github.com/amanthanvi/noctty";
     license = lib.licenses.mit;
-    platforms = zig_0_15.meta.platforms;
+    platforms = zig_0_17.meta.platforms;
   };
 })
