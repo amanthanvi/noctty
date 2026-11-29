@@ -5366,7 +5366,6 @@ pub fn fullReset(self: *Terminal) void {
         .right = self.cols - 1,
     };
     self.setCursorStyle(.default);
-    self.colors.palette.resetAll();
 
     // A program's palette changes go back to the configured palette.
     self.colors.palette.resetAll();
