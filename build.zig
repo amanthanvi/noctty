@@ -119,6 +119,10 @@ pub fn build(b: *std.Build) !void {
         "test-lib-vt",
         "Run libghostty-vt tests",
     );
+    const test_lib_vt_build_step = b.step(
+        "test-lib-vt-build",
+        "Build libghostty-vt tests without running them (compile check)",
+    );
     const translations_step = b.step(
         "update-translations",
         "Update translation files",
@@ -296,8 +300,22 @@ pub fn build(b: *std.Build) !void {
             .test_runner = test_runner,
         });
         addTestRuns(b, test_lib_vt_step, mod_vt_c_test, test_shards);
+
+        if (config.emit_test_exe) {
+            // With -Demit-test-exe, test-lib-vt-build builds only the C API
+            // test binary and installs it to zig-out/bin, so it can run on
+            // another machine. The C API binary already runs every test in
+            // the Zig one, and compiling both at once can run a CI runner out
+            // of memory.
+            const install = b.addInstallArtifact(mod_vt_c_test, .{});
+            test_lib_vt_build_step.dependOn(&install.step);
+        } else {
+            test_lib_vt_build_step.dependOn(&mod_vt_test.step);
+            test_lib_vt_build_step.dependOn(&mod_vt_c_test.step);
+        }
     } else {
         test_lib_vt_step.dependOn(&b.addFail("test-lib-vt requires -Demit-lib-vt=true in the Windows-only fork").step);
+        test_lib_vt_build_step.dependOn(&b.addFail("test-lib-vt-build requires -Demit-lib-vt=true in the Windows-only fork").step);
     }
 
     // Tests
