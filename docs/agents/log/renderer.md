@@ -1,6 +1,6 @@
 # Self-Correction Log: Renderer, GPU and fonts
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - 2026-10-30 "`font-thicken` did not reach IME composition text" ("they need a visible run while the user is away, which is how the 2026-10 window certified this pick") and 2026-10-30 renderer pacing moved to `Pacer.zig` (the composite and the visible benches "still certify it"): since the maintainer's decision of 2026-11-22 no pick, merge or release requires a visible or interactive run; `docs/upstream-merge-policy.md` makes those runs optional, and AGENTS.md "No required interactive tests" states the rule. What each entry says a visible run would show still holds for an optional one.

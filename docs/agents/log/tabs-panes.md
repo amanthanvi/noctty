@@ -1,6 +1,6 @@
 # Self-Correction Log: Tabs, panes, close, focus and undo/redo
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - 2026-04-29 "inactive same-host tabs created by `new_tab` must not propagate shared host-window state": structural now. A window's state is one copy on its Host (`Host.top_level`), changed only through `window_state.perform` and `applyConfig`, so no tab has a copy to propagate, and `inheritWindowStateFrom` is gone; its harness rule (fail on transient maximize drift, not only the final rect) stands: the 2026-11-02 WINDOW-STATE-01 entry in window-frame.md.

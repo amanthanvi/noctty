@@ -1,6 +1,6 @@
 # Self-Correction Log: Window frame, DPI, placement and quick terminal
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - 2026-10-16 #285 real-input entry, harness trap "Check points with `WindowFromPoint`, as real input does": measured on a STATIC container; from another process `WindowFromPoint` does not follow a custom child's `HTTRANSPARENT` (it returns the terminal pane inside a split divider's grab zone), so read such points with `WM_NCHITTEST` readbacks: harness trap (a) of the 2026-11-08 PANE-DRAG-01 entry in tabs-panes.md.

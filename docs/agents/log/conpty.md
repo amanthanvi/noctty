@@ -1,6 +1,6 @@
 # Self-Correction Log: ConPTY, pty I/O and resize
 
-Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [AGENTS.md](../../../AGENTS.md) indexes the area files and says how to add an entry.
+Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
 - 2026-11-20 REDRAW-AFTER-REFLOW-01: its "the reflow copies a row's `semantic_prompt` onto every row it wraps that row into, and onto the row it joins it to" no longer holds. From step 1A.4 (upstream `8ad3f607f`, ported in `464daf5d1`) `ReflowCursor` marks the later pieces of a split prompt `.prompt_continuation` and does not let a joined continuation replace a prompt start. Its rule stands: track where the prompt (or, for `redraw=last`, its line) started before the reflow and clear from there after it (`promptRedrawStart`, `clearPromptForRedraw`). See the 2026-11-21 "Step 1A.4. Reflow now marks later pieces of a split prompt as continuations" entry in terminal-core.md.
