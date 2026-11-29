@@ -190,7 +190,7 @@ const OutputTrace = struct {
         const trace_path = self.path orelse return;
         const io = global.io();
         const file = std.Io.Dir.createFileAbsolute(io, trace_path, .{ .truncate = true }) catch |err| {
-            log.warn("termio output trace create failed path={s} err={}", .{ trace_path, err });
+            log.warn("termio output trace create failed path={f} err={}", .{ internal_os.redact.bytes(trace_path), err });
             return;
         };
         defer file.close(io);
@@ -227,11 +227,11 @@ const OutputTrace = struct {
             .renderer_mutex_hold_total_ns = self.renderer_mutex_hold_total_ns,
             .renderer_mutex_hold_max_ns = self.renderer_mutex_hold_max_ns,
         }, .{})}) catch |err| {
-            log.warn("termio output trace write failed path={s} err={}", .{ trace_path, err });
+            log.warn("termio output trace write failed path={f} err={}", .{ internal_os.redact.bytes(trace_path), err });
             return;
         };
         stream.flush() catch |err| {
-            log.warn("termio output trace flush failed path={s} err={}", .{ trace_path, err });
+            log.warn("termio output trace flush failed path={f} err={}", .{ internal_os.redact.bytes(trace_path), err });
             return;
         };
     }
@@ -537,8 +537,8 @@ const ThreadEnterState = struct {
                         path,
                         .{ .allow_directory = false },
                     ) catch |err| {
-                        log.warn("failed to open input file={s} err={}", .{
-                            path,
+                        log.warn("failed to open input file={f} err={}", .{
+                            internal_os.redact.bytes(path),
                             err,
                         });
                         return error.InputNotFound;
