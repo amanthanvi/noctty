@@ -262,14 +262,27 @@ fn runInner(
 
         const cache: ?DiskCache = if (opts.cache) cache: {
             const path = DiskCache.defaultPath(alloc, "noctty") catch |err| {
-                warnPrint(stderr, "noctty terminfo cache unavailable: {}", .{err});
+                warnPrint(stderr, "noctty terminfo cache unavailable: {t}", .{err});
                 break :session .{ .term = "xterm-256color" };
             };
             break :cache .{ .path = path };
         } else null;
 
         if (cache) |c| {
-            if (c.contains(alloc, dest) catch false) {
+            const cached = c.contains(alloc, dest) catch |err| cached: {
+                // The log line leaves out the cache path; only stderr names it.
+                if (DiskCache.isFailure(err)) {
+                    log.warn("unable to read the cache: {t}", .{err});
+                    warnStderr(
+                        stderr,
+                        "unable to read the cache '{s}': {t}",
+                        .{ c.path, err },
+                    );
+                }
+                break :cached false;
+            };
+
+            if (cached) {
                 verbosePrint(opts, stderr, "destination cached, skipping install", .{});
                 break :session .{ .term = "xterm-ghostty" };
             } else {
@@ -283,7 +296,7 @@ fn runInner(
         stderr.flush() catch {};
 
         installRemoteTerminfo(alloc, opts, stderr) catch |err| {
-            warnPrint(stderr, "failed to install terminfo: {}", .{err});
+            warnPrint(stderr, "failed to install terminfo: {t}", .{err});
             break :session .{ .term = "xterm-256color" };
         };
         break :session .{
@@ -314,7 +327,7 @@ fn runInner(
     verbosePrint(opts, stderr, "connecting over SSH: {f}", .{redact.argv(argv)});
 
     const exit_code = childExec(alloc, argv) catch |err| {
-        try stderr.print("Error: failed to run {s}: {}\n", .{ argv[0], err });
+        try stderr.print("Error: failed to run {s}: {t}\n", .{ argv[0], err });
         return 1;
     };
     verbosePrint(opts, stderr, "exit: {d}", .{exit_code});
@@ -324,7 +337,18 @@ fn runInner(
         if (entry.cache.add(alloc, entry.dest, std.Io.Timestamp.now(global.io(), .real).toSeconds())) |_| {
             verbosePrint(opts, stderr, "cache: added destination", .{});
         } else |err| {
-            log.debug("cache add failed: {}", .{err});
+            // The log lines leave out the destination and the cache path;
+            // only stderr names them.
+            if (DiskCache.isFailure(err)) {
+                log.warn("unable to add the destination to the cache: {t}", .{err});
+                warnStderr(
+                    stderr,
+                    "unable to add '{s}' to the cache '{s}': {t}",
+                    .{ entry.dest, entry.cache.path, err },
+                );
+            } else {
+                verbosePrint(opts, stderr, "cache: skipped destination: {t}", .{err});
+            }
         }
     };
 
@@ -351,6 +375,18 @@ fn warnPrint(
     args: anytype,
 ) void {
     log.warn(fmt, args);
+    warnStderr(stderr, fmt, args);
+}
+
+/// Print a `Warning: <msg>` line to stderr only, for a message that names a
+/// destination or a path. Its caller logs a line of its own without them: a
+/// log line names no destination, command, argument or path (AGENTS.md,
+/// "Logging").
+fn warnStderr(
+    stderr: *std.Io.Writer,
+    comptime fmt: []const u8,
+    args: anytype,
+) void {
     stderr.print("Warning: " ++ fmt ++ "\n", args) catch return;
     stderr.flush() catch return;
 }
