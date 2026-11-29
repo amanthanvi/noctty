@@ -578,8 +578,9 @@ fn drawFrameWithReservation(self: *Thread, now: bool, repaint_reserved: bool) bo
 
 /// renderer.Thread's adapter at the pacer's frame seam (`Pacer.turn`): the
 /// mailbox drain, the terminal reads, the frame update and its present, and
-/// the libxev timers.
-const Frame = struct {
+/// the libxev timers. Public for termio's Kitty animation refusal tests,
+/// which ask its `animation()` (stream_handler.zig, KITTYANIM).
+pub const Frame = struct {
     t: *Thread,
 
     pub fn drain(f: Frame) Pacer.Drained {
