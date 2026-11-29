@@ -513,6 +513,12 @@ jobs:
         # `zig build` duplicated the same Windows compile/link work.
         run: zig build -Demit-exe=true
 
+      # PLAN.md §2.7 acceptance test 14: the standalone ConPTY host spike
+      # (src/conpty_host.zig) compiles with the thread-role option off. No job
+      # built it until 1B.6, so it rotted on the Zig 0.17 port unseen.
+      - name: Build ConPTY host spike
+        run: zig build -Demit-conpty-host=true
+
       - name: Verify lazy OpenGL import contract
         shell: pwsh
         run: ./test/windows/cli-import-contract.ps1 -BinDirectory ./zig-out/bin
