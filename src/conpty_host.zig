@@ -49,6 +49,19 @@ const Resize = struct {
     rows: u16,
 };
 
+/// The `Io` of the ring's mutex and of the two threads nobody joins (the stats
+/// sampler and attach's input reader). Both can still run after `main`
+/// returns, when `std.start` has torn down the `Io` it handed `main`, so they
+/// take the static single-threaded instance, which is never torn down.
+/// `std.Io.Mutex`'s `lockUncancelable` and `unlock`, `sleep`, and a streaming
+/// file read touch no state of the instance on Windows (0.17.1
+/// `lib/std/Io/Threaded.zig`: `futexWaitUncancelable`, `futexWake`,
+/// `parking_sleep`, `fileReadStreamingWindows`), so this keeps 0.15's Io-free
+/// calls, as `sync/state_mutex.zig`'s `innerIo` does.
+fn staticIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
 const TokenUser = extern struct {
     user: extern struct {
         sid: *anyopaque,
@@ -179,7 +192,7 @@ const Ring = struct {
     head: usize = 0,
     len: usize = 0,
     total: u64 = 0,
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
 
     const Stats = struct {
         total: u64,
@@ -193,8 +206,8 @@ const Ring = struct {
     };
 
     fn append(self: *Ring, src: []const u8) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(staticIo());
+        defer self.mutex.unlock(staticIo());
 
         self.total += src.len;
         if (src.len >= self.bytes.len) {
@@ -219,14 +232,14 @@ const Ring = struct {
     }
 
     fn stats(self: *Ring) Stats {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(staticIo());
+        defer self.mutex.unlock(staticIo());
         return self.statsLocked();
     }
 
     fn read(self: *Ring, cursor: *u64, dst: []u8) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(staticIo());
+        defer self.mutex.unlock(staticIo());
 
         const retained_start = self.total - self.len;
         if (cursor.* < retained_start) cursor.* = retained_start;
@@ -244,8 +257,8 @@ const Ring = struct {
 
     fn snapshotInto(self: *Ring, dst: []u8) Snapshot {
         std.debug.assert(dst.len >= self.bytes.len);
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(staticIo());
+        defer self.mutex.unlock(staticIo());
 
         const first_len = @min(self.len, self.bytes.len - self.head);
         @memcpy(dst[0..first_len], self.bytes[self.head .. self.head + first_len]);
@@ -314,23 +327,24 @@ fn reportRingStats(context: *StatsContext) void {
             );
         }
         if (stopping) return;
-        std.Thread.sleep(stats_sample_interval_ns);
+        // The static instance has no cancelation, so this never fails.
+        std.Io.sleep(staticIo(), .fromNanoseconds(stats_sample_interval_ns), .awake) catch {};
     }
 }
 
-pub fn main() !void {
-    var gpa: std.heap.GeneralPurposeAllocator(.{}) = .init;
-    defer _ = gpa.deinit();
-    const alloc = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    // `std.start`'s general purpose allocator: in Debug it checks for leaks
+    // when main returns, as 0.15's GeneralPurposeAllocator did at its deinit.
+    const alloc = init.gpa;
 
-    const args = try std.process.argsAlloc(alloc);
-    defer std.process.argsFree(alloc, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) return usage();
 
     if (std.mem.eql(u8, args[1], "serve")) {
-        try serve(alloc, args[2..]);
+        try serve(io, alloc, args[2..]);
     } else if (std.mem.eql(u8, args[1], "attach")) {
-        try attach(alloc, args[2..]);
+        try attach(io, alloc, args[2..]);
     } else {
         return usage();
     }
@@ -345,7 +359,7 @@ fn usage() error{InvalidArguments} {
     return error.InvalidArguments;
 }
 
-fn serve(alloc: Allocator, args: []const [:0]u8) !void {
+fn serve(io: std.Io, alloc: Allocator, args: []const [:0]const u8) !void {
     var pipe_name_arg: ?[]const u8 = null;
     var ring_size: usize = default_ring_size;
     var i: usize = 0;
@@ -444,7 +458,7 @@ fn serve(alloc: Allocator, args: []const [:0]u8) !void {
     const server = OverlappedPipe{ .handle = pipe, .event = accept_event };
 
     var stdout_buffer: [1024]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
     try stdout_writer.interface.print(
         "CONPTY_HOST_READY pipe={s} host_pid={} shell_pid={} ring_capacity={} security=current-user\n",
         .{ pipe_name, windows.GetCurrentProcessId(), shell_pid, ring_size },
@@ -465,7 +479,7 @@ fn serve(alloc: Allocator, args: []const [:0]u8) !void {
         };
         if (outcome == .shell_exited) break;
 
-        serveClient(alloc, server, &pty, ring, command.pid.?) catch |err| switch (err) {
+        serveClient(io, alloc, server, &pty, ring, command.pid.?) catch |err| switch (err) {
             error.BrokenPipe, error.NoData, error.PipeNotConnected => {},
             else => return err,
         };
@@ -483,6 +497,7 @@ fn serve(alloc: Allocator, args: []const [:0]u8) !void {
 }
 
 fn serveClient(
+    io: std.Io,
     alloc: Allocator,
     pipe: OverlappedPipe,
     pty: *Pty,
@@ -538,7 +553,7 @@ fn serveClient(
         }
 
         if (read_len == 0 and available < 5) {
-            std.Thread.sleep(2 * std.time.ns_per_ms);
+            try io.sleep(.fromMilliseconds(2), .awake);
         }
     }
 }
@@ -717,7 +732,7 @@ fn readHeader(pipe: anytype) !FrameHeader {
     var header: [5]u8 = undefined;
     try readExact(pipe, &header);
     return .{
-        .tag = std.meta.intToEnum(Tag, header[0]) catch return error.InvalidFrame,
+        .tag = std.enums.fromInt(Tag, header[0]) orelse return error.InvalidFrame,
         .len = std.mem.readInt(u32, header[1..5], .little),
     };
 }
@@ -788,7 +803,7 @@ fn shellRunning(process: windows.HANDLE) bool {
     return exit_code == still_active;
 }
 
-fn attach(alloc: Allocator, args: []const [:0]u8) !void {
+fn attach(io: std.Io, alloc: Allocator, args: []const [:0]const u8) !void {
     var pipe_name_arg: ?[]const u8 = null;
     var resize: ?Resize = null;
     var stay_on_eof = false;
@@ -811,7 +826,7 @@ fn attach(alloc: Allocator, args: []const [:0]u8) !void {
     defer alloc.free(pipe_name);
     const pipe_name_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, pipe_name);
     defer alloc.free(pipe_name_w);
-    const handle = try connectClient(alloc, pipe_name_w);
+    const handle = try connectClient(io, alloc, pipe_name_w);
     defer _ = windows.CloseHandle(handle);
     const pipe = SyncPipe{ .handle = handle };
 
@@ -835,7 +850,7 @@ fn attach(alloc: Allocator, args: []const [:0]u8) !void {
         };
         if (header.tag != .output or header.len > payload.len) return error.InvalidFrame;
         try readExact(pipe, payload[0..header.len]);
-        try std.fs.File.stdout().writeAll(payload[0..header.len]);
+        try std.Io.File.stdout().writeStreamingAll(io, payload[0..header.len]);
     }
 }
 
@@ -847,7 +862,12 @@ const InputContext = struct {
 fn attachInput(context: InputContext) void {
     var input: [16 * 1024]u8 = undefined;
     while (true) {
-        const read_len = std.fs.File.stdin().read(&input) catch return;
+        // 0.15's read gave 0 at end of file and on a broken pipe; 0.17's
+        // streaming read reports both as EndOfStream (`ntReadFileResult`).
+        const read_len = std.Io.File.stdin().readStreaming(staticIo(), &.{&input}) catch |err| switch (err) {
+            error.EndOfStream => 0,
+            else => return,
+        };
         if (read_len == 0) {
             if (context.detach_on_eof) sendFrame(context.pipe, .detach, "") catch {};
             return;
@@ -894,8 +914,8 @@ fn verifyPipeServer(alloc: Allocator, pipe: windows.HANDLE) !void {
     if (!std.mem.eql(u8, server_sid, own_sid)) return error.UntrustedPipeServer;
 }
 
-fn connectClient(alloc: Allocator, pipe_name: [:0]const u16) !windows.HANDLE {
-    const deadline = std.time.nanoTimestamp() + (10 * std.time.ns_per_s);
+fn connectClient(io: std.Io, alloc: Allocator, pipe_name: [:0]const u16) !windows.HANDLE {
+    const deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromSeconds(10));
     while (true) {
         // Named pipes default to SecurityImpersonation when the caller supplies no
         // SQOS, which would let any server on the other end impersonate this
@@ -921,7 +941,7 @@ fn connectClient(alloc: Allocator, pipe_name: [:0]const u16) !windows.HANDLE {
         const last_error = std.os.windows.GetLastError();
         const last_error_int = @backingInt(last_error);
         if ((last_error_int != error_pipe_busy and last_error_int != error_file_not_found) or
-            std.time.nanoTimestamp() >= deadline)
+            std.Io.Timestamp.now(io, .awake).compare(.gte, deadline))
         {
             return windows.unexpectedError(last_error);
         }
