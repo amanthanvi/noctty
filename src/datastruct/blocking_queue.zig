@@ -231,8 +231,9 @@ pub fn BlockingQueue(
             }
 
             pub fn deinit(self: *DrainIterator, io: std.Io) void {
-                // If we have consumers waiting on a full queue, notify.
-                if (self.queue.not_full_waiters > 0) self.queue.cond_not_full.signal(io);
+                // Draining can free every slot, so wake every producer
+                // waiting on a full queue.
+                if (self.queue.not_full_waiters > 0) self.queue.cond_not_full.broadcast(io);
 
                 // Unlock
                 self.queue.mutex.unlock(io);
@@ -433,4 +434,72 @@ test "forever_unless push waits for room and gives up once its flag is set" {
     try testing.expectEqual(@as(Q.Size, 0), q.push(io, 4, .{ .forever_unless = &stop }));
     try testing.expectEqual(@as(u64, 2), q.pop(io).?);
     try testing.expect(q.pop(io) == null);
+}
+
+test "drain wakes every producer waiting on a full queue" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    const Q = BlockingQueue(u64, 2);
+    const q = try Q.create(alloc);
+    defer q.destroy(alloc);
+
+    // Fill the queue and block two producers on it.
+    for (0..2) |i| try testing.expect(q.push(io, i, .instant) > 0);
+    const S = struct {
+        fn produce(queue: *Q) void {
+            _ = queue.push(testing.io, 2, .forever);
+        }
+
+        fn waiters(queue: *Q) usize {
+            queue.mutex.lockUncancelable(testing.io);
+            defer queue.mutex.unlock(testing.io);
+            return queue.not_full_waiters;
+        }
+
+        fn len(queue: *Q) Q.Size {
+            queue.mutex.lockUncancelable(testing.io);
+            defer queue.mutex.unlock(testing.io);
+            return queue.len;
+        }
+
+        fn parked(queue: *Q) bool {
+            return waiters(queue) == 2;
+        }
+
+        fn refilled(queue: *Q) bool {
+            return len(queue) == 2;
+        }
+
+        /// Whether `done` holds within five seconds, so a failure ends the
+        /// test instead of hanging the runner.
+        fn within(queue: *Q, comptime done: fn (*Q) bool) bool {
+            const start = std.Io.Timestamp.now(testing.io, .awake);
+            while (!done(queue)) {
+                if (start.untilNow(testing.io, .awake).toNanoseconds() >= 5 * std.time.ns_per_s) return false;
+                std.Thread.yield() catch {};
+            }
+            return true;
+        }
+    };
+    var threads: [2]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, S.produce, .{q});
+    const both_parked = S.within(q, S.parked);
+
+    // Drain both slots. Both producers should get in without any pop.
+    var it = q.drain(io);
+    while (it.next()) |_| {}
+    it.deinit(io);
+
+    // A producer left asleep never pushes.
+    const both_pushed = S.within(q, S.refilled);
+
+    // Wake a producer still asleep with pops, so both threads can be joined
+    // before the test reports.
+    while (S.waiters(q) > 0) _ = q.pop(io);
+    for (threads) |t| t.join();
+
+    try testing.expect(both_parked);
+    try testing.expect(both_pushed);
 }

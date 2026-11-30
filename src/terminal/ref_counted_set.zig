@@ -90,6 +90,11 @@ pub fn RefCountedSet(
             pub const Metadata = struct {
                 /// The bucket in the hash table where this item
                 /// is referenced.
+                ///
+                /// Items that are not in the table keep the default,
+                /// but that is not a reliable sentinel: when the table
+                /// has `maxInt(Id) + 1` buckets it is also the last
+                /// bucket. See `deleteItem`.
                 bucket: Id = std.math.maxInt(Id),
 
                 /// The length of the probe sequence between this
@@ -533,9 +538,17 @@ pub fn RefCountedSet(
 
             const item = items[id];
 
-            if (item.meta.bucket > self.layout.table_cap) return;
-
-            assert(table[item.meta.bucket] == id);
+            // Do nothing if the item already left the table, for example
+            // because `insert` reaped it. Its bucket is then the default,
+            // but with `table_cap = maxInt(Id) + 1` the default is also a
+            // real bucket, so check that the table points back at us. An
+            // ID is in the table at most once, and only at its bucket.
+            if (item.meta.bucket >= self.layout.table_cap or
+                table[item.meta.bucket] != id)
+            {
+                assert(item.meta.bucket == std.math.maxInt(Id));
+                return;
+            }
 
             if (comptime @hasDecl(Context, "deleted")) {
                 // Inform the context struct that we're
@@ -668,7 +681,15 @@ pub fn RefCountedSet(
                 // for our value so that we can reuse its ID,
                 // unless its ID is greater than the one we're
                 // given (i.e. prefer smaller IDs).
-                if (item.meta.ref == 0) {
+                //
+                // Only take its bucket if the held item may displace
+                // it anyway. A dead item with a longer PSL may sit in
+                // the middle of other items' probe sequences, and
+                // putting a shorter PSL there makes `lookup` stop
+                // early and miss them.
+                if (item.meta.ref == 0 and
+                    item.meta.psl <= held_item.meta.psl)
+                {
                     // Dead items aren't super common relative
                     // to other places to insert/swap the held
                     // item in to the set.
@@ -887,4 +908,110 @@ test "iterator visits live entries in ID order" {
     try testing.expectEqual(@as(u32, 33), last_entry.value_ptr.*);
 
     try testing.expect(it.next() == null);
+}
+
+test "add does not hide live items behind a reaped dead item" {
+    const alloc = testing.allocator;
+    const TestSet = RefCountedSet(
+        u32,
+        u16,
+        u16,
+        struct {
+            // Identity hash, so each value's home bucket is its value
+            // modulo the table size.
+            pub fn hash(_: *const @This(), value: u32) u64 {
+                return value;
+            }
+
+            pub fn eql(_: *const @This(), a: u32, b: u32) bool {
+                return a == b;
+            }
+        },
+    );
+
+    const layout: TestSet.Layout = .init(8);
+    const buf = try alloc.alignedAlloc(
+        u8,
+        TestSet.base_align,
+        layout.total_size,
+    );
+    defer alloc.free(buf);
+
+    var set: TestSet = .init(.init(buf), layout, .{});
+
+    // Three values with home bucket 0 fill buckets 0, 1 and 2
+    // with PSLs 0, 1 and 2.
+    const a = try set.add(buf, 8);
+    const b = try set.add(buf, 16);
+    const c = try set.add(buf, 24);
+
+    // The dead item in bucket 1 is in the middle of c's probe sequence.
+    set.release(buf, b);
+
+    // A value with home bucket 1 must not take that bucket with PSL 0,
+    // or the lookup for c stops there.
+    const d = try set.add(buf, 1);
+    try testing.expectEqual(@as(usize, 3), set.count());
+    try testing.expectEqual(a, set.lookup(buf, 8).?);
+    try testing.expectEqual(c, set.lookup(buf, 24).?);
+    try testing.expectEqual(d, set.lookup(buf, 1).?);
+
+    // Adding c's value again must find it rather than add a duplicate.
+    try testing.expectEqual(c, try set.add(buf, 24));
+    try testing.expectEqual(@as(u16, 2), set.refCount(buf, c));
+    try testing.expectEqual(@as(usize, 3), set.count());
+}
+
+test "deleting a reaped item when the default bucket is a real bucket" {
+    // A u8 ID with 256 buckets has the same shape as the page style set
+    // at its maximum capacity: `maxInt(Id)`, the default bucket of an
+    // item that is out of the table, is also the last bucket.
+    const alloc = testing.allocator;
+    const TestSet = RefCountedSet(
+        u32,
+        u8,
+        u16,
+        struct {
+            // Identity hash, so each value's home bucket is its value
+            // modulo the table size.
+            pub fn hash(_: *const @This(), value: u32) u64 {
+                return value;
+            }
+
+            pub fn eql(_: *const @This(), a: u32, b: u32) bool {
+                return a == b;
+            }
+        },
+    );
+
+    const layout: TestSet.Layout = .init(255);
+    try testing.expectEqual(@as(usize, 256), layout.table_cap);
+    const buf = try alloc.alignedAlloc(
+        u8,
+        TestSet.base_align,
+        layout.total_size,
+    );
+    defer alloc.free(buf);
+
+    var set: TestSet = .init(.init(buf), layout, .{});
+
+    // A live item in the last bucket.
+    const last = try set.add(buf, 255);
+    const a = try set.add(buf, 10);
+    const b = try set.add(buf, 20);
+    set.release(buf, a);
+    set.release(buf, b);
+
+    // Reuse a's ID for a value whose home is b's bucket. `insert` reaps
+    // b on the way but keeps a's ID, so b is out of the table.
+    try testing.expectEqual(@as(?u8, null), try set.addWithId(buf, 20 + 256, a));
+
+    // b is the last ID, so this add trims it, which must not touch the
+    // last bucket.
+    const c = try set.add(buf, 30);
+    try testing.expectEqual(b, c);
+    try testing.expectEqual(last, set.lookup(buf, 255).?);
+    try testing.expectEqual(a, set.lookup(buf, 20 + 256).?);
+    try testing.expectEqual(c, set.lookup(buf, 30).?);
+    try testing.expectEqual(@as(usize, 3), set.count());
 }
