@@ -73,8 +73,11 @@ Each item names an area file and the paths and symbols its entries cover.
   `src/unicode/testdata/conpty_width.tsv` and its test in
   `src/unicode/main.zig`, the width harness
   `test/windows/hidden-win11-conpty-width.ps1` and its probe
-  `test/windows/conpty-width-probe.c`), which sequences a console host
-  passes on to noctty and where (the passthrough harness
+  `test/windows/conpty-width-probe.c`), the width it gives a grapheme
+  cluster and the cluster rule that has to match it
+  (`width_zero_in_grapheme` in `src/unicode/props_uucode.zig`,
+  `graphemeWidthEffect` in `src/unicode/grapheme.zig`), which sequences a
+  console host passes on to noctty and where (the passthrough harness
   `test/windows/hidden-win11-conpty-passthru.ps1` and its probe
   `test/windows/conpty-passthru-probe.c`, run at each ConPTY pin bump), the
   Ctrl+C-ignore attribute hosted shells inherit
@@ -108,7 +111,9 @@ Each item names an area file and the paths and symbols its entries cover.
   OSC 133 exit codes, prompt typeahead
   in `semantic_command.zig` and what drops its last command when rows or
   cells move (`invalidateRange`, `invalidateMarginShift`, from
-  `Terminal.scrollUp`), the scrollback search thread and its cached
+  `Terminal.scrollUp`) and the row marks a partial row move combines
+  (`Page.moveCells`, `Page.clonePartialRowFrom`,
+  `Row.SemanticPrompt.combine`), the scrollback search thread and its cached
   results (`ScreenSearch.pruneHistory`, `LiveNodes`), what a search window
   copies at append (`SlidingWindow.append`, `AppendResult`), the regex,
   whole-word and case matcher and its run-time failure latch
@@ -120,7 +125,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `formatTerminalUndoVt` and `terminalUndoTrailingBlankRows` in
   `src/apprt/win32.zig`) and Copy as
   HTML, Kitty graphics commands, placements and deletes in
-  `kitty/graphics_command.zig`, `kitty/graphics_storage.zig` and
+  `kitty/graphics_command.zig`, `kitty/graphics_storage.zig` (an image's
+  age: `Image.transmission`, not `generation`) and
   `kitty/graphics_exec.zig`, the file reads of `kitty/graphics_image.zig`
   `readFile`, and tmux control mode in `tmux/`: `control.Parser`,
   `Layout.max_depth`, the `Viewer`), `os/file.zig` `allocTmpDir` and
@@ -515,7 +521,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `App.onEndSession`, `registerInstallerRestart`, the lifecycle window), the
   bell (its title glyph: `title_glyph`, `withTitleGlyph` in
   `win32/tab_label.zig`), taskbar progress and icon, crash minidumps and
-  Sentry, the COM apartment, default-terminal handoff, the CLI and the
+  Sentry, the COM apartment, default-terminal handoff, the CLI (the flush
+  of an action's buffered stdout: `src/cli/list_colors.zig`) and the
   `noctty.com` wrapper.
 - [build-release-ci.md](build-release-ci.md): `build.zig`
   (including the `bench:*` steps' `addBenchCoreImport`, and the test
