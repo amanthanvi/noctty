@@ -6178,6 +6178,8 @@ test "Terminal: graphemeWidth parity" {
     try expectGraphemeWidthParity(&.{ 0x23, 0xFE0F, 0x20E3 });
     try expectGraphemeWidthParity(&.{ '1', 0x20E3 });
     try expectGraphemeWidthParity(&.{ 0x1F44B, 0x1F3FF });
+    try expectGraphemeWidthParity(&.{ 0x261D, 0x1F3FB });
+    try expectGraphemeWidthParity(&.{ 0x1F575, 0x1F3FB, 0x200D, 0x2642, 0xFE0F });
     try expectGraphemeWidthParity(&.{ 0x1F1E6, 0x1F1E7, 0x1F1E8 });
     try expectGraphemeWidthParity(&.{ 'a', 'b' });
     try expectGraphemeWidthParity(&.{ 0x0301, 0x0302 });
