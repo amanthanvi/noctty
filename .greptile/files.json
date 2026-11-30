@@ -398,6 +398,7 @@
         "src/update/**",
         "src/ghostty_vt_stub/**",
         "pkg/wuffs/**",
+        "src/terminfo/caps.zig",
         "scripts/**",
         "dist/**",
         "test/windows/test_dll_init.c",
