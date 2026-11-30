@@ -31929,7 +31929,7 @@ pub fn Tables(comptime Elem: type) type {
             },
             .{
                 .width = 2,
-                .width_zero_in_grapheme = true,
+                .width_zero_in_grapheme = false,
                 .grapheme_break = .emoji_modifier,
                 .emoji_vs_base = false,
             },

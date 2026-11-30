@@ -1808,13 +1808,13 @@ pub const StreamHandler = struct {
         }
 
         var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = std.Io.net.HostName.fromUri(uri, &host_buffer) catch |err| switch (err) {
+        const host = osc7Host(uri, &host_buffer) catch |err| switch (err) {
             error.UriMissingHost => {
                 log.warn("OSC 7 uri must contain a hostname: {}", .{err});
                 return;
             },
-            error.NameTooLong, error.InvalidHostName => {
-                log.warn("OSC 7 uri contains an invalid hostname: {}", .{err});
+            error.NameTooLong => {
+                log.warn("failed to get full hostname for OSC 7 validation: {}", .{err});
                 return;
             },
         };
@@ -1822,7 +1822,7 @@ pub const StreamHandler = struct {
         // OSC 7 is a little sketchy because anyone can send any value from
         // any host (such an SSH session). The best practice terminals follow
         // is to valid the hostname to be local.
-        const host_valid = internal_os.hostname.isLocal(host.bytes) catch |err| switch (err) {
+        const host_valid = internal_os.hostname.isLocal(host) catch |err| switch (err) {
             error.PermissionDenied,
             error.Unexpected,
             => {
@@ -1831,7 +1831,7 @@ pub const StreamHandler = struct {
             },
         };
         if (!host_valid) {
-            log.warn("OSC 7 host ({s}) must be local", .{host.bytes});
+            log.warn("OSC 7 host ({f}) must be local", .{internal_os.redact.bytes(host)});
             return;
         }
 
@@ -2277,6 +2277,62 @@ pub const StreamHandler = struct {
     }
 };
 
+/// Returns the raw (percent-decoded) host of an OSC 7 URI.
+///
+/// This deliberately does not check that the host is a valid RFC 1123
+/// hostname. The host only has to match the local hostname (see
+/// `internal_os.hostname.isLocal`), and local hostnames are often not
+/// valid RFC 1123 hostnames: macOS allows names like "Foo's MacBook Pro",
+/// some systems use underscores, and some report a MAC address.
+fn osc7Host(
+    uri: std.Uri,
+    buffer: *[std.Io.net.HostName.max_len]u8,
+) error{ UriMissingHost, NameTooLong }![]const u8 {
+    const component = uri.host orelse return error.UriMissingHost;
+    return component.toRaw(buffer) catch |err| switch (err) {
+        error.NoSpaceLeft => error.NameTooLong,
+    };
+}
+
+test "osc7Host accepts hostnames that are not RFC 1123" {
+    const testing = std.testing;
+
+    const Case = struct {
+        url: []const u8,
+        host: []const u8,
+        mac_address: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .url = "kitty-shell-cwd://Foo MacBook Pro/tmp", .host = "Foo MacBook Pro" },
+        .{ .url = "file://Foo's MacBook Pro/tmp", .host = "Foo's MacBook Pro" },
+        .{ .url = "file://my_host/tmp", .host = "my_host" },
+        .{ .url = "file://h%C3%B6st/tmp", .host = "höst" },
+        .{ .url = "file://example.com/tmp", .host = "example.com" },
+        .{
+            .url = "file://12:34:56:78:90:aa/tmp",
+            .host = "12:34:56:78:90:aa",
+            .mac_address = true,
+        },
+    };
+
+    for (cases) |case| {
+        const uri = try internal_os.uri.parse(case.url, .{
+            .mac_address = case.mac_address,
+            .raw_path = std.mem.startsWith(u8, case.url, "kitty-shell-cwd://"),
+        });
+        var buf: [std.Io.net.HostName.max_len]u8 = undefined;
+        try testing.expectEqualStrings(case.host, try osc7Host(uri, &buf));
+    }
+}
+
+test "osc7Host requires a host" {
+    const testing = std.testing;
+
+    const uri = try internal_os.uri.parse("file:///tmp", .{});
+    var buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    try testing.expectError(error.UriMissingHost, osc7Host(uri, &buf));
+}
+
 /// The refusal of the Kitty graphics animation commands until Phase 3
 /// (`StreamHandler.kitty_animation_available`; PLAN.md §3.6, decision 33).
 /// A refused command gets the protocol's error reply when it asks for one
@@ -2413,8 +2469,12 @@ test "semantic output capture follows real stream handler parser" {
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(std.testing.allocator);
     defer app_queue.destroy(std.testing.allocator);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
@@ -2655,8 +2715,12 @@ test "issue149 config change queues no color scheme report, even into a full mai
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(std.testing.allocator);
     defer app_queue.destroy(std.testing.allocator);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
@@ -2736,8 +2800,12 @@ test "issue149 OSC 10 and 11 queries format replies and preserve terminators" {
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(std.testing.allocator);
     defer app_queue.destroy(std.testing.allocator);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
@@ -2987,8 +3055,12 @@ test "cmd OSC 9;9 URI updates terminal pwd" {
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(alloc);
     defer app_queue.destroy(alloc);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
@@ -3061,6 +3133,8 @@ const TestStream = struct {
     renderer_state: renderer.State,
     rt_app: apprt.App,
     app_queue: *AppMailbox.Queue,
+    /// `Mailbox.push` reads the surface's id; the stand-in has only that.
+    stand_in: *std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")),
     stream: StreamHandler.Stream,
     /// The fixture's role: a test feeds the stream as the pty reader does
     /// (PLAN.md §2.7 RQ8). Entered last in `init`, exited last in `deinit`,
@@ -3100,6 +3174,9 @@ const TestStream = struct {
         self.rt_app.ui_thread_id = 0;
         self.app_queue = try AppMailbox.Queue.create(alloc);
         errdefer self.app_queue.destroy(alloc);
+        self.stand_in = try alloc.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+        errdefer alloc.destroy(self.stand_in);
+        self.stand_in.id = 1;
 
         self.stream = StreamHandler.Stream.init(.{
             .allocator = alloc,
@@ -3110,7 +3187,7 @@ const TestStream = struct {
                 .termio_mailbox = &self.termio_mailbox,
                 .stopping = options.stopping,
                 .surface_mailbox = .{
-                    .surface = undefined,
+                    .surface = self.stand_in,
                     .app = .{ .rt_app = &self.rt_app, .mailbox = self.app_queue },
                 },
                 .renderer_state = &self.renderer_state,
@@ -3134,6 +3211,7 @@ const TestStream = struct {
             message.deinit(alloc);
         }
         self.app_queue.destroy(alloc);
+        alloc.destroy(self.stand_in);
         self.termio_mailbox.deinit(alloc);
         self.term.deinit(alloc);
         self.role.exit();

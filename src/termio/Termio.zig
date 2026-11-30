@@ -1822,6 +1822,10 @@ test "issue149 config change writes exactly one color scheme report" {
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(alloc);
     defer app_queue.destroy(alloc);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try alloc.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer alloc.destroy(stand_in);
+    stand_in.id = 1;
     io.terminal_stream = StreamHandler.Stream.init(.{
         .allocator = alloc,
         .handler = .{
@@ -1830,7 +1834,7 @@ test "issue149 config change writes exactly one color scheme report" {
             .terminal = &io.terminal,
             .termio_mailbox = &termio_mailbox,
             .surface_mailbox = .{
-                .surface = undefined,
+                .surface = stand_in,
                 .app = .{ .rt_app = &rt_app, .mailbox = app_queue },
             },
             .renderer_state = &renderer_state,

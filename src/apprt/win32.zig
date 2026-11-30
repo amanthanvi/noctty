@@ -4348,6 +4348,13 @@ fn formatTerminalUndoVt(
         .x = terminal_state.scrolling_region.left,
         .y = terminal_state.scrolling_region.top,
     };
+    // A wrap is pending at the right margin when the cursor is within the
+    // left and right margins, which the modes (DECLRMM) and the scrolling
+    // region above restore before the cursor, as `TerminalFormatter.format`
+    // sets it when it writes both.
+    if (terminal_state.screens.active.cursor.x <= terminal_state.scrolling_region.right) {
+        screen.wrap_column = terminal_state.scrolling_region.right;
+    }
     try screen.format(writer);
 }
 
@@ -4439,6 +4446,47 @@ test "win32 terminal undo keeps nonzero live rows, wrap and snapshot margins" {
         const row = t.screens.active.cursor.page_row;
         const cells = t.screens.active.cursor.page_pin.node.page().getCells(row);
         try std.testing.expectEqual(@as(u21, 'f'), cells[0].codepoint());
+    }
+}
+
+test "win32 terminal undo restores a pending wrap at the right margin" {
+    // The streams of upstream's "Terminal vt cursor preserves pending wrap
+    // at the right margin" (f761046d6): a wrap pending at the right margin,
+    // at the right margin with a wide character, and at the last column
+    // with the cursor right of the margins. The snapshot runs its own
+    // formatter walk, so it needs the fix as `TerminalFormatter` does.
+    const alloc = std.testing.allocator;
+    const streams = [_][]const u8{
+        "\x1b[?69h\x1b[;2s00",
+        "\x1b[?69h\x1b[3;6s\x1b[1;5H\u{1F600}",
+        "\x1b[?69h\x1b[3;6s\x1b[1;20Hx",
+    };
+    for (streams) |bytes| {
+        var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 20, .rows = 4 });
+        defer t.deinit(alloc);
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice(bytes);
+        try std.testing.expect(t.screens.active.cursor.pending_wrap);
+        const snapshot = try captureTerminalUndoStateBytes(alloc, &t);
+        defer alloc.free(snapshot);
+
+        var t2 = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 20, .rows = 4 });
+        defer t2.deinit(alloc);
+        _ = restoreTerminalUndoState(&t2, snapshot, false);
+        try std.testing.expectEqual(t.screens.active.cursor.x, t2.screens.active.cursor.x);
+        try std.testing.expectEqual(t.screens.active.cursor.y, t2.screens.active.cursor.y);
+        try std.testing.expect(t2.screens.active.cursor.pending_wrap);
+
+        var s2 = t2.vtStream();
+        defer s2.deinit();
+        s.nextSlice("X");
+        s2.nextSlice("X");
+        const contents = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(contents);
+        const contents2 = try t2.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(contents2);
+        try std.testing.expectEqualStrings(contents, contents2);
     }
 }
 
@@ -10407,6 +10455,9 @@ const Pkg19NativeDeliveryTest = struct {
         // dispatched core methods: set_title and close/needsConfirmQuit.
         title_surface.core_surface.rt_app = &app;
         title_surface.core_surface.config.title = null;
+        // The app finds a surface message's surface by id.
+        title_surface.core_surface.id = 0x7171E;
+        closing_surface.core_surface.id = 0xC105E;
         closing_surface.core_surface.rt_surface = &closing_surface;
         closing_surface.core_surface.readonly = false;
         closing_surface.core_surface.child_exited = true;
@@ -10446,13 +10497,31 @@ const Pkg19NativeDeliveryTest = struct {
             _ = sys.DestroyWindow(closing_hwnd);
         };
 
+        // A message still queued when its surface closed must not reach a
+        // new surface allocated at the freed address. The surface's own
+        // mailbox builds it; then the same storage takes another id, as a
+        // new surface there would, and an outer tick drains the queue.
+        {
+            const surface_mailbox: apprt.surface.Mailbox = .{
+                .surface = &title_surface.core_surface,
+                .app = .{ .rt_app = &app, .mailbox = &core_app.mailbox },
+            };
+            var stale: [256]u8 = @splat(0);
+            @memcpy(stale[0.."stale-delivered".len], "stale-delivered");
+            try std.testing.expect(surface_mailbox.push(.{ .set_title = stale }, .instant) != 0);
+            title_surface.core_surface.id = 0x7171F;
+            try core_app.tick(&app);
+            try std.testing.expect(core_app.mailbox.len == 0);
+            try std.testing.expect(title_surface.title == null);
+        }
+
         // Unsafe work precedes safe work, so failing to defer it would close
         // the child / quit before the observable title reaches the fixture.
         try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .close = &closing_surface.core_surface }, .instant) != 0);
         try std.testing.expect(core_app.mailbox.push(std.testing.io, .quit, .instant) != 0);
         var title: [256]u8 = @splat(0);
         @memcpy(title[0.."modal-delivered".len], "modal-delivered");
-        try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .surface_message = .{ .surface = &title_surface.core_surface, .message = .{ .set_title = title } } }, .instant) != 0);
+        try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .surface_message = .{ .surface_id = title_surface.core_surface.id, .message = .{ .set_title = title } } }, .instant) != 0);
         try std.testing.expect(app.delivery.?.wake(c.WM_WINHOSTTY_WAKE));
         try std.testing.expect(title_surface.title == null);
         try std.testing.expectEqual(@as(usize, 0), fake.disconnects);
