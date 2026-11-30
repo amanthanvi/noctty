@@ -189,7 +189,10 @@ and the themes and shell scripts under `share`) are in
 at the package root that its managed list does not name, and accepts any file
 under `share`. Each entry gives the component's license text unchanged from
 its own source. Update the file in the same change that adds, removes or
-bumps a dependency, a bundled font, the theme pin or a vendored file.
+bumps a dependency, a bundled font, the theme pin or a vendored file, or that
+ports code or a table from another project. A release build's PDB lists the
+source files compiled in, but not data embedded in them, `@embedFile`
+targets, or Zig files that hold only tables, so check those as well.
 
 In a native Windows ARM64 PowerShell process, the packaging script defaults
 to ARM64. An x64/emulated shell defaults to x64, even on ARM64 hardware.
