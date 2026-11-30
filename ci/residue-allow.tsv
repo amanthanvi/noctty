@@ -11,7 +11,12 @@
 # merged 1B tree: v1.4.0's count for upstream's code, the fork head's for fork code that tree keeps, so the v1.4.0
 # tree alone fails the fork's rows stale, and upstream's GTK runtime and Metal renderer, which 1B removes, have none.
 # The bundle's own dump tool, ci/astdump.zig, keeps its feature tests on std and its zig_version_string use (r42):
-# it builds with both pinned compilers by design. `setup-zig-step` (r41; r42: bound) names the one workflow step per
+# it builds with both pinned compilers by design. So do two fork files (1B.9): src/differential_oracle_build.zig,
+# the differential oracle's build overlay, whose one feature test on std picks each compiler's zig lib path, since
+# test/differential-oracle/stage.py builds it on 0.15.2 cut trees by design; and src/test_runner.zig, the copied
+# build-runner protocol: its compiler guard and its `.zig_version` message (its zig_version uses), and the version
+# string that message and its --results record carry.
+# `setup-zig-step` (r41; r42: bound) names the one workflow step per
 # self-test job whose setup-zig version is no literal: the job, the step, the step that produces the version and the
 # sha256 of that producer's text as ciyaml.py gives it (the 1A compiler's version, read at run time from the fixture's
 # build.zig.zon). Active toolchain pins and production shims have no other allowance. The history docs
@@ -20,8 +25,10 @@ prefix	docs/agents/log/	the self-correction log
 prefix	plans/stone-1a/	the history docs (1B.3, §7.8): the stepping stone's ledgers and drift report, which record the 1A tree's code and toolchain as they were
 prefix	plans/1b/	the history docs (1B.3, §7.8): the 1B merge's ledgers, which record each side's code as merged, the 1A toolchain's lines among them
 zig-version-use	src/build/zig.zig	requireZig: the build's check that the running compiler meets the minimum
+zig-version-use	src/test_runner.zig	the copied test runner: its comptime guard that the compiler is the Zig its build-runner protocol was copied from (0.17), and std.zig.Server's `.zig_version` message, which upstream Zig's runner sends the build runner
 zig-version-string-use	src/cli/version.zig	the version printer: the compiler's version string, read once to print it (round 35's Opus M2)
 zig-version-string-use	ci/astdump.zig	the gate's own dump tool: its format line names the compiler that built it, which the residue gate and the binding check compare with the tree's pin; it builds with both pinned compilers by design, since after the cutover the self-test still builds the 1A astdump with 0.15.2 (the user's decision, round 42)
+zig-version-string-use	src/test_runner.zig	the copied test runner: the compiler's version string, sent in std.zig.Server's `.zig_version` message as upstream Zig's runner does, and written in a --results record's `zig` line, which the ran-list compare checks (BUILD-DIFFERS zig)
 content	pkg/wuffs/src/main.zig	/// Copied from 0.15.2 stdlib (MIT license).	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/build/GhosttyExe.zig	// Crashes on x86_64 self-hosted on 0.15.1	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/datastruct/comparison.zig	// The contents of this file is largely based on testing.zig from the Zig 0.15.1	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
@@ -33,6 +40,7 @@ content	src/lib/compat/testing.zig	//! Code taken from 0.15.2 `std.testing`. See
 feature-tests	src/lib/tinyio/posix.zig	8	upstream's own feature tests on std at v1.4.0 (platform checks), by exact count
 feature-tests	src/os/file.zig	3	upstream's own feature tests on std at v1.4.0 (platform checks), by exact count
 feature-tests	ci/astdump.zig	3	the gate's own dump tool: its three feature tests on std select the 1A compiler's Ast or the 1B compiler's (legacy nodes, legacyAsm, ParseOptions), since it builds with both pinned compilers by design and after the cutover the self-test still builds the 1A astdump with 0.15.2 (the user's decision, round 42), by exact count
+feature-tests	src/differential_oracle_build.zig	1	the differential oracle's build overlay, which test/differential-oracle/stage.py copies onto a pre-cutover source copy (the stone, v1.4.0) built with that side's compiler: its one feature test on std picks 0.17's LazyPath.zig_lib or the 1A compiler's zig_lib_directory, since it builds with both pinned compilers by design (as ci/astdump.zig's)
 content	src/os/mach.zig	/// This is based heavily on the Zig 0.15.2 PageAllocator implementation,	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/os/mach.zig	/// with only the posix implementation. Zig 0.15.2 is MIT licensed.	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/quirks.zig	/// always optimized away in `ReleaseFast` mode, at least in Zig 0.15.2.	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
@@ -78,6 +86,7 @@ unresolved-origin	src/lib/struct.zig	1	a feature test or nonliteral @field whose
 unresolved-origin	src/lib/union.zig	4	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the CValue of a TaggedUnion built by @Union from @typeInfo fields
 unresolved-origin	src/renderer/generic.zig	10	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the fork's frame-context checks, @hasDecl(@TypeOf(frame_ctx), ...), on a method-call receiver, an address (r39); the fork's lines in an upstream file, which the merged 1B tree keeps (stale on the v1.4.0 tree alone)
 unresolved-origin	src/renderer/opengl/shaders.zig	2	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: nonliteral @field names on an address-taken var
+unresolved-origin	src/sync/symbolise.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the fork's DbgHelp loader: a nonliteral @field write's object, a var the write gives a capture's member (r39), as wgl.zig's loader; fork code v1.4.0 does not have, which the merged 1B tree keeps (stale on the v1.4.0 tree alone)
 unresolved-origin	src/terminal/PageList.zig	4	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: nonliteral @field names in a file that names builtin, on objects the gate cannot positively resolve
 unresolved-origin	src/terminal/Parser.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: a nonliteral @field name on a member of a value the gate cannot name
 unresolved-origin	src/terminal/modes.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: a nonliteral @field name on a member of a value the gate cannot name
