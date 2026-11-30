@@ -10453,6 +10453,9 @@ const Pkg19NativeDeliveryTest = struct {
         // dispatched core methods: set_title and close/needsConfirmQuit.
         title_surface.core_surface.rt_app = &app;
         title_surface.core_surface.config.title = null;
+        // The app finds a surface message's surface by id.
+        title_surface.core_surface.id = 0x7171E;
+        closing_surface.core_surface.id = 0xC105E;
         closing_surface.core_surface.rt_surface = &closing_surface;
         closing_surface.core_surface.readonly = false;
         closing_surface.core_surface.child_exited = true;
@@ -10492,13 +10495,31 @@ const Pkg19NativeDeliveryTest = struct {
             _ = sys.DestroyWindow(closing_hwnd);
         };
 
+        // A message still queued when its surface closed must not reach a
+        // new surface allocated at the freed address. The surface's own
+        // mailbox builds it; then the same storage takes another id, as a
+        // new surface there would, and an outer tick drains the queue.
+        {
+            const surface_mailbox: apprt.surface.Mailbox = .{
+                .surface = &title_surface.core_surface,
+                .app = .{ .rt_app = &app, .mailbox = &core_app.mailbox },
+            };
+            var stale: [256]u8 = @splat(0);
+            @memcpy(stale[0.."stale-delivered".len], "stale-delivered");
+            try std.testing.expect(surface_mailbox.push(.{ .set_title = stale }, .instant) != 0);
+            title_surface.core_surface.id = 0x7171F;
+            try core_app.tick(&app);
+            try std.testing.expect(core_app.mailbox.len == 0);
+            try std.testing.expect(title_surface.title == null);
+        }
+
         // Unsafe work precedes safe work, so failing to defer it would close
         // the child / quit before the observable title reaches the fixture.
         try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .close = &closing_surface.core_surface }, .instant) != 0);
         try std.testing.expect(core_app.mailbox.push(std.testing.io, .quit, .instant) != 0);
         var title: [256]u8 = @splat(0);
         @memcpy(title[0.."modal-delivered".len], "modal-delivered");
-        try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .surface_message = .{ .surface = &title_surface.core_surface, .message = .{ .set_title = title } } }, .instant) != 0);
+        try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .surface_message = .{ .surface_id = title_surface.core_surface.id, .message = .{ .set_title = title } } }, .instant) != 0);
         try std.testing.expect(app.delivery.?.wake(c.WM_WINHOSTTY_WAKE));
         try std.testing.expect(title_surface.title == null);
         try std.testing.expectEqual(@as(usize, 0), fake.disconnects);

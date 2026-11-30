@@ -2564,12 +2564,16 @@ test "child exit report gives up on a full app mailbox once the surface is closi
     // The app thread set this before joining the IO thread, so it drains
     // nothing until that thread exits.
     var stopping: std.atomic.Value(bool) = .init(true);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try alloc.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer alloc.destroy(stand_in);
+    stand_in.id = 1;
     var td: termio.Termio.ThreadData = .{
         .alloc = alloc,
         .loop = undefined,
         .renderer_state = undefined,
         .surface_mailbox = .{
-            .surface = undefined,
+            .surface = stand_in,
             .app = .{ .rt_app = &rt_app, .mailbox = app_queue },
         },
         .backend = .{ .exec = .{

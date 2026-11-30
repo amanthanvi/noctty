@@ -522,7 +522,7 @@ fn drainMailbox(self: *App, rt_app: *apprt.App, mode: MailboxTickMode) !void {
                 request.release();
             },
             .close => |surface| self.closeSurface(surface),
-            .surface_message => |msg| self.surfaceMessage(msg.surface, msg.message),
+            .surface_message => |msg| self.surfaceMessage(msg.surface_id, msg.message),
             .redraw_surface => |surface| self.redrawSurface(rt_app, surface),
 
             // If we're quitting, then we set the quit flag and stop
@@ -684,9 +684,8 @@ test "modal mailbox drains past unsafe messages in a full producer queue" {
         const surface: *Surface = @ptrFromInt((i + 1) * @alignOf(Surface));
         try std.testing.expect(queue.push(std.testing.io, .{ .close = surface }, .instant) != 0);
     }
-    const surface: *Surface = @ptrFromInt(@alignOf(Surface));
     try std.testing.expect(queue.push(std.testing.io, .{ .surface_message = .{
-        .surface = surface,
+        .surface_id = 1,
         .message = .ring_bell,
     } }, .instant) != 0);
     try std.testing.expectEqual(@as(Mailbox.Queue.Size, 0), queue.push(std.testing.io, .quit, .instant));
@@ -711,9 +710,8 @@ test "modal mailbox bounds continuously refilled safe messages and requests foll
     var queue: Mailbox.Queue = .{};
     var pending: ModalMailbox = .{};
     defer pending.deinit(std.testing.allocator);
-    const surface: *Surface = @ptrFromInt(@alignOf(Surface));
     const message: Message = .{ .surface_message = .{
-        .surface = surface,
+        .surface_id = 1,
         .message = .ring_bell,
     } };
     try std.testing.expect(queue.push(std.testing.io, message, .instant) != 0);
@@ -778,7 +776,7 @@ test "modal mailbox retains unsafe FIFO order under an active outer handler" {
     // after that second message, even if a safe message overtakes it.
     try std.testing.expect(queue.push(std.testing.io, .{ .close = surfaces[2] }, .instant) != 0);
     try std.testing.expect(queue.push(std.testing.io, .{ .surface_message = .{
-        .surface = surfaces[0],
+        .surface_id = 1,
         .message = .ring_bell,
     } }, .instant) != 0);
     try std.testing.expect(queue.push(std.testing.io, .{ .close = surfaces[3] }, .instant) != 0);
@@ -803,9 +801,8 @@ test "modal mailbox retains owned automation on allocation failure" {
     var pending: ModalMailbox = .{};
     defer pending.deinit(std.testing.allocator);
     try std.testing.expect(queue.push(std.testing.io, .{ .automation_window_list = request }, .instant) != 0);
-    const surface: *Surface = @ptrFromInt(@alignOf(Surface));
     try std.testing.expect(queue.push(std.testing.io, .{ .surface_message = .{
-        .surface = surface,
+        .surface_id = 1,
         .message = .ring_bell,
     } }, .instant) != 0);
 
@@ -828,11 +825,10 @@ test "modal tick drains safely under an outer tick and rejects recursive modal d
     var app = testAutomationApp();
     defer app.modal_mailbox.deinit(app.alloc);
     const rt_app: *apprt.App = @ptrFromInt(@alignOf(apprt.App));
-    const surface: *Surface = @ptrFromInt(@alignOf(Surface));
     try std.testing.expect(app.mailbox.push(std.testing.io, .quit, .instant) != 0);
     const payload = try apprt.surface.Message.WriteReq.init(app.alloc, &@as([300]u8, @splat('x')));
     try std.testing.expect(app.mailbox.push(std.testing.io, .{ .surface_message = .{
-        .surface = surface,
+        .surface_id = 1,
         .message = .{ .pwd_change = payload },
     } }, .instant) != 0);
 
@@ -1617,20 +1613,17 @@ fn redrawSurface(
     );
 }
 
-/// Handle a window message
-fn surfaceMessage(self: *App, surface: *Surface, msg: apprt.surface.Message) !void {
-    // We want to ensure our window is still active. Window messages
-    // are quite rare and we normally don't have many windows so we do
-    // a simple linear search here.
-    if (self.hasSurface(surface)) {
-        try surface.handleMessage(msg);
+/// Handle a surface message
+fn surfaceMessage(self: *App, surface_id: u64, msg: apprt.surface.Message) !void {
+    // The surface may have closed before we handled the message, and a new
+    // surface may have been allocated at its address since: find it by id.
+    const surface = self.findSurfaceByID(surface_id) orelse {
+        // Not a problem, but the queued payload may own memory.
+        var dropped = msg;
+        dropped.deinit();
         return;
-    }
-
-    // Window was not found, it probably quit before we handled the message.
-    // Not a problem, but the queued payload may own memory.
-    var dropped = msg;
-    dropped.deinit();
+    };
+    try surface.handleMessage(msg);
 }
 
 fn hasSurface(self: *const App, surface: *const Surface) bool {
@@ -1694,9 +1687,10 @@ pub const Message = union(enum) {
     /// Quit
     quit: void,
 
-    /// A message for a specific surface.
+    /// A message for a specific surface. The surface may be freed, and its
+    /// address reused, before the message is handled.
     surface_message: struct {
-        surface: *Surface,
+        surface_id: u64,
         message: apprt.surface.Message,
     },
 

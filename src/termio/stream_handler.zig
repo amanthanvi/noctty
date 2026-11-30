@@ -2467,8 +2467,12 @@ test "semantic output capture follows real stream handler parser" {
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(std.testing.allocator);
     defer app_queue.destroy(std.testing.allocator);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
@@ -2709,8 +2713,12 @@ test "issue149 config change queues no color scheme report, even into a full mai
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(std.testing.allocator);
     defer app_queue.destroy(std.testing.allocator);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
@@ -2790,8 +2798,12 @@ test "issue149 OSC 10 and 11 queries format replies and preserve terminators" {
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(std.testing.allocator);
     defer app_queue.destroy(std.testing.allocator);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
@@ -3041,8 +3053,12 @@ test "cmd OSC 9;9 URI updates terminal pwd" {
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(alloc);
     defer app_queue.destroy(alloc);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
@@ -3115,6 +3131,8 @@ const TestStream = struct {
     renderer_state: renderer.State,
     rt_app: apprt.App,
     app_queue: *AppMailbox.Queue,
+    /// `Mailbox.push` reads the surface's id; the stand-in has only that.
+    stand_in: *std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")),
     stream: StreamHandler.Stream,
     /// The fixture's role: a test feeds the stream as the pty reader does
     /// (PLAN.md §2.7 RQ8). Entered last in `init`, exited last in `deinit`,
@@ -3154,6 +3172,9 @@ const TestStream = struct {
         self.rt_app.ui_thread_id = 0;
         self.app_queue = try AppMailbox.Queue.create(alloc);
         errdefer self.app_queue.destroy(alloc);
+        self.stand_in = try alloc.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+        errdefer alloc.destroy(self.stand_in);
+        self.stand_in.id = 1;
 
         self.stream = StreamHandler.Stream.init(.{
             .allocator = alloc,
@@ -3164,7 +3185,7 @@ const TestStream = struct {
                 .termio_mailbox = &self.termio_mailbox,
                 .stopping = options.stopping,
                 .surface_mailbox = .{
-                    .surface = undefined,
+                    .surface = self.stand_in,
                     .app = .{ .rt_app = &self.rt_app, .mailbox = self.app_queue },
                 },
                 .renderer_state = &self.renderer_state,
@@ -3188,6 +3209,7 @@ const TestStream = struct {
             message.deinit(alloc);
         }
         self.app_queue.destroy(alloc);
+        alloc.destroy(self.stand_in);
         self.termio_mailbox.deinit(alloc);
         self.term.deinit(alloc);
         self.role.exit();
