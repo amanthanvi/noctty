@@ -1107,11 +1107,13 @@ pub const Page = struct {
         // Clear our destination now matter what
         self.clearCells(dst_row, dst_left, dst_left + len);
 
-        // If src has no managed memory, this is very fast.
-        if (!src_row.managedMemory()) {
+        // If src has no managed memory, this is very fast. Placeholders
+        // have to be found to flag the destination row, so a row that has
+        // them takes the per-cell path too.
+        if (!src_row.managedMemory() and !src_row.kitty_virtual_placeholder) {
             fastmem.copy(Cell, dst_cells, src_cells);
         } else {
-            // Source has graphemes or hyperlinks...
+            // Source has graphemes, hyperlinks or placeholders...
             for (src_cells, dst_cells) |*src, *dst| {
                 dst.* = src.*;
                 if (src.hasGrapheme()) {
@@ -3844,6 +3846,28 @@ test "Page moveCells text-only" {
             rac.cell.content.codepoint.data,
         );
     }
+}
+
+test "Page moveCells kitty placeholder" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+
+    var page = try Page.init(.{
+        .cols = 10,
+        .rows = 10,
+        .styles = 8,
+    });
+    defer page.deinit();
+
+    const rac = page.getRowAndCell(3, 0);
+    rac.cell.* = .init(kitty.graphics.unicode.placeholder);
+    rac.row.kitty_virtual_placeholder = true;
+
+    const src = page.getRow(0);
+    const dst = page.getRow(1);
+    page.moveCells(src, 0, dst, 0, page.size.cols);
+
+    try testing.expect(dst.kitty_virtual_placeholder);
+    try testing.expect(!src.kitty_virtual_placeholder);
 }
 
 test "Page moveCells graphemes" {
