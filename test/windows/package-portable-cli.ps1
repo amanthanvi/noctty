@@ -60,6 +60,13 @@ foreach ($path in @($portableRoot, $portableExe, $portableCommand, $portableReso
     -Arguments @('+list-colors') `
     -ExpectedText 'alice blue = #f0f8ff'
 
+# The last line too: a plain list that is never flushed is cut short, and its first line alone still matches.
+& $shellHarness `
+    -Shell cmd `
+    -BinDir $portableRoot `
+    -Arguments @('+list-colors') `
+    -ExpectedText 'YellowGreen = #9acd32'
+
 & $shellHarness `
     -Shell powershell `
     -BinDir $portableRoot `
