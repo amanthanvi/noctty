@@ -30,6 +30,15 @@ From the repository root, with `<out>` a scratch directory outside the tree:
         --merge 738e3400f --tip 707db3620 --forward e95d0bff3 --forward 076e5806f --forward fcc104228 \
         --decisions <the reviewed ledger> --output <out>/residual-ledger.tsv
 
+## At the 1B.9 code head (8a4cc4804)
+
+1B.9 regenerated both ledgers once, with the same arguments and `--tip 8a4cc4804`, from the committed 1B.8 ledgers:
+`--decisions plans/1b/residual-ledger.tsv`, and `--prior plans/1b/dropped-delta.tsv` as committed, collapsed. With
+that prior the generator leaves the 79,997 uucode rows pending: they take D-uucode-file's disposition, reason,
+evidence and method once their count and the sha256 of their ids match its range, and are collapsed again. Every
+other row new at the tip was read; a row whose change comes only from 1B.9's port of an upstream commit reads
+`port of <sha> (§7.6)`.
+
 `plans/1b/dropped-delta.tsv` stores the 79,997 fork-delta rows of `src/build/uucode_tables.zig` as one row,
 `D-uucode-file` (QR-90 (a)); its header gives the rule that reproduces their count and the sha256 of their ids from a
 regenerated ledger. To use the committed ledger as `--prior`, give every one of those ids D-uucode-file's

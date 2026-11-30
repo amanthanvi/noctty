@@ -4,6 +4,10 @@
 # differential-oracle.tsv is written (with its dump hashes), each covered difference cites this file and row id.
 # id: stable key. input: the corpus case. class: the oracle's three-way classification the row expects. source: what
 # the difference follows from. claim: what alone may differ. check: what the capture must show.
+# Note (1B.9, Qe8O-3) on E-conpty-width-18-0 and -1: 1B.8's capture (9c32ac91c; plans/1b/differential-oracle.tsv)
+# measured neither input as this class. The branch differs from the 1A pre side in every view (cause `unicode-18`),
+# and at 80x24 synthetic/utf8-0000000000000001 the branch equals upstream. The rows' width-only claim between the branch
+# and upstream holds in every view.
 id	input	class	source	claim	check
 E-conpty-width-18-0	synthetic/utf8-0000000000000000	fork-owned semantics (branch = pre != upstream)	src/build/uucode_config.zig conpty_width_pins, measured in src/unicode/testdata/conpty_width.tsv (CONPTY-WIDTH-18 in docs/agents/log/conpty.md; PLAN 7.7, QR-55)	width only: each of Unicode 18's 990 newly wide code points in the case is one column on the branch (and the 1A pre side, where Unicode 17 left them narrow) and two upstream, so the cells, wraps and cursor after it shift; every code point, style and other cell equal once that shift is applied	at 1B's capture, the pair diff for this input is a width shift at pinned code points and nothing else
 E-conpty-width-18-1	synthetic/utf8-0000000000000001	fork-owned semantics (branch = pre != upstream)	src/build/uucode_config.zig conpty_width_pins, measured in src/unicode/testdata/conpty_width.tsv (CONPTY-WIDTH-18 in docs/agents/log/conpty.md; PLAN 7.7, QR-55)	width only: as E-conpty-width-18-0	at 1B's capture, the pair diff for this input is a width shift at pinned code points and nothing else
