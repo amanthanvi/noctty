@@ -304,9 +304,8 @@ pub fn threadEnter(
     // Create our pipe that we'll use to kill our read thread.
     // pipe[0] is the read end, pipe[1] is the write end.
     const pipe = try internal_os.pipe();
-    // Win32 handles: 0.15.2's posix.close was CloseHandle; 0.17's
-    // posix.system.close is the C runtime's, which takes no HANDLE
-    // (conpty-io-boundary 4.3).
+    // Win32 handles, closed with CloseHandle: 0.17's posix.system.close is
+    // the C runtime's, which takes no HANDLE (conpty-io-boundary 4.3).
     errdefer _ = windows.exp.kernel32.CloseHandle(pipe[0]);
     errdefer _ = windows.exp.kernel32.CloseHandle(pipe[1]);
 
@@ -1875,8 +1874,11 @@ pub const ReadThread = struct {
 
     /// How the reader calls `Termio.processOutput`: inlined, except in Debug,
     /// where a real call keeps the renderer-state lock it takes recorded as
-    /// processOutput's own. Zig 0.15.2 names the caller for a site inlined
-    /// into it (PLAN.md §2.7 RQ11, §19.1).
+    /// processOutput's own. Zig 0.15.2 named the caller for a site inlined
+    /// into it (PLAN.md §2.7 RQ11, §19.1); 0.17.1 names the inline frame
+    /// itself. The Debug call is kept, by the 1B.9 ruling: the Debug suite's
+    /// role pairs were measured with it, and inlining it is a change of its
+    /// own.
     const process_output_modifier: std.builtin.CallModifier =
         if (builtin.mode == .debug) .auto else .always_inline;
 

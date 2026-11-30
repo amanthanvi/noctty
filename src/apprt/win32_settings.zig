@@ -732,7 +732,7 @@ comptime {
             if (matches != 1) @compileError("Owned Settings descriptor needs exactly one adapter");
         }
     }
-    for (@typeInfo(@TypeOf(field_adapters)).@"struct".field_names) |adapter_name| {
+    for (std.meta.fieldNames(@TypeOf(field_adapters))) |adapter_name| {
         var matches: usize = 0;
         for (field_model.form_fields) |row| {
             if (std.mem.eql(u8, adapter_name, row.native.binding)) matches += 1;
@@ -15680,10 +15680,11 @@ test "settings the default config file is named only when every candidate it nee
 
 test "settings the All settings page refuses a share or device path before normalizing it" {
     const alloc = std.testing.allocator;
-    // `std.fs.path.resolve` must not see these. In Zig 0.15.2 it unwraps a
-    // null on a mixed-separator share such as `\\a\/`, a panic no `catch`
-    // stops, and the rest are no local file. Each is refused as given, by the
-    // read and by the default path's probe.
+    // In Zig 0.15.2 `std.fs.path.resolve` unwrapped a null on a
+    // mixed-separator share such as `\\a\/`, a panic no `catch` stops;
+    // 0.17.1's does not (settings.md trap 14). The refusal before `resolve`
+    // is kept: none of these is a local file. Each is refused as given, by
+    // the read and by the default path's probe.
     for ([_][]const u8{
         "\\\\a\\/",
         "//a/\\",
@@ -16741,9 +16742,9 @@ test "settings later labeled checkbox starts a layout run" {
 
 test "settings forgetting form clears every generated HWND" {
     var settings: SettingsWindow = undefined;
-    inline for (@typeInfo(FieldWindows).@"struct".field_names) |field_name| @field(settings.fields, field_name) = @ptrFromInt(1);
+    inline for (comptime std.meta.fieldNames(FieldWindows)) |field_name| @field(settings.fields, field_name) = @ptrFromInt(1);
     settings.forgetFormWindows();
-    inline for (@typeInfo(FieldWindows).@"struct".field_names) |field_name| try std.testing.expect(@field(settings.fields, field_name) == null);
+    inline for (comptime std.meta.fieldNames(FieldWindows)) |field_name| try std.testing.expect(@field(settings.fields, field_name) == null);
 }
 
 test "settings labeled checkbox arrow group never visits its static label" {

@@ -11,7 +11,12 @@
 # merged 1B tree: v1.4.0's count for upstream's code, the fork head's for fork code that tree keeps, so the v1.4.0
 # tree alone fails the fork's rows stale, and upstream's GTK runtime and Metal renderer, which 1B removes, have none.
 # The bundle's own dump tool, ci/astdump.zig, keeps its feature tests on std and its zig_version_string use (r42):
-# it builds with both pinned compilers by design. `setup-zig-step` (r41; r42: bound) names the one workflow step per
+# it builds with both pinned compilers by design. So do two fork files (1B.9): src/differential_oracle_build.zig,
+# the differential oracle's build overlay, whose one feature test on std picks each compiler's zig lib path, since
+# test/differential-oracle/stage.py builds it on 0.15.2 cut trees by design; and src/test_runner.zig, the copied
+# build-runner protocol: its compiler guard and its `.zig_version` message (its zig_version uses), and the version
+# string that message and its --results record carry.
+# `setup-zig-step` (r41; r42: bound) names the one workflow step per
 # self-test job whose setup-zig version is no literal: the job, the step, the step that produces the version and the
 # sha256 of that producer's text as ciyaml.py gives it (the 1A compiler's version, read at run time from the fixture's
 # build.zig.zon). Active toolchain pins and production shims have no other allowance. The history docs
@@ -20,8 +25,10 @@ prefix	docs/agents/log/	the self-correction log
 prefix	plans/stone-1a/	the history docs (1B.3, §7.8): the stepping stone's ledgers and drift report, which record the 1A tree's code and toolchain as they were
 prefix	plans/1b/	the history docs (1B.3, §7.8): the 1B merge's ledgers, which record each side's code as merged, the 1A toolchain's lines among them
 zig-version-use	src/build/zig.zig	requireZig: the build's check that the running compiler meets the minimum
+zig-version-use	src/test_runner.zig	the copied test runner: its comptime guard that the compiler is the Zig its build-runner protocol was copied from (0.17), and std.zig.Server's `.zig_version` message, which upstream Zig's runner sends the build runner
 zig-version-string-use	src/cli/version.zig	the version printer: the compiler's version string, read once to print it (round 35's Opus M2)
 zig-version-string-use	ci/astdump.zig	the gate's own dump tool: its format line names the compiler that built it, which the residue gate and the binding check compare with the tree's pin; it builds with both pinned compilers by design, since after the cutover the self-test still builds the 1A astdump with 0.15.2 (the user's decision, round 42)
+zig-version-string-use	src/test_runner.zig	the copied test runner: the compiler's version string, sent in std.zig.Server's `.zig_version` message as upstream Zig's runner does, and written in a --results record's `zig` line, which the ran-list compare checks (BUILD-DIFFERS zig)
 content	pkg/wuffs/src/main.zig	/// Copied from 0.15.2 stdlib (MIT license).	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/build/GhosttyExe.zig	// Crashes on x86_64 self-hosted on 0.15.1	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/datastruct/comparison.zig	// The contents of this file is largely based on testing.zig from the Zig 0.15.1	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
@@ -33,12 +40,12 @@ content	src/lib/compat/testing.zig	//! Code taken from 0.15.2 `std.testing`. See
 feature-tests	src/lib/tinyio/posix.zig	8	upstream's own feature tests on std at v1.4.0 (platform checks), by exact count
 feature-tests	src/os/file.zig	3	upstream's own feature tests on std at v1.4.0 (platform checks), by exact count
 feature-tests	ci/astdump.zig	3	the gate's own dump tool: its three feature tests on std select the 1A compiler's Ast or the 1B compiler's (legacy nodes, legacyAsm, ParseOptions), since it builds with both pinned compilers by design and after the cutover the self-test still builds the 1A astdump with 0.15.2 (the user's decision, round 42), by exact count
+feature-tests	src/differential_oracle_build.zig	1	the differential oracle's build overlay, which test/differential-oracle/stage.py copies onto a pre-cutover source copy (the stone, v1.4.0) built with that side's compiler: its one feature test on std picks 0.17's LazyPath.zig_lib or the 1A compiler's zig_lib_directory, since it builds with both pinned compilers by design (as ci/astdump.zig's)
 content	src/os/mach.zig	/// This is based heavily on the Zig 0.15.2 PageAllocator implementation,	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/os/mach.zig	/// with only the posix implementation. Zig 0.15.2 is MIT licensed.	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/quirks.zig	/// always optimized away in `ReleaseFast` mode, at least in Zig 0.15.2.	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/quirks_memset.zig	//! Zig 0.15 produced.	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/terminal/Terminal.zig	/// auto-vectorizes it as Zig 0.15 (LLVM 20) did.	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
-content	test/esctest/build.zig.zon	.minimum_zig_version = "0.15.1",	upstream's esctest sub-project pin at v1.4.0, not a fork build
 derived-tests	src/terminal/c/style.zig	2	upstream's own feature tests on a type derived from std at v1.4.0 (a type std's functions or @Type build), by exact count
 count	ci/controls.py	31	the full self-test, the fixture's historical consumer: its 0.15 soak controls (83, 88, 89), the residue controls' restored selections, the 1B proxies' pin it replaces as 1B.3 does, and history notes
 count	ci/role_compare3.py	5	the comparator's advisory path for a 0.15 run (--compiler 0.15), which controls 83, 88 and 89 exercise, and its history notes
@@ -52,8 +59,46 @@ count	ci/fixture/role-runs.tsv	3	the frozen fixture, approved at 31796f5d0: the 
 count	plans/upstream-drift-2026-08.md	1	the history docs (1B.3, §7.8): a dated upstream drift report, frozen when written
 count	plans/upstream-drift-2026-09.md	3	the history docs (1B.3, §7.8): a dated upstream drift report, frozen when written
 count	plans/upstream-drift-2026-10.md	5	the history docs (1B.3, §7.8): a dated upstream drift report, frozen when written
-count	docs/security-audit-paste-paths.md	2	the history docs (1B.3, §7.8): a dated security audit of the code and toolchain at its base revision, annotated as such
+count	docs/security-audit-paste-paths.md	3	the history docs (1B.3, §7.8): a dated security audit of the code and toolchain at its base revision, annotated as such (1B.6 items 12 and 18 added the third, beside 0.17.1's result)
 count	ci/fixture/build.zig.zon	1	the frozen fixture's build.zig.zon, the fixture revision's pin, which the self-test jobs read at run time to install the 1A compiler (§7.8's named exception, round 40's Opus M3 (b))
+count	ci/README.md	5	the 1B migration tools' documentation: the self-test's 0.15.2 controls (the binary-repeat twins and the import-spelling matrix, measured on Windows Zig 0.15.2) and the removed-identifier generator's two std inputs
+count	ci/lint_compiler_control.py	1	the compiler-control lint's import spellings, measured with Windows Zig 0.15.2, named in its comments
+count	ci/win_idents3.py	1	its definition: a use counts when the std identifier it reaches exists in 0.15.2 and not in 0.17.1
+count	ci/zig_bindings.py	1	the import-path canonicalisation's reason, what Zig 0.15.2 accepted (kept as a conservative over-report), in its documentation
+count	docs/windows-benchmark-methodology.md	1	a dated benchmark baseline: the compiler its figures were recorded with
+count	scripts/compare-test-ran-list.ps1	2	the ran-list compare's declared compiler crossing (-CompilerCrossing 0.15.2=0.17.1), which 1B's compares across compilers use (PLAN.md section 3.2), in its documentation
+count	src/apprt/win32.zig	1	history: tryLockExclusive makes the NT call because 0.15.2's std.fs.File.tryLock did not compile on Windows; 0.17.1's works, noted beside it
+count	src/apprt/win32/sys.zig	1	provenance: std's former OpenFile mapping, which openFile keeps (`BusyRule.zig015`): its 1 ms retry on a pending delete was Zig 0.15's sleep
+count	src/apprt/win32_prefixed_path.zig	4	provenance: the 1B body of `convert` replaced the wrapper of 0.15.2's std conversion, and its tests pin the values 0.15.2's sliceToPrefixedFileW returned and the bound its conversion overran (PATH-BOUND)
+count	src/apprt/win32_settings.zig	1	history: the All settings page's as-given refusal of a share or device path, first for 0.15.2's resolve panic
+count	src/os/env.zig	2	provenance: the ports of 0.15.2's std.process.getEnvVarOwned and hasEnvVarConstant, which 0.17 removed, with 0.15's error names
+count	src/os/file.zig	3	the two Zig 0.17 pin tests (council F3, QR-30): each names the 0.15.2 behaviour the port relies on 0.17.1 not having, and checks 0.17.1's
+count	src/os/local_path.zig	12	history notes: what 0.15.2's std.fs.path.resolve did (its panics on a rootless drive and on `\\a\/`, its share reading of a volume GUID root), each beside 0.17.1's behaviour and the refusal's own reason, the walk's results pinned to 0.15.2's (read from a run of it, measured with both compilers), and 0.15.2's single-use stackFallback beside 0.17's BufferFirstAllocator
+count	src/os/once.zig	4	provenance: std.once as 0.15.2 had it, which 0.17 removed, and the re-entry behaviour it keeps
+count	src/os/windows_ext.zig	2	provenance: 0.15.2's std.os.windows.CreateProcessW shape and wrapper, with its error mapping, which the fork keeps (0.17.1's kernel32 binding has another shape)
+count	src/process_shared.zig	1	history: why a line logged before global.init skips stderr, as the 1A tree's zeroed state did
+count	src/sync/isolated.zig	2	measurements: builtin.test_functions' order, measured on Zig 0.15.2, and each compiler's instantiation suffix, both of which the compare strips (dumps of 0.15.2 builds are still compared)
+count	src/sync/symbolise.zig	2	measurements: what DbgHelp names, measured on Zig 0.15.2 Debug, and §19.1's account of 0.15.2's inline sites
+count	src/terminal/kitty/graphics_image.zig	2	history: why kitty zlib decodes with WUFFS, and its regression frame: 0.15.2's buffered flate decoder reached unreachable on a fixed-Huffman match across its window (#570, ziglang/zig#24963)
+count	src/termio/Exec.zig	1	history: the Debug-only real processOutput call, for 0.15.2's naming of an inlined site's caller (RQ11, §19.1)
+count	src/termio/stream_handler.zig	1	history: the Debug-only real surfaceMessageWriter call, for 0.15.2's naming of an inlined site's caller (RQ11, §19.1)
+count	src/testing/bounded_fuzz.zig	2	history: the campaign was first written for 0.15.2's fuzzer, and its byte adapter for 0.15's byte input (1B.6 item 18 settled 0.17.1's zero-length seed: docs/security-audit-paste-paths.md)
+count	src/update/github_releases.zig	2	history: why the updater's own zip extractor replaces std.zip.extract (0.15.2's flate and its `stream.err.?`) and reads a local extra area rather than discarding it (0.15.2's positional discard at the end of a file)
+count	src/update/http_windows.zig	1	history: identity coding first kept update bodies away from 0.15.2's std.compress decoders (#570)
+count	test/windows/ci-scripts.ps1	22	the ran-list compare's self-test fixtures: records built by 0.15.2, and the declared crossing 0.15.2=0.17.1 the compare accepts
+count	test/windows/flagship/contracts/Contracts.22-OpenFileDirectory.ps1	2	the contract's subject: product opens keep 0.15.2's refusal of a directory (ZIG017-OPENFILE-DIR-01), and a reviewed Linux site's reason
+count	test/windows/ran-list-approved-skips.tsv	4	approved skips whose requires names a 0.15.2 ReleaseSafe list (RQ16): main's lists until 1B lands, which the forward merges carry (see Qe9R-8)
+count	test/windows/ran-list-fixtures/bytes.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/dots_output.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/forge.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/glued.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/leak.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/logged_error.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/multiline.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/names.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/printed.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/swap.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/test-skip-budget.json	1	a dated budget comment: a skip the 1B branch's run measured, beside 0.15.2's
 unresolved-origin	src/Surface.zig	2	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: nonliteral @field names on a method-call receiver, an address (r39: the key event's modifiers, released field by field)
 unresolved-origin	src/apprt/action.zig	2	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: @TypeOf(@field(action, field)) over the union's field names (a non-literal @field name), and a nonliteral @field on a member of a value the gate cannot name
 unresolved-origin	src/apprt/ipc.zig	2	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: @TypeOf(@field(action, field)) over the union's field names (a non-literal @field name), and a nonliteral @field on a member of a value the gate cannot name
@@ -67,10 +112,8 @@ unresolved-origin	src/apprt/win32_settings.zig	11	a feature test or nonliteral @
 unresolved-origin	src/apprt/win32_settings_fields.zig	11	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the fork's Settings dropdown checks on a SettingValue built by @Type through generics' parameter members and address-taken vars (r36: derived), and a nonliteral @field on a same-file call's result; fork code the merged 1B tree keeps (stale on the v1.4.0 tree alone)
 unresolved-origin	src/apprt/win32_theme.zig	2	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the fork's theme code: nonliteral @field names on a same-file call's result (fnref is outside the trusted set); fork code the merged 1B tree keeps (stale on the v1.4.0 tree alone)
 unresolved-origin	src/apprt/win32_toast_winrt.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the fork's toast code: a nonliteral @field name on a same-file call's result (fnref is outside the trusted set); fork code the merged 1B tree keeps (stale on the v1.4.0 tree alone)
-unresolved-origin	src/build/GhosttyResources.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: a nonliteral @field name on a derived object; upstream's version (the proxies hold a merge)
 unresolved-origin	src/cli/args.zig	4	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: nonliteral @field names on an address-taken var (the parsed config), and on vars that `@field` writes give a same-file call's result (r39)
-unresolved-origin	src/config/Config.zig	9	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the fork's Key lines and cloneValue: nonliteral @field names in a file that names builtin, Key's four feature tests, which rest on an address-taken var (`enumFields[0..i]`, a slice: r38's F5; r37: derived), and one on a var a `@field` write gives a derived value (r39); fork code v1.4.0 does not have (it holds the one cloneValue line), which the merged 1B tree keeps
-unresolved-origin	src/config/key.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: a nonliteral @field name on an address-taken var; upstream's key.zig (the proxies hold the fork's)
+unresolved-origin	src/config/Config.zig	8	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the fork's Key lines and cloneValue: Key's four feature tests, which rest on an address-taken var (`names[0..i]` and `&values`, the @Enum that builds Key: r38's F5; r37: derived), three nonliteral @field names on Key in a file that names builtin, and one on a var a `@field` write gives a derived value (r39); fork code v1.4.0 does not have (it holds the one cloneValue line), which the merged 1B tree keeps
 unresolved-origin	src/font/Collection.zig	4	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: nonliteral @field names on a same-file call's result (fnref is outside the trusted set)
 unresolved-origin	src/font/SharedGridSet.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the fork's nonliteral @field on an address-taken config, in a file that names builtin; fork code the merged 1B tree keeps (stale on the v1.4.0 tree alone)
 unresolved-origin	src/font/sprite/draw/symbols_for_legacy_computing_supplement.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: a nonliteral @field name on an address-taken var
@@ -81,6 +124,7 @@ unresolved-origin	src/lib/struct.zig	1	a feature test or nonliteral @field whose
 unresolved-origin	src/lib/union.zig	4	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the CValue of a TaggedUnion built by @Union from @typeInfo fields
 unresolved-origin	src/renderer/generic.zig	10	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the fork's frame-context checks, @hasDecl(@TypeOf(frame_ctx), ...), on a method-call receiver, an address (r39); the fork's lines in an upstream file, which the merged 1B tree keeps (stale on the v1.4.0 tree alone)
 unresolved-origin	src/renderer/opengl/shaders.zig	2	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: nonliteral @field names on an address-taken var
+unresolved-origin	src/sync/symbolise.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: the fork's DbgHelp loader: a nonliteral @field write's object, a var the write gives a capture's member (r39), as wgl.zig's loader; fork code v1.4.0 does not have, which the merged 1B tree keeps (stale on the v1.4.0 tree alone)
 unresolved-origin	src/terminal/PageList.zig	4	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: nonliteral @field names in a file that names builtin, on objects the gate cannot positively resolve
 unresolved-origin	src/terminal/Parser.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: a nonliteral @field name on a member of a value the gate cannot name
 unresolved-origin	src/terminal/modes.zig	1	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: a nonliteral @field name on a member of a value the gate cannot name

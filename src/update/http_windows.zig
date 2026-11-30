@@ -167,8 +167,11 @@ pub const Response = struct {
         var header_text: std.Io.Writer.Allocating = .init(alloc);
         defer header_text.deinit();
         // Identity only: the feed's JSON is small and release assets are
-        // already compressed, and refusing every other coding keeps update
-        // bodies away from Zig 0.15.2's std.compress decoders (#570).
+        // already compressed. Refusing every other coding first kept update
+        // bodies away from Zig 0.15.2's std.compress decoders (#570); 0.17.1's
+        // std flate no longer crashes, and the refusal is kept by decision
+        // (build-release-ci.md, the 2026-10-30 std flate entry: update
+        // traffic is decoded by WUFFS or not at all).
         try header_text.writer.writeAll("Accept-Encoding: identity\r\n");
         for (headers) |entry| {
             if (std.mem.indexOfAny(u8, entry.name, "\r\n:") != null or

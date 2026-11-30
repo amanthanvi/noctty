@@ -62,7 +62,7 @@ fn initPortableRootCache() void {
 
     // The first caller may run before the global state (and its Io) exists,
     // so the one-time lookup takes std's single-threaded Io: a blocking call
-    // on the calling thread, as 0.15.2's std.fs was.
+    // on the calling thread.
     const io = std.Io.Threaded.global_single_threaded.io();
     var exe_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe_dir = exe_dir_buf[0 .. std.process.executableDirPath(io, &exe_dir_buf) catch return];

@@ -1464,11 +1464,13 @@ pub const RecoveryLedgerLock = struct {
     const lock_range_len: windows.LARGE_INTEGER = 1;
 
     /// `std.fs.File.tryLock` did not compile on Windows in Zig 0.15.2 (its
-    /// `.none` arm returned `void` from a `!bool` function), so the NT call is
-    /// made directly with the same one-byte range `std` uses. Zig 0.17.1's
+    /// `.none` arm returned `void` from a `!bool` function), so the NT call
+    /// was made directly with the same one-byte range `std` uses. Zig 0.17.1's
     /// `std.Io.File.tryLock` works on Windows, with that range (measured:
     /// item (4) of the 2026-11-02 SETTINGS-POLISH-2 part B entry in
-    /// config.md), so this could become `file.tryLock(io, .exclusive)`.
+    /// config.md). The NT call is kept, by the 1B.9 ruling: it locks the
+    /// same range, and `file.tryLock(io, .exclusive)` replacing it is a
+    /// change of its own.
     fn tryLockExclusive(file: std.Io.File) !bool {
         var io_status_block: windows.IO_STATUS_BLOCK = undefined;
         sys.lockFile(
@@ -4275,7 +4277,7 @@ comptime {
         .{ terminal.formatter.TerminalFormatter.Extra, &want_terminal },
         .{ terminal.formatter.ScreenFormatter.Extra, &want_screen },
     }) |pair| {
-        const names = @typeInfo(pair[0]).@"struct".field_names;
+        const names = std.meta.fieldNames(pair[0]);
         if (names.len != pair[1].len) @compileError("the undo snapshot does not place every formatter extra");
         for (names, pair[1]) |name, want| {
             if (!std.mem.eql(u8, name, want)) @compileError("the undo snapshot does not place formatter extra " ++ name);

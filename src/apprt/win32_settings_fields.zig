@@ -407,7 +407,7 @@ pub fn assertCoverage(comptime owned_keys: anytype) void {
 }
 
 pub fn settingValue(config: *const Config, field: SettingField) SettingValue {
-    inline for (@typeInfo(SettingValue).@"union".field_names) |tag_name| {
+    inline for (comptime std.meta.fieldNames(SettingValue)) |tag_name| {
         const candidate: SettingField = @field(SettingField, tag_name);
         const spec = comptime descriptor(candidate);
         if (field == candidate) {

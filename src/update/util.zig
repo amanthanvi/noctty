@@ -10,9 +10,8 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 /// (`main_ghostty.zig` runs `maybeRunPortableUpdateHelper` ahead of
 /// `global.init`), and the check, stage and apply paths run on threads that
 /// have no `Io` of their own, so `global.io()` is not available to all of
-/// them. On Zig 0.15 none of these calls could be canceled; this instance has
-/// no cancelation either, and every call blocks on the calling thread as it
-/// did. Tests take `std.testing.io`.
+/// them. This instance has no cancelation, and every call blocks on the
+/// calling thread. Tests take `std.testing.io`.
 pub fn updateIo() std.Io {
     if (builtin.is_test) return std.testing.io;
     return std.Io.Threaded.global_single_threaded.io();

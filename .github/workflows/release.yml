@@ -9,7 +9,9 @@ on:
       mode:
         description: Build a new candidate, or promote the recorded candidate without rebuilding
         type: choice
-        options: [build, promote]
+        options:
+          - build
+          - promote
         default: build
       tag:
         description: Promote only - the soaked candidate tag

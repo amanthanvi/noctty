@@ -2957,7 +2957,7 @@ if ($objectRoot.GetType() -ne [System.Management.Automation.PSCustomObject] -or
 $frozenSetSha256 = [ordered]@{
     '.github/workflows/test.yml#windows-interactive' = '58e386fb04f90d48ea19665efda93d22812e977c8c78903555bafb67fe705c37'
     '.github/workflows/test.yml#run_interactive_win11' = '8110a2478d5a88e5efbb6abeb16b4da1a44255ff7489b1f18c2e99ef8820750f'
-    '.github/workflows/release.yml' = 'decce3c03743bc63867c85a5a83a3011d3cc16cc21793dda8796d3b5ca194388'
+    '.github/workflows/release.yml' = '1d1abab9d4575ef95fb88f7b5ffbf302eeb9d169af458aae6b7cb53e4aa98d2d'
     'test/windows/interactive-win11-job.ps1' = '8cf5b41cba40803748b193c09a9e19d42b47e5ece2e0262cd2c9f497a2cb0253'
     'test/windows/interactive-win11-validate.ps1' = 'cf24651acd8cf091201fc2f81ad1286f389543502c76124c8d2d08d97d0d4d66'
     'test/windows/flagship/Invoke-InteractiveWin11.ps1' = '189560bc3bc0f67fd26937fd31084176dafe60352703505e26eea5f39459e7ff'

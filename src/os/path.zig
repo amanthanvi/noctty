@@ -42,10 +42,10 @@ pub fn expand(
             .{},
         ) catch |err| switch (err) {
             error.FileNotFound => continue,
-            // A file another handle holds without sharing reads was
-            // `AccessDenied` on Zig 0.15; 0.17 retries it for about four
-            // seconds and reports `FileBusy`. Either way the search goes on
-            // to the next directory (re-check item 34).
+            // A file another handle holds without sharing reads: 0.17's
+            // open retries it for about four seconds and reports
+            // `FileBusy`; a denied read is `AccessDenied`. Either way the
+            // search goes on to the next directory (re-check item 34).
             error.AccessDenied, error.FileBusy => {
                 // Accumulate this and return it later so we can try other
                 // paths that we have access to.

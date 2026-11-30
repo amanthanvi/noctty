@@ -24,7 +24,8 @@ updates:
     # One pull request for every action that moved, not one each.
     groups:
       actions:
-        patterns: ["*"]
+        patterns:
+          - "*"
     # A release waits a week before it is proposed: a bad or compromised
     # release is usually withdrawn within days.
     cooldown:

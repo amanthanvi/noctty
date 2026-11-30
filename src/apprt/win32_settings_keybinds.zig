@@ -340,7 +340,7 @@ fn writeFlags(writer: *std.Io.Writer, flags: Binding.Flags) !void {
 /// the names and the values in two parallel lists).
 const action_tags = tags: {
     @setEvalBranchQuota(100_000);
-    const info = @typeInfo(std.meta.Tag(Binding.Action)).@"enum";
+    const info = @typeInfo(Binding.Action.Key).@"enum";
     var result: [info.field_names.len]struct { name: [:0]const u8, value: comptime_int } = undefined;
     for (info.field_names, info.field_values, &result) |name, value, *tag| tag.* = .{ .name = name, .value = value };
     break :tags result;

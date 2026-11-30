@@ -183,9 +183,11 @@ pub const StreamHandler = struct {
 
     /// Inline, as upstream's is, except in Debug, where a real function
     /// keeps the renderer-state relock below recorded as its own: Zig 0.15.2
-    /// names the caller for a site inlined into it (PLAN.md §2.7 RQ11,
-    /// §19.1). Release code is the inline fn's, as Exec.zig's reader keeps
-    /// its always_inline processOutput call outside Debug.
+    /// named the caller for a site inlined into it (PLAN.md §2.7 RQ11,
+    /// §19.1), and 0.17.1 names the inline frame itself. The Debug function is
+    /// kept, by the 1B.9 ruling, as Exec.zig's Debug processOutput call is.
+    /// Release code is the inline fn's, as Exec.zig's reader keeps its
+    /// always_inline processOutput call outside Debug.
     const surface_message_writer_cc: std.builtin.CallingConvention =
         if (builtin.mode == .debug) .auto else .@"inline";
 

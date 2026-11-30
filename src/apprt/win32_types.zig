@@ -14,8 +14,8 @@ pub const WPARAM = usize;
 pub const LPARAM = isize;
 pub const HRESULT = i32;
 pub const GUID = windows.GUID;
-/// The Win32 `BOOL`: a plain `int`, the SDK's own type. Std's `win32_types.BOOL` is
-/// an integer on Zig 0.15.2 and an enum on 0.17, so fork externs never name it
+/// The Win32 `BOOL`: a plain `int`, the SDK's own type. Std's `windows.BOOL` is
+/// an enum on 0.17 (`.FALSE`, `.TRUE`, `toBool`), so fork externs never name it
 /// (PLAN decision 13).
 pub const BOOL = c_int;
 pub const TRUE: BOOL = 1;
@@ -128,7 +128,8 @@ pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000;
 pub const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
 pub const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
 pub const FILE_FLAG_OVERLAPPED = 0x40000000;
-// NT-level options and codes, still passed to std's ntdll calls on 0.15.2.
+// NT-level options and codes, as plain integers for the fork's own ntdll
+// externs (`win32/sys.zig` `NtCreateFile`); 0.17's std types them.
 pub const FILE_OPEN = 1;
 pub const FILE_OPEN_REPARSE_POINT = 0x00200000;
 pub const FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020;

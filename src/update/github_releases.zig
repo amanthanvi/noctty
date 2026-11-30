@@ -588,9 +588,9 @@ pub fn saveState(path: []const u8, state: *const State) !void {
         try writer.flush();
         try file.sync(updateIo());
     }
-    // Dir.rename selects Windows' POSIX rename semantics at our 1809 floor.
-    // On Zig 0.15 std.fs.renameAbsolute always used MoveFileExW, even at that
-    // floor; on 0.17 both take the same path.
+    // Dir.rename selects Windows' POSIX rename semantics at our 1809 floor
+    // (0.17's `std.Io.Threaded` tries `FileRenameInformationEx` with
+    // POSIX_SEMANTICS first).
     try std.Io.Dir.cwd().rename(temp_path, std.Io.Dir.cwd(), path, updateIo());
 }
 
@@ -2721,11 +2721,14 @@ fn validatePortableZipEntries(alloc: Allocator, zip_path: []const u8) !void {
 /// Extract a ZIP that `validatePortableZipEntries` accepted into
 /// `destination`, creating every entry relative to that handle.
 ///
-/// This replaces `std.zip.extract`, which inflates with Zig 0.15.2's
-/// std.compress.flate: a fixed-Huffman match that crosses the end of its
-/// 64 KiB window reaches `unreachable` there, a segfault in ReleaseFast
-/// (#570, ziglang/zig#24963), and for any malformed deflate entry it unwraps
-/// the file reader's null error (`stream.err.?`). The checks below are
+/// This replaces `std.zip.extract`, which inflated with Zig 0.15.2's
+/// std.compress.flate: a fixed-Huffman match that crossed the end of its
+/// 64 KiB window reached `unreachable` there, a segfault in ReleaseFast
+/// (#570, ziglang/zig#24963), and for any malformed deflate entry it
+/// unwrapped the file reader's null error (`stream.err.?`). 0.17.1's std
+/// fixes both; the replacement is kept by decision (build-release-ci.md, the
+/// 2026-10-30 std flate entry: update traffic is decoded by WUFFS or not at
+/// all), and for the checks std lacks. The checks below are
 /// std's; the inflater is WUFFS. Unlike std, a file's decoded size and CRC-32
 /// must match its central directory record, and a directory's recorded ones
 /// must be 0 (its stored bytes are not decoded, as in std).
@@ -2792,9 +2795,11 @@ fn extractPortableZipEntry(
     // As in std, the whole declared local extra area must be in the file,
     // and each field must fit inside it; a tail too short for a field is
     // ignored. Field contents are not needed, since zip64 sizes are refused
-    // above. Read the area rather than discard it: in Zig 0.15.2 a
-    // positional File.Reader's discard returns 0 at the end of the file, and
-    // discardAll then loops forever.
+    // above. The area is read rather than discarded: in Zig 0.15.2 a
+    // positional File.Reader's discard returned 0 at the end of the file, and
+    // discardAll then looped forever. 0.17.1's discard reports EndOfStream
+    // there; the read is kept, since it is bounded by the buffer and reports
+    // a cut-off area as EndOfStream itself (readSliceAll).
     const extra = buffers[0..local.extra_len];
     try zip_reader.seekTo(entry.file_offset + @sizeOf(std.zip.LocalFileHeader) + local.filename_len);
     try zip_reader.interface.readSliceAll(extra);

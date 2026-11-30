@@ -13,8 +13,8 @@
 
 const std = @import("std");
 
-/// `PATH_MAX_WIDE` of std's 0.15.2 `PathSpace`: the longest path the NT
-/// prefixed forms allow, in UTF-16 code units.
+/// std's `windows.PATH_MAX_WIDE`, the size of its `WindowsPathSpace`: the
+/// longest path the NT prefixed forms allow, in UTF-16 code units.
 pub const path_max_wide = 32767;
 
 pub const PathSpace = struct {

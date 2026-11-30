@@ -66,13 +66,11 @@ pub const names_attributed = switch (builtin.cpu.arch) {
 };
 
 /// Whether this build's isolated parents check a recorded function's name
-/// (RQ16): where names are attributed, in Debug on 0.15.2, and in Debug and
-/// ReleaseSafe from 0.17 on. 0.15.2's ReleaseSafe attributes only `noinline`
-/// functions (§19.2), so there the parents check the panic and the role, and
+/// (RQ16): wherever names are attributed, in Debug and ReleaseSafe alike
+/// (1B.6). Where they are not, the parents check the panic and the role, and
 /// a test left with nothing else to check, such as acceptance test 10's
 /// site shapes, is skipped.
-pub const names_checked = names_attributed and
-    (builtin.mode == .debug or builtin.zig_version.order(.{ .major = 0, .minor = 17, .patch = 0 }) != .lt);
+pub const names_checked = names_attributed;
 
 /// The symbolise mode's variables (`runFromEnvironment`): the raw dumps'
 /// directory, the directory the symbolised ones are written to (it must
@@ -967,13 +965,12 @@ test "symbolise names each site shape's acquiring function in this file" {
     try expectShapeLine(lines.next().?, "symboliseMethodSite");
     try expectShapeLine(lines.next().?, "symboliseNestedSite");
     // Each instantiation is its own symbol, its suffix the compare's to strip:
-    // `__anon_N` on 0.15.2, `__func_N` on 0.17.1 (`isolated.ShapeLine`).
+    // `__func_N` on 0.17.1 (`isolated.ShapeLine`).
     const first = lines.next().?;
     const second = lines.next().?;
     if (names_attributed) {
         errdefer std.debug.print("symbolise: the instantiation lines are\n{s}\n{s}\n", .{ first, second });
-        const instantiation = "src/sync/symbolise.zig:symboliseComptimeSite" ++
-            if (builtin.zig_version.order(.{ .major = 0, .minor = 17, .patch = 0 }) == .lt) "__anon_" else "__func_";
+        const instantiation = "src/sync/symbolise.zig:symboliseComptimeSite__func_";
         try expectInstantiationLine(first, instantiation);
         try expectInstantiationLine(second, instantiation);
         try testing.expect(!std.mem.eql(u8, first, second));
