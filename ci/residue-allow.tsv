@@ -61,6 +61,44 @@ count	plans/upstream-drift-2026-09.md	3	the history docs (1B.3, §7.8): a dated 
 count	plans/upstream-drift-2026-10.md	5	the history docs (1B.3, §7.8): a dated upstream drift report, frozen when written
 count	docs/security-audit-paste-paths.md	3	the history docs (1B.3, §7.8): a dated security audit of the code and toolchain at its base revision, annotated as such (1B.6 items 12 and 18 added the third, beside 0.17.1's result)
 count	ci/fixture/build.zig.zon	1	the frozen fixture's build.zig.zon, the fixture revision's pin, which the self-test jobs read at run time to install the 1A compiler (§7.8's named exception, round 40's Opus M3 (b))
+count	ci/README.md	5	the 1B migration tools' documentation: the self-test's 0.15.2 controls (the binary-repeat twins and the import-spelling matrix, measured on Windows Zig 0.15.2) and the removed-identifier generator's two std inputs
+count	ci/lint_compiler_control.py	1	the compiler-control lint's import spellings, measured with Windows Zig 0.15.2, named in its comments
+count	ci/win_idents3.py	1	its definition: a use counts when the std identifier it reaches exists in 0.15.2 and not in 0.17.1
+count	ci/zig_bindings.py	1	the import-path canonicalisation's reason, what Zig 0.15.2 accepted (kept as a conservative over-report), in its documentation
+count	docs/windows-benchmark-methodology.md	1	a dated benchmark baseline: the compiler its figures were recorded with
+count	scripts/compare-test-ran-list.ps1	2	the ran-list compare's declared compiler crossing (-CompilerCrossing 0.15.2=0.17.1), which 1B's compares across compilers use (PLAN.md section 3.2), in its documentation
+count	src/apprt/win32.zig	1	history: tryLockExclusive makes the NT call because 0.15.2's std.fs.File.tryLock did not compile on Windows; 0.17.1's works, noted beside it
+count	src/apprt/win32/sys.zig	1	provenance: std's former OpenFile mapping, which openFile keeps (`BusyRule.zig015`): its 1 ms retry on a pending delete was Zig 0.15's sleep
+count	src/apprt/win32_prefixed_path.zig	4	provenance: the 1B body of `convert` replaced the wrapper of 0.15.2's std conversion, and its tests pin the values 0.15.2's sliceToPrefixedFileW returned and the bound its conversion overran (PATH-BOUND)
+count	src/apprt/win32_settings.zig	1	history: the All settings page's as-given refusal of a share or device path, first for 0.15.2's resolve panic
+count	src/os/env.zig	2	provenance: the ports of 0.15.2's std.process.getEnvVarOwned and hasEnvVarConstant, which 0.17 removed, with 0.15's error names
+count	src/os/file.zig	3	the two Zig 0.17 pin tests (council F3, QR-30): each names the 0.15.2 behaviour the port relies on 0.17.1 not having, and checks 0.17.1's
+count	src/os/local_path.zig	12	history notes: what 0.15.2's std.fs.path.resolve did (its panics on a rootless drive and on `\\a\/`, its share reading of a volume GUID root), each beside 0.17.1's behaviour and the refusal's own reason, the walk's results pinned to 0.15.2's (read from a run of it, measured with both compilers), and 0.15.2's single-use stackFallback beside 0.17's BufferFirstAllocator
+count	src/os/once.zig	4	provenance: std.once as 0.15.2 had it, which 0.17 removed, and the re-entry behaviour it keeps
+count	src/os/windows_ext.zig	2	provenance: 0.15.2's std.os.windows.CreateProcessW shape and wrapper, with its error mapping, which the fork keeps (0.17.1's kernel32 binding has another shape)
+count	src/process_shared.zig	1	history: why a line logged before global.init skips stderr, as the 1A tree's zeroed state did
+count	src/sync/isolated.zig	2	measurements: builtin.test_functions' order, measured on Zig 0.15.2, and each compiler's instantiation suffix, both of which the compare strips (dumps of 0.15.2 builds are still compared)
+count	src/sync/symbolise.zig	2	measurements: what DbgHelp names, measured on Zig 0.15.2 Debug, and §19.1's account of 0.15.2's inline sites
+count	src/terminal/kitty/graphics_image.zig	2	history: why kitty zlib decodes with WUFFS, and its regression frame: 0.15.2's buffered flate decoder reached unreachable on a fixed-Huffman match across its window (#570, ziglang/zig#24963)
+count	src/termio/Exec.zig	1	history: the Debug-only real processOutput call, for 0.15.2's naming of an inlined site's caller (RQ11, §19.1)
+count	src/termio/stream_handler.zig	1	history: the Debug-only real surfaceMessageWriter call, for 0.15.2's naming of an inlined site's caller (RQ11, §19.1)
+count	src/testing/bounded_fuzz.zig	2	history: the campaign was first written for 0.15.2's fuzzer, and its byte adapter for 0.15's byte input (1B.6 item 18 settled 0.17.1's zero-length seed: docs/security-audit-paste-paths.md)
+count	src/update/github_releases.zig	2	history: why the updater's own zip extractor replaces std.zip.extract (0.15.2's flate and its `stream.err.?`) and reads a local extra area rather than discarding it (0.15.2's positional discard at the end of a file)
+count	src/update/http_windows.zig	1	history: identity coding first kept update bodies away from 0.15.2's std.compress decoders (#570)
+count	test/windows/ci-scripts.ps1	22	the ran-list compare's self-test fixtures: records built by 0.15.2, and the declared crossing 0.15.2=0.17.1 the compare accepts
+count	test/windows/flagship/contracts/Contracts.22-OpenFileDirectory.ps1	2	the contract's subject: product opens keep 0.15.2's refusal of a directory (ZIG017-OPENFILE-DIR-01), and a reviewed Linux site's reason
+count	test/windows/ran-list-approved-skips.tsv	4	approved skips whose requires names a 0.15.2 ReleaseSafe list (RQ16): main's lists until 1B lands, which the forward merges carry (see Qe9R-8)
+count	test/windows/ran-list-fixtures/bytes.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/dots_output.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/forge.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/glued.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/leak.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/logged_error.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/multiline.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/names.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/printed.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/ran-list-fixtures/swap.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
+count	test/windows/test-skip-budget.json	1	a dated budget comment: a skip the 1B branch's run measured, beside 0.15.2's
 unresolved-origin	src/Surface.zig	2	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: nonliteral @field names on a method-call receiver, an address (r39: the key event's modifiers, released field by field)
 unresolved-origin	src/apprt/action.zig	2	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: @TypeOf(@field(action, field)) over the union's field names (a non-literal @field name), and a nonliteral @field on a member of a value the gate cannot name
 unresolved-origin	src/apprt/ipc.zig	2	a feature test or nonliteral @field whose origin the default-deny gate cannot positively resolve, by exact count: @TypeOf(@field(action, field)) over the union's field names (a non-literal @field name), and a nonliteral @field on a member of a value the gate cannot name
