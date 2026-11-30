@@ -175,10 +175,13 @@ To refresh the pin:
    encoding.
 5. Package both architectures with `-RequireConPty`; the packager re-verifies
    the archive, each extracted file, and both PE machine types before staging.
-6. Read Microsoft Terminal's `NOTICE.md` and `src/inc/LibraryIncludes.h` at
-   the release tag that matches the new version, and update the "ConPTY's
-   third-party components" entry in `dist/windows/THIRD-PARTY-NOTICES.txt`.
-   The package itself carries no NOTICE file.
+6. Read Microsoft Terminal's `NOTICE.md`, `src/inc/LibraryIncludes.h` and
+   every `oss/*/cgmanifest.json` at the release tag that matches the new
+   version, and update the "ConPTY's third-party components" entry in
+   `dist/windows/THIRD-PARTY-NOTICES.txt`. Re-check the OpenConsole.exe parts
+   of its Unicode Character Database and X Window System color names entries
+   as well: `NOTICE.md` lists neither. The package itself carries no NOTICE
+   file.
 
 Microsoft's MIT text is committed as `dist/windows/LICENSE-conpty.txt` and is
 staged beside noctty's `LICENSE` in every portable and installer package. It

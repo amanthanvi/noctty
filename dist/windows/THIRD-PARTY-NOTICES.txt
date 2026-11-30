@@ -2757,7 +2757,10 @@ See [./licenses](./licenses) for licenses of code being used in the repo:
 ===============================================================================
 
 In:      noctty.exe (character tables generated from it at build time through
-         uucode; HarfBuzz and Oniguruma also carry tables generated from it)
+         uucode; HarfBuzz and Oniguruma also carry tables generated from it),
+         and OpenConsole.exe (ConPTY's console host carries character width
+         tables generated from Unicode 16.0.0,
+         src/types/CodepointWidthDetector.cpp in Microsoft Terminal)
 License: Unicode-3.0
 Project: https://www.unicode.org/ucd/
 Text:    licenses/LICENSE_unicode from the uucode 0.2.0 source
@@ -5384,8 +5387,11 @@ In:      OpenConsole.exe, the console host of the ConPTY pair noctty
 License: BSD-3-Clause (Chromium) and MIT (IntervalTree), as below. Microsoft's
          own code is under LICENSE-conpty.txt. OpenConsole.exe also has
          {fmt}, whose license needs no notice for object code, and
-         stb_rect_pack and Oklab code, both offered in the public domain.
-         Its X11 color names are in the X Window System color names entry.
+         stb_rect_pack, Oklab and wyhash code, all offered in the public
+         domain (wyhash under the Unlicense).
+         Its X11 color names are in the X Window System color names entry,
+         and its Unicode width tables in the Unicode Character Database
+         entry.
 Project: https://github.com/microsoft/terminal
 Text:    the chromium/base/numerics and interval_tree sections of NOTICE.md
          from the Microsoft Terminal source at tag v1.24.11911.0. That tag
