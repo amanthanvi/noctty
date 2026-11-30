@@ -175,14 +175,21 @@ To refresh the pin:
    encoding.
 5. Package both architectures with `-RequireConPty`; the packager re-verifies
    the archive, each extracted file, and both PE machine types before staging.
+6. Read Microsoft Terminal's `NOTICE.md` and `src/inc/LibraryIncludes.h` at
+   the release tag that matches the new version, and update the "ConPTY's
+   third-party components" entry in `dist/windows/THIRD-PARTY-NOTICES.txt`.
+   The package itself carries no NOTICE file.
 
 Microsoft's MIT text is committed as `dist/windows/LICENSE-conpty.txt` and is
-staged beside noctty's `LICENSE` in every portable and installer package.
+staged beside noctty's `LICENSE` in every portable and installer package. It
+covers Microsoft's own code in ConPTY, not the third-party code inside
+`OpenConsole.exe`.
 
 The license notices for every other third-party component the packages carry
 (the libraries and fonts compiled into `noctty.exe`, the Zig runtime in
 `noctty.com`, Microsoft's interface in `noctty-terminal-handoff-proxy.dll`,
-and the themes and shell scripts under `share`) are in
+the third-party code in ConPTY's `OpenConsole.exe`, and the themes and shell
+scripts under `share`) are in
 `dist/windows/THIRD-PARTY-NOTICES.txt`. Packaging stages it as
 `share\doc\noctty\THIRD-PARTY-NOTICES.txt` in both packages. It sits under
 `share` because every portable updater from 1.3.125 on refuses a payload file
@@ -192,7 +199,12 @@ its own source. Update the file in the same change that adds, removes or
 bumps a dependency, a bundled font, the theme pin or a vendored file, or that
 ports code or a table from another project. A release build's PDB lists the
 source files compiled in, but not data embedded in them, `@embedFile`
-targets, or Zig files that hold only tables, so check those as well.
+targets, Zig files that hold only tables, or the parts of a package under
+their own licenses (a subdirectory's COPYING, a license audit), so check
+those as well. It also cannot see inside a prebuilt binary noctty
+redistributes: when the ConPTY pin in `dist/windows/conpty-redist.json`
+changes, read Microsoft Terminal's `NOTICE.md` at the matching tag for the
+third-party code in `OpenConsole.exe`.
 
 In a native Windows ARM64 PowerShell process, the packaging script defaults
 to ARM64. An x64/emulated shell defaults to x64, even on ARM64 hardware.
