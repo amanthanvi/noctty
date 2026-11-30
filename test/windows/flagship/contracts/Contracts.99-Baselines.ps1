@@ -24,12 +24,14 @@ $reviewedArtifactDigests = @{
     # load/allocator smoke, retaining the staged portable CLI siblings, and
     # again when that smoke became the ghostty-vt.dll placeholder check
     # (load fails with ERROR_DLL_INIT_FAILED, no exports, its FileDescription),
-    # and again when v1.4.100 dropped that check with the placeholder.
+    # and again when v1.4.100 dropped that check with the placeholder, and
+    # again for 1B.9's C-P7, which adds a check of +list-colors' last line
+    # (a plain list that is never flushed still prints its first one).
     # This combined artifact intentionally differs from origin/main; its exact
     # SHA remains fail-closed tamper evidence, taken over the LF-canonical
     # bytes that .gitattributes now guarantees on every checkout.
     'test/windows/package-portable-cli.ps1' =
-        'edc0919e5e2951aba80f461be21cf8ba19911810454af00e6508c6c6af0b6f2b'
+        '76fa6afd334f4462f3b65cb85e45afe32eafc2e15d2afa8a0dbe770e062e4ff7'
 }
 foreach ($baselinePath in Get-ChildItem -LiteralPath (Join-Path $root 'baselines') -Filter '*.json') {
     Assert-JsonDocument `
