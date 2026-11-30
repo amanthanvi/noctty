@@ -693,12 +693,13 @@ pub const LoadingImage = struct {
 
     fn decompressZlib(self: *LoadingImage, alloc: Allocator) !void {
         // Use the WUFFS zlib decoder rather than std.compress.flate. Zig
-        // 0.15.2's buffered Decompress writes a fixed-Huffman match without
+        // 0.15.2's buffered Decompress wrote a fixed-Huffman match without
         // checking the room left in its 64 KiB window, so a match that
-        // crosses the window's end reaches `unreachable` (ziglang/zig#24963,
-        // fixed on master after 0.15). ReleaseFast turns that into an access
-        // violation on the io-reader thread (#570). WUFFS is already linked
-        // for PNG and is memory safe.
+        // crossed the window's end reached `unreachable` (ziglang/zig#24963),
+        // an access violation on the io-reader thread in ReleaseFast (#570).
+        // 0.17.1's std flate decodes that stream; WUFFS is kept by decision
+        // (terminal-core.md, 2026-10-29 #570 entry): it is memory safe and
+        // already linked for PNG, and upstream decodes zlib with it too.
         //
         // Raw formats know their decoded size, so the output is one
         // allocation of exactly that size when the stream is well formed.
@@ -2473,9 +2474,11 @@ const test_file_limits: LoadingImage.Limits = .{
 
 /// A 160x120 RGBA frame (76,800 bytes) compressed by zlib 1.3.1 with
 /// `Z_FIXED`, so every block uses the fixed Huffman code. Its output crosses
-/// the 64 KiB window that Zig 0.15.2's buffered flate decoder decodes into,
-/// and that decoder reaches `unreachable` (an access violation in ReleaseFast)
-/// when a fixed-block match straddles the window's end (#570).
+/// the 64 KiB window that Zig 0.15.2's buffered flate decoder decoded into,
+/// and that decoder reached `unreachable` (an access violation in ReleaseFast)
+/// when a fixed-block match straddled the window's end (#570). 0.17.1's std
+/// flate decodes it whole; the frame stays as the regression test of the
+/// WUFFS path kitty zlib keeps.
 const fixed_huffman_frame = @embedFile("testdata/image-rgba-zlib_deflate_fixed-160x120-raw.data");
 
 /// The pixels of `fixed_huffman_frame`: opaque black bars on rows 0-19 and

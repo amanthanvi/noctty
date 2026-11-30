@@ -1874,8 +1874,11 @@ pub const ReadThread = struct {
 
     /// How the reader calls `Termio.processOutput`: inlined, except in Debug,
     /// where a real call keeps the renderer-state lock it takes recorded as
-    /// processOutput's own. Zig 0.15.2 names the caller for a site inlined
-    /// into it (PLAN.md §2.7 RQ11, §19.1).
+    /// processOutput's own. Zig 0.15.2 named the caller for a site inlined
+    /// into it (PLAN.md §2.7 RQ11, §19.1); 0.17.1 names the inline frame
+    /// itself. The Debug call is kept, by the 1B.9 ruling: the Debug suite's
+    /// role pairs were measured with it, and inlining it is a change of its
+    /// own.
     const process_output_modifier: std.builtin.CallModifier =
         if (builtin.mode == .debug) .auto else .always_inline;
 
