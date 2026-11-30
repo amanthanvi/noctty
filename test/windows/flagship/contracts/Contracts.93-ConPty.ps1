@@ -10,6 +10,14 @@ Assert-WorkflowContract `
     -Path $windowsPackager `
     -Pattern '(?ms)\. \(Join-Path \$PSScriptRoot "conpty-redist\.ps1"\).*?foreach \(\$runtimeFile in \$runtimeFiles\).*?Invoke-SignFile.*?Install-ConPtyRedist.*?-PinPath \$conptyPinPath.*?-Architecture \$Architecture.*?-Destination \$portableRoot.*?-CacheRoot \$conptyCacheRoot.*?-RequireConPty:\$RequireConPty.*?if \(\$conptyStaged\) \{.*?Copy-Item.*?LICENSE-conpty\.txt.*?\}' `
     -Description 'Windows packaging stages pinned ConPTY after the noctty-only signing loop and includes its license only with the pair'
+# The third-party notices stay under share\: every portable updater from
+# 1.3.125 on refuses a payload file at the root that managed_entries does not
+# name, and accepts any file under share\. Each step is anchored at the start
+# of its line, so commenting one out fails the contract.
+Assert-WorkflowContract `
+    -Path $windowsPackager `
+    -Pattern '(?ms)^\$thirdPartyNoticesPath = Join-Path \$repoRoot "dist/windows/THIRD-PARTY-NOTICES\.txt"\r?$.*?^\s*Copy-Tree -Source \$zigOutShare -Destination \$portableRoot\r?$.*?^\s*\$thirdPartyNoticesStaged = Join-Path \$portableRoot "share\\doc\\noctty\\THIRD-PARTY-NOTICES\.txt"\r?$.*?^\s*Copy-Item -LiteralPath \$thirdPartyNoticesPath -Destination \$thirdPartyNoticesStaged -Force\r?$.*?^\s*Write-Host "Packaging phase: create portable zip"\r?$' `
+    -Description 'Windows packaging stages the third-party notices under share\doc\noctty, after the share tree and before the portable ZIP and Setup are made from it'
 Assert-WorkflowContract `
     -Path $windowsPackageBuilder `
     -Pattern '(?ms)\[switch\]\$RequireConPty.*?if \(\$RequireConPty\) \{\s*\$packageArgs\.RequireConPty = \$true\s*\}.*?package-windows\.ps1.*?@packageArgs' `

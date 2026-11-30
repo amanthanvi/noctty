@@ -75,6 +75,7 @@ $runtimeFiles = @(
 )
 $licensePath = Join-Path $repoRoot "LICENSE"
 $conptyLicensePath = Join-Path $repoRoot "dist/windows/LICENSE-conpty.txt"
+$thirdPartyNoticesPath = Join-Path $repoRoot "dist/windows/THIRD-PARTY-NOTICES.txt"
 $conptyPinPath = Join-Path $repoRoot "dist/windows/conpty-redist.json"
 $conptyCacheRoot = Join-Path $localAppData "noctty/cache/conpty"
 $readmePath = Join-Path $repoRoot "README.md"
@@ -694,6 +695,15 @@ try {
     if ((Test-Path -LiteralPath $libVtPkgConfigDir) -and -not (Get-ChildItem -LiteralPath $libVtPkgConfigDir -Force)) {
         Remove-Item -LiteralPath $libVtPkgConfigDir -Force
     }
+
+    # The license notices for the third-party code, fonts and data both
+    # packages carry. They go under share\, never at the portable root: every
+    # portable updater from 1.3.125 on refuses a payload file at the root that
+    # its managed_entries (src/update/portable_apply.zig) does not name, and
+    # accepts any file under share\. Setup installs this tree as it is.
+    $thirdPartyNoticesStaged = Join-Path $portableRoot "share\doc\noctty\THIRD-PARTY-NOTICES.txt"
+    New-Item -ItemType Directory -Path (Split-Path -Parent $thirdPartyNoticesStaged) -Force | Out-Null
+    Copy-Item -LiteralPath $thirdPartyNoticesPath -Destination $thirdPartyNoticesStaged -Force
 
     # The compiled entries for TERM=xterm-ghostty that the build writes on
     # Windows. They mark the resources directory (src/os/resourcesdir.zig)

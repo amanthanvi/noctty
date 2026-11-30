@@ -179,6 +179,18 @@ To refresh the pin:
 Microsoft's MIT text is committed as `dist/windows/LICENSE-conpty.txt` and is
 staged beside noctty's `LICENSE` in every portable and installer package.
 
+The license notices for every other third-party component the packages carry
+(the libraries and fonts compiled into `noctty.exe`, the Zig runtime in
+`noctty.com`, Microsoft's interface in `noctty-terminal-handoff-proxy.dll`,
+and the themes and shell scripts under `share`) are in
+`dist/windows/THIRD-PARTY-NOTICES.txt`. Packaging stages it as
+`share\doc\noctty\THIRD-PARTY-NOTICES.txt` in both packages. It sits under
+`share` because every portable updater from 1.3.125 on refuses a payload file
+at the package root that its managed list does not name, and accepts any file
+under `share`. Each entry gives the component's license text unchanged from
+its own source. Update the file in the same change that adds, removes or
+bumps a dependency, a bundled font, the theme pin or a vendored file.
+
 In a native Windows ARM64 PowerShell process, the packaging script defaults
 to ARM64. An x64/emulated shell defaults to x64, even on ARM64 hardware.
 Pass `-Architecture x64` or `-Architecture arm64` explicitly when you need a
