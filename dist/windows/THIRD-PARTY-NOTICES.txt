@@ -3,8 +3,9 @@ noctty third-party notices
 
 noctty is a fork of Ghostty. Ghostty's code and noctty's changes to it are
 under the MIT license in LICENSE, at the top of this package. Microsoft's
-ConPTY (conpty.dll and OpenConsole.exe) is under the MIT license in
-LICENSE-conpty.txt, beside it.
+code in ConPTY (conpty.dll and OpenConsole.exe) is under the MIT license in
+LICENSE-conpty.txt, beside it; the third-party code inside OpenConsole.exe is
+in the "ConPTY's third-party components" entry below.
 
 This file gives the license notices for the other third-party code, fonts and
 data that noctty's Windows packages carry: the portable ZIP and Setup, for
@@ -26,26 +27,28 @@ Contents
  8. Highway 1.2.0
  9. libpng 1.6.43
 10. libxev
-11. Oniguruma 6.9.9
-12. simdutf 9.0.0
-13. SPIRV-Cross
-14. stb
-15. UTF-8 decoder by Bjoern Hoehrmann
-16. uucode 0.2.0
-17. Unicode Character Database 17.0.0
-18. Wuffs 0.4
-19. X Window System color names (rgb.txt)
-20. z2d 0.10.0
-21. Zig 0.15.2 standard library and compiler-rt
-22. zlib 1.3.1
-23. JetBrains Mono 2.304
-24. Noto Color Emoji 2.034 and Noto Emoji 1.002
-25. Nerd Fonts 3.4.0
-26. ProggyClean (Dear ImGui's built-in font)
-27. Microsoft Terminal (ITerminalHandoff)
-28. iTerm2-Color-Schemes
-29. bash-preexec 0.6.0
-30. kitty shell integration
+11. ncurses terminfo capability names
+12. Oniguruma 6.9.9
+13. simdutf 9.0.0
+14. SPIRV-Cross
+15. stb
+16. UTF-8 decoder by Bjoern Hoehrmann
+17. uucode 0.2.0
+18. Unicode Character Database 17.0.0
+19. Wuffs 0.4
+20. X Window System color names (rgb.txt)
+21. z2d 0.10.0
+22. Zig 0.15.2 standard library and compiler-rt
+23. zlib 1.3.1
+24. JetBrains Mono 2.304
+25. Noto Color Emoji 2.034 and Noto Emoji 1.002
+26. Nerd Fonts 3.4.0
+27. ProggyClean (Dear ImGui's built-in font)
+28. Microsoft Terminal (ITerminalHandoff)
+29. ConPTY's third-party components
+30. iTerm2-Color-Schemes
+31. bash-preexec 0.6.0
+32. kitty shell integration
 
 ===============================================================================
 1. Dear ImGui 1.92.5 (docking branch)
@@ -2030,7 +2033,48 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ===============================================================================
-11. Oniguruma 6.9.9
+11. ncurses terminfo capability names
+===============================================================================
+
+In:      noctty.exe: the capability names of the compiled terminfo format
+         (src/terminfo/caps.zig), which it uses to install its terminfo, are
+         copied from ncurses' include/Caps (revision 1.48)
+License: MIT-style (X11), as below
+Project: https://invisible-island.net/ncurses/
+Text:    the notice at the top of include/Caps revision 1.48, from ncurses 6.4
+         (tag v6_4 of https://github.com/ThomasDickey/ncurses-snapshots)
+
+##############################################################################
+# Copyright 2019-2020,2021 Thomas E. Dickey                                  #
+# Copyright 1998-2015,2016 Free Software Foundation, Inc.                    #
+#                                                                            #
+# Permission is hereby granted, free of charge, to any person obtaining a    #
+# copy of this software and associated documentation files (the "Software"), #
+# to deal in the Software without restriction, including without limitation  #
+# the rights to use, copy, modify, merge, publish, distribute, distribute    #
+# with modifications, sublicense, and/or sell copies of the Software, and to #
+# permit persons to whom the Software is furnished to do so, subject to the  #
+# following conditions:                                                      #
+#                                                                            #
+# The above copyright notice and this permission notice shall be included in #
+# all copies or substantial portions of the Software.                        #
+#                                                                            #
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR #
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,   #
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL    #
+# THE ABOVE COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER      #
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING    #
+# FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER        #
+# DEALINGS IN THE SOFTWARE.                                                  #
+#                                                                            #
+# Except as contained in this notice, the name(s) of the above copyright     #
+# holders shall not be used in advertising or otherwise to promote the sale, #
+# use or other dealings in this Software without prior written               #
+# authorization.                                                             #
+##############################################################################
+
+===============================================================================
+12. Oniguruma 6.9.9
 ===============================================================================
 
 In:      noctty.exe
@@ -2066,7 +2110,7 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
 ===============================================================================
-12. simdutf 9.0.0
+13. simdutf 9.0.0
 ===============================================================================
 
 In:      noctty.exe
@@ -2352,7 +2396,7 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 
 ===============================================================================
-13. SPIRV-Cross
+14. SPIRV-Cross
 ===============================================================================
 
 In:      noctty.exe (custom shader translation)
@@ -2598,7 +2642,7 @@ FROM,OUT OF OR IN CONNECTION WITH THE MATERIALS OR THE USE OR OTHER DEALINGS
 IN THE MATERIALS.
 
 ===============================================================================
-14. stb
+15. stb
 ===============================================================================
 
 In:      noctty.exe: stb_image and stb_image_resize, and the imstb_rectpack and
@@ -2648,7 +2692,7 @@ ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ===============================================================================
-15. UTF-8 decoder by Bjoern Hoehrmann
+16. UTF-8 decoder by Bjoern Hoehrmann
 ===============================================================================
 
 In:      noctty.exe (its UTF-8 decoder, src/terminal/UTF8Decoder.zig, is based
@@ -2669,7 +2713,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ===============================================================================
-16. uucode 0.2.0
+17. uucode 0.2.0
 ===============================================================================
 
 In:      noctty.exe
@@ -2709,7 +2753,7 @@ See [./licenses](./licenses) for licenses of code being used in the repo:
 * [LICENSE_unicode](./licenses/LICENSE_unicode)
 
 ===============================================================================
-17. Unicode Character Database 17.0.0
+18. Unicode Character Database 17.0.0
 ===============================================================================
 
 In:      noctty.exe (character tables generated from it at build time through
@@ -2761,7 +2805,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ===============================================================================
-18. Wuffs 0.4
+19. Wuffs 0.4
 ===============================================================================
 
 In:      noctty.exe (image decoding)
@@ -2796,10 +2840,12 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ===============================================================================
-19. X Window System color names (rgb.txt)
+20. X Window System color names (rgb.txt)
 ===============================================================================
 
-In:      noctty.exe (the X11 color names its color settings accept)
+In:      noctty.exe (the X11 color names its color settings accept), and
+         OpenConsole.exe (ConPTY's console host carries its own table of
+         them, src/types/colorTable.cpp in Microsoft Terminal)
 License: X11 and MIT, as below
 Project: https://gitlab.freedesktop.org/xorg/app/rgb
 Text:    COPYING from the X.Org rgb source (commit fb06ee0b71ec)
@@ -2850,7 +2896,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ===============================================================================
-20. z2d 0.10.0
+21. z2d 0.10.0
 ===============================================================================
 
 In:      noctty.exe (drawing the box, block and other glyphs noctty renders
@@ -3515,7 +3561,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 
 ===============================================================================
-21. Zig 0.15.2 standard library and compiler-rt
+22. Zig 0.15.2 standard library and compiler-rt
 ===============================================================================
 
 In:      noctty.exe and noctty.com (noctty is written in Zig, and some of
@@ -3783,7 +3829,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ===============================================================================
-22. zlib 1.3.1
+23. zlib 1.3.1
 ===============================================================================
 
 In:      noctty.exe
@@ -3815,7 +3861,7 @@ Copyright notice:
   jloup@gzip.org          madler@alumni.caltech.edu
 
 ===============================================================================
-23. JetBrains Mono 2.304
+24. JetBrains Mono 2.304
 ===============================================================================
 
 In:      noctty.exe (the default font: its variable upright and italic faces;
@@ -3919,7 +3965,7 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ===============================================================================
-24. Noto Color Emoji 2.034 and Noto Emoji 1.002
+25. Noto Color Emoji 2.034 and Noto Emoji 1.002
 ===============================================================================
 
 In:      noctty.exe (the fallback emoji fonts)
@@ -4028,7 +4074,7 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ===============================================================================
-25. Nerd Fonts 3.4.0
+26. Nerd Fonts 3.4.0
 ===============================================================================
 
 In:      noctty.exe: Symbols Nerd Font, and the glyph scaling table noctty
@@ -5249,7 +5295,7 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ===============================================================================
-26. ProggyClean (Dear ImGui's built-in font)
+27. ProggyClean (Dear ImGui's built-in font)
 ===============================================================================
 
 In:      noctty.exe (Dear ImGui embeds ProggyClean.ttf as its default font, in
@@ -5295,7 +5341,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ===============================================================================
-27. Microsoft Terminal (ITerminalHandoff)
+28. Microsoft Terminal (ITerminalHandoff)
 ===============================================================================
 
 In:      noctty-terminal-handoff-proxy.dll (generated from Microsoft's
@@ -5328,7 +5374,83 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ===============================================================================
-28. iTerm2-Color-Schemes
+29. ConPTY's third-party components
+===============================================================================
+
+In:      OpenConsole.exe, the console host of the ConPTY pair noctty
+         redistributes (Microsoft.Windows.Console.ConPTY 1.24.260710001).
+         Its common header, src/inc/LibraryIncludes.h, brings in Chromium's
+         base/numerics and Erik Garrison's IntervalTree.
+License: BSD-3-Clause (Chromium) and MIT (IntervalTree), as below. Microsoft's
+         own code is under LICENSE-conpty.txt. OpenConsole.exe also has
+         {fmt}, whose license needs no notice for object code, and
+         stb_rect_pack and Oklab code, both offered in the public domain.
+         Its X11 color names are in the X Window System color names entry.
+Project: https://github.com/microsoft/terminal
+Text:    the chromium/base/numerics and interval_tree sections of NOTICE.md
+         from the Microsoft Terminal source at tag v1.24.11911.0. That tag
+         was made on 2026-07-10, the date in the pinned package's version,
+         and NOTICE.md and LibraryIncludes.h are the same at every v1.24 tag.
+
+-------------------------------------------------------------------------------
+chromium/base/numerics
+(https://github.com/chromium/chromium/tree/master/base/numerics)
+-------------------------------------------------------------------------------
+
+Copyright 2015 The Chromium Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-------------------------------------------------------------------------------
+interval_tree (https://github.com/ekg/IntervalTree)
+-------------------------------------------------------------------------------
+
+Copyright (c) 2011 Erik Garrison
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+30. iTerm2-Color-Schemes
 ===============================================================================
 
 In:      share\ghostty\themes (the bundled color themes)
@@ -5363,7 +5485,7 @@ This license covers the iTerm-Color-Schemes repository collection of themes.
 The copyright/license for each individual theme belongs to the author of that theme.
 
 ===============================================================================
-29. bash-preexec 0.6.0
+31. bash-preexec 0.6.0
 ===============================================================================
 
 In:      share\ghostty\shell-integration\bash\bash-preexec.sh (modified)
@@ -5394,7 +5516,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ===============================================================================
-30. kitty shell integration
+32. kitty shell integration
 ===============================================================================
 
 In:      share\ghostty\shell-integration\bash\ghostty.bash,
