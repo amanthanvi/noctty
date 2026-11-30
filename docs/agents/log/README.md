@@ -493,15 +493,20 @@ Each item names an area file and the paths and symbols its entries cover.
   the updater (including `RegisterApplicationRestart` while an installer
   closes noctty, with `stagedInstallerRunning`; `pkg/wuffs/src/deflate.zig`,
   the raw DEFLATE decoder for update payloads; the files a portable payload
-  must hold and the ones it may drop: `managed_entries`, `retired_entries`,
+  must hold, may drop and may add: `managed_entries`, `retired_entries`,
   `legacy_updater_required_entries`, `portable_zip_carries_legacy_entries`,
   `requirePayloadEntries`, `swapPayload`, `rollback`, `fileMatches`,
-  `verifyBackupManifest`, `checkSetupRetiresLibVt`, `retired_placeholders`
-  and `checkPackagingStagesPlaceholders` in
-  `src/update/portable_apply.zig`, `verifyPortablePayload` and
+  `verifyBackupManifest`, `checkSetupRetiresLibVt`, `retired_placeholders`,
+  `checkPackagingStagesPlaceholders` and `isManagedRelativePath` in
+  `src/update/portable_apply.zig`, `verifyPortablePayload`,
+  `verifyPortablePayloadAgainstManifest` and
   `verifyInstalledPortablePayloadAgainstManifest` in
   `src/update/github_releases.zig`, and the packaging scripts'
-  `$runtimeFiles`; the portable ZIP's `ghostty-vt.dll` placeholder:
+  `$runtimeFiles`; the third-party license notices both packages carry,
+  `dist/windows/THIRD-PARTY-NOTICES.txt`, staged under `share\`, and the
+  inventory behind them (`llvm-pdbutil` file lists, `@embedFile`, provenance
+  notes, and `src/terminfo/caps.zig`, which carries ncurses' notice); the
+  portable ZIP's `ghostty-vt.dll` placeholder:
   `src/build/GhosttyVtStub.zig`, `src/ghostty_vt_stub/`,
   `scripts/ghostty-vt-stub.ps1` `Assert-GhosttyVtStub`, and its packaged
   smoke `test/windows/test_dll_init.c`), release workflows and package managers
