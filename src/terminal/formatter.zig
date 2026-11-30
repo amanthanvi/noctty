@@ -2317,11 +2317,16 @@ pub const PageFormatter = struct {
             // layout since we're primarily using it as a CSS wrapper.
             .html => {
                 try writer.writeAll("<a href=\"");
-                for (uri) |byte| try self.writeCodepoint(
-                    emit,
-                    writer,
-                    byte,
-                );
+                for (uri) |byte| switch (byte) {
+                    // The URI may not be valid UTF-8, so percent-encode
+                    // anything that isn't printable ASCII.
+                    0...0x20, 0x7F...0xFF => try writer.print(
+                        "%{X:0>2}",
+                        .{byte},
+                    ),
+
+                    else => try self.writeCodepoint(emit, writer, byte),
+                };
                 try writer.writeAll("\">");
             },
         }
@@ -8212,6 +8217,41 @@ test "Page HTML with hyperlinks" {
     try testing.expectEqualStrings(
         "<div style=\"font-family: monospace; white-space: pre;\">" ++
             "<a href=\"https://example.com\">link text</a> normal" ++
+            "</div>",
+        output,
+    );
+}
+
+test "Page HTML hyperlink href percent-encodes bytes outside printable ASCII" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    var t = try Terminal.init(io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+
+    // UTF-8, a space, an invalid byte, DEL, then HTML special characters.
+    s.nextSlice("\x1b]8;;https://example.com/caf\xC3\xA9 a\xFF\x7F?a=\"1\"&b=<2>\x1b\\link\x1b]8;;\x1b\\");
+
+    const pages = &t.screens.active.pages;
+    const page = pages.pages.last.?.page();
+    var formatter: PageFormatter = .init(page, .{ .emit = .html });
+
+    try formatter.format(&builder.writer);
+    const output = builder.writer.buffered();
+
+    try testing.expectEqualStrings(
+        "<div style=\"font-family: monospace; white-space: pre;\">" ++
+            "<a href=\"https://example.com/caf%C3%A9%20a%FF%7F?a=&quot;1&quot;&amp;b=&lt;2&gt;\">link</a>" ++
             "</div>",
         output,
     );
