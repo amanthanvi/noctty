@@ -90,9 +90,11 @@ exit `$compilerExit
         @{ Name = 'pr-mismatch'; Strict = $false; Engine = $mismatch; Invokes = $true; Warning = $mismatchPattern },
         @{ Name = 'pr-shim'; Strict = $false; Invokes = $true; Warning = 'has version unreadable' },
         @{ Name = 'pr-no-iscc'; Strict = $false; NoPathCompiler = $true; Invokes = $false; Warning = 'was not found.*Skipping installer build' },
-        @{ Name = 'pr-compile-error'; Strict = $false; Engine = $pin; Invokes = $true; ExitCode = 23; Error = 'ISCC\.exe failed with exit code 23' }
+        @{ Name = 'pr-compile-error'; Strict = $false; Engine = $pin; Invokes = $true; ExitCode = 23; Error = 'ISCC\.exe failed with exit code 23' },
+        @{ Name = 'local-required-no-iscc'; Strict = $false; RequireInstaller = $true; NoPathCompiler = $true; Invokes = $false; Error = 'was not found' }
     )) {
-        foreach ($RequireInstaller in $(if ($case.Strict) { $false, $true } else { $false })) {
+        $requireModes = if ($case.Strict) { $false, $true } elseif ($case.RequireInstaller) { $true } else { $false }
+        foreach ($RequireInstaller in $requireModes) {
             $stageBase = Join-Path $Fixture "$($case.Name)-$RequireInstaller"
             [void][IO.Directory]::CreateDirectory($stageBase)
             $portableRoot = Join-Path $stageBase 'noctty'
@@ -124,6 +126,49 @@ exit `$compilerExit
                 throw "Unexpected agreement or compiler side effects for $($case.Name) (RequireInstaller=$RequireInstaller)."
             }
         }
+    }
+}
+
+function Assert-InnoSetupDiscoveryOrder {
+    param([string] $Fixture)
+
+    # Installed-folder discovery with no PATH compiler and no App Paths registration: the 'Inno Setup 6'
+    # folder wins, then the newest real major folder from 6 up; Inno Setup 5 and renamed copies never do.
+    function Get-Command {}
+    function Get-Item {}
+    function Test-Path {
+        param($LiteralPath, $PathType)
+
+        $LiteralPath.StartsWith("$Fixture\", [StringComparison]::OrdinalIgnoreCase) -and
+            (Microsoft.PowerShell.Management\Test-Path @PSBoundParameters)
+    }
+
+    $programs = Join-Path $Fixture 'Programs'
+    foreach ($name in 'Inno Setup 5', 'Inno Setup 6', 'Inno Setup 7', 'Inno Setup 6.old') {
+        $folder = Join-Path $programs $name
+        [void][IO.Directory]::CreateDirectory($folder)
+        [IO.File]::WriteAllText((Join-Path $folder 'ISCC.exe'), 'non-executable compiler fixture')
+        [IO.File]::WriteAllText((Join-Path $folder 'ISCmplr.dll'), 'engine fixture')
+    }
+
+    foreach ($step in @(
+        @{ Remove = $null; Expected = 'Inno Setup 6' },
+        @{ Remove = 'Inno Setup 6'; Expected = 'Inno Setup 7' },
+        @{ Remove = 'Inno Setup 7'; Expected = $null }
+    )) {
+        if ($step.Remove) { [IO.Directory]::Delete((Join-Path $programs $step.Remove), $true) }
+        $warnings = @()
+        $found = Find-InnoSetupCompiler -LocalAppData $Fixture -WarningVariable warnings -WarningAction SilentlyContinue
+        $expectedPath = if ($step.Expected) { Join-Path (Join-Path $programs $step.Expected) 'ISCC.exe' } else { $null }
+        if ($found -ne $expectedPath) {
+            throw "Inno Setup discovery chose '$found' where '$expectedPath' was expected."
+        }
+        if (-not $step.Expected -and ($warnings.Count -ne 1 -or "$($warnings[0])" -cnotmatch 'was not found')) {
+            throw 'Discovery with only Inno Setup 5 and a renamed copy must warn that no compiler was found.'
+        }
+    }
+    Assert-PackageNoticeFailure -ExpectedMessage 'was not found' -Check {
+        Find-InnoSetupCompiler -LocalAppData $Fixture -RequireInstaller
     }
 }
 
@@ -203,6 +248,14 @@ function Invoke-PackageNoticeControls {
         $savedExitCode = $global:LASTEXITCODE
         try {
             Assert-PackagerInstallerStage -PackagerText ([IO.File]::ReadAllText($windowsPackager)) -Fixture $fixture -RepoRoot $RepoRoot
+        }
+        finally {
+            $global:LASTEXITCODE = $savedExitCode
+        }
+        $discoveryFixture = Join-Path $fixture 'discovery'
+        [void][IO.Directory]::CreateDirectory($discoveryFixture)
+        try {
+            Assert-InnoSetupDiscoveryOrder -Fixture $discoveryFixture
         }
         finally {
             $global:LASTEXITCODE = $savedExitCode

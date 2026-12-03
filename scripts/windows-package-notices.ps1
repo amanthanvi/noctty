@@ -29,7 +29,11 @@ function Find-InnoSetupCompiler {
         }
         foreach ($root in $installRoots) { Join-Path $root 'Inno Setup 6\ISCC.exe' }
         foreach ($root in $installRoots) {
+            # Only real major-version folders from 6 up, newest first: Inno Setup 5 can install beside them
+            # and can't compile noctty.iss, and a renamed copy such as 'Inno Setup 6.old' is not an install.
             Get-ChildItem -LiteralPath $root -Directory -Filter 'Inno Setup *' -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^Inno Setup (\d{1,3})$' -and [int]$Matches[1] -ge 6 } |
+                Sort-Object { [int]$_.Name.Substring('Inno Setup '.Length) } -Descending |
                 ForEach-Object { Join-Path $_.FullName 'ISCC.exe' }
         }
     )
