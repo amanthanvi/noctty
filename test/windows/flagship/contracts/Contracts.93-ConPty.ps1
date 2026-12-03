@@ -179,7 +179,8 @@ function Assert-InnoSetupDiscoveryOrder {
     foreach ($install in @(
         @($programs, 'Inno Setup 5'), @($programs, 'Inno Setup 6'), @($programs, 'Inno Setup 7'),
         @($programs, 'Inno Setup 10'), @($programs, 'Inno Setup 6.old'),
-        @($programs, "Inno Setup $([char]0x0667)"), @($x86, 'Inno Setup 9'), @($x64, 'Inno Setup 8')
+        @($programs, "Inno Setup $([char]0x0667)"), @($x86, 'Inno Setup 6'), @($x86, 'Inno Setup 9'),
+        @($x64, 'Inno Setup 6'), @($x64, 'Inno Setup 8')
     )) {
         $folders["$(Split-Path -Leaf $install[0])\$($install[1])"] = New-CompilerFixture (Join-Path $install[0] $install[1])
     }
@@ -193,7 +194,9 @@ function Assert-InnoSetupDiscoveryOrder {
         @{ PathHits = @($shim); AppPath = $registered; AppKey = 'HKLM:\SOFTWARE'; Expected = $registered },
         @{ PathHits = @($shim); AppPath = $registered; AppKey = 'HKLM:\SOFTWARE\WOW6432Node'; Expected = $registered },
         @{ PathHits = @($shim); Expected = $folders['Programs\Inno Setup 6'] },
-        @{ Uninstall = 'Programs\Inno Setup 6'; Expected = $folders['Programs\Inno Setup 10'] },
+        @{ Uninstall = 'Programs\Inno Setup 6'; Expected = $folders['Program Files (x86)\Inno Setup 6'] },
+        @{ Uninstall = 'Program Files (x86)\Inno Setup 6'; Expected = $folders['Program Files\Inno Setup 6'] },
+        @{ Uninstall = 'Program Files\Inno Setup 6'; Expected = $folders['Programs\Inno Setup 10'] },
         @{ Uninstall = 'Programs\Inno Setup 10'; Expected = $folders['Program Files (x86)\Inno Setup 9'] },
         @{ Uninstall = 'Program Files (x86)\Inno Setup 9'; Expected = $folders['Program Files\Inno Setup 8'] },
         @{ Uninstall = 'Program Files\Inno Setup 8'; Expected = $folders['Programs\Inno Setup 7'] },
@@ -215,6 +218,22 @@ function Assert-InnoSetupDiscoveryOrder {
     }
     Assert-PackageNoticeFailure -ExpectedMessage 'was not found' -Check {
         Find-InnoSetupCompiler -LocalAppData $Fixture -ProgramFilesRoots $x86, $x64 -RequireInstaller
+    }
+
+    # Without -ProgramFilesRoots, the scan lists the per-user Programs folder and both real Program Files
+    # folders. The stub records the folders and lists nothing, so the machine's installs stay out of it.
+    $pathHits = @()
+    $appPath = $null
+    $scanned = [Collections.Generic.List[string]]::new()
+    function Get-ChildItem {
+        param([string] $LiteralPath)
+
+        $scanned.Add($LiteralPath)
+    }
+    [void](Find-InnoSetupCompiler -LocalAppData $Fixture -WarningAction SilentlyContinue)
+    $defaultRoots = @($programs, 'C:\Program Files (x86)', 'C:\Program Files') -join '|'
+    if (($scanned -join '|') -cne $defaultRoots) {
+        throw "Inno Setup discovery scanned '$($scanned -join '|')' where '$defaultRoots' was expected."
     }
 }
 
