@@ -169,7 +169,7 @@ jobs:
           -Architecture arm64
           -Optimize ReleaseFast
           -RequireSymbols
-          -SkipInstaller
+          -RequireInstaller
 
       - name: Verify lazy OpenGL import contract
         shell: pwsh

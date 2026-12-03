@@ -222,14 +222,16 @@ specific target.
 
 If Inno Setup is available, `scripts/package-windows.ps1` also builds the
 installer. A version mismatch warns during local builds and fails when the
-release workflow passes `-RequirePinnedInnoSetup`. Portable package CI
-passes `-SkipInstaller`, so it does not discover or invoke Inno Setup.
+release workflow passes `-RequirePinnedInnoSetup`. The native ARM64 PR
+build requires an installer and uses the warning policy. The x64 portable
+smoke passes `-SkipInstaller` and bypasses Inno Setup.
 
 The packager checks and invokes the same real `ISCC.exe`, with
-`ISCmplr.dll` beside it. If a stale Chocolatey shim on PATH leads to no
-installed compiler, the message names the shim's path. Repair or remove
-that shim to restore installer discovery. Local packaging can still produce
-portable artifacts, and `-RequireInstaller` reports the missing compiler.
+`ISCmplr.dll` beside it. Discovery follows Scoop's `ISCC.shim` target and
+checks for real installations past Chocolatey's PATH shim. If no compiler
+can be found behind a shim, the message names the shim's path. Local builds
+can still produce portable artifacts, and `-RequireInstaller` reports the
+missing compiler.
 
 To exercise the local signing path, export these environment variables
 first:

@@ -564,13 +564,17 @@ function Test-InnoSetupPackageMode {
 
     $run = [regex]::Match($Step, '(?ms)^ {8}run: >\r?\n(?<script>(?: {10}[^\r\n]+\r?(?:\n|$))+)')
     $flag = '(?m)^ {10}' + [regex]::Escape("-$Mode") + '\r?$'
+    if ($Mode -ceq 'RequireInstaller' -and
+        $run.Groups['script'].Value -match '(?:^|\s)-(RequirePinnedInnoSetup|SkipInstaller)(?=[:\s]|$)') {
+        return $false
+    }
     $run.Success -and $run.Groups['script'].Value -cmatch '(?m)^ {10}\./scripts/build-package-windows\.ps1\r?$' -and
         [regex]::Matches($run.Groups['script'].Value, $flag).Count -eq 1
 }
 foreach ($mode in @(
     @{ Step = (Get-YamlStepBlock -Content $releaseWindowsJob -Name 'Build and package x64 release artifacts' -Source $releaseWorkflow); Flag = 'RequirePinnedInnoSetup' },
     @{ Step = (Get-YamlStepBlock -Content $releaseWindowsJob -Name 'Build and package ARM64 release artifacts' -Source $releaseWorkflow); Flag = 'RequirePinnedInnoSetup' },
-    @{ Step = $armBuildStep; Flag = 'SkipInstaller' }
+    @{ Step = $armBuildStep; Flag = 'RequireInstaller' }
 )) {
     if (-not (Test-InnoSetupPackageMode -Step $mode.Step -Mode $mode.Flag)) {
         throw "The packaging workflow step must pass -$($mode.Flag)."
@@ -583,6 +587,13 @@ foreach ($mode in @(
     $pattern = '(?ms)if \(\$' + $mode.Flag + '\) \{\s*' + [regex]::Escape($forward) + '\s*\}.*?package-windows\.ps1.*?@packageArgs'
     if ($packagingWrapper -cnotmatch $pattern -or $packagingWrapper.Replace($forward, '') -cmatch $pattern) {
         throw "The build-package wrapper must forward -$($mode.Flag)."
+    }
+}
+
+foreach ($forbiddenMode in 'RequirePinnedInnoSetup', 'SkipInstaller') {
+    $changedArmStep = $armBuildStep.Replace('-RequireInstaller', "-RequireInstaller`n          -$forbiddenMode")
+    if (Test-InnoSetupPackageMode -Step $changedArmStep -Mode 'RequireInstaller') {
+        throw "The ARM64 PR packaging control accepted -$forbiddenMode."
     }
 }
 

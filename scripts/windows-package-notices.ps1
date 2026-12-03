@@ -34,13 +34,22 @@ function Find-InnoSetupCompiler {
         if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
         if (-not $firstExecutable) { $firstExecutable = $candidate }
 
-        # Chocolatey's PATH shim has no compiler engine beside it.
-        if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $candidate) 'ISCmplr.dll') -PathType Leaf) {
-            return $candidate
-        }
+        $engine = Join-Path (Split-Path -Parent $candidate) 'ISCmplr.dll'
+        if (Test-Path -LiteralPath $engine -PathType Leaf) { return $candidate }
+
+        # Scoop writes the absolute executable path on the first line of ISCC.shim.
+        $shimPath = [IO.Path]::ChangeExtension($candidate, '.shim')
+        $shimLine = Get-Content -LiteralPath $shimPath -TotalCount 1 -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($shimLine -notmatch '^path = "(?<target>[A-Z]:\\[^"]+)"$') { continue }
+
+        $target = $Matches.target
+        if ([IO.Path]::GetFileName($target) -ine 'ISCC.exe' -or
+            -not (Test-Path -LiteralPath $target -PathType Leaf)) { continue }
+        $engine = Join-Path (Split-Path -Parent $target) 'ISCmplr.dll'
+        if (Test-Path -LiteralPath $engine -PathType Leaf) { return $target }
     }
     $problem = if ($firstExecutable) {
-        "ISCC.exe at '$firstExecutable' has no colocated ISCmplr.dll and no usable compiler was found. Repair or remove the stale shim."
+        "ISCC.exe at '$firstExecutable' has no colocated ISCmplr.dll and no usable compiler was found. Repair the installation or remove the unresolved shim."
     } else {
         'Inno Setup compiler (ISCC.exe) was not found.'
     }
@@ -86,7 +95,8 @@ function Write-InnoSetupLicense {
 
     $license = [IO.File]::ReadAllText($LicensePath).TrimEnd([char[]]"`r`n")
     $addendum = [IO.File]::ReadAllText($AddendumPath)
-    [IO.File]::WriteAllText($OutputPath, "$license`n`n$addendum")
+    $agreement = "$license`n`n$addendum" -replace '\r\n|\r|\n', "`r`n"
+    [IO.File]::WriteAllText($OutputPath, $agreement)
 }
 
 function Assert-PortableNoticeArchive {
