@@ -399,8 +399,9 @@ integration of their own.
 A Kitty image that a WSL program names by a Linux path (`/tmp/image.png`,
 `/mnt/c/...` included) or a `\\wsl.localhost` or `\\wsl$` path is not drawn;
 a drive-absolute path on a local Windows drive, such as
-`C:\Users\me\image.png`, is accepted. Like every Kitty image, it also needs
-the bundled ConPTY and the OpenGL renderer. See
+`C:\Users\me\image.png`, is accepted. Like every Kitty image, it also needs a
+ConPTY that passes Kitty commands (use the bundled one) and the OpenGL
+renderer. See
 [A Kitty image sent by file path is not drawn](#a-kitty-image-sent-by-file-path-is-not-drawn).
 
 For `cmd.exe`, noctty wraps the inherited `PROMPT` (or cmd's `$P$G` default)
@@ -3002,15 +3003,15 @@ noctty opens that file only by a drive-absolute path on a local drive
 symbolic link or junction on the way only when it leads to a local drive, and
 requires the opened file's final path to be on a drive letter
 (`terminal/kitty/windows.zig` `checkPath`, then `os/local_path.zig` `open`,
-then `checkCanonicalPath` on the opened file). It refuses each of these
-without contacting a share:
+then `checkCanonicalPath`, also in `terminal/kitty/windows.zig`, on the
+opened file). It refuses each of these without contacting a share:
 
 - a UNC path, including WSL's `\\wsl.localhost\<distro>\...` and
   `\\wsl$\<distro>\...`, or a device path (`\\?\`, `\\.\`, `\??\`);
 - a path that is not drive-absolute: a relative path, or a Linux path that a
   program inside WSL sends (`/tmp/image.png`, and `/mnt/c/Users/me/image.png`
   too), which Windows would read as rooted on noctty's own current drive
-  (`\tmp\image.png` there);
+  (`\tmp\image.png` for the first);
 - a path with a component that names a reserved device (`CON`, `NUL`,
   `COM1`);
 - a file on a mapped network drive or a SUBST drive, behind a link to a
@@ -3024,8 +3025,9 @@ A `t=t` file must also be in noctty's temporary folder (the one
 `tty-graphics-protocol` in its resolved path; otherwise it is refused and
 left in place. Shared memory (`t=s`) is not supported on Windows. A refused
 image draws nothing. While Kitty images are enabled (`image-storage-limit` is
-not 0), a command that carries an image id or number gets an error reply
-unless it sets `q=2` (see the replies item under
+not 0), a transmission that carries an image id or number gets an error reply
+unless it sets `q=2`, and a query (`a=q`) gets one only with an image id
+(`i=`; see the replies item under
 [Inline graphics](#inline-graphics-replies-sixel-and-memory)):
 `EINVAL: invalid data` for a refused, missing or unreadable file,
 `EINVAL: file path too long` for one over 32,767 bytes,
@@ -3046,24 +3048,25 @@ distribution included, and Windows reads a file through `\\wsl$` as that
 distribution's default Linux user, who need not be the pane's user.
 
 A program running in WSL can still show images in two ways. Both need what
-every Kitty image needs: the bundled ConPTY, which passed a measured Kitty
-command byte for byte (the tested in-box conhost dropped the whole command,
-and a command that names a file travels the same way; see
-[ConPTY source](#conpty-source)), and the OpenGL renderer (see
+every Kitty image needs: a ConPTY that passes Kitty commands, and the OpenGL
+renderer (see
 [GPU floor and OpenGL driver issues](#gpu-floor-and-opengl-driver-issues)).
+Use the bundled ConPTY, which passed a measured Kitty command byte for byte;
+the tested in-box conhost dropped the whole command, and a command that names
+a file travels the same way (see [ConPTY source](#conpty-source)).
 That command came from a native console program; neither way was run end to
 end through `wsl.exe` for this page. In each, keep the image and display
 keys, such as `a=T` to display the image and `f=100` for a PNG, and change
 the medium and its payload.
 
 - Send the image bytes inline (`t=d`, the default). If the file command used
-  `O` or `S`, send only the bytes they select and drop both keys.
-  Base64-encode the bytes and split them into chunks of at most 4096 bytes,
-  each but the last a multiple of 4 bytes, one Kitty command per chunk: the
-  image keys on the first only, later chunks with only `m` (and `q`), `m=1`
-  on every chunk but the last and `m=0` on the last. Finish one image before
-  sending another Kitty command. Resizing the pane during a long transfer can
-  break it (see the
+  `O` or `S`, send only the bytes they select and drop both keys. For a still
+  image, base64-encode the bytes and split the base64 text into chunks of at
+  most 4096 bytes, each but the last a multiple of 4 bytes, one Kitty command
+  per chunk: the image and display keys on the first only, later chunks with
+  only `m` (and `q`), `m=1` on every chunk but the last and `m=0` on the
+  last. Finish one image before sending another Kitty command. Resizing the
+  pane during a long transfer can break it (see the
   [transport catalog](windows-vt-conformance.md#conpty-transport-generations-and-mangling-catalog)).
 - Write the image to a file on a local Windows drive (under `/mnt/c/`, for
   example) and send, base64-encoded as for any file path, the Windows path
@@ -3073,9 +3076,10 @@ the medium and its payload.
   `/mnt/c/Users/<Windows user>/AppData/Local/Temp/`) with
   `tty-graphics-protocol` in its name.
 
-Either way, noctty takes under 400 MiB of image data and at most 10,000
-pixels a side, and `image-storage-limit` bounds what it keeps (see the memory
-item under [Inline graphics](#inline-graphics-replies-sixel-and-memory)).
+Either way, noctty takes at most 400 MiB of image data (under that for a file
+read to its end without `S`) and at most 10,000 pixels a side, and
+`image-storage-limit` bounds what it keeps (see the memory item under
+[Inline graphics](#inline-graphics-replies-sixel-and-memory)).
 
 A program that sends only Linux paths shows no images in a WSL pane. If it
 has a Windows build that sends drive-absolute paths on a local drive, run
