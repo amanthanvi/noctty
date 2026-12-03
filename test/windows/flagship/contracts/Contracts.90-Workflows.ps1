@@ -507,6 +507,16 @@ if ($releaseTests -notmatch '-Dcustom-shaders=true --summary all') {
     throw 'Release tests must use shipped shader support and report the test count.'
 }
 . (Join-Path $repoRoot 'scripts/windows-package-notices.ps1')
+function Assert-InnoSetupSourceTags {
+    param([string] $Text, [string] $Version)
+
+    $expectedTag = 'is-' + $Version.Replace('.', '_')
+    $tags = [regex]::Matches($Text, 'is-[0-9]+_[0-9]+_[0-9]+')
+    if ($tags.Count -eq 0 -or @($tags | Where-Object Value -CNE $expectedTag).Count -ne 0) {
+        throw 'The Inno Setup source tags must match the release pin.'
+    }
+}
+
 function Assert-InnoSetupNoticePin {
     param([string] $WorkflowText, [string] $NoticesText)
 
@@ -518,20 +528,84 @@ function Assert-InnoSetupNoticePin {
     if ($headings.Count -ne 1 -or $headings[0].Groups['version'].Value -cne $expectedVersion) {
         throw 'Entry 33 must name the Inno Setup version pinned in the release workflow.'
     }
+    Assert-InnoSetupSourceTags -Text $NoticesText -Version $expectedVersion
 }
 $innoNoticesText = Get-Content -LiteralPath (Join-Path $repoRoot 'dist/windows/THIRD-PARTY-NOTICES.txt') -Raw
 Assert-InnoSetupNoticePin -WorkflowText $releaseWindowsJob -NoticesText $innoNoticesText
 
-# Change only the workflow pin to prove stale notices are rejected.
 $innoPin = Get-ReleaseInnoSetupVersion -WorkflowText $releaseWindowsJob
 $changedInnoPin = if ($innoPin -ceq '0.0.1') { '0.0.2' } else { '0.0.1' }
 $changedInnoWorkflow = $releaseWindowsJob.Replace("innosetup --version=$innoPin ", "innosetup --version=$changedInnoPin ")
-try {
-    Assert-InnoSetupNoticePin -WorkflowText $changedInnoWorkflow -NoticesText $innoNoticesText
-    throw 'Inno Setup notice pin control accepted a changed release version.'
+$staleTag = 'is-' + $changedInnoPin.Replace('.', '_')
+$staleInnoLink = [regex]::new('is-[0-9]+_[0-9]+_[0-9]+').Replace($innoNoticesText, $staleTag, 1)
+foreach ($mutation in @(
+    @{
+        Workflow = $changedInnoWorkflow
+        Notices = $innoNoticesText
+        Failure = 'Entry 33 must name the Inno Setup version pinned in the release workflow.'
+    },
+    @{
+        Workflow = $releaseWindowsJob
+        Notices = $staleInnoLink
+        Failure = 'The Inno Setup source tags must match the release pin.'
+    }
+)) {
+    try {
+        Assert-InnoSetupNoticePin -WorkflowText $mutation.Workflow -NoticesText $mutation.Notices
+        throw "Inno Setup notice pin control accepted a mutation: $($mutation.Failure)"
+    }
+    catch {
+        if ($_.Exception.Message -cne $mutation.Failure) { throw }
+    }
 }
-catch {
-    if ($_.Exception.Message -cne 'Entry 33 must name the Inno Setup version pinned in the release workflow.') { throw }
+
+function Test-InnoSetupPackageMode {
+    param([string] $Step, [string] $Mode)
+
+    $run = [regex]::Match($Step, '(?ms)^ {8}run: >\r?\n(?<script>(?: {10}[^\r\n]+\r?(?:\n|$))+)')
+    $flag = '(?m)^ {10}' + [regex]::Escape("-$Mode") + '\r?$'
+    $run.Success -and $run.Groups['script'].Value -cmatch '(?m)^ {10}\./scripts/build-package-windows\.ps1\r?$' -and
+        [regex]::Matches($run.Groups['script'].Value, $flag).Count -eq 1
+}
+foreach ($mode in @(
+    @{ Step = (Get-YamlStepBlock -Content $releaseWindowsJob -Name 'Build and package x64 release artifacts' -Source $releaseWorkflow); Flag = 'RequirePinnedInnoSetup' },
+    @{ Step = (Get-YamlStepBlock -Content $releaseWindowsJob -Name 'Build and package ARM64 release artifacts' -Source $releaseWorkflow); Flag = 'RequirePinnedInnoSetup' },
+    @{ Step = $armBuildStep; Flag = 'SkipInstaller' }
+)) {
+    if (-not (Test-InnoSetupPackageMode -Step $mode.Step -Mode $mode.Flag)) {
+        throw "The packaging workflow step must pass -$($mode.Flag)."
+    }
+    if (Test-InnoSetupPackageMode -Step $mode.Step.Replace("-$($mode.Flag)", '') -Mode $mode.Flag) {
+        throw "The workflow control accepted removal of -$($mode.Flag)."
+    }
+    $packagingWrapper = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/build-package-windows.ps1') -Raw
+    $forward = '$packageArgs.' + $mode.Flag + ' = $true'
+    $pattern = '(?ms)if \(\$' + $mode.Flag + '\) \{\s*' + [regex]::Escape($forward) + '\s*\}.*?package-windows\.ps1.*?@packageArgs'
+    if ($packagingWrapper -cnotmatch $pattern -or $packagingWrapper.Replace($forward, '') -cmatch $pattern) {
+        throw "The build-package wrapper must forward -$($mode.Flag)."
+    }
+}
+
+function Test-SetupLicenseAgreement {
+    param([string] $AddendumText, [string] $InstallerText)
+
+    (Get-CanonicalTextSha256 -Text $AddendumText) -ceq '225179095826800f030b3ede384b81299ba48dd50415d0f502295a0d047f9141' -and
+        [regex]::Matches($InstallerText, '(?m)^LicenseFile=\{#OutputDir\}\\setup-license\.txt\r?$').Count -eq 1
+}
+$setupAddendumText = Get-Content -LiteralPath (Join-Path $repoRoot 'dist/windows/SETUP-RUNTIME-LICENSE.txt') -Raw
+$setupScriptText = Get-Content -LiteralPath (Join-Path $repoRoot 'dist/windows/noctty.iss') -Raw
+Assert-InnoSetupSourceTags -Text $setupAddendumText -Version $innoPin
+if (-not (Test-SetupLicenseAgreement -AddendumText $setupAddendumText -InstallerText $setupScriptText) -or
+    (Test-SetupLicenseAgreement -AddendumText ($setupAddendumText + 'changed') -InstallerText $setupScriptText) -or
+    (Test-SetupLicenseAgreement -AddendumText $setupAddendumText -InstallerText $setupScriptText.Replace('{#OutputDir}\setup-license.txt', '{#StageDir}\LICENSE'))) {
+    throw 'Setup must display the generated agreement with its approved runtime addendum.'
+}
+$setupAgreementOutput = '-OutputPath (Join-Path $stageBase "setup-license.txt")'
+$setupAgreementPattern = '(?ms)Write-InnoSetupLicense.*?-LicensePath \$licensePath.*?-AddendumPath \(Join-Path \$repoRoot "dist/windows/SETUP-RUNTIME-LICENSE\.txt"\).*?' +
+    [regex]::Escape($setupAgreementOutput) + '.*?& \$isccPath'
+if ($windowsPackagerText -cnotmatch $setupAgreementPattern -or
+    $windowsPackagerText.Replace($setupAgreementOutput, '') -cmatch $setupAgreementPattern) {
+    throw 'Windows packaging must write the displayed Setup license before invoking ISCC.'
 }
 Invoke-ContractTable -Contracts @(
     @{
@@ -2967,7 +3041,7 @@ if ($objectRoot.GetType() -ne [System.Management.Automation.PSCustomObject] -or
 $frozenSetSha256 = [ordered]@{
     '.github/workflows/test.yml#windows-interactive' = '44c05e4dac25e44cefaffa5922d191a8674dc4c349af08c18151bb3979adef70'
     '.github/workflows/test.yml#run_interactive_win11' = '8110a2478d5a88e5efbb6abeb16b4da1a44255ff7489b1f18c2e99ef8820750f'
-    '.github/workflows/release.yml' = '0d204a0cde96d60e5a38eb2294d1030c6b2cc67b8b3baeee66706a99216871d2'
+    '.github/workflows/release.yml' = '5c7910716f4e545bc7874a2097becbdc6ea64fadc6f874dbf54d5d29609e72ae'
     'test/windows/interactive-win11-job.ps1' = '8cf5b41cba40803748b193c09a9e19d42b47e5ece2e0262cd2c9f497a2cb0253'
     'test/windows/interactive-win11-validate.ps1' = 'cf24651acd8cf091201fc2f81ad1286f389543502c76124c8d2d08d97d0d4d66'
     'test/windows/flagship/Invoke-InteractiveWin11.ps1' = '189560bc3bc0f67fd26937fd31084176dafe60352703505e26eea5f39459e7ff'

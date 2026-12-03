@@ -31,15 +31,18 @@ try {
     if ($dirty.Count -ne 0) { throw 'Refusing provenance-bearing verification for a dirty worktree.' }
     $commit = (& git -C $repoRoot rev-parse HEAD).Trim()
     New-Item -ItemType Directory -Force -Path $outputPath | Out-Null
-    $arguments = @(
-        '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', (Join-Path $repoRoot 'test\windows\package-portable-cli.ps1'),
-        '-Version', $Version,
-        '-Architecture', 'x64'
-    )
-    if ($SkipPackage) { $arguments += '-SkipPackage' }
+    $shellArgs = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass')
+    [IO.File]::WriteAllText($transcriptPath, '')
+    if (-not $SkipPackage) {
+        & powershell.exe @shellArgs -File (Join-Path $repoRoot 'scripts\package-windows.ps1') `
+            -Version $Version -Architecture x64 -SkipInstaller *>> $transcriptPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Portable packaging exited with code $LASTEXITCODE."
+        }
+    }
 
-    & powershell.exe @arguments *> $transcriptPath
+    & powershell.exe @shellArgs -File (Join-Path $repoRoot 'test\windows\package-portable-cli.ps1') `
+        -Version $Version -Architecture x64 -SkipPackage *>> $transcriptPath
     if ($LASTEXITCODE -ne 0) {
         throw "Portable package CLI smoke exited with code $LASTEXITCODE."
     }

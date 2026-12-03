@@ -11,7 +11,9 @@ param(
 
     [switch]$RequireInstaller,
 
-    [switch]$AllowUnpinnedInnoSetup,
+    [switch]$RequirePinnedInnoSetup,
+
+    [switch]$SkipInstaller,
 
     [switch]$RequireSigning,
 
@@ -21,6 +23,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($SkipInstaller -and ($RequireInstaller -or $RequirePinnedInnoSetup)) {
+    throw "-SkipInstaller cannot be combined with an installer requirement."
+}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot "common.ps1")
 . (Join-Path $PSScriptRoot "windows-architecture.ps1")
@@ -823,32 +828,43 @@ try {
         $symbolsProduced = $true
     }
 
-    Write-Host "Packaging phase: build installer"
-    $isccPath = Find-InnoSetupCompiler -LocalAppData $localAppData
-    if ($isccPath) {
-        $releaseWorkflowText = Get-Content -LiteralPath (Join-Path $repoRoot ".github/workflows/release.yml") -Raw
-        $innoSetupVersion = Get-ReleaseInnoSetupVersion -WorkflowText $releaseWorkflowText
-        Assert-InnoSetupCompilerVersion `
-            -IsccPath $isccPath `
-            -ExpectedVersion $innoSetupVersion `
-            -AllowUnpinnedInnoSetup:$AllowUnpinnedInnoSetup
-        & $isccPath `
-            "/DMyAppVersion=$Version" `
-            "/DPackageArch=$Architecture" `
-            "/DStageDir=$portableRoot" `
-            "/DOutputDir=$stageBase" `
-            "/DSourceDir=$repoRoot" `
-            $innoScriptPath
+    if (-not $SkipInstaller) {
+        Write-Host "Packaging phase: build installer"
+        $isccPath = Find-InnoSetupCompiler -LocalAppData $localAppData `
+            -RequireInstaller:($RequireInstaller -or $RequirePinnedInnoSetup)
+        if ($isccPath) {
+            $innoSetupVersion = $null
+            try {
+                $releaseWorkflowText = Get-Content -LiteralPath (Join-Path $repoRoot ".github/workflows/release.yml") -Raw
+                $innoSetupVersion = Get-ReleaseInnoSetupVersion -WorkflowText $releaseWorkflowText
+            }
+            catch {
+                if ($RequirePinnedInnoSetup) { throw }
+                Write-Warning "The Inno Setup release pin could not be read. The bundled third-party notice may not match this installer."
+            }
+            if ($innoSetupVersion) {
+                Assert-InnoSetupCompilerVersion `
+                    -IsccPath $isccPath `
+                    -ExpectedVersion $innoSetupVersion `
+                    -RequirePinnedInnoSetup:$RequirePinnedInnoSetup
+            }
 
-        if ($LASTEXITCODE -ne 0) {
-            throw "ISCC.exe failed with exit code $LASTEXITCODE."
+            Write-InnoSetupLicense `
+                -LicensePath $licensePath `
+                -AddendumPath (Join-Path $repoRoot "dist/windows/SETUP-RUNTIME-LICENSE.txt") `
+                -OutputPath (Join-Path $stageBase "setup-license.txt")
+            & $isccPath `
+                "/DMyAppVersion=$Version" `
+                "/DPackageArch=$Architecture" `
+                "/DStageDir=$portableRoot" `
+                "/DOutputDir=$stageBase" `
+                "/DSourceDir=$repoRoot" `
+                $innoScriptPath
+
+            if ($LASTEXITCODE -ne 0) {
+                throw "ISCC.exe failed with exit code $LASTEXITCODE."
+            }
         }
-    }
-    elseif ($RequireInstaller) {
-        throw "Inno Setup compiler (ISCC.exe) was not found."
-    }
-    else {
-        Write-Warning "ISCC.exe not found. Skipping installer build."
     }
 
     if ($signingConfig -and (Test-Path -LiteralPath $installerPath)) {

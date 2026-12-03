@@ -254,6 +254,7 @@ jobs:
           -Architecture x64
           -Optimize ReleaseFast
           -RequireInstaller
+          -RequirePinnedInnoSetup
           -RequireSigning
           -RequireConPty
           -RequireSymbols
@@ -272,6 +273,7 @@ jobs:
           -Architecture arm64
           -Optimize ReleaseFast
           -RequireInstaller
+          -RequirePinnedInnoSetup
           -RequireSigning
           -RequireConPty
           -RequireSymbols

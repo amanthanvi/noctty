@@ -6502,8 +6502,8 @@ Public License instead of this License.  But first, please read
 33. Inno Setup 6.7.1 and Setup runtime components
 ===============================================================================
 
-In:      Setup.exe (the loader and the Setup engine) and the unins000.exe
-         it installs (the engine only)
+In:      Setup.exe (the loader and the Setup engine) and the uninstaller it
+         installs (usually unins000.exe; the engine only)
 License: Inno Setup License; CPL 1.0 with a linking exception (the loader's
          LZMA SDK 4.40 decoder, alternatively LGPL); RemObjects Pascal
          Script License; MPL 1.1 (the Windows themes interface and 7-Zip
@@ -6547,10 +6547,10 @@ warranties or conditions of merchantability and fitness for a particular
 purpose. On behalf of all Contributors, noctty excludes all liability for
 damages, including direct, indirect, special, incidental and consequential
 damages, such as lost profits. Any terms that differ from CPL 1.0 or MPL 1.1
-are offered by noctty alone, not by any Initial Developer or other
-Contributor. The decoder's source is available under CPL 1.0 and the MPL
-units' source under MPL 1.1 at the pinned is-6_7_1 locations above and from
-noctty on request at https://github.com/amanthanvi/noctty/discussions.
+are offered by noctty alone and not by any other party. The decoder's
+source is available under CPL 1.0 and the MPL units' source under MPL 1.1 at
+the pinned is-6_7_1 locations above and from noctty on request at
+https://github.com/amanthanvi/noctty/discussions.
 
 Text:    Inno Setup's license.txt and the decoder's LzmaDecodeSize.c header
          at is-6_7_1, CPL 1.0 from the SPDX license list, Pascal Script's

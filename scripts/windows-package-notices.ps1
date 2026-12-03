@@ -12,14 +12,17 @@ function Get-ReleaseInnoSetupVersion {
 }
 
 function Find-InnoSetupCompiler {
-    param([Parameter(Mandatory)] [string] $LocalAppData)
+    param(
+        [Parameter(Mandatory)] [string] $LocalAppData,
+        [switch] $RequireInstaller
+    )
 
     $candidates = @(
-        (Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue |
-            Select-Object -First 1).Source
+        Get-Command ISCC.exe -All -CommandType Application -ErrorAction SilentlyContinue |
+            ForEach-Object Source
         foreach ($registryRoot in @('HKCU:\SOFTWARE', 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node')) {
             $registration = Get-Item -LiteralPath "$registryRoot\Microsoft\Windows\CurrentVersion\App Paths\ISCC.exe" -ErrorAction SilentlyContinue
-            if ($registration) { $registration.GetValue('') }
+            if ($registration) { ([string]$registration.GetValue('')).Trim().Trim('"') }
         }
         (Join-Path $LocalAppData 'Programs\Inno Setup 6\ISCC.exe')
         'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
@@ -36,14 +39,20 @@ function Find-InnoSetupCompiler {
             return $candidate
         }
     }
-    return $firstExecutable
+    $problem = if ($firstExecutable) {
+        "ISCC.exe at '$firstExecutable' has no colocated ISCmplr.dll and no usable compiler was found. Repair or remove the stale shim."
+    } else {
+        'Inno Setup compiler (ISCC.exe) was not found.'
+    }
+    if ($RequireInstaller) { throw $problem }
+    Write-Warning "$problem Skipping installer build."
 }
 
 function Assert-InnoSetupCompilerVersion {
     param(
         [Parameter(Mandatory)] [string] $IsccPath,
         [Parameter(Mandatory)] [string] $ExpectedVersion,
-        [switch] $AllowUnpinnedInnoSetup
+        [switch] $RequirePinnedInnoSetup
     )
 
     # The official ISCC.exe and ISCmplr.dll ship with zero VERSIONINFO.
@@ -51,20 +60,33 @@ function Assert-InnoSetupCompilerVersion {
     # Read the engine's adjacent Title and Version literals without loading it.
     $enginePath = Join-Path (Split-Path -Parent $IsccPath) 'ISCmplr.dll'
     $actualVersion = 'unreadable'
-    if (Test-Path -LiteralPath $enginePath -PathType Leaf) {
+    try {
         $engine = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($enginePath))
         $versions = [regex]::Matches($engine, 'Inno Setup\x00{1,4}(?<version>[0-9]+\.[0-9]+\.[0-9]+)\x00')
         if ($versions.Count -eq 1) {
             $actualVersion = $versions[0].Groups['version'].Value
         }
     }
+    catch [IO.IOException], [UnauthorizedAccessException] {
+        # A missing or unreadable engine is handled by the same version policy.
+    }
     if ($actualVersion -cne $ExpectedVersion) {
-        $message = "Selected Inno Setup compiler version is $actualVersion. The audited release pin is $ExpectedVersion."
-        if (-not $AllowUnpinnedInnoSetup) {
-            throw "$message Use -AllowUnpinnedInnoSetup for a local override."
-        }
+        $message = "Selected Inno Setup compiler '$IsccPath' has version $actualVersion. The audited release pin is $ExpectedVersion."
+        if ($RequirePinnedInnoSetup) { throw $message }
         Write-Warning "$message The bundled third-party notice may not match this installer."
     }
+}
+
+function Write-InnoSetupLicense {
+    param(
+        [Parameter(Mandatory)] [string] $LicensePath,
+        [Parameter(Mandatory)] [string] $AddendumPath,
+        [Parameter(Mandatory)] [string] $OutputPath
+    )
+
+    $license = [IO.File]::ReadAllText($LicensePath).TrimEnd([char[]]"`r`n")
+    $addendum = [IO.File]::ReadAllText($AddendumPath)
+    [IO.File]::WriteAllText($OutputPath, "$license`n`n$addendum")
 }
 
 function Assert-PortableNoticeArchive {

@@ -10,6 +10,10 @@ param(
 
     [switch]$RequireInstaller,
 
+    [switch]$RequirePinnedInnoSetup,
+
+    [switch]$SkipInstaller,
+
     [switch]$RequireSigning,
 
     [switch]$RequireConPty,
@@ -78,6 +82,12 @@ try {
     }
     if ($RequireInstaller) {
         $packageArgs.RequireInstaller = $true
+    }
+    if ($RequirePinnedInnoSetup) {
+        $packageArgs.RequirePinnedInnoSetup = $true
+    }
+    if ($SkipInstaller) {
+        $packageArgs.SkipInstaller = $true
     }
     if ($RequireSigning) {
         $packageArgs.RequireSigning = $true

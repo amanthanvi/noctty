@@ -509,8 +509,10 @@ Each item names an area file and the paths and symbols its entries cover.
   glyph sources in Nerd Fonts' `font-patcher` and
   `SymbolsNerdFont-Regular.ttf` cmap); the Inno Setup runtime inventory
   (`SetupLdr.dpr`, `Setup.dpr`, `ISCC.exe` and `ISCmplr.dll`;
-  `Find-InnoSetupCompiler`, `Assert-InnoSetupCompilerVersion` and the `Contracts.90-Workflows.ps1`
-  notice pin); the portable ZIP's `ghostty-vt.dll` placeholder:
+  `Find-InnoSetupCompiler`, `Assert-InnoSetupCompilerVersion`,
+  `Write-InnoSetupLicense`, the Setup agreement addendum, and the notice
+  pins in `Contracts.90-Workflows.ps1`); the portable ZIP's `ghostty-vt.dll`
+  placeholder:
   `src/build/GhosttyVtStub.zig`, `src/ghostty_vt_stub/`,
   `scripts/ghostty-vt-stub.ps1` `Assert-GhosttyVtStub`, and its packaged
   smoke `test/windows/test_dll_init.c`), release workflows and package managers

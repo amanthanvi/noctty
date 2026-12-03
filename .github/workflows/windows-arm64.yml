@@ -168,6 +168,7 @@ jobs:
           -Version $env:NOCTTY_CI_VERSION
           -Architecture arm64
           -Optimize ReleaseFast
+          -SkipInstaller
           -RequireSymbols
 
       - name: Verify lazy OpenGL import contract

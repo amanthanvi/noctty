@@ -193,8 +193,8 @@ covers Microsoft's own code in ConPTY, not the third-party code inside
 The license notices for every other third-party component the packages carry
 (the libraries and fonts compiled into `noctty.exe`, the Zig runtime in
 `noctty.com`, Microsoft's interface in `noctty-terminal-handoff-proxy.dll`,
-the third-party code in ConPTY's `OpenConsole.exe` and `Setup.exe`, and the
-themes and shell scripts under `share`) are in
+the third-party code in ConPTY's `OpenConsole.exe` and in `Setup.exe`, and
+the themes and shell scripts under `share`) are in
 `dist/windows/THIRD-PARTY-NOTICES.txt`. Packaging stages it as
 `share\doc\noctty\THIRD-PARTY-NOTICES.txt` in both packages. It sits under
 `share` because every portable updater from 1.3.125 on refuses a payload file
@@ -211,19 +211,25 @@ redistributes. Follow step 6 above whenever the ConPTY pin in
 `dist/windows/conpty-redist.json` changes. Re-check entry 33 whenever the
 Chocolatey Inno Setup `--version` pin in `.github/workflows/release.yml`
 changes, or when `Compression`, `ArchiveExtraction`, or `WizardStyle`
-changes in `dist/windows/noctty.iss`.
+changes in `dist/windows/noctty.iss`. Also review the Setup agreement's
+addendum in `dist/windows/SETUP-RUNTIME-LICENSE.txt`. Setup displays the
+repository's MIT license followed by this addendum.
 
 In a native Windows ARM64 PowerShell process, the packaging script defaults
 to ARM64. An x64/emulated shell defaults to x64, even on ARM64 hardware.
 Pass `-Architecture x64` or `-Architecture arm64` explicitly when you need a
 specific target.
 
-If Inno Setup is available on the machine, `scripts/package-windows.ps1`
-also builds the installer. It checks the selected compiler's version against
-the release pin before invoking ISCC. For a local build with a different
-version, pass `-AllowUnpinnedInnoSetup` to `scripts/package-windows.ps1`.
-The override warns that the bundled notice may differ from the installer.
-Without Inno Setup, the portable artifact and checksums are still produced.
+If Inno Setup is available, `scripts/package-windows.ps1` also builds the
+installer. A version mismatch warns during local builds and fails when the
+release workflow passes `-RequirePinnedInnoSetup`. Portable package CI
+passes `-SkipInstaller`, so it does not discover or invoke Inno Setup.
+
+The packager checks and invokes the same real `ISCC.exe`, with
+`ISCmplr.dll` beside it. If a stale Chocolatey shim on PATH leads to no
+installed compiler, the message names the shim's path. Repair or remove
+that shim to restore installer discovery. Local packaging can still produce
+portable artifacts, and `-RequireInstaller` reports the missing compiler.
 
 To exercise the local signing path, export these environment variables
 first:
