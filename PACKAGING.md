@@ -226,9 +226,11 @@ release workflow passes `-RequirePinnedInnoSetup`. The native ARM64 PR build
 uses the runner's compiler when available. The x64 smoke is portable-only.
 
 Discovery prefers a compiler with `ISCmplr.dll` beside it. It checks PATH,
-App Paths, and the standard install roots, preferring `Inno Setup 6`, then
-the highest `Inno Setup N` folder from 6 up. It skips Inno Setup 5 and
-renamed folders. Local and ARM64 PR builds can fall
+then App Paths, then the standard install roots. A PATH or App Paths
+compiler is used from whatever folder it is in. In the install roots,
+discovery prefers `Inno Setup 6`, then the highest `Inno Setup N` folder
+from 6 up, and skips Inno Setup 5 and renamed folders such as
+`Inno Setup 6.old`. Local and ARM64 PR builds can fall
 back to the first PATH ISCC, including a package-manager shim, and warn
 if its version is unreadable. When no compiler is available, packaging
 warns and skips Setup unless it was explicitly required. An ISCC compile
