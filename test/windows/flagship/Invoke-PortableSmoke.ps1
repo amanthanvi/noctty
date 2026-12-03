@@ -21,6 +21,8 @@ $started = [DateTimeOffset]::UtcNow
 $status = 'error'
 $failure = $null
 $commit = $null
+$cliPassed = $false
+$noticesStatus = 'skip'
 
 try {
     $dirty = @(& git -C $repoRoot status --porcelain --untracked-files=all)
@@ -41,34 +43,40 @@ try {
         throw "Portable package CLI smoke exited with code $LASTEXITCODE."
     }
 
-    # The archive must carry the exact notice at the updater-managed share path.
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zipPath = Join-Path (Join-Path $repoRoot $stageRelativePath) (New-WindowsPackageArtifactName -Version $Version -Architecture 'x64' -Kind portable)
-    $noticesEntryPath = 'noctty/share/doc/noctty/THIRD-PARTY-NOTICES.txt'
-    $noticesSourcePath = Join-Path $repoRoot 'dist\windows\THIRD-PARTY-NOTICES.txt'
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
-    try {
-        # Windows PowerShell's .NET ZIP writer can store backslashes.
-        $noticesEntries = @($archive.Entries | Where-Object {
-            [string]::Equals($_.FullName.Replace('\', '/'), $noticesEntryPath, [StringComparison]::Ordinal)
-        })
-        if ($noticesEntries.Count -ne 1) {
-            throw "Expected one portable ZIP entry at $noticesEntryPath, found $($noticesEntries.Count)."
-        }
-        $noticesEntry = $noticesEntries[0]
-        $noticesStream = $noticesEntry.Open()
+    $cliPassed = $true
+
+    if (-not $SkipPackage) {
+        $noticesStatus = 'fail'
+        # The archive must carry the exact notice at the updater-managed share path.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zipPath = Join-Path (Join-Path $repoRoot $stageRelativePath) (New-WindowsPackageArtifactName -Version $Version -Architecture 'x64' -Kind portable)
+        $noticesEntryPath = 'noctty/share/doc/noctty/THIRD-PARTY-NOTICES.txt'
+        $noticesSourcePath = Join-Path $repoRoot 'dist\windows\THIRD-PARTY-NOTICES.txt'
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
         try {
-            $noticesHash = (Get-FileHash -Algorithm SHA256 -InputStream $noticesStream).Hash
-            if ($noticesHash -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $noticesSourcePath).Hash) {
-                throw "Portable ZIP entry differs from the source: $noticesEntryPath"
+            # Windows PowerShell's .NET ZIP writer can store backslashes.
+            $noticesEntries = @($archive.Entries | Where-Object {
+                [string]::Equals($_.FullName.Replace('\', '/'), $noticesEntryPath, [StringComparison]::Ordinal)
+            })
+            if ($noticesEntries.Count -ne 1) {
+                throw "Expected one portable ZIP entry at $noticesEntryPath, found $($noticesEntries.Count)."
+            }
+            $noticesEntry = $noticesEntries[0]
+            $noticesStream = $noticesEntry.Open()
+            try {
+                $noticesHash = (Get-FileHash -Algorithm SHA256 -InputStream $noticesStream).Hash
+                if ($noticesHash -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $noticesSourcePath).Hash) {
+                    throw "Portable ZIP entry differs from the source: $noticesEntryPath"
+                }
+            }
+            finally {
+                $noticesStream.Dispose()
             }
         }
         finally {
-            $noticesStream.Dispose()
+            $archive.Dispose()
         }
-    }
-    finally {
-        $archive.Dispose()
+        $noticesStatus = 'pass'
     }
     $status = 'pass'
 }
@@ -117,13 +125,18 @@ finally {
         assertions = @(
             [ordered]@{
                 id = 'package-layout'
-                status = $(if ($status -eq 'pass' -and $packageHash) { 'pass' } else { 'fail' })
+                status = $(if ($cliPassed -and $packageHash) { 'pass' } else { 'fail' })
                 message = $(if (-not $packageHash) { 'Packaged executable evidence is missing.' } else { $null })
             }
             [ordered]@{
                 id = 'cli-contract'
-                status = $(if ($status -eq 'pass') { 'pass' } else { 'fail' })
-                message = $(if ($failure) { $failure.message } else { $null })
+                status = $(if ($cliPassed) { 'pass' } else { 'fail' })
+                message = $(if (-not $cliPassed -and $failure) { $failure.message } else { $null })
+            }
+            [ordered]@{
+                id = 'portable-notices'
+                status = $noticesStatus
+                message = $(if ($noticesStatus -eq 'fail') { $failure.message } else { $null })
             }
         )
         artifacts = $artifacts
