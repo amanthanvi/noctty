@@ -168,8 +168,8 @@ jobs:
           -Version $env:NOCTTY_CI_VERSION
           -Architecture arm64
           -Optimize ReleaseFast
-          -SkipInstaller
           -RequireSymbols
+          -SkipInstaller
 
       - name: Verify lazy OpenGL import contract
         shell: pwsh
