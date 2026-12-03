@@ -396,6 +396,10 @@ was not run end to end through `wsl.exe` for this page. It reports the
 directory only; OSC 133 prompt and command marks still need a shell
 integration of their own.
 
+A Kitty image that a WSL program names by file path, whether a Linux path or
+a `\\wsl.localhost` one, is not drawn; see
+[A Kitty image sent by file path is not drawn](#a-kitty-image-sent-by-file-path-is-not-drawn).
+
 For `cmd.exe`, noctty wraps the inherited `PROMPT` (or cmd's `$P$G` default)
 so the shell emits OSC 133 A/B prompt marks and an OSC 9;9 working-directory
 report; a `PROMPT` set through `env = PROMPT=...` is applied afterward and
@@ -2984,6 +2988,58 @@ come. See the
 [query differential](windows-vt-conformance.md#measured-query-ownership-differential)
 and the
 [transport catalog](windows-vt-conformance.md#conpty-transport-generations-and-mangling-catalog).
+
+### A Kitty image sent by file path is not drawn
+
+A Kitty graphics command can name a file for noctty to read the image from:
+`t=f`, or `t=t` for a temporary file that noctty deletes after reading it.
+noctty opens that file only by a drive-absolute path on a local drive
+(`C:\...` or `C:/...` on a fixed, removable, CD-ROM or RAM disk), and follows
+a symbolic link or junction on the way only to another local drive. It
+refuses anything else, and nothing on the way contacts a share
+(`terminal/kitty/windows.zig` `checkPath`, then `os/local_path.zig` `open`):
+
+- a UNC path, including WSL's `\\wsl.localhost\<distro>\...` and
+  `\\wsl$\<distro>\...`, or a device path (`\\?\`, `\\.\`, `\??\`);
+- a path that is not drive-absolute: a relative path, or a rooted one such as
+  the Linux path `/tmp/image.png` that a program inside WSL sends, which
+  Windows would read as `\tmp\image.png` on noctty's own current drive;
+- a path with a component that names a reserved device (`CON`, `NUL`,
+  `COM1`);
+- a file on a mapped network drive or a SUBST drive, behind a link to a
+  share, or in an alternate data stream (`image.png:stream`).
+
+A `t=t` file must also be in noctty's temporary folder (the one
+`GetTempPath` returns, normally `%TEMP%`) with `tty-graphics-protocol` in its
+name. Shared memory (`t=s`) is not supported on Windows. A refused image
+draws nothing; a command that carries an image id or number gets an error
+reply, `EINVAL: invalid data` for a refused path (see the replies item under
+[Inline graphics](#inline-graphics-replies-sixel-and-memory)).
+
+The WSL spellings are refused like any other UNC path. Opening one makes
+Windows resolve the name, and can make it connect and authenticate to a
+server; output from a program in a pane must not be able to cause that.
+WSL's own file provider normally serves `\\wsl.localhost` and `\\wsl$`
+locally, but noctty cannot tie an open to that provider beforehand: Windows
+asks its registered network providers which one serves a UNC name, so if
+WSL's does not answer for it, another one, such as SMB, could. The program in
+the pane also chooses every byte of the path, the distribution included, and
+WSL serves such a file with the permissions of that distribution's default
+user, which need not be the pane's user.
+
+A program running in WSL can still show images in two ways:
+
+- Send the image inline (`t=d`, the default), split into chunks with `m=1`
+  on every chunk but the last. This needs the bundled ConPTY, which passed a
+  measured Kitty payload byte for byte; the in-box conhost strips it (see
+  [ConPTY source](#conpty-source)).
+- Write the image to a Windows drive (under `/mnt/c/`, for example) and send
+  the Windows path that `wslpath -w` prints for it, such as
+  `C:\Users\me\Pictures\image.png`.
+
+A program that sends only Linux paths shows no images in a WSL pane. If it
+has a Windows build, run that from a PowerShell or Command Prompt pane
+instead, where the paths it sends are Windows paths.
 
 ### Inline graphics: replies, Sixel and memory
 
