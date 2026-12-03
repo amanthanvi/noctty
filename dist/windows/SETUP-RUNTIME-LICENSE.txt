@@ -1,0 +1,27 @@
+Third-party Setup runtime terms
+-------------------------------
+
+Setup uses the LZMA decoder under CPL 1.0 and runtime units under MPL 1.1.
+Complete notices and license texts are installed at
+share\doc\noctty\THIRD-PARTY-NOTICES.txt.
+
+For the decoder and the MPL 1.1 units, noctty disclaims on behalf of all
+Contributors all warranties and conditions, express and implied, including
+warranties or conditions of title and non-infringement, and implied
+warranties or conditions of merchantability and fitness for a particular
+purpose. On behalf of all Contributors, noctty excludes all liability for
+damages, including direct, indirect, special, incidental and consequential
+damages, such as lost profits. Any terms that differ from CPL 1.0 or MPL 1.1
+are offered by noctty alone and not by any other party.
+
+The decoder source is available under CPL 1.0 at:
+https://github.com/jrsoftware/issrc/tree/is-6_7_1/Projects/Src/Compression.LZMA1SmallDecompressor/LzmaDecode
+
+The runtime source is available under MPL 1.1 at:
+https://github.com/jrsoftware/issrc/tree/is-6_7_1
+  Components/NewUxTheme.pas
+  Components/NewUxTheme.TmSchema.pas
+  Projects/Src/Compression.SevenZipDLLDecoder.pas
+
+Both are also available from noctty on request at
+https://github.com/amanthanvi/noctty/discussions.

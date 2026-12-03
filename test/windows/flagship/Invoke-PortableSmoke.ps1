@@ -12,6 +12,9 @@ try {
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+. (Join-Path $repoRoot 'scripts\windows-architecture.ps1')
+. (Join-Path $repoRoot 'scripts\windows-package-notices.ps1')
+$stageRelativePath = "dist/artifacts/noctty-$Version-windows-x64"
 $outputPath = [System.IO.Path]::GetFullPath($OutputDirectory)
 $transcriptPath = Join-Path $outputPath 'transcript.log'
 $resultPath = Join-Path $outputPath 'result.json'
@@ -19,6 +22,8 @@ $started = [DateTimeOffset]::UtcNow
 $status = 'error'
 $failure = $null
 $commit = $null
+$cliPassed = $false
+$noticesStatus = 'skip'
 
 try {
     $dirty = @(& git -C $repoRoot status --porcelain --untracked-files=all)
@@ -26,17 +31,31 @@ try {
     if ($dirty.Count -ne 0) { throw 'Refusing provenance-bearing verification for a dirty worktree.' }
     $commit = (& git -C $repoRoot rev-parse HEAD).Trim()
     New-Item -ItemType Directory -Force -Path $outputPath | Out-Null
-    $arguments = @(
-        '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', (Join-Path $repoRoot 'test\windows\package-portable-cli.ps1'),
-        '-Version', $Version,
-        '-Architecture', 'x64'
-    )
-    if ($SkipPackage) { $arguments += '-SkipPackage' }
+    $shellArgs = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass')
+    [IO.File]::WriteAllText($transcriptPath, '')
+    if (-not $SkipPackage) {
+        & powershell.exe @shellArgs -File (Join-Path $repoRoot 'scripts\package-windows.ps1') `
+            -Version $Version -Architecture x64 -SkipInstaller *>> $transcriptPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Portable packaging exited with code $LASTEXITCODE."
+        }
+    }
 
-    & powershell.exe @arguments *> $transcriptPath
+    & powershell.exe @shellArgs -File (Join-Path $repoRoot 'test\windows\package-portable-cli.ps1') `
+        -Version $Version -Architecture x64 -SkipPackage *>> $transcriptPath
     if ($LASTEXITCODE -ne 0) {
         throw "Portable package CLI smoke exited with code $LASTEXITCODE."
+    }
+
+    $cliPassed = $true
+
+    if (-not $SkipPackage) {
+        $noticesStatus = 'fail'
+        $zipName = New-WindowsPackageArtifactName -Version $Version -Architecture 'x64' -Kind portable
+        Assert-PortableNoticeArchive `
+            -ZipPath (Join-Path (Join-Path $repoRoot $stageRelativePath) $zipName) `
+            -NoticePath (Join-Path $repoRoot 'dist/windows/THIRD-PARTY-NOTICES.txt')
+        $noticesStatus = 'pass'
     }
     $status = 'pass'
 }
@@ -50,7 +69,7 @@ finally {
         (Get-FileHash -LiteralPath $transcriptPath -Algorithm SHA256).Hash.ToLowerInvariant()
     } else { $null }
 
-    $packageRelativePath = "dist/artifacts/noctty-$Version-windows-x64/noctty/noctty.exe"
+    $packageRelativePath = "$stageRelativePath/noctty/noctty.exe"
     $packagePath = Join-Path $repoRoot $packageRelativePath
     $packageHash = if ($commit -and (Test-Path -LiteralPath $packagePath -PathType Leaf)) {
         (Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -85,13 +104,18 @@ finally {
         assertions = @(
             [ordered]@{
                 id = 'package-layout'
-                status = $(if ($status -eq 'pass' -and $packageHash) { 'pass' } else { 'fail' })
+                status = $(if ($cliPassed -and $packageHash) { 'pass' } else { 'fail' })
                 message = $(if (-not $packageHash) { 'Packaged executable evidence is missing.' } else { $null })
             }
             [ordered]@{
                 id = 'cli-contract'
-                status = $(if ($status -eq 'pass') { 'pass' } else { 'fail' })
-                message = $(if ($failure) { $failure.message } else { $null })
+                status = $(if ($cliPassed) { 'pass' } else { 'fail' })
+                message = $(if (-not $cliPassed -and $failure) { $failure.message } else { $null })
+            }
+            [ordered]@{
+                id = 'portable-notices'
+                status = $noticesStatus
+                message = $(if ($noticesStatus -eq 'fail') { $failure.message } else { $null })
             }
         )
         artifacts = $artifacts

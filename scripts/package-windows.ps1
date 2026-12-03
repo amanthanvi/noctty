@@ -11,6 +11,10 @@ param(
 
     [switch]$RequireInstaller,
 
+    [switch]$RequirePinnedInnoSetup,
+
+    [switch]$SkipInstaller,
+
     [switch]$RequireSigning,
 
     [switch]$RequireConPty,
@@ -19,9 +23,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($SkipInstaller -and ($RequireInstaller -or $RequirePinnedInnoSetup)) {
+    throw "-SkipInstaller cannot be combined with an installer requirement."
+}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot "common.ps1")
 . (Join-Path $PSScriptRoot "windows-architecture.ps1")
+. (Join-Path $PSScriptRoot "windows-package-notices.ps1")
 . (Join-Path $PSScriptRoot "symbols-verification.ps1")
 . (Join-Path $PSScriptRoot "signing-trust.ps1")
 . (Join-Path $PSScriptRoot "windows-build-capabilities.ps1")
@@ -704,6 +712,12 @@ try {
     $thirdPartyNoticesStaged = Join-Path $portableRoot "share\doc\noctty\THIRD-PARTY-NOTICES.txt"
     New-Item -ItemType Directory -Path (Split-Path -Parent $thirdPartyNoticesStaged) -Force | Out-Null
     Copy-Item -LiteralPath $thirdPartyNoticesPath -Destination $thirdPartyNoticesStaged -Force
+    if (-not (Test-Path -LiteralPath $thirdPartyNoticesStaged -PathType Leaf)) {
+        throw "Third-party notices file is missing from the package stage."
+    }
+    if ((Get-FileSha256Lower -Path $thirdPartyNoticesStaged) -cne (Get-FileSha256Lower -Path $thirdPartyNoticesPath)) {
+        throw "Staged third-party notices differ from the source."
+    }
 
     # The compiled entries for TERM=xterm-ghostty that the build writes on
     # Windows. They mark the resources directory (src/os/resourcesdir.zig)
@@ -814,40 +828,43 @@ try {
         $symbolsProduced = $true
     }
 
-    Write-Host "Packaging phase: build installer"
-    $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-    if (-not $iscc) {
-        $candidates = @(
-            (Join-Path $localAppData "Programs\Inno Setup 6\ISCC.exe"),
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe"
-        )
-        foreach ($candidate in $candidates) {
-            if (Test-Path -LiteralPath $candidate) {
-                $iscc = @{ Source = $candidate }
-                break
+    if (-not $SkipInstaller) {
+        Write-Host "Packaging phase: build installer"
+        $isccPath = Find-InnoSetupCompiler -LocalAppData $localAppData `
+            -RequireInstaller:$RequireInstaller -RequirePinnedInnoSetup:$RequirePinnedInnoSetup
+        if ($isccPath) {
+            $innoSetupVersion = $null
+            try {
+                $releaseWorkflowText = Get-Content -LiteralPath (Join-Path $repoRoot ".github/workflows/release.yml") -Raw
+                $innoSetupVersion = Get-ReleaseInnoSetupVersion -WorkflowText $releaseWorkflowText
+            }
+            catch {
+                if ($RequirePinnedInnoSetup) { throw }
+                Write-Warning "The Inno Setup release pin could not be read. The bundled third-party notice may not match this installer."
+            }
+            if ($innoSetupVersion) {
+                Assert-InnoSetupCompilerVersion `
+                    -IsccPath $isccPath `
+                    -ExpectedVersion $innoSetupVersion `
+                    -RequirePinnedInnoSetup:$RequirePinnedInnoSetup
+            }
+
+            Write-InnoSetupLicense `
+                -LicensePath $licensePath `
+                -AddendumPath (Join-Path $repoRoot "dist/windows/SETUP-RUNTIME-LICENSE.txt") `
+                -OutputPath (Join-Path $stageBase "setup-license.txt")
+            & $isccPath `
+                "/DMyAppVersion=$Version" `
+                "/DPackageArch=$Architecture" `
+                "/DStageDir=$portableRoot" `
+                "/DOutputDir=$stageBase" `
+                "/DSourceDir=$repoRoot" `
+                $innoScriptPath
+
+            if ($LASTEXITCODE -ne 0) {
+                throw "ISCC.exe failed with exit code $LASTEXITCODE."
             }
         }
-    }
-
-    if ($iscc) {
-        & $iscc.Source `
-            "/DMyAppVersion=$Version" `
-            "/DPackageArch=$Architecture" `
-            "/DStageDir=$portableRoot" `
-            "/DOutputDir=$stageBase" `
-            "/DSourceDir=$repoRoot" `
-            $innoScriptPath
-
-        if ($LASTEXITCODE -ne 0) {
-            throw "ISCC.exe failed with exit code $LASTEXITCODE."
-        }
-    }
-    elseif ($RequireInstaller) {
-        throw "Inno Setup compiler (ISCC.exe) was not found."
-    }
-    else {
-        Write-Warning "ISCC.exe not found. Skipping installer build."
     }
 
     if ($signingConfig -and (Test-Path -LiteralPath $installerPath)) {
