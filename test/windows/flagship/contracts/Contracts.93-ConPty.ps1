@@ -16,8 +16,8 @@ Assert-WorkflowContract `
 # of its line, so commenting one out fails the contract.
 Assert-WorkflowContract `
     -Path $windowsPackager `
-    -Pattern '(?ms)^\$thirdPartyNoticesPath = Join-Path \$repoRoot "dist/windows/THIRD-PARTY-NOTICES\.txt"\r?$.*?^\s*Copy-Tree -Source \$zigOutShare -Destination \$portableRoot\r?$.*?^\s*\$thirdPartyNoticesStaged = Join-Path \$portableRoot "share\\doc\\noctty\\THIRD-PARTY-NOTICES\.txt"\r?$.*?^\s*Copy-Item -LiteralPath \$thirdPartyNoticesPath -Destination \$thirdPartyNoticesStaged -Force\r?$.*?^\s*Write-Host "Packaging phase: create portable zip"\r?$' `
-    -Description 'Windows packaging stages the third-party notices under share\doc\noctty, after the share tree and before the portable ZIP and Setup are made from it'
+    -Pattern '(?ms)^\$thirdPartyNoticesPath = Join-Path \$repoRoot "dist/windows/THIRD-PARTY-NOTICES\.txt"\r?$.*?^\s*Copy-Tree -Source \$zigOutShare -Destination \$portableRoot\r?$.*?^\s*\$thirdPartyNoticesStaged = Join-Path \$portableRoot "share\\doc\\noctty\\THIRD-PARTY-NOTICES\.txt"\r?$.*?^[ \t]*New-Item -ItemType Directory -Path \(Split-Path -Parent \$thirdPartyNoticesStaged\) -Force \| Out-Null\r?$.*?^[ \t]*Copy-Item -LiteralPath \$thirdPartyNoticesPath -Destination \$thirdPartyNoticesStaged -Force\r?$.*?^[ \t]*if \(-not \(Test-Path -LiteralPath \$thirdPartyNoticesStaged -PathType Leaf\)\) \{\s*throw "[^"\r\n]+"\s*\}.*?^[ \t]*if \(\(Get-FileSha256Lower -Path \$thirdPartyNoticesStaged\) -cne \(Get-FileSha256Lower -Path \$thirdPartyNoticesPath\)\) \{\s*throw "[^"\r\n]+"\s*\}.*?^\s*Write-Host "Packaging phase: create portable zip"\r?$' `
+    -Description 'Windows packaging creates the notices directory under share\doc\noctty, copies the notices and verifies their hash after the share tree and before making the portable ZIP and Setup'
 Assert-WorkflowContract `
     -Path $windowsPackageBuilder `
     -Pattern '(?ms)\[switch\]\$RequireConPty.*?if \(\$RequireConPty\) \{\s*\$packageArgs\.RequireConPty = \$true\s*\}.*?package-windows\.ps1.*?@packageArgs' `

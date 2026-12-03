@@ -704,6 +704,12 @@ try {
     $thirdPartyNoticesStaged = Join-Path $portableRoot "share\doc\noctty\THIRD-PARTY-NOTICES.txt"
     New-Item -ItemType Directory -Path (Split-Path -Parent $thirdPartyNoticesStaged) -Force | Out-Null
     Copy-Item -LiteralPath $thirdPartyNoticesPath -Destination $thirdPartyNoticesStaged -Force
+    if (-not (Test-Path -LiteralPath $thirdPartyNoticesStaged -PathType Leaf)) {
+        throw "Third-party notices file is missing from the package stage."
+    }
+    if ((Get-FileSha256Lower -Path $thirdPartyNoticesStaged) -cne (Get-FileSha256Lower -Path $thirdPartyNoticesPath)) {
+        throw "Staged third-party notices differ from the source."
+    }
 
     # The compiled entries for TERM=xterm-ghostty that the build writes on
     # Windows. They mark the resources directory (src/os/resourcesdir.zig)

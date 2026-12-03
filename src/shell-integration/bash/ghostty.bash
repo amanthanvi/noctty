@@ -1,3 +1,4 @@
+# Modified from kitty's shell integration by Ghostty and noctty (2026-11-21).
 # Parts of this script are based on Kitty's bash integration. Kitty is
 # distributed under GPLv3, so this file is also distributed under GPLv3.
 # The license header is reproduced below:

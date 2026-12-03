@@ -399,6 +399,8 @@
         "src/ghostty_vt_stub/**",
         "pkg/wuffs/**",
         "src/terminfo/caps.zig",
+        "src/font/embedded.zig",
+        "vendor/nerd-fonts/**",
         "scripts/**",
         "dist/**",
         "test/windows/test_dll_init.c",

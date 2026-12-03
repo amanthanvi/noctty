@@ -175,9 +175,11 @@ To refresh the pin:
    encoding.
 5. Package both architectures with `-RequireConPty`; the packager re-verifies
    the archive, each extracted file, and both PE machine types before staging.
-6. Read Microsoft Terminal's `NOTICE.md`, `src/inc/LibraryIncludes.h` and
-   every `oss/*/cgmanifest.json` at the release tag that matches the new
-   version, and update the "ConPTY's third-party components" entry in
+6. Read Microsoft Terminal's `NOTICE.md`, `src/inc/LibraryIncludes.h`,
+   `vcpkg.json`, the dependency pins under `dep/` and every
+   `oss/*/cgmanifest.json` at the release tag that matches the new version.
+   Check the licenses of pinned header-only dependencies such as GSL, and
+   update the "ConPTY's third-party components" entry in
    `dist/windows/THIRD-PARTY-NOTICES.txt`. Re-check the OpenConsole.exe parts
    of its Unicode Character Database and X Window System color names entries
    as well: `NOTICE.md` lists neither. The package itself carries no NOTICE
@@ -205,9 +207,8 @@ source files compiled in, but not data embedded in them, `@embedFile`
 targets, Zig files that hold only tables, or the parts of a package under
 their own licenses (a subdirectory's COPYING, a license audit), so check
 those as well. It also cannot see inside a prebuilt binary noctty
-redistributes: when the ConPTY pin in `dist/windows/conpty-redist.json`
-changes, read Microsoft Terminal's `NOTICE.md` at the matching tag for the
-third-party code in `OpenConsole.exe`.
+redistributes. Follow step 6 above whenever the ConPTY pin in
+`dist/windows/conpty-redist.json` changes.
 
 In a native Windows ARM64 PowerShell process, the packaging script defaults
 to ARM64. An x64/emulated shell defaults to x64, even on ARM64 hardware.

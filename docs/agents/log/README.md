@@ -505,7 +505,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `$runtimeFiles`; the third-party license notices both packages carry,
   `dist/windows/THIRD-PARTY-NOTICES.txt`, staged under `share\`, and the
   inventory behind them (`llvm-pdbutil` file lists, `@embedFile`, provenance
-  notes, and `src/terminfo/caps.zig`, which carries ncurses' notice); the
+  notes, `src/terminfo/caps.zig`, which carries ncurses' notice, and the
+  glyph sources in Nerd Fonts' `font-patcher` and
+  `SymbolsNerdFont-Regular.ttf` cmap); the
   portable ZIP's `ghostty-vt.dll` placeholder:
   `src/build/GhosttyVtStub.zig`, `src/ghostty_vt_stub/`,
   `scripts/ghostty-vt-stub.ps1` `Assert-GhosttyVtStub`, and its packaged

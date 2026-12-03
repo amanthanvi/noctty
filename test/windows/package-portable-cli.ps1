@@ -30,6 +30,36 @@ foreach ($path in @($portableRoot, $portableExe, $portableCommand, $portableReso
     }
 }
 
+# The archive must carry the exact notice at the updater-managed share path.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipPath = Join-Path $stageBase (New-WindowsPackageArtifactName -Version $Version -Architecture $Architecture -Kind portable)
+$noticesEntryPath = 'noctty/share/doc/noctty/THIRD-PARTY-NOTICES.txt'
+$noticesSourcePath = Join-Path $repoRoot 'dist\windows\THIRD-PARTY-NOTICES.txt'
+$archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+try {
+    # Windows PowerShell's .NET ZIP writer can store backslashes.
+    $noticesEntries = @($archive.Entries | Where-Object {
+        [string]::Equals($_.FullName.Replace('\', '/'), $noticesEntryPath, [StringComparison]::Ordinal)
+    })
+    if ($noticesEntries.Count -ne 1) {
+        throw "Expected one portable ZIP entry at $noticesEntryPath, found $($noticesEntries.Count)."
+    }
+    $noticesEntry = $noticesEntries[0]
+    $noticesStream = $noticesEntry.Open()
+    try {
+        $noticesHash = (Get-FileHash -Algorithm SHA256 -InputStream $noticesStream).Hash
+        if ($noticesHash -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $noticesSourcePath).Hash) {
+            throw "Portable ZIP entry differs from the source: $noticesEntryPath"
+        }
+    }
+    finally {
+        $noticesStream.Dispose()
+    }
+}
+finally {
+    $archive.Dispose()
+}
+
 # The portable ZIP's ghostty-vt.dll is the placeholder, not libghostty-vt: it
 # fails to load with ERROR_DLL_INIT_FAILED, exports nothing and says what it
 # is in its version resource.
