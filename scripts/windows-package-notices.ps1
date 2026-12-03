@@ -15,12 +15,14 @@ function Find-InnoSetupCompiler {
     param(
         [Parameter(Mandatory)] [string] $LocalAppData,
         [switch] $RequireInstaller,
-        [switch] $RequirePinnedInnoSetup
+        [switch] $RequirePinnedInnoSetup,
+        # The machine-wide install roots; a parameter only so the contracts can use fixture folders.
+        [string[]] $ProgramFilesRoots = @('C:\Program Files (x86)', 'C:\Program Files')
     )
 
     $pathCompilers = @(Get-Command ISCC.exe -All -CommandType Application -ErrorAction SilentlyContinue |
         ForEach-Object Source)
-    $installRoots = @((Join-Path $LocalAppData 'Programs'), 'C:\Program Files (x86)', 'C:\Program Files')
+    $installRoots = @((Join-Path $LocalAppData 'Programs')) + $ProgramFilesRoots
     $candidates = @(
         $pathCompilers
         foreach ($registryRoot in @('HKCU:\SOFTWARE', 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node')) {
@@ -28,14 +30,14 @@ function Find-InnoSetupCompiler {
             if ($registration) { ([string]$registration.GetValue('')).Trim().Trim('"') }
         }
         foreach ($root in $installRoots) { Join-Path $root 'Inno Setup 6\ISCC.exe' }
-        foreach ($root in $installRoots) {
-            # Only real major-version folders from 6 up, newest first: Inno Setup 5 can install beside them
-            # and can't compile noctty.iss, and a renamed copy such as 'Inno Setup 6.old' is not an install.
-            Get-ChildItem -LiteralPath $root -Directory -Filter 'Inno Setup *' -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match '^Inno Setup (\d{1,3})$' -and [int]$Matches[1] -ge 6 } |
-                Sort-Object { [int]$_.Name.Substring('Inno Setup '.Length) } -Descending |
-                ForEach-Object { Join-Path $_.FullName 'ISCC.exe' }
-        }
+        # Then real major-version folders from 6 up, across all roots, newest first: Inno Setup 5 can install
+        # beside them and can't compile noctty.iss, and a renamed copy such as 'Inno Setup 6.old' is not an
+        # install. ASCII digits only, so the [int] conversion can't throw.
+        $installRoots |
+            ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -Filter 'Inno Setup *' -ErrorAction SilentlyContinue } |
+            Where-Object { $_.Name -match '^Inno Setup ([0-9]{1,3})$' -and [int]$Matches[1] -ge 6 } |
+            Sort-Object { [int]$_.Name.Substring('Inno Setup '.Length) } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'ISCC.exe' }
     )
 
     foreach ($candidate in $candidates) {

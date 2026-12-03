@@ -87,6 +87,7 @@ exit `$compilerExit
         @{ Name = 'release-mismatch'; Strict = $true; Engine = $mismatch; Invokes = $false; Error = $mismatchPattern },
         @{ Name = 'release-unreadable'; Strict = $true; Engine = 'unreadable'; Invokes = $false; Error = 'has version unreadable' },
         @{ Name = 'release-shim'; Strict = $true; Invokes = $false; Error = 'has no colocated ISCmplr\.dll' },
+        @{ Name = 'release-no-iscc'; Strict = $true; NoPathCompiler = $true; Invokes = $false; Error = 'was not found' },
         @{ Name = 'pr-mismatch'; Strict = $false; Engine = $mismatch; Invokes = $true; Warning = $mismatchPattern },
         @{ Name = 'pr-shim'; Strict = $false; Invokes = $true; Warning = 'has version unreadable' },
         @{ Name = 'pr-no-iscc'; Strict = $false; NoPathCompiler = $true; Invokes = $false; Warning = 'was not found.*Skipping installer build' },
@@ -132,43 +133,79 @@ exit `$compilerExit
 function Assert-InnoSetupDiscoveryOrder {
     param([string] $Fixture)
 
-    # Installed-folder discovery with no PATH compiler and no App Paths registration: the 'Inno Setup 6'
-    # folder wins, then the newest real major folder from 6 up; Inno Setup 5 and renamed copies never do.
-    function Get-Command {}
-    function Get-Item {}
+    # Discovery order, with fixture folders standing in for LocalAppData\Programs and both Program Files
+    # roots: a PATH compiler with its engine, then the App Paths registration, then 'Inno Setup 6', then
+    # real major folders from 6 up across all roots, highest number first. Inno Setup 5, a renamed copy
+    # and a folder named with a non-ASCII digit are never picked, and the last must not stop discovery.
+    $pathHits = @()
+    $appPath = $null
+    function Get-Command {
+        param([string] $Name, [switch] $All, $CommandType)
+
+        $hits = if ($All) { $pathHits } else { @($pathHits | Select-Object -First 1) }
+        foreach ($hit in $hits) { [pscustomobject] @{ Source = $hit } }
+    }
+    function Get-Item {
+        if ($appPath) {
+            [pscustomobject] @{ Value = "`"$appPath`"" } |
+                Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($name) $this.Value } -PassThru
+        }
+    }
     function Test-Path {
         param($LiteralPath, $PathType)
 
         $LiteralPath.StartsWith("$Fixture\", [StringComparison]::OrdinalIgnoreCase) -and
             (Microsoft.PowerShell.Management\Test-Path @PSBoundParameters)
     }
+    function New-CompilerFixture {
+        param([string] $Folder, [switch] $NoEngine)
 
-    $programs = Join-Path $Fixture 'Programs'
-    foreach ($name in 'Inno Setup 5', 'Inno Setup 6', 'Inno Setup 7', 'Inno Setup 6.old') {
-        $folder = Join-Path $programs $name
-        [void][IO.Directory]::CreateDirectory($folder)
-        [IO.File]::WriteAllText((Join-Path $folder 'ISCC.exe'), 'non-executable compiler fixture')
-        [IO.File]::WriteAllText((Join-Path $folder 'ISCmplr.dll'), 'engine fixture')
+        [void][IO.Directory]::CreateDirectory($Folder)
+        [IO.File]::WriteAllText((Join-Path $Folder 'ISCC.exe'), 'non-executable compiler fixture')
+        if (-not $NoEngine) { [IO.File]::WriteAllText((Join-Path $Folder 'ISCmplr.dll'), 'engine fixture') }
+        Join-Path $Folder 'ISCC.exe'
     }
 
-    foreach ($step in @(
-        @{ Remove = $null; Expected = 'Inno Setup 6' },
-        @{ Remove = 'Inno Setup 6'; Expected = 'Inno Setup 7' },
-        @{ Remove = 'Inno Setup 7'; Expected = $null }
+    $programs = Join-Path $Fixture 'Programs'
+    $x86 = Join-Path $Fixture 'Program Files (x86)'
+    $x64 = Join-Path $Fixture 'Program Files'
+    $folders = @{}
+    foreach ($install in @(
+        @($programs, 'Inno Setup 5'), @($programs, 'Inno Setup 6'), @($programs, 'Inno Setup 7'),
+        @($programs, 'Inno Setup 10'), @($programs, 'Inno Setup 6.old'),
+        @($programs, "Inno Setup $([char]0x0667)"), @($x86, 'Inno Setup 9'), @($x64, 'Inno Setup 8')
     )) {
-        if ($step.Remove) { [IO.Directory]::Delete((Join-Path $programs $step.Remove), $true) }
+        $folders["$(Split-Path -Leaf $install[0])\$($install[1])"] = New-CompilerFixture (Join-Path $install[0] $install[1])
+    }
+    $shim = New-CompilerFixture (Join-Path $Fixture 'shim') -NoEngine
+    $onPath = New-CompilerFixture (Join-Path $Fixture 'path')
+    $registered = New-CompilerFixture (Join-Path $Fixture 'registered')
+
+    foreach ($step in @(
+        @{ PathHits = @($shim, $onPath); AppPath = $registered; Expected = $onPath },
+        @{ PathHits = @($shim); AppPath = $registered; Expected = $registered },
+        @{ PathHits = @($shim); Expected = $folders['Programs\Inno Setup 6'] },
+        @{ Uninstall = 'Programs\Inno Setup 6'; Expected = $folders['Programs\Inno Setup 10'] },
+        @{ Uninstall = 'Programs\Inno Setup 10'; Expected = $folders['Program Files (x86)\Inno Setup 9'] },
+        @{ Uninstall = 'Program Files (x86)\Inno Setup 9'; Expected = $folders['Program Files\Inno Setup 8'] },
+        @{ Uninstall = 'Program Files\Inno Setup 8'; Expected = $folders['Programs\Inno Setup 7'] },
+        @{ Uninstall = 'Programs\Inno Setup 7'; Expected = $null }
+    )) {
+        $pathHits = @($step.PathHits | Where-Object { $_ })
+        $appPath = $step.AppPath
+        if ($step.Uninstall) { [IO.Directory]::Delete((Split-Path -Parent $folders[$step.Uninstall]), $true) }
         $warnings = @()
-        $found = Find-InnoSetupCompiler -LocalAppData $Fixture -WarningVariable warnings -WarningAction SilentlyContinue
-        $expectedPath = if ($step.Expected) { Join-Path (Join-Path $programs $step.Expected) 'ISCC.exe' } else { $null }
-        if ($found -ne $expectedPath) {
-            throw "Inno Setup discovery chose '$found' where '$expectedPath' was expected."
+        $found = Find-InnoSetupCompiler -LocalAppData $Fixture -ProgramFilesRoots $x86, $x64 `
+            -WarningVariable warnings -WarningAction SilentlyContinue
+        if ($found -ne $step.Expected) {
+            throw "Inno Setup discovery chose '$found' where '$($step.Expected)' was expected."
         }
         if (-not $step.Expected -and ($warnings.Count -ne 1 -or "$($warnings[0])" -cnotmatch 'was not found')) {
-            throw 'Discovery with only Inno Setup 5 and a renamed copy must warn that no compiler was found.'
+            throw 'Discovery with only Inno Setup 5, a renamed copy and a non-ASCII digit must warn that no compiler was found.'
         }
     }
     Assert-PackageNoticeFailure -ExpectedMessage 'was not found' -Check {
-        Find-InnoSetupCompiler -LocalAppData $Fixture -RequireInstaller
+        Find-InnoSetupCompiler -LocalAppData $Fixture -ProgramFilesRoots $x86, $x64 -RequireInstaller
     }
 }
 
