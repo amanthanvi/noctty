@@ -14,46 +14,39 @@ function Get-ReleaseInnoSetupVersion {
 function Find-InnoSetupCompiler {
     param(
         [Parameter(Mandatory)] [string] $LocalAppData,
-        [switch] $RequireInstaller
+        [switch] $RequireInstaller,
+        [switch] $RequirePinnedInnoSetup
     )
 
+    $pathCompilers = @(Get-Command ISCC.exe -All -CommandType Application -ErrorAction SilentlyContinue |
+        ForEach-Object Source)
+    $installRoots = @((Join-Path $LocalAppData 'Programs'), 'C:\Program Files (x86)', 'C:\Program Files')
     $candidates = @(
-        Get-Command ISCC.exe -All -CommandType Application -ErrorAction SilentlyContinue |
-            ForEach-Object Source
+        $pathCompilers
         foreach ($registryRoot in @('HKCU:\SOFTWARE', 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node')) {
             $registration = Get-Item -LiteralPath "$registryRoot\Microsoft\Windows\CurrentVersion\App Paths\ISCC.exe" -ErrorAction SilentlyContinue
             if ($registration) { ([string]$registration.GetValue('')).Trim().Trim('"') }
         }
-        (Join-Path $LocalAppData 'Programs\Inno Setup 6\ISCC.exe')
-        'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-        'C:\Program Files\Inno Setup 6\ISCC.exe'
+        foreach ($root in $installRoots) { Join-Path $root 'Inno Setup 6\ISCC.exe' }
+        foreach ($root in $installRoots) {
+            Get-ChildItem -LiteralPath $root -Directory -Filter 'Inno Setup *' -ErrorAction SilentlyContinue |
+                ForEach-Object { Join-Path $_.FullName 'ISCC.exe' }
+        }
     )
 
-    $firstExecutable = $null
     foreach ($candidate in $candidates) {
         if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
-        if (-not $firstExecutable) { $firstExecutable = $candidate }
-
         $engine = Join-Path (Split-Path -Parent $candidate) 'ISCmplr.dll'
         if (Test-Path -LiteralPath $engine -PathType Leaf) { return $candidate }
-
-        # Scoop writes the absolute executable path on the first line of ISCC.shim.
-        $shimPath = [IO.Path]::ChangeExtension($candidate, '.shim')
-        $shimLine = Get-Content -LiteralPath $shimPath -TotalCount 1 -Encoding UTF8 -ErrorAction SilentlyContinue
-        if ($shimLine -notmatch '^path = "(?<target>[A-Z]:\\[^"]+)"$') { continue }
-
-        $target = $Matches.target
-        if ([IO.Path]::GetFileName($target) -ine 'ISCC.exe' -or
-            -not (Test-Path -LiteralPath $target -PathType Leaf)) { continue }
-        $engine = Join-Path (Split-Path -Parent $target) 'ISCmplr.dll'
-        if (Test-Path -LiteralPath $engine -PathType Leaf) { return $target }
     }
-    $problem = if ($firstExecutable) {
-        "ISCC.exe at '$firstExecutable' has no colocated ISCmplr.dll and no usable compiler was found. Repair the installation or remove the unresolved shim."
+    if ($pathCompilers.Count -gt 0 -and -not $RequirePinnedInnoSetup) { return $pathCompilers[0] }
+
+    $problem = if ($pathCompilers.Count -gt 0) {
+        "ISCC.exe at '$($pathCompilers[0])' has no colocated ISCmplr.dll and no usable compiler was found."
     } else {
         'Inno Setup compiler (ISCC.exe) was not found.'
     }
-    if ($RequireInstaller) { throw $problem }
+    if ($RequireInstaller -or $RequirePinnedInnoSetup) { throw $problem }
     Write-Warning "$problem Skipping installer build."
 }
 

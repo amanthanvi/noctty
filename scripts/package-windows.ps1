@@ -831,7 +831,7 @@ try {
     if (-not $SkipInstaller) {
         Write-Host "Packaging phase: build installer"
         $isccPath = Find-InnoSetupCompiler -LocalAppData $localAppData `
-            -RequireInstaller:($RequireInstaller -or $RequirePinnedInnoSetup)
+            -RequireInstaller:$RequireInstaller -RequirePinnedInnoSetup:$RequirePinnedInnoSetup
         if ($isccPath) {
             $innoSetupVersion = $null
             try {

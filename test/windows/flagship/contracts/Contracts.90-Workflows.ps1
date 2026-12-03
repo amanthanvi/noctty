@@ -559,42 +559,30 @@ foreach ($mutation in @(
     }
 }
 
-function Test-InnoSetupPackageMode {
-    param([string] $Step, [string] $Mode)
+function Test-InnoSetupReleaseStep {
+    param([string] $Step)
 
     $run = [regex]::Match($Step, '(?ms)^ {8}run: >\r?\n(?<script>(?: {10}[^\r\n]+\r?(?:\n|$))+)')
-    $flag = '(?m)^ {10}' + [regex]::Escape("-$Mode") + '\r?$'
-    if ($Mode -ceq 'RequireInstaller' -and
-        $run.Groups['script'].Value -match '(?:^|\s)-(RequirePinnedInnoSetup|SkipInstaller)(?=[:\s]|$)') {
-        return $false
-    }
     $run.Success -and $run.Groups['script'].Value -cmatch '(?m)^ {10}\./scripts/build-package-windows\.ps1\r?$' -and
-        [regex]::Matches($run.Groups['script'].Value, $flag).Count -eq 1
+        [regex]::Matches($run.Groups['script'].Value, '(?m)^ {10}-RequirePinnedInnoSetup\r?$').Count -eq 1
 }
-foreach ($mode in @(
-    @{ Step = (Get-YamlStepBlock -Content $releaseWindowsJob -Name 'Build and package x64 release artifacts' -Source $releaseWorkflow); Flag = 'RequirePinnedInnoSetup' },
-    @{ Step = (Get-YamlStepBlock -Content $releaseWindowsJob -Name 'Build and package ARM64 release artifacts' -Source $releaseWorkflow); Flag = 'RequirePinnedInnoSetup' },
-    @{ Step = $armBuildStep; Flag = 'RequireInstaller' }
-)) {
-    if (-not (Test-InnoSetupPackageMode -Step $mode.Step -Mode $mode.Flag)) {
-        throw "The packaging workflow step must pass -$($mode.Flag)."
+foreach ($name in 'Build and package x64 release artifacts', 'Build and package ARM64 release artifacts') {
+    $releaseBuildStep = Get-YamlStepBlock -Content $releaseWindowsJob -Name $name -Source $releaseWorkflow
+    if (-not (Test-InnoSetupReleaseStep -Step $releaseBuildStep)) {
+        throw 'The release packaging step must pass -RequirePinnedInnoSetup.'
     }
-    if (Test-InnoSetupPackageMode -Step $mode.Step.Replace("-$($mode.Flag)", '') -Mode $mode.Flag) {
-        throw "The workflow control accepted removal of -$($mode.Flag)."
-    }
-    $packagingWrapper = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/build-package-windows.ps1') -Raw
-    $forward = '$packageArgs.' + $mode.Flag + ' = $true'
-    $pattern = '(?ms)if \(\$' + $mode.Flag + '\) \{\s*' + [regex]::Escape($forward) + '\s*\}.*?package-windows\.ps1.*?@packageArgs'
-    if ($packagingWrapper -cnotmatch $pattern -or $packagingWrapper.Replace($forward, '') -cmatch $pattern) {
-        throw "The build-package wrapper must forward -$($mode.Flag)."
+    if (Test-InnoSetupReleaseStep -Step $releaseBuildStep.Replace('-RequirePinnedInnoSetup', '')) {
+        throw 'The workflow control accepted removal of -RequirePinnedInnoSetup.'
     }
 }
-
-foreach ($forbiddenMode in 'RequirePinnedInnoSetup', 'SkipInstaller') {
-    $changedArmStep = $armBuildStep.Replace('-RequireInstaller', "-RequireInstaller`n          -$forbiddenMode")
-    if (Test-InnoSetupPackageMode -Step $changedArmStep -Mode 'RequireInstaller') {
-        throw "The ARM64 PR packaging control accepted -$forbiddenMode."
-    }
+$packagingWrapper = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/build-package-windows.ps1') -Raw
+$forward = '$packageArgs.RequirePinnedInnoSetup = $true'
+$pattern = '(?ms)if \(\$RequirePinnedInnoSetup\) \{\s*' + [regex]::Escape($forward) + '\s*\}.*?package-windows\.ps1.*?@packageArgs'
+if ($packagingWrapper -cnotmatch $pattern -or $packagingWrapper.Replace($forward, '') -cmatch $pattern) {
+    throw 'The build-package wrapper must forward -RequirePinnedInnoSetup.'
+}
+if ($armBuildStep -match '(?:^|\s)-(RequireInstaller|RequirePinnedInnoSetup|SkipInstaller)(?=[:\s]|$)') {
+    throw 'The ARM64 PR packaging step must use the default installer policy.'
 }
 
 function Test-SetupLicenseAgreement {

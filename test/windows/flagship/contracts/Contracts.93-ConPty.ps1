@@ -33,46 +33,6 @@ function Assert-PackageNoticeFailure {
     throw "Package notice control expected a failure matching: $ExpectedMessage"
 }
 
-function Assert-ScoopCompilerDiscovery {
-    param([string] $Fixture)
-
-    $shimDirectory = Join-Path $Fixture 'Scoop shims'
-    $compilerDirectory = Join-Path $Fixture ('Scoop compilers ' + [char]0x00e9)
-    $fallbackDirectory = Join-Path $Fixture 'Other PATH compiler'
-    [void][IO.Directory]::CreateDirectory($shimDirectory)
-    [void][IO.Directory]::CreateDirectory($compilerDirectory)
-    [void][IO.Directory]::CreateDirectory($fallbackDirectory)
-    $compilerPath = Join-Path $compilerDirectory 'ISCC.exe'
-    $otherExecutable = Join-Path $compilerDirectory 'Other.exe'
-    $fallbackCompiler = Join-Path $fallbackDirectory 'ISCC.exe'
-    foreach ($file in @(
-        (Join-Path $shimDirectory 'ISCC.exe'),
-        $compilerPath,
-        $otherExecutable,
-        $fallbackCompiler,
-        (Join-Path $compilerDirectory 'ISCmplr.dll'),
-        (Join-Path $fallbackDirectory 'ISCmplr.dll')
-    )) {
-        [IO.File]::WriteAllText($file, 'Discovery fixture. Do not execute.')
-    }
-    $shimPath = Join-Path $shimDirectory 'ISCC.shim'
-    $originalPath = $env:PATH
-    try {
-        $env:PATH = "$shimDirectory;$fallbackDirectory"
-        [IO.File]::WriteAllText($shimPath, "path = `"$compilerPath`"`n")
-        if ((Find-InnoSetupCompiler -LocalAppData $Fixture -RequireInstaller) -cne $compilerPath) {
-            throw 'Compiler discovery did not resolve the Scoop ISCC shim to its real compiler.'
-        }
-        [IO.File]::WriteAllText($shimPath, "path = `"$otherExecutable`"`n")
-        if ((Find-InnoSetupCompiler -LocalAppData $Fixture -RequireInstaller) -cne $fallbackCompiler) {
-            throw 'Compiler discovery must bypass a Scoop shim that points to a different executable.'
-        }
-    }
-    finally {
-        $env:PATH = $originalPath
-    }
-}
-
 function Assert-PackagerInstallerStage {
     param([string] $PackagerText, [string] $Fixture, [string] $RepoRoot)
 
@@ -89,7 +49,9 @@ function Assert-PackagerInstallerStage {
         throw 'Expected one parseable installer branch in the production packager.'
     }
     $installerStage = [scriptblock]::Create($branches[0].Extent.Text)
-    $compilerStub = Join-Path $Fixture 'ISCC-stub.ps1'
+    $compilerRoot = Join-Path $Fixture 'PATH compiler'
+    [void][IO.Directory]::CreateDirectory($compilerRoot)
+    $compilerStub = Join-Path $compilerRoot 'ISCC-stub.ps1'
     [IO.File]::WriteAllText($compilerStub, @"
 if (-not [IO.File]::Exists((Join-Path `$stageBase 'setup-license.txt'))) {
     throw 'The compiler was invoked before the agreement was written.'
@@ -97,11 +59,16 @@ if (-not [IO.File]::Exists((Join-Path `$stageBase 'setup-license.txt'))) {
 [IO.File]::WriteAllText((Join-Path `$stageBase 'compiler-invoked'), 'invoked')
 exit `$compilerExit
 "@)
-    function Find-InnoSetupCompiler {
-        param([string] $LocalAppData, [switch] $RequireInstaller)
+    # Control discovery inputs so the stage can never call the machine's ISCC.
+    function Get-Command {
+        if (-not $case.NoPathCompiler) { [pscustomobject] @{ Source = $compilerStub } }
+    }
+    function Get-Item {}
+    function Test-Path {
+        param($LiteralPath, $PathType)
 
-        if (-not $RequireInstaller) { throw 'Installer stage did not require a compiler.' }
-        return $compilerStub
+        $LiteralPath.StartsWith("$Fixture\", [StringComparison]::OrdinalIgnoreCase) -and
+            (Microsoft.PowerShell.Management\Test-Path @PSBoundParameters)
     }
 
     $localAppData = $Fixture
@@ -110,7 +77,7 @@ exit `$compilerExit
     $SkipInstaller = $false
     $licensePath = Join-Path $RepoRoot 'LICENSE'
     $innoScriptPath = Join-Path $RepoRoot 'dist/windows/noctty.iss'
-    $enginePath = Join-Path $Fixture 'ISCmplr.dll'
+    $enginePath = Join-Path $compilerRoot 'ISCmplr.dll'
     $pin = Get-ReleaseInnoSetupVersion -WorkflowText ([IO.File]::ReadAllText((Join-Path $RepoRoot '.github/workflows/release.yml')))
     $mismatch = if ($pin -ceq '6.7.3') { '6.7.4' } else { '6.7.3' }
     $mismatchPattern = 'has version ' + [regex]::Escape($mismatch)
@@ -119,35 +86,43 @@ exit `$compilerExit
         @{ Name = 'release-match'; Strict = $true; Engine = $pin; Invokes = $true },
         @{ Name = 'release-mismatch'; Strict = $true; Engine = $mismatch; Invokes = $false; Error = $mismatchPattern },
         @{ Name = 'release-unreadable'; Strict = $true; Engine = 'unreadable'; Invokes = $false; Error = 'has version unreadable' },
-        @{ Name = 'pr-mismatch'; Strict = $false; Engine = $mismatch; Invokes = $true; Warns = $true },
+        @{ Name = 'release-shim'; Strict = $true; Invokes = $false; Error = 'has no colocated ISCmplr\.dll' },
+        @{ Name = 'pr-mismatch'; Strict = $false; Engine = $mismatch; Invokes = $true; Warning = $mismatchPattern },
+        @{ Name = 'pr-shim'; Strict = $false; Invokes = $true; Warning = 'has version unreadable' },
+        @{ Name = 'pr-no-iscc'; Strict = $false; NoPathCompiler = $true; Invokes = $false; Warning = 'was not found.*Skipping installer build' },
         @{ Name = 'pr-compile-error'; Strict = $false; Engine = $pin; Invokes = $true; ExitCode = 23; Error = 'ISCC\.exe failed with exit code 23' }
     )) {
-        $stageBase = Join-Path $Fixture $case.Name
-        [void][IO.Directory]::CreateDirectory($stageBase)
-        $portableRoot = Join-Path $stageBase 'noctty'
-        $RequirePinnedInnoSetup = $case.Strict
-        $RequireInstaller = -not $case.Strict
-        $compilerExit = [int]$case.ExitCode
-        $engine = if ($case.Engine -ceq 'unreadable') { 'No version marker' } else { "Inno Setup$nul$nul$($case.Engine)$nul" }
-        [IO.File]::WriteAllText($enginePath, $engine)
-
-        if ($case.Error) {
-            Assert-PackageNoticeFailure -ExpectedMessage $case.Error -Check { & $installerStage }
-        } else {
-            $warnings = @(& $installerStage 3>&1)
-            if ($case.Warns) {
-                if ($warnings.Count -ne 1 -or $warnings[0] -isnot [Management.Automation.WarningRecord] -or
-                    $warnings[0].Message -cnotmatch $mismatchPattern) {
-                    throw 'The PR installer stage must warn on version drift and reach ISCC.'
-                }
-            } elseif ($warnings.Count -ne 0) {
-                throw 'A matching engine emitted an unexpected version warning.'
+        foreach ($RequireInstaller in $(if ($case.Strict) { $false, $true } else { $false })) {
+            $stageBase = Join-Path $Fixture "$($case.Name)-$RequireInstaller"
+            [void][IO.Directory]::CreateDirectory($stageBase)
+            $portableRoot = Join-Path $stageBase 'noctty'
+            $RequirePinnedInnoSetup = $case.Strict
+            $compilerExit = [int]$case.ExitCode
+            if ($case.Engine) {
+                $engine = if ($case.Engine -ceq 'unreadable') { 'No version marker' } else { "Inno Setup$nul$nul$($case.Engine)$nul" }
+                [IO.File]::WriteAllText($enginePath, $engine)
+            } else {
+                [IO.File]::Delete($enginePath)
             }
-        }
 
-        if ([IO.File]::Exists((Join-Path $stageBase 'setup-license.txt')) -ne $case.Invokes -or
-            [IO.File]::Exists((Join-Path $stageBase 'compiler-invoked')) -ne $case.Invokes) {
-            throw "Unexpected agreement or compiler side effects for $($case.Name)."
+            if ($case.Error) {
+                Assert-PackageNoticeFailure -ExpectedMessage $case.Error -Check { & $installerStage }
+            } else {
+                $warnings = @(& $installerStage 3>&1)
+                if ($case.Warning) {
+                    if ($warnings.Count -ne 1 -or $warnings[0] -isnot [Management.Automation.WarningRecord] -or
+                        $warnings[0].Message -cnotmatch $case.Warning) {
+                        throw "Expected warning for $($case.Name)."
+                    }
+                } elseif ($warnings.Count -ne 0) {
+                    throw 'A matching engine emitted an unexpected version warning.'
+                }
+            }
+
+            if ([IO.File]::Exists((Join-Path $stageBase 'setup-license.txt')) -ne $case.Invokes -or
+                [IO.File]::Exists((Join-Path $stageBase 'compiler-invoked')) -ne $case.Invokes) {
+                throw "Unexpected agreement or compiler side effects for $($case.Name) (RequireInstaller=$RequireInstaller)."
+            }
         }
     }
 }
@@ -225,7 +200,6 @@ function Invoke-PackageNoticeControls {
             throw 'The Setup agreement must contain MIT followed by the approved runtime addendum, with CRLF endings.'
         }
 
-        Assert-ScoopCompilerDiscovery -Fixture $fixture
         $savedExitCode = $global:LASTEXITCODE
         try {
             Assert-PackagerInstallerStage -PackagerText ([IO.File]::ReadAllText($windowsPackager)) -Fixture $fixture -RepoRoot $RepoRoot
@@ -244,7 +218,7 @@ function Invoke-PackageNoticeControls {
 }
 
 Invoke-PackageNoticeControls -RepoRoot $repoRoot
-Write-Host 'Package notice controls: PASS (ZIP paths and bytes, compiler policy, CRLF agreement, Scoop discovery, and installer stage).'
+Write-Host 'Package notice controls: PASS (ZIP paths and bytes, compiler policy, CRLF agreement and installer stage).'
 
 Assert-WorkflowContract `
     -Path $windowsPackageBuilder `

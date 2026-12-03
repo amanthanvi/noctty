@@ -1513,7 +1513,7 @@ $ranBadFacts = @($ranSeed.Values | ForEach-Object { $_ } | ForEach-Object { $_.R
 Assert-True ($ranLedgerProblems.Count -eq 0 -and $ranSeedCount -eq 200 -and $ranBadFacts.Count -eq 0) "The approved skips parse (200 entries) and name known facts only ($($ranLedgerProblems -join '; ') $($ranBadFacts -join ', '))."
 
 # --- Installer: what Setup asks Restart Manager to close --------------------
-# The native ARM64 PR build compiles the installer in version warning mode.
+# The native ARM64 PR build compiles the installer when ISCC is available.
 # This check pins what Setup asks Restart Manager to close.
 # OpenConsole.exe (the bundled ConPTY host, one per pane) is an RmUnknownApp:
 # registered, it fails every non-forced RmShutdown before noctty is asked, and
