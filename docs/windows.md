@@ -396,8 +396,9 @@ was not run end to end through `wsl.exe` for this page. It reports the
 directory only; OSC 133 prompt and command marks still need a shell
 integration of their own.
 
-A Kitty image that a WSL program names by file path, whether a Linux path or
-a `\\wsl.localhost` one, is not drawn; see
+A Kitty image that a WSL program names by a Linux path (`/tmp/image.png`) or
+a `\\wsl.localhost` path is not drawn; a drive-absolute path on a local
+Windows drive, such as `C:\Users\me\image.png`, works. See
 [A Kitty image sent by file path is not drawn](#a-kitty-image-sent-by-file-path-is-not-drawn).
 
 For `cmd.exe`, noctty wraps the inherited `PROMPT` (or cmd's `$P$G` default)
