@@ -137,18 +137,24 @@ function Assert-InnoSetupDiscoveryOrder {
     # roots: a PATH compiler with its engine, then the App Paths registration, then 'Inno Setup 6', then
     # real major folders from 6 up across all roots, highest number first. Inno Setup 5, a renamed copy
     # and a folder named with a non-ASCII digit are never picked, and the last must not stop discovery.
+    # The stubs answer only the exact lookups discovery makes: ISCC.exe as an application on PATH, and the
+    # default value of the step's one App Paths key.
     $pathHits = @()
     $appPath = $null
+    $appKey = $null
     function Get-Command {
         param([string] $Name, [switch] $All, $CommandType)
 
+        if ($Name -ne 'ISCC.exe' -or "$CommandType" -ne 'Application') { return }
         $hits = if ($All) { $pathHits } else { @($pathHits | Select-Object -First 1) }
         foreach ($hit in $hits) { [pscustomobject] @{ Source = $hit } }
     }
     function Get-Item {
-        if ($appPath) {
+        param([string] $LiteralPath)
+
+        if ($appPath -and $LiteralPath -eq "$appKey\Microsoft\Windows\CurrentVersion\App Paths\ISCC.exe") {
             [pscustomobject] @{ Value = "`"$appPath`"" } |
-                Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($name) $this.Value } -PassThru
+                Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($name) if ($name -ceq '') { $this.Value } } -PassThru
         }
     }
     function Test-Path {
@@ -182,8 +188,10 @@ function Assert-InnoSetupDiscoveryOrder {
     $registered = New-CompilerFixture (Join-Path $Fixture 'registered')
 
     foreach ($step in @(
-        @{ PathHits = @($shim, $onPath); AppPath = $registered; Expected = $onPath },
-        @{ PathHits = @($shim); AppPath = $registered; Expected = $registered },
+        @{ PathHits = @($shim, $onPath); AppPath = $registered; AppKey = 'HKCU:\SOFTWARE'; Expected = $onPath },
+        @{ PathHits = @($shim); AppPath = $registered; AppKey = 'HKCU:\SOFTWARE'; Expected = $registered },
+        @{ PathHits = @($shim); AppPath = $registered; AppKey = 'HKLM:\SOFTWARE'; Expected = $registered },
+        @{ PathHits = @($shim); AppPath = $registered; AppKey = 'HKLM:\SOFTWARE\WOW6432Node'; Expected = $registered },
         @{ PathHits = @($shim); Expected = $folders['Programs\Inno Setup 6'] },
         @{ Uninstall = 'Programs\Inno Setup 6'; Expected = $folders['Programs\Inno Setup 10'] },
         @{ Uninstall = 'Programs\Inno Setup 10'; Expected = $folders['Program Files (x86)\Inno Setup 9'] },
@@ -193,6 +201,7 @@ function Assert-InnoSetupDiscoveryOrder {
     )) {
         $pathHits = @($step.PathHits | Where-Object { $_ })
         $appPath = $step.AppPath
+        $appKey = $step.AppKey
         if ($step.Uninstall) { [IO.Directory]::Delete((Split-Path -Parent $folders[$step.Uninstall]), $true) }
         $warnings = @()
         $found = Find-InnoSetupCompiler -LocalAppData $Fixture -ProgramFilesRoots $x86, $x64 `
