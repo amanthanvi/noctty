@@ -506,8 +506,32 @@ $releaseTests = Get-YamlStepBlock -Content $releaseWindowsJob -Name 'Run full te
 if ($releaseTests -notmatch '-Dcustom-shaders=true --summary all') {
     throw 'Release tests must use shipped shader support and report the test count.'
 }
-if ($releaseWindowsJob -notmatch 'choco install innosetup --version=6\.7\.1 --no-progress -y') {
-    throw 'The installer compiler version must remain pinned.'
+. (Join-Path $repoRoot 'scripts/windows-package-notices.ps1')
+function Assert-InnoSetupNoticePin {
+    param([string] $WorkflowText, [string] $NoticesText)
+
+    $expectedVersion = Get-ReleaseInnoSetupVersion -WorkflowText $WorkflowText
+    $headings = [regex]::Matches(
+        $NoticesText,
+        '(?m)^={79}\r?\n33\. Inno Setup (?<version>[0-9]+\.[0-9]+\.[0-9]+) and Setup runtime components\r?\n={79}\r?$'
+    )
+    if ($headings.Count -ne 1 -or $headings[0].Groups['version'].Value -cne $expectedVersion) {
+        throw 'Entry 33 must name the Inno Setup version pinned in the release workflow.'
+    }
+}
+$innoNoticesText = Get-Content -LiteralPath (Join-Path $repoRoot 'dist/windows/THIRD-PARTY-NOTICES.txt') -Raw
+Assert-InnoSetupNoticePin -WorkflowText $releaseWindowsJob -NoticesText $innoNoticesText
+
+# Change only the workflow pin to prove stale notices are rejected.
+$innoPin = Get-ReleaseInnoSetupVersion -WorkflowText $releaseWindowsJob
+$changedInnoPin = if ($innoPin -ceq '0.0.1') { '0.0.2' } else { '0.0.1' }
+$changedInnoWorkflow = $releaseWindowsJob.Replace("innosetup --version=$innoPin ", "innosetup --version=$changedInnoPin ")
+try {
+    Assert-InnoSetupNoticePin -WorkflowText $changedInnoWorkflow -NoticesText $innoNoticesText
+    throw 'Inno Setup notice pin control accepted a changed release version.'
+}
+catch {
+    if ($_.Exception.Message -cne 'Entry 33 must name the Inno Setup version pinned in the release workflow.') { throw }
 }
 Invoke-ContractTable -Contracts @(
     @{

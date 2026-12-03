@@ -11,6 +11,8 @@ param(
 
     [switch]$RequireInstaller,
 
+    [switch]$AllowUnpinnedInnoSetup,
+
     [switch]$RequireSigning,
 
     [switch]$RequireConPty,
@@ -22,6 +24,7 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot "common.ps1")
 . (Join-Path $PSScriptRoot "windows-architecture.ps1")
+. (Join-Path $PSScriptRoot "windows-package-notices.ps1")
 . (Join-Path $PSScriptRoot "symbols-verification.ps1")
 . (Join-Path $PSScriptRoot "signing-trust.ps1")
 . (Join-Path $PSScriptRoot "windows-build-capabilities.ps1")
@@ -821,23 +824,15 @@ try {
     }
 
     Write-Host "Packaging phase: build installer"
-    $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-    if (-not $iscc) {
-        $candidates = @(
-            (Join-Path $localAppData "Programs\Inno Setup 6\ISCC.exe"),
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe"
-        )
-        foreach ($candidate in $candidates) {
-            if (Test-Path -LiteralPath $candidate) {
-                $iscc = @{ Source = $candidate }
-                break
-            }
-        }
-    }
-
-    if ($iscc) {
-        & $iscc.Source `
+    $isccPath = Find-InnoSetupCompiler -LocalAppData $localAppData
+    if ($isccPath) {
+        $releaseWorkflowText = Get-Content -LiteralPath (Join-Path $repoRoot ".github/workflows/release.yml") -Raw
+        $innoSetupVersion = Get-ReleaseInnoSetupVersion -WorkflowText $releaseWorkflowText
+        Assert-InnoSetupCompilerVersion `
+            -IsccPath $isccPath `
+            -ExpectedVersion $innoSetupVersion `
+            -AllowUnpinnedInnoSetup:$AllowUnpinnedInnoSetup
+        & $isccPath `
             "/DMyAppVersion=$Version" `
             "/DPackageArch=$Architecture" `
             "/DStageDir=$portableRoot" `

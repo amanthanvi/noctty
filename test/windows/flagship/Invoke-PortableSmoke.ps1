@@ -13,6 +13,7 @@ try {
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 . (Join-Path $repoRoot 'scripts\windows-architecture.ps1')
+. (Join-Path $repoRoot 'scripts\windows-package-notices.ps1')
 $stageRelativePath = "dist/artifacts/noctty-$Version-windows-x64"
 $outputPath = [System.IO.Path]::GetFullPath($OutputDirectory)
 $transcriptPath = Join-Path $outputPath 'transcript.log'
@@ -47,35 +48,10 @@ try {
 
     if (-not $SkipPackage) {
         $noticesStatus = 'fail'
-        # The archive must carry the exact notice at the updater-managed share path.
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $zipPath = Join-Path (Join-Path $repoRoot $stageRelativePath) (New-WindowsPackageArtifactName -Version $Version -Architecture 'x64' -Kind portable)
-        $noticesEntryPath = 'noctty/share/doc/noctty/THIRD-PARTY-NOTICES.txt'
-        $noticesSourcePath = Join-Path $repoRoot 'dist\windows\THIRD-PARTY-NOTICES.txt'
-        $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
-        try {
-            # Windows PowerShell's .NET ZIP writer can store backslashes.
-            $noticesEntries = @($archive.Entries | Where-Object {
-                [string]::Equals($_.FullName.Replace('\', '/'), $noticesEntryPath, [StringComparison]::Ordinal)
-            })
-            if ($noticesEntries.Count -ne 1) {
-                throw "Expected one portable ZIP entry at $noticesEntryPath, found $($noticesEntries.Count)."
-            }
-            $noticesEntry = $noticesEntries[0]
-            $noticesStream = $noticesEntry.Open()
-            try {
-                $noticesHash = (Get-FileHash -Algorithm SHA256 -InputStream $noticesStream).Hash
-                if ($noticesHash -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $noticesSourcePath).Hash) {
-                    throw "Portable ZIP entry differs from the source: $noticesEntryPath"
-                }
-            }
-            finally {
-                $noticesStream.Dispose()
-            }
-        }
-        finally {
-            $archive.Dispose()
-        }
+        $zipName = New-WindowsPackageArtifactName -Version $Version -Architecture 'x64' -Kind portable
+        Assert-PortableNoticeArchive `
+            -ZipPath (Join-Path (Join-Path $repoRoot $stageRelativePath) $zipName) `
+            -NoticePath (Join-Path $repoRoot 'dist/windows/THIRD-PARTY-NOTICES.txt')
         $noticesStatus = 'pass'
     }
     $status = 'pass'

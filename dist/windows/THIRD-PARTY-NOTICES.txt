@@ -11,8 +11,10 @@ This file gives the license notices for the other third-party code, fonts and
 data that noctty's Windows packages carry: the portable ZIP and Setup, for
 x64 and ARM64. Each entry names where the component is, its license, and the
 file its license text comes from. The texts are copied unchanged; only line
-endings are normalized and byte-order marks dropped. Where a component offers
-a choice of licenses, the entry says which one noctty uses.
+endings are normalized and byte-order marks dropped. Where a license text is a
+template, its fields are filled from the source and the entry records that.
+Where a component offers a choice of licenses, the entry says which one
+noctty uses.
 
 Contents
 --------
@@ -2081,7 +2083,8 @@ Text:    the notice at the top of include/Caps revision 1.48, from ncurses 6.4
 In:      noctty.exe
 License: BSD-2-Clause
 Project: https://github.com/kkos/oniguruma
-Text:    COPYING from the Oniguruma 6.9.9 source
+Text:    COPYING from the Oniguruma 6.9.9 source, and copyright notices
+         from the source headers compiled into the library
 
 Oniguruma LICENSE
 -----------------
@@ -2109,6 +2112,55 @@ HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
 OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
+
+The compiled source headers carry these additional copyright notices under
+the same BSD-2-Clause terms quoted above:
+
+regerror.c, regexec.c and related headers
+Copyright (c) 2002-2022  K.Kosako
+All rights reserved.
+
+regparse.c, regcomp.c, utf16_le.c and regint.h
+Copyright (c) 2002-2023  K.Kosako
+All rights reserved.
+
+regext.c, reggnu.c, regtrav.c and related encoding sources
+Copyright (c) 2002-2019  K.Kosako
+All rights reserved.
+
+regenc.c, unicode.c and related encoding sources
+Copyright (c) 2002-2020  K.Kosako
+All rights reserved.
+
+regsyntax.c
+Copyright (c) 2002-2021  K.Kosako
+All rights reserved.
+
+onig_init.c
+Copyright (c) 2016-2019  K.Kosako
+All rights reserved.
+
+gb18030.c
+Copyright (c) 2005-2023  KUBO Takehiro <kubo AT jiubao DOT org>
+                         K.Kosako
+All rights reserved.
+
+cp1251.c
+Copyright (c) 2006-2020  Byte      <byte AT mail DOT kna DOT ru>
+                         K.Kosako
+All rights reserved.
+
+Unicode case-folding and grapheme data and key tables
+Copyright (c) 2017-2023  K.Kosako
+All rights reserved.
+
+unicode_property_data.c and unicode_property_data_posix.c
+Copyright (c) 2016-2023  K.Kosako
+All rights reserved.
+
+unicode_wb_data.c
+Copyright (c) 2019-2023  K.Kosako
+All rights reserved.
 
 ===============================================================================
 13. simdutf 9.0.0
@@ -2813,7 +2865,8 @@ authorization of the copyright holder.
 19. Wuffs 0.4
 ===============================================================================
 
-In:      noctty.exe (image decoding, Kitty zlib decompression, and portable-update ZIP decompression)
+In:      noctty.exe (image decoding, Kitty zlib decompression, and
+         portable-update ZIP decompression)
 License: Apache-2.0 OR MIT; noctty uses MIT
 Project: https://github.com/google/wuffs
 Text:    LICENSE-MIT from the Wuffs source noctty builds
@@ -5259,7 +5312,8 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 -------------------------------------------------------------------------------
-Weather Icons: src/glyphs/weather-icons/OFL.txt
+Weather Icons: src/glyphs/weather-icons/OFL.txt,
+weathericons-regular-webfont.ttf (name ID 9), and the v2.0.12 README
 -------------------------------------------------------------------------------
 
 Attribution (font name ID 9 and Weather Icons v2.0.12 README):
@@ -5594,8 +5648,8 @@ In:      OpenConsole.exe, the console host of the ConPTY pair noctty
          base/numerics, Erik Garrison's IntervalTree and Microsoft's
          Guidelines Support Library (GSL) 3.1.0.
 License: BSD-3-Clause (Chromium), MIT (IntervalTree and GSL), as below.
-         ConPTY's own code is under LICENSE-conpty.txt. OpenConsole.exe also has
-         {fmt}, whose license needs no notice for object code, and
+         ConPTY's own code is under LICENSE-conpty.txt. OpenConsole.exe also
+         has {fmt}, whose license needs no notice for object code, and
          stb_rect_pack, Oklab and wyhash code, all offered in the public
          domain (wyhash under the Unlicense).
          Its X11 color names are in the X Window System color names entry,
@@ -6448,7 +6502,8 @@ Public License instead of this License.  But first, please read
 33. Inno Setup 6.7.1 and Setup runtime components
 ===============================================================================
 
-In:      Setup.exe only (the Inno Setup loader and its embedded Setup engine)
+In:      Setup.exe (the loader and the Setup engine) and the unins000.exe
+         it installs (the engine only)
 License: Inno Setup License; CPL 1.0 with a linking exception (the loader's
          LZMA SDK 4.40 decoder, alternatively LGPL); RemObjects Pascal
          Script License; MPL 1.1 (the Windows themes interface and 7-Zip
@@ -6485,10 +6540,22 @@ Setup. The 7-Zip wrapper draws on Henri Gourvest's 7-Zip Delphi API
 include LibFusion code under the Inno Setup License (copyright (c) 2009 by
 RemObjects Software).
 
+For the decoder and the MPL 1.1 units, noctty disclaims on behalf of all
+Contributors all warranties and conditions, express and implied, including
+warranties or conditions of title and non-infringement, and implied
+warranties or conditions of merchantability and fitness for a particular
+purpose. On behalf of all Contributors, noctty excludes all liability for
+damages, including direct, indirect, special, incidental and consequential
+damages, such as lost profits. Any terms that differ from CPL 1.0 or MPL 1.1
+are offered by noctty alone, not by any Initial Developer or other
+Contributor. The decoder's source is available under CPL 1.0 and the MPL
+units' source under MPL 1.1 at the pinned is-6_7_1 locations above and from
+noctty on request at https://github.com/amanthanvi/noctty/discussions.
+
 Text:    Inno Setup's license.txt and the decoder's LzmaDecodeSize.c header
          at is-6_7_1, CPL 1.0 from the SPDX license list, Pascal Script's
          LICENSE.md at d6e25439080c37e15af23badb48c39760a2b8d4d, and
-         MPL 1.1 from the 7-Zip Delphi API's License file.
+         MPL 1.1 from the 7-Zip Delphi API's License file (38bee12a3).
 
 -------------------------------------------------------------------------------
 Inno Setup License (is-6_7_1, license.txt)
