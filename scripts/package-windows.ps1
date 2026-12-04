@@ -238,6 +238,11 @@ function New-TemporaryPfxFile {
     }
 
     $path = Join-Path ([System.IO.Path]::GetTempPath()) ("noctty-signing-" + [System.Guid]::NewGuid().ToString("N") + ".pfx")
+    # Recorded before the write, so the finally at the end of this script
+    # deletes the file whatever Get-SigningConfig throws after this (a wrong
+    # password, a bad WINDOWS_CODESIGN_TRUST_SELF_SIGNED, a self-signed
+    # mismatch).
+    $script:temporarySigningPfxPath = $path
     [System.IO.File]::WriteAllBytes($path, $bytes)
     return $path
 }
@@ -405,7 +410,6 @@ function Get-SigningConfig {
         TimestampUrl = if ($trustSelfSigned) { $null } else { $signingTimestampUrl }
         Description = $signingDescription
         Url = $signingUrl
-        TemporaryPfxPath = if ($hasBase64) { $resolvedPfxPath } else { $null }
         Certificate = $signingCert
         CertificateThumbprint = $signingCert.Thumbprint
         IsSelfSigned = $isSelfSigned
@@ -578,7 +582,6 @@ try {
     $signingConfig = Get-SigningConfig
     Write-Host "Signing config: loaded"
     if ($signingConfig) {
-        $temporarySigningPfxPath = $signingConfig.TemporaryPfxPath
         $temporarySigningRoot = $signingConfig.TemporaryRoot
         Write-Host "Code signing : enabled$(if ($signingConfig.Label) { " via $($signingConfig.Label)" })"
         if ($signingConfig.TrustSelfSigned) {

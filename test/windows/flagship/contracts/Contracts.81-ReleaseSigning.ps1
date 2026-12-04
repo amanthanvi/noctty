@@ -607,3 +607,174 @@ foreach ($contract in @(
 if ($publishedReleaseVerifierText -notmatch '\$firstBundledConptyVersion = \[version\]''1\.3\.125''' -or
     $publishedReleaseVerifierText -notmatch '(?s)\$conptyPin = if \(\$requiresBundledConpty\).*?conpty-redist.json' -or
     $publishedReleaseVerifierText -notmatch '\[switch\]\$AllowPrerelease') { throw 'Historical verification must retain an explicit prerelease opt-in and the first bundled ConPTY boundary.' }
+
+# Executed signing-environment probes. Each runs the packaging scripts in a
+# child pwsh, from a scratch copy, so their repository root is scratch too;
+# TEMP and TMP point at a folder of each case's own; the PFX is a throwaway
+# made in memory, never in a certificate store.
+function Invoke-SigningEnvironmentProbe {
+    param(
+        [Parameter(Mandatory)] [string[]] $Arguments,
+        [Parameter(Mandatory)] [hashtable] $Environment
+    )
+
+    $cleared = @(
+        'WINDOWS_CODESIGN_TRUST_SELF_SIGNED',
+        'WINDOWS_CODESIGN_TIMESTAMP_URL',
+        'WINDOWS_CODESIGN_PFX_BASE64',
+        'WINDOWS_CODESIGN_PFX_PATH',
+        'WINDOWS_CODESIGN_PFX_PASSWORD',
+        'WINDOWS_CODESIGN_MIN_VALIDITY_DAYS',
+        'WINDOWS_CODESIGN_SIGNTOOL_PATH',
+        'ARTIFACT_SIGNING_ENDPOINT',
+        'ARTIFACT_SIGNING_ACCOUNT_NAME',
+        'ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME',
+        'ARTIFACT_SIGNING_TENANT_ID',
+        'ARTIFACT_SIGNING_CLIENT_ID'
+    )
+    $names = @(@($cleared) + @($Environment.Keys) | Sort-Object -Unique)
+    $saved = @{}
+    foreach ($name in $names) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+    }
+    try {
+        foreach ($name in $cleared) {
+            [Environment]::SetEnvironmentVariable($name, $null)
+        }
+        foreach ($entry in $Environment.GetEnumerator()) {
+            [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value)
+        }
+        $output = @(& pwsh -NoProfile -NonInteractive @Arguments 2>&1)
+        return [pscustomobject]@{
+            ExitCode = $LASTEXITCODE
+            Text = ($output | ForEach-Object { [string]$_ }) -join "`n"
+        }
+    }
+    finally {
+        foreach ($name in $names) {
+            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+        }
+    }
+}
+
+$signingEnvProbeRoot = Join-Path ([IO.Path]::GetTempPath()) (
+    'noctty-signing-env-contract-' + [Guid]::NewGuid().ToString('N')
+)
+try {
+    $signingEnvBin = Join-Path $signingEnvProbeRoot 'bin'
+    $signingEnvRepo = Join-Path $signingEnvProbeRoot 'repo'
+    foreach ($directory in @($signingEnvBin, $signingEnvRepo)) {
+        [void][IO.Directory]::CreateDirectory($directory)
+    }
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts') -Destination $signingEnvRepo -Recurse
+    $signingEnvPackager = Join-Path $signingEnvRepo 'scripts\package-windows.ps1'
+    $signingEnvPackagerText = [IO.File]::ReadAllText($signingEnvPackager)
+
+    # Not a PE: a probe that got as far as checking signtool stops there,
+    # before any download.
+    $signingEnvSignTool = Join-Path $signingEnvBin 'signtool-stand-in.exe'
+    [IO.File]::WriteAllText($signingEnvSignTool, 'not a PE')
+
+    $probeKey = [Security.Cryptography.RSA]::Create(2048)
+    try {
+        $probeRequest = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            'CN=noctty signing environment probe',
+            $probeKey,
+            [Security.Cryptography.HashAlgorithmName]::SHA256,
+            [Security.Cryptography.RSASignaturePadding]::Pkcs1
+        )
+        $probeCertificate = $probeRequest.CreateSelfSigned(
+            [DateTimeOffset]::UtcNow.AddDays(-1),
+            [DateTimeOffset]::UtcNow.AddDays(1)
+        )
+        try {
+            $probePfxBase64 = [Convert]::ToBase64String($probeCertificate.Export(
+                [Security.Cryptography.X509Certificates.X509ContentType]::Pfx,
+                'probe-password-not-a-secret'
+            ))
+        }
+        finally { $probeCertificate.Dispose() }
+    }
+    finally { $probeKey.Dispose() }
+
+    function Invoke-PackagerSigningProbe {
+        param(
+            [Parameter(Mandatory)] [hashtable] $Environment,
+            [switch] $SkipBuild
+        )
+
+        $temp = Join-Path $signingEnvProbeRoot ('temp-' + [Guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($temp)
+        $arguments = @('-File', $signingEnvPackager, '-Version', '9.8.7', '-Architecture', 'x64')
+        if ($SkipBuild) { $arguments += '-SkipBuild' }
+        $result = Invoke-SigningEnvironmentProbe -Arguments $arguments -Environment (@{
+            TEMP = $temp
+            TMP = $temp
+            ZIG_LOCAL_CACHE_DIR = Join-Path $signingEnvProbeRoot 'zig-local'
+            ZIG_GLOBAL_CACHE_DIR = Join-Path $signingEnvProbeRoot 'zig-global'
+            WINDOWS_CODESIGN_SIGNTOOL_PATH = $signingEnvSignTool
+        } + $Environment)
+        $leftPfx = @(Get-ChildItem -LiteralPath $temp -Filter 'noctty-signing-*.pfx' -File -Force)
+        $result | Add-Member -NotePropertyName LeftPfx -NotePropertyValue $leftPfx.Count
+        return $result
+    }
+
+    # (1) A throw after the PFX is written still deletes it. The two cases
+    # throw before a key is imported; a self-signed mismatch would need the
+    # real password, which persists a key container until the process ends.
+    $temporaryPfxCases = [ordered]@{
+        'a wrong PFX password' = [pscustomobject]@{
+            Environment = @{ WINDOWS_CODESIGN_PFX_PASSWORD = 'wrong-password-not-a-secret' }
+            MustMatch = 'Exception calling "\.ctor"'
+        }
+        'an invalid WINDOWS_CODESIGN_TRUST_SELF_SIGNED' = [pscustomobject]@{
+            Environment = @{
+                WINDOWS_CODESIGN_PFX_PASSWORD = 'probe-password-not-a-secret'
+                WINDOWS_CODESIGN_TRUST_SELF_SIGNED = 'sometimes'
+            }
+            MustMatch = 'Expected WINDOWS_CODESIGN_TRUST_SELF_SIGNED to be one of'
+        }
+    }
+    foreach ($case in $temporaryPfxCases.GetEnumerator()) {
+        $result = Invoke-PackagerSigningProbe -SkipBuild -Environment (@{
+            WINDOWS_CODESIGN_PFX_BASE64 = $probePfxBase64
+        } + $case.Value.Environment)
+        if ($result.ExitCode -eq 0 -or
+            $result.Text -notmatch 'Signing config: loading' -or
+            $result.Text -match 'Signing config: loaded' -or
+            $result.Text -notmatch $case.Value.MustMatch -or
+            $result.LeftPfx -ne 0) {
+            throw "Packaging left a temporary PFX, or failed elsewhere, for $($case.Key) (exit $($result.ExitCode), $($result.LeftPfx) left): $($result.Text)"
+        }
+    }
+    # Positive control: without the line that records the path, the same
+    # throw leaves the file, so the probe can see a leak.
+    $pfxRecordLine = '    $script:temporarySigningPfxPath = $path'
+    $packagerLines = $signingEnvPackagerText -split "`n"
+    if (@($packagerLines | Where-Object { $_.TrimEnd("`r") -ceq $pfxRecordLine }).Count -ne 1) {
+        throw 'package-windows.ps1 must record the temporary PFX path on one line of its own.'
+    }
+    try {
+        [IO.File]::WriteAllText(
+            $signingEnvPackager,
+            (@($packagerLines | Where-Object { $_.TrimEnd("`r") -cne $pfxRecordLine }) -join "`n")
+        )
+        $result = Invoke-PackagerSigningProbe -SkipBuild -Environment @{
+            WINDOWS_CODESIGN_PFX_BASE64 = $probePfxBase64
+            WINDOWS_CODESIGN_PFX_PASSWORD = 'wrong-password-not-a-secret'
+        }
+    }
+    finally { [IO.File]::WriteAllText($signingEnvPackager, $signingEnvPackagerText) }
+    if ($result.ExitCode -eq 0 -or $result.LeftPfx -ne 1) {
+        throw "The temporary-PFX control did not leave the file it should (exit $($result.ExitCode), $($result.LeftPfx) left): $($result.Text)"
+    }
+}
+finally {
+    $resolvedProbeRoot = [IO.Path]::GetFullPath($signingEnvProbeRoot)
+    if ([IO.Directory]::Exists($resolvedProbeRoot) -and
+        [IO.Path]::GetDirectoryName($resolvedProbeRoot) -eq
+            [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar) -and
+        [IO.Path]::GetFileName($resolvedProbeRoot) -like 'noctty-signing-env-contract-*') {
+        [IO.Directory]::Delete($resolvedProbeRoot, $true)
+    }
+}
