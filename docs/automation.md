@@ -72,9 +72,10 @@ off-box. `+new-tab` and `+new-split` inherit the source pane's command; no
 verb can choose a program to run. There is no `-e`, `--command`, or `--title`
 override for those verbs. Windows finds the program noctty starts the same
 way whatever the pane's folder is, but a relative name that program looks up
-once it runs, such as `init.cmd` in `cmd.exe /k init.cmd`, is found in the
-folder the pane starts in, which a verb's working directory (or a restored
-session) chooses.
+once it runs, such as `init.cmd` in `cmd.exe /k init.cmd`, or a tool that a
+batch file it runs calls by bare name (cmd searches the current folder first
+for those too), can come from the folder the pane starts in, which a verb's
+working directory (or a restored session) chooses.
 
 ## JSON schema v3
 
