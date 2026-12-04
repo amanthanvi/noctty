@@ -58,10 +58,10 @@ $runtimeFiles = @(
 # runs, so the build and its children (the ConPTY staging step) do not
 # inherit them. The caller's values come back for the packager, which takes
 # them out again around its own children, and again in the finally, so an
-# in-process caller keeps them whatever happens. On Windows PowerShell 5.1 an
-# explicitly empty setting comes back absent: .NET Framework cannot set an
-# empty variable. PowerShell 7 gives it back empty. Either way an empty
-# setting counts as unset.
+# in-process caller keeps them whatever happens. On Windows PowerShell 5.1
+# and PowerShell 7.0 to 7.4 an explicitly empty setting comes back absent:
+# their .NET cannot set an empty variable. PowerShell 7.5 and later give it
+# back empty. Either way an empty setting counts as unset.
 $signingPfxSettingNames = @("WINDOWS_CODESIGN_PFX_PATH", "WINDOWS_CODESIGN_PFX_BASE64", "WINDOWS_CODESIGN_PFX_PASSWORD")
 $callerSigningPfxSettings = @{}
 foreach ($name in $signingPfxSettingNames) {
@@ -73,7 +73,7 @@ function Restore-CallerSigningPfxSettings {
     # defined and empty (GUI-HIDDEN-ROLE-ENV-01).
     foreach ($name in $signingPfxSettingNames) {
         if ($null -eq $callerSigningPfxSettings[$name]) {
-            Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore -WhatIf:$false -Confirm:$false
         } else {
             [Environment]::SetEnvironmentVariable($name, $callerSigningPfxSettings[$name])
         }

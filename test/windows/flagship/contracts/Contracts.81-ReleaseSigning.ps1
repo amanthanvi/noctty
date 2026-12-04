@@ -322,9 +322,16 @@ if ([string]::IsNullOrEmpty($signToolInvocationText) -or
 # Sets a variable in this process's environment, or removes it for $null.
 # PowerShell passes $null to SetEnvironmentVariable as "", which leaves the
 # variable defined and empty (GUI-HIDDEN-ROLE-ENV-01 in test-harnesses.md).
+# Every variable a probe sets or clears, with its value before the first
+# probe touched it, so the check below covers PATH, TEMP, TMP and the Zig
+# caches as well as the signing settings.
+$signingProbeOriginalValues = @{}
 function Set-ProbeEnvironmentVariable {
     param([Parameter(Mandatory)] [string] $Name, $Value)
 
+    if (-not $signingProbeOriginalValues.ContainsKey($Name)) {
+        $signingProbeOriginalValues[$Name] = [Environment]::GetEnvironmentVariable($Name)
+    }
     if ($null -eq $Value) {
         Remove-Item -LiteralPath "Env:$Name" -ErrorAction Ignore
     }
@@ -365,10 +372,13 @@ function Get-SigningProbeEnvironment {
 function Assert-SigningProbeEnvironmentRestored {
     param([Parameter(Mandatory)] [hashtable] $Before, [Parameter(Mandatory)] [string] $Context)
 
-    $changed = @($signingProbeClearedNames | Where-Object {
+    $expected = @{}
+    foreach ($entry in $signingProbeOriginalValues.GetEnumerator()) { $expected[$entry.Key] = $entry.Value }
+    foreach ($entry in $Before.GetEnumerator()) { $expected[$entry.Key] = $entry.Value }
+    $changed = @($expected.Keys | Sort-Object | Where-Object {
         $now = [Environment]::GetEnvironmentVariable($_)
-        -not (($null -eq $now -and $null -eq $Before[$_]) -or
-            ($null -ne $now -and $null -ne $Before[$_] -and $now -ceq $Before[$_]))
+        -not (($null -eq $now -and $null -eq $expected[$_]) -or
+            ($null -ne $now -and $null -ne $expected[$_] -and $now -ceq $expected[$_]))
     })
     if ($changed.Count -ne 0) {
         throw "$Context left these variables other than it found them: $($changed -join ', ')"
