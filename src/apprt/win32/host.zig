@@ -928,6 +928,12 @@ pub const Host = struct {
     banner_focused: bool = false,
     /// A new update notice to announce once the banner is on screen.
     banner_announce_pending: bool = false,
+    /// The message (`banner_text`) was raised behind a program's prompt and
+    /// kept when it closed (`hideOverlay`), and has not been painted since.
+    /// Its announcement waits for that paint (`bannerPainted`), and an
+    /// overlay that replaces the prompt in the same turn takes it on rather
+    /// than clearing it (`setOverlayDefaultBanner`).
+    banner_kept_from_prompt: bool = false,
     /// When the running `.info` countdown ends (`GetTickCount64`), null
     /// while none runs. See `syncBannerExpiry`.
     banner_expires_at: ?u64 = null,
@@ -6372,6 +6378,7 @@ pub const Host = struct {
         try appendOwnedString(self.app.core_app.alloc, &self.banner_text, next_text);
         // This announces the banner itself, below.
         self.banner_announce_pending = false;
+        self.banner_kept_from_prompt = false;
         // A new message gets a full countdown of its own, from its first
         // paint (`bannerPainted`).
         self.banner_painted = false;
@@ -6660,7 +6667,10 @@ pub const Host = struct {
             _ = sys.InvalidateRect(hwnd, null, 0);
             for (self.banner_buttons, self.banner_button_uia_providers) |button, provider| {
                 if (button) |value| _ = sys.InvalidateRect(value, null, 0);
-                // Their names carry the banner's text.
+                // Their names carry the banner's text, which a message held
+                // behind a program's prompt must not give away before it is
+                // shown (`bannerPainted` raises them then).
+                if (self.bannerHeldForPrompt()) continue;
                 if (provider) |value| value.raiseNameChanged();
             }
         }
@@ -6718,10 +6728,12 @@ pub const Host = struct {
 
     /// Whether a shown banner owes screen readers its pending announcement.
     /// A mode indicator covers only the update notice: a message
-    /// (`banner_text`) is drawn over it (`bannerDisplayText`), so a message
-    /// kept from a program's prompt is announced while a mode is on.
+    /// (`banner_text`) is drawn over it (`bannerDisplayText`). A message
+    /// kept from a program's prompt waits for its first paint instead
+    /// (`announceKeptBanner`), which a mode indicator does not hold back.
     pub fn bannerAnnounceDue(self: *const Host) bool {
         return self.banner_announce_pending and
+            !self.banner_kept_from_prompt and
             (self.banner_text != null or self.mode_indicator_text == null);
     }
 
@@ -6782,7 +6794,25 @@ pub const Host = struct {
     pub fn bannerPainted(self: *Host) void {
         if (self.banner_painted) return;
         self.banner_painted = true;
+        if (self.banner_kept_from_prompt) self.announceKeptBanner();
         self.syncBannerExpiry();
+    }
+
+    /// A message kept from a program's prompt (`banner_kept_from_prompt`)
+    /// is on screen: announce it now, not when `hideOverlay` showed the
+    /// banner, because an overlay that replaced the prompt in the same turn
+    /// hid it again unseen. A mode indicator does not hold it back: the
+    /// message is drawn over it.
+    fn announceKeptBanner(self: *Host) void {
+        self.banner_kept_from_prompt = false;
+        if (!self.banner_announce_pending) return;
+        self.banner_announce_pending = false;
+        if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
+        // The buttons' names carry the message, which changed while it was
+        // held (`placeBanner`).
+        for (self.banner_button_uia_providers) |provider| {
+            if (provider) |value| value.raiseNameChanged();
+        }
     }
 
     fn stopBannerExpiry(self: *Host) void {

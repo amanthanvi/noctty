@@ -336,8 +336,23 @@ pub const HostControls = struct {
         provider.raiseTextSelectionChanged();
     }
 
+    /// An overlay opens on no message, except one kept from a program's
+    /// prompt that has not reached the screen (`banner_kept_from_prompt`):
+    /// the overlay replacing that prompt in the same turn (a link prompt, the
+    /// palette, the picker, a rename) would otherwise drop it unseen. Another
+    /// program's prompt keeps holding it, still owed its announcement; any
+    /// other overlay shows it in its line, as a message raised while it is
+    /// open, and its close clears it.
     pub fn setOverlayDefaultBanner(self: *Host, mode: HostOverlayMode) !void {
-        _ = mode;
+        if (self.banner_kept_from_prompt and self.banner_text != null) {
+            if (mode == .confirm and self.programConfirmOpen()) {
+                self.banner_announce_pending = true;
+                return;
+            }
+            self.banner_kept_from_prompt = false;
+            self.banner_announce_pending = false;
+            return;
+        }
         try self.setBanner(.none, null);
     }
 
@@ -811,7 +826,9 @@ pub const HostControls = struct {
         // A program's prompt never showed a banner raised while it was open
         // (`overlay_view.confirmBody` keeps its own line), so that message
         // stays for the banner, which shows it once the prompt is down and
-        // announces it there. Every other overlay showed it in its line.
+        // announces it at its first paint (`Host.bannerPainted`), or for the
+        // overlay that replaces the prompt now (`setOverlayDefaultBanner`).
+        // Every other overlay showed it in its line.
         const kept_banner = self.bannerHeldForPrompt();
         self.revertPaletteThemePreview();
         self.overlay_mode = .none;
@@ -819,6 +836,7 @@ pub const HostControls = struct {
         self.clearOverlayCompletion();
         if (kept_banner) {
             self.banner_announce_pending = true;
+            self.banner_kept_from_prompt = true;
         } else {
             runUiActionOrLog("overlay banner clear failed", self.setBanner(.none, null));
         }
