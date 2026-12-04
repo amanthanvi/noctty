@@ -587,6 +587,7 @@ foreach ($contract in @(
     @{ Pattern = '(?s)\$checksums\.Count -ne \$expectedChecksumNames\.Count.*?\$checksums\.Contains\(\$_\).*?\$checksums\[\$name\] -ne \$actualHash'; Description = 'published verifier enforces exact checksum names, count, and hashes' },
     @{ Pattern = '(?s)\$signatureEvidence\.Add\(\(Assert-ReleaseSignature.*?Setup \$architecture.*?Portable manifest \$architecture.*?Assert-PortableManifestMatchesPayload.*?foreach \(\$relativePath.*?\$signatureEvidence\.Add\(\(Assert-ReleaseSignature.*?\$signedAssetsPerArchitecture = if \(\$requiresPortableManifests\) \{ 2 \} else \{ 1 \}.*?\$expectedSignatureCount =.*?@\(Get-WindowsPackageArchitectures\)\.Count \*.*?\(\$signedAssetsPerArchitecture \+ @\(Get-WindowsSignedRuntimePayloads\)\.Count\).*?\$signatureEvidence\.Count -ne \$expectedSignatureCount'; Description = 'published verifier validates two manifests plus a derived count of every signed portable PE while preserving pre-manifest releases' },
     @{ Pattern = '(?s)gh attestation verify \$Path.*?--repo \$Repository.*?--signer-workflow.*?release\.yml'; Description = 'published verifier binds provenance to the canonical release workflow' },
+    @{ Pattern = '(?s)function Test-GhAttestationAvailable \{.*?& gh attestation verify --help \*> \$null\s*if \(\$LASTEXITCODE -ne 0\) \{\s*throw ''Cannot verify build provenance attestations: [^'']*''\s*\}\s*return \$true\s*\}'; Description = 'published verifier fails, in every environment, when gh cannot verify provenance' },
     @{ Pattern = '(?s)\$expectedAttestationNames = @\(\$expectedNames \| Where-Object \{ \$_ -ne ''noctty-icon\.svg'' \}\).*?foreach \(\$asset in \$assets\).*?\$expectedAttestationNames -contains \[string\]\$asset\.name.*?\$expectedAttestationNames\.Count -ne \$expectedAttestationCount.*?\$attestationEvidenceCount -ne \$expectedAttestationNames\.Count'; Description = 'published verifier binds the exact non-icon asset names (nine, eleven with symbols) to attestation evidence' },
     @{ Pattern = '\$expectedAttestationCount = \$expectedAssetCount - 1'; Description = 'published verifier attests every asset but the static icon' },
     @{ Pattern = '(?s)\$thumbprints\.Count -ne 1 -or \$pins\.Count -ne 1.*?one consistent certificate'; Description = 'published verifier requires one consistent signer after shared updater-pin verification' },
@@ -607,6 +608,10 @@ foreach ($contract in @(
 if ($publishedReleaseVerifierText -notmatch '\$firstBundledConptyVersion = \[version\]''1\.3\.125''' -or
     $publishedReleaseVerifierText -notmatch '(?s)\$conptyPin = if \(\$requiresBundledConpty\).*?conpty-redist.json' -or
     $publishedReleaseVerifierText -notmatch '\[switch\]\$AllowPrerelease') { throw 'Historical verification must retain an explicit prerelease opt-in and the first bundled ConPTY boundary.' }
+# A verdict that depends on the environment could pass a release unchecked.
+if ($publishedReleaseVerifierText -match 'GITHUB_ACTIONS|provenance skipped') {
+    throw 'The published verifier must check provenance, or fail, whatever environment it runs in.'
+}
 
 # Executed signing-environment probes. Each runs the packaging scripts in a
 # child pwsh, from a scratch copy, so their repository root is scratch too;
@@ -614,6 +619,7 @@ if ($publishedReleaseVerifierText -notmatch '\$firstBundledConptyVersion = \[ver
 # made in memory, never in a certificate store.
 # Fake children (a zig.cmd first on PATH, a stand-in packager) report only
 # whether each setting is in their environment.
+# The published verifier runs the same way, against a gh shim.
 function Invoke-SigningEnvironmentProbe {
     param(
         [Parameter(Mandatory)] [string[]] $Arguments,
@@ -633,6 +639,7 @@ function Invoke-SigningEnvironmentProbe {
         'ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME',
         'ARTIFACT_SIGNING_TENANT_ID',
         'ARTIFACT_SIGNING_CLIENT_ID',
+        'GITHUB_ACTIONS',
         'NOCTTY_SIGNING_PROBE_CANARY',
         'FAKE_CHILD_LOG',
         'FAKE_ZIG_EXIT'
@@ -871,6 +878,31 @@ try {
         @($signingEnvSettingNames | ForEach-Object { "packager $_=present" })) -join "`n"
     if ($result.ExitCode -ne 0 -or (Get-SigningProbeLog -Path $wrapperLog) -cne $expectedLog) {
         throw "build-package-windows.ps1 did not keep the PFX settings from zig build and hand them to the packager (exit $($result.ExitCode)): $(Get-SigningProbeLog -Path $wrapperLog) $($result.Text)"
+    }
+
+    # (4) A gh without attestation verify fails the published verifier inside
+    # and outside GitHub Actions. The shim is a function, which shadows gh.
+    $ghShim = Join-Path $signingEnvProbeRoot 'verify-with-gh-shim.ps1'
+    [IO.File]::WriteAllText($ghShim, ((@(
+        'param([string] $Verifier)',
+        'function global:gh {',
+        '    switch ($args[0]) {',
+        '        ''--version'' { $global:LASTEXITCODE = 0; return ''gh version 2.100.0 (2026-01-01)'' }',
+        '        ''release'' { $global:LASTEXITCODE = 0; return ''{"tagName":"v1.3.139","isDraft":false,"isPrerelease":false,"assets":[]}'' }',
+        '        default { $global:LASTEXITCODE = 1 }',
+        '    }',
+        '}',
+        '& $Verifier -Version 1.3.139'
+    ) -join "`n") + "`n"))
+    foreach ($actions in @($null, 'true')) {
+        $result = Invoke-SigningEnvironmentProbe `
+            -Arguments @('-File', $ghShim, '-Verifier', $publishedReleaseVerifier) `
+            -Environment @{ GITHUB_ACTIONS = $actions }
+        if ($result.ExitCode -eq 0 -or
+            $result.Text -notmatch 'Cannot verify build provenance attestations' -or
+            $result.Text -match 'asset set mismatch|Published release verification: PASS') {
+            throw "The published verifier went on without gh attestation verify (GITHUB_ACTIONS=$actions, exit $($result.ExitCode)): $($result.Text)"
+        }
     }
 }
 finally {

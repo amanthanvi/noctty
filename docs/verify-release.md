@@ -56,7 +56,9 @@ payload hashes, checks the symbols against the binaries (v1.3.133 and later),
 and requires that every embedded Authenticode signature come from one signer
 whose public key matches the pin compiled into the updater.
 
-It accepts v1.3.124 and later. Run it in PowerShell 7:
+It accepts v1.3.124 and later. Run it in PowerShell 7 with GitHub CLI 2.93.0
+or later. If `gh attestation verify` is missing, the verifier fails; it never
+passes a release without checking provenance:
 
 ```powershell
 $version = "<1.3.124-or-later>"
