@@ -1166,8 +1166,8 @@ foreach ($name in $signingPfxSettingNames) {
     # stand-ins: an in-memory certificate replaces the PFX load, so no key
     # reaches the user profile, and has another issuer, so
     # WINDOWS_CODESIGN_TRUST_SELF_SIGNED=true throws just after the load;
-    # Artifact Signing gets an x64 system executable new enough to pass as
-    # signtool (it never runs) and a download that fails. (8) The removal of
+    # Artifact Signing gets a signtool stand-in (it never runs) and a
+    # download that fails. (8) The removal of
     # the root then fails too: the download error must surface, after one
     # removal attempt. The driver's $WarningPreference = 'Stop' reaches the
     # packager's cleanup warning.
@@ -1225,13 +1225,38 @@ catch {
 "result live=$(@($global:probeCertificates | Where-Object { $_.Handle -ne [IntPtr]::Zero }).Count)"
 "result removals=$global:probeRootRemovals"
 '@)
+    # The signtool stand-in is a copy of where.exe in the probe's scratch
+    # folder. The packager accepts a signtool by its PE machine (x64) and file
+    # version (at least $artifactSigningMinimumSignToolVersion), and where.exe
+    # carries its host's machine and build (a Windows 10 build is below that
+    # minimum), so the copy gets x64 and that minimum version, and passes on
+    # every supported Windows build and architecture.
+    $minimumSignToolMatch = [regex]::Match($signingEnvPackagerText, '(?m)^\$artifactSigningMinimumSignToolVersion = \[version\]"(?<version>[0-9.]+)"\r?$')
+    if (-not $minimumSignToolMatch.Success) {
+        throw 'package-windows.ps1 must declare $artifactSigningMinimumSignToolVersion, which probe (7)''s signtool stand-in has to meet.'
+    }
+    $minimumSignToolVersion = [version]$minimumSignToolMatch.Groups['version'].Value
+    $scopeSignToolBytes = [IO.File]::ReadAllBytes((Join-Path ([Environment]::SystemDirectory) 'where.exe'))
+    [BitConverter]::GetBytes([uint16]0x8664).CopyTo($scopeSignToolBytes, [BitConverter]::ToInt32($scopeSignToolBytes, 0x3C) + 4)
+    # VS_FIXEDFILEINFO starts with 0xFEEF04BD; dwFileVersionMS and
+    # dwFileVersionLS follow dwStrucVersion.
+    $scopeSignToolText = [Text.Encoding]::Latin1.GetString($scopeSignToolBytes)
+    $fixedFileInfoSignature = [Text.Encoding]::Latin1.GetString([byte[]](0xBD, 0x04, 0xEF, 0xFE))
+    $fixedFileInfoAt = $scopeSignToolText.IndexOf($fixedFileInfoSignature, [StringComparison]::Ordinal)
+    if ($fixedFileInfoAt -lt 0 -or $fixedFileInfoAt -ne $scopeSignToolText.LastIndexOf($fixedFileInfoSignature, [StringComparison]::Ordinal)) {
+        throw 'Probe (7) needs where.exe to carry one VS_FIXEDFILEINFO, to make its signtool stand-in.'
+    }
+    [BitConverter]::GetBytes([uint32](($minimumSignToolVersion.Major -shl 16) -bor $minimumSignToolVersion.Minor)).CopyTo($scopeSignToolBytes, $fixedFileInfoAt + 8)
+    [BitConverter]::GetBytes([uint32](($minimumSignToolVersion.Build -shl 16) -bor $minimumSignToolVersion.Revision)).CopyTo($scopeSignToolBytes, $fixedFileInfoAt + 12)
+    $scopeSignTool = Join-Path $signingEnvBin 'signtool-version-stand-in.exe'
+    [IO.File]::WriteAllBytes($scopeSignTool, $scopeSignToolBytes)
     $scopeArtifactEnvironment = @{
         ARTIFACT_SIGNING_ENDPOINT = 'https://eus.codesigning.azure.net'
         ARTIFACT_SIGNING_ACCOUNT_NAME = 'nocttyprobe'
         ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME = 'nocttyprobeprofile'
         ARTIFACT_SIGNING_TENANT_ID = '00000000-0000-0000-0000-000000000001'
         ARTIFACT_SIGNING_CLIENT_ID = '00000000-0000-0000-0000-000000000002'
-        WINDOWS_CODESIGN_SIGNTOOL_PATH = Join-Path ([Environment]::SystemDirectory) 'where.exe'
+        WINDOWS_CODESIGN_SIGNTOOL_PATH = $scopeSignTool
     }
     $scopeCases = [ordered]@{
         pfx = @{
