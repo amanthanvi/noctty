@@ -490,9 +490,9 @@ Each item names an area file and the paths and symbols its entries cover.
   environment: `$callerSigningPfxSettings`, `$signingPfxSettingsSet`,
   `Restore-CallerSigningPfxSettings`, and `-RemovedSettings` of
   `Get-ArtifactSigningConfiguration` in `scripts/signing-trust.ps1`; the
-  packager's outermost finally and its slots, `$signingCertificate`,
-  `$temporarySigningPfxPath`, `$temporarySigningRoot`, `$cleanupErrors` and
-  `$packagingCompleted`;
+  packager's outermost finally and its resource record, `$signingResources`
+  (`-Resources` of `Get-SigningConfig`, `New-TemporaryPfxFile` and
+  `Get-ArtifactSigningConfig`), `$cleanupErrors` and `$packagingCompleted`;
   `dist/windows/noctty.iss`, what Setup's
   `CloseApplications` closes, and what it installs and deletes; the
   placeholder staging contract and its controls,
