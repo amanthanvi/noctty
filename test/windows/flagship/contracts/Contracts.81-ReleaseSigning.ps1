@@ -919,6 +919,90 @@ try {
         throw "build-package-windows.ps1 did not keep the PFX settings from zig build and hand them to the packager (exit $($result.ExitCode)): $(Get-SigningProbeLog -Path $wrapperLog) $($result.Text)"
     }
 
+    # (5) In one pwsh, in-process runs give the caller's PFX settings back,
+    # absent ones as absent: two wrapper runs that succeed (x64, then arm64),
+    # one whose zig build fails, then two packager runs that throw once they
+    # have read the settings. The session reports absent, same, changed or
+    # lost for each setting, never a value.
+    $sessionDriver = Join-Path $signingEnvProbeRoot 'in-process-session.ps1'
+    [IO.File]::WriteAllText($sessionDriver, @'
+param([string] $Wrapper, [string] $Packager)
+$names = @('WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PASSWORD')
+$before = @{}
+foreach ($name in $names) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
+function Write-Session([string] $Label) {
+    foreach ($name in $names) {
+        $now = [Environment]::GetEnvironmentVariable($name)
+        $state = if ($null -eq $now -and $null -eq $before[$name]) { 'absent' } elseif ($null -eq $now) { 'lost' } elseif ($now -ceq $before[$name]) { 'same' } else { 'changed' }
+        Add-Content -LiteralPath $env:FAKE_CHILD_LOG -Value "session $Label $name=$state"
+    }
+}
+foreach ($architecture in @('x64', 'arm64')) {
+    & $Wrapper -Version 9.8.7 -Architecture $architecture -Optimize ReleaseFast
+    Write-Session "wrapper-$architecture"
+}
+$env:FAKE_ZIG_EXIT = '1'
+try {
+    & $Wrapper -Version 9.8.7 -Architecture x64 -Optimize ReleaseFast
+    $kind = 'none'
+}
+catch { $kind = if ($_.Exception.Message -match 'zig build failed') { 'zig' } else { 'other' } }
+Add-Content -LiteralPath $env:FAKE_CHILD_LOG -Value "wrapper-failed threw=$kind"
+Write-Session 'wrapper-failed'
+foreach ($run in @(1, 2)) {
+    try {
+        & $Packager -Version 9.8.7 -Architecture x64 -SkipBuild
+        $kind = 'none'
+    }
+    catch { $kind = if ($_.Exception.Message -match 'WINDOWS_CODESIGN_PFX_BASE64 was not valid base64') { 'base64' } else { 'other' } }
+    Add-Content -LiteralPath $env:FAKE_CHILD_LOG -Value "packager-$run threw=$kind"
+    Write-Session "packager-$run"
+}
+'@)
+    $sessionLog = Join-Path $signingEnvProbeRoot 'in-process-session.log'
+    $sessionTemp = Join-Path $signingEnvProbeRoot 'session-temp'
+    [void][IO.Directory]::CreateDirectory($sessionTemp)
+    $result = Invoke-SigningEnvironmentProbe -Arguments @(
+        '-File', $sessionDriver,
+        '-Wrapper', (Join-Path $signingEnvWrapperRepo 'scripts\build-package-windows.ps1'),
+        '-Packager', $signingEnvPackager
+    ) -Environment @{
+        TEMP = $sessionTemp
+        TMP = $sessionTemp
+        PATH = $signingEnvBin + [IO.Path]::PathSeparator + $env:PATH
+        ZIG_LOCAL_CACHE_DIR = Join-Path $signingEnvProbeRoot 'zig-local'
+        ZIG_GLOBAL_CACHE_DIR = Join-Path $signingEnvProbeRoot 'zig-global'
+        FAKE_CHILD_LOG = $sessionLog
+        FAKE_ZIG_EXIT = '0'
+        NOCTTY_SIGNING_PROBE_CANARY = 'set'
+        WINDOWS_CODESIGN_SIGNTOOL_PATH = $signingEnvSignTool
+        WINDOWS_CODESIGN_PFX_BASE64 = 'probe-value-not-a-secret'
+        WINDOWS_CODESIGN_PFX_PASSWORD = 'probe-value-not-a-secret'
+    }
+    $zigLines = @($signingEnvSettingNames | ForEach-Object { "zig $_=absent" }) +
+        'zig NOCTTY_SIGNING_PROBE_CANARY=present'
+    $standInLines = @(
+        'packager WINDOWS_CODESIGN_PFX_PATH=absent',
+        'packager WINDOWS_CODESIGN_PFX_BASE64=present',
+        'packager WINDOWS_CODESIGN_PFX_PASSWORD=present'
+    )
+    $sessionLines = {
+        param([string] $Label)
+        "session $Label WINDOWS_CODESIGN_PFX_PATH=absent"
+        "session $Label WINDOWS_CODESIGN_PFX_BASE64=same"
+        "session $Label WINDOWS_CODESIGN_PFX_PASSWORD=same"
+    }
+    $expectedLog = @(
+        $zigLines; $standInLines; (& $sessionLines 'wrapper-x64')
+        $zigLines; $standInLines; (& $sessionLines 'wrapper-arm64')
+        $zigLines; 'wrapper-failed threw=zig'; (& $sessionLines 'wrapper-failed')
+        'packager-1 threw=base64'; (& $sessionLines 'packager-1')
+        'packager-2 threw=base64'; (& $sessionLines 'packager-2')
+    ) -join "`n"
+    if ($result.ExitCode -ne 0 -or (Get-SigningProbeLog -Path $sessionLog) -cne $expectedLog) {
+        throw "In-process packaging runs did not give the caller's PFX settings back (exit $($result.ExitCode)): $(Get-SigningProbeLog -Path $sessionLog)"
+    }
+
     # (4) A gh without attestation verify fails the published verifier inside
     # and outside GitHub Actions. The shim is a function, which shadows gh.
     $ghShim = Join-Path $signingEnvProbeRoot 'verify-with-gh-shim.ps1'

@@ -107,17 +107,20 @@ $signingPfxPassword = if ($env:WINDOWS_CODESIGN_PFX_PASSWORD) {
     $null
 }
 # The PFX settings are for signtool alone, which Invoke-SignFile hands them on
-# its command line. Take them out of this process's environment now, so no
-# child (zig build, noctty.com +version, ISCC) inherits them. Get-SigningConfig
-# still tells Get-ArtifactSigningConfiguration which were set, so a PFX next
-# to Artifact Signing is refused as before.
-$signingPfxSettingsSet = [System.Collections.Generic.List[string]]::new()
-foreach ($name in @("WINDOWS_CODESIGN_PFX_PATH", "WINDOWS_CODESIGN_PFX_BASE64", "WINDOWS_CODESIGN_PFX_PASSWORD")) {
-    if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
-        $signingPfxSettingsSet.Add($name)
-    }
-    Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+# its command line. The main try below takes them out of this process's
+# environment before its first child (zig build, noctty.com +version, ISCC),
+# and its finally puts the caller's values back, absent ones as absent, so an
+# in-process caller keeps them. In between nothing may read them from the
+# environment: Get-SigningConfig tells Get-ArtifactSigningConfiguration which
+# were set, so a PFX next to Artifact Signing is refused as before.
+$signingPfxSettingNames = @("WINDOWS_CODESIGN_PFX_PATH", "WINDOWS_CODESIGN_PFX_BASE64", "WINDOWS_CODESIGN_PFX_PASSWORD")
+$callerSigningPfxSettings = @{}
+foreach ($name in $signingPfxSettingNames) {
+    $callerSigningPfxSettings[$name] = [Environment]::GetEnvironmentVariable($name)
 }
+$signingPfxSettingsSet = @($signingPfxSettingNames | Where-Object {
+    -not [string]::IsNullOrWhiteSpace($callerSigningPfxSettings[$_])
+})
 $signingTimestampUrl = if ($env:WINDOWS_CODESIGN_TIMESTAMP_URL) {
     $env:WINDOWS_CODESIGN_TIMESTAMP_URL
 } else {
@@ -590,6 +593,9 @@ $temporarySigningPfxPath = $null
 $temporarySigningRoot = $null
 
 try {
+    foreach ($name in $signingPfxSettingNames) {
+        Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+    }
     Write-Host "Signing config: loading"
     $signingConfig = Get-SigningConfig
     Write-Host "Signing config: loaded"
@@ -930,6 +936,15 @@ try {
     Write-Host "Checksums    : $checksumsPath"
 }
 finally {
+    # After the last child process. An absent setting is removed, never set
+    # from $null, which leaves it defined and empty (GUI-HIDDEN-ROLE-ENV-01).
+    foreach ($name in $signingPfxSettingNames) {
+        if ($null -eq $callerSigningPfxSettings[$name]) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $callerSigningPfxSettings[$name])
+        }
+    }
     if ($temporarySigningPfxPath -and (Test-Path -LiteralPath $temporarySigningPfxPath)) {
         Remove-Item -LiteralPath $temporarySigningPfxPath -Force
     }
