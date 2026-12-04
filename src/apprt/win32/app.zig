@@ -756,10 +756,16 @@ pub const App = struct {
         confirmed: bool,
     ) anyerror!void = null,
     /// Test-only stand-in for the open system clipboard behind a paste or an
-    /// OSC 52 read, so no test opens the real clipboard. The production
-    /// choice between its text and its files (`selectClipboardContents`)
-    /// still runs on what it offers.
-    test_clipboard_source: ?ClipboardSource = null,
+    /// OSC 52 read, so no test opens the real clipboard: in a test build a
+    /// read with no stand-in fails (`Surface.clipboardRequest`). The
+    /// production choice between its text and its files
+    /// (`selectClipboardContents`) still runs on what it offers.
+    test_clipboard_source: if (builtin.is_test) ?ClipboardSource else void = if (builtin.is_test) null else {},
+    /// Test-only stand-in for the system clipboard behind a write
+    /// (`Surface.writeClipboardText`, `writeClipboardHtml`): `html` is null
+    /// for a text write. A test build never opens the real clipboard there:
+    /// with no stand-in the write fails.
+    test_clipboard_write: if (builtin.is_test) ?*const fn (app: *App, html: ?[]const u8, plain: ?[]const u8) anyerror!void else void = if (builtin.is_test) null else {},
     /// Test-only interleaving seam for the focus revision race between a
     /// structural prepare and commit (a split undone, a tab closed again).
     /// `pane` is one whose focus the test moves.

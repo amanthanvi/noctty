@@ -590,12 +590,12 @@ pub const HostScene = struct {
                 drawRoundedRect(hdc, edit_frame, theme.edit_frame_bg, overlayEditBorderColor(self.overlay_mode, overlay_edit_focused, theme.is_dark), self.scaled(4));
             }
 
-            _ = sys.SetTextColor(hdc, if (self.overlay_mode == .profile and self.banner_text == null)
+            _ = sys.SetTextColor(hdc, if (self.overlay_mode == .profile and self.overlayBannerText() == null)
                 if (self.selectedProfile()) |profile|
                     profileKindHintColor(profile.kind, theme.is_dark)
                 else
                     theme.text_secondary
-            else switch (if (self.banner_text != null) self.banner_kind else .none) {
+            else switch (if (self.overlayBannerText() != null) self.banner_kind else .none) {
                 .none => theme.text_secondary,
                 .info => theme.info_fg,
                 .err => theme.error_fg,

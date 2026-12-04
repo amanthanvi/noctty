@@ -341,6 +341,48 @@ fn resolveWindowBaseTitle(
     return tab_override orelse surface_override orelse terminal_title;
 }
 
+test "win32 clipboard text never reads past its memory block" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Blocks this test allocates; no clipboard is opened.
+    const Block = struct {
+        fn make(units: []const u16, extra_bytes: usize) !*anyopaque {
+            const handle = sys.GlobalAlloc(c.GMEM_MOVEABLE, units.len * 2 + extra_bytes) orelse return error.OutOfMemory;
+            const locked: [*]u8 = @ptrCast(sys.GlobalLock(handle) orelse return error.LockFailed);
+            defer _ = sys.GlobalUnlock(handle);
+            // Fill all of it (GlobalSize may round the size up) with 'x' and
+            // no NUL, then put the units first.
+            const size = sys.GlobalSize(handle);
+            @memset(locked[0..size], 'x');
+            @memcpy(locked[0 .. units.len * 2], std.mem.sliceAsBytes(units));
+            return handle;
+        }
+    };
+
+    // Text and its terminator, with more bytes after it.
+    const terminated = try Block.make(std.unicode.utf8ToUtf16LeStringLiteral("hi\r\nyou\x00after"), 0);
+    defer _ = sys.GlobalFree(terminated);
+    const text = (try Surface.unicodeTextFromGlobal(alloc, terminated)).?;
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("hi\nyou", text);
+
+    // No terminator: the text ends at the block's last whole unit. Every
+    // byte of the block is 'x', so each unit is U+7878.
+    const unterminated = try Block.make(&.{}, 7);
+    defer _ = sys.GlobalFree(unterminated);
+    const whole_units = sys.GlobalSize(unterminated) / 2;
+    const all = (try Surface.unicodeTextFromGlobal(alloc, unterminated)).?;
+    defer alloc.free(all);
+    try std.testing.expectEqual(whole_units * "\u{7878}".len, all.len);
+    var it = (try std.unicode.Utf8View.init(all)).iterator();
+    while (it.nextCodepoint()) |cp| try std.testing.expectEqual(@as(u21, 0x7878), cp);
+
+    // A block of no whole unit holds no text.
+    const empty = sys.GlobalAlloc(c.GMEM_MOVEABLE, 1) orelse return error.OutOfMemory;
+    defer _ = sys.GlobalFree(empty);
+    if (sys.GlobalSize(empty) < 2) try std.testing.expect((try Surface.unicodeTextFromGlobal(alloc, empty)) == null);
+}
+
 test "win32 resolveWindowBaseTitle prefers tab then surface override" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
@@ -1776,8 +1818,14 @@ pub const Surface = struct {
 
         // Only a user's paste takes copied files; a program's read is text.
         const include_files = state == .paste;
-        const contents = if (self.app.test_clipboard_source) |source|
-            try selectClipboardContents(self.app.core_app.alloc, include_files, source)
+        // A test build never opens the real clipboard, which the window
+        // station shares with the user: with no stand-in the read fails.
+        const contents = if (comptime builtin.is_test)
+            try selectClipboardContents(
+                self.app.core_app.alloc,
+                include_files,
+                self.app.test_clipboard_source orelse return error.TestClipboardUnavailable,
+            )
         else
             try self.readClipboard(include_files);
         return self.completeClipboardRead(state, contents);
@@ -5071,12 +5119,24 @@ pub const Surface = struct {
         if (sys.IsClipboardFormatAvailable(c.CF_UNICODETEXT) == 0) return null;
 
         const handle = sys.GetClipboardData(c.CF_UNICODETEXT) orelse return null;
+        return try unicodeTextFromGlobal(alloc, handle);
+    }
+
+    /// The text of a CF_UNICODETEXT memory block, as UTF-8 with LF line
+    /// endings, or null when it cannot be locked or holds no whole UTF-16
+    /// unit. The text ends at its first NUL, and never past the block's end
+    /// (`GlobalSize`): another program wrote the block, and a block with no
+    /// terminator ends at its last whole unit, as the drop reader's does.
+    fn unicodeTextFromGlobal(alloc: std.mem.Allocator, handle: *anyopaque) !?[:0]u8 {
         const locked = sys.GlobalLock(handle) orelse return null;
         defer _ = sys.GlobalUnlock(handle);
 
-        const text_w: [*:0]const u16 = @ptrCast(@alignCast(locked));
-        const slice_w = std.mem.sliceTo(text_w, 0);
-        return try lfLineEndings(alloc, try clipboardTextToUtf8(alloc, slice_w));
+        const unit_count = sys.GlobalSize(handle) / 2;
+        if (unit_count == 0) return null;
+        const units: [*]const u16 = @ptrCast(@alignCast(locked));
+        const block = units[0..unit_count];
+        const text_w = block[0 .. std.mem.indexOfScalar(u16, block, 0) orelse block.len];
+        return try lfLineEndings(alloc, try clipboardTextToUtf8(alloc, text_w));
     }
 
     /// `text` as CF_UNICODETEXT holds it: UTF-16 with CRLF line endings.
@@ -5087,6 +5147,7 @@ pub const Surface = struct {
     }
 
     pub fn writeClipboardText(self: *const Surface, text: []const u8) !void {
+        if (comptime builtin.is_test) return self.writeTestClipboard(null, text);
         var native: windows.Win32Error = .SUCCESS;
         writeClipboardTextWith(.{}, self.app.core_app.alloc, self.hwnd, text, &native) catch |err| switch (err) {
             // A Win32 failure is reported with the error its own call left,
@@ -5094,6 +5155,14 @@ pub const Surface = struct {
             error.GlobalMemoryUnavailable, error.ClipboardUnavailable => return windows.unexpectedError(native),
             else => |other| return other,
         };
+    }
+
+    /// A test build's clipboard write: the App's stand-in
+    /// (`App.test_clipboard_write`), never the real clipboard, which the
+    /// window station shares with the user.
+    fn writeTestClipboard(self: *const Surface, html: ?[]const u8, plain: ?[]const u8) !void {
+        const write = self.app.test_clipboard_write orelse return error.TestClipboardUnavailable;
+        return write(self.app, html, plain);
     }
 
     /// `writeClipboardText` through `ops`, so a test can fail each native call
@@ -5126,6 +5195,7 @@ pub const Surface = struct {
     /// we synthesize a plain fallback by stripping HTML tags so
     /// Notepad etc. get readable text instead of raw markup.
     pub fn writeClipboardHtml(self: *const Surface, html: []const u8, plain: ?[]const u8) !void {
+        if (comptime builtin.is_test) return self.writeTestClipboard(html, plain);
         const cf_html = win32_ole.htmlFormat();
         if (cf_html == 0) return lastError();
         var native: windows.Win32Error = .SUCCESS;

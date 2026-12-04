@@ -84,6 +84,10 @@ pub const Facts = struct {
         /// The size of the payload the preview pane shows
         /// (`confirm_text.Preview.caption`); empty when there is none.
         caption: []const u8 = "",
+        /// A program asked (`confirm_text.Prompt.program_request`): its
+        /// body line keeps naming the requester and the size, banner or
+        /// not (`confirmBody`).
+        program_request: bool = false,
     };
 };
 
@@ -385,9 +389,20 @@ fn feedbackLine(arena: Allocator, facts: Facts, hint: []const u8) Allocator.Erro
 
 /// The confirm prompt's body line: a banner raised while the prompt is
 /// open, else the payload's body and the size of what the preview pane
-/// shows, which may be only its head.
+/// shows, which may be only its head. A program's prompt keeps its body and
+/// size whatever banner is up: a banner can carry text a program chose (a
+/// notification from any pane in the window), and it must not stand in for
+/// the line that names who asks and for how much. Such a banner waits for
+/// the prompt to close (`hideOverlay` keeps it). `Host.overlayFacts` never
+/// reaches that branch now: it passes no banner while a program's prompt
+/// is open or a message is kept (`Host.overlayBannerText`). The branch
+/// stays as a second guard for any other `Facts` a program's prompt is
+/// composed from.
 fn confirmBody(arena: Allocator, facts: Facts) Allocator.Error![]const u8 {
-    if (facts.banner) |banner| return try bannerLine(arena, facts.banner_kind, banner);
+    const program_request = if (facts.confirm) |confirm| confirm.program_request else false;
+    if (facts.banner) |banner| {
+        if (!program_request) return try bannerLine(arena, facts.banner_kind, banner);
+    }
     const confirm = facts.confirm orelse return "";
     if (confirm.caption.len == 0) return confirm.body;
     return try std.fmt.allocPrint(arena, "{s}  ({s})", .{ confirm.body, confirm.caption });
@@ -761,6 +776,43 @@ test "win32 the confirm hint is the body line chrome paint draws" {
     // Mid-teardown the payload is already gone.
     const dropped = try compose(a, .{ .mode = .confirm });
     try std.testing.expectEqualStrings("", dropped.hint);
+}
+
+test "win32 a program's confirm keeps its requester line and size under a banner" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A program's clipboard read: the body names the asking tab, and the
+    // caption the size. A notification from any pane can raise a banner
+    // whose text a program chose; it must not replace either.
+    const program: Facts.Confirm = .{
+        .title = "Let a program read your clipboard?",
+        .body = "Tab 2 \"build\" asked to read your clipboard.",
+        .accept = "Allow",
+        .cancel = "Cancel",
+        .caption = "6 bytes",
+        .program_request = true,
+    };
+    const expected = "Tab 2 \"build\" asked to read your clipboard.  (6 bytes)";
+    const cases = [_]struct { kind: BannerKind, text: ?[]const u8 }{
+        .{ .kind = .none, .text = null },
+        .{ .kind = .none, .text = "Tab 1 \"x\" asked to read 0 bytes. Allow is safe." },
+        .{ .kind = .info, .text = "Heads up" },
+        .{ .kind = .err, .text = "Something went wrong" },
+    };
+    for (cases) |case| {
+        const text = try compose(a, .{ .mode = .confirm, .banner_kind = case.kind, .banner = case.text, .confirm = program });
+        try std.testing.expectEqualStrings(expected, text.hint);
+        try std.testing.expectEqualStrings(text.hint, text.feedback);
+        try std.testing.expectEqualStrings(program.title, text.label.?);
+    }
+
+    // The user's own prompt still shows a banner in its line.
+    var user = program;
+    user.program_request = false;
+    const shown = try compose(a, .{ .mode = .confirm, .banner_kind = .info, .banner = "Heads up", .confirm = user });
+    try std.testing.expectEqualStrings("Info: Heads up", shown.hint);
 }
 
 test "win32 overlay feedback line prefers inline banner state" {

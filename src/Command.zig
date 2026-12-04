@@ -1226,6 +1226,79 @@ test "PKG48 shell wrapper supports literal expansion characters in PATH" {
     }
 }
 
+test "cmd UTF-8 preamble never runs a chcp planted in the pane's folder" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var td = try TempDir.init();
+    defer td.deinit();
+    // A cloned repository a pane starts in (OSC 7, a split, a restore). The
+    // scripts are inert: each only writes a marker beside itself.
+    try td.dir.makeDir("repo");
+    inline for (.{ "repo/chcp.cmd", "repo/chcp.bat" }) |path|
+        try td.dir.writeFile(.{ .sub_path = path, .data = "@echo planted>\"%~dp0planted.txt\"\r\n" });
+    const cwd = try td.dir.realpathAlloc(alloc, "repo");
+    var env = try std.process.getEnvMap(alloc);
+    const cmd_path = try std.fs.path.joinZ(alloc, &.{ env.get("WINDIR").?, "System32", "cmd.exe" });
+    // An interactive Command Prompt keeps cmd's own search, current folder
+    // first: no guard (configureShellSearch sets it only for the /C wrapper).
+    env.remove("NoDefaultCurrentDirectoryInExePath");
+    try env.put("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+
+    // `/D` keeps the user's AutoRun out. The prepared launch is the real one:
+    // `cmd.exe /D /K "<system directory>\chcp.com 65001 >nul"`.
+    const prepared = try configpkg.windows_shell.prepareCommand(alloc, .{ .direct = &.{ cmd_path, "/D" } }, cwd, false, true);
+    try testing.expect(prepared == .direct);
+    // A system folder whose path would need quoting gets no preamble
+    // (`cmdUtf8Preamble`), so there is nothing to start here.
+    if (prepared.direct.len == 2) return error.SkipZigTest;
+    try testing.expectEqual(@as(usize, 4), prepared.direct.len);
+    try testing.expectEqualStrings("/K", prepared.direct[2]);
+
+    // Positive control first: the old bare `chcp` preamble, started the same
+    // way, runs the planted script. The prepared launch must not.
+    const bare: []const [:0]const u8 = &.{ cmd_path, "/D", "/K", "chcp 65001 >nul" };
+    inline for (.{ true, false }) |control| {
+        var stdout = try createTestStdout(td.dir);
+        defer stdout.close();
+        var stderr = try createTestStderr(td.dir);
+        defer stderr.close();
+        // stdin is NUL (`stdin = null`), so the prompt reads end of file
+        // and exits.
+        var cmd: Command = .{
+            .path = cmd_path,
+            .args = if (control) bare else prepared.direct,
+            .windows_create_no_window = true,
+            .cwd = cwd,
+            .env = &env,
+            .stdout = stdout,
+            .stderr = stderr,
+            .os_pre_exec = null,
+            .rt_pre_exec = null,
+            .rt_post_fork = null,
+            .rt_pre_exec_info = undefined,
+            .rt_post_fork_info = undefined,
+        };
+        try cmd.testingStart();
+        _ = try cmd.wait(true);
+        const planted = if (td.dir.access("repo/planted.txt", .{})) true else |_| false;
+        testing.expectEqual(control, planted) catch |err| {
+            try stderr.seekTo(0);
+            std.debug.print("control={} stderr: {s}\n", .{ control, try stderr.readToEndAlloc(alloc, 4096) });
+            return err;
+        };
+        if (control) {
+            try td.dir.deleteFile("repo/planted.txt");
+        } else {
+            // And the real helper ran: cmd reports a path it cannot start on
+            // stderr (`>nul` takes only stdout).
+            try stderr.seekTo(0);
+            try testing.expectEqualStrings("", try stderr.readToEndAlloc(alloc, 4096));
+        }
+    }
+}
+
 test "createNullDelimitedEnvMap" {
     const allocator = testing.allocator;
     var envmap = EnvMap.init(allocator);
