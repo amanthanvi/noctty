@@ -595,7 +595,7 @@ pub const HostScene = struct {
                     profileKindHintColor(profile.kind, theme.is_dark)
                 else
                     theme.text_secondary
-            else switch (if (self.banner_text != null) self.banner_kind else .none) {
+            else switch (if (self.banner_text != null and !self.programConfirmOpen()) self.banner_kind else .none) {
                 .none => theme.text_secondary,
                 .info => theme.info_fg,
                 .err => theme.error_fg,

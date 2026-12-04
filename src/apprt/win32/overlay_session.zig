@@ -808,11 +808,20 @@ pub const HostControls = struct {
             self.overlay_cancel_hwnd,
             self.palette_list_hwnd,
         );
+        // A program's prompt never showed a banner raised while it was open
+        // (`overlay_view.confirmBody` keeps its own line), so that message
+        // stays for the banner, which shows it once the prompt is down and
+        // announces it there. Every other overlay showed it in its line.
+        const kept_banner = self.programConfirmOpen() and self.banner_text != null;
         self.revertPaletteThemePreview();
         self.overlay_mode = .none;
         self.overlay_text_surface = null;
         self.clearOverlayCompletion();
-        runUiActionOrLog("overlay banner clear failed", self.setBanner(.none, null));
+        if (kept_banner) {
+            self.banner_announce_pending = true;
+        } else {
+            runUiActionOrLog("overlay banner clear failed", self.setBanner(.none, null));
+        }
         // Drop any active confirm payload. Both accept and cancel
         // paths route through hideOverlay, so this is the one place
         // the owned byte slices get freed. Accept/cancel callbacks
@@ -1050,6 +1059,7 @@ pub const HostControls = struct {
                 .accept = payload.accept_label,
                 .cancel = payload.cancel_label,
                 .caption = if (payload.preview) |preview| preview.caption else "",
+                .program_request = payload.program_request,
             } else null,
         };
     }

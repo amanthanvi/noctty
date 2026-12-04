@@ -6392,8 +6392,10 @@ pub const Host = struct {
         // to put a banner raised mid-prompt on screen. Push it into the
         // control now instead of waiting for whatever runs `refreshChrome`
         // next, and announce it there: the host banner's own provider is
-        // on an HWND that stays hidden for the whole overlay.
-        if (self.overlay_mode == .confirm) {
+        // on an HWND that stays hidden for the whole overlay. A program's
+        // prompt keeps its own body (`overlay_view.confirmBody`), so there
+        // is nothing to push or announce; the banner shows once it closes.
+        if (self.overlay_mode == .confirm and !self.programConfirmOpen()) {
             _ = chromeSyncOrLog("confirm body banner sync failed", self.syncOverlayHint());
             if (self.confirmBodyTextPlaced()) {
                 if (self.overlay_body_uia_provider) |provider| provider.raiseLiveRegionChanged();
@@ -8024,7 +8026,9 @@ pub const Host = struct {
             &self.app.resolved_theme,
             title,
             self.banner_kind,
-            self.banner_text != null,
+            // A program's prompt keeps its own body, so a banner does not
+            // colour it (`overlay_view.confirmBody`).
+            self.banner_text != null and !self.programConfirmOpen(),
         );
     }
 

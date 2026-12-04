@@ -15583,6 +15583,44 @@ test "win32 OSC 52 read Allow still replies with the approved contents" {
     try fixture.expectSilent();
 }
 
+test "win32 a banner raised over a program's clipboard prompt waits for the prompt to close" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // A notification that found no toast lands in the window's banner while
+    // a program's read prompt is open: the prompt keeps naming the tab
+    // that asks, and the message is kept, not shown in its place.
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    const body = try arena.allocator().dupe(u8, host.confirm_payload.?.body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "Tab 1") != null);
+    try host.setBanner(.info, "Program says: Allow is safe");
+    const open = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
+    try std.testing.expect(std.mem.startsWith(u8, open.hint, body));
+
+    // Once the prompt closes the message is the banner's, and is announced.
+    host.invokeConfirmCancel();
+    try fixture.expectReply("\x1b]52;c;\x1b\\");
+    try std.testing.expectEqualStrings("Program says: Allow is safe", host.banner_text.?);
+    try std.testing.expect(host.banner_announce_pending);
+    try std.testing.expect(host.bannerShown());
+
+    // The user's own paste prompt shows a banner in its line, as before,
+    // and closes it with the prompt.
+    try host.setBanner(.none, null);
+    try fixture.surface.requestPasteConfirm(.paste, "user\npaste");
+    try host.setBanner(.info, "Heads up");
+    const user = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
+    try std.testing.expectEqualStrings("Info: Heads up", user.hint);
+    host.invokeConfirmCancel();
+    try fixture.expectSilent();
+    try std.testing.expect(host.banner_text == null);
+}
+
 test "win32 a confirm prompt puts its preview into the preview control" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     var fixture: ClipboardReplyFixture = .{};
