@@ -550,6 +550,11 @@ remove it. Retitling a PR or omitting the version is covered as long as either
 field retains the identifier. No all-open-PR enumeration is used: that caused
 measured 502s on winget-pkgs.
 
+Because the search has no author restriction, an open or merged winget-pkgs PR
+by anyone that adds files under the version's folder makes the submitter
+report `already-present` and skip the official submission. When that happens,
+check that PR's installer URLs and SHA-256 values against the release by hand.
+
 - Secret: `WINGETCREATE_TOKEN`
 - Repo variable: `WINGET_PACKAGE_IDENTIFIER`
 - Current automation path: `wingetcreate update ... --submit`
