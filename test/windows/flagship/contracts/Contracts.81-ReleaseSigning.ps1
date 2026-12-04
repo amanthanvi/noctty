@@ -319,6 +319,61 @@ if ([string]::IsNullOrEmpty($signToolInvocationText) -or
     throw 'Packaging must never pass the legacy Authenticode /t timestamp switch to signtool.'
 }
 
+# Sets a variable in this process's environment, or removes it for $null.
+# PowerShell passes $null to SetEnvironmentVariable as "", which leaves the
+# variable defined and empty (GUI-HIDDEN-ROLE-ENV-01 in test-harnesses.md).
+function Set-ProbeEnvironmentVariable {
+    param([Parameter(Mandatory)] [string] $Name, $Value)
+
+    if ($null -eq $Value) {
+        Remove-Item -LiteralPath "Env:$Name" -ErrorAction Ignore
+    }
+    else {
+        [Environment]::SetEnvironmentVariable($Name, [string]$Value)
+    }
+}
+
+# Every variable a signing probe below clears or sets. Their values before
+# the probes, and the check that the probes put each back as it was, absent
+# ones as absent: the later fragments run in this process.
+$signingProbeClearedNames = @(
+    'WINDOWS_CODESIGN_TRUST_SELF_SIGNED',
+    'WINDOWS_CODESIGN_TIMESTAMP_URL',
+    'WINDOWS_CODESIGN_PFX_BASE64',
+    'WINDOWS_CODESIGN_PFX_PATH',
+    'WINDOWS_CODESIGN_PFX_PASSWORD',
+    'WINDOWS_CODESIGN_MIN_VALIDITY_DAYS',
+    'WINDOWS_CODESIGN_SIGNTOOL_PATH',
+    'ARTIFACT_SIGNING_ENDPOINT',
+    'ARTIFACT_SIGNING_ACCOUNT_NAME',
+    'ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME',
+    'ARTIFACT_SIGNING_TENANT_ID',
+    'ARTIFACT_SIGNING_CLIENT_ID',
+    'GITHUB_ACTIONS',
+    'NOCTTY_SIGNING_PROBE_CANARY',
+    'FAKE_CHILD_LOG',
+    'FAKE_ZIG_EXIT'
+)
+function Get-SigningProbeEnvironment {
+    $snapshot = @{}
+    foreach ($name in $signingProbeClearedNames) {
+        $snapshot[$name] = [Environment]::GetEnvironmentVariable($name)
+    }
+    return $snapshot
+}
+function Assert-SigningProbeEnvironmentRestored {
+    param([Parameter(Mandatory)] [hashtable] $Before, [Parameter(Mandatory)] [string] $Context)
+
+    $changed = @($signingProbeClearedNames | Where-Object {
+        $now = [Environment]::GetEnvironmentVariable($_)
+        -not (($null -eq $now -and $null -eq $Before[$_]) -or
+            ($null -ne $now -and $null -ne $Before[$_] -and $now -ceq $Before[$_]))
+    })
+    if ($changed.Count -ne 0) {
+        throw "$Context left these variables other than it found them: $($changed -join ', ')"
+    }
+}
+
 # The preflight timestamp gate is executed, not just pattern-matched: with the
 # signing environment cleared it must fail closed on the timestamp URL before it
 # reaches the PFX checks, and the self-signed mode must bypass that gate.
@@ -343,10 +398,10 @@ function Invoke-PreflightTimestampProbe {
     $saved = @{}
     foreach ($name in $signingVariables) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
-        [Environment]::SetEnvironmentVariable($name, $null)
+        Set-ProbeEnvironmentVariable -Name $name -Value $null
     }
     foreach ($entry in $Environment.GetEnumerator()) {
-        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value)
+        Set-ProbeEnvironmentVariable -Name $entry.Key -Value $entry.Value
     }
     try {
         $output = @(& pwsh -NoProfile -File $releasePreflight -Version 1.3.100 -RequireSigning 2>&1)
@@ -357,7 +412,7 @@ function Invoke-PreflightTimestampProbe {
     }
     finally {
         foreach ($name in $signingVariables) {
-            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+            Set-ProbeEnvironmentVariable -Name $name -Value $saved[$name]
         }
     }
 }
@@ -441,6 +496,7 @@ $preflightTimestampProbes = [ordered] @{
         MustNotMatch = 'Required code-signing certificate was not configured|Release preflight passed'
     }
 }
+$signingProbeEnvironmentBefore = Get-SigningProbeEnvironment
 foreach ($probe in $preflightTimestampProbes.GetEnumerator()) {
     $result = Invoke-PreflightTimestampProbe -Environment $probe.Value.Environment
     if ($result.ExitCode -ne $probe.Value.ExpectedExitCode -or
@@ -449,6 +505,7 @@ foreach ($probe in $preflightTimestampProbes.GetEnumerator()) {
         throw "Release preflight timestamp gate misbehaved for $($probe.Key) (exit $($result.ExitCode)): $($result.Text)"
     }
 }
+Assert-SigningProbeEnvironmentRestored -Before $signingProbeEnvironmentBefore -Context 'The release preflight probes'
 
 # The Artifact Signing path is configuration only: both workflows that enter
 # the release environment read its five values from environment variables,
@@ -626,35 +683,17 @@ function Invoke-SigningEnvironmentProbe {
         [Parameter(Mandatory)] [hashtable] $Environment
     )
 
-    $cleared = @(
-        'WINDOWS_CODESIGN_TRUST_SELF_SIGNED',
-        'WINDOWS_CODESIGN_TIMESTAMP_URL',
-        'WINDOWS_CODESIGN_PFX_BASE64',
-        'WINDOWS_CODESIGN_PFX_PATH',
-        'WINDOWS_CODESIGN_PFX_PASSWORD',
-        'WINDOWS_CODESIGN_MIN_VALIDITY_DAYS',
-        'WINDOWS_CODESIGN_SIGNTOOL_PATH',
-        'ARTIFACT_SIGNING_ENDPOINT',
-        'ARTIFACT_SIGNING_ACCOUNT_NAME',
-        'ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME',
-        'ARTIFACT_SIGNING_TENANT_ID',
-        'ARTIFACT_SIGNING_CLIENT_ID',
-        'GITHUB_ACTIONS',
-        'NOCTTY_SIGNING_PROBE_CANARY',
-        'FAKE_CHILD_LOG',
-        'FAKE_ZIG_EXIT'
-    )
-    $names = @(@($cleared) + @($Environment.Keys) | Sort-Object -Unique)
+    $names = @(@($signingProbeClearedNames) + @($Environment.Keys) | Sort-Object -Unique)
     $saved = @{}
     foreach ($name in $names) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
     }
     try {
-        foreach ($name in $cleared) {
-            [Environment]::SetEnvironmentVariable($name, $null)
+        foreach ($name in $signingProbeClearedNames) {
+            Set-ProbeEnvironmentVariable -Name $name -Value $null
         }
         foreach ($entry in $Environment.GetEnumerator()) {
-            [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value)
+            Set-ProbeEnvironmentVariable -Name $entry.Key -Value $entry.Value
         }
         $output = @(& pwsh -NoProfile -NonInteractive @Arguments 2>&1)
         return [pscustomobject]@{
@@ -664,7 +703,7 @@ function Invoke-SigningEnvironmentProbe {
     }
     finally {
         foreach ($name in $names) {
-            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+            Set-ProbeEnvironmentVariable -Name $name -Value $saved[$name]
         }
     }
 }
@@ -914,3 +953,4 @@ finally {
         [IO.Directory]::Delete($resolvedProbeRoot, $true)
     }
 }
+Assert-SigningProbeEnvironmentRestored -Before $signingProbeEnvironmentBefore -Context 'The signing-environment probes'
