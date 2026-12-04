@@ -2141,7 +2141,9 @@ pub const HostControls = struct {
         // Query guidance comes from the same rich catalog that owns the
         // visible rows. Clear action-outcome banners from the previous query;
         // `syncOverlayHint`/paint then render the current rich presentation.
-        try self.setBanner(.none, null);
+        // A message kept from a program's prompt is no query's outcome and
+        // stays for the banner (`clearOverlayBanner`).
+        try self.clearOverlayBanner();
         _ = try self.syncOverlayLabel();
         _ = try self.syncOverlayHint();
         _ = try self.syncOverlayButtons();

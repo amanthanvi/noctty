@@ -15711,12 +15711,13 @@ test "win32 a banner kept from a program's prompt goes on into the overlay that 
     try std.testing.expect(std.mem.startsWith(u8, held.hint, "Windows opens it with \u{201C}PuTTY\u{201D}."));
 
     // A rename replaces that prompt in turn (`promptTitle`: hide, then
-    // show): the message shows in the rename's line, and is still kept for
-    // the banner when the rename closes, unannounced until it is painted.
+    // show): its line stays its own, and the message is still kept for the
+    // banner when the rename closes, unannounced until it is painted.
     host.hideOverlay();
     try host.showOverlay(.tab_title, "x");
     const rename = try overlay_view.compose(a, host.overlayFacts("x"));
-    try std.testing.expectEqualStrings("Info: Build finished", rename.feedback);
+    try std.testing.expect(std.mem.indexOf(u8, rename.feedback, "Build finished") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rename.hint, "Build finished") == null);
     host.hideOverlay();
     try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
     try std.testing.expect(host.banner_kept_from_prompt);
@@ -15740,7 +15741,7 @@ test "win32 a kept banner survives a second hide and an update notice until it i
 
     // A program's prompt closes before its kept message paints; the profile
     // picker's open hides again (`toggleProfileOverlay`), with no prompt
-    // left. The message stays, shows in the picker's line, and outlives the
+    // left. The message stays, out of the picker's line, and outlives the
     // picker too.
     try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
     try host.setBanner(.info, "Build finished");
@@ -15770,6 +15771,162 @@ test "win32 a kept banner survives a second hide and an update notice until it i
     try fixture.expectReply("\x1b]52;c;\x1b\\");
     try host.setBanner(.none, null);
     try std.testing.expect(host.banner_text == null and !host.banner_kept_from_prompt);
+}
+
+test "win32 a close prompt that replaces a program's prompt keeps its own words, and a kept banner is announced once" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // A notice lands behind a program's read prompt; the window's close
+    // prompt (the user's own) replaces it before the banner paints.
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try host.setBanner(.info, "Build finished");
+    host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
+    try fixture.expectSilent(); // The displaced read ends silently.
+    const payload = host.confirm_payload orelse return error.TestExpectedClosePrompt;
+    try std.testing.expect(!payload.program_request);
+
+    // Its body is its own close warning, uncoloured by the message, and
+    // nothing announces the message while the prompt is open.
+    const open = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
+    try std.testing.expectEqualStrings(payload.body, open.hint);
+    try std.testing.expect(std.mem.indexOf(u8, open.hint, "Build finished") == null);
+    try std.testing.expect(host.overlayBannerText() == null);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+
+    // Cancel: the banner shows the message, and its first paint announces
+    // it, once.
+    host.invokeConfirmCancel();
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expect(host.bannerShown());
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+    host.bannerPainted();
+    host.bannerPainted();
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+    try std.testing.expect(!host.banner_kept_from_prompt);
+}
+
+/// The overlay's edit and its two buttons under a hidden parent, so
+/// `showOverlay`, `submitOverlay` and the palette's keystroke sync run in
+/// full on a host whose `hwnd` stays null.
+const TestOverlayControls = struct {
+    parent: HWND,
+
+    fn init(host: *Host) !TestOverlayControls {
+        const parent = try createTestHostWindow();
+        errdefer _ = sys.DestroyWindow(parent);
+        host.overlay_edit_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+        host.overlay_accept_hwnd = try createTestChromeChild(parent, prompt_button_class);
+        host.overlay_cancel_hwnd = try createTestChromeChild(parent, prompt_button_class);
+        return .{ .parent = parent };
+    }
+
+    /// Closes the overlay while its controls still exist, then leaves the
+    /// fixture's own close none to find.
+    fn deinit(self: TestOverlayControls, host: *Host) void {
+        host.hideOverlay();
+        host.overlay_edit_hwnd = null;
+        host.overlay_accept_hwnd = null;
+        host.overlay_cancel_hwnd = null;
+        freeOverlayTestCaches(host);
+        _ = sys.DestroyWindow(self.parent);
+    }
+};
+
+/// A message lands behind a program's read prompt, which the next overlay
+/// closes on its way in (`hideOverlay`, as `promptTitle` and the palette's
+/// open do): the read ends silently and the message stays kept,
+/// unannounced. The message is a notice, or a reload's config problems,
+/// which only the user's close acknowledges (`setBanner`).
+fn keepBannerBehindProgramPrompt(fixture: *ClipboardReplyFixture, message: enum { notice, config_problems }) !void {
+    const host = &fixture.host;
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    switch (message) {
+        .notice => try host.setBanner(.info, "Build finished"),
+        .config_problems => try host.setConfigProblemsBanner("Build finished"),
+    }
+    host.hideOverlay();
+    try fixture.expectSilent();
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+}
+
+test "win32 a kept banner outlives a rename submitted with Enter, and is announced once" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    defer if (fixture.surface.tab_title_override) |title| {
+        fixture.core_app.alloc.free(title);
+        fixture.surface.tab_title_override = null;
+    };
+
+    // Enter renames the tab, closes the rename and clears the rename's own
+    // message (`submitOverlay`). The kept message was never the rename's:
+    // it stays, unannounced, for the banner.
+    try keepBannerBehindProgramPrompt(&fixture, .notice);
+    try host.showOverlay(.tab_title, "x");
+    _ = try host.setOverlayEditText("Build");
+    try std.testing.expect(try host.submitOverlay());
+    try std.testing.expectEqualStrings("Build", fixture.surface.tab_title_override orelse "");
+    try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+
+    // Its first paint announces it, once.
+    host.bannerPainted();
+    host.bannerPainted();
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+}
+
+test "win32 a kept banner outlives a palette keystroke, out of the palette's line, and is announced once" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Each keystroke clears the last query's outcome
+    // (`syncCommandPaletteBanner`). The kept message, here a reload's config
+    // problems, is no query's outcome: it stays, unannounced, out of the
+    // palette's line, and not acknowledged.
+    try keepBannerBehindProgramPrompt(&fixture, .config_problems);
+    try host.showOverlay(.command_palette, null);
+    _ = try host.setOverlayEditText("new");
+    try std.testing.expect(try host.syncCommandPaletteBanner());
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expectEqualStrings("Build finished", host.config_problems_text orelse "");
+    try std.testing.expect(host.banner_kept_from_prompt);
+    const open = try overlay_view.compose(arena.allocator(), host.overlayFacts("new"));
+    try std.testing.expect(std.mem.indexOf(u8, open.feedback, "Build finished") == null);
+    try std.testing.expect(std.mem.indexOf(u8, open.hint, "Build finished") == null);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+
+    // Escape closes the palette; the banner's first paint announces it,
+    // once.
+    host.hideOverlay();
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expect(host.config_problems_text != null);
+    host.bannerPainted();
+    host.bannerPainted();
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+
+    // The user's close acknowledges it, as before.
+    try host.setBanner(.none, null);
+    try std.testing.expect(host.banner_text == null and host.config_problems_text == null);
 }
 
 test "win32 a confirm prompt puts its preview into the preview control" {

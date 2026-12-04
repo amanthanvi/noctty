@@ -338,13 +338,13 @@ pub const HostControls = struct {
 
     /// An overlay opens on no message, except one kept from a program's
     /// prompt (`banner_kept_from_prompt`), which has not been on screen: a
-    /// link prompt, the palette, the picker or a rename that replaces the
-    /// prompt would otherwise drop it unseen. Another program's prompt does
-    /// not show it either; any other overlay shows it in its line.
+    /// link prompt, the palette, the picker, a rename or a close prompt that
+    /// replaces the prompt would otherwise drop it unseen. No overlay shows
+    /// it in its line (`Host.overlayBannerText`); the banner does, once no
+    /// overlay covers it.
     pub fn setOverlayDefaultBanner(self: *Host, mode: HostOverlayMode) !void {
         _ = mode;
-        if (self.banner_kept_from_prompt) return;
-        try self.setBanner(.none, null);
+        try self.clearOverlayBanner();
     }
 
     pub fn ensureOverlayControls(self: *Host) !void {
@@ -823,9 +823,7 @@ pub const HostControls = struct {
         // (`banner_kept_from_prompt`), which has not been on screen: it stays
         // for the banner, which announces it at its first paint
         // (`Host.bannerPainted`), however many overlays close first.
-        if (!self.banner_kept_from_prompt) {
-            runUiActionOrLog("overlay banner clear failed", self.setBanner(.none, null));
-        }
+        runUiActionOrLog("overlay banner clear failed", self.clearOverlayBanner());
         // Drop any active confirm payload. Both accept and cancel
         // paths route through hideOverlay, so this is the one place
         // the owned byte slices get freed. Accept/cancel callbacks
@@ -1039,7 +1037,7 @@ pub const HostControls = struct {
             .mode = self.overlay_mode,
             .typed = std.mem.trim(u8, query, " \t\r\n"),
             .banner_kind = self.banner_kind,
-            .banner = self.banner_text,
+            .banner = self.overlayBannerText(),
             .tab = if (surface) |value| self.app.hostTabStatus(value) else .{},
             .pane_count = if (self.activeTab()) |tab| tab.leafCount() else 1,
             .palette = self.palettePresentation(),

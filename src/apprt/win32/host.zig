@@ -6408,10 +6408,10 @@ pub const Host = struct {
         // to put a banner raised mid-prompt on screen. Push it into the
         // control now instead of waiting for whatever runs `refreshChrome`
         // next, and announce it there: the host banner's own provider is
-        // on an HWND that stays hidden for the whole overlay. A program's
-        // prompt keeps its own body (`overlay_view.confirmBody`), so there
-        // is nothing to push or announce; the banner shows once it closes.
-        if (self.overlay_mode == .confirm and !self.programConfirmOpen()) {
+        // on an HWND that stays hidden for the whole overlay. A kept message
+        // (raised behind a program's prompt) is in no overlay's line, so
+        // there is nothing to push or announce; the banner shows it later.
+        if (self.overlay_mode == .confirm and !self.banner_kept_from_prompt) {
             _ = chromeSyncOrLog("confirm body banner sync failed", self.syncOverlayHint());
             if (self.confirmBodyTextPlaced()) {
                 if (self.overlay_body_uia_provider) |provider| provider.raiseLiveRegionChanged();
@@ -6587,6 +6587,28 @@ pub const Host = struct {
         try std.testing.expectEqual(.update, host.bannerActions());
         try std.testing.expect(!host.banner_announce_pending);
         try std.testing.expect(bannerTestVisible(banner));
+    }
+
+    /// The message an open overlay's line shows: one raised while it is
+    /// open, never one kept from a program's prompt
+    /// (`banner_kept_from_prompt`), which waits for the banner, whatever
+    /// overlay opens next, a user's own prompt included. A program's prompt
+    /// shows none: its body stays its own (`overlay_view.confirmBody`), and
+    /// nothing colours it.
+    pub fn overlayBannerText(self: *const Host) ?[:0]const u8 {
+        if (self.banner_kept_from_prompt or self.programConfirmOpen()) return null;
+        return self.banner_text;
+    }
+
+    /// Takes down the message an overlay's line showed, as the overlay
+    /// tidies up: as it opens or closes, at a palette keystroke
+    /// (`syncCommandPaletteBanner`), after a rename or jump is submitted
+    /// (`submitOverlay`). A kept message (`banner_kept_from_prompt`) was in
+    /// no overlay's line, so it stays for the banner. A new message, the
+    /// user's Dismiss and any other `setBanner` still end it.
+    pub fn clearOverlayBanner(self: *Host) !void {
+        if (self.banner_kept_from_prompt) return;
+        try self.setBanner(.none, null);
     }
 
     /// Whether the banner child belongs on screen: message, mode or update
@@ -8062,9 +8084,8 @@ pub const Host = struct {
             &self.app.resolved_theme,
             title,
             self.banner_kind,
-            // A program's prompt keeps its own body, so a banner does not
-            // colour it (`overlay_view.confirmBody`).
-            self.banner_text != null and !self.programConfirmOpen(),
+            // A kept message is in no overlay's line, so it colours none.
+            self.overlayBannerText() != null,
         );
     }
 
@@ -9692,7 +9713,7 @@ pub const Host = struct {
 
         self.hideOverlay();
         try self.layout();
-        try self.setBanner(.none, null);
+        try self.clearOverlayBanner();
         return true;
     }
 
@@ -9934,7 +9955,7 @@ pub const Host = struct {
     /// `command-palette-hint`.
     fn overlayBandHeightWith(self: *const Host, palette_hint: bool) i32 {
         if (self.overlay_mode == .none) return 0;
-        const feedback_row = overlay_view.feedbackRow(self.overlay_mode, palette_hint, self.banner_text != null);
+        const feedback_row = overlay_view.feedbackRow(self.overlay_mode, palette_hint, self.overlayBannerText() != null);
         return self.scaled(if (feedback_row) host_overlay_height else host_overlay_query_height);
     }
 
