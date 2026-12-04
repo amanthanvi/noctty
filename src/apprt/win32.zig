@@ -6011,6 +6011,13 @@ pub fn surfaceConfirmPasteAccept(userdata: ?*anyopaque) void {
     const alloc = surface.app.core_app.alloc;
     surface.pending_clipboard_op = null;
     defer alloc.free(pending.data);
+    // A reload may have denied reads while the prompt was open: end the
+    // program's read silently, as Cancel does. The core asserts it is never
+    // handed a read under `clipboard-read = deny`.
+    if (!confirmedPasteMayRun(pending.request, if (surface.core_initialized)
+        surface.core_surface.config.clipboard_read
+    else
+        null)) return;
     surface.core_surface.completeClipboardRequest(
         pending.request,
         pending.data,
@@ -6038,10 +6045,51 @@ pub fn surfaceConfirmPasteCancel(userdata: ?*anyopaque, reason: ConfirmCancelRea
     };
 }
 
+/// Whether Allow may still deliver a confirmed paste op under the
+/// `clipboard-read` policy in force now (`read`, null when the core surface
+/// is gone). A reload can save `deny` while a program's OSC 52 read prompt
+/// is open; that read then ends silently, as Cancel ends it. The user's own
+/// paste is no program request and always proceeds.
+fn confirmedPasteMayRun(request: apprt.ClipboardRequest, read: ?configpkg.ClipboardAccess) bool {
+    return switch (request) {
+        .osc_52_read => if (read) |policy| policy != .deny else false,
+        .paste, .osc_52_write => true,
+    };
+}
+
+/// What Allow writes for a confirmed clipboard write (only a program's
+/// OSC 52 write asks first), html first, then plain text.
+const ConfirmedWrite = struct {
+    html: ?[]const u8 = null,
+    plain: ?[]const u8 = null,
+};
+
+/// The write Allow may still make, or null for none: a clipboard other than
+/// the standard one, or a `clipboard-write` policy (`write`, null when the
+/// core surface is gone) that denies writes now, because a reload saved
+/// `deny` while the prompt was open. Pure: it never opens the clipboard.
+fn confirmedWrite(
+    write: ?configpkg.ClipboardAccess,
+    clipboard: apprt.Clipboard,
+    contents: anytype,
+) ?ConfirmedWrite {
+    const policy = write orelse return null;
+    if (policy == .deny or clipboard != .standard) return null;
+    var result: ConfirmedWrite = .{};
+    for (contents) |content| {
+        if (std.mem.eql(u8, content.mime, "text/html")) {
+            result.html = content.data;
+        } else if (std.mem.eql(u8, content.mime, "text/plain")) {
+            result.plain = content.data;
+        }
+    }
+    return result;
+}
+
 /// Accept callback for a deferred clipboard-write confirm. Mirrors
-/// the body of `Surface.setClipboard` (html-first, then plain text)
-/// because the confirm-write path only fires from the standard
-/// clipboard — OSC 52 writes use a different code path.
+/// the body of `Surface.setClipboard` (html-first, then plain text);
+/// only a program's OSC 52 write under `clipboard-write = ask` asks
+/// first, and `confirmedWrite` checks that policy again.
 pub fn surfaceConfirmWriteAccept(userdata: ?*anyopaque) void {
     const ud = userdata orelse return;
     const surface: *Surface = @ptrCast(@alignCast(ud));
@@ -6057,17 +6105,13 @@ pub fn surfaceConfirmWriteAccept(userdata: ?*anyopaque) void {
         }
         alloc.free(pending.contents);
     }
-    if (pending.clipboard != .standard) return;
-    var html_content: ?[]const u8 = null;
-    var plain_content: ?[]const u8 = null;
-    for (pending.contents) |content| {
-        if (std.mem.eql(u8, content.mime, "text/html")) {
-            html_content = content.data;
-        } else if (std.mem.eql(u8, content.mime, "text/plain")) {
-            plain_content = content.data;
-        }
-    }
-    if (html_content) |html| {
+    const write = confirmedWrite(
+        if (surface.core_initialized) surface.core_surface.config.clipboard_write else null,
+        pending.clipboard,
+        pending.contents,
+    ) orelse return;
+    const plain_content = write.plain;
+    if (write.html) |html| {
         surface.writeClipboardHtml(html, plain_content) catch |err| {
             std.log.warn("pending clipboard html write failed err={}", .{err});
         };
@@ -15427,6 +15471,63 @@ test "win32 OSC 52 read deny remains silent" {
     fixture.host.invokeConfirmCancel();
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
+
+    // Allow after that reload is as silent as Cancel: the read never reaches
+    // the core, which asserts `clipboard-read` is not deny.
+    fixture.surface.core_surface.config.clipboard_read = .ask;
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    fixture.surface.core_surface.config.clipboard_read = .deny;
+    fixture.host.confirm_payload.?.armed_at_ms = 0;
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    try fixture.expectSilent();
+
+    // So is Allow once the core surface is gone.
+    fixture.surface.core_surface.config.clipboard_read = .ask;
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    fixture.host.confirm_payload.?.armed_at_ms = 0;
+    fixture.surface.core_initialized = false;
+    fixture.host.invokeConfirmAccept();
+    fixture.surface.core_initialized = true;
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    try fixture.expectSilent();
+}
+
+test "win32 Allow on a clipboard prompt checks the policy in force at Allow" {
+    const read: apprt.ClipboardRequest = .{ .osc_52_read = .standard };
+    // A program's read: only while reads are not denied and the core is there.
+    try std.testing.expect(confirmedPasteMayRun(read, .ask));
+    try std.testing.expect(confirmedPasteMayRun(read, .allow));
+    try std.testing.expect(!confirmedPasteMayRun(read, .deny));
+    try std.testing.expect(!confirmedPasteMayRun(read, null));
+    // The user's own paste is unchanged.
+    for ([_]?configpkg.ClipboardAccess{ .ask, .allow, .deny, null }) |policy| {
+        try std.testing.expect(confirmedPasteMayRun(.paste, policy));
+    }
+
+    // A program's write (pure: nothing here opens the clipboard).
+    const Content = struct { mime: []const u8, data: []const u8 };
+    const plain = [_]Content{.{ .mime = "text/plain", .data = "secret" }};
+    const both = [_]Content{
+        .{ .mime = "text/html", .data = "<b>x</b>" },
+        .{ .mime = "text/plain", .data = "x" },
+    };
+    for ([_]configpkg.ClipboardAccess{ .ask, .allow }) |policy| {
+        const write = confirmedWrite(policy, .standard, &plain).?;
+        try std.testing.expect(write.html == null);
+        try std.testing.expectEqualStrings("secret", write.plain.?);
+        const styled = confirmedWrite(policy, .standard, &both).?;
+        try std.testing.expectEqualStrings("<b>x</b>", styled.html.?);
+        try std.testing.expectEqualStrings("x", styled.plain.?);
+    }
+    // A reload saved `deny` while the prompt was open, or the core is gone:
+    // nothing is written.
+    try std.testing.expect(confirmedWrite(.deny, .standard, &plain) == null);
+    try std.testing.expect(confirmedWrite(null, .standard, &plain) == null);
+    // Only the standard clipboard is written, as before.
+    try std.testing.expect(confirmedWrite(.ask, .selection, &plain) == null);
+    try std.testing.expect(confirmedWrite(.ask, .primary, &plain) == null);
 }
 
 test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
