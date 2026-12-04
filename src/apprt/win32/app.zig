@@ -760,6 +760,11 @@ pub const App = struct {
     /// choice between its text and its files (`selectClipboardContents`)
     /// still runs on what it offers.
     test_clipboard_source: ?ClipboardSource = null,
+    /// Test-only stand-in for the system clipboard behind a write
+    /// (`Surface.writeClipboardText`, `writeClipboardHtml`): `html` is null
+    /// for a text write. A test build never opens the real clipboard there:
+    /// with no stand-in the write fails.
+    test_clipboard_write: ?*const fn (app: *App, html: ?[]const u8, plain: ?[]const u8) anyerror!void = null,
     /// Test-only interleaving seam for the focus revision race between a
     /// structural prepare and commit (a split undone, a tab closed again).
     /// `pane` is one whose focus the test moves.

@@ -5141,6 +5141,7 @@ pub const Surface = struct {
     }
 
     pub fn writeClipboardText(self: *const Surface, text: []const u8) !void {
+        if (comptime builtin.is_test) return self.writeTestClipboard(null, text);
         var native: windows.Win32Error = .SUCCESS;
         writeClipboardTextWith(.{}, self.app.core_app.alloc, self.hwnd, text, &native) catch |err| switch (err) {
             // A Win32 failure is reported with the error its own call left,
@@ -5148,6 +5149,14 @@ pub const Surface = struct {
             error.GlobalMemoryUnavailable, error.ClipboardUnavailable => return windows.unexpectedError(native),
             else => |other| return other,
         };
+    }
+
+    /// A test build's clipboard write: the App's stand-in
+    /// (`App.test_clipboard_write`), never the real clipboard, which the
+    /// window station shares with the user.
+    fn writeTestClipboard(self: *const Surface, html: ?[]const u8, plain: ?[]const u8) !void {
+        const write = self.app.test_clipboard_write orelse return error.TestClipboardUnavailable;
+        return write(self.app, html, plain);
     }
 
     /// `writeClipboardText` through `ops`, so a test can fail each native call
@@ -5180,6 +5189,7 @@ pub const Surface = struct {
     /// we synthesize a plain fallback by stripping HTML tags so
     /// Notepad etc. get readable text instead of raw markup.
     pub fn writeClipboardHtml(self: *const Surface, html: []const u8, plain: ?[]const u8) !void {
+        if (comptime builtin.is_test) return self.writeTestClipboard(html, plain);
         const cf_html = win32_ole.htmlFormat();
         if (cf_html == 0) return lastError();
         var native: windows.Win32Error = .SUCCESS;
