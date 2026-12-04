@@ -301,6 +301,9 @@ function Get-ArtifactSigningConfig {
     }
 
     $temporaryRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("noctty-artifact-signing-" + [System.Guid]::NewGuid().ToString("N"))
+    # Recorded before it exists, so the outermost finally deletes it whatever
+    # stops the run after this.
+    $script:temporarySigningRoot = $temporaryRoot
     New-Item -ItemType Directory -Path $temporaryRoot -Force | Out-Null
     try {
         $packagePath = Join-Path $temporaryRoot "client.nupkg"
@@ -361,7 +364,6 @@ function Get-ArtifactSigningConfig {
         TimestampUrl = $signingTimestampUrl
         Description = $signingDescription
         Url = $signingUrl
-        TemporaryRoot = $temporaryRoot
         Label = "Azure Artifact Signing ($($Configuration.AccountName)/$($Configuration.CertificateProfileName))"
     }
 }
@@ -412,10 +414,13 @@ function Get-SigningConfig {
         $signingPfxPassword,
         [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
     )
+    # Recorded at once, so the outermost finally disposes it, and with it the
+    # temporary key container a load without PersistKeySet creates, whatever
+    # stops the run after this.
+    $script:signingCertificate = $signingCert
     $isSelfSigned = $signingCert.Subject -eq $signingCert.Issuer
 
     if ($trustSelfSigned -and -not $isSelfSigned) {
-        $signingCert.Dispose()
         throw "WINDOWS_CODESIGN_TRUST_SELF_SIGNED=true is only supported for a self-signed PFX."
     }
 
@@ -590,8 +595,10 @@ function Write-PortablePayloadManifest {
 }
 
 $signingConfig = $null
+$signingCertificate = $null
 $temporarySigningPfxPath = $null
 $temporarySigningRoot = $null
+$packagingCompleted = $false
 
 try {
     foreach ($name in $signingPfxSettingNames) {
@@ -601,7 +608,6 @@ try {
     $signingConfig = Get-SigningConfig
     Write-Host "Signing config: loaded"
     if ($signingConfig) {
-        $temporarySigningRoot = $signingConfig.TemporaryRoot
         Write-Host "Code signing : enabled$(if ($signingConfig.Label) { " via $($signingConfig.Label)" })"
         if ($signingConfig.TrustSelfSigned) {
             Write-Host "Signing trust: validating self-signed signatures by expected signer thumbprint"
@@ -935,26 +941,49 @@ try {
         Write-Host "Symbols      : $symbolsPath"
     }
     Write-Host "Checksums    : $checksumsPath"
+    $packagingCompleted = $true
 }
 finally {
-    # After the last child process. An absent setting is removed, never set
-    # from $null, which leaves it defined and empty (GUI-HIDDEN-ROLE-ENV-01).
-    foreach ($name in $signingPfxSettingNames) {
-        if ($null -eq $callerSigningPfxSettings[$name]) {
-            Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
-        } else {
-            [Environment]::SetEnvironmentVariable($name, $callerSigningPfxSettings[$name])
+    # After the last child process. Each step runs whatever another one does,
+    # and reads only the slots initialized above, never a key a signing
+    # config may lack (Set-StrictMode can be inherited). A cleanup failure
+    # fails a run that otherwise succeeded, and is only reported when
+    # something else already failed, so it never hides that error.
+    $cleanupErrors = [System.Collections.Generic.List[System.Management.Automation.ErrorRecord]]::new()
+    try {
+        # An absent setting is removed, never set from $null, which leaves it
+        # defined and empty (GUI-HIDDEN-ROLE-ENV-01).
+        foreach ($name in $signingPfxSettingNames) {
+            if ($null -eq $callerSigningPfxSettings[$name]) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $callerSigningPfxSettings[$name])
+            }
         }
     }
-    # Loaded without PersistKeySet, the PFX's key lives in a temporary
-    # container that goes away when the certificate is disposed.
-    if ($signingConfig -and $signingConfig.Certificate) {
-        $signingConfig.Certificate.Dispose()
+    catch { $cleanupErrors.Add($_) }
+    try {
+        if ($null -ne $signingCertificate) {
+            $signingCertificate.Dispose()
+        }
     }
-    if ($temporarySigningPfxPath -and (Test-Path -LiteralPath $temporarySigningPfxPath)) {
-        Remove-Item -LiteralPath $temporarySigningPfxPath -Force
+    catch { $cleanupErrors.Add($_) }
+    try {
+        if ($temporarySigningPfxPath -and (Test-Path -LiteralPath $temporarySigningPfxPath)) {
+            Remove-Item -LiteralPath $temporarySigningPfxPath -Force
+        }
     }
-    if ($temporarySigningRoot) {
-        Remove-ArtifactSigningTemporaryRoot -Path $temporarySigningRoot
+    catch { $cleanupErrors.Add($_) }
+    try {
+        if ($temporarySigningRoot) {
+            Remove-ArtifactSigningTemporaryRoot -Path $temporarySigningRoot
+        }
+    }
+    catch { $cleanupErrors.Add($_) }
+    foreach ($cleanupError in $cleanupErrors) {
+        Write-Warning "Packaging cleanup failed: $($cleanupError.Exception.Message)"
+    }
+    if ($packagingCompleted -and $cleanupErrors.Count -ne 0) {
+        throw $cleanupErrors[0]
     }
 }

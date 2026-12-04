@@ -546,16 +546,23 @@ Invoke-ContractTable -Contracts @(
     @{
         File = $windowsPackager
         Content = { $windowsPackagerText }
-        Pattern = '(?ms)Set-AuthenticodeSignature @manifestSigningParameters.*?^finally \{.*?if \(\$signingConfig -and \$signingConfig\.Certificate\) \{\s*\$signingConfig\.Certificate\.Dispose\(\)\s*\}'
+        Pattern = '(?ms)X509KeyStorageFlags\]::Exportable\s*\)\s*(?:#[^\n]*\n\s*)*\$script:signingCertificate = \$signingCert\s*\n'
         Kind = 'Text'
-        Description = 'packaging disposes the PFX certificate in its last finally, after the manifest signature, so its temporary key container goes'
+        Description = 'packaging records the PFX certificate in its script-scope slot as soon as it is loaded'
     }
     @{
         File = $windowsPackager
         Content = { $windowsPackagerText }
-        Pattern = '(?ms)if \(\$trustSelfSigned -and -not \$isSelfSigned\) \{\s*\$signingCert\.Dispose\(\)\s*throw '
+        Pattern = '(?ms)\$temporaryRoot = Join-Path \(\[System\.IO\.Path\]::GetTempPath\(\)\) \("noctty-artifact-signing-"[^\n]*\n\s*(?:#[^\n]*\n\s*)*\$script:temporarySigningRoot = \$temporaryRoot\s*\n\s*New-Item -ItemType Directory -Path \$temporaryRoot '
         Kind = 'Text'
-        Description = 'packaging disposes the PFX certificate before refusing a self-signed mismatch'
+        Description = 'packaging records the Artifact Signing temporary root in its script-scope slot before it creates it'
+    }
+    @{
+        File = $windowsPackager
+        Content = { $windowsPackagerText }
+        Pattern = '(?ms)^\$signingCertificate = \$null\r?\n.*?^try \{.*?Set-AuthenticodeSignature @manifestSigningParameters.*?^finally \{.*?try \{\s*if \(\$null -ne \$signingCertificate\) \{\s*\$signingCertificate\.Dispose\(\)\s*\}\s*\}\s*catch \{ \$cleanupErrors\.Add\(\$_\) \}'
+        Kind = 'Text'
+        Description = 'packaging disposes the PFX certificate once, from its slot, in a cleanup step of its own in the last finally, after the manifest signature'
     }
     @{
         File = $windowsPackager
@@ -1015,6 +1022,117 @@ foreach ($run in @(1, 2)) {
     ) -join "`n"
     if ($result.ExitCode -ne 0 -or (Get-SigningProbeLog -Path $sessionLog) -cne $expectedLog) {
         throw "In-process packaging runs did not give the caller's PFX settings back (exit $($result.ExitCode)): $(Get-SigningProbeLog -Path $sessionLog)"
+    }
+
+    # (6) The packager's outermost finally, taken verbatim from its AST, runs
+    # under Set-StrictMode -Version Latest after the packaging work stops. An
+    # Artifact Signing config has no Certificate key, so the finally must read
+    # only its slots. Offline stand-in: a real config needs the pinned
+    # Artifact Signing client from nuget.org. Each cleanup step must run, a
+    # cleanup failure must not hide the packaging error, and must fail a run
+    # that otherwise succeeded.
+    $packagerAst = Get-ContractPowerShellAst -Content $windowsPackagerText -Context $windowsPackager
+    $packagerTry = @($packagerAst.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.TryStatementAst] -and $null -ne $_.Finally
+    })
+    $removeRootDefinitions = @(Get-TopLevelContractFunctions -Ast $packagerAst -Name 'Remove-ArtifactSigningTemporaryRoot')
+    if ($packagerTry.Count -ne 1 -or $removeRootDefinitions.Count -ne 1) {
+        throw 'package-windows.ps1 must have one top-level try/finally and one Remove-ArtifactSigningTemporaryRoot.'
+    }
+    $packagerFinallyText = $packagerTry[0].Finally.Extent.Text
+    if ($packagerFinallyText -match '\$signingConfig\b') {
+        throw 'The packager''s outermost finally must not read the signing config, whose keys depend on the signing kind.'
+    }
+    $cleanupDriver = Join-Path $signingEnvProbeRoot 'outermost-finally.ps1'
+    $cleanupDriverTemplate = @'
+param([string] $Case)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+__REMOVE_ROOT__
+$signingPfxSettingNames = @('WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PASSWORD')
+$callerSigningPfxSettings = @{}
+foreach ($name in $signingPfxSettingNames) { $callerSigningPfxSettings[$name] = [Environment]::GetEnvironmentVariable($name) }
+$signingConfig = $null
+$signingCertificate = $null
+$temporarySigningPfxPath = $null
+$temporarySigningRoot = $null
+$packagingCompleted = $false
+$loadedCertificate = $null
+$surfaced = 'none'
+try {
+    try {
+        foreach ($name in $signingPfxSettingNames) { Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore }
+        if ($Case -eq 'artifact') {
+            # Get-ArtifactSigningConfig's shape: no Certificate key.
+            $temporarySigningRoot = Join-Path ([IO.Path]::GetTempPath()) ('noctty-artifact-signing-' + [Guid]::NewGuid().ToString('N'))
+            [void][IO.Directory]::CreateDirectory($temporarySigningRoot)
+            $signingConfig = @{ DlibPath = 'stand-in.dll'; MetadataPath = 'stand-in.json'; Label = 'Azure Artifact Signing (probe)' }
+        } else {
+            # A PFX run whose Artifact Signing root slot holds a path the
+            # removal refuses, so one cleanup step fails.
+            $key = [Security.Cryptography.RSA]::Create(2048)
+            $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=noctty cleanup probe', $key, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $signingCertificate = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+            $loadedCertificate = $signingCertificate
+            $signingConfig = @{ Certificate = $signingCertificate }
+            $temporarySigningPfxPath = Join-Path ([IO.Path]::GetTempPath()) ('noctty-signing-' + [Guid]::NewGuid().ToString('N') + '.pfx')
+            [IO.File]::WriteAllText($temporarySigningPfxPath, 'stand-in')
+            $temporarySigningRoot = Join-Path ([IO.Path]::GetTempPath()) 'not-an-artifact-signing-root'
+            [void][IO.Directory]::CreateDirectory($temporarySigningRoot)
+        }
+        if ($Case -ne 'completed') { throw 'original packaging failure' }
+        $packagingCompleted = $true
+    }
+    finally __FINALLY__
+}
+catch {
+    $message = $_.Exception.Message
+    $surfaced = if ($message -ceq 'original packaging failure') { 'original' } elseif ($message.StartsWith('Refusing to remove an unexpected Artifact Signing temporary path', [StringComparison]::Ordinal)) { 'cleanup' } else { 'other ' + $_.Exception.GetType().Name }
+}
+"result surfaced=$surfaced"
+"result root=$(if (Test-Path -LiteralPath $temporarySigningRoot) { 'left' } else { 'deleted' })"
+"result pfx=$(if ($null -eq $temporarySigningPfxPath) { 'none' } elseif (Test-Path -LiteralPath $temporarySigningPfxPath) { 'left' } else { 'deleted' })"
+"result certificate=$(if ($null -eq $loadedCertificate) { 'none' } elseif ($loadedCertificate.Handle -eq [IntPtr]::Zero) { 'disposed' } else { 'live' })"
+foreach ($name in $signingPfxSettingNames) {
+    $now = [Environment]::GetEnvironmentVariable($name)
+    $state = if ($null -eq $now -and $null -eq $callerSigningPfxSettings[$name]) { 'absent' } elseif ($null -eq $now) { 'lost' } elseif ($now -ceq $callerSigningPfxSettings[$name]) { 'same' } else { 'changed' }
+    "result $name=$state"
+}
+'@
+    [IO.File]::WriteAllText($cleanupDriver, $cleanupDriverTemplate.
+        Replace('__REMOVE_ROOT__', $removeRootDefinitions[0].Extent.Text).
+        Replace('__FINALLY__', $packagerFinallyText))
+    $cleanupCases = [ordered]@{
+        artifact = @{ surfaced = 'original'; root = 'deleted'; pfx = 'none'; certificate = 'none'; warning = $false }
+        failed = @{ surfaced = 'original'; root = 'left'; pfx = 'deleted'; certificate = 'disposed'; warning = $true }
+        completed = @{ surfaced = 'cleanup'; root = 'left'; pfx = 'deleted'; certificate = 'disposed'; warning = $true }
+    }
+    foreach ($cleanupCase in $cleanupCases.GetEnumerator()) {
+        $cleanupTemp = Join-Path $signingEnvProbeRoot ('cleanup-' + $cleanupCase.Key)
+        [void][IO.Directory]::CreateDirectory($cleanupTemp)
+        $result = Invoke-SigningEnvironmentProbe -Arguments @('-File', $cleanupDriver, '-Case', $cleanupCase.Key) -Environment @{
+            TEMP = $cleanupTemp
+            TMP = $cleanupTemp
+            WINDOWS_CODESIGN_PFX_BASE64 = 'probe-value-not-a-secret'
+            WINDOWS_CODESIGN_PFX_PASSWORD = 'probe-value-not-a-secret'
+        }
+        $reported = @{}
+        foreach ($line in @($result.Text -split "`n")) {
+            if ($line -match '^result (?<key>[A-Za-z0-9_]+)=(?<value>.*)$') { $reported[$Matches['key']] = $Matches['value'].Trim() }
+        }
+        $expected = $cleanupCase.Value
+        $wrong = @(foreach ($key in @('surfaced', 'root', 'pfx', 'certificate')) {
+            if ($reported[$key] -cne $expected[$key]) { "$key=$($reported[$key])" }
+        })
+        $wrong += @(
+            if ($reported['WINDOWS_CODESIGN_PFX_PATH'] -cne 'absent') { 'PATH setting' }
+            if ($reported['WINDOWS_CODESIGN_PFX_BASE64'] -cne 'same') { 'BASE64 setting' }
+            if ($reported['WINDOWS_CODESIGN_PFX_PASSWORD'] -cne 'same') { 'PASSWORD setting' }
+            if (($result.Text -match 'Packaging cleanup failed: Refusing to remove') -ne $expected.warning) { 'cleanup warning' }
+        )
+        if ($wrong.Count -ne 0) {
+            throw "The packager's outermost finally misbehaved under strict mode for the $($cleanupCase.Key) case: $($wrong -join ', ')"
+        }
     }
 
     # (4) A gh without attestation verify fails the published verifier inside
