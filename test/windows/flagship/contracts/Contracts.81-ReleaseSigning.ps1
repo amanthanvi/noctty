@@ -546,7 +546,8 @@ Invoke-ContractTable -Contracts @($artifactSigningWorkflowContracts)
 # comment does not count and a line continuation does not hide a use: any
 # variable with the script: scope; any variable cmdlet (Set-, New-, Get-,
 # Clear- or Remove-Variable, or an alias, module-qualified or not) whose
-# -Scope, however abbreviated or written, is Script or is not a constant,
+# -Scope, however abbreviated or written, is Script, a nonzero number (a
+# parent scope) or is not a constant,
 # whose -Name (named or first positional; each element of an array) starts
 # with script: or is not a constant, or whose arguments are splatted; and
 # any path argument (-Path, -LiteralPath, or the first positional argument
@@ -615,7 +616,7 @@ function Get-ScriptScopeStateUses {
             if (-not $isVariableCommand) { continue }
             if ('Scope'.StartsWith($parameter, [StringComparison]::OrdinalIgnoreCase)) {
                 $scope = & $constantText $argument
-                if ($null -eq $scope -or $scope -eq 'Script') { $reasons.Add("-Scope $argumentText") }
+                if ($null -eq $scope -or $scope -eq 'Script' -or $scope -match '\A\s*0*[1-9][0-9]*\s*\z') { $reasons.Add("-Scope $argumentText") }
             } elseif ('Name'.StartsWith($parameter, [StringComparison]::OrdinalIgnoreCase)) {
                 foreach ($part in $parts) {
                     $name = & $constantText $part
@@ -638,6 +639,7 @@ $scriptScopeForms = @(
     'sv x 1 -Sc script',
     'Set-Variable -Name x -Value 1 -Scope "Script"',
     'Set-Variable -Name x -Value 1 -Scope $where',
+    'Set-Variable -Name x -Value 1 -Scope 1',
     'Set-Variable @variableArguments',
     'Microsoft.PowerShell.Utility\Set-Variable -Name x -Value 1 -Scope Script',
     'Microsoft.PowerShell.Utility\New-Variable x 1 -Scope Script',
@@ -669,7 +671,8 @@ foreach ($form in $scriptScopeForms) {
 $scriptScopeClean = '# $script: in a comment' + "`n" + '$x = 1' + "`n" + 'Set-Variable -Name x -Value 1 `' + "`n" + '    -Scope Local' + "`n" +
     'Set-Item -LiteralPath Variable:x -Value 1' + "`n" + 'Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore' + "`n" +
     'Get-Variable -Name x -ValueOnly' + "`n" + 'Set-Variable -Force -Name x -Value 1' + "`n" + 'Remove-Variable x' + "`n" +
-    "Get-Variable -Name 'a', 'b'" + "`n" + "Write-Host 'Variable:script:x'" + "`n" + 'Set-Variable -Fo x 1'
+    "Get-Variable -Name 'a', 'b'" + "`n" + "Write-Host 'Variable:script:x'" + "`n" + 'Set-Variable -Fo x 1' + "`n" +
+    'Set-Variable -Name x -Value 1 -Scope 0' + "`n" + 'Set-Variable -Name x -Value 1 -Scope Local'
 if (@(Get-ScriptScopeStateUses -Ast (Get-ContractPowerShellAst -Content $scriptScopeClean -Context 'script-scope control')).Count -ne 0) {
     throw 'The script-scope ban flags a comment, a local variable cmdlet, a Variable: path outside the script scope or text that is not a path.'
 }
@@ -1480,21 +1483,33 @@ catch {
     # a $PSDefaultParameterValues entry that gives cmdlets WhatIf or Confirm
     # with their own error, an explicit -WhatIf as a binding error; the
     # refusal also holds under a caller's $ErrorActionPreference =
-    # 'SilentlyContinue' with no try/catch around the call. Nothing
+    # 'SilentlyContinue' with no try/catch around the call, and a
+    # $ConfirmPreference of Low or Medium is refused too (the other probes
+    # run at High, the default, and pass). Nothing
     # changes: the existing build manifest stays, the Zig caches are not
     # created, no environment variable changes, no file lands in TEMP and no
     # child starts (zig.cmd would log).
     $whatIfDriver = Join-Path $signingEnvProbeRoot 'whatif-refusal.ps1'
     [IO.File]::WriteAllText($whatIfDriver, @'
-param([string] $Script, [string] $Mode)
+param([string] $Script, [string] $Mode, [string] $Report)
 $names = @('WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_FEDERATED_TOKEN_FILE', 'ZIG_LOCAL_CACHE_DIR', 'ZIG_GLOBAL_CACHE_DIR')
 $before = @{}
 foreach ($name in $names) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
 $arguments = @{ Version = '9.8.7'; Architecture = 'x64' }
 if ($Mode -eq 'inherited-silently') {
-    # No try/catch: one would make the scripts' throw terminating whatever
-    # their preference. The refusal ends this driver too, so it reports
-    # nothing; the probe judges the run by its output and what it left.
+    # No try, not even try/finally: any try makes the scripts' throw
+    # terminating whatever their preference (measured), so a refusal set
+    # before $ErrorActionPreference would pass. The refusal ends this driver
+    # too, so the environment report is written when PowerShell exits.
+    # A closure: the Exiting action gets no $Event.MessageData (measured).
+    $writeReport = {
+        $lines = foreach ($name in $names) {
+            $now = [Environment]::GetEnvironmentVariable($name)
+            "result $name=$(if ($null -eq $now -and $null -eq $before[$name]) { 'absent' } elseif ($null -eq $now) { 'lost' } elseif ($now -ceq $before[$name]) { 'same' } else { 'changed' })"
+        }
+        [IO.File]::WriteAllLines($Report, [string[]]@($lines))
+    }.GetNewClosure()
+    $null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action $writeReport
     $ErrorActionPreference = 'SilentlyContinue'
     $WhatIfPreference = $true
     & $Script @arguments
@@ -1510,14 +1525,19 @@ else { try {
         'default-wildcard' { $PSDefaultParameterValues['*:WhatI*'] = $true; & $Script @arguments }
         'default-null' { $PSDefaultParameterValues['*:WhatIf'] = $null; & $Script @arguments }
         'default-confirm' { $PSDefaultParameterValues['Remove-Item:Confirm'] = $true; & $Script @arguments }
+        'default-quoted' { $PSDefaultParameterValues['Set-Content:"WhatIf"'] = $true; & $Script @arguments }
+        'default-spaced' { $PSDefaultParameterValues['Set-Content : WhatIf'] = $true; & $Script @arguments }
+        'confirm-low' { $ConfirmPreference = 'Low'; & $Script @arguments }
+        'confirm-medium' { $ConfirmPreference = 'Medium'; & $Script @arguments }
     }
     $kind = 'none'
 }
 catch {
     $message = $_.Exception.Message
-    $kind = if ($message.StartsWith('Packaging does not support WhatIf;', [StringComparison]::Ordinal)) { 'refused-preference' } elseif ($message.StartsWith('Packaging does not support WhatIf or Confirm defaults;', [StringComparison]::Ordinal)) { 'refused-default' } elseif ($_.Exception -is [System.Management.Automation.ParameterBindingException] -and $message -match "'WhatIf'") { 'binding' } else { 'other ' + $_.Exception.GetType().Name }
+    $kind = if ($message.StartsWith('Packaging does not support WhatIf;', [StringComparison]::Ordinal)) { 'refused-preference' } elseif ($message.StartsWith('Packaging does not support confirmation prompts;', [StringComparison]::Ordinal)) { 'refused-confirm' } elseif ($message.StartsWith('Packaging does not support WhatIf or Confirm defaults;', [StringComparison]::Ordinal)) { 'refused-default' } elseif ($_.Exception -is [System.Management.Automation.ParameterBindingException] -and $message -match "'WhatIf'") { 'binding' } else { 'other ' + $_.Exception.GetType().Name }
 } }
 $WhatIfPreference = $false
+$ConfirmPreference = 'High'
 $PSDefaultParameterValues.Clear()
 "result threw=$kind"
 foreach ($name in $names) {
@@ -1532,17 +1552,18 @@ foreach ($name in $names) {
     $whatIfEnvironmentNames = @('WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_FEDERATED_TOKEN_FILE', 'ZIG_LOCAL_CACHE_DIR', 'ZIG_GLOBAL_CACHE_DIR')
     foreach ($whatIfScript in $whatIfScripts.GetEnumerator()) {
         $whatIfManifest = Join-Path (Split-Path -Parent (Split-Path -Parent $whatIfScript.Value)) 'zig-out\bin\noctty-build-capabilities.json'
-        foreach ($mode in @('inherited', 'inherited-silently', 'default-whatif', 'default-wildcard', 'default-null', 'default-confirm', 'explicit')) {
+        foreach ($mode in @('inherited', 'inherited-silently', 'default-whatif', 'default-wildcard', 'default-null', 'default-confirm', 'default-quoted', 'default-spaced', 'confirm-low', 'confirm-medium', 'explicit')) {
             [void][IO.Directory]::CreateDirectory((Split-Path -Parent $whatIfManifest))
             [IO.File]::WriteAllText($whatIfManifest, 'probe manifest')
             $whatIfRoot = Join-Path $signingEnvProbeRoot ('whatif-' + [Guid]::NewGuid().ToString('N'))
             $whatIfTemp = Join-Path $whatIfRoot 'temp'
             [void][IO.Directory]::CreateDirectory($whatIfTemp)
             $whatIfLog = Join-Path $whatIfRoot 'children.log'
+            $whatIfReport = Join-Path $whatIfRoot 'environment.txt'
             # Blank PATH and BASE64 keep signing off, so a packager that went
             # on would reach zig build.
             $result = Invoke-SigningEnvironmentProbe -Arguments @(
-                '-File', $whatIfDriver, '-Script', $whatIfScript.Value, '-Mode', $mode
+                '-File', $whatIfDriver, '-Script', $whatIfScript.Value, '-Mode', $mode, '-Report', $whatIfReport
             ) -Environment @{
                 TEMP = $whatIfTemp
                 TMP = $whatIfTemp
@@ -1563,11 +1584,18 @@ foreach ($name in $names) {
             foreach ($line in @($result.Text -split "`n")) {
                 if ($line -match '^result (?<key>[A-Za-z0-9_]+)=(?<value>.*)$') { $reported[$Matches['key']] = $Matches['value'].Trim() }
             }
-            $expectedThrow = switch ($mode) { 'inherited' { 'refused-preference' } 'explicit' { 'binding' } default { 'refused-default' } }
+            $expectedThrow = switch -Wildcard ($mode) { 'inherited' { 'refused-preference' } 'explicit' { 'binding' } 'confirm-*' { 'refused-confirm' } default { 'refused-default' } }
             $wrong = @(
                 if ($mode -eq 'inherited-silently') {
                     if ($result.Text -notmatch 'Packaging does not support WhatIf;') { 'no refusal' }
                     if ($reported.Count -ne 0) { 'the driver went on' }
+                    $exitReport = @{}
+                    foreach ($line in @(if (Test-Path -LiteralPath $whatIfReport -PathType Leaf) { [IO.File]::ReadAllLines($whatIfReport) })) {
+                        if ($line -match '^result (?<key>[A-Za-z0-9_]+)=(?<value>.*)$') { $exitReport[$Matches['key']] = $Matches['value'].Trim() }
+                    }
+                    foreach ($name in $whatIfEnvironmentNames) {
+                        if ($exitReport[$name] -cne 'same') { "$name=$($exitReport[$name])" }
+                    }
                 }
                 else {
                     if ($reported['threw'] -cne $expectedThrow) { "threw=$($reported['threw'])" }

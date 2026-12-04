@@ -101,10 +101,12 @@ function Assert-WindowsBuildCapabilitiesManifest {
 # under it New-Item, Copy-Item and Set-Content only simulate while other
 # steps are real, which would leave a partial build behind. Each calls this
 # first, before any side effect and after setting $ErrorActionPreference to
-# Stop. It refuses a caller's $WhatIfPreference, and any enabled
+# Stop. It refuses a caller's $WhatIfPreference, a $ConfirmPreference of Low
+# or Medium (High, the default, and None are accepted), and any enabled
 # $PSDefaultParameterValues entry whose parameter part (after the last ':',
-# a wildcard pattern) matches WhatIf or Confirm or their aliases and whose
-# value is truthy or $null, either of which binds the switch as if passed.
+# trimmed and unquoted as PowerShell reads it, then a wildcard pattern)
+# matches WhatIf or Confirm or their aliases and whose value is truthy or
+# $null, either of which binds the switch as if passed.
 # An entry for any command counts: packaging does not list the commands it
 # calls. An explicit -WhatIf is already a binding error: neither script
 # declares SupportsShouldProcess.
@@ -112,10 +114,16 @@ function Assert-PackagingWithoutWhatIf {
     if ($WhatIfPreference) {
         throw 'Packaging does not support WhatIf; run it without -WhatIf and with $WhatIfPreference off.'
     }
+    if ([string]$ConfirmPreference -in @('Low', 'Medium')) {
+        throw 'Packaging does not support confirmation prompts; run it with $ConfirmPreference at High or None.'
+    }
     if ($PSDefaultParameterValues -and -not $PSDefaultParameterValues['Disabled']) {
+        # ASCII and typographic quotes, which PowerShell strips from a key's
+        # parameter part.
+        $quotes = [char[]]@(0x27, 0x22, 0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x201E)
         foreach ($entry in @($PSDefaultParameterValues.GetEnumerator())) {
             $key = [string]$entry.Key
-            $parameter = $key.Substring($key.LastIndexOf(':') + 1).Trim()
+            $parameter = $key.Substring($key.LastIndexOf(':') + 1).Trim().Trim($quotes).Trim()
             if ($key.Contains(':') -and $parameter -and
                 @('WhatIf', 'wi', 'Confirm', 'cf' | Where-Object { $_ -like $parameter }).Count -ne 0 -and
                 ($null -eq $entry.Value -or $entry.Value)) {
