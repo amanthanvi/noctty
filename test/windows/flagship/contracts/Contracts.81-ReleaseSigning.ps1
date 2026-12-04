@@ -1527,6 +1527,7 @@ else { try {
         'default-confirm' { $PSDefaultParameterValues['Remove-Item:Confirm'] = $true; & $Script @arguments }
         'default-quoted' { $PSDefaultParameterValues['Set-Content:"WhatIf"'] = $true; & $Script @arguments }
         'default-spaced' { $PSDefaultParameterValues['Set-Content : WhatIf'] = $true; & $Script @arguments }
+        'default-bracket' { $PSDefaultParameterValues['Set-Content:WhatI[f:]'] = $true; & $Script @arguments }
         'confirm-low' { $ConfirmPreference = 'Low'; & $Script @arguments }
         'confirm-medium' { $ConfirmPreference = 'Medium'; & $Script @arguments }
     }
@@ -1552,7 +1553,7 @@ foreach ($name in $names) {
     $whatIfEnvironmentNames = @('WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_FEDERATED_TOKEN_FILE', 'ZIG_LOCAL_CACHE_DIR', 'ZIG_GLOBAL_CACHE_DIR')
     foreach ($whatIfScript in $whatIfScripts.GetEnumerator()) {
         $whatIfManifest = Join-Path (Split-Path -Parent (Split-Path -Parent $whatIfScript.Value)) 'zig-out\bin\noctty-build-capabilities.json'
-        foreach ($mode in @('inherited', 'inherited-silently', 'default-whatif', 'default-wildcard', 'default-null', 'default-confirm', 'default-quoted', 'default-spaced', 'confirm-low', 'confirm-medium', 'explicit')) {
+        foreach ($mode in @('inherited', 'inherited-silently', 'default-whatif', 'default-wildcard', 'default-null', 'default-confirm', 'default-quoted', 'default-spaced', 'default-bracket', 'confirm-low', 'confirm-medium', 'explicit')) {
             [void][IO.Directory]::CreateDirectory((Split-Path -Parent $whatIfManifest))
             [IO.File]::WriteAllText($whatIfManifest, 'probe manifest')
             $whatIfRoot = Join-Path $signingEnvProbeRoot ('whatif-' + [Guid]::NewGuid().ToString('N'))

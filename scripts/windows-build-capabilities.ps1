@@ -103,10 +103,12 @@ function Assert-WindowsBuildCapabilitiesManifest {
 # first, before any side effect and after setting $ErrorActionPreference to
 # Stop. It refuses a caller's $WhatIfPreference, a $ConfirmPreference of Low
 # or Medium (High, the default, and None are accepted), and any enabled
-# $PSDefaultParameterValues entry whose parameter part (after the last ':',
-# trimmed and unquoted as PowerShell reads it, then a wildcard pattern)
-# matches WhatIf or Confirm or their aliases and whose value is truthy or
-# $null, either of which binds the switch as if passed.
+# $PSDefaultParameterValues entry whose parameter part (trimmed and
+# unquoted as PowerShell reads it, then a wildcard pattern) matches WhatIf
+# or Confirm or their aliases and whose value is truthy or $null, either of
+# which binds the switch as if passed. A quoted command name or a wildcard
+# such as WhatI[f:] can hold a colon, so the part after every ':' is tried;
+# trying more only refuses more.
 # An entry for any command counts: packaging does not list the commands it
 # calls. An explicit -WhatIf is already a binding error: neither script
 # declares SupportsShouldProcess.
@@ -123,11 +125,15 @@ function Assert-PackagingWithoutWhatIf {
         $quotes = [char[]]@(0x27, 0x22, 0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x201E)
         foreach ($entry in @($PSDefaultParameterValues.GetEnumerator())) {
             $key = [string]$entry.Key
-            $parameter = $key.Substring($key.LastIndexOf(':') + 1).Trim().Trim($quotes).Trim()
-            if ($key.Contains(':') -and $parameter -and
-                @('WhatIf', 'wi', 'Confirm', 'cf' | Where-Object { $_ -like $parameter }).Count -ne 0 -and
-                ($null -eq $entry.Value -or $entry.Value)) {
-                throw "Packaging does not support WhatIf or Confirm defaults; the `$PSDefaultParameterValues entry '$key' applies one. Remove it for the packaging run."
+            if (-not ($null -eq $entry.Value -or $entry.Value)) { continue }
+            for ($at = $key.IndexOf(':'); $at -ge 0; $at = $key.IndexOf(':', $at + 1)) {
+                $parameter = $key.Substring($at + 1).Trim().Trim($quotes).Trim()
+                # A part that is not a valid wildcard (cut inside brackets)
+                # cannot be the one PowerShell applies.
+                $namesSwitch = try { @('WhatIf', 'wi', 'Confirm', 'cf' | Where-Object { $_ -like $parameter }).Count -ne 0 } catch { $false }
+                if ($parameter -and $namesSwitch) {
+                    throw "Packaging does not support WhatIf or Confirm defaults; the `$PSDefaultParameterValues entry '$key' applies one. Remove it for the packaging run."
+                }
             }
         }
     }
