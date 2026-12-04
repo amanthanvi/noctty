@@ -70,7 +70,10 @@ refused. This is syntax validation, not a locality guarantee: mapped or
 `subst` drives and junctions or other reparse points may still resolve
 off-box. `+new-tab` and `+new-split` inherit the source pane's command; no
 verb can choose a program to run. There is no `-e`, `--command`, or `--title`
-override for those verbs.
+override for those verbs. The working directory a verb gives (or a restored
+session brings back) can still decide what a relative program path in your
+own `command` or profile runs, such as `.\tool` or a name found through a
+relative `PATH` entry, because the pane starts there.
 
 ## JSON schema v3
 

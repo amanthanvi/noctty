@@ -214,7 +214,7 @@ the normal packaged app environment.
 | `%LOCALAPPDATA%\noctty\config.ghostty`     | User config, written on first launch.                                                                                                                                                                                                |
 | `%LOCALAPPDATA%\noctty\session-state.json` | Window, tab, split, profile, cwd, and title restore state, saved only by the noctty process that owns it (see Session restore and recovery), and never in safe mode, when elevated through UAC, or with `window-save-state = never`. |
 | `%LOCALAPPDATA%\noctty\layouts\`           | Named layouts, stored as one-window session-state JSON documents.                                                                                                                                                                    |
-| `%LOCALAPPDATA%\noctty\crash\`             | Local crash dumps. Nothing here is uploaded automatically.                                                                                                                                                                           |
+| `%LOCALAPPDATA%\noctty\crash\`             | Local crash dumps (in portable mode, `crash\` beside `noctty.exe`). Nothing here is uploaded automatically.                                                                                                                          |
 | `%LOCALAPPDATA%\noctty\shell-integration\` | Installed shell-integration payloads and manual fallbacks.                                                                                                                                                                           |
 
 [PRIVACY.md](../PRIVACY.md) describes the other files and registry entries
@@ -2776,9 +2776,12 @@ window. The running instance re-checks every argument regardless.
 
 ## Crash reports and diagnostics
 
-Crash dumps stay under `%LOCALAPPDATA%\noctty\crash`, and noctty never
-uploads anything from it. On Windows the Sentry initialization path is a
-no-op. Instead, noctty installs a local unhandled-exception filter that
+Crash dumps stay under `%LOCALAPPDATA%\noctty\crash` (under
+`%XDG_STATE_HOME%\noctty\crash` when that is set), and noctty never uploads
+anything from it. A portable copy writes them to the `crash` folder beside its
+`noctty.exe` instead, with that folder's permissions: whoever can read the
+portable folder can read its dumps. On Windows the Sentry initialization path
+is a no-op. Instead, noctty installs a local unhandled-exception filter that
 writes `.dmp` minidumps for process-level crash exceptions. Some hard-abort
 paths may still terminate before Windows can produce a dump.
 
@@ -2796,8 +2799,8 @@ can walk noctty's stacks without symbols, but only the PDBs turn frames into
 function names and source lines. Extract the zip and add its `symbols` folder
 to the debugger's symbol path. A debugger accepts a PDB only when its GUID and
 age equal the ones recorded in the binary, so a PDB from another build is
-rejected rather than misread. With `cdb` or WinDbg, and the dump from
-`%LOCALAPPDATA%\noctty\crash` (`noctty-<pid>-<timestamp>.dmp`):
+rejected rather than misread. With `cdb` or WinDbg, and the dump from the
+crash folder above (`noctty-<pid>-<timestamp>.dmp`):
 
 ```text
 cdb -z <dump>.dmp -y <extracted folder>\symbols -i <folder that holds the release's noctty.exe>

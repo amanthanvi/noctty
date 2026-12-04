@@ -164,6 +164,8 @@ dumps, and SSH host cache go there.
 - **Crash dumps:** `crash\`, written only when Noctty crashes. A dump is a
   snapshot of parts of Noctty's memory and can include fragments of what was
   on screen, file paths, and other text. `noctty +crash-report` lists them.
+  A portable copy's `crash\` takes the permissions of the folder it sits in,
+  so anyone who can read that folder can read its dumps.
 - **Shell integration:** a copy of Noctty's PowerShell integration script in
   `shell-integration\powershell\`. Noctty does not edit your shell profiles.
 - **Terminal description:** outside portable mode, Noctty writes its terminfo
