@@ -22,21 +22,24 @@ param(
     [switch]$RequireSymbols
 )
 
-# Packaging does not support WhatIf; Assert-PackagingWithoutWhatIf refuses it
-# before any side effect. common.ps1 only defines functions.
-. (Join-Path $PSScriptRoot "common.ps1")
-Assert-PackagingWithoutWhatIf
-
+# First, so the refusal below stops the run whatever the caller's
+# $ErrorActionPreference: under SilentlyContinue or Ignore a throw outside a
+# try would be passed over.
 $ErrorActionPreference = "Stop"
+# Packaging does not support WhatIf; Assert-PackagingWithoutWhatIf refuses it
+# before any side effect. windows-build-capabilities.ps1 and the common.ps1 it
+# dot-sources only define functions.
+. (Join-Path $PSScriptRoot "windows-build-capabilities.ps1")
+Assert-PackagingWithoutWhatIf
 if ($SkipInstaller -and ($RequireInstaller -or $RequirePinnedInnoSetup)) {
     throw "-SkipInstaller cannot be combined with an installer requirement."
 }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+. (Join-Path $PSScriptRoot "common.ps1")
 . (Join-Path $PSScriptRoot "windows-architecture.ps1")
 . (Join-Path $PSScriptRoot "windows-package-notices.ps1")
 . (Join-Path $PSScriptRoot "symbols-verification.ps1")
 . (Join-Path $PSScriptRoot "signing-trust.ps1")
-. (Join-Path $PSScriptRoot "windows-build-capabilities.ps1")
 . (Join-Path $PSScriptRoot "conpty-redist.ps1")
 . (Join-Path $PSScriptRoot "ghostty-vt-stub.ps1")
 

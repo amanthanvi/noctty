@@ -21,14 +21,17 @@ param(
     [switch]$RequireSymbols
 )
 
-# Packaging does not support WhatIf; Assert-PackagingWithoutWhatIf refuses it
-# before any side effect. common.ps1 only defines functions.
-. (Join-Path $PSScriptRoot "common.ps1")
-Assert-PackagingWithoutWhatIf
-
+# First, so the refusal below stops the run whatever the caller's
+# $ErrorActionPreference: under SilentlyContinue or Ignore a throw outside a
+# try would be passed over.
 $ErrorActionPreference = "Stop"
-. (Join-Path $PSScriptRoot "windows-architecture.ps1")
+# Packaging does not support WhatIf; Assert-PackagingWithoutWhatIf refuses it
+# before any side effect. windows-build-capabilities.ps1 and the common.ps1 it
+# dot-sources only define functions.
 . (Join-Path $PSScriptRoot "windows-build-capabilities.ps1")
+Assert-PackagingWithoutWhatIf
+. (Join-Path $PSScriptRoot "common.ps1")
+. (Join-Path $PSScriptRoot "windows-architecture.ps1")
 
 $archInfo = Get-WindowsPackageArchitecture -Architecture $(if ($Architecture) { $Architecture } else { Get-DefaultWindowsPackageArchitecture })
 $repoRoot = Get-RepoRoot
