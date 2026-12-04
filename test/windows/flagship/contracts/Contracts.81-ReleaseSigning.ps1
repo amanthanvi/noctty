@@ -351,6 +351,7 @@ $signingProbeClearedNames = @(
     'ARTIFACT_SIGNING_CLIENT_ID',
     'GITHUB_ACTIONS',
     'NOCTTY_SIGNING_PROBE_CANARY',
+    'NOCTTY_PROBE_ROOT_REMOVAL',
     'FAKE_CHILD_LOG',
     'FAKE_ZIG_EXIT'
 )
@@ -531,9 +532,15 @@ $artifactSigningWorkflowContracts = foreach ($workflowPath in @(
 }
 Invoke-ContractTable -Contracts @($artifactSigningWorkflowContracts)
 # Dot-sourced from inside a function, the packager's $script: is the caller's
-# script scope, not the one its main body runs in.
-if ($windowsPackagerText -match '\$script:[A-Za-z_]') {
-    throw 'package-windows.ps1 must keep its state in the scope it runs in, never in $script:.'
+# script scope, not the one its main body runs in. The ban covers
+# ${script:...} and Set-Variable or New-Variable -Scope Script; a bare
+# "$script:" followed by a space (prose in a comment) is not a variable.
+$scriptScopeStatePattern = '(?m)\$(?:\{script:|script:\w)|(?:Set|New)-Variable\b[^\r\n]*-Scope[:\s]+[''"]?Script\b'
+foreach ($form in @('$script:x = 1', '${script:x} = 1', '$Script:X', 'Set-Variable -Name x -Value 1 -Scope Script', "New-Variable x 1 -Scope 'Script'", 'Set-Variable -Scope:Script x 1')) {
+    if ($form -notmatch $scriptScopeStatePattern) { throw "The script-scope ban misses: $form" }
+}
+if ($windowsPackagerText -match $scriptScopeStatePattern) {
+    throw 'package-windows.ps1 must keep its state in the scope it runs in, never in the script scope.'
 }
 foreach ($workflowPath in @($releaseWorkflow, (Join-Path $repoRoot '.github\workflows\release-readiness.yml'))) {
     if ((Get-Content -LiteralPath $workflowPath -Raw) -match 'secrets\.(?:ARTIFACT_SIGNING|AZURE)_') {
@@ -750,6 +757,14 @@ $signingEnvSettingNames = @(
     'WINDOWS_CODESIGN_PFX_PASSWORD'
 )
 try {
+    # Every run of the packager or the wrapper gets both Zig caches below the
+    # probe root: the packager creates them before it reads any signing
+    # setting, even with -SkipBuild, and an unset global cache goes to
+    # %LOCALAPPDATA%\zig.
+    $signingEnvZigCaches = @{
+        ZIG_LOCAL_CACHE_DIR = Join-Path $signingEnvProbeRoot 'zig-local'
+        ZIG_GLOBAL_CACHE_DIR = Join-Path $signingEnvProbeRoot 'zig-global'
+    }
     $signingEnvBin = Join-Path $signingEnvProbeRoot 'bin'
     $signingEnvRepo = Join-Path $signingEnvProbeRoot 'repo'
     $signingEnvWrapperRepo = Join-Path $signingEnvProbeRoot 'wrapper-repo'
@@ -808,10 +823,8 @@ try {
         $result = Invoke-SigningEnvironmentProbe -Arguments $arguments -Environment (@{
             TEMP = $temp
             TMP = $temp
-            ZIG_LOCAL_CACHE_DIR = Join-Path $signingEnvProbeRoot 'zig-local'
-            ZIG_GLOBAL_CACHE_DIR = Join-Path $signingEnvProbeRoot 'zig-global'
             WINDOWS_CODESIGN_SIGNTOOL_PATH = $signingEnvSignTool
-        } + $Environment)
+        } + $signingEnvZigCaches + $Environment)
         $leftPfx = @(Get-ChildItem -LiteralPath $temp -Filter 'noctty-signing-*.pfx' -File -Force)
         $result | Add-Member -NotePropertyName LeftPfx -NotePropertyValue $leftPfx.Count
         return $result
@@ -916,7 +929,7 @@ try {
             'param([string] $Version, [string] $Architecture, [switch] $SkipBuild)',
             ('foreach ($name in @(''' + ($signingEnvSettingNames -join ''', ''') + ''')) {'),
             '    $state = if (Test-Path -LiteralPath "Env:$name") { ''present'' } else { ''absent'' }',
-            '    Add-Content -LiteralPath $env:FAKE_CHILD_LOG -Value "packager $name=$state"',
+            '    [IO.File]::AppendAllText($env:FAKE_CHILD_LOG, "packager $name=$state`r`n")',
             '}',
             '$global:LASTEXITCODE = 0'
         ) -join "`n") + "`n")
@@ -931,7 +944,7 @@ try {
         FAKE_CHILD_LOG = $wrapperLog
         FAKE_ZIG_EXIT = '0'
         NOCTTY_SIGNING_PROBE_CANARY = 'set'
-    }
+    } + $signingEnvZigCaches
     foreach ($name in $signingEnvSettingNames) {
         $wrapperEnvironment[$name] = 'probe-value-not-a-secret'
     }
@@ -993,19 +1006,17 @@ foreach ($run in @(1, 2)) {
         '-File', $sessionDriver,
         '-Wrapper', (Join-Path $signingEnvWrapperRepo 'scripts\build-package-windows.ps1'),
         '-Packager', $signingEnvPackager
-    ) -Environment @{
+    ) -Environment (@{
         TEMP = $sessionTemp
         TMP = $sessionTemp
         PATH = $signingEnvBin + [IO.Path]::PathSeparator + $env:PATH
-        ZIG_LOCAL_CACHE_DIR = Join-Path $signingEnvProbeRoot 'zig-local'
-        ZIG_GLOBAL_CACHE_DIR = Join-Path $signingEnvProbeRoot 'zig-global'
         FAKE_CHILD_LOG = $sessionLog
         FAKE_ZIG_EXIT = '0'
         NOCTTY_SIGNING_PROBE_CANARY = 'set'
         WINDOWS_CODESIGN_SIGNTOOL_PATH = $signingEnvSignTool
         WINDOWS_CODESIGN_PFX_BASE64 = 'probe-value-not-a-secret'
         WINDOWS_CODESIGN_PFX_PASSWORD = 'probe-value-not-a-secret'
-    }
+    } + $signingEnvZigCaches)
     $zigLines = @($signingEnvSettingNames | ForEach-Object { "zig $_=absent" }) +
         'zig NOCTTY_SIGNING_PROBE_CANARY=present'
     $standInLines = @(
@@ -1201,7 +1212,7 @@ function global:New-ProbeSigningCertificate {
 }
 function global:Invoke-WebRequest { throw 'probe download stand-in failed' }
 function global:Remove-Item {
-    [CmdletBinding()]
+    [CmdletBinding(SupportsShouldProcess)]
     param([string[]] $Path, [string[]] $LiteralPath, [switch] $Recurse, [switch] $Force)
     if (@(@($LiteralPath) + @($Path) | Where-Object { $_ -and [IO.Path]::GetFileName($_) -like 'noctty-artifact-signing-*' }).Count -ne 0) {
         $global:probeRootRemovals++
@@ -1227,17 +1238,23 @@ catch {
 '@)
     # The signtool stand-in is a copy of where.exe in the probe's scratch
     # folder. The packager accepts a signtool by its PE machine (x64) and file
-    # version (at least $artifactSigningMinimumSignToolVersion), and where.exe
-    # carries its host's machine and build (a Windows 10 build is below that
-    # minimum), so the copy gets x64 and that minimum version, and passes on
-    # every supported Windows build and architecture.
+    # version (at least $artifactSigningMinimumSignToolVersion), not by its
+    # name, and where.exe carries its host's machine and build (a Windows 10
+    # build is below that minimum), so the copy gets x64 and that minimum
+    # version, and passes on every supported Windows build and architecture.
+    # It is also marked a DLL (IMAGE_FILE_DLL) and named .dll, so Windows
+    # refuses to start it (CreateProcess fails with ERROR_BAD_EXE_FORMAT).
     $minimumSignToolMatch = [regex]::Match($signingEnvPackagerText, '(?m)^\$artifactSigningMinimumSignToolVersion = \[version\]"(?<version>[0-9.]+)"\r?$')
     if (-not $minimumSignToolMatch.Success) {
         throw 'package-windows.ps1 must declare $artifactSigningMinimumSignToolVersion, which probe (7)''s signtool stand-in has to meet.'
     }
     $minimumSignToolVersion = [version]$minimumSignToolMatch.Groups['version'].Value
     $scopeSignToolBytes = [IO.File]::ReadAllBytes((Join-Path ([Environment]::SystemDirectory) 'where.exe'))
-    [BitConverter]::GetBytes([uint16]0x8664).CopyTo($scopeSignToolBytes, [BitConverter]::ToInt32($scopeSignToolBytes, 0x3C) + 4)
+    # The COFF header follows the PE signature: Machine at +4,
+    # Characteristics at +22.
+    $peHeaderAt = [BitConverter]::ToInt32($scopeSignToolBytes, 0x3C)
+    [BitConverter]::GetBytes([uint16]0x8664).CopyTo($scopeSignToolBytes, $peHeaderAt + 4)
+    [BitConverter]::GetBytes([uint16]([BitConverter]::ToUInt16($scopeSignToolBytes, $peHeaderAt + 22) -bor 0x2000)).CopyTo($scopeSignToolBytes, $peHeaderAt + 22)
     # VS_FIXEDFILEINFO starts with 0xFEEF04BD; dwFileVersionMS and
     # dwFileVersionLS follow dwStrucVersion.
     $scopeSignToolText = [Text.Encoding]::Latin1.GetString($scopeSignToolBytes)
@@ -1246,9 +1263,16 @@ catch {
     if ($fixedFileInfoAt -lt 0 -or $fixedFileInfoAt -ne $scopeSignToolText.LastIndexOf($fixedFileInfoSignature, [StringComparison]::Ordinal)) {
         throw 'Probe (7) needs where.exe to carry one VS_FIXEDFILEINFO, to make its signtool stand-in.'
     }
-    [BitConverter]::GetBytes([uint32](($minimumSignToolVersion.Major -shl 16) -bor $minimumSignToolVersion.Minor)).CopyTo($scopeSignToolBytes, $fixedFileInfoAt + 8)
-    [BitConverter]::GetBytes([uint32](($minimumSignToolVersion.Build -shl 16) -bor $minimumSignToolVersion.Revision)).CopyTo($scopeSignToolBytes, $fixedFileInfoAt + 12)
-    $scopeSignTool = Join-Path $signingEnvBin 'signtool-version-stand-in.exe'
+    # Each part is a 16-bit word; an absent one (-1) counts as 0.
+    $versionWords = @(foreach ($part in @($minimumSignToolVersion.Major, $minimumSignToolVersion.Minor, $minimumSignToolVersion.Build, $minimumSignToolVersion.Revision)) {
+        [uint32][Math]::Max(0, $part)
+    })
+    if (@($versionWords | Where-Object { $_ -gt 0xFFFF }).Count -ne 0) {
+        throw "Probe (7)'s signtool stand-in cannot carry version $($minimumSignToolVersion): each part must fit in 16 bits."
+    }
+    [BitConverter]::GetBytes([uint32]($versionWords[0] * 0x10000 + $versionWords[1])).CopyTo($scopeSignToolBytes, $fixedFileInfoAt + 8)
+    [BitConverter]::GetBytes([uint32]($versionWords[2] * 0x10000 + $versionWords[3])).CopyTo($scopeSignToolBytes, $fixedFileInfoAt + 12)
+    $scopeSignTool = Join-Path $signingEnvBin 'signtool-version-stand-in.dll'
     [IO.File]::WriteAllBytes($scopeSignTool, $scopeSignToolBytes)
     $scopeArtifactEnvironment = @{
         ARTIFACT_SIGNING_ENDPOINT = 'https://eus.codesigning.azure.net'
@@ -1283,7 +1307,7 @@ catch {
             [void][IO.Directory]::CreateDirectory($scopeTemp)
             $result = Invoke-SigningEnvironmentProbe -Arguments @(
                 '-File', $scopeDriver, '-Packager', $scopePackager, '-Invocation', $invocation
-            ) -Environment (@{ TEMP = $scopeTemp; TMP = $scopeTemp } + $scopeCase.Value.Environment)
+            ) -Environment (@{ TEMP = $scopeTemp; TMP = $scopeTemp } + $signingEnvZigCaches + $scopeCase.Value.Environment)
             $reported = @{}
             foreach ($line in @($result.Text -split "`n")) {
                 if ($line -match '^result (?<key>[A-Za-z0-9_]+)=(?<value>.*)$') { $reported[$Matches['key']] = $Matches['value'].Trim() }
@@ -1306,6 +1330,92 @@ catch {
             if ($wrong.Count -ne 0) {
                 throw "The packager, run with $(if ($invocation -eq 'dot') { 'a dot-source inside a function' } else { '&' }), misbehaved for the $($scopeCase.Key) case: $($wrong -join ', ')"
             }
+        }
+    }
+
+    # (9) A caller's $WhatIfPreference = $true reaches the scripts when it
+    # runs them in-process with &, and must not make the PFX settings'
+    # removal or the temporary PFX's deletion a simulation: zig build, from
+    # the wrapper and from the packager, sees no PFX setting, and the PFX
+    # the packager wrote is gone after it throws. The scripts' own "What if:"
+    # lines show the preference took effect.
+    $whatIfDriver = Join-Path $signingEnvProbeRoot 'whatif-session.ps1'
+    [IO.File]::WriteAllText($whatIfDriver, @'
+param([string] $Run, [string] $Wrapper, [string] $Packager)
+$WhatIfPreference = $true
+try {
+    switch ($Run) {
+        'wrapper' { & $Wrapper -Version 9.8.7 -Architecture x64 -Optimize ReleaseFast }
+        'packager' { & $Packager -Version 9.8.7 -Architecture x64 }
+        'temporary-pfx' { & $Packager -Version 9.8.7 -Architecture x64 -SkipBuild }
+    }
+    $kind = 'none'
+}
+catch {
+    $message = $_.Exception.Message
+    $kind = if ($message -match 'Zig build failed with exit code 1') { 'zig' } elseif ($message -match 'Exception calling "\.ctor"') { 'pfx-load' } else { 'other ' + $_.Exception.GetType().Name }
+}
+"result threw=$kind"
+'@)
+    $whatIfZigLines = @($signingEnvSettingNames | ForEach-Object { "zig $_=absent" }) +
+        'zig NOCTTY_SIGNING_PROBE_CANARY=present'
+    $whatIfCases = [ordered]@{
+        wrapper = @{
+            Environment = @{
+                WINDOWS_CODESIGN_PFX_PATH = 'probe-value-not-a-secret'
+                WINDOWS_CODESIGN_PFX_BASE64 = 'probe-value-not-a-secret'
+                WINDOWS_CODESIGN_PFX_PASSWORD = 'probe-value-not-a-secret'
+                FAKE_ZIG_EXIT = '0'
+            }
+            threw = 'none'
+            log = (@($whatIfZigLines) + @($signingEnvSettingNames | ForEach-Object { "packager $_=present" })) -join "`n"
+        }
+        # Blank PATH and BASE64 keep signing off, so the run reaches zig build.
+        packager = @{
+            Environment = @{
+                WINDOWS_CODESIGN_PFX_PATH = ' '
+                WINDOWS_CODESIGN_PFX_BASE64 = ' '
+                WINDOWS_CODESIGN_PFX_PASSWORD = 'probe-password-not-a-secret'
+                FAKE_ZIG_EXIT = '1'
+            }
+            threw = 'zig'
+            log = $whatIfZigLines -join "`n"
+        }
+        'temporary-pfx' = @{
+            Environment = @{
+                WINDOWS_CODESIGN_PFX_BASE64 = $probePfxBase64
+                WINDOWS_CODESIGN_PFX_PASSWORD = 'wrong-password-not-a-secret'
+                WINDOWS_CODESIGN_SIGNTOOL_PATH = $signingEnvSignTool
+            }
+            threw = 'pfx-load'
+            log = ''
+        }
+    }
+    foreach ($whatIfCase in $whatIfCases.GetEnumerator()) {
+        $whatIfTemp = Join-Path $signingEnvProbeRoot ('whatif-' + [Guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($whatIfTemp)
+        $whatIfLog = Join-Path $whatIfTemp 'children.log'
+        $result = Invoke-SigningEnvironmentProbe -Arguments @(
+            '-File', $whatIfDriver, '-Run', $whatIfCase.Key,
+            '-Wrapper', (Join-Path $signingEnvWrapperRepo 'scripts\build-package-windows.ps1'),
+            '-Packager', $signingEnvPackager
+        ) -Environment (@{
+            TEMP = $whatIfTemp
+            TMP = $whatIfTemp
+            PATH = $signingEnvBin + [IO.Path]::PathSeparator + $env:PATH
+            FAKE_CHILD_LOG = $whatIfLog
+            NOCTTY_SIGNING_PROBE_CANARY = 'set'
+        } + $signingEnvZigCaches + $whatIfCase.Value.Environment)
+        $threw = if ($result.Text -match '(?m)^result threw=(?<kind>.*)$') { $Matches['kind'].Trim() } else { 'unreported' }
+        $leftPfx = @(Get-ChildItem -LiteralPath $whatIfTemp -Filter 'noctty-signing-*.pfx' -File -Force).Count
+        $wrong = @(
+            if ($result.Text -notmatch 'What if:') { 'no What if: line' }
+            if ($threw -cne $whatIfCase.Value.threw) { "threw=$threw" }
+            if ((Get-SigningProbeLog -Path $whatIfLog) -cne $whatIfCase.Value.log) { "children saw: $((Get-SigningProbeLog -Path $whatIfLog) -replace "`n", '; ')" }
+            if ($leftPfx -ne 0) { "temporary PFX files left=$leftPfx" }
+        )
+        if ($wrong.Count -ne 0) {
+            throw "Under `$WhatIfPreference = `$true the $($whatIfCase.Key) run misbehaved: $($wrong -join ', ')"
         }
     }
 

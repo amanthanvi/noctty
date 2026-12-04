@@ -112,7 +112,11 @@ $signingPfxPassword = if ($env:WINDOWS_CODESIGN_PFX_PASSWORD) {
 # and its finally puts the caller's values back, absent ones as absent, so an
 # in-process caller keeps them. In between nothing may read them from the
 # environment: Get-SigningConfig tells Get-ArtifactSigningConfiguration which
-# were set, so a PFX next to Artifact Signing is refused as before.
+# were set, so a PFX next to Artifact Signing is refused as before. On
+# Windows PowerShell 5.1 an explicitly empty setting reads as $null here, and
+# .NET Framework cannot set an empty variable, so it comes back absent;
+# PowerShell 7 gives it back empty. Either way an empty setting counts as
+# unset.
 $signingPfxSettingNames = @("WINDOWS_CODESIGN_PFX_PATH", "WINDOWS_CODESIGN_PFX_BASE64", "WINDOWS_CODESIGN_PFX_PASSWORD")
 $callerSigningPfxSettings = @{}
 foreach ($name in $signingPfxSettingNames) {
@@ -284,7 +288,7 @@ function Remove-ArtifactSigningTemporaryRoot {
         throw "Refusing to remove an unexpected Artifact Signing temporary path: $resolved"
     }
     if (Test-Path -LiteralPath $resolved) {
-        Remove-Item -LiteralPath $resolved -Recurse -Force
+        Remove-Item -LiteralPath $resolved -Recurse -Force -WhatIf:$false -Confirm:$false
     }
 }
 
@@ -494,9 +498,9 @@ function Invoke-SignFile {
         }
         finally {
             foreach ($name in $environmentNames) {
-                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
             }
-            Remove-Item -LiteralPath $SigningConfig.FederatedTokenPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $SigningConfig.FederatedTokenPath -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
         }
     }
 
@@ -609,8 +613,14 @@ $signingResources = @{
 $packagingCompleted = $false
 
 try {
+    # -WhatIf:$false and -Confirm:$false: under a caller's $WhatIfPreference
+    # the removal would only be simulated, and every child would inherit the
+    # setting.
     foreach ($name in $signingPfxSettingNames) {
-        Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+        Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore -WhatIf:$false -Confirm:$false
+        if (Test-Path -LiteralPath "Env:$name") {
+            throw "$name is still in the environment; refusing to start a child process with it."
+        }
     }
     Write-Host "Signing config: loading"
     $signingConfig = Get-SigningConfig -Resources $signingResources
@@ -630,7 +640,7 @@ try {
     if (-not $SkipBuild) {
         Push-Location $repoRoot
         try {
-            Remove-Item -LiteralPath $buildCapabilitiesPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $buildCapabilitiesPath -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
             # -Dstrip=false keeps the debug info the symbols zip is made from.
             & zig build -Demit-exe=true -Doptimize=ReleaseFast -Dstrip=false "-Dtarget=$zigTarget" -Dcpu=baseline -Dcustom-shaders=true "-Dversion-string=$Version"
             if ($LASTEXITCODE -ne 0) {
@@ -957,7 +967,9 @@ finally {
     # key a signing config may lack (Set-StrictMode can be inherited). A
     # cleanup failure fails a run that otherwise succeeded, and is only
     # reported when something else already failed, so it never hides that
-    # error.
+    # error. Its deletions pass -WhatIf:$false and -Confirm:$false: a
+    # caller's $WhatIfPreference must not leave the PFX or the Artifact
+    # Signing root on disk.
     $cleanupErrors = [System.Collections.Generic.List[System.Management.Automation.ErrorRecord]]::new()
     try {
         # An absent setting is removed, never set from $null, which leaves it
@@ -979,7 +991,7 @@ finally {
     catch { $cleanupErrors.Add($_) }
     try {
         if ($signingResources['TemporaryPfxPath'] -and (Test-Path -LiteralPath $signingResources['TemporaryPfxPath'])) {
-            Remove-Item -LiteralPath $signingResources['TemporaryPfxPath'] -Force
+            Remove-Item -LiteralPath $signingResources['TemporaryPfxPath'] -Force -WhatIf:$false -Confirm:$false
         }
     }
     catch { $cleanupErrors.Add($_) }
