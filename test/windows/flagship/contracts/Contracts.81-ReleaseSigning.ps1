@@ -547,9 +547,12 @@ Invoke-ContractTable -Contracts @($artifactSigningWorkflowContracts)
 # variable with the script: scope; any variable cmdlet (Set-, New-, Get-,
 # Clear- or Remove-Variable, or an alias, module-qualified or not) whose
 # -Scope, however abbreviated or written, is Script or is not a constant,
-# whose -Name (named or first positional) starts with script: or is not a
-# constant, or whose arguments are splatted; and any command given a
-# Variable:script: (or Variable:\script:) path. One entry per command.
+# whose -Name (named or first positional; each element of an array) starts
+# with script: or is not a constant, or whose arguments are splatted; and
+# any path argument (-Path, -LiteralPath, or the first positional argument
+# of an item, content, path or location command) under Variable:script:,
+# Variable:\script: or Variable::script:, provider-qualified or not. A
+# switch may be abbreviated. One entry per command.
 function Get-ScriptScopeStateUses {
     param([Parameter(Mandatory)] [System.Management.Automation.Language.Ast] $Ast)
 
@@ -561,55 +564,62 @@ function Get-ScriptScopeStateUses {
         $uses.Add("line $($variable.Extent.StartLineNumber): $($variable.Extent.Text)")
     }
     $variableCommands = @('Set-Variable', 'New-Variable', 'Get-Variable', 'Clear-Variable', 'Remove-Variable', 'sv', 'set', 'nv', 'gv', 'clv', 'rv')
-    $variableSwitches = @('Force', 'PassThru', 'ValueOnly', 'WhatIf', 'Confirm', 'Verbose', 'Debug')
+    $pathCommandPattern = '\A(?:[A-Za-z]+-(?:Item|ItemProperty|ItemPropertyValue|Content|ChildItem|Path|Location)|gi|si|ni|ri|rm|del|erase|rd|rmdir|cli|cpi|copy|mi|move|rni|ren|ii|gc|cat|type|sc|ac|clc|gci|ls|dir|gp|sp|clp|rp|rvpa|cd|chdir|sl|pushd)\z'
+    $scriptScopePathPattern = '\A[''"(\s]*(?:(?:[\w.]+\\)?Variable::[\\/]?|Variable:[\\/]?)script:'
+    $switches = @('Force', 'PassThru', 'ValueOnly', 'Recurse', 'WhatIf', 'Confirm', 'Verbose', 'Debug')
+    $valueParameters = @('Name', 'Value', 'Scope', 'Include', 'Exclude', 'Option', 'Description', 'Visibility', 'Path', 'LiteralPath', 'Filter', 'ItemType', 'Destination', 'NewName', 'Encoding', 'Stream')
+    $isPrefixOf = { param([string[]] $Names, [string] $Prefix) @($Names | Where-Object { $_.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase) }).Count -ne 0 }
+    $constantText = {
+        param($Node)
+        if ($Node -is [System.Management.Automation.Language.ConstantExpressionAst]) { [string]$Node.Value }
+        elseif ($Node -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $Node.NestedExpressions.Count -eq 0) { $Node.Value }
+        else { $null }
+    }
     foreach ($command in $Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)) {
         $reasons = [System.Collections.Generic.List[string]]::new()
-        $elements = $command.CommandElements
-        for ($index = 1; $index -lt $elements.Count; $index++) {
-            $element = $elements[$index]
-            $argument = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
-            if ($null -ne $argument -and $argument.Extent.Text -match '\A[''"(\s]*variable:[\\/]?script:') {
-                $reasons.Add("path $($argument.Extent.Text)")
-                break
-            }
-        }
         $commandName = $command.GetCommandName()
         if ($commandName) { $commandName = $commandName.Substring($commandName.LastIndexOf('\') + 1) }
-        if ($commandName -and $variableCommands -contains $commandName) {
-            $position = 0
-            for ($index = 1; $index -lt $elements.Count; $index++) {
-                $element = $elements[$index]
-                if ($element -is [System.Management.Automation.Language.VariableExpressionAst] -and $element.Splatted) {
-                    $reasons.Add('splatted arguments')
-                    continue
+        $isVariableCommand = $commandName -and $variableCommands -contains $commandName
+        $isPathCommand = $commandName -and $commandName -match $pathCommandPattern
+        $elements = $command.CommandElements
+        $position = 0
+        for ($index = 1; $index -lt $elements.Count; $index++) {
+            $element = $elements[$index]
+            if ($element -is [System.Management.Automation.Language.VariableExpressionAst] -and $element.Splatted) {
+                if ($isVariableCommand) { $reasons.Add('splatted arguments') }
+                continue
+            }
+            if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
+                $parameter = $element.ParameterName
+                $argument = $element.Argument
+                $isSwitch = (& $isPrefixOf $switches $parameter) -and -not (& $isPrefixOf $valueParameters $parameter)
+                if ($null -eq $argument -and -not $isSwitch -and
+                    $index + 1 -lt $elements.Count -and
+                    $elements[$index + 1] -isnot [System.Management.Automation.Language.CommandParameterAst]) {
+                    $index++
+                    $argument = $elements[$index]
                 }
-                if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
-                    $parameter = $element.ParameterName
-                    $argument = $element.Argument
-                    if ($null -eq $argument -and $variableSwitches -notcontains $parameter -and
-                        $index + 1 -lt $elements.Count -and
-                        $elements[$index + 1] -isnot [System.Management.Automation.Language.CommandParameterAst]) {
-                        $index++
-                        $argument = $elements[$index]
-                    }
-                } else {
-                    $parameter = if ($position -eq 0) { 'Name' } else { $null }
-                    $position++
-                    $argument = $element
-                }
-                if ([string]::IsNullOrEmpty($parameter)) { continue }
-                $value = if ($argument -is [System.Management.Automation.Language.ConstantExpressionAst]) {
-                    [string]$argument.Value
-                } elseif ($argument -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $argument.NestedExpressions.Count -eq 0) {
-                    $argument.Value
-                } else {
-                    $null
-                }
-                $argumentText = if ($null -eq $argument) { '(none)' } else { $argument.Extent.Text }
-                if ('Scope'.StartsWith($parameter, [StringComparison]::OrdinalIgnoreCase)) {
-                    if ($null -eq $value -or $value -eq 'Script') { $reasons.Add("-Scope $argumentText") }
-                } elseif ('Name'.StartsWith($parameter, [StringComparison]::OrdinalIgnoreCase)) {
-                    if ($null -eq $value -or $value -like 'script:*') { $reasons.Add("-Name $argumentText") }
+                $isPathArgument = $parameter.Length -ge 2 -and ((& $isPrefixOf @('Path', 'LiteralPath') $parameter) -or @('PSPath', 'LP') -contains $parameter)
+            } else {
+                $parameter = if ($position -eq 0) { 'Name' } else { $null }
+                $isPathArgument = $position -eq 0 -and $isPathCommand
+                $position++
+                $argument = $element
+            }
+            if ([string]::IsNullOrEmpty($parameter)) { continue }
+            $argumentText = if ($null -eq $argument) { '(none)' } else { $argument.Extent.Text }
+            $parts = if ($argument -is [System.Management.Automation.Language.ArrayLiteralAst]) { @($argument.Elements) } else { @($argument) }
+            if ($isPathArgument -and @($parts | Where-Object { $null -ne $_ -and $_.Extent.Text -match $scriptScopePathPattern }).Count -ne 0) {
+                $reasons.Add("path $argumentText")
+            }
+            if (-not $isVariableCommand) { continue }
+            if ('Scope'.StartsWith($parameter, [StringComparison]::OrdinalIgnoreCase)) {
+                $scope = & $constantText $argument
+                if ($null -eq $scope -or $scope -eq 'Script') { $reasons.Add("-Scope $argumentText") }
+            } elseif ('Name'.StartsWith($parameter, [StringComparison]::OrdinalIgnoreCase)) {
+                foreach ($part in $parts) {
+                    $name = & $constantText $part
+                    if ($null -eq $name -or $name -like 'script:*') { $reasons.Add("-Name $argumentText"); break }
                 }
             }
         }
@@ -644,7 +654,12 @@ $scriptScopeForms = @(
     'clv x -Scope Script',
     'rv x -Scope Script',
     'set x 1 -Scope Script',
-    'Microsoft.PowerShell.Utility\Get-Variable script:x'
+    'Microsoft.PowerShell.Utility\Get-Variable script:x',
+    'Set-Variable -Fo script:x 1',
+    "Get-Variable -Name 'a', 'script:b'",
+    'Set-Item -Path Variable:script:x -Value 1',
+    'Set-Item -LiteralPath Microsoft.PowerShell.Core\Variable::script:x -Value 1',
+    'Get-Item Variable::script:x'
 )
 foreach ($form in $scriptScopeForms) {
     if (@(Get-ScriptScopeStateUses -Ast (Get-ContractPowerShellAst -Content $form -Context 'script-scope control')).Count -ne 1) {
@@ -653,9 +668,10 @@ foreach ($form in $scriptScopeForms) {
 }
 $scriptScopeClean = '# $script: in a comment' + "`n" + '$x = 1' + "`n" + 'Set-Variable -Name x -Value 1 `' + "`n" + '    -Scope Local' + "`n" +
     'Set-Item -LiteralPath Variable:x -Value 1' + "`n" + 'Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore' + "`n" +
-    'Get-Variable -Name x -ValueOnly' + "`n" + 'Set-Variable -Force -Name x -Value 1' + "`n" + 'Remove-Variable x'
+    'Get-Variable -Name x -ValueOnly' + "`n" + 'Set-Variable -Force -Name x -Value 1' + "`n" + 'Remove-Variable x' + "`n" +
+    "Get-Variable -Name 'a', 'b'" + "`n" + "Write-Host 'Variable:script:x'" + "`n" + 'Set-Variable -Fo x 1'
 if (@(Get-ScriptScopeStateUses -Ast (Get-ContractPowerShellAst -Content $scriptScopeClean -Context 'script-scope control')).Count -ne 0) {
-    throw 'The script-scope ban flags a comment, a local variable cmdlet or a Variable: path outside the script scope.'
+    throw 'The script-scope ban flags a comment, a local variable cmdlet, a Variable: path outside the script scope or text that is not a path.'
 }
 $packagerScriptScopeUses = @(Get-ScriptScopeStateUses -Ast (Get-ContractPowerShellAst -Content $windowsPackagerText -Context $windowsPackager))
 if ($packagerScriptScopeUses.Count -ne 0) {
@@ -667,6 +683,13 @@ foreach ($workflowPath in @($releaseWorkflow, (Join-Path $repoRoot '.github\work
     }
 }
 Invoke-ContractTable -Contracts @(
+    @{
+        File = $windowsPackager
+        Content = { $windowsPackagerText }
+        Pattern = '(?ms)function Remove-ArtifactSigningTemporaryRoot \{(?:(?!^\}).)*Remove-Item -LiteralPath \$resolved -Recurse -Force -WhatIf:\$false -Confirm:\$false -ErrorAction Stop\r?\n.*?^finally \{.*?Remove-Item -LiteralPath \$signingResources\[''TemporaryPfxPath''\] -Force -WhatIf:\$false -Confirm:\$false -ErrorAction Stop\r?\n'
+        Kind = 'Text'
+        Description = 'the deletions of the Artifact Signing root and the temporary PFX pass -ErrorAction Stop, so a caller''s ErrorAction default cannot hide a failed delete from the cleanup errors'
+    }
     @{
         File = $windowsPackager
         Content = { $windowsPackagerText }
@@ -1484,6 +1507,8 @@ else { try {
         'explicit' { & $Script @arguments -WhatIf }
         'inherited' { $WhatIfPreference = $true; & $Script @arguments }
         'default-whatif' { $PSDefaultParameterValues['*:WhatIf'] = $true; & $Script @arguments }
+        'default-wildcard' { $PSDefaultParameterValues['*:WhatI*'] = $true; & $Script @arguments }
+        'default-null' { $PSDefaultParameterValues['*:WhatIf'] = $null; & $Script @arguments }
         'default-confirm' { $PSDefaultParameterValues['Remove-Item:Confirm'] = $true; & $Script @arguments }
     }
     $kind = 'none'
@@ -1507,7 +1532,7 @@ foreach ($name in $names) {
     $whatIfEnvironmentNames = @('WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_FEDERATED_TOKEN_FILE', 'ZIG_LOCAL_CACHE_DIR', 'ZIG_GLOBAL_CACHE_DIR')
     foreach ($whatIfScript in $whatIfScripts.GetEnumerator()) {
         $whatIfManifest = Join-Path (Split-Path -Parent (Split-Path -Parent $whatIfScript.Value)) 'zig-out\bin\noctty-build-capabilities.json'
-        foreach ($mode in @('inherited', 'inherited-silently', 'default-whatif', 'default-confirm', 'explicit')) {
+        foreach ($mode in @('inherited', 'inherited-silently', 'default-whatif', 'default-wildcard', 'default-null', 'default-confirm', 'explicit')) {
             [void][IO.Directory]::CreateDirectory((Split-Path -Parent $whatIfManifest))
             [IO.File]::WriteAllText($whatIfManifest, 'probe manifest')
             $whatIfRoot = Join-Path $signingEnvProbeRoot ('whatif-' + [Guid]::NewGuid().ToString('N'))

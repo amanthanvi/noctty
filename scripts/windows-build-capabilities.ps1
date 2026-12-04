@@ -102,18 +102,24 @@ function Assert-WindowsBuildCapabilitiesManifest {
 # steps are real, which would leave a partial build behind. Each calls this
 # first, before any side effect and after setting $ErrorActionPreference to
 # Stop. It refuses a caller's $WhatIfPreference, and any enabled
-# $PSDefaultParameterValues entry that gives a command's WhatIf or Confirm (by
-# name or alias) a truthy value, which cmdlets apply as if passed. An
-# explicit -WhatIf is already a binding error: neither script declares
-# SupportsShouldProcess.
+# $PSDefaultParameterValues entry whose parameter part (after the last ':',
+# a wildcard pattern) matches WhatIf or Confirm or their aliases and whose
+# value is truthy or $null, either of which binds the switch as if passed.
+# An entry for any command counts: packaging does not list the commands it
+# calls. An explicit -WhatIf is already a binding error: neither script
+# declares SupportsShouldProcess.
 function Assert-PackagingWithoutWhatIf {
     if ($WhatIfPreference) {
         throw 'Packaging does not support WhatIf; run it without -WhatIf and with $WhatIfPreference off.'
     }
     if ($PSDefaultParameterValues -and -not $PSDefaultParameterValues['Disabled']) {
         foreach ($entry in @($PSDefaultParameterValues.GetEnumerator())) {
-            if ([string]$entry.Key -match ':\s*(?:WhatIf|wi|Confirm|cf)\s*\z' -and $entry.Value) {
-                throw "Packaging does not support WhatIf or Confirm defaults; remove the `$PSDefaultParameterValues entry '$($entry.Key)'."
+            $key = [string]$entry.Key
+            $parameter = $key.Substring($key.LastIndexOf(':') + 1).Trim()
+            if ($key.Contains(':') -and $parameter -and
+                @('WhatIf', 'wi', 'Confirm', 'cf' | Where-Object { $_ -like $parameter }).Count -ne 0 -and
+                ($null -eq $entry.Value -or $entry.Value)) {
+                throw "Packaging does not support WhatIf or Confirm defaults; the `$PSDefaultParameterValues entry '$key' applies one. Remove it for the packaging run."
             }
         }
     }

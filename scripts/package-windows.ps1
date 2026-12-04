@@ -295,7 +295,7 @@ function Remove-ArtifactSigningTemporaryRoot {
         throw "Refusing to remove an unexpected Artifact Signing temporary path: $resolved"
     }
     if (Test-Path -LiteralPath $resolved) {
-        Remove-Item -LiteralPath $resolved -Recurse -Force -WhatIf:$false -Confirm:$false
+        Remove-Item -LiteralPath $resolved -Recurse -Force -WhatIf:$false -Confirm:$false -ErrorAction Stop
     }
 }
 
@@ -997,7 +997,7 @@ finally {
     catch { $cleanupErrors.Add($_) }
     try {
         if ($signingResources['TemporaryPfxPath'] -and (Test-Path -LiteralPath $signingResources['TemporaryPfxPath'])) {
-            Remove-Item -LiteralPath $signingResources['TemporaryPfxPath'] -Force -WhatIf:$false -Confirm:$false
+            Remove-Item -LiteralPath $signingResources['TemporaryPfxPath'] -Force -WhatIf:$false -Confirm:$false -ErrorAction Stop
         }
     }
     catch { $cleanupErrors.Add($_) }
