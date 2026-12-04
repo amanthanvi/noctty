@@ -44,6 +44,20 @@ $runtimeFiles = @(
     "noctty-terminal-handoff-proxy.dll"
 )
 
+# The PFX settings are for package-windows.ps1's signtool calls alone: take
+# them out of this process's environment while zig build runs, so the build
+# and its children (the ConPTY staging step) do not inherit them, and hand
+# them back only for the packager, which takes them out again as soon as it
+# has read them.
+$signingPfxSettings = [ordered]@{}
+foreach ($name in @("WINDOWS_CODESIGN_PFX_PATH", "WINDOWS_CODESIGN_PFX_BASE64", "WINDOWS_CODESIGN_PFX_PASSWORD")) {
+    $value = [Environment]::GetEnvironmentVariable($name)
+    if ($null -ne $value) {
+        $signingPfxSettings[$name] = $value
+    }
+    Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+}
+
 Push-Location $repoRoot
 try {
     if ([string]::IsNullOrWhiteSpace($Optimize)) {
@@ -100,11 +114,17 @@ try {
     }
 
     Write-Host "Package phase: $($archInfo.Name)"
+    foreach ($setting in $signingPfxSettings.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable($setting.Key, $setting.Value)
+    }
     & (Join-Path $repoRoot "scripts/package-windows.ps1") @packageArgs
     if ($LASTEXITCODE -ne 0) {
         throw "package-windows.ps1 failed for $($archInfo.Name) with exit code $LASTEXITCODE."
     }
 }
 finally {
+    foreach ($name in $signingPfxSettings.Keys) {
+        Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+    }
     Pop-Location
 }

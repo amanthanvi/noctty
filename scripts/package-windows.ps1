@@ -106,6 +106,18 @@ $signingPfxPassword = if ($env:WINDOWS_CODESIGN_PFX_PASSWORD) {
 } else {
     $null
 }
+# The PFX settings are for signtool alone, which Invoke-SignFile hands them on
+# its command line. Take them out of this process's environment now, so no
+# child (zig build, noctty.com +version, ISCC) inherits them. Get-SigningConfig
+# still tells Get-ArtifactSigningConfiguration which were set, so a PFX next
+# to Artifact Signing is refused as before.
+$signingPfxSettingsSet = [System.Collections.Generic.List[string]]::new()
+foreach ($name in @("WINDOWS_CODESIGN_PFX_PATH", "WINDOWS_CODESIGN_PFX_BASE64", "WINDOWS_CODESIGN_PFX_PASSWORD")) {
+    if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+        $signingPfxSettingsSet.Add($name)
+    }
+    Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+}
 $signingTimestampUrl = if ($env:WINDOWS_CODESIGN_TIMESTAMP_URL) {
     $env:WINDOWS_CODESIGN_TIMESTAMP_URL
 } else {
@@ -352,7 +364,7 @@ function Get-ArtifactSigningConfig {
 }
 
 function Get-SigningConfig {
-    $artifactSigning = Get-ArtifactSigningConfiguration
+    $artifactSigning = Get-ArtifactSigningConfiguration -RemovedSettings $signingPfxSettingsSet
     if ($artifactSigning) {
         return Get-ArtifactSigningConfig -Configuration $artifactSigning
     }

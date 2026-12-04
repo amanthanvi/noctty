@@ -482,7 +482,7 @@ Invoke-ContractTable -Contracts @(
     @{
         File = $windowsPackager
         Content = { $windowsPackagerText }
-        Pattern = '(?ms)function Get-SigningConfig \{\s*\$artifactSigning = Get-ArtifactSigningConfiguration\s*if \(\$artifactSigning\) \{\s*return Get-ArtifactSigningConfig -Configuration \$artifactSigning\s*\}\s*\$hasPath = '
+        Pattern = '(?ms)function Get-SigningConfig \{\s*\$artifactSigning = Get-ArtifactSigningConfiguration -RemovedSettings \$signingPfxSettingsSet\s*if \(\$artifactSigning\) \{\s*return Get-ArtifactSigningConfig -Configuration \$artifactSigning\s*\}\s*\$hasPath = '
         Kind = 'Text'
         Description = 'packaging takes the Artifact Signing path only when it is configured and otherwise reaches the PFX path unchanged'
     }
@@ -612,6 +612,8 @@ if ($publishedReleaseVerifierText -notmatch '\$firstBundledConptyVersion = \[ver
 # child pwsh, from a scratch copy, so their repository root is scratch too;
 # TEMP and TMP point at a folder of each case's own; the PFX is a throwaway
 # made in memory, never in a certificate store.
+# Fake children (a zig.cmd first on PATH, a stand-in packager) report only
+# whether each setting is in their environment.
 function Invoke-SigningEnvironmentProbe {
     param(
         [Parameter(Mandatory)] [string[]] $Arguments,
@@ -630,7 +632,10 @@ function Invoke-SigningEnvironmentProbe {
         'ARTIFACT_SIGNING_ACCOUNT_NAME',
         'ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME',
         'ARTIFACT_SIGNING_TENANT_ID',
-        'ARTIFACT_SIGNING_CLIENT_ID'
+        'ARTIFACT_SIGNING_CLIENT_ID',
+        'NOCTTY_SIGNING_PROBE_CANARY',
+        'FAKE_CHILD_LOG',
+        'FAKE_ZIG_EXIT'
     )
     $names = @(@($cleared) + @($Environment.Keys) | Sort-Object -Unique)
     $saved = @{}
@@ -657,16 +662,30 @@ function Invoke-SigningEnvironmentProbe {
     }
 }
 
+function Get-SigningProbeLog {
+    param([Parameter(Mandatory)] [string] $Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    return (@(Get-Content -LiteralPath $Path) | ForEach-Object { $_.Trim() }) -join "`n"
+}
+
 $signingEnvProbeRoot = Join-Path ([IO.Path]::GetTempPath()) (
     'noctty-signing-env-contract-' + [Guid]::NewGuid().ToString('N')
+)
+$signingEnvSettingNames = @(
+    'WINDOWS_CODESIGN_PFX_PATH',
+    'WINDOWS_CODESIGN_PFX_BASE64',
+    'WINDOWS_CODESIGN_PFX_PASSWORD'
 )
 try {
     $signingEnvBin = Join-Path $signingEnvProbeRoot 'bin'
     $signingEnvRepo = Join-Path $signingEnvProbeRoot 'repo'
-    foreach ($directory in @($signingEnvBin, $signingEnvRepo)) {
+    $signingEnvWrapperRepo = Join-Path $signingEnvProbeRoot 'wrapper-repo'
+    foreach ($directory in @($signingEnvBin, $signingEnvRepo, $signingEnvWrapperRepo)) {
         [void][IO.Directory]::CreateDirectory($directory)
     }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts') -Destination $signingEnvRepo -Recurse
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts') -Destination $signingEnvWrapperRepo -Recurse
     $signingEnvPackager = Join-Path $signingEnvRepo 'scripts\package-windows.ps1'
     $signingEnvPackagerText = [IO.File]::ReadAllText($signingEnvPackager)
 
@@ -674,6 +693,13 @@ try {
     # before any download.
     $signingEnvSignTool = Join-Path $signingEnvBin 'signtool-stand-in.exe'
     [IO.File]::WriteAllText($signingEnvSignTool, 'not a PE')
+    [IO.File]::WriteAllText((Join-Path $signingEnvBin 'zig.cmd'), ((@(
+        '@echo off',
+        ('for %%N in (' + ($signingEnvSettingNames -join ' ') + ' NOCTTY_SIGNING_PROBE_CANARY) do ('),
+        '  if defined %%N (>>"%FAKE_CHILD_LOG%" echo zig %%N=present) else (>>"%FAKE_CHILD_LOG%" echo zig %%N=absent)',
+        ')',
+        'exit /b %FAKE_ZIG_EXIT%'
+    ) -join "`r`n") + "`r`n"))
 
     $probeKey = [Security.Cryptography.RSA]::Create(2048)
     try {
@@ -767,6 +793,84 @@ try {
     finally { [IO.File]::WriteAllText($signingEnvPackager, $signingEnvPackagerText) }
     if ($result.ExitCode -eq 0 -or $result.LeftPfx -ne 1) {
         throw "The temporary-PFX control did not leave the file it should (exit $($result.ExitCode), $($result.LeftPfx) left): $($result.Text)"
+    }
+
+    # (2) The packager's children never see the PFX settings. Blank PATH and
+    # BASE64 keep signing off, so the run reaches zig build.
+    $childLog = Join-Path $signingEnvProbeRoot 'packager-children.log'
+    $result = Invoke-PackagerSigningProbe -Environment @{
+        PATH = $signingEnvBin + [IO.Path]::PathSeparator + $env:PATH
+        FAKE_CHILD_LOG = $childLog
+        FAKE_ZIG_EXIT = '1'
+        NOCTTY_SIGNING_PROBE_CANARY = 'set'
+        WINDOWS_CODESIGN_PFX_PATH = ' '
+        WINDOWS_CODESIGN_PFX_BASE64 = ' '
+        WINDOWS_CODESIGN_PFX_PASSWORD = 'probe-password-not-a-secret'
+    }
+    $expectedLog = (@($signingEnvSettingNames | ForEach-Object { "zig $_=absent" }) +
+        'zig NOCTTY_SIGNING_PROBE_CANARY=present') -join "`n"
+    if ($result.ExitCode -eq 0 -or
+        $result.Text -notmatch 'Zig build failed with exit code 1' -or
+        (Get-SigningProbeLog -Path $childLog) -cne $expectedLog) {
+        throw "package-windows.ps1 let a child inherit a PFX setting (exit $($result.ExitCode)): $(Get-SigningProbeLog -Path $childLog)"
+    }
+
+    # The removal keeps the mixed-configuration refusal.
+    $result = Invoke-PackagerSigningProbe -SkipBuild -Environment @{
+        WINDOWS_CODESIGN_PFX_BASE64 = 'cHJvYmU='
+        ARTIFACT_SIGNING_ENDPOINT = 'https://eus.codesigning.azure.net'
+        ARTIFACT_SIGNING_ACCOUNT_NAME = 'nocttyprobe'
+        ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME = 'nocttyprobeprofile'
+        ARTIFACT_SIGNING_TENANT_ID = '00000000-0000-0000-0000-000000000001'
+        ARTIFACT_SIGNING_CLIENT_ID = '00000000-0000-0000-0000-000000000002'
+    }
+    if ($result.ExitCode -eq 0 -or
+        $result.Text -notmatch 'so WINDOWS_CODESIGN_PFX_BASE64 must be removed') {
+        throw "package-windows.ps1 took Artifact Signing next to a PFX (exit $($result.ExitCode)): $($result.Text)"
+    }
+
+    # (3) The build wrapper keeps the PFX settings from zig build and hands
+    # them to the packager, here a stand-in that reports what it received.
+    $wrapperBin = Join-Path $signingEnvWrapperRepo 'zig-out\bin'
+    foreach ($runtimeFile in @('noctty.com', 'noctty.exe', 'ghostty-vt-stub\ghostty-vt.dll', 'noctty-terminal-handoff-proxy.dll')) {
+        $runtimePath = Join-Path $wrapperBin $runtimeFile
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $runtimePath))
+        [IO.File]::WriteAllText($runtimePath, 'stand-in')
+    }
+    [IO.File]::WriteAllText(
+        (Join-Path $signingEnvWrapperRepo 'scripts\package-windows.ps1'),
+        ((@(
+            'param([string] $Version, [string] $Architecture, [switch] $SkipBuild)',
+            ('foreach ($name in @(''' + ($signingEnvSettingNames -join ''', ''') + ''')) {'),
+            '    $state = if (Test-Path -LiteralPath "Env:$name") { ''present'' } else { ''absent'' }',
+            '    Add-Content -LiteralPath $env:FAKE_CHILD_LOG -Value "packager $name=$state"',
+            '}',
+            '$global:LASTEXITCODE = 0'
+        ) -join "`n") + "`n")
+    )
+    $wrapperLog = Join-Path $signingEnvProbeRoot 'wrapper-children.log'
+    $wrapperTemp = Join-Path $signingEnvProbeRoot 'wrapper-temp'
+    [void][IO.Directory]::CreateDirectory($wrapperTemp)
+    $wrapperEnvironment = @{
+        TEMP = $wrapperTemp
+        TMP = $wrapperTemp
+        PATH = $signingEnvBin + [IO.Path]::PathSeparator + $env:PATH
+        FAKE_CHILD_LOG = $wrapperLog
+        FAKE_ZIG_EXIT = '0'
+        NOCTTY_SIGNING_PROBE_CANARY = 'set'
+    }
+    foreach ($name in $signingEnvSettingNames) {
+        $wrapperEnvironment[$name] = 'probe-value-not-a-secret'
+    }
+    $result = Invoke-SigningEnvironmentProbe -Environment $wrapperEnvironment -Arguments @(
+        '-File', (Join-Path $signingEnvWrapperRepo 'scripts\build-package-windows.ps1'),
+        '-Version', '9.8.7', '-Architecture', 'x64', '-Optimize', 'ReleaseFast'
+    )
+    $expectedLog = (@($signingEnvSettingNames | ForEach-Object { "zig $_=absent" }) +
+        'zig NOCTTY_SIGNING_PROBE_CANARY=present' +
+        @($signingEnvSettingNames | ForEach-Object { "packager $_=present" })) -join "`n"
+    if ($result.ExitCode -ne 0 -or (Get-SigningProbeLog -Path $wrapperLog) -cne $expectedLog) {
+        throw "build-package-windows.ps1 did not keep the PFX settings from zig build and hand them to the packager (exit $($result.ExitCode)): $(Get-SigningProbeLog -Path $wrapperLog) $($result.Text)"
     }
 }
 finally {
