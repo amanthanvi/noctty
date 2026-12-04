@@ -476,11 +476,14 @@ code page is a legacy CJK page (932, 936, 949, 950, or 1361); `always` ignores
 that guard; `never` leaves the encoding alone. The cmd preamble applies only to
 an interactive launch with no `/c`, `/r`, or `/k` payload: option switches such
 as `/d`, `/q`, and `/v:on` are kept in order ahead of it, and it is a no-op
-when the console already uses code page 65001. The PowerShell half runs inside
-the injected shell-integration script, so it does nothing with
-`shell-integration = none` or a command line that injection declines
-(`-Command` other than a Developer PowerShell's, `-File`, `-EncodedCommand`,
-`-NonInteractive`). WSL and Git Bash are unaffected.
+when the console already uses code page 65001. It runs `chcp.com` by its full
+path in the Windows system folder, so a `chcp.bat` or `chcp.cmd` in the folder
+a pane starts in never runs; on a system whose folder path would need quoting
+inside the command (a space or a cmd special character), the preamble is left
+out. The PowerShell half runs inside the injected shell-integration script, so
+it does nothing with `shell-integration = none` or a command line that
+injection declines (`-Command` other than a Developer PowerShell's, `-File`,
+`-EncodedCommand`, `-NonInteractive`). WSL and Git Bash are unaffected.
 
 WSL appears in the picker but never becomes the default shell implicitly,
 because `wsl.exe --status` can report a healthy installation even when
