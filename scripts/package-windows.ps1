@@ -415,6 +415,7 @@ function Get-SigningConfig {
     $isSelfSigned = $signingCert.Subject -eq $signingCert.Issuer
 
     if ($trustSelfSigned -and -not $isSelfSigned) {
+        $signingCert.Dispose()
         throw "WINDOWS_CODESIGN_TRUST_SELF_SIGNED=true is only supported for a self-signed PFX."
     }
 
@@ -944,6 +945,11 @@ finally {
         } else {
             [Environment]::SetEnvironmentVariable($name, $callerSigningPfxSettings[$name])
         }
+    }
+    # Loaded without PersistKeySet, the PFX's key lives in a temporary
+    # container that goes away when the certificate is disposed.
+    if ($signingConfig -and $signingConfig.Certificate) {
+        $signingConfig.Certificate.Dispose()
     }
     if ($temporarySigningPfxPath -and (Test-Path -LiteralPath $temporarySigningPfxPath)) {
         Remove-Item -LiteralPath $temporarySigningPfxPath -Force

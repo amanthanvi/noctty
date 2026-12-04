@@ -546,6 +546,20 @@ Invoke-ContractTable -Contracts @(
     @{
         File = $windowsPackager
         Content = { $windowsPackagerText }
+        Pattern = '(?ms)Set-AuthenticodeSignature @manifestSigningParameters.*?^finally \{.*?if \(\$signingConfig -and \$signingConfig\.Certificate\) \{\s*\$signingConfig\.Certificate\.Dispose\(\)\s*\}'
+        Kind = 'Text'
+        Description = 'packaging disposes the PFX certificate in its last finally, after the manifest signature, so its temporary key container goes'
+    }
+    @{
+        File = $windowsPackager
+        Content = { $windowsPackagerText }
+        Pattern = '(?ms)if \(\$trustSelfSigned -and -not \$isSelfSigned\) \{\s*\$signingCert\.Dispose\(\)\s*throw '
+        Kind = 'Text'
+        Description = 'packaging disposes the PFX certificate before refusing a self-signed mismatch'
+    }
+    @{
+        File = $windowsPackager
+        Content = { $windowsPackagerText }
         Pattern = '(?ms)function Invoke-SignFile.*?if \(\$SigningConfig\.DlibPath\) \{\s*\$signArgs \+= @\("/dlib", \$SigningConfig\.DlibPath, "/dmdf", \$SigningConfig\.MetadataPath\)\s*\} else \{\s*\$signArgs \+= @\("/f", \$SigningConfig\.PfxPath, "/p", \$SigningConfig\.PfxPassword\)\s*\}'
         Kind = 'Text'
         Description = 'signtool gets the Artifact Signing dlib or the PFX, never both'
