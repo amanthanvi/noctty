@@ -2828,10 +2828,32 @@ fn prepareCommandWithLookup(
     utf8_console: bool,
     lookup: anytype,
 ) !Command {
+    return try prepareCommandWithHost(
+        alloc,
+        command_,
+        cwd,
+        working_directory_home,
+        utf8_console,
+        lookup,
+        DefaultShellHost,
+    );
+}
+
+/// `prepareCommandWithLookup` with the machine that names the system
+/// directory (`Host.systemPath`) passed in, for the cmd preamble's `chcp`.
+fn prepareCommandWithHost(
+    alloc: Allocator,
+    command_: Command,
+    cwd: ?[]const u8,
+    working_directory_home: bool,
+    utf8_console: bool,
+    lookup: anytype,
+    comptime Host: type,
+) !Command {
     const command = try executableCommand(alloc, command_);
     defer if (command_ == .shell and command == .direct) command.deinit(alloc);
     if (utf8_console) {
-        if (try prepareCmdUtf8(alloc, command)) |prepared| return prepared;
+        if (try prepareCmdUtf8(alloc, command, Host)) |prepared| return prepared;
     }
 
     if (!isWslCommand(command)) return try command.clone(alloc);
@@ -2853,17 +2875,51 @@ fn prepareCommandWithLookup(
 }
 
 /// The silent code-page switch we run before an interactive Command Prompt
-/// draws its first prompt. `chcp` is idempotent, so this is a no-op when the
-/// console already uses code page 65001.
-const cmd_utf8_preamble = "chcp 65001 >nul";
+/// draws its first prompt: `<system directory>\chcp.com 65001 >nul`. `chcp`
+/// is idempotent, so this is a no-op when the console already uses code page
+/// 65001.
+///
+/// `chcp` is named by its absolute path. cmd finds a bare name in a `/K`
+/// command with its own search, the current folder first, and a pane starts
+/// in a folder a program reported (OSC 7, OSC 9;9), so a `chcp.cmd` in a
+/// cloned repository would run. `NoDefaultCurrentDirectoryInExePath` does not
+/// help: `configureShellSearch` sets it only for the `cmd /C` wrapper, and an
+/// interactive Command Prompt keeps cmd's own search for the user.
+///
+/// Null (no preamble) when the system directory is unknown, or when its path
+/// would need quoting inside the `/K` command: cmd strips the quotes around
+/// a `/K` command that holds `>`, so a quoted path would split at a space,
+/// and `%`, `!`, `^` and the like would be read as cmd syntax.
+fn cmdUtf8Preamble(alloc: Allocator, comptime Host: type) !?[]u8 {
+    const chcp = (try Host.systemPath(alloc, "chcp.com")) orelse return null;
+    defer alloc.free(chcp);
+    if (!isPlainCmdPath(chcp)) return null;
+    return try std.fmt.allocPrint(alloc, "{s} 65001 >nul", .{chcp});
+}
+
+/// Whether `path` is a drive-absolute `X:\...` path cmd reads as one word, as
+/// it is. Only letters, digits, non-ASCII text and `\ . _ - ~ $ # ' { }` pass
+/// after the drive, so a space, a quote, a control byte and every character
+/// cmd treats as syntax or as a separator (`& | < > ^ ( ) % ! , ; = @ / +`)
+/// fail.
+fn isPlainCmdPath(path: []const u8) bool {
+    if (path.len < 3 or !std.ascii.isAlphabetic(path[0]) or
+        path[1] != ':' or path[2] != '\\') return false;
+    for (path[2..]) |c| {
+        if (std.ascii.isAlphanumeric(c) or c >= 0x80) continue;
+        if (std.mem.indexOfScalar(u8, "\\._-~$#'{}", c) == null) return false;
+    }
+    return true;
+}
 
 /// Build the UTF-8 preamble form of a `cmd.exe` launch, or `null` when the
 /// launch must be left byte-for-byte unchanged.
 ///
 /// Only an interactive Command Prompt that carries no command payload of its
 /// own is rewritten. Non-payload switches (`/d`, `/q`, `/v:on`, ...) are kept
-/// in their original order and `/K "chcp 65001 >nul"` is appended after them.
-fn prepareCmdUtf8(alloc: Allocator, command: Command) !?Command {
+/// in their original order and `/K "<system directory>\chcp.com 65001 >nul"`
+/// is appended after them (`cmdUtf8Preamble`; no preamble when it is null).
+fn prepareCmdUtf8(alloc: Allocator, command: Command, comptime Host: type) !?Command {
     var arg_iter = try command.argIterator(alloc);
     defer arg_iter.deinit();
 
@@ -2880,8 +2936,13 @@ fn prepareCmdUtf8(alloc: Allocator, command: Command) !?Command {
         try args.append(alloc, arg);
     }
 
+    const preamble = (try cmdUtf8Preamble(alloc, Host)) orelse {
+        log.warn("skipping the cmd UTF-8 preamble: no plain system path for chcp", .{});
+        return null;
+    };
+    defer alloc.free(preamble);
     try args.append(alloc, "/K");
-    try args.append(alloc, cmd_utf8_preamble);
+    try args.append(alloc, preamble);
     return try directCommand(alloc, args.items);
 }
 
@@ -5328,6 +5389,13 @@ test "the recovery command keeps /D through launch preparation" {
         try std.testing.expect(std.ascii.eqlIgnoreCase(std.fs.path.basename(prepared.direct[0]), "cmd.exe"));
         // /D stays the first switch, ahead of anything the UTF-8 preamble adds.
         try std.testing.expectEqualStrings("/D", prepared.direct[1]);
+        // The preamble names chcp by its system path, never as a bare word
+        // cmd would look for in the pane's folder first.
+        if (prepared.direct.len > 2) {
+            try std.testing.expect(utf8_console);
+            try std.testing.expect(isPlainCmdPath(prepared.direct[3][0 .. prepared.direct[3].len - " 65001 >nul".len]));
+            try std.testing.expect(std.mem.endsWith(u8, prepared.direct[3], "\\chcp.com 65001 >nul"));
+        }
     }
 }
 
@@ -7126,6 +7194,19 @@ test "utf8-console decision covers modes and guarded code pages" {
     try testing.expect(!shouldApplyUtf8Console(.never, 1252, 65001));
 }
 
+/// A system directory for the cmd preamble tests: `dir`, or none when null.
+fn FakeSystemDirHost(comptime dir: ?[]const u8) type {
+    return struct {
+        fn systemPath(a: Allocator, relative: []const u8) !?[]u8 {
+            const d = dir orelse return null;
+            return try std.fs.path.join(a, &.{ d, relative });
+        }
+    };
+}
+
+const TestSystemDir = FakeSystemDirHost("C:\\WINDOWS\\system32");
+const test_cmd_preamble = "C:\\WINDOWS\\system32\\chcp.com 65001 >nul";
+
 test "utf8-console cmd preamble leaves payload launches unchanged" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -7138,21 +7219,22 @@ test "utf8-console cmd preamble leaves payload launches unchanged" {
 
     const bare = try directCommand(alloc, &.{"cmd.exe"});
     defer bare.deinit(alloc);
-    const prepared_bare = try prepareCommandWithLookup(alloc, bare, null, false, true, lookup);
+    const prepared_bare = try prepareCommandWithHost(alloc, bare, null, false, true, lookup, TestSystemDir);
     defer prepared_bare.deinit(alloc);
 
     try testing.expectEqual(@as(usize, 3), prepared_bare.direct.len);
     try testing.expectEqualStrings("cmd.exe", prepared_bare.direct[0]);
     try testing.expectEqualStrings("/K", prepared_bare.direct[1]);
-    try testing.expectEqualStrings("chcp 65001 >nul", prepared_bare.direct[2]);
+    try testing.expectEqualStrings(test_cmd_preamble, prepared_bare.direct[2]);
 
-    const prepared_never = try prepareCommandWithLookup(
+    const prepared_never = try prepareCommandWithHost(
         alloc,
         bare,
         null,
         false,
         shouldApplyUtf8Console(.never, 1252, 437),
         lookup,
+        TestSystemDir,
     );
     defer prepared_never.deinit(alloc);
 
@@ -7162,7 +7244,7 @@ test "utf8-console cmd preamble leaves payload launches unchanged" {
 
     const with_tail = try directCommand(alloc, &.{ "cmd.exe", "/c", "echo ok" });
     defer with_tail.deinit(alloc);
-    const prepared_tail = try prepareCommandWithLookup(alloc, with_tail, null, false, true, lookup);
+    const prepared_tail = try prepareCommandWithHost(alloc, with_tail, null, false, true, lookup, TestSystemDir);
     defer prepared_tail.deinit(alloc);
 
     try testing.expectEqual(with_tail.direct.len, prepared_tail.direct.len);
@@ -7171,17 +7253,17 @@ test "utf8-console cmd preamble leaves payload launches unchanged" {
     }
 
     const shell_bare: Command = .{ .shell = "\"C:\\Windows\\System32\\cmd.exe\"" };
-    const prepared_shell_bare = try prepareCommandWithLookup(alloc, shell_bare, null, false, true, lookup);
+    const prepared_shell_bare = try prepareCommandWithHost(alloc, shell_bare, null, false, true, lookup, TestSystemDir);
     defer prepared_shell_bare.deinit(alloc);
 
     try testing.expect(prepared_shell_bare == .direct);
     try testing.expectEqual(@as(usize, 3), prepared_shell_bare.direct.len);
     try testing.expectEqualStrings("C:\\Windows\\System32\\cmd.exe", prepared_shell_bare.direct[0]);
     try testing.expectEqualStrings("/K", prepared_shell_bare.direct[1]);
-    try testing.expectEqualStrings("chcp 65001 >nul", prepared_shell_bare.direct[2]);
+    try testing.expectEqualStrings(test_cmd_preamble, prepared_shell_bare.direct[2]);
 
     const trampoline: Command = .{ .shell = "cmd.exe /c echo ok" };
-    const prepared_trampoline = try prepareCommandWithLookup(alloc, trampoline, null, false, true, lookup);
+    const prepared_trampoline = try prepareCommandWithHost(alloc, trampoline, null, false, true, lookup, TestSystemDir);
     defer prepared_trampoline.deinit(alloc);
 
     try testing.expect(prepared_trampoline == .shell);
@@ -7233,7 +7315,7 @@ test "utf8-console cmd preamble preserves option-only switches" {
     // Separate switches keep their order and gain the preamble.
     const separate = try directCommand(alloc, &.{ "cmd.exe", "/d", "/q" });
     defer separate.deinit(alloc);
-    const prepared_separate = try prepareCommandWithLookup(alloc, separate, null, false, true, lookup);
+    const prepared_separate = try prepareCommandWithHost(alloc, separate, null, false, true, lookup, TestSystemDir);
     defer prepared_separate.deinit(alloc);
 
     try testing.expectEqual(@as(usize, 5), prepared_separate.direct.len);
@@ -7241,23 +7323,23 @@ test "utf8-console cmd preamble preserves option-only switches" {
     try testing.expectEqualStrings("/d", prepared_separate.direct[1]);
     try testing.expectEqualStrings("/q", prepared_separate.direct[2]);
     try testing.expectEqualStrings("/K", prepared_separate.direct[3]);
-    try testing.expectEqualStrings("chcp 65001 >nul", prepared_separate.direct[4]);
+    try testing.expectEqualStrings(test_cmd_preamble, prepared_separate.direct[4]);
 
     // Combined switch runs are preserved verbatim.
     const combined = try directCommand(alloc, &.{ "cmd.exe", "/d/q", "/v:on" });
     defer combined.deinit(alloc);
-    const prepared_combined = try prepareCommandWithLookup(alloc, combined, null, false, true, lookup);
+    const prepared_combined = try prepareCommandWithHost(alloc, combined, null, false, true, lookup, TestSystemDir);
     defer prepared_combined.deinit(alloc);
 
     try testing.expectEqual(@as(usize, 5), prepared_combined.direct.len);
     try testing.expectEqualStrings("/d/q", prepared_combined.direct[1]);
     try testing.expectEqualStrings("/v:on", prepared_combined.direct[2]);
     try testing.expectEqualStrings("/K", prepared_combined.direct[3]);
-    try testing.expectEqualStrings("chcp 65001 >nul", prepared_combined.direct[4]);
+    try testing.expectEqualStrings(test_cmd_preamble, prepared_combined.direct[4]);
 
     // A shell-form option-only launch normalizes into direct argv.
     const shell_options: Command = .{ .shell = "\"C:\\Windows\\System32\\cmd.exe\" /d /q" };
-    const prepared_shell = try prepareCommandWithLookup(alloc, shell_options, null, false, true, lookup);
+    const prepared_shell = try prepareCommandWithHost(alloc, shell_options, null, false, true, lookup, TestSystemDir);
     defer prepared_shell.deinit(alloc);
 
     try testing.expect(prepared_shell == .direct);
@@ -7275,12 +7357,102 @@ test "utf8-console cmd preamble preserves option-only switches" {
     }) |argv| {
         const original = try directCommand(alloc, argv);
         defer original.deinit(alloc);
-        const prepared = try prepareCommandWithLookup(alloc, original, null, false, true, lookup);
+        const prepared = try prepareCommandWithHost(alloc, original, null, false, true, lookup, TestSystemDir);
         defer prepared.deinit(alloc);
 
         try testing.expectEqual(original.direct.len, prepared.direct.len);
         for (original.direct, prepared.direct) |expected, actual| {
             try testing.expectEqualStrings(expected, actual);
         }
+    }
+}
+
+test "utf8-console cmd preamble names chcp by its path in the system directory" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // The real machine: the preamble's first word is the system directory's
+    // chcp.com, never a bare `chcp` that cmd would look for in the pane's
+    // folder first.
+    const chcp = (try DefaultShellHost.systemPath(alloc, "chcp.com")).?;
+    defer alloc.free(chcp);
+    try testing.expect(isDriveAbsolutePath(chcp));
+    try testing.expect(isLaunchableFile(chcp));
+
+    const bare = try directCommand(alloc, &.{ "cmd.exe", "/D" });
+    defer bare.deinit(alloc);
+    const prepared = try prepareCommand(alloc, bare, "C:\\", false, true);
+    defer prepared.deinit(alloc);
+    try testing.expect(prepared == .direct);
+    if (!isPlainCmdPath(chcp)) {
+        // A system directory that would need quoting gets no preamble.
+        try testing.expectEqual(@as(usize, 2), prepared.direct.len);
+        return;
+    }
+    try testing.expectEqual(@as(usize, 4), prepared.direct.len);
+    try testing.expectEqualStrings("/K", prepared.direct[2]);
+    const expected = try std.fmt.allocPrint(alloc, "{s} 65001 >nul", .{chcp});
+    defer alloc.free(expected);
+    try testing.expectEqualStrings(expected, prepared.direct[3]);
+}
+
+test "utf8-console cmd preamble is left out when the chcp path would need quoting" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const lookup = struct {
+        fn lookup(_: Allocator, _: []const u8) !?[]u8 {
+            return null;
+        }
+    }.lookup;
+
+    const bare = try directCommand(alloc, &.{ "cmd.exe", "/d" });
+    defer bare.deinit(alloc);
+
+    inline for (.{
+        // No system directory at all.
+        null,
+        // cmd strips the quotes around a `/K` command that holds `>`, so a
+        // space would split the path and these would be read as syntax.
+        "C:\\Program Files\\system32",
+        "C:\\Win\tdows",
+        "C:\\a&b",
+        "C:\\a|b",
+        "C:\\a<b",
+        "C:\\a>b",
+        "C:\\a^b",
+        "C:\\a(b)",
+        "C:\\a%PATH%",
+        "C:\\a!PATH!",
+        "C:\\a\"b",
+        "C:\\a;b",
+        "C:\\a,b",
+        "C:\\a=b",
+        "C:\\a@b",
+        "C:\\a+b",
+        "C:\\a/b",
+        "C:/Windows/system32",
+        "C:\\a:b",
+        // Not a drive path: a share, or a relative folder.
+        "\\\\server\\share\\system32",
+        "system32",
+    }) |dir| {
+        const prepared = try prepareCommandWithHost(alloc, bare, null, false, true, lookup, FakeSystemDirHost(dir));
+        defer prepared.deinit(alloc);
+        try testing.expect(prepared == .direct);
+        try testing.expectEqual(bare.direct.len, prepared.direct.len);
+        for (bare.direct, prepared.direct) |expected, actual| {
+            try testing.expectEqualStrings(expected, actual);
+        }
+    }
+
+    // Characters cmd reads literally in a word keep the preamble.
+    inline for (.{ "D:\\Windows\\system32", "C:\\WIN-10_x.y\\sys~1\\{b}#d$e'f", "C:\\Syst\xc3\xa8me32" }) |dir| {
+        const prepared = try prepareCommandWithHost(alloc, bare, null, false, true, lookup, FakeSystemDirHost(dir));
+        defer prepared.deinit(alloc);
+        try testing.expectEqual(@as(usize, 4), prepared.direct.len);
+        try testing.expectEqualStrings("/K", prepared.direct[2]);
+        try testing.expectEqualStrings(dir ++ "\\chcp.com 65001 >nul", prepared.direct[3]);
     }
 }

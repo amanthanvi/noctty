@@ -29,7 +29,9 @@ const budget = .{
     // Root declarations of win32.zig whose value is a field access (`a.b`).
     .facade_aliases = 188,
     // Fields of win32.App named `test_*`.
-    .app_test_hooks = 10,
+    // why: 11, `test_clipboard_write`: a confirmed OSC 52 write is tested
+    // through Allow without the real clipboard (`writeTestClipboard`).
+    .app_test_hooks = 11,
 };
 
 /// Leaf modules under win32/, each `.{ .file, .module, .source, .pub_decls }`.
