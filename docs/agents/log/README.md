@@ -497,7 +497,7 @@ Each item names an area file and the paths and symbols its entries cover.
   (`-Resources` of `Get-SigningConfig`, `New-TemporaryPfxFile` and
   `Get-ArtifactSigningConfig`), `$cleanupErrors` and `$packagingCompleted`;
   their WhatIf refusal, `Assert-PackagingWithoutWhatIf` in
-  `scripts/common.ps1`; their contract and probes,
+  `scripts/windows-build-capabilities.ps1`; their contract and probes,
   `Contracts.81-ReleaseSigning.ps1` and its `Set-ProbeEnvironmentVariable`;
   `dist/windows/noctty.iss`, what Setup's
   `CloseApplications` closes, and what it installs and deletes; the
