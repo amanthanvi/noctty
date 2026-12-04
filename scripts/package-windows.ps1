@@ -981,7 +981,9 @@ finally {
     }
     catch { $cleanupErrors.Add($_) }
     foreach ($cleanupError in $cleanupErrors) {
-        Write-Warning "Packaging cleanup failed: $($cleanupError.Exception.Message)"
+        # Continue whatever the caller's $WarningPreference: under 'Stop' a
+        # warning would throw here and replace the packaging error.
+        Write-Warning "Packaging cleanup failed: $($cleanupError.Exception.Message)" -WarningAction Continue
     }
     if ($packagingCompleted -and $cleanupErrors.Count -ne 0) {
         throw $cleanupErrors[0]
