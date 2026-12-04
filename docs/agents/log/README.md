@@ -496,8 +496,9 @@ Each item names an area file and the paths and symbols its entries cover.
   packager's outermost finally and its resource record, `$signingResources`
   (`-Resources` of `Get-SigningConfig`, `New-TemporaryPfxFile` and
   `Get-ArtifactSigningConfig`), `$cleanupErrors` and `$packagingCompleted`;
-  their contract and probes, `Contracts.81-ReleaseSigning.ps1` and its
-  `Set-ProbeEnvironmentVariable`;
+  their WhatIf refusal, `Assert-PackagingWithoutWhatIf` in
+  `scripts/common.ps1`; their contract and probes,
+  `Contracts.81-ReleaseSigning.ps1` and its `Set-ProbeEnvironmentVariable`;
   `dist/windows/noctty.iss`, what Setup's
   `CloseApplications` closes, and what it installs and deletes; the
   placeholder staging contract and its controls,
