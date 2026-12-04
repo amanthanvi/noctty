@@ -22,6 +22,15 @@ param(
     [switch]$RequireSymbols
 )
 
+# Packaging does not support WhatIf: under it New-Item, Copy-Item and
+# Set-Content only simulate while other steps are real, which would leave a
+# partial build behind. An explicit -WhatIf is already a binding error (no
+# SupportsShouldProcess); this refuses an inherited $WhatIfPreference before
+# any side effect.
+if ($WhatIfPreference) {
+    throw 'Packaging does not support WhatIf; run it without -WhatIf and with $WhatIfPreference off.'
+}
+
 $ErrorActionPreference = "Stop"
 if ($SkipInstaller -and ($RequireInstaller -or $RequirePinnedInnoSetup)) {
     throw "-SkipInstaller cannot be combined with an installer requirement."
@@ -113,10 +122,9 @@ $signingPfxPassword = if ($env:WINDOWS_CODESIGN_PFX_PASSWORD) {
 # in-process caller keeps them. In between nothing may read them from the
 # environment: Get-SigningConfig tells Get-ArtifactSigningConfiguration which
 # were set, so a PFX next to Artifact Signing is refused as before. On
-# Windows PowerShell 5.1 an explicitly empty setting reads as $null here, and
-# .NET Framework cannot set an empty variable, so it comes back absent;
-# PowerShell 7 gives it back empty. Either way an empty setting counts as
-# unset.
+# Windows PowerShell 5.1 an explicitly empty setting comes back absent: .NET
+# Framework cannot set an empty variable. PowerShell 7 gives it back empty.
+# Either way an empty setting counts as unset.
 $signingPfxSettingNames = @("WINDOWS_CODESIGN_PFX_PATH", "WINDOWS_CODESIGN_PFX_BASE64", "WINDOWS_CODESIGN_PFX_PASSWORD")
 $callerSigningPfxSettings = @{}
 foreach ($name in $signingPfxSettingNames) {
@@ -498,7 +506,7 @@ function Invoke-SignFile {
         }
         finally {
             foreach ($name in $environmentNames) {
-                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
             }
             Remove-Item -LiteralPath $SigningConfig.FederatedTokenPath -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
         }
@@ -613,9 +621,8 @@ $signingResources = @{
 $packagingCompleted = $false
 
 try {
-    # -WhatIf:$false and -Confirm:$false: under a caller's $WhatIfPreference
-    # the removal would only be simulated, and every child would inherit the
-    # setting.
+    # -WhatIf:$false and -Confirm:$false: no caller preference may make the
+    # removal conditional, and no child starts while a setting remains.
     foreach ($name in $signingPfxSettingNames) {
         Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore -WhatIf:$false -Confirm:$false
         if (Test-Path -LiteralPath "Env:$name") {
@@ -640,7 +647,7 @@ try {
     if (-not $SkipBuild) {
         Push-Location $repoRoot
         try {
-            Remove-Item -LiteralPath $buildCapabilitiesPath -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
+            Remove-Item -LiteralPath $buildCapabilitiesPath -Force -ErrorAction SilentlyContinue
             # -Dstrip=false keeps the debug info the symbols zip is made from.
             & zig build -Demit-exe=true -Doptimize=ReleaseFast -Dstrip=false "-Dtarget=$zigTarget" -Dcpu=baseline -Dcustom-shaders=true "-Dversion-string=$Version"
             if ($LASTEXITCODE -ne 0) {
@@ -967,9 +974,9 @@ finally {
     # key a signing config may lack (Set-StrictMode can be inherited). A
     # cleanup failure fails a run that otherwise succeeded, and is only
     # reported when something else already failed, so it never hides that
-    # error. Its deletions pass -WhatIf:$false and -Confirm:$false: a
-    # caller's $WhatIfPreference must not leave the PFX or the Artifact
-    # Signing root on disk.
+    # error. Its deletions of what the run owns pass -WhatIf:$false and
+    # -Confirm:$false, so no caller preference can leave the PFX or the
+    # Artifact Signing root on disk.
     $cleanupErrors = [System.Collections.Generic.List[System.Management.Automation.ErrorRecord]]::new()
     try {
         # An absent setting is removed, never set from $null, which leaves it

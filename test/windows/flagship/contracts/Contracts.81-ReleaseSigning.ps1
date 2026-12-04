@@ -532,15 +532,75 @@ $artifactSigningWorkflowContracts = foreach ($workflowPath in @(
 }
 Invoke-ContractTable -Contracts @($artifactSigningWorkflowContracts)
 # Dot-sourced from inside a function, the packager's $script: is the caller's
-# script scope, not the one its main body runs in. The ban covers
-# ${script:...} and Set-Variable or New-Variable -Scope Script; a bare
-# "$script:" followed by a space (prose in a comment) is not a variable.
-$scriptScopeStatePattern = '(?m)\$(?:\{script:|script:\w)|(?:Set|New)-Variable\b[^\r\n]*-Scope[:\s]+[''"]?Script\b'
-foreach ($form in @('$script:x = 1', '${script:x} = 1', '$Script:X', 'Set-Variable -Name x -Value 1 -Scope Script', "New-Variable x 1 -Scope 'Script'", 'Set-Variable -Scope:Script x 1')) {
-    if ($form -notmatch $scriptScopeStatePattern) { throw "The script-scope ban misses: $form" }
+# script scope, not the one its main body runs in. Read from the AST, so a
+# comment does not count and a line continuation does not hide a use: any
+# variable with the script: scope, and any Set-Variable or New-Variable (or
+# their aliases) whose -Scope, however abbreviated or written, is Script or
+# is not a constant, or whose arguments are splatted.
+function Get-ScriptScopeStateUses {
+    param([Parameter(Mandatory)] [System.Management.Automation.Language.Ast] $Ast)
+
+    $uses = [System.Collections.Generic.List[string]]::new()
+    foreach ($variable in $Ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.VariableExpressionAst] -and $node.VariablePath.IsScript
+    }, $true)) {
+        $uses.Add("line $($variable.Extent.StartLineNumber): $($variable.Extent.Text)")
+    }
+    $variableCommands = @('Set-Variable', 'New-Variable', 'sv', 'set', 'nv')
+    foreach ($command in $Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+        $commandName = $command.GetCommandName()
+        if (-not $commandName -or $variableCommands -notcontains $commandName) { continue }
+        $elements = $command.CommandElements
+        for ($index = 1; $index -lt $elements.Count; $index++) {
+            $element = $elements[$index]
+            if ($element -is [System.Management.Automation.Language.VariableExpressionAst] -and $element.Splatted) {
+                $uses.Add("line $($command.Extent.StartLineNumber): $commandName with splatted arguments")
+                continue
+            }
+            if ($element -isnot [System.Management.Automation.Language.CommandParameterAst] -or
+                [string]::IsNullOrEmpty($element.ParameterName) -or
+                -not 'Scope'.StartsWith($element.ParameterName, [StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+            $argument = if ($null -ne $element.Argument) { $element.Argument } elseif ($index + 1 -lt $elements.Count) { $elements[$index + 1] } else { $null }
+            $scope = if ($argument -is [System.Management.Automation.Language.ConstantExpressionAst]) {
+                [string]$argument.Value
+            } elseif ($argument -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $argument.NestedExpressions.Count -eq 0) {
+                $argument.Value
+            } else {
+                $null
+            }
+            if ($null -eq $scope -or $scope -eq 'Script') {
+                $uses.Add("line $($command.Extent.StartLineNumber): $commandName -Scope $(if ($null -eq $argument) { '(none)' } else { $argument.Extent.Text })")
+            }
+        }
+    }
+    return $uses.ToArray()
 }
-if ($windowsPackagerText -match $scriptScopeStatePattern) {
-    throw 'package-windows.ps1 must keep its state in the scope it runs in, never in the script scope.'
+$scriptScopeForms = @(
+    '$script:x = 1',
+    '${script:x} = 1',
+    'function f { $Script:X }',
+    ('Set-Variable -Name x -Value 1 `' + "`n" + '    -Scope Script'),
+    "New-Variable x 1 -Scope:'Script'",
+    'sv x 1 -Sc script',
+    'Set-Variable -Name x -Value 1 -Scope "Script"',
+    'Set-Variable -Name x -Value 1 -Scope $where',
+    'Set-Variable @variableArguments'
+)
+foreach ($form in $scriptScopeForms) {
+    if (@(Get-ScriptScopeStateUses -Ast (Get-ContractPowerShellAst -Content $form -Context 'script-scope control')).Count -ne 1) {
+        throw "The script-scope ban misses: $form"
+    }
+}
+$scriptScopeClean = '# $script: in a comment' + "`n" + '$x = 1' + "`n" + 'Set-Variable -Name x -Value 1 `' + "`n" + '    -Scope Local'
+if (@(Get-ScriptScopeStateUses -Ast (Get-ContractPowerShellAst -Content $scriptScopeClean -Context 'script-scope control')).Count -ne 0) {
+    throw 'The script-scope ban flags a comment or a local Set-Variable.'
+}
+$packagerScriptScopeUses = @(Get-ScriptScopeStateUses -Ast (Get-ContractPowerShellAst -Content $windowsPackagerText -Context $windowsPackager))
+if ($packagerScriptScopeUses.Count -ne 0) {
+    throw "package-windows.ps1 must keep its state in the scope it runs in, never in the script scope: $($packagerScriptScopeUses -join '; ')"
 }
 foreach ($workflowPath in @($releaseWorkflow, (Join-Path $repoRoot '.github\workflows\release-readiness.yml'))) {
     if ((Get-Content -LiteralPath $workflowPath -Raw) -match 'secrets\.(?:ARTIFACT_SIGNING|AZURE)_') {
@@ -1333,89 +1393,92 @@ catch {
         }
     }
 
-    # (9) A caller's $WhatIfPreference = $true reaches the scripts when it
-    # runs them in-process with &, and must not make the PFX settings'
-    # removal or the temporary PFX's deletion a simulation: zig build, from
-    # the wrapper and from the packager, sees no PFX setting, and the PFX
-    # the packager wrote is gone after it throws. The scripts' own "What if:"
-    # lines show the preference took effect.
-    $whatIfDriver = Join-Path $signingEnvProbeRoot 'whatif-session.ps1'
+    # (9) Packaging does not support WhatIf. Both scripts refuse it before
+    # any side effect: an inherited $WhatIfPreference (in-process with &)
+    # with their own error, an explicit -WhatIf as a binding error. Nothing
+    # changes: the existing build manifest stays, the Zig caches are not
+    # created, no environment variable changes, no file lands in TEMP and no
+    # child starts (zig.cmd would log).
+    $whatIfDriver = Join-Path $signingEnvProbeRoot 'whatif-refusal.ps1'
     [IO.File]::WriteAllText($whatIfDriver, @'
-param([string] $Run, [string] $Wrapper, [string] $Packager)
-$WhatIfPreference = $true
+param([string] $Script, [string] $Mode)
+$names = @('WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_FEDERATED_TOKEN_FILE', 'ZIG_LOCAL_CACHE_DIR', 'ZIG_GLOBAL_CACHE_DIR')
+$before = @{}
+foreach ($name in $names) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
+$arguments = @{ Version = '9.8.7'; Architecture = 'x64' }
 try {
-    switch ($Run) {
-        'wrapper' { & $Wrapper -Version 9.8.7 -Architecture x64 -Optimize ReleaseFast }
-        'packager' { & $Packager -Version 9.8.7 -Architecture x64 }
-        'temporary-pfx' { & $Packager -Version 9.8.7 -Architecture x64 -SkipBuild }
+    if ($Mode -eq 'explicit') {
+        & $Script @arguments -WhatIf
+    } else {
+        $WhatIfPreference = $true
+        & $Script @arguments
     }
     $kind = 'none'
 }
 catch {
-    $message = $_.Exception.Message
-    $kind = if ($message -match 'Zig build failed with exit code 1') { 'zig' } elseif ($message -match 'Exception calling "\.ctor"') { 'pfx-load' } else { 'other ' + $_.Exception.GetType().Name }
+    $kind = if ($_.Exception.Message.StartsWith('Packaging does not support WhatIf;', [StringComparison]::Ordinal)) { 'refused' } elseif ($_.Exception -is [System.Management.Automation.ParameterBindingException] -and $_.Exception.Message -match "'WhatIf'") { 'binding' } else { 'other ' + $_.Exception.GetType().Name }
 }
+$WhatIfPreference = $false
 "result threw=$kind"
+foreach ($name in $names) {
+    $now = [Environment]::GetEnvironmentVariable($name)
+    "result $name=$(if ($null -eq $now -and $null -eq $before[$name]) { 'absent' } elseif ($null -eq $now) { 'lost' } elseif ($now -ceq $before[$name]) { 'same' } else { 'changed' })"
+}
 '@)
-    $whatIfZigLines = @($signingEnvSettingNames | ForEach-Object { "zig $_=absent" }) +
-        'zig NOCTTY_SIGNING_PROBE_CANARY=present'
-    $whatIfCases = [ordered]@{
-        wrapper = @{
-            Environment = @{
-                WINDOWS_CODESIGN_PFX_PATH = 'probe-value-not-a-secret'
-                WINDOWS_CODESIGN_PFX_BASE64 = 'probe-value-not-a-secret'
-                WINDOWS_CODESIGN_PFX_PASSWORD = 'probe-value-not-a-secret'
-                FAKE_ZIG_EXIT = '0'
-            }
-            threw = 'none'
-            log = (@($whatIfZigLines) + @($signingEnvSettingNames | ForEach-Object { "packager $_=present" })) -join "`n"
-        }
-        # Blank PATH and BASE64 keep signing off, so the run reaches zig build.
-        packager = @{
-            Environment = @{
+    $whatIfScripts = [ordered]@{
+        wrapper = Join-Path $signingEnvWrapperRepo 'scripts\build-package-windows.ps1'
+        packager = $signingEnvPackager
+    }
+    $whatIfEnvironmentNames = @('WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_FEDERATED_TOKEN_FILE', 'ZIG_LOCAL_CACHE_DIR', 'ZIG_GLOBAL_CACHE_DIR')
+    foreach ($whatIfScript in $whatIfScripts.GetEnumerator()) {
+        $whatIfManifest = Join-Path (Split-Path -Parent (Split-Path -Parent $whatIfScript.Value)) 'zig-out\bin\noctty-build-capabilities.json'
+        foreach ($mode in @('inherited', 'explicit')) {
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $whatIfManifest))
+            [IO.File]::WriteAllText($whatIfManifest, 'probe manifest')
+            $whatIfRoot = Join-Path $signingEnvProbeRoot ('whatif-' + [Guid]::NewGuid().ToString('N'))
+            $whatIfTemp = Join-Path $whatIfRoot 'temp'
+            [void][IO.Directory]::CreateDirectory($whatIfTemp)
+            $whatIfLog = Join-Path $whatIfRoot 'children.log'
+            # Blank PATH and BASE64 keep signing off, so a packager that went
+            # on would reach zig build.
+            $result = Invoke-SigningEnvironmentProbe -Arguments @(
+                '-File', $whatIfDriver, '-Script', $whatIfScript.Value, '-Mode', $mode
+            ) -Environment @{
+                TEMP = $whatIfTemp
+                TMP = $whatIfTemp
+                PATH = $signingEnvBin + [IO.Path]::PathSeparator + $env:PATH
+                FAKE_CHILD_LOG = $whatIfLog
+                FAKE_ZIG_EXIT = '1'
+                NOCTTY_SIGNING_PROBE_CANARY = 'set'
+                ZIG_LOCAL_CACHE_DIR = Join-Path $whatIfRoot 'zig-local'
+                ZIG_GLOBAL_CACHE_DIR = Join-Path $whatIfRoot 'zig-global'
                 WINDOWS_CODESIGN_PFX_PATH = ' '
                 WINDOWS_CODESIGN_PFX_BASE64 = ' '
                 WINDOWS_CODESIGN_PFX_PASSWORD = 'probe-password-not-a-secret'
-                FAKE_ZIG_EXIT = '1'
+                AZURE_TENANT_ID = '00000000-0000-0000-0000-000000000001'
+                AZURE_CLIENT_ID = '00000000-0000-0000-0000-000000000002'
+                AZURE_FEDERATED_TOKEN_FILE = Join-Path $whatIfRoot 'caller-token.jwt'
             }
-            threw = 'zig'
-            log = $whatIfZigLines -join "`n"
-        }
-        'temporary-pfx' = @{
-            Environment = @{
-                WINDOWS_CODESIGN_PFX_BASE64 = $probePfxBase64
-                WINDOWS_CODESIGN_PFX_PASSWORD = 'wrong-password-not-a-secret'
-                WINDOWS_CODESIGN_SIGNTOOL_PATH = $signingEnvSignTool
+            $reported = @{}
+            foreach ($line in @($result.Text -split "`n")) {
+                if ($line -match '^result (?<key>[A-Za-z0-9_]+)=(?<value>.*)$') { $reported[$Matches['key']] = $Matches['value'].Trim() }
             }
-            threw = 'pfx-load'
-            log = ''
-        }
-    }
-    foreach ($whatIfCase in $whatIfCases.GetEnumerator()) {
-        $whatIfTemp = Join-Path $signingEnvProbeRoot ('whatif-' + [Guid]::NewGuid().ToString('N'))
-        [void][IO.Directory]::CreateDirectory($whatIfTemp)
-        $whatIfLog = Join-Path $whatIfTemp 'children.log'
-        $result = Invoke-SigningEnvironmentProbe -Arguments @(
-            '-File', $whatIfDriver, '-Run', $whatIfCase.Key,
-            '-Wrapper', (Join-Path $signingEnvWrapperRepo 'scripts\build-package-windows.ps1'),
-            '-Packager', $signingEnvPackager
-        ) -Environment (@{
-            TEMP = $whatIfTemp
-            TMP = $whatIfTemp
-            PATH = $signingEnvBin + [IO.Path]::PathSeparator + $env:PATH
-            FAKE_CHILD_LOG = $whatIfLog
-            NOCTTY_SIGNING_PROBE_CANARY = 'set'
-        } + $signingEnvZigCaches + $whatIfCase.Value.Environment)
-        $threw = if ($result.Text -match '(?m)^result threw=(?<kind>.*)$') { $Matches['kind'].Trim() } else { 'unreported' }
-        $leftPfx = @(Get-ChildItem -LiteralPath $whatIfTemp -Filter 'noctty-signing-*.pfx' -File -Force).Count
-        $wrong = @(
-            if ($result.Text -notmatch 'What if:') { 'no What if: line' }
-            if ($threw -cne $whatIfCase.Value.threw) { "threw=$threw" }
-            if ((Get-SigningProbeLog -Path $whatIfLog) -cne $whatIfCase.Value.log) { "children saw: $((Get-SigningProbeLog -Path $whatIfLog) -replace "`n", '; ')" }
-            if ($leftPfx -ne 0) { "temporary PFX files left=$leftPfx" }
-        )
-        if ($wrong.Count -ne 0) {
-            throw "Under `$WhatIfPreference = `$true the $($whatIfCase.Key) run misbehaved: $($wrong -join ', ')"
+            $expectedThrow = if ($mode -eq 'inherited') { 'refused' } else { 'binding' }
+            $wrong = @(
+                if ($reported['threw'] -cne $expectedThrow) { "threw=$($reported['threw'])" }
+                foreach ($name in $whatIfEnvironmentNames) {
+                    if ($reported[$name] -cne 'same') { "$name=$($reported[$name])" }
+                }
+                if (-not (Test-Path -LiteralPath $whatIfManifest -PathType Leaf) -or [IO.File]::ReadAllText($whatIfManifest) -cne 'probe manifest') { 'build manifest changed' }
+                foreach ($cache in @('zig-local', 'zig-global')) {
+                    if (Test-Path -LiteralPath (Join-Path $whatIfRoot $cache)) { "$cache created" }
+                }
+                if (@(Get-ChildItem -LiteralPath $whatIfTemp -Force).Count -ne 0) { 'TEMP written' }
+                if ((Get-SigningProbeLog -Path $whatIfLog) -cne '') { 'a child started' }
+            )
+            if ($wrong.Count -ne 0) {
+                throw "$($whatIfScript.Key) did not refuse an $mode WhatIf before any side effect: $($wrong -join ', ')"
+            }
         }
     }
 

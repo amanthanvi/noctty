@@ -21,6 +21,15 @@ param(
     [switch]$RequireSymbols
 )
 
+# Packaging does not support WhatIf: under it New-Item, Copy-Item and
+# Set-Content only simulate while other steps are real, which would leave a
+# partial build behind. An explicit -WhatIf is already a binding error (no
+# SupportsShouldProcess); this refuses an inherited $WhatIfPreference before
+# any side effect.
+if ($WhatIfPreference) {
+    throw 'Packaging does not support WhatIf; run it without -WhatIf and with $WhatIfPreference off.'
+}
+
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "common.ps1")
 . (Join-Path $PSScriptRoot "windows-architecture.ps1")
@@ -50,9 +59,9 @@ $runtimeFiles = @(
 # inherit them. The caller's values come back for the packager, which takes
 # them out again around its own children, and again in the finally, so an
 # in-process caller keeps them whatever happens. On Windows PowerShell 5.1 an
-# explicitly empty setting reads as $null here, and .NET Framework cannot set
-# an empty variable, so it comes back absent; PowerShell 7 gives it back
-# empty. Either way an empty setting counts as unset.
+# explicitly empty setting comes back absent: .NET Framework cannot set an
+# empty variable. PowerShell 7 gives it back empty. Either way an empty
+# setting counts as unset.
 $signingPfxSettingNames = @("WINDOWS_CODESIGN_PFX_PATH", "WINDOWS_CODESIGN_PFX_BASE64", "WINDOWS_CODESIGN_PFX_PASSWORD")
 $callerSigningPfxSettings = @{}
 foreach ($name in $signingPfxSettingNames) {
@@ -73,9 +82,9 @@ function Restore-CallerSigningPfxSettings {
 
 Push-Location $repoRoot
 try {
-    # -WhatIf:$false and -Confirm:$false: under a caller's $WhatIfPreference
-    # the removal would only be simulated, and zig build would inherit the
-    # setting.
+    # -WhatIf:$false and -Confirm:$false: no caller preference may make the
+    # removal conditional, and zig build does not start while a setting
+    # remains.
     foreach ($name in $signingPfxSettingNames) {
         Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore -WhatIf:$false -Confirm:$false
         if (Test-Path -LiteralPath "Env:$name") {
@@ -99,7 +108,7 @@ try {
     }
 
     Write-Host "Build phase: $($archInfo.Name) ($($archInfo.ZigTarget))"
-    Remove-Item -LiteralPath $buildCapabilitiesPath -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
+    Remove-Item -LiteralPath $buildCapabilitiesPath -Force -ErrorAction SilentlyContinue
     & zig @buildArgs
     if ($LASTEXITCODE -ne 0) {
         throw "zig build failed for $($archInfo.Name) with exit code $LASTEXITCODE."
