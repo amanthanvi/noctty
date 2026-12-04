@@ -406,6 +406,7 @@
         "test/windows/test_dll_init.c",
         "test/windows/release-promote.ps1",
         "test/windows/release-fixture-cleanup.ps1",
+        "test/windows/flagship/contracts/Contracts.81-ReleaseSigning.ps1",
         "test/windows/flagship/contracts/Contracts.90-Workflows.ps1",
         "test/windows/flagship/contracts/Contracts.93-ConPty.ps1",
         ".github/**"
