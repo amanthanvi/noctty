@@ -22,7 +22,15 @@ param(
     [switch]$RequireSymbols
 )
 
+# First, so the refusal below stops the run whatever the caller's
+# $ErrorActionPreference: under SilentlyContinue or Ignore a throw outside a
+# try would be passed over.
 $ErrorActionPreference = "Stop"
+# Packaging does not support WhatIf; Assert-PackagingWithoutWhatIf refuses it
+# before any side effect. windows-build-capabilities.ps1 and the common.ps1 it
+# dot-sources only define functions.
+. (Join-Path $PSScriptRoot "windows-build-capabilities.ps1")
+Assert-PackagingWithoutWhatIf
 if ($SkipInstaller -and ($RequireInstaller -or $RequirePinnedInnoSetup)) {
     throw "-SkipInstaller cannot be combined with an installer requirement."
 }
@@ -32,7 +40,6 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot "windows-package-notices.ps1")
 . (Join-Path $PSScriptRoot "symbols-verification.ps1")
 . (Join-Path $PSScriptRoot "signing-trust.ps1")
-. (Join-Path $PSScriptRoot "windows-build-capabilities.ps1")
 . (Join-Path $PSScriptRoot "conpty-redist.ps1")
 . (Join-Path $PSScriptRoot "ghostty-vt-stub.ps1")
 
@@ -106,6 +113,25 @@ $signingPfxPassword = if ($env:WINDOWS_CODESIGN_PFX_PASSWORD) {
 } else {
     $null
 }
+# The PFX settings are for signtool alone, which Invoke-SignFile hands them on
+# its command line. The main try below takes them out of this process's
+# environment before its first child (zig build, noctty.com +version, ISCC),
+# and its finally puts the caller's values back, absent ones as absent, so an
+# in-process caller keeps them. In between nothing may read them from the
+# environment: Get-SigningConfig tells Get-ArtifactSigningConfiguration which
+# were set, so a PFX next to Artifact Signing is refused as before. On
+# Windows PowerShell 5.1 and PowerShell 7.0 to 7.4 an explicitly empty
+# setting comes back absent: their .NET cannot set an empty variable.
+# PowerShell 7.5 and later give it back empty. Either way an empty setting
+# counts as unset.
+$signingPfxSettingNames = @("WINDOWS_CODESIGN_PFX_PATH", "WINDOWS_CODESIGN_PFX_BASE64", "WINDOWS_CODESIGN_PFX_PASSWORD")
+$callerSigningPfxSettings = @{}
+foreach ($name in $signingPfxSettingNames) {
+    $callerSigningPfxSettings[$name] = [Environment]::GetEnvironmentVariable($name)
+}
+$signingPfxSettingsSet = @($signingPfxSettingNames | Where-Object {
+    -not [string]::IsNullOrWhiteSpace($callerSigningPfxSettings[$_])
+})
 $signingTimestampUrl = if ($env:WINDOWS_CODESIGN_TIMESTAMP_URL) {
     $env:WINDOWS_CODESIGN_TIMESTAMP_URL
 } else {
@@ -228,7 +254,10 @@ function ConvertTo-Boolean {
 }
 
 function New-TemporaryPfxFile {
-    param([string]$Base64Value)
+    param(
+        [string]$Base64Value,
+        [Parameter(Mandatory)] [hashtable]$Resources
+    )
 
     try {
         $bytes = [Convert]::FromBase64String($Base64Value)
@@ -238,6 +267,10 @@ function New-TemporaryPfxFile {
     }
 
     $path = Join-Path ([System.IO.Path]::GetTempPath()) ("noctty-signing-" + [System.Guid]::NewGuid().ToString("N") + ".pfx")
+    # Recorded before the write, so the outermost finally deletes the file
+    # whatever Get-SigningConfig throws after this (a wrong password, a bad
+    # WINDOWS_CODESIGN_TRUST_SELF_SIGNED, a self-signed mismatch).
+    $Resources['TemporaryPfxPath'] = $path
     [System.IO.File]::WriteAllBytes($path, $bytes)
     return $path
 }
@@ -262,12 +295,15 @@ function Remove-ArtifactSigningTemporaryRoot {
         throw "Refusing to remove an unexpected Artifact Signing temporary path: $resolved"
     }
     if (Test-Path -LiteralPath $resolved) {
-        Remove-Item -LiteralPath $resolved -Recurse -Force
+        Remove-Item -LiteralPath $resolved -Recurse -Force -WhatIf:$false -Confirm:$false -ErrorAction Stop
     }
 }
 
 function Get-ArtifactSigningConfig {
-    param([pscustomobject]$Configuration)
+    param(
+        [pscustomobject]$Configuration,
+        [Parameter(Mandatory)] [hashtable]$Resources
+    )
 
     $signToolPath = Find-SignTool -PreferredPath $preferredSignToolPath
     if (-not $signToolPath) {
@@ -281,53 +317,51 @@ function Get-ArtifactSigningConfig {
     }
 
     $temporaryRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("noctty-artifact-signing-" + [System.Guid]::NewGuid().ToString("N"))
+    # Recorded before it exists, so the outermost finally deletes it whatever
+    # stops the run after this, and is the only place that does: a cleanup
+    # here could fail and replace the error that stopped the setup.
+    $Resources['TemporaryRoot'] = $temporaryRoot
     New-Item -ItemType Directory -Path $temporaryRoot -Force | Out-Null
-    try {
-        $packagePath = Join-Path $temporaryRoot "client.nupkg"
-        $clientRoot = Join-Path $temporaryRoot "client"
-        Invoke-WebRequest `
-            -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$artifactSigningClientVersion/microsoft.artifactsigning.client.$artifactSigningClientVersion.nupkg" `
-            -OutFile $packagePath `
-            -UseBasicParsing
-        $packageSha512 = [Convert]::ToBase64String(
-            [System.Security.Cryptography.SHA512]::HashData([System.IO.File]::ReadAllBytes($packagePath))
-        )
-        if ($packageSha512 -cne $artifactSigningClientSha512) {
-            throw "Microsoft.ArtifactSigning.Client $artifactSigningClientVersion does not match its pinned SHA-512 (got $packageSha512)."
-        }
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $clientRoot)
-        $dlibPath = Join-Path $clientRoot "bin\x64\Azure.CodeSigning.Dlib.dll"
-        if (-not (Test-Path -LiteralPath $dlibPath -PathType Leaf)) {
-            throw "Microsoft.ArtifactSigning.Client $artifactSigningClientVersion has no x64 dlib at $dlibPath."
-        }
+    $packagePath = Join-Path $temporaryRoot "client.nupkg"
+    $clientRoot = Join-Path $temporaryRoot "client"
+    Invoke-WebRequest `
+        -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$artifactSigningClientVersion/microsoft.artifactsigning.client.$artifactSigningClientVersion.nupkg" `
+        -OutFile $packagePath `
+        -UseBasicParsing
+    $packageSha512 = [Convert]::ToBase64String(
+        [System.Security.Cryptography.SHA512]::HashData([System.IO.File]::ReadAllBytes($packagePath))
+    )
+    if ($packageSha512 -cne $artifactSigningClientSha512) {
+        throw "Microsoft.ArtifactSigning.Client $artifactSigningClientVersion does not match its pinned SHA-512 (got $packageSha512)."
+    }
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $clientRoot)
+    $dlibPath = Join-Path $clientRoot "bin\x64\Azure.CodeSigning.Dlib.dll"
+    if (-not (Test-Path -LiteralPath $dlibPath -PathType Leaf)) {
+        throw "Microsoft.ArtifactSigning.Client $artifactSigningClientVersion has no x64 dlib at $dlibPath."
+    }
 
-        # Only the workload-identity credential may answer: it reads the
-        # GitHub OIDC token Invoke-SignFile writes, and nothing else on the
-        # runner (an Azure CLI login, a managed identity) can stand in for the
-        # release job.
-        $metadataPath = Join-Path $temporaryRoot "metadata.json"
-        [ordered]@{
-            Endpoint = $Configuration.Endpoint
-            CodeSigningAccountName = $Configuration.AccountName
-            CertificateProfileName = $Configuration.CertificateProfileName
-            CorrelationId = "noctty-$Version-windows-$Architecture"
-            ExcludeCredentials = @(
-                "EnvironmentCredential",
-                "ManagedIdentityCredential",
-                "SharedTokenCacheCredential",
-                "VisualStudioCredential",
-                "VisualStudioCodeCredential",
-                "AzureCliCredential",
-                "AzurePowerShellCredential",
-                "AzureDeveloperCliCredential",
-                "InteractiveBrowserCredential"
-            )
-        } | ConvertTo-Json | Set-Content -LiteralPath $metadataPath -Encoding utf8
-    }
-    catch {
-        Remove-ArtifactSigningTemporaryRoot -Path $temporaryRoot
-        throw
-    }
+    # Only the workload-identity credential may answer: it reads the
+    # GitHub OIDC token Invoke-SignFile writes, and nothing else on the
+    # runner (an Azure CLI login, a managed identity) can stand in for the
+    # release job.
+    $metadataPath = Join-Path $temporaryRoot "metadata.json"
+    [ordered]@{
+        Endpoint = $Configuration.Endpoint
+        CodeSigningAccountName = $Configuration.AccountName
+        CertificateProfileName = $Configuration.CertificateProfileName
+        CorrelationId = "noctty-$Version-windows-$Architecture"
+        ExcludeCredentials = @(
+            "EnvironmentCredential",
+            "ManagedIdentityCredential",
+            "SharedTokenCacheCredential",
+            "VisualStudioCredential",
+            "VisualStudioCodeCredential",
+            "AzureCliCredential",
+            "AzurePowerShellCredential",
+            "AzureDeveloperCliCredential",
+            "InteractiveBrowserCredential"
+        )
+    } | ConvertTo-Json | Set-Content -LiteralPath $metadataPath -Encoding utf8
 
     return @{
         SignToolPath = $signToolPath
@@ -341,15 +375,16 @@ function Get-ArtifactSigningConfig {
         TimestampUrl = $signingTimestampUrl
         Description = $signingDescription
         Url = $signingUrl
-        TemporaryRoot = $temporaryRoot
         Label = "Azure Artifact Signing ($($Configuration.AccountName)/$($Configuration.CertificateProfileName))"
     }
 }
 
 function Get-SigningConfig {
-    $artifactSigning = Get-ArtifactSigningConfiguration
+    param([Parameter(Mandatory)] [hashtable]$Resources)
+
+    $artifactSigning = Get-ArtifactSigningConfiguration -RemovedSettings $signingPfxSettingsSet
     if ($artifactSigning) {
-        return Get-ArtifactSigningConfig -Configuration $artifactSigning
+        return Get-ArtifactSigningConfig -Configuration $artifactSigning -Resources $Resources
     }
 
     $hasPath = -not [string]::IsNullOrWhiteSpace($signingPfxPath)
@@ -377,7 +412,7 @@ function Get-SigningConfig {
     }
 
     $resolvedPfxPath = if ($hasBase64) {
-        New-TemporaryPfxFile -Base64Value $signingPfxBase64
+        New-TemporaryPfxFile -Base64Value $signingPfxBase64 -Resources $Resources
     } else {
         [System.IO.Path]::GetFullPath($signingPfxPath)
     }
@@ -392,6 +427,10 @@ function Get-SigningConfig {
         $signingPfxPassword,
         [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
     )
+    # Recorded at once, so the outermost finally disposes it, and with it the
+    # temporary key container a load without PersistKeySet creates, whatever
+    # stops the run after this.
+    $Resources['Certificate'] = $signingCert
     $isSelfSigned = $signingCert.Subject -eq $signingCert.Issuer
 
     if ($trustSelfSigned -and -not $isSelfSigned) {
@@ -405,7 +444,6 @@ function Get-SigningConfig {
         TimestampUrl = if ($trustSelfSigned) { $null } else { $signingTimestampUrl }
         Description = $signingDescription
         Url = $signingUrl
-        TemporaryPfxPath = if ($hasBase64) { $resolvedPfxPath } else { $null }
         Certificate = $signingCert
         CertificateThumbprint = $signingCert.Thumbprint
         IsSelfSigned = $isSelfSigned
@@ -469,7 +507,7 @@ function Invoke-SignFile {
             foreach ($name in $environmentNames) {
                 Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
             }
-            Remove-Item -LiteralPath $SigningConfig.FederatedTokenPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $SigningConfig.FederatedTokenPath -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
         }
     }
 
@@ -570,16 +608,30 @@ function Write-PortablePayloadManifest {
 }
 
 $signingConfig = $null
-$temporarySigningPfxPath = $null
-$temporarySigningRoot = $null
+# What signing acquires and the outermost finally releases. Get-SigningConfig
+# and the functions it calls fill it as each resource is acquired. It belongs
+# to this invocation however the script is run: dot-sourced from a function,
+# $script: would name the caller's script scope instead.
+$signingResources = @{
+    Certificate = $null
+    TemporaryPfxPath = $null
+    TemporaryRoot = $null
+}
+$packagingCompleted = $false
 
 try {
+    # -WhatIf:$false and -Confirm:$false: no caller preference may make the
+    # removal conditional, and no child starts while a setting remains.
+    foreach ($name in $signingPfxSettingNames) {
+        Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore -WhatIf:$false -Confirm:$false
+        if (Test-Path -LiteralPath "Env:$name") {
+            throw "$name is still in the environment; refusing to start a child process with it."
+        }
+    }
     Write-Host "Signing config: loading"
-    $signingConfig = Get-SigningConfig
+    $signingConfig = Get-SigningConfig -Resources $signingResources
     Write-Host "Signing config: loaded"
     if ($signingConfig) {
-        $temporarySigningPfxPath = $signingConfig.TemporaryPfxPath
-        $temporarySigningRoot = $signingConfig.TemporaryRoot
         Write-Host "Code signing : enabled$(if ($signingConfig.Label) { " via $($signingConfig.Label)" })"
         if ($signingConfig.TrustSelfSigned) {
             Write-Host "Signing trust: validating self-signed signatures by expected signer thumbprint"
@@ -913,12 +965,54 @@ try {
         Write-Host "Symbols      : $symbolsPath"
     }
     Write-Host "Checksums    : $checksumsPath"
+    $packagingCompleted = $true
 }
 finally {
-    if ($temporarySigningPfxPath -and (Test-Path -LiteralPath $temporarySigningPfxPath)) {
-        Remove-Item -LiteralPath $temporarySigningPfxPath -Force
+    # After the last child process. Each step runs whatever another one does,
+    # and reads only the resource record created above, by index, never a
+    # key a signing config may lack (Set-StrictMode can be inherited). A
+    # cleanup failure fails a run that otherwise succeeded, and is only
+    # reported when something else already failed, so it never hides that
+    # error. Its deletions of what the run owns pass -WhatIf:$false and
+    # -Confirm:$false, so no caller preference can leave the PFX or the
+    # Artifact Signing root on disk.
+    $cleanupErrors = [System.Collections.Generic.List[System.Management.Automation.ErrorRecord]]::new()
+    try {
+        # An absent setting is removed, never set from $null, which leaves it
+        # defined and empty (GUI-HIDDEN-ROLE-ENV-01).
+        foreach ($name in $signingPfxSettingNames) {
+            if ($null -eq $callerSigningPfxSettings[$name]) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore -WhatIf:$false -Confirm:$false
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $callerSigningPfxSettings[$name])
+            }
+        }
     }
-    if ($temporarySigningRoot) {
-        Remove-ArtifactSigningTemporaryRoot -Path $temporarySigningRoot
+    catch { $cleanupErrors.Add($_) }
+    try {
+        if ($null -ne $signingResources['Certificate']) {
+            $signingResources['Certificate'].Dispose()
+        }
+    }
+    catch { $cleanupErrors.Add($_) }
+    try {
+        if ($signingResources['TemporaryPfxPath'] -and (Test-Path -LiteralPath $signingResources['TemporaryPfxPath'])) {
+            Remove-Item -LiteralPath $signingResources['TemporaryPfxPath'] -Force -WhatIf:$false -Confirm:$false -ErrorAction Stop
+        }
+    }
+    catch { $cleanupErrors.Add($_) }
+    try {
+        if ($signingResources['TemporaryRoot']) {
+            Remove-ArtifactSigningTemporaryRoot -Path $signingResources['TemporaryRoot']
+        }
+    }
+    catch { $cleanupErrors.Add($_) }
+    foreach ($cleanupError in $cleanupErrors) {
+        # Continue whatever the caller's $WarningPreference: under 'Stop' a
+        # warning would throw here and replace the packaging error.
+        Write-Warning "Packaging cleanup failed: $($cleanupError.Exception.Message)" -WarningAction Continue
+    }
+    if ($packagingCompleted -and $cleanupErrors.Count -ne 0) {
+        throw $cleanupErrors[0]
     }
 }

@@ -550,6 +550,21 @@ remove it. Retitling a PR or omitting the version is covered as long as either
 field retains the identifier. No all-open-PR enumeration is used: that caused
 measured 502s on winget-pkgs.
 
+Either of two checks makes the submitter report `already-present` and skip the
+official submission, and neither looks at who made the change:
+
+- The default branch: the version's folder exists there and holds
+  `AmanThanvi.noctty.yaml`. A merged PR counts only while its folder is still
+  there, so a reverted one no longer counts. A folder without that file stops
+  the run with `WinGetQueryFailed` instead.
+- The open PRs the search finds: a candidate counts when, as it is read, it
+  is open or merged and any of its changed files under the version's folder
+  has a status other than `removed`. A PR that only modifies a file there
+  counts too.
+
+When WinGet reports `already-present`, find the folder or PR behind it and
+check its installer URLs and SHA-256 values against the release by hand.
+
 - Secret: `WINGETCREATE_TOKEN`
 - Repo variable: `WINGET_PACKAGE_IDENTIFIER`
 - Current automation path: `wingetcreate update ... --submit`

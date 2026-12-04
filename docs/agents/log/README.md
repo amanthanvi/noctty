@@ -488,7 +488,18 @@ Each item names an area file and the paths and symbols its entries cover.
   `scripts/dev-windows.cmd` keeps when set and otherwise sets to
   `%LOCALAPPDATA%\zig`), the Windows target floor (`src/build/Config.zig`,
   `-Dtarget` `win10`/`win10_rs5`, and the std APIs it gates), packaging
-  (`scripts/package-windows.ps1`, `dist/windows/noctty.iss`, what Setup's
+  (`scripts/package-windows.ps1` and its wrapper
+  `scripts/build-package-windows.ps1`, and the PFX settings' time out of their
+  environment: `$callerSigningPfxSettings`, `$signingPfxSettingsSet`,
+  `Restore-CallerSigningPfxSettings`, and `-RemovedSettings` of
+  `Get-ArtifactSigningConfiguration` in `scripts/signing-trust.ps1`; the
+  packager's outermost finally and its resource record, `$signingResources`
+  (`-Resources` of `Get-SigningConfig`, `New-TemporaryPfxFile` and
+  `Get-ArtifactSigningConfig`), `$cleanupErrors` and `$packagingCompleted`;
+  their WhatIf refusal, `Assert-PackagingWithoutWhatIf` in
+  `scripts/windows-build-capabilities.ps1`; their contract and probes,
+  `Contracts.81-ReleaseSigning.ps1` and its `Set-ProbeEnvironmentVariable`;
+  `dist/windows/noctty.iss`, what Setup's
   `CloseApplications` closes, and what it installs and deletes; the
   placeholder staging contract and its controls,
   `Get-PlaceholderStagingProblems` and `Assert-PlaceholderControlFails` in

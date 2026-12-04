@@ -441,6 +441,14 @@ $script:ArtifactSigningVariableNames = @(
 )
 
 function Get-ArtifactSigningConfiguration {
+    param(
+        # Signing settings the caller has already taken out of its own
+        # environment, each of which still counts as set below:
+        # package-windows.ps1 removes the PFX settings before it starts any
+        # child process.
+        [string[]] $RemovedSettings = @()
+    )
+
     $values = [ordered]@{}
     foreach ($name in $script:ArtifactSigningVariableNames) {
         $value = [Environment]::GetEnvironmentVariable($name)
@@ -457,7 +465,8 @@ function Get-ArtifactSigningConfiguration {
         throw "Azure Artifact Signing is partly configured; also set: $($missing -join ', ')."
     }
     foreach ($name in @('WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_PASSWORD', 'WINDOWS_CODESIGN_TRUST_SELF_SIGNED')) {
-        if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+        if ($RemovedSettings -ccontains $name -or
+            -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
             throw "Azure Artifact Signing is configured, so $name must be removed from the release environment."
         }
     }
