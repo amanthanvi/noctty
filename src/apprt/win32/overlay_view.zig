@@ -393,7 +393,11 @@ fn feedbackLine(arena: Allocator, facts: Facts, hint: []const u8) Allocator.Erro
 /// size whatever banner is up: a banner can carry text a program chose (a
 /// notification from any pane in the window), and it must not stand in for
 /// the line that names who asks and for how much. Such a banner waits for
-/// the prompt to close (`hideOverlay` keeps it).
+/// the prompt to close (`hideOverlay` keeps it). `Host.overlayFacts` never
+/// reaches that branch now: it passes no banner while a program's prompt
+/// is open or a message is kept (`Host.overlayBannerText`). The branch
+/// stays as a second guard for any other `Facts` a program's prompt is
+/// composed from.
 fn confirmBody(arena: Allocator, facts: Facts) Allocator.Error![]const u8 {
     const program_request = if (facts.confirm) |confirm| confirm.program_request else false;
     if (facts.banner) |banner| {

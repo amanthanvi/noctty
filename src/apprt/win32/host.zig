@@ -929,11 +929,12 @@ pub const Host = struct {
     /// A new update notice to announce once the banner is on screen.
     banner_announce_pending: bool = false,
     /// The message (`banner_text`) was raised behind a program's prompt,
-    /// which does not show it, and has not been painted since. It stays
-    /// whatever overlays open or close (`setOverlayDefaultBanner`,
-    /// `hideOverlay` leave it), until its first paint announces it
-    /// (`bannerPainted`) or `setBanner` replaces or clears it, a dismissal
-    /// included. This flag alone owes that announcement:
+    /// which does not show it, and has not been painted since. No overlay's
+    /// line shows it (`overlayBannerText`), and an overlay's own clears
+    /// leave it (`clearOverlayBanner`: an overlay's open and close, a
+    /// palette keystroke, `submitOverlay`), until its first paint announces
+    /// it (`bannerPainted`) or a direct `setBanner` replaces or clears it,
+    /// a dismissal included. This flag alone owes that announcement:
     /// `banner_announce_pending` is the update notice's.
     banner_kept_from_prompt: bool = false,
     /// Test-only: announcements of a kept message (`announceKeptBanner`).
@@ -6408,10 +6409,13 @@ pub const Host = struct {
         // to put a banner raised mid-prompt on screen. Push it into the
         // control now instead of waiting for whatever runs `refreshChrome`
         // next, and announce it there: the host banner's own provider is
-        // on an HWND that stays hidden for the whole overlay. A kept message
-        // (raised behind a program's prompt) is in no overlay's line, so
-        // there is nothing to push or announce; the banner shows it later.
-        if (self.overlay_mode == .confirm and !self.banner_kept_from_prompt) {
+        // on an HWND that stays hidden for the whole overlay. A program's
+        // prompt shows no message in its line (`overlayBannerText`): one
+        // raised or cleared behind it changes nothing there, so there is
+        // nothing to push or announce, and a raised one is kept for the
+        // banner. On a user's prompt this call has already cleared the
+        // kept flag.
+        if (self.overlay_mode == .confirm and !self.programConfirmOpen()) {
             _ = chromeSyncOrLog("confirm body banner sync failed", self.syncOverlayHint());
             if (self.confirmBodyTextPlaced()) {
                 if (self.overlay_body_uia_provider) |provider| provider.raiseLiveRegionChanged();

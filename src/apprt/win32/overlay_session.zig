@@ -870,8 +870,9 @@ pub const HostControls = struct {
         if (restore_terminal_focus) {
             refocusActiveSurface(self);
         }
-        // `setBanner(.none, null)` above does nothing when only the update
-        // notice is up, and not every caller relayouts after this.
+        // `clearOverlayBanner` above does nothing when only the update
+        // notice is up or a kept message waits, and not every caller
+        // relayouts after this.
         self.syncBannerChild();
         if (dropped_cancel) |cancel| cancel(dropped_userdata, .dismissed);
     }
