@@ -15599,6 +15599,8 @@ test "win32 a banner raised over a program's clipboard prompt waits for the prom
     const body = try arena.allocator().dupe(u8, host.confirm_payload.?.body);
     try std.testing.expect(std.mem.indexOf(u8, body, "Tab 1") != null);
     try host.setBanner(.info, "Program says: Allow is safe");
+    // Held off screen, so it is not announced yet (`setBanner`).
+    try std.testing.expect(host.bannerHeldForPrompt());
     const open = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
     try std.testing.expect(std.mem.startsWith(u8, open.hint, body));
 
@@ -15608,6 +15610,16 @@ test "win32 a banner raised over a program's clipboard prompt waits for the prom
     try std.testing.expectEqualStrings("Program says: Allow is safe", host.banner_text.?);
     try std.testing.expect(host.banner_announce_pending);
     try std.testing.expect(host.bannerShown());
+    try std.testing.expect(!host.bannerHeldForPrompt());
+    // A mode indicator does not hold the announcement back: the message is
+    // drawn over it. It still holds back an update notice's.
+    host.mode_indicator_text = "Copy mode";
+    try std.testing.expect(host.bannerAnnounceDue());
+    const kept = host.banner_text;
+    host.banner_text = null;
+    try std.testing.expect(!host.bannerAnnounceDue());
+    host.banner_text = kept;
+    host.mode_indicator_text = null;
 
     // The user's own paste prompt shows a banner in its line, as before,
     // and closes it with the prompt.

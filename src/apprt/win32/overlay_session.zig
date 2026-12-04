@@ -812,7 +812,7 @@ pub const HostControls = struct {
         // (`overlay_view.confirmBody` keeps its own line), so that message
         // stays for the banner, which shows it once the prompt is down and
         // announces it there. Every other overlay showed it in its line.
-        const kept_banner = self.programConfirmOpen() and self.banner_text != null;
+        const kept_banner = self.bannerHeldForPrompt();
         self.revertPaletteThemePreview();
         self.overlay_mode = .none;
         self.overlay_text_surface = null;

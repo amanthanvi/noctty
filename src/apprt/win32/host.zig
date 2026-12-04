@@ -6377,7 +6377,11 @@ pub const Host = struct {
         self.banner_painted = false;
         self.stopBannerExpiry();
         self.placeBanner(true);
-        if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
+        // A message raised over a program's prompt is not on screen until
+        // the prompt closes, which announces it then (`hideOverlay`).
+        if (!self.bannerHeldForPrompt()) {
+            if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
+        }
         // While an overlay is open, banner text is rendered inside the
         // overlay feedback lane rather than the ordinary host banner lane.
         if (self.overlay_mode != .none) self.invalidateOverlayText();
@@ -6705,11 +6709,26 @@ pub const Host = struct {
             // would hold the next message's countdown.
             if (self.bannerButtonOf(self.hovered_button_hwnd) != null) self.setHoveredButton(null);
         }
-        if (shown and self.banner_announce_pending and self.mode_indicator_text == null) {
+        if (shown and self.bannerAnnounceDue()) {
             self.banner_announce_pending = false;
             if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
         }
         self.syncBannerExpiry();
+    }
+
+    /// Whether a shown banner owes screen readers its pending announcement.
+    /// A mode indicator covers only the update notice: a message
+    /// (`banner_text`) is drawn over it (`bannerDisplayText`), so a message
+    /// kept from a program's prompt is announced while a mode is on.
+    pub fn bannerAnnounceDue(self: *const Host) bool {
+        return self.banner_announce_pending and
+            (self.banner_text != null or self.mode_indicator_text == null);
+    }
+
+    /// Whether a message is being kept off screen behind a program's prompt,
+    /// which keeps its own body (`overlay_view.confirmBody`) until it closes.
+    pub fn bannerHeldForPrompt(self: *const Host) bool {
+        return self.banner_text != null and self.programConfirmOpen();
     }
 
     fn focusTerminalOrHost(self: *Host) void {

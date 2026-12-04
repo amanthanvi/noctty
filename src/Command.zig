@@ -1288,7 +1288,14 @@ test "cmd UTF-8 preamble never runs a chcp planted in the pane's folder" {
             std.debug.print("control={} stderr: {s}\n", .{ control, try stderr.readToEndAlloc(alloc, 4096) });
             return err;
         };
-        if (control) try td.dir.deleteFile("repo/planted.txt");
+        if (control) {
+            try td.dir.deleteFile("repo/planted.txt");
+        } else {
+            // And the real helper ran: cmd reports a path it cannot start on
+            // stderr (`>nul` takes only stdout).
+            try stderr.seekTo(0);
+            try testing.expectEqualStrings("", try stderr.readToEndAlloc(alloc, 4096));
+        }
     }
 }
 
