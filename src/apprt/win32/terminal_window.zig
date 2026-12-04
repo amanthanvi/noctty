@@ -1818,8 +1818,14 @@ pub const Surface = struct {
 
         // Only a user's paste takes copied files; a program's read is text.
         const include_files = state == .paste;
-        const contents = if (self.app.test_clipboard_source) |source|
-            try selectClipboardContents(self.app.core_app.alloc, include_files, source)
+        // A test build never opens the real clipboard, which the window
+        // station shares with the user: with no stand-in the read fails.
+        const contents = if (comptime builtin.is_test)
+            try selectClipboardContents(
+                self.app.core_app.alloc,
+                include_files,
+                self.app.test_clipboard_source orelse return error.TestClipboardUnavailable,
+            )
         else
             try self.readClipboard(include_files);
         return self.completeClipboardRead(state, contents);
