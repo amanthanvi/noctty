@@ -2189,7 +2189,7 @@ fn fetchHttps(
             redirect_count += 1;
             continue;
         }
-        try requireOkHttpStatus(context, current_url, response.status);
+        try requireOkHttpStatus(context, current_url, redirect_count, response.status);
 
         try response.streamBody(alloc, response_writer, max_response_bytes);
         return;
@@ -2326,15 +2326,13 @@ fn handleIsReparsePoint(handle: std.os.windows.HANDLE) !bool {
     };
 }
 
-fn requireOkHttpStatus(context: []const u8, url: []const u8, status: std.http.Status) !void {
+/// `context` says which request it was (`release metadata` for the feed,
+/// `download` for an asset) and `redirects` how many redirects led to `url`.
+fn requireOkHttpStatus(context: []const u8, url: []const u8, redirects: u8, status: std.http.Status) !void {
     if (status == .ok) return;
 
-    log.warn("{s} HTTP request failed status={} phrase={s} url={s}", .{
-        context,
-        @intFromEnum(status),
-        status.phrase() orelse "unknown",
-        url,
-    });
+    var line: [512]u8 = undefined;
+    log.warn("{s}", .{httpFailureLine(&line, context, url, redirects, status)});
 
     return switch (status) {
         .unauthorized => error.UpdateHttpUnauthorized,
@@ -2343,6 +2341,44 @@ fn requireOkHttpStatus(context: []const u8, url: []const u8, status: std.http.St
         .too_many_requests => error.UpdateHttpRateLimited,
         else => error.UnexpectedHttpStatus,
     };
+}
+
+/// The log line for a failed update request: which request, how many
+/// redirects led to it, its status, and at most the host it went to. The
+/// rest of the URL (userinfo, port, path, query, fragment) never reaches the
+/// log: a redirect's target is chosen by the server and can carry a signed,
+/// expiring download token in its query, and a configured feed URL can carry
+/// credentials.
+fn httpFailureLine(
+    buf: []u8,
+    context: []const u8,
+    url: []const u8,
+    redirects: u8,
+    status: std.http.Status,
+) []const u8 {
+    return std.fmt.bufPrint(buf, "{s} HTTP request failed status={d} phrase={s} host={s} redirects={d}", .{
+        context,
+        @intFromEnum(status),
+        status.phrase() orelse "unknown",
+        logHost(url),
+        redirects,
+    }) catch "update HTTP request failed";
+}
+
+/// The host `url` names, for a log line, or `?` when it has none or holds a
+/// byte other than a letter, digit, `.`, `-`, `:`, `[` or `]` (a
+/// percent-encoded or otherwise odd host is not printed).
+fn logHost(url: []const u8) []const u8 {
+    const uri = std.Uri.parse(url) catch return "?";
+    const component = uri.host orelse return "?";
+    const host = switch (component) {
+        .raw, .percent_encoded => |value| value,
+    };
+    if (host.len == 0 or host.len > 253) return "?";
+    for (host) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, ".-:[]", c) == null) return "?";
+    }
+    return host;
 }
 
 fn parseExpectedSha256(checksums: []const u8, installer_name: []const u8) ![Sha256.digest_length]u8 {
@@ -5753,31 +5789,61 @@ test "checksum parser ignores the symbols zip entry beside the installer and por
 }
 
 test "http status mapping distinguishes update response failures" {
-    try requireOkHttpStatus("test", "https://example.invalid/ok", .ok);
+    try requireOkHttpStatus("test", "https://example.invalid/ok", 0, .ok);
     try std.testing.expectError(
         error.UpdateHttpUnauthorized,
-        requireOkHttpStatus("test", "https://example.invalid/unauthorized", .unauthorized),
+        requireOkHttpStatus("test", "https://example.invalid/unauthorized", 0, .unauthorized),
     );
     try std.testing.expectError(
         error.UpdateHttpForbidden,
-        requireOkHttpStatus("test", "https://example.invalid/forbidden", .forbidden),
+        requireOkHttpStatus("test", "https://example.invalid/forbidden", 0, .forbidden),
     );
     try std.testing.expectError(
         error.UpdateHttpNotFound,
-        requireOkHttpStatus("test", "https://example.invalid/not-found", .not_found),
+        requireOkHttpStatus("test", "https://example.invalid/not-found", 0, .not_found),
     );
     try std.testing.expectError(
         error.UpdateHttpRateLimited,
-        requireOkHttpStatus("test", "https://example.invalid/rate-limit", .too_many_requests),
+        requireOkHttpStatus("test", "https://example.invalid/rate-limit", 0, .too_many_requests),
     );
     try std.testing.expectError(
         error.UnexpectedHttpStatus,
-        requireOkHttpStatus("test", "https://example.invalid/server-error", .service_unavailable),
+        requireOkHttpStatus("test", "https://example.invalid/server-error", 0, .service_unavailable),
     );
     try std.testing.expectError(
         error.UnexpectedHttpStatus,
-        requireOkHttpStatus("test", "https://example.invalid/client-error", .bad_request),
+        requireOkHttpStatus("test", "https://example.invalid/client-error", 0, .bad_request),
     );
+}
+
+test "a failed update request logs which request, its status and host, never the rest of its URL" {
+    var buf: [512]u8 = undefined;
+    // A redirect's target, as a CDN signs it.
+    const signed = "https://user:hunter2@objects.example.com:8443/releases/asset.zip?X-Amz-Signature=deadbeef&token=t0k#frag";
+    const line = httpFailureLine(&buf, "download", signed, 1, .forbidden);
+    try std.testing.expectEqualStrings(
+        "download HTTP request failed status=403 phrase=Forbidden host=objects.example.com redirects=1",
+        line,
+    );
+    for ([_][]const u8{ "user", "hunter2", "8443", "releases", "asset", "Signature", "deadbeef", "t0k", "frag" }) |secret| {
+        try std.testing.expect(std.mem.indexOf(u8, line, secret) == null);
+    }
+
+    // The feed, asked directly.
+    try std.testing.expectEqualStrings(
+        "release metadata HTTP request failed status=404 phrase=Not Found host=api.github.com redirects=0",
+        httpFailureLine(&buf, "release metadata", "https://api.github.com/repos/o/r/releases?per_page=10", 0, .not_found),
+    );
+
+    // A host that is not plain text, or no URL at all, is not printed.
+    try std.testing.expectEqualStrings("?", logHost("https://exa%0Ample.com/x"));
+    try std.testing.expectEqualStrings("?", logHost("https://exa\nmple.com/x"));
+    try std.testing.expectEqualStrings("?", logHost("not a url"));
+    try std.testing.expectEqualStrings("?", logHost("file:///C:/x"));
+
+    // A line too long for the buffer falls back to words with no URL.
+    var small: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("update HTTP request failed", httpFailureLine(&small, "download", signed, 0, .forbidden));
 }
 
 test "update redirect target resolution accepts absolute HTTPS URL" {
