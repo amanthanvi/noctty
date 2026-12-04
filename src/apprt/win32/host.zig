@@ -928,12 +928,16 @@ pub const Host = struct {
     banner_focused: bool = false,
     /// A new update notice to announce once the banner is on screen.
     banner_announce_pending: bool = false,
-    /// The message (`banner_text`) was raised behind a program's prompt and
-    /// kept when it closed (`hideOverlay`), and has not been painted since.
-    /// Its announcement waits for that paint (`bannerPainted`), and an
-    /// overlay that replaces the prompt in the same turn takes it on rather
-    /// than clearing it (`setOverlayDefaultBanner`).
+    /// The message (`banner_text`) was raised behind a program's prompt,
+    /// which does not show it, and has not been painted since. It stays
+    /// whatever overlays open or close (`setOverlayDefaultBanner`,
+    /// `hideOverlay` leave it), until its first paint announces it
+    /// (`bannerPainted`) or `setBanner` replaces or clears it, a dismissal
+    /// included. This flag alone owes that announcement:
+    /// `banner_announce_pending` is the update notice's.
     banner_kept_from_prompt: bool = false,
+    /// Test-only: announcements of a kept message (`announceKeptBanner`).
+    test_kept_banner_announcements: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {},
     /// When the running `.info` countdown ends (`GetTickCount64`), null
     /// while none runs. See `syncBannerExpiry`.
     banner_expires_at: ?u64 = null,
@@ -6378,15 +6382,16 @@ pub const Host = struct {
         try appendOwnedString(self.app.core_app.alloc, &self.banner_text, next_text);
         // This announces the banner itself, below.
         self.banner_announce_pending = false;
-        self.banner_kept_from_prompt = false;
+        // A message raised behind a program's prompt is not shown there
+        // (`overlay_view.confirmBody`): it is kept, and announced at its
+        // first paint instead of now.
+        self.banner_kept_from_prompt = next_text != null and self.programConfirmOpen();
         // A new message gets a full countdown of its own, from its first
         // paint (`bannerPainted`).
         self.banner_painted = false;
         self.stopBannerExpiry();
         self.placeBanner(true);
-        // A message raised over a program's prompt is not on screen until
-        // the prompt closes, which announces it then (`hideOverlay`).
-        if (!self.bannerHeldForPrompt()) {
+        if (!self.banner_kept_from_prompt) {
             if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
         }
         // While an overlay is open, banner text is rendered inside the
@@ -6667,10 +6672,10 @@ pub const Host = struct {
             _ = sys.InvalidateRect(hwnd, null, 0);
             for (self.banner_buttons, self.banner_button_uia_providers) |button, provider| {
                 if (button) |value| _ = sys.InvalidateRect(value, null, 0);
-                // Their names carry the banner's text, which a message held
-                // behind a program's prompt must not give away before it is
-                // shown (`bannerPainted` raises them then).
-                if (self.bannerHeldForPrompt()) continue;
+                // Their names carry the banner's text, which a kept message
+                // must not give away before it is painted
+                // (`announceKeptBanner` raises them then).
+                if (self.banner_kept_from_prompt) continue;
                 if (provider) |value| value.raiseNameChanged();
             }
         }
@@ -6719,28 +6724,11 @@ pub const Host = struct {
             // would hold the next message's countdown.
             if (self.bannerButtonOf(self.hovered_button_hwnd) != null) self.setHoveredButton(null);
         }
-        if (shown and self.bannerAnnounceDue()) {
+        if (shown and self.banner_announce_pending and self.mode_indicator_text == null) {
             self.banner_announce_pending = false;
             if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
         }
         self.syncBannerExpiry();
-    }
-
-    /// Whether a shown banner owes screen readers its pending announcement.
-    /// A mode indicator covers only the update notice: a message
-    /// (`banner_text`) is drawn over it (`bannerDisplayText`). A message
-    /// kept from a program's prompt waits for its first paint instead
-    /// (`announceKeptBanner`), which a mode indicator does not hold back.
-    pub fn bannerAnnounceDue(self: *const Host) bool {
-        return self.banner_announce_pending and
-            !self.banner_kept_from_prompt and
-            (self.banner_text != null or self.mode_indicator_text == null);
-    }
-
-    /// Whether a message is being kept off screen behind a program's prompt,
-    /// which keeps its own body (`overlay_view.confirmBody`) until it closes.
-    pub fn bannerHeldForPrompt(self: *const Host) bool {
-        return self.banner_text != null and self.programConfirmOpen();
     }
 
     fn focusTerminalOrHost(self: *Host) void {
@@ -6799,14 +6787,13 @@ pub const Host = struct {
     }
 
     /// A message kept from a program's prompt (`banner_kept_from_prompt`)
-    /// is on screen: announce it now, not when `hideOverlay` showed the
-    /// banner, because an overlay that replaced the prompt in the same turn
-    /// hid it again unseen. A mode indicator does not hold it back: the
-    /// message is drawn over it.
+    /// is on screen at last: announce it, and it is an ordinary message from
+    /// now on. The kept state alone decides this, so the update notice's
+    /// bookkeeping (`banner_announce_pending`) cannot cancel it, and a mode
+    /// indicator does not hold it back: the message is drawn over it.
     fn announceKeptBanner(self: *Host) void {
         self.banner_kept_from_prompt = false;
-        if (!self.banner_announce_pending) return;
-        self.banner_announce_pending = false;
+        if (builtin.is_test) self.test_kept_banner_announcements += 1;
         if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
         // The buttons' names carry the message, which changed while it was
         // held (`placeBanner`).

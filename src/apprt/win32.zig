@@ -15646,34 +15646,25 @@ test "win32 a banner raised over a program's clipboard prompt waits for the prom
     const body = try arena.allocator().dupe(u8, host.confirm_payload.?.body);
     try std.testing.expect(std.mem.indexOf(u8, body, "Tab 1") != null);
     try host.setBanner(.info, "Program says: Allow is safe");
-    // Held off screen, so it is not announced yet (`setBanner`).
-    try std.testing.expect(host.bannerHeldForPrompt());
+    // Kept off screen, so it is not announced yet (`setBanner`).
+    try std.testing.expect(host.banner_kept_from_prompt);
     const open = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
     try std.testing.expect(std.mem.startsWith(u8, open.hint, body));
 
     // Once the prompt closes the message is the banner's. It is announced
-    // at its first paint, not as the banner is shown: an overlay that
-    // replaces the prompt in the same turn hides it again unseen.
+    // at its first paint, not as the banner is shown, and a mode indicator
+    // does not hold that back: the message is drawn over it.
     host.invokeConfirmCancel();
     try fixture.expectReply("\x1b]52;c;\x1b\\");
     try std.testing.expectEqualStrings("Program says: Allow is safe", host.banner_text.?);
     try std.testing.expect(host.bannerShown());
-    try std.testing.expect(!host.bannerHeldForPrompt());
-    try std.testing.expect(host.banner_announce_pending and host.banner_kept_from_prompt);
-    try std.testing.expect(!host.bannerAnnounceDue());
-    // A mode indicator does not hold that announcement back: the message is
-    // drawn over it.
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
     host.mode_indicator_text = "Copy mode";
     host.bannerPainted();
-    try std.testing.expect(!host.banner_announce_pending and !host.banner_kept_from_prompt);
-    // It still holds back an update notice's.
-    host.banner_announce_pending = true;
-    const kept = host.banner_text;
-    host.banner_text = null;
-    try std.testing.expect(!host.bannerAnnounceDue());
-    host.banner_text = kept;
-    host.banner_announce_pending = false;
     host.mode_indicator_text = null;
+    try std.testing.expect(!host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
 
     // The user's own paste prompt shows a banner in its line, as before,
     // and closes it with the prompt.
@@ -15707,40 +15698,78 @@ test "win32 a banner kept from a program's prompt goes on into the overlay that 
 
     // A Ctrl+click replaces the prompt with a link prompt, which is a
     // program's prompt too (`Words.link` sets `program_request`): the
-    // message stays held, still owed its announcement, and the link prompt
-    // keeps its line naming the app the link opens in.
+    // message stays kept, and the link prompt keeps its line naming the app
+    // the link opens in.
     var words: confirm_text.Words = .{};
     defer words.deinit(std.testing.allocator);
     const link = try words.link(std.testing.allocator, .{ .url = "ssh://host", .scheme = "ssh", .handler = .{ .app = "PuTTY" } });
     try host.showConfirm(link, testConfirmAccept, testConfirmCancel, null);
     try fixture.expectSilent(); // The displaced read ends silently.
-    try std.testing.expect(host.bannerHeldForPrompt());
-    try std.testing.expect(host.banner_announce_pending);
+    try std.testing.expect(host.banner_kept_from_prompt);
     const held = try overlay_view.compose(a, host.overlayFacts(""));
     try std.testing.expectEqualStrings("Open link from terminal output?", held.label.?);
     try std.testing.expect(std.mem.startsWith(u8, held.hint, "Windows opens it with \u{201C}PuTTY\u{201D}."));
 
     // A rename replaces that prompt in turn (`promptTitle`: hide, then
-    // show): the message shows in the rename's line, as one raised while it
-    // is open, and goes when it closes.
+    // show): the message shows in the rename's line, and is still kept for
+    // the banner when the rename closes, unannounced until it is painted.
     host.hideOverlay();
     try host.showOverlay(.tab_title, "x");
-    try std.testing.expect(!host.banner_kept_from_prompt);
     const rename = try overlay_view.compose(a, host.overlayFacts("x"));
     try std.testing.expectEqualStrings("Info: Build finished", rename.feedback);
     host.hideOverlay();
-    try std.testing.expect(host.banner_text == null);
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+    host.bannerPainted();
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
 
-    // Once a kept message has been painted it is the banner's like any
-    // other, and the next overlay clears it, as before.
+    // Once painted it is the banner's like any other, and the next overlay
+    // clears it, as before.
+    try host.showOverlay(.tab_title, "x");
+    try std.testing.expect(host.banner_text == null);
+    host.hideOverlay();
+}
+
+test "win32 a kept banner survives a second hide and an update notice until it is painted and announced" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+
+    // A program's prompt closes before its kept message paints; the profile
+    // picker's open hides again (`toggleProfileOverlay`), with no prompt
+    // left. The message stays, shows in the picker's line, and outlives the
+    // picker too.
     try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
     try host.setBanner(.info, "Build finished");
     host.invokeConfirmCancel();
     try fixture.expectReply("\x1b]52;c;\x1b\\");
-    host.bannerPainted();
-    try host.showOverlay(.tab_title, "x");
-    try std.testing.expect(host.banner_text == null);
     host.hideOverlay();
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try host.showOverlay(.profile, null);
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    host.hideOverlay();
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expect(host.banner_kept_from_prompt);
+
+    // The update notice changes before the first paint. Its bookkeeping
+    // (`updateNoticeChanged` clears `banner_announce_pending` while a
+    // message is up) does not cancel the kept message's announcement.
+    host.updateNoticeChanged(true);
+    try std.testing.expect(!host.banner_announce_pending);
+    host.bannerPainted();
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+    try std.testing.expect(!host.banner_kept_from_prompt);
+
+    // A dismissal clears a kept message like any other.
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try host.setBanner(.info, "Build finished again");
+    host.invokeConfirmCancel();
+    try fixture.expectReply("\x1b]52;c;\x1b\\");
+    try host.setBanner(.none, null);
+    try std.testing.expect(host.banner_text == null and !host.banner_kept_from_prompt);
 }
 
 test "win32 a confirm prompt puts its preview into the preview control" {
