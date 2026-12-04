@@ -544,9 +544,11 @@ Invoke-ContractTable -Contracts @($artifactSigningWorkflowContracts)
 # Dot-sourced from inside a function, the packager's $script: is the caller's
 # script scope, not the one its main body runs in. Read from the AST, so a
 # comment does not count and a line continuation does not hide a use: any
-# variable with the script: scope, and any Set-Variable or New-Variable (or
-# their aliases) whose -Scope, however abbreviated or written, is Script or
-# is not a constant, or whose arguments are splatted.
+# variable with the script: scope; any Set-Variable or New-Variable (or
+# their aliases, module-qualified or not) whose -Scope, however abbreviated
+# or written, is Script or is not a constant, or whose arguments are
+# splatted; and any command given a Variable:script: (or Variable:\script:)
+# path.
 function Get-ScriptScopeStateUses {
     param([Parameter(Mandatory)] [System.Management.Automation.Language.Ast] $Ast)
 
@@ -559,9 +561,18 @@ function Get-ScriptScopeStateUses {
     }
     $variableCommands = @('Set-Variable', 'New-Variable', 'sv', 'set', 'nv')
     foreach ($command in $Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)) {
-        $commandName = $command.GetCommandName()
-        if (-not $commandName -or $variableCommands -notcontains $commandName) { continue }
         $elements = $command.CommandElements
+        for ($index = 1; $index -lt $elements.Count; $index++) {
+            $element = $elements[$index]
+            $argument = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
+            if ($null -ne $argument -and $argument.Extent.Text -match '\A[''"(\s]*variable:[\\/]?script:') {
+                $uses.Add("line $($command.Extent.StartLineNumber): $($command.GetCommandName()) $($argument.Extent.Text)")
+                break
+            }
+        }
+        $commandName = $command.GetCommandName()
+        if ($commandName) { $commandName = $commandName.Substring($commandName.LastIndexOf('\') + 1) }
+        if (-not $commandName -or $variableCommands -notcontains $commandName) { continue }
         for ($index = 1; $index -lt $elements.Count; $index++) {
             $element = $elements[$index]
             if ($element -is [System.Management.Automation.Language.VariableExpressionAst] -and $element.Splatted) {
@@ -597,16 +608,22 @@ $scriptScopeForms = @(
     'sv x 1 -Sc script',
     'Set-Variable -Name x -Value 1 -Scope "Script"',
     'Set-Variable -Name x -Value 1 -Scope $where',
-    'Set-Variable @variableArguments'
+    'Set-Variable @variableArguments',
+    'Microsoft.PowerShell.Utility\Set-Variable -Name x -Value 1 -Scope Script',
+    'Microsoft.PowerShell.Utility\New-Variable x 1 -Scope Script',
+    'Set-Item -LiteralPath Variable:script:x -Value 1',
+    'Set-Item Variable:\script:x 1',
+    'New-Item -Path:"variable:script:x" -Value 1'
 )
 foreach ($form in $scriptScopeForms) {
     if (@(Get-ScriptScopeStateUses -Ast (Get-ContractPowerShellAst -Content $form -Context 'script-scope control')).Count -ne 1) {
         throw "The script-scope ban misses: $form"
     }
 }
-$scriptScopeClean = '# $script: in a comment' + "`n" + '$x = 1' + "`n" + 'Set-Variable -Name x -Value 1 `' + "`n" + '    -Scope Local'
+$scriptScopeClean = '# $script: in a comment' + "`n" + '$x = 1' + "`n" + 'Set-Variable -Name x -Value 1 `' + "`n" + '    -Scope Local' + "`n" +
+    'Set-Item -LiteralPath Variable:x -Value 1' + "`n" + 'Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore'
 if (@(Get-ScriptScopeStateUses -Ast (Get-ContractPowerShellAst -Content $scriptScopeClean -Context 'script-scope control')).Count -ne 0) {
-    throw 'The script-scope ban flags a comment or a local Set-Variable.'
+    throw 'The script-scope ban flags a comment, a local Set-Variable or a Variable: path outside the script scope.'
 }
 $packagerScriptScopeUses = @(Get-ScriptScopeStateUses -Ast (Get-ContractPowerShellAst -Content $windowsPackagerText -Context $windowsPackager))
 if ($packagerScriptScopeUses.Count -ne 0) {
@@ -1404,7 +1421,8 @@ catch {
     }
 
     # (9) Packaging does not support WhatIf. Both scripts refuse it before
-    # any side effect: an inherited $WhatIfPreference (in-process with &)
+    # any side effect: an inherited $WhatIfPreference (in-process with &) and
+    # a $PSDefaultParameterValues entry that gives cmdlets WhatIf or Confirm
     # with their own error, an explicit -WhatIf as a binding error. Nothing
     # changes: the existing build manifest stays, the Zig caches are not
     # created, no environment variable changes, no file lands in TEMP and no
@@ -1417,18 +1435,20 @@ $before = @{}
 foreach ($name in $names) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
 $arguments = @{ Version = '9.8.7'; Architecture = 'x64' }
 try {
-    if ($Mode -eq 'explicit') {
-        & $Script @arguments -WhatIf
-    } else {
-        $WhatIfPreference = $true
-        & $Script @arguments
+    switch ($Mode) {
+        'explicit' { & $Script @arguments -WhatIf }
+        'inherited' { $WhatIfPreference = $true; & $Script @arguments }
+        'default-whatif' { $PSDefaultParameterValues['*:WhatIf'] = $true; & $Script @arguments }
+        'default-confirm' { $PSDefaultParameterValues['Remove-Item:Confirm'] = $true; & $Script @arguments }
     }
     $kind = 'none'
 }
 catch {
-    $kind = if ($_.Exception.Message.StartsWith('Packaging does not support WhatIf;', [StringComparison]::Ordinal)) { 'refused' } elseif ($_.Exception -is [System.Management.Automation.ParameterBindingException] -and $_.Exception.Message -match "'WhatIf'") { 'binding' } else { 'other ' + $_.Exception.GetType().Name }
+    $message = $_.Exception.Message
+    $kind = if ($message.StartsWith('Packaging does not support WhatIf;', [StringComparison]::Ordinal)) { 'refused-preference' } elseif ($message.StartsWith('Packaging does not support WhatIf or Confirm defaults;', [StringComparison]::Ordinal)) { 'refused-default' } elseif ($_.Exception -is [System.Management.Automation.ParameterBindingException] -and $message -match "'WhatIf'") { 'binding' } else { 'other ' + $_.Exception.GetType().Name }
 }
 $WhatIfPreference = $false
+$PSDefaultParameterValues.Clear()
 "result threw=$kind"
 foreach ($name in $names) {
     $now = [Environment]::GetEnvironmentVariable($name)
@@ -1442,7 +1462,7 @@ foreach ($name in $names) {
     $whatIfEnvironmentNames = @('WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_FEDERATED_TOKEN_FILE', 'ZIG_LOCAL_CACHE_DIR', 'ZIG_GLOBAL_CACHE_DIR')
     foreach ($whatIfScript in $whatIfScripts.GetEnumerator()) {
         $whatIfManifest = Join-Path (Split-Path -Parent (Split-Path -Parent $whatIfScript.Value)) 'zig-out\bin\noctty-build-capabilities.json'
-        foreach ($mode in @('inherited', 'explicit')) {
+        foreach ($mode in @('inherited', 'default-whatif', 'default-confirm', 'explicit')) {
             [void][IO.Directory]::CreateDirectory((Split-Path -Parent $whatIfManifest))
             [IO.File]::WriteAllText($whatIfManifest, 'probe manifest')
             $whatIfRoot = Join-Path $signingEnvProbeRoot ('whatif-' + [Guid]::NewGuid().ToString('N'))
@@ -1473,7 +1493,7 @@ foreach ($name in $names) {
             foreach ($line in @($result.Text -split "`n")) {
                 if ($line -match '^result (?<key>[A-Za-z0-9_]+)=(?<value>.*)$') { $reported[$Matches['key']] = $Matches['value'].Trim() }
             }
-            $expectedThrow = if ($mode -eq 'inherited') { 'refused' } else { 'binding' }
+            $expectedThrow = switch ($mode) { 'inherited' { 'refused-preference' } 'explicit' { 'binding' } default { 'refused-default' } }
             $wrong = @(
                 if ($reported['threw'] -cne $expectedThrow) { "threw=$($reported['threw'])" }
                 foreach ($name in $whatIfEnvironmentNames) {
@@ -1487,7 +1507,7 @@ foreach ($name in $names) {
                 if ((Get-SigningProbeLog -Path $whatIfLog) -cne '') { 'a child started' }
             )
             if ($wrong.Count -ne 0) {
-                throw "$($whatIfScript.Key) did not refuse an $mode WhatIf before any side effect: $($wrong -join ', ')"
+                throw "$($whatIfScript.Key) did not refuse WhatIf ($mode) before any side effect: $($wrong -join ', ')"
             }
         }
     }

@@ -21,17 +21,12 @@ param(
     [switch]$RequireSymbols
 )
 
-# Packaging does not support WhatIf: under it New-Item, Copy-Item and
-# Set-Content only simulate while other steps are real, which would leave a
-# partial build behind. An explicit -WhatIf is already a binding error (no
-# SupportsShouldProcess); this refuses an inherited $WhatIfPreference before
-# any side effect.
-if ($WhatIfPreference) {
-    throw 'Packaging does not support WhatIf; run it without -WhatIf and with $WhatIfPreference off.'
-}
+# Packaging does not support WhatIf; Assert-PackagingWithoutWhatIf refuses it
+# before any side effect. common.ps1 only defines functions.
+. (Join-Path $PSScriptRoot "common.ps1")
+Assert-PackagingWithoutWhatIf
 
 $ErrorActionPreference = "Stop"
-. (Join-Path $PSScriptRoot "common.ps1")
 . (Join-Path $PSScriptRoot "windows-architecture.ps1")
 . (Join-Path $PSScriptRoot "windows-build-capabilities.ps1")
 

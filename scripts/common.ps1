@@ -26,3 +26,24 @@ function Get-WindowsSignedRuntimePayloads {
         'noctty/noctty-terminal-handoff-proxy.dll'
     )
 }
+
+# package-windows.ps1 and build-package-windows.ps1 do not support WhatIf:
+# under it New-Item, Copy-Item and Set-Content only simulate while other
+# steps are real, which would leave a partial build behind. Each calls this
+# first, before any side effect. It refuses a caller's $WhatIfPreference, and
+# any enabled $PSDefaultParameterValues entry that gives a command's WhatIf or
+# Confirm (by name or alias) a truthy value, which cmdlets apply as if passed.
+# An explicit -WhatIf is already a binding error: neither script declares
+# SupportsShouldProcess.
+function Assert-PackagingWithoutWhatIf {
+    if ($WhatIfPreference) {
+        throw 'Packaging does not support WhatIf; run it without -WhatIf and with $WhatIfPreference off.'
+    }
+    if ($PSDefaultParameterValues -and -not $PSDefaultParameterValues['Disabled']) {
+        foreach ($entry in @($PSDefaultParameterValues.GetEnumerator())) {
+            if ([string]$entry.Key -match ':\s*(?:WhatIf|wi|Confirm|cf)\s*\z' -and $entry.Value) {
+                throw "Packaging does not support WhatIf or Confirm defaults; remove the `$PSDefaultParameterValues entry '$($entry.Key)'."
+            }
+        }
+    }
+}
