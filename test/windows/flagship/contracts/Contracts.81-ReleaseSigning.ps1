@@ -813,8 +813,10 @@ try {
     }
 
     # (1) A throw after the PFX is written still deletes it. The two cases
-    # throw before a key is imported; a self-signed mismatch would need the
-    # real password, which persists a key container until the process ends.
+    # throw before a key is imported. A self-signed mismatch would need the
+    # right password, which imports the key into a container in the user
+    # profile (the packager's finally disposes it from $signingCertificate),
+    # and no test loads a key there.
     $temporaryPfxCases = [ordered]@{
         'a wrong PFX password' = [pscustomobject]@{
             Environment = @{ WINDOWS_CODESIGN_PFX_PASSWORD = 'wrong-password-not-a-secret' }
