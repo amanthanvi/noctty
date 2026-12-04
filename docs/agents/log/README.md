@@ -489,7 +489,10 @@ Each item names an area file and the paths and symbols its entries cover.
   `scripts/build-package-windows.ps1`, and the PFX settings' time out of their
   environment: `$callerSigningPfxSettings`, `$signingPfxSettingsSet`,
   `Restore-CallerSigningPfxSettings`, and `-RemovedSettings` of
-  `Get-ArtifactSigningConfiguration` in `scripts/signing-trust.ps1`;
+  `Get-ArtifactSigningConfiguration` in `scripts/signing-trust.ps1`; the
+  packager's outermost finally and its slots, `$signingCertificate`,
+  `$temporarySigningPfxPath`, `$temporarySigningRoot`, `$cleanupErrors` and
+  `$packagingCompleted`;
   `dist/windows/noctty.iss`, what Setup's
   `CloseApplications` closes, and what it installs and deletes; the
   placeholder staging contract and its controls,
