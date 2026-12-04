@@ -530,6 +530,11 @@ $artifactSigningWorkflowContracts = foreach ($workflowPath in @(
     }
 }
 Invoke-ContractTable -Contracts @($artifactSigningWorkflowContracts)
+# Dot-sourced from inside a function, the packager's $script: is the caller's
+# script scope, not the one its main body runs in.
+if ($windowsPackagerText -match '\$script:[A-Za-z_]') {
+    throw 'package-windows.ps1 must keep its state in the scope it runs in, never in $script:.'
+}
 foreach ($workflowPath in @($releaseWorkflow, (Join-Path $repoRoot '.github\workflows\release-readiness.yml'))) {
     if ((Get-Content -LiteralPath $workflowPath -Raw) -match 'secrets\.(?:ARTIFACT_SIGNING|AZURE)_') {
         throw "Artifact Signing must not read a secret: $workflowPath"
@@ -539,30 +544,30 @@ Invoke-ContractTable -Contracts @(
     @{
         File = $windowsPackager
         Content = { $windowsPackagerText }
-        Pattern = '(?ms)function Get-SigningConfig \{\s*\$artifactSigning = Get-ArtifactSigningConfiguration -RemovedSettings \$signingPfxSettingsSet\s*if \(\$artifactSigning\) \{\s*return Get-ArtifactSigningConfig -Configuration \$artifactSigning\s*\}\s*\$hasPath = '
+        Pattern = '(?ms)function Get-SigningConfig \{\s*param\(\[Parameter\(Mandatory\)\] \[hashtable\]\$Resources\)\s*\$artifactSigning = Get-ArtifactSigningConfiguration -RemovedSettings \$signingPfxSettingsSet\s*if \(\$artifactSigning\) \{\s*return Get-ArtifactSigningConfig -Configuration \$artifactSigning -Resources \$Resources\s*\}\s*\$hasPath = '
         Kind = 'Text'
         Description = 'packaging takes the Artifact Signing path only when it is configured and otherwise reaches the PFX path unchanged'
     }
     @{
         File = $windowsPackager
         Content = { $windowsPackagerText }
-        Pattern = '(?ms)X509KeyStorageFlags\]::Exportable\s*\)\s*(?:#[^\n]*\n\s*)*\$script:signingCertificate = \$signingCert\s*\n'
+        Pattern = '(?ms)X509KeyStorageFlags\]::Exportable\s*\)\s*(?:#[^\n]*\n\s*)*\$Resources\[''Certificate''\] = \$signingCert\s*\n'
         Kind = 'Text'
-        Description = 'packaging records the PFX certificate in its script-scope slot as soon as it is loaded'
+        Description = 'packaging records the PFX certificate in the resource record as soon as it is loaded'
     }
     @{
         File = $windowsPackager
         Content = { $windowsPackagerText }
-        Pattern = '(?ms)\$temporaryRoot = Join-Path \(\[System\.IO\.Path\]::GetTempPath\(\)\) \("noctty-artifact-signing-"[^\n]*\n\s*(?:#[^\n]*\n\s*)*\$script:temporarySigningRoot = \$temporaryRoot\s*\n\s*New-Item -ItemType Directory -Path \$temporaryRoot '
+        Pattern = '(?ms)\$temporaryRoot = Join-Path \(\[System\.IO\.Path\]::GetTempPath\(\)\) \("noctty-artifact-signing-"[^\n]*\n\s*(?:#[^\n]*\n\s*)*\$Resources\[''TemporaryRoot''\] = \$temporaryRoot\s*\n\s*New-Item -ItemType Directory -Path \$temporaryRoot (?:(?!\n\}\n|\bcatch\b|\bfinally\b|Remove-ArtifactSigningTemporaryRoot).)*\n\s*return @\{'
         Kind = 'Text'
-        Description = 'packaging records the Artifact Signing temporary root in its script-scope slot before it creates it'
+        Description = 'packaging records the Artifact Signing temporary root in the resource record before it creates it, and only the outermost finally removes it'
     }
     @{
         File = $windowsPackager
         Content = { $windowsPackagerText }
-        Pattern = '(?ms)^\$signingCertificate = \$null\r?\n.*?^try \{.*?Set-AuthenticodeSignature @manifestSigningParameters.*?^finally \{.*?try \{\s*if \(\$null -ne \$signingCertificate\) \{\s*\$signingCertificate\.Dispose\(\)\s*\}\s*\}\s*catch \{ \$cleanupErrors\.Add\(\$_\) \}'
+        Pattern = '(?ms)^\$signingResources = @\{\r?\n    Certificate = \$null\r?\n    TemporaryPfxPath = \$null\r?\n    TemporaryRoot = \$null\r?\n\}\r?\n(?:(?!^try \{).)*^try \{.*?\$signingConfig = Get-SigningConfig -Resources \$signingResources\r?\n.*?Set-AuthenticodeSignature @manifestSigningParameters.*?^finally \{.*?try \{\s*if \(\$null -ne \$signingResources\[''Certificate''\]\) \{\s*\$signingResources\[''Certificate''\]\.Dispose\(\)\s*\}\s*\}\s*catch \{ \$cleanupErrors\.Add\(\$_\) \}'
         Kind = 'Text'
-        Description = 'packaging disposes the PFX certificate once, from its slot, in a cleanup step of its own in the last finally, after the manifest signature'
+        Description = 'packaging creates its resource record in the main body before the try, hands it to Get-SigningConfig, and disposes the PFX certificate from it in a cleanup step of its own in the last finally, after the manifest signature'
     }
     @{
         File = $windowsPackager
@@ -812,11 +817,10 @@ try {
         return $result
     }
 
-    # (1) A throw after the PFX is written still deletes it. The two cases
-    # throw before a key is imported. A self-signed mismatch would need the
-    # right password, which imports the key into a container in the user
-    # profile (the packager's finally disposes it from $signingCertificate),
-    # and no test loads a key there.
+    # (1) A throw after the PFX is written still deletes it. Both cases throw
+    # before a key is imported: no test loads a key into the user profile.
+    # (7) covers a throw after the load, with an in-memory certificate
+    # standing in for it.
     $temporaryPfxCases = [ordered]@{
         'a wrong PFX password' = [pscustomobject]@{
             Environment = @{ WINDOWS_CODESIGN_PFX_PASSWORD = 'wrong-password-not-a-secret' }
@@ -844,7 +848,7 @@ try {
     }
     # Positive control: without the line that records the path, the same
     # throw leaves the file, so the probe can see a leak.
-    $pfxRecordLine = '    $script:temporarySigningPfxPath = $path'
+    $pfxRecordLine = '    $Resources[''TemporaryPfxPath''] = $path'
     $packagerLines = $signingEnvPackagerText -split "`n"
     if (@($packagerLines | Where-Object { $_.TrimEnd("`r") -ceq $pfxRecordLine }).Count -ne 1) {
         throw 'package-windows.ps1 must record the temporary PFX path on one line of its own.'
@@ -1027,12 +1031,15 @@ foreach ($run in @(1, 2)) {
     }
 
     # (6) The packager's outermost finally, taken verbatim from its AST, runs
-    # under Set-StrictMode -Version Latest after the packaging work stops. An
-    # Artifact Signing config has no Certificate key, so the finally must read
-    # only its slots. Offline stand-in: a real config needs the pinned
-    # Artifact Signing client from nuget.org. Each cleanup step must run, a
-    # cleanup failure must not hide the packaging error, and must fail a run
-    # that otherwise succeeded.
+    # under Set-StrictMode -Version Latest and a caller's
+    # $WarningPreference = 'Stop', which must not turn its cleanup warnings
+    # into the error, after the packaging work stops. An Artifact Signing
+    # config has no Certificate key, so the finally must read only its
+    # resource record. Offline stand-in: a real config needs the pinned
+    # Artifact Signing client from nuget.org. Each cleanup step must run
+    # whichever earlier one fails (the root removal, the last step; the
+    # certificate disposal, the second), a cleanup failure must not hide the
+    # packaging error, and must fail a run that otherwise succeeded.
     $packagerAst = Get-ContractPowerShellAst -Content $windowsPackagerText -Context $windowsPackager
     $packagerTry = @($packagerAst.EndBlock.Statements | Where-Object {
         $_ -is [System.Management.Automation.Language.TryStatementAst] -and $null -ne $_.Finally
@@ -1049,15 +1056,14 @@ foreach ($run in @(1, 2)) {
     $cleanupDriverTemplate = @'
 param([string] $Case)
 $ErrorActionPreference = 'Stop'
+$WarningPreference = 'Stop'
 Set-StrictMode -Version Latest
 __REMOVE_ROOT__
 $signingPfxSettingNames = @('WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PASSWORD')
 $callerSigningPfxSettings = @{}
 foreach ($name in $signingPfxSettingNames) { $callerSigningPfxSettings[$name] = [Environment]::GetEnvironmentVariable($name) }
 $signingConfig = $null
-$signingCertificate = $null
-$temporarySigningPfxPath = $null
-$temporarySigningRoot = $null
+$signingResources = @{ Certificate = $null; TemporaryPfxPath = $null; TemporaryRoot = $null }
 $packagingCompleted = $false
 $loadedCertificate = $null
 $surfaced = 'none'
@@ -1066,34 +1072,45 @@ try {
         foreach ($name in $signingPfxSettingNames) { Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore }
         if ($Case -eq 'artifact') {
             # Get-ArtifactSigningConfig's shape: no Certificate key.
-            $temporarySigningRoot = Join-Path ([IO.Path]::GetTempPath()) ('noctty-artifact-signing-' + [Guid]::NewGuid().ToString('N'))
-            [void][IO.Directory]::CreateDirectory($temporarySigningRoot)
+            $signingResources['TemporaryRoot'] = Join-Path ([IO.Path]::GetTempPath()) ('noctty-artifact-signing-' + [Guid]::NewGuid().ToString('N'))
+            [void][IO.Directory]::CreateDirectory($signingResources['TemporaryRoot'])
             $signingConfig = @{ DlibPath = 'stand-in.dll'; MetadataPath = 'stand-in.json'; Label = 'Azure Artifact Signing (probe)' }
+        } elseif ($Case -like 'dispose-*') {
+            # The certificate disposal, the second step, fails; a PFX file and
+            # a root the removal accepts are left for the steps after it.
+            $failingCertificate = [pscustomobject]@{}
+            $failingCertificate | Add-Member -MemberType ScriptMethod -Name Dispose -Value { throw 'probe certificate disposal failed' }
+            $signingResources['Certificate'] = $failingCertificate
+            $signingConfig = @{ Certificate = $failingCertificate }
+            $signingResources['TemporaryPfxPath'] = Join-Path ([IO.Path]::GetTempPath()) ('noctty-signing-' + [Guid]::NewGuid().ToString('N') + '.pfx')
+            [IO.File]::WriteAllText($signingResources['TemporaryPfxPath'], 'stand-in')
+            $signingResources['TemporaryRoot'] = Join-Path ([IO.Path]::GetTempPath()) ('noctty-artifact-signing-' + [Guid]::NewGuid().ToString('N'))
+            [void][IO.Directory]::CreateDirectory($signingResources['TemporaryRoot'])
         } else {
-            # A PFX run whose Artifact Signing root slot holds a path the
-            # removal refuses, so one cleanup step fails.
+            # A PFX run whose Artifact Signing root holds a path the removal
+            # refuses, so the last cleanup step fails.
             $key = [Security.Cryptography.RSA]::Create(2048)
             $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=noctty cleanup probe', $key, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
-            $signingCertificate = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
-            $loadedCertificate = $signingCertificate
-            $signingConfig = @{ Certificate = $signingCertificate }
-            $temporarySigningPfxPath = Join-Path ([IO.Path]::GetTempPath()) ('noctty-signing-' + [Guid]::NewGuid().ToString('N') + '.pfx')
-            [IO.File]::WriteAllText($temporarySigningPfxPath, 'stand-in')
-            $temporarySigningRoot = Join-Path ([IO.Path]::GetTempPath()) 'not-an-artifact-signing-root'
-            [void][IO.Directory]::CreateDirectory($temporarySigningRoot)
+            $signingResources['Certificate'] = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+            $loadedCertificate = $signingResources['Certificate']
+            $signingConfig = @{ Certificate = $signingResources['Certificate'] }
+            $signingResources['TemporaryPfxPath'] = Join-Path ([IO.Path]::GetTempPath()) ('noctty-signing-' + [Guid]::NewGuid().ToString('N') + '.pfx')
+            [IO.File]::WriteAllText($signingResources['TemporaryPfxPath'], 'stand-in')
+            $signingResources['TemporaryRoot'] = Join-Path ([IO.Path]::GetTempPath()) 'not-an-artifact-signing-root'
+            [void][IO.Directory]::CreateDirectory($signingResources['TemporaryRoot'])
         }
-        if ($Case -ne 'completed') { throw 'original packaging failure' }
+        if ($Case -notlike '*completed') { throw 'original packaging failure' }
         $packagingCompleted = $true
     }
     finally __FINALLY__
 }
 catch {
     $message = $_.Exception.Message
-    $surfaced = if ($message -ceq 'original packaging failure') { 'original' } elseif ($message.StartsWith('Refusing to remove an unexpected Artifact Signing temporary path', [StringComparison]::Ordinal)) { 'cleanup' } else { 'other ' + $_.Exception.GetType().Name }
+    $surfaced = if ($message -ceq 'original packaging failure') { 'original' } elseif ($message.StartsWith('Refusing to remove an unexpected Artifact Signing temporary path', [StringComparison]::Ordinal)) { 'cleanup-root' } elseif ($message.Contains('probe certificate disposal failed')) { 'cleanup-certificate' } else { 'other ' + $_.Exception.GetType().Name }
 }
 "result surfaced=$surfaced"
-"result root=$(if (Test-Path -LiteralPath $temporarySigningRoot) { 'left' } else { 'deleted' })"
-"result pfx=$(if ($null -eq $temporarySigningPfxPath) { 'none' } elseif (Test-Path -LiteralPath $temporarySigningPfxPath) { 'left' } else { 'deleted' })"
+"result root=$(if (Test-Path -LiteralPath $signingResources['TemporaryRoot']) { 'left' } else { 'deleted' })"
+"result pfx=$(if ($null -eq $signingResources['TemporaryPfxPath']) { 'none' } elseif (Test-Path -LiteralPath $signingResources['TemporaryPfxPath']) { 'left' } else { 'deleted' })"
 "result certificate=$(if ($null -eq $loadedCertificate) { 'none' } elseif ($loadedCertificate.Handle -eq [IntPtr]::Zero) { 'disposed' } else { 'live' })"
 foreach ($name in $signingPfxSettingNames) {
     $now = [Environment]::GetEnvironmentVariable($name)
@@ -1105,9 +1122,11 @@ foreach ($name in $signingPfxSettingNames) {
         Replace('__REMOVE_ROOT__', $removeRootDefinitions[0].Extent.Text).
         Replace('__FINALLY__', $packagerFinallyText))
     $cleanupCases = [ordered]@{
-        artifact = @{ surfaced = 'original'; root = 'deleted'; pfx = 'none'; certificate = 'none'; warning = $false }
-        failed = @{ surfaced = 'original'; root = 'left'; pfx = 'deleted'; certificate = 'disposed'; warning = $true }
-        completed = @{ surfaced = 'cleanup'; root = 'left'; pfx = 'deleted'; certificate = 'disposed'; warning = $true }
+        artifact = @{ surfaced = 'original'; root = 'deleted'; pfx = 'none'; certificate = 'none'; warning = $null }
+        failed = @{ surfaced = 'original'; root = 'left'; pfx = 'deleted'; certificate = 'disposed'; warning = 'Refusing to remove' }
+        completed = @{ surfaced = 'cleanup-root'; root = 'left'; pfx = 'deleted'; certificate = 'disposed'; warning = 'Refusing to remove' }
+        'dispose-failed' = @{ surfaced = 'original'; root = 'deleted'; pfx = 'deleted'; certificate = 'none'; warning = 'probe certificate disposal failed' }
+        'dispose-completed' = @{ surfaced = 'cleanup-certificate'; root = 'deleted'; pfx = 'deleted'; certificate = 'none'; warning = 'probe certificate disposal failed' }
     }
     foreach ($cleanupCase in $cleanupCases.GetEnumerator()) {
         $cleanupTemp = Join-Path $signingEnvProbeRoot ('cleanup-' + $cleanupCase.Key)
@@ -1130,10 +1149,138 @@ foreach ($name in $signingPfxSettingNames) {
             if ($reported['WINDOWS_CODESIGN_PFX_PATH'] -cne 'absent') { 'PATH setting' }
             if ($reported['WINDOWS_CODESIGN_PFX_BASE64'] -cne 'same') { 'BASE64 setting' }
             if ($reported['WINDOWS_CODESIGN_PFX_PASSWORD'] -cne 'same') { 'PASSWORD setting' }
-            if (($result.Text -match 'Packaging cleanup failed: Refusing to remove') -ne $expected.warning) { 'cleanup warning' }
+            if ($null -eq $expected.warning) {
+                if ($result.Text -match 'Packaging cleanup failed') { 'cleanup warning' }
+            }
+            elseif ($result.Text -notmatch ('Packaging cleanup failed: [^\n]*' + [regex]::Escape($expected.warning))) { 'cleanup warning' }
         )
         if ($wrong.Count -ne 0) {
             throw "The packager's outermost finally misbehaved under strict mode for the $($cleanupCase.Key) case: $($wrong -join ', ')"
+        }
+    }
+
+    # (7) The packager runs with &, and dot-sourced from inside a function,
+    # where $script: would name the caller's script scope. Either way the
+    # outermost finally must dispose the certificate and delete the
+    # temporary PFX and Artifact Signing root that signing acquired. Offline
+    # stand-ins: an in-memory certificate replaces the PFX load, so no key
+    # reaches the user profile, and has another issuer, so
+    # WINDOWS_CODESIGN_TRUST_SELF_SIGNED=true throws just after the load;
+    # Artifact Signing gets an x64 system executable new enough to pass as
+    # signtool (it never runs) and a download that fails. (8) The removal of
+    # the root then fails too: the download error must surface, after one
+    # removal attempt. The driver's $WarningPreference = 'Stop' reaches the
+    # packager's cleanup warning.
+    $certificateLoadPattern = '\[System\.Security\.Cryptography\.X509Certificates\.X509Certificate2\]::new\(\s*\$resolvedPfxPath,\s*\$signingPfxPassword,\s*\[System\.Security\.Cryptography\.X509Certificates\.X509KeyStorageFlags\]::Exportable\s*\)'
+    if ([regex]::Matches($signingEnvPackagerText, $certificateLoadPattern).Count -ne 1) {
+        throw 'package-windows.ps1 must load the PFX certificate in one place, for probe (7) to stand in for it.'
+    }
+    $scopePackager = Join-Path $signingEnvRepo 'scripts\package-windows-scope-probe.ps1'
+    [IO.File]::WriteAllText($scopePackager, [regex]::Replace($signingEnvPackagerText, $certificateLoadPattern, '(New-ProbeSigningCertificate)'))
+    $scopeDriver = Join-Path $signingEnvProbeRoot 'invocation-scope.ps1'
+    [IO.File]::WriteAllText($scopeDriver, @'
+param([string] $Packager, [string] $Invocation)
+$ErrorActionPreference = 'Stop'
+$WarningPreference = 'Stop'
+$global:probeCertificates = [System.Collections.Generic.List[object]]::new()
+$global:probeRootRemovals = 0
+function global:New-ProbeSigningCertificate {
+    $key = [Security.Cryptography.RSA]::Create(2048)
+    try {
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=noctty scope probe', $key, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $certificate = $request.Create(
+            [Security.Cryptography.X509Certificates.X500DistinguishedName]::new('CN=noctty scope probe issuer'),
+            [Security.Cryptography.X509Certificates.X509SignatureGenerator]::CreateForRSA($key, [Security.Cryptography.RSASignaturePadding]::Pkcs1),
+            [DateTimeOffset]::UtcNow.AddDays(-1),
+            [DateTimeOffset]::UtcNow.AddDays(1),
+            [byte[]](1, 2, 3, 4))
+    }
+    finally { $key.Dispose() }
+    $global:probeCertificates.Add($certificate)
+    return $certificate
+}
+function global:Invoke-WebRequest { throw 'probe download stand-in failed' }
+function global:Remove-Item {
+    [CmdletBinding()]
+    param([string[]] $Path, [string[]] $LiteralPath, [switch] $Recurse, [switch] $Force)
+    if (@(@($LiteralPath) + @($Path) | Where-Object { $_ -and [IO.Path]::GetFileName($_) -like 'noctty-artifact-signing-*' }).Count -ne 0) {
+        $global:probeRootRemovals++
+        if ($env:NOCTTY_PROBE_ROOT_REMOVAL -eq 'fail') { throw 'probe root removal stand-in failed' }
+    }
+    Microsoft.PowerShell.Management\Remove-Item @PSBoundParameters
+}
+function Invoke-DotSourcedPackager {
+    . $Packager -Version 9.8.7 -Architecture x64 -SkipBuild
+}
+try {
+    if ($Invocation -eq 'dot') { Invoke-DotSourcedPackager } else { & $Packager -Version 9.8.7 -Architecture x64 -SkipBuild }
+    $surfaced = 'none'
+}
+catch {
+    $message = $_.Exception.Message
+    $surfaced = if ($message.StartsWith('WINDOWS_CODESIGN_TRUST_SELF_SIGNED=true is only supported', [StringComparison]::Ordinal)) { 'mismatch' } elseif ($message -ceq 'probe download stand-in failed') { 'download' } elseif ($message -ceq 'probe root removal stand-in failed') { 'removal' } else { 'other ' + $_.Exception.GetType().Name }
+}
+"result surfaced=$surfaced"
+"result certificates=$($global:probeCertificates.Count)"
+"result live=$(@($global:probeCertificates | Where-Object { $_.Handle -ne [IntPtr]::Zero }).Count)"
+"result removals=$global:probeRootRemovals"
+'@)
+    $scopeArtifactEnvironment = @{
+        ARTIFACT_SIGNING_ENDPOINT = 'https://eus.codesigning.azure.net'
+        ARTIFACT_SIGNING_ACCOUNT_NAME = 'nocttyprobe'
+        ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME = 'nocttyprobeprofile'
+        ARTIFACT_SIGNING_TENANT_ID = '00000000-0000-0000-0000-000000000001'
+        ARTIFACT_SIGNING_CLIENT_ID = '00000000-0000-0000-0000-000000000002'
+        WINDOWS_CODESIGN_SIGNTOOL_PATH = Join-Path ([Environment]::SystemDirectory) 'where.exe'
+    }
+    $scopeCases = [ordered]@{
+        pfx = @{
+            Environment = @{
+                WINDOWS_CODESIGN_PFX_BASE64 = 'cHJvYmU='
+                WINDOWS_CODESIGN_PFX_PASSWORD = 'probe-password-not-a-secret'
+                WINDOWS_CODESIGN_TRUST_SELF_SIGNED = 'true'
+                WINDOWS_CODESIGN_SIGNTOOL_PATH = $signingEnvSignTool
+            }
+            surfaced = 'mismatch'; certificates = '1'; removals = '0'; roots = 0; warning = $null
+        }
+        artifact = @{
+            Environment = $scopeArtifactEnvironment
+            surfaced = 'download'; certificates = '0'; removals = '1'; roots = 0; warning = $null
+        }
+        'artifact, removal fails' = @{
+            Environment = $scopeArtifactEnvironment + @{ NOCTTY_PROBE_ROOT_REMOVAL = 'fail' }
+            surfaced = 'download'; certificates = '0'; removals = '1'; roots = 1; warning = 'probe root removal stand-in failed'
+        }
+    }
+    foreach ($invocation in @('call', 'dot')) {
+        foreach ($scopeCase in $scopeCases.GetEnumerator()) {
+            $scopeTemp = Join-Path $signingEnvProbeRoot ('scope-' + [Guid]::NewGuid().ToString('N'))
+            [void][IO.Directory]::CreateDirectory($scopeTemp)
+            $result = Invoke-SigningEnvironmentProbe -Arguments @(
+                '-File', $scopeDriver, '-Packager', $scopePackager, '-Invocation', $invocation
+            ) -Environment (@{ TEMP = $scopeTemp; TMP = $scopeTemp } + $scopeCase.Value.Environment)
+            $reported = @{}
+            foreach ($line in @($result.Text -split "`n")) {
+                if ($line -match '^result (?<key>[A-Za-z0-9_]+)=(?<value>.*)$') { $reported[$Matches['key']] = $Matches['value'].Trim() }
+            }
+            $expected = $scopeCase.Value
+            $wrong = @(foreach ($key in @('surfaced', 'certificates', 'removals')) {
+                if ($reported[$key] -cne $expected[$key]) { "$key=$($reported[$key])" }
+            })
+            $leftPfx = @(Get-ChildItem -LiteralPath $scopeTemp -Filter 'noctty-signing-*.pfx' -File -Force).Count
+            $leftRoots = @(Get-ChildItem -LiteralPath $scopeTemp -Filter 'noctty-artifact-signing-*' -Directory -Force).Count
+            $wrong += @(
+                if ($reported['live'] -cne '0') { "live certificates=$($reported['live'])" }
+                if ($leftPfx -ne 0) { "temporary PFX files left=$leftPfx" }
+                if ($leftRoots -ne $expected.roots) { "Artifact Signing roots left=$leftRoots" }
+                if ($null -eq $expected.warning) {
+                    if ($result.Text -match 'Packaging cleanup failed') { 'cleanup warning' }
+                }
+                elseif ($result.Text -notmatch ('Packaging cleanup failed: [^\n]*' + [regex]::Escape($expected.warning))) { 'cleanup warning' }
+            )
+            if ($wrong.Count -ne 0) {
+                throw "The packager, run with $(if ($invocation -eq 'dot') { 'a dot-source inside a function' } else { '&' }), misbehaved for the $($scopeCase.Key) case: $($wrong -join ', ')"
+            }
         }
     }
 
