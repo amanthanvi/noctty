@@ -39,6 +39,13 @@ evidence and method once their count and the sha256 of their ids match its range
 other row new at the tip was read; a row whose change comes only from 1B.9's port of an upstream commit reads
 `port of <sha> (§7.6)`.
 
+## At forward merge 3 (3cbcd6d37)
+
+1B.9's last forward merge (main bb74e9ece) regenerated both ledgers once more, from the ledgers committed at the 1B.9
+code head, with `--tip 3cbcd6d37`, `--forward bb74e9ece` added to the residual generator's fork-side parents, and
+`--fork bb74e9ece` for the dropped-delta generator. The residual generator left 6 rows to read. The dropped-delta
+generator left the 79,997 uucode rows, which match D-uucode-file and are collapsed again, and 22 others, each read.
+
 `plans/1b/dropped-delta.tsv` stores the 79,997 fork-delta rows of `src/build/uucode_tables.zig` as one row,
 `D-uucode-file` (QR-90 (a)); its header gives the rule that reproduces their count and the sha256 of their ids from a
 regenerated ledger. To use the committed ledger as `--prior`, give every one of those ids D-uucode-file's
