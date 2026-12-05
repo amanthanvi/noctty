@@ -592,13 +592,18 @@ Each item names an area file and the paths and symbols its entries cover.
   `$runtimeFiles`; the third-party license notices both packages carry,
   `dist/windows/THIRD-PARTY-NOTICES.txt`, staged under `share\`, and the
   inventory behind them (`llvm-pdbutil` file lists, `@embedFile`, provenance
-  notes, `src/terminfo/caps.zig`, which carries ncurses' notice, and the
+  notes, `src/terminfo/caps.zig`, which carries ncurses' notice,
+  `src/terminal/xt_checksum.zig`, which carries xterm's, the Unicode tables
+  checked into `src/build/uucode_tables.zig`, translate-c's
+  `lib/helpers.zig` (`pkg/translate-c/build.zig.zon`), and the
   glyph sources in Nerd Fonts' `font-patcher` and
   `SymbolsNerdFont-Regular.ttf` cmap); the Inno Setup runtime inventory
   (`SetupLdr.dpr`, `Setup.dpr`, `ISCC.exe` and `ISCmplr.dll`;
   `Find-InnoSetupCompiler`, `Assert-InnoSetupCompilerVersion`,
   `Write-InnoSetupLicense`, the Setup agreement addendum, and the notice
-  pins in `Contracts.90-Workflows.ps1`)), release workflows and package managers
+  pins in `Contracts.90-Workflows.ps1`); the portable ZIP's `ghostty-vt.dll`
+  placeholder, historical since v1.4.100 retired it), release workflows and
+  package managers
   (WinGet, Scoop, Chocolatey): `scripts/release-publication-state.ps1`
   (`Get-ReleaseByTag`, `Assert-RemoteReleaseTag`, `Get-CreatedReleaseDraft`,
   `Confirm-ReleasePublication`), `scripts/release-evidence.ps1`

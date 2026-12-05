@@ -417,6 +417,8 @@
         "pkg/highway/src/detect.zig",
         "pkg/dcimgui/ext.cpp",
         "src/terminfo/caps.zig",
+        "src/terminal/xt_checksum.zig",
+        "pkg/translate-c/**",
         "src/font/embedded.zig",
         "vendor/nerd-fonts/**",
         "scripts/**",

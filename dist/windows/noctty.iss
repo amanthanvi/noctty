@@ -89,6 +89,15 @@ Type: files; Name: "{app}\LICENSE-conpty.txt"
 Type: files; Name: "{app}\ghostty-vt.dll"
 Type: files; Name: "{app}\share\pkgconfig\libghostty-vt.pc"
 Type: dirifempty; Name: "{app}\share\pkgconfig"
+; Remove Monokai Pro themes installed by earlier packages.
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Classic"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Light"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Light Sun"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Machine"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Octagon"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Ristretto"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Spectrum"
 ; Remove pre-rename WingHostty binaries and shortcuts left behind when an
 ; existing install upgrades in-place (same AppId, new file names).
 Type: files; Name: "{app}\winghostty.exe"

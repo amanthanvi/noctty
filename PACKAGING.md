@@ -179,7 +179,13 @@ To refresh the pin:
    encoding.
 5. Package both architectures with `-RequireConPty`; the packager re-verifies
    the archive, each extracted file, and both PE machine types before staging.
-6. Read Microsoft Terminal's `NOTICE.md`, `src/inc/LibraryIncludes.h`,
+6. Build (it stages the new pair) and run
+   `test/windows/hidden-win11-conpty-width.ps1` and
+   `test/windows/hidden-win11-conpty-passthru.ps1` against `zig-out\bin`;
+   ship the pin only when both pass. They check that the new pair gives each
+   code point the width noctty does and still passes the prompt-time mode
+   resets on to noctty.
+7. Read Microsoft Terminal's `NOTICE.md`, `src/inc/LibraryIncludes.h`,
    `vcpkg.json`, the dependency pins under `dep/` and every
    `oss/*/cgmanifest.json` at the release tag that matches the new version.
    Check the licenses of pinned header-only dependencies such as GSL, and
@@ -188,12 +194,6 @@ To refresh the pin:
    of its Unicode Character Database and X Window System color names entries
    as well: `NOTICE.md` lists neither. The package itself carries no NOTICE
    file.
-7. Build (it stages the new pair) and run
-   `test/windows/hidden-win11-conpty-width.ps1` and
-   `test/windows/hidden-win11-conpty-passthru.ps1` against `zig-out\bin`;
-   ship the pin only when both pass. They check that the new pair gives each
-   code point the width noctty does and still passes the prompt-time mode
-   resets on to noctty.
 
 Microsoft's MIT text is committed as `dist/windows/LICENSE-conpty.txt` and is
 staged beside noctty's `LICENSE` in every portable and installer package. It
@@ -201,7 +201,7 @@ covers Microsoft's own code in ConPTY, not the third-party code inside
 `OpenConsole.exe`.
 
 The license notices for every other third-party component the packages carry
-(the libraries and fonts compiled into `noctty.exe`, the Zig runtime in
+(the libraries, fonts and Unicode tables in `noctty.exe`, the Zig runtime in
 `noctty.com`, Microsoft's interface in `noctty-terminal-handoff-proxy.dll`,
 the third-party code in ConPTY's `OpenConsole.exe` and in `Setup.exe`, and
 the themes and shell scripts under `share`) are in
@@ -217,7 +217,7 @@ source files compiled in, but not data embedded in them, `@embedFile`
 targets, Zig files that hold only tables, or the parts of a package under
 their own licenses (a subdirectory's COPYING, a license audit), so check
 those as well. It also cannot see inside a prebuilt binary noctty
-redistributes. Follow step 6 above whenever the ConPTY pin in
+redistributes. Follow step 7 above whenever the ConPTY pin in
 `dist/windows/conpty-redist.json` changes. Re-check entry 33 whenever the
 Chocolatey Inno Setup `--version` pin in `.github/workflows/release.yml`
 changes, or when `Compression`, `ArchiveExtraction`, or `WizardStyle`

@@ -73,6 +73,18 @@ $zigOutBin = Join-Path $repoRoot "zig-out/bin"
 $zigOutShare = Join-Path $repoRoot "zig-out/share"
 $exePath = Join-Path $zigOutBin "noctty.exe"
 $buildCapabilitiesPath = Join-Path $zigOutBin "noctty-build-capabilities.json"
+# The Monokai Pro license prohibits redistribution (https://monokai.pro/license).
+$themesExcludedFromDistribution = @(
+    "Monokai Classic",
+    "Monokai Pro",
+    "Monokai Pro Light",
+    "Monokai Pro Light Sun",
+    "Monokai Pro Machine",
+    "Monokai Pro Octagon",
+    "Monokai Pro Ristretto",
+    "Monokai Pro Spectrum"
+)
+
 # Paths under zig-out\bin; each is staged at the portable root under its leaf
 # name.
 $runtimeFiles = @(
@@ -741,6 +753,14 @@ try {
 
     if (Test-Path -LiteralPath $zigOutShare) {
         Copy-Tree -Source $zigOutShare -Destination $portableRoot
+    }
+
+    $stagedThemesDir = Join-Path $portableRoot "share\ghostty\themes"
+    foreach ($theme in $themesExcludedFromDistribution) {
+        $stagedTheme = Join-Path $stagedThemesDir $theme
+        if (Test-Path -LiteralPath $stagedTheme) {
+            Remove-Item -LiteralPath $stagedTheme -Force
+        }
     }
     # A -Demit-lib-vt=true build installs libghostty-vt's pkg-config file
     # into zig-out\share, and packaging copies the tree as it finds it, so a

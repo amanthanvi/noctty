@@ -80,6 +80,56 @@ Invoke-ContractTable -Contracts @(
         Description = 'package-manager preflight invokes the WinGet architecture gate'
     }
 )
+
+# Both artifacts use the same filtered stage. Pin the public file names and
+# ensure removal happens before either artifact or the manifest sees them.
+$excludedThemeList = @'
+$themesExcludedFromDistribution = @(
+    "Monokai Classic",
+    "Monokai Pro",
+    "Monokai Pro Light",
+    "Monokai Pro Light Sun",
+    "Monokai Pro Machine",
+    "Monokai Pro Octagon",
+    "Monokai Pro Ristretto",
+    "Monokai Pro Spectrum"
+)
+'@
+$excludedThemeDeletes = @'
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Classic"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Light"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Light Sun"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Machine"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Octagon"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Ristretto"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Spectrum"
+'@
+$normalizedThemeList = (ConvertTo-CanonicalText -Text $excludedThemeList).TrimEnd()
+$normalizedThemeDeletes = (ConvertTo-CanonicalText -Text $excludedThemeDeletes).TrimEnd()
+Invoke-ContractTable -Contracts @(
+    @{
+        File = $windowsPackager
+        Content = { ConvertTo-CanonicalText -Text (Get-Content -LiteralPath $windowsPackager -Raw) }
+        Pattern = '(?m)^' + [regex]::Escape($normalizedThemeList) + '$'
+        Kind = 'Text'
+        Description = 'Windows packages exclude the eight Monokai Pro theme file names'
+    }
+    @{
+        File = $windowsPackager
+        Pattern = '(?ms)^    Write-Host "Packaging phase: stage portable tree"(?:(?!^    \[System\.IO\.Compression\.ZipFile\]::CreateFromDirectory\(|^    Write-PortablePayloadManifest\b).)*?^        Copy-Tree -Source \$zigOutShare -Destination \$portableRoot\r?\n    \}\s*^    \$stagedThemesDir = Join-Path \$portableRoot "share\\ghostty\\themes"\s+foreach \(\$theme in \$themesExcludedFromDistribution\) \{\s+\$stagedTheme = Join-Path \$stagedThemesDir \$theme\s+if \(Test-Path -LiteralPath \$stagedTheme\) \{\s+Remove-Item -LiteralPath \$stagedTheme -Force\s+\}\s+\}(?:(?!^    Write-PortablePayloadManifest\b).)*?^    \[System\.IO\.Compression\.ZipFile\]::CreateFromDirectory\(\s*\$portableRoot,\s*\$zipPath,.*?^    Write-PortablePayloadManifest -PayloadRoot \$portableRoot -OutputPath \$manifestPath\b.*?"/DStageDir=\$portableRoot"'
+        Kind = 'Workflow'
+        Description = 'Windows packaging removes excluded themes after the share copy and before the portable ZIP, manifest and Setup'
+    }
+    @{
+        File = (Join-Path $repoRoot 'dist\windows\noctty.iss')
+        Content = { ConvertTo-CanonicalText -Text (Get-Content -LiteralPath (Join-Path $repoRoot 'dist\windows\noctty.iss') -Raw) }
+        Pattern = '(?ms)^\[InstallDelete\]\n[^\[]*?^' + [regex]::Escape($normalizedThemeDeletes) + '$'
+        Kind = 'Text'
+        Description = 'Windows Setup removes the eight previously installed Monokai Pro theme files'
+    }
+)
+
 if (Test-Path -LiteralPath (Join-Path $repoRoot 'src\build\docker\debian')) {
     throw 'The unreferenced GTK application Docker residue must remain deleted from the Windows-only fork.'
 }
