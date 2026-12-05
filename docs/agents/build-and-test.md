@@ -11,10 +11,12 @@ in [log/](log/README.md).
 - **Build:** `zig build` (also stages the pinned `conpty.dll` and
   `OpenConsole.exe` beside the exe; staging traps: the 2026-10-10 bundled
   ConPTY entry in `log/conpty.md`)
-- **Test (Zig):** `zig build test -Demit-test-exe=true --summary all`
+- **Test (Zig):** `zig build test -Demit-test-exe=true --summary all --test-timeout 120s`
   (full suite, several thousand tests, several minutes). This is the only invocation that
   is trustworthy on its own, and `--summary all` is part of it: the count is
-  the evidence.
+  the evidence. `--test-timeout 120s` has Zig 0.17.1's build runner report a
+  test still running after two minutes as timed out instead of waiting on it
+  (CI passes it on every `zig build test` step).
   - `-Dtest-shards=4` runs it as four concurrent processes with the same
     count, about a third of the time (test-harnesses.md: 2026-11-11
     TEST-SHARDS-01).
@@ -28,8 +30,9 @@ in [log/](log/README.md).
     whose fully qualified name (file path, `.test.`, test name) contains the
     token, for quick iteration; it is not evidence on its own. Read the
     count: the `N/M tests passed` line counts the matching tests plus about
-    70 unnamed `test { ... }` blocks that no filter excludes, so a token that
-    matches nothing still reports about 70 passes, not zero. Use `ConPTY` to
+    90 unnamed `test { ... }` blocks that no filter excludes (87 at 1B.6),
+    so a token that matches nothing still reports about 90 passes, not
+    zero. Use `ConPTY` to
     reach the probe tests in `src/pty_transport_probe.zig`. A filtered build
     compiles the whole tree, about a minute.
     `Build Summary: 41/41 steps succeeded` counts build steps, not tests.

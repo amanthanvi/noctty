@@ -98,6 +98,15 @@ function Write-InnoSetupLicense {
     [IO.File]::WriteAllText($OutputPath, $agreement)
 }
 
+# Whether a bundled theme's name is one of the Monokai Pro themes, whose
+# license forbids redistribution (https://monokai.pro/license). The packager's
+# Remove-UndistributableThemes and Assert-PortableNoticeArchive both use it.
+function Test-UndistributableThemeName {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Name)
+
+    return $Name -match '(?i)^Monokai (Pro|Classic)\b'
+}
+
 function Assert-PortableNoticeArchive {
     param(
         [Parameter(Mandatory)] [string] $ZipPath,
@@ -115,6 +124,16 @@ function Assert-PortableNoticeArchive {
         })
         if ($noticesEntries.Count -ne 1) {
             throw "Expected one portable ZIP entry at $noticesEntryPath, found $($noticesEntries.Count)."
+        }
+        # Nor any theme whose license forbids redistributing it.
+        $undistributableThemes = @($archive.Entries | ForEach-Object {
+            if ($_.FullName.Replace('\', '/') -match '(?:^|/)share/ghostty/themes/(?<theme>[^/]+)$' -and
+                (Test-UndistributableThemeName -Name $Matches['theme'])) {
+                $_.FullName
+            }
+        })
+        if ($undistributableThemes.Count -ne 0) {
+            throw "Portable ZIP carries themes whose license forbids redistributing them: $($undistributableThemes -join ', ')."
         }
         $noticesEntry = $noticesEntries[0]
         $noticesStream = $noticesEntry.Open()

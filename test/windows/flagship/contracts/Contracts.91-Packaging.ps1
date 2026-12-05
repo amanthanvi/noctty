@@ -80,6 +80,180 @@ Invoke-ContractTable -Contracts @(
         Description = 'package-manager preflight invokes the WinGet architecture gate'
     }
 )
+
+# Both artifacts use the same filtered stage. Pin the public file names and
+# ensure removal happens, failing closed, after the last step that stages
+# share\ and before either artifact or the manifest sees the stage.
+$excludedThemeList = @'
+$themesExcludedFromDistribution = @(
+    "Monokai Classic",
+    "Monokai Pro",
+    "Monokai Pro Light",
+    "Monokai Pro Light Sun",
+    "Monokai Pro Machine",
+    "Monokai Pro Octagon",
+    "Monokai Pro Ristretto",
+    "Monokai Pro Spectrum"
+)
+'@
+$excludedThemeDeletes = @'
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Classic"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Light"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Light Sun"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Machine"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Octagon"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Ristretto"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Spectrum"
+'@
+$normalizedThemeList = (ConvertTo-CanonicalText -Text $excludedThemeList).TrimEnd()
+$normalizedThemeDeletes = (ConvertTo-CanonicalText -Text $excludedThemeDeletes).TrimEnd()
+Invoke-ContractTable -Contracts @(
+    @{
+        File = $windowsPackager
+        Content = { ConvertTo-CanonicalText -Text (Get-Content -LiteralPath $windowsPackager -Raw) }
+        Pattern = '(?m)^' + [regex]::Escape($normalizedThemeList) + '$'
+        Kind = 'Text'
+        Description = 'Windows packages exclude the eight Monokai Pro theme file names'
+    }
+    @{
+        File = $windowsPackager
+        Pattern = '(?ms)^    Write-Host "Packaging phase: stage portable tree"(?:(?!^    \[System\.IO\.Compression\.ZipFile\]::CreateFromDirectory\(|^    Write-PortablePayloadManifest\b).)*?^        Copy-Tree -Source \$zigOutShare -Destination \$portableRoot\r?$(?:(?!^    \[System\.IO\.Compression\.ZipFile\]::CreateFromDirectory\(|^    Write-PortablePayloadManifest\b).)*?^    Copy-Item -LiteralPath \$thirdPartyNoticesPath -Destination \$thirdPartyNoticesStaged -Force\r?$(?:(?!^    \[System\.IO\.Compression\.ZipFile\]::CreateFromDirectory\(|^    Write-PortablePayloadManifest\b|^\s*(?:Copy-Item|Copy-Tree|New-Item|Move-Item|Set-Content|Out-File)\b).)*?^    Remove-UndistributableThemes -ThemesDirectory \(Join-Path \$portableRoot "share\\ghostty\\themes"\) -Names \$themesExcludedFromDistribution\r?\n    Write-Host "Packaging phase: create portable zip"\r?$(?:(?!^    Write-PortablePayloadManifest\b).)*?^    \[System\.IO\.Compression\.ZipFile\]::CreateFromDirectory\(\s*\$portableRoot,\s*\$zipPath,.*?^    Write-PortablePayloadManifest -PayloadRoot \$portableRoot -OutputPath \$manifestPath\b.*?"/DStageDir=\$portableRoot"'
+        Kind = 'Workflow'
+        Description = 'Windows packaging removes the excluded themes, failing closed, after the last step that stages share and immediately before the portable ZIP, manifest and Setup'
+    }
+    @{
+        File = (Join-Path $repoRoot 'dist\windows\noctty.iss')
+        Content = { ConvertTo-CanonicalText -Text (Get-Content -LiteralPath (Join-Path $repoRoot 'dist\windows\noctty.iss') -Raw) }
+        Pattern = '(?ms)^\[InstallDelete\]\n[^\[]*?^' + [regex]::Escape($normalizedThemeDeletes) + '$'
+        Kind = 'Text'
+        Description = 'Windows Setup removes the eight previously installed Monokai Pro theme files'
+    }
+)
+
+# The exclusion runs on disposable fixtures: the packager's own
+# Remove-UndistributableThemes, taken from its AST, on a staged themes
+# folder, and the built-ZIP check Assert-PortableNoticeArchive.
+. (Join-Path $repoRoot 'scripts/windows-package-notices.ps1')
+function Assert-ThemeExclusionFailure {
+    param([scriptblock] $Check, [string] $ExpectedMessage)
+
+    try {
+        & $Check
+    }
+    catch {
+        if ($_.Exception.Message -cnotmatch $ExpectedMessage) { throw }
+        return
+    }
+    throw "Theme exclusion control expected a failure matching: $ExpectedMessage"
+}
+
+function New-ThemeExclusionStage {
+    param([string] $Root, [string] $Name, [string[]] $Themes)
+
+    $path = Join-Path $Root $Name
+    [void][IO.Directory]::CreateDirectory($path)
+    foreach ($theme in $Themes) {
+        [IO.File]::WriteAllText((Join-Path $path $theme), "palette = 0=#000000`n")
+    }
+    return $path
+}
+
+function Invoke-ThemeExclusionControls {
+    param([string] $RepoRoot, [string] $Packager, [string] $ThemeList)
+
+    $parseErrors = $null
+    $packagerAst = [System.Management.Automation.Language.Parser]::ParseFile($Packager, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors.Count -ne 0) {
+        throw "scripts\package-windows.ps1 does not parse: $($parseErrors[0].Message)"
+    }
+    $definitions = @(Get-NamedFunctionDefinitions -Ast $packagerAst -Name 'Remove-UndistributableThemes')
+    $calls = @(Get-NamedCommands -Ast $packagerAst -Name 'Remove-UndistributableThemes')
+    if ($definitions.Count -ne 1 -or $calls.Count -ne 1) {
+        throw "scripts\package-windows.ps1 must define Remove-UndistributableThemes once and call it once (found $($definitions.Count) and $($calls.Count))."
+    }
+    . ([scriptblock]::Create($definitions[0].Extent.Text))
+
+    $names = @([regex]::Matches($ThemeList, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+    if ($names.Count -ne 8) {
+        throw "Theme exclusion controls expected the eight listed names, found $($names.Count)."
+    }
+    # Other bundled themes the pattern must leave alone.
+    $kept = @('Dracula', 'Monokai Remastered', 'Monokai Soda', 'Monokai Vivid')
+
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $fixture = Join-Path $RepoRoot ('.zig-cache\theme-exclusion-contract-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($fixture)
+    try {
+        # All eight staged: each removed, every other theme kept.
+        $themes = New-ThemeExclusionStage -Root $fixture -Name 'all' -Themes ($names + $kept)
+        Remove-UndistributableThemes -ThemesDirectory $themes -Names $names
+        $left = @(Get-ChildItem -LiteralPath $themes -Force | ForEach-Object Name | Sort-Object)
+        if (($left -join '|') -cne (@($kept | Sort-Object) -join '|')) {
+            throw "Remove-UndistributableThemes left '$($left -join '|')' where '$(@($kept | Sort-Object) -join '|')' was expected."
+        }
+
+        # A listed theme the stage lacks (a theme pin renamed or dropped it).
+        $themes = New-ThemeExclusionStage -Root $fixture -Name 'missing' -Themes (@($names | Select-Object -Skip 1) + $kept)
+        Assert-ThemeExclusionFailure -ExpectedMessage "^Excluded theme '$([regex]::Escape($names[0]))' is not in the staged themes\. If the theme pin dropped it, .*keep its \[InstallDelete\] line" -Check {
+            Remove-UndistributableThemes -ThemesDirectory $themes -Names $names
+        }
+
+        # No themes folder in the stage: its own error, not the first listed name.
+        $themes = Join-Path $fixture 'no-themes'
+        Assert-ThemeExclusionFailure -ExpectedMessage '^No themes are staged: .*no-themes is not a folder\.$' -Check {
+            Remove-UndistributableThemes -ThemesDirectory $themes -Names $names
+        }
+
+        # A Monokai Pro theme the list does not name (a theme pin added it).
+        $themes = New-ThemeExclusionStage -Root $fixture -Name 'extra' -Themes ($names + $kept + @('Monokai Pro X'))
+        Assert-ThemeExclusionFailure -ExpectedMessage 'remain: Monokai Pro X\. ' -Check {
+            Remove-UndistributableThemes -ThemesDirectory $themes -Names $names
+        }
+
+        # The built ZIP: one holding a Monokai Pro theme fails, under either
+        # separator; a clean one passes.
+        $noticePath = Join-Path $fixture 'source-notice.txt'
+        [IO.File]::WriteAllText($noticePath, 'notice bytes')
+        foreach ($case in @(
+            @{ Name = 'clean'; Themes = @('noctty/share/ghostty/themes/Dracula', 'noctty/share/ghostty/themes/Monokai Soda') },
+            @{ Name = 'forward-slash'; Themes = @('noctty/share/ghostty/themes/Dracula', 'noctty/share/ghostty/themes/Monokai Pro Spectrum'); Failure = 'forbids redistributing them: noctty/share/ghostty/themes/Monokai Pro Spectrum\.$' },
+            @{ Name = 'backslash'; Themes = @('noctty\share\ghostty\themes\monokai classic'); Failure = 'forbids redistributing them: noctty\\share\\ghostty\\themes\\monokai classic\.$' }
+        )) {
+            $zipPath = Join-Path $fixture "$($case.Name).zip"
+            $archive = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
+            try {
+                foreach ($entry in @(@{ Name = 'noctty/share/doc/noctty/THIRD-PARTY-NOTICES.txt'; Body = 'notice bytes' }) +
+                    @($case.Themes | ForEach-Object { @{ Name = $_; Body = "palette = 0=#000000`n" } })) {
+                    $bytes = [Text.Encoding]::UTF8.GetBytes($entry.Body)
+                    $stream = $archive.CreateEntry($entry.Name).Open()
+                    try { $stream.Write($bytes, 0, $bytes.Length) }
+                    finally { $stream.Dispose() }
+                }
+            }
+            finally { $archive.Dispose() }
+
+            if ($case.Failure) {
+                Assert-ThemeExclusionFailure -ExpectedMessage $case.Failure -Check {
+                    Assert-PortableNoticeArchive -ZipPath $zipPath -NoticePath $noticePath
+                }
+            } else {
+                Assert-PortableNoticeArchive -ZipPath $zipPath -NoticePath $noticePath
+            }
+        }
+    }
+    finally {
+        $resolvedFixture = (Resolve-Path -LiteralPath $fixture).Path
+        if (-not $resolvedFixture.StartsWith((Join-Path $RepoRoot '.zig-cache\theme-exclusion-contract-'), [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Theme exclusion controls fixture escaped the intended directory.'
+        }
+        Remove-Item -LiteralPath $resolvedFixture -Recurse -Force
+    }
+}
+
+Invoke-ThemeExclusionControls -RepoRoot $repoRoot -Packager $windowsPackager -ThemeList $excludedThemeList
+Write-Host 'Theme exclusion controls: PASS (stage removal fails closed, built-ZIP check).'
+
 if (Test-Path -LiteralPath (Join-Path $repoRoot 'src\build\docker\debian')) {
     throw 'The unreferenced GTK application Docker residue must remain deleted from the Windows-only fork.'
 }

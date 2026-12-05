@@ -141,48 +141,46 @@ inline fn invalidCodepoint(cp: anytype) bool {
 
 /// This is all the structures and data for the precomputed lookup table
 /// for all possible permutations of state and grapheme break properties.
-/// Precomputation requires 2^13 keys of 4 bit values so the whole table is
-/// 8KB.
+/// Precomputation requires 2^13 keys of byte-sized values so the whole
+/// table is 8KB.
 const Precompute = struct {
     const Key = packed struct(u13) {
         state: uucode.grapheme.BreakState,
-        gb1: uucode.x.types.GraphemeBreakNoControl,
-        gb2: uucode.x.types.GraphemeBreakNoControl,
+        gb1: uucode.types.GraphemeBreakNoControl,
+        gb2: uucode.types.GraphemeBreakNoControl,
 
         fn index(self: Key) usize {
             return @intCast(@as(u13, @bitCast(self)));
         }
     };
 
-    const Value = packed struct(u4) {
+    const Value = packed struct(u8) {
         result: bool,
         state: uucode.grapheme.BreakState,
+
+        /// Explicit padding to give the struct a power-of-two backing
+        /// integer, for the same reason as `Properties._padding` (avoids
+        /// exotic-width LLVM integer accesses that defeat register
+        /// promotion). @sizeOf was already 1, so the table stays 8KB.
+        _padding: u4 = 0,
     };
 
     const data = precompute: {
         var result: [std.math.maxInt(u13) + 1]Value = undefined;
 
-        const max_state_int = blk: {
-            var max: usize = 0;
-            for (@typeInfo(uucode.grapheme.BreakState).@"enum".fields) |field| {
-                if (field.value > max) max = field.value;
-            }
-            break :blk max;
-        };
-
-        @setEvalBranchQuota(10_000);
-        const info = @typeInfo(uucode.x.types.GraphemeBreakNoControl).@"enum";
-        for (0..max_state_int + 1) |state_int| {
-            for (info.fields) |field1| {
-                for (info.fields) |field2| {
-                    var state: uucode.grapheme.BreakState = @enumFromInt(state_int);
+        @setEvalBranchQuota(20_000);
+        const info = @typeInfo(uucode.types.GraphemeBreakNoControl).@"enum";
+        for (0..uucode.grapheme.BreakState.table_len) |state_int| {
+            for (info.field_names) |field1| {
+                for (info.field_names) |field2| {
+                    var state: uucode.grapheme.BreakState = .fromTableIndex(state_int);
 
                     const key: Key = .{
-                        .gb1 = @field(uucode.x.types.GraphemeBreakNoControl, field1.name),
-                        .gb2 = @field(uucode.x.types.GraphemeBreakNoControl, field2.name),
+                        .gb1 = @field(uucode.types.GraphemeBreakNoControl, field1),
+                        .gb2 = @field(uucode.types.GraphemeBreakNoControl, field2),
                         .state = state,
                     };
-                    const v = uucode.x.grapheme.computeGraphemeBreakNoControl(
+                    const v = uucode.grapheme.computeGraphemeBreakNoControl(
                         key.gb1,
                         key.gb2,
                         &state,
@@ -321,6 +319,37 @@ test "grapheme width: emoji sequences" {
     try testing.expectEqual(GraphemeWidth{ .len = 3, .width = 2 }, graphemeWidth(u21, &.{ 0x23, 0xFE0F, 0x20E3 }));
     try testing.expectEqual(GraphemeWidth{ .len = 2, .width = 1 }, graphemeWidth(u21, &.{ '1', 0x20E3 }));
     try testing.expectEqual(GraphemeWidth{ .len = 2, .width = 2 }, graphemeWidth(u21, &.{ 0x1F44B, 0x1F3FF }));
+}
+
+test "grapheme width: emoji modifiers widen text-default bases" {
+    const testing = std.testing;
+
+    // Every emoji that accepts a skin tone but is drawn as text by
+    // default (Emoji_Modifier_Base minus Emoji_Presentation in
+    // emoji-data.txt). Each is narrow on its own, and a modifier asks
+    // for its emoji form, which is wide.
+    const bases = [_]u21{
+        0x261D,  0x26F9,  0x270C,  0x270D,  0x1F3CB,
+        0x1F3CC, 0x1F574, 0x1F575, 0x1F590,
+    };
+    for (bases) |base| {
+        try testing.expectEqual(GraphemeWidth{ .len = 1, .width = 1 }, graphemeWidth(u21, &.{base}));
+        for (0x1F3FB..0x1F400) |modifier_usize| {
+            const modifier: u21 = @intCast(modifier_usize);
+            try testing.expectEqual(GraphemeWidthEffect.wide, graphemeWidthEffect(base, modifier));
+            try testing.expectEqual(GraphemeWidth{ .len = 2, .width = 2 }, graphemeWidth(u21, &.{ base, modifier }));
+        }
+    }
+
+    // A modifier after anything else starts its own cluster.
+    try testing.expectEqual(GraphemeWidth{ .len = 1, .width = 1 }, graphemeWidth(u21, &.{ 'a', 0x1F3FB }));
+    try testing.expectEqual(GraphemeWidth{ .len = 1, .width = 2 }, graphemeWidth(u21, &.{0x1F3FB}));
+
+    // The exception is a Prepend code point, which joins whatever comes
+    // after it (Unicode rule GB9b). A modifier then widens the cluster,
+    // as any other visible code point does.
+    try testing.expectEqual(GraphemeWidth{ .len = 2, .width = 2 }, graphemeWidth(u21, &.{ 0x0600, 'a' }));
+    try testing.expectEqual(GraphemeWidth{ .len = 2, .width = 2 }, graphemeWidth(u21, &.{ 0x0600, 0x1F3FB }));
 }
 
 test "grapheme width: spacing marks can widen narrow clusters" {

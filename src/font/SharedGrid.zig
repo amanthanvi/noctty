@@ -30,10 +30,12 @@ const Collection = font.Collection;
 const Face = font.Face;
 const Glyph = font.Glyph;
 const Library = font.Library;
+const DeferredFace = font.DeferredFace;
 const Metrics = font.Metrics;
 const Presentation = font.Presentation;
 const Style = font.Style;
 const RenderOptions = font.Glyph.RenderOptions;
+const global = @import("../global.zig");
 
 const log = std.log.scoped(.font_shared_grid);
 
@@ -60,13 +62,15 @@ metrics: Metrics,
 /// this directly if they need to i.e. access the atlas directly. Because
 /// callers can use this lock directly, maintainers need to be extra careful
 /// to review call sites to ensure they are using the lock correctly.
-lock: std.Thread.RwLock,
+lock: std.Io.RwLock,
 
 pub const init_tw = tripwire.module(enum {
     codepoints_capacity,
     glyphs_capacity,
     reload_metrics,
 }, init);
+
+pub const InitError = std.mem.Allocator.Error || Collection.UpdateMetricsError;
 
 /// Initialize the grid.
 ///
@@ -80,7 +84,7 @@ pub const init_tw = tripwire.module(enum {
 pub fn init(
     alloc: Allocator,
     resolver: CodepointResolver,
-) !SharedGrid {
+) InitError!SharedGrid {
     const tw = init_tw;
 
     // We need to support loading options since we use the size data
@@ -95,7 +99,7 @@ pub fn init(
         .resolver = resolver,
         .atlas_grayscale = atlas_grayscale,
         .atlas_color = atlas_color,
-        .lock = .{},
+        .lock = .init,
         .metrics = undefined, // Loaded below
     };
 
@@ -162,14 +166,14 @@ pub fn getIndex(
     // Fast path: the cache has the value. This is almost always true and
     // only requires a read lock.
     {
-        self.lock.lockShared();
-        defer self.lock.unlockShared();
+        self.lock.lockSharedUncancelable(global.io());
+        defer self.lock.unlockShared(global.io());
         if (self.codepoints.get(key)) |v| return v;
     }
 
     // Slow path: we need to search this codepoint
-    self.lock.lock();
-    defer self.lock.unlock();
+    self.lock.lockUncancelable(global.io());
+    defer self.lock.unlock(global.io());
 
     // Try to get it, if it is now in the cache another thread beat us to it.
     const gop = try self.codepoints.getOrPut(alloc, key);
@@ -185,10 +189,40 @@ pub fn getIndex(
         // because getFace doesn't work with special fonts.
         if (idx.special() != null) break :preload;
 
-        // Load the face in case its deferred. If this fails then we would've
-        // failed to load it in the future anyways so we want to undo all
-        // the caching we did.
-        _ = try self.resolver.collection.getFace(idx);
+        // Load the face in case its deferred. The errors listed below
+        // mean the face has no file we can open or read, so it never will
+        // load: treat the codepoint as having no font and cache that.
+        // Returning the error would make the caller drop everything around
+        // this codepoint (the renderer clears the whole row) and retry the
+        // same failing load on every frame. Anything else, running out of
+        // memory included, is returned and the errdefer above forgets this
+        // lookup.
+        //
+        // The switch is over anyerror because the error set depends on the
+        // font backend: the fontconfig errors exist only with fontconfig,
+        // FontHasNoFile and FontPathCantDecode only with CoreText, and a
+        // prong naming an error outside the set does not compile.
+        _ = self.resolver.collection.getFace(idx) catch |err| switch (@as(anyerror, err)) {
+            error.FontconfigNoMatch,
+            error.FontconfigTypeMismatch,
+            error.FontconfigNoId,
+            error.FontHasNoFile,
+            error.FontPathCantDecode,
+            error.CannotOpenResource,
+            error.UnknownFileFormat,
+            error.InvalidFileFormat,
+            => {
+                // noctty: the codepoint is terminal content, so the line
+                // names the face, not the codepoint (AGENTS.md "Logging").
+                log.warn(
+                    "unable to load face style={t} index={d} err={}",
+                    .{ idx.style, idx.idx, err },
+                );
+                gop.value_ptr.* = null;
+                return null;
+            },
+            else => return err,
+        };
     }
 
     return value;
@@ -201,8 +235,8 @@ pub fn hasCodepoint(
     cp: u32,
     p: ?Presentation,
 ) bool {
-    self.lock.lockShared();
-    defer self.lock.unlockShared();
+    self.lock.lockSharedUncancelable(global.io());
+    defer self.lock.unlockShared(global.io());
     return self.resolver.collection.hasCodepoint(
         idx,
         cp,
@@ -236,8 +270,8 @@ pub fn renderCodepoint(
 
     // Get the glyph for the font
     const glyph_index = glyph_index: {
-        self.lock.lockShared();
-        defer self.lock.unlockShared();
+        self.lock.lockSharedUncancelable(global.io());
+        defer self.lock.unlockShared(global.io());
         const face = try self.resolver.collection.getFace(index);
         break :glyph_index face.glyphIndex(cp) orelse return null;
     };
@@ -250,6 +284,127 @@ pub const renderGlyph_tw = tripwire.module(enum {
     get_presentation,
 }, renderGlyph);
 
+// FIXME: This gets a massive manual error set for now because there is an
+// equally massive call stack in the get_presentation tracepoint. This should
+// be consolidated into something better ASAP.
+pub const RenderGlyphError = error{
+    ArrayTooLarge,
+    AtlasFull,
+    BadArgument,
+    BbxTooBig,
+    BitmapHandlingError,
+    CMapTableMissing,
+    CannotOpenResource,
+    CannotOpenStream,
+    CannotRenderGlyph,
+    CodeOverflow,
+    CorruptedFontGlyphs,
+    CorruptedFontHeader,
+    CouldNotFindContext,
+    DebugOpCode,
+    DeferredLoadingUnavailable,
+    DivideByZero,
+    ENDFInExecStream,
+    ExecutionTooLong,
+    FontHasNoFile,
+    FontPathCantDecode,
+    FontconfigFailed,
+    FontconfigNoId,
+    FontconfigNoMatch,
+    FontconfigTypeMismatch,
+    GlyphResizeFailed,
+    HarfbuzzFailed,
+    HmtxTableMissing,
+    HorizHeaderMissing,
+    Ignore,
+    IndexOutOfBounds,
+    InvalidArgument,
+    InvalidAtlasFormat,
+    InvalidCacheHandle,
+    InvalidCharMapFormat,
+    InvalidCharMapHandle,
+    InvalidCharacterCode,
+    InvalidCodeRange,
+    InvalidComposite,
+    InvalidDriverHandle,
+    InvalidFaceHandle,
+    InvalidFileFormat,
+    InvalidFrameOperation,
+    InvalidFrameRead,
+    InvalidGlyphFormat,
+    InvalidGlyphIndex,
+    InvalidHandle,
+    InvalidHeight,
+    InvalidHorizMetrics,
+    InvalidLibraryHandle,
+    InvalidMatrix,
+    InvalidOffset,
+    InvalidOpcode,
+    InvalidOutline,
+    InvalidPPem,
+    InvalidPixelSize,
+    InvalidPostTable,
+    InvalidPostTableFormat,
+    InvalidReference,
+    InvalidSVGTable,
+    InvalidSizeHandle,
+    InvalidSlotHandle,
+    InvalidState,
+    InvalidStreamHandle,
+    InvalidStreamOperation,
+    InvalidStreamRead,
+    InvalidStreamSeek,
+    InvalidStreamSkip,
+    InvalidTable,
+    InvalidVersion,
+    InvalidVertMetrics,
+    InvalidWidth,
+    LocationsMissing,
+    LowerModuleVersion,
+    MathError,
+    MissingBbxField,
+    MissingCharsField,
+    MissingEncodingField,
+    MissingFontField,
+    MissingFontboundingboxField,
+    MissingModule,
+    MissingProperty,
+    MissingSizeField,
+    MissingStartcharField,
+    MissingStartfontField,
+    NameTableMissing,
+    NestedDEFS,
+    NestedFrameAccess,
+    NoCurrentPoint,
+    NoUnicodeGlyphName,
+    OutOfMemory,
+    PathNotClosed,
+    PixelSourceNotPreMultiplied,
+    PostTableMissing,
+    RasterCorrupted,
+    RasterNegativeHeight,
+    RasterOverflow,
+    RasterUninitialized,
+    SpecialHasNoFace,
+    StackOverflow,
+    StackUnderflow,
+    Syntax,
+    TableMissing,
+    TooFewArguments,
+    TooManyCaches,
+    TooManyDrivers,
+    TooManyExtensions,
+    TooManyFunctionDefs,
+    TooManyHints,
+    TooManyInstructionDefs,
+    UnimplementedFeature,
+    UnknownFileFormat,
+    UnknownFreetypeError,
+    UnlistedObject,
+    UnsupportedGlyphFormat,
+    WrongAtlas,
+};
+
 /// Render a glyph index. This automatically determines the correct texture
 /// atlas to use and caches the result.
 pub fn renderGlyph(
@@ -258,7 +413,7 @@ pub fn renderGlyph(
     index: Collection.Index,
     glyph_index: u32,
     opts: RenderOptions,
-) !Render {
+) RenderGlyphError!Render {
     const tw = renderGlyph_tw;
 
     const key = GlyphKey.from(.{ .index = index, .glyph = glyph_index, .opts = opts });
@@ -266,14 +421,14 @@ pub fn renderGlyph(
     // Fast path: the cache has the value. This is almost always true and
     // only requires a read lock.
     {
-        self.lock.lockShared();
-        defer self.lock.unlockShared();
+        self.lock.lockSharedUncancelable(global.io());
+        defer self.lock.unlockShared(global.io());
         if (self.glyphs.get(key)) |v| return v;
     }
 
     // Slow path: we need to search this codepoint
-    self.lock.lock();
-    defer self.lock.unlock();
+    self.lock.lockUncancelable(global.io());
+    defer self.lock.unlock(global.io());
 
     const gop = try self.glyphs.getOrPut(alloc, key);
     if (gop.found_existing) return gop.value_ptr.*;
@@ -472,6 +627,134 @@ test getIndex {
     }
 }
 
+test "getIndex: face that fails to load is treated as no font" {
+    // Fontconfig can hand back a match whose charset claims a codepoint but
+    // which has no file to load. Choosing that face for the codepoint must
+    // not turn into an error: the renderer would drop the whole row and
+    // retry the load on every frame.
+    if (comptime font.options.backend != .fontconfig_freetype) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const fontconfig = @import("fontconfig");
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
+    var grid = try testGrid(.normal, alloc, lib);
+    defer grid.deinit(alloc);
+
+    // U+1F17C NEGATIVE SQUARED LATIN CAPITAL LETTER M, which the primary
+    // font does not have.
+    const cp = 0x1F17C;
+
+    const pat = fontconfig.Pattern.create();
+    {
+        const cs = fontconfig.CharSet.create();
+        defer cs.destroy();
+        try testing.expect(cs.addChar(cp));
+        try testing.expect(pat.add(.charset, .{ .char_set = cs }, false));
+    }
+    try testing.expect(pat.add(.lang, .{ .string = "en" }, false));
+    var deferred: DeferredFace = .{ .fc = .{
+        .pattern = pat,
+        .charset = (try pat.get(.charset, 0)).char_set,
+        .langset = try pat.get(.lang, 0),
+        .variations = &.{},
+    } };
+    _ = grid.resolver.collection.addDeferred(alloc, deferred, .{
+        .style = .regular,
+        .fallback = true,
+        .size_adjustment = .none,
+    }) catch |err| {
+        deferred.deinit();
+        return err;
+    };
+
+    try testing.expectEqual(null, try grid.getIndex(alloc, cp, .regular, null));
+
+    // The miss is cached rather than retried.
+    const key = CodepointKey.from(.{ .style = .regular, .codepoint = cp, .presentation = null });
+    try testing.expectEqual(@as(??Collection.Index, @as(?Collection.Index, null)), grid.codepoints.get(key));
+    try testing.expectEqual(null, try grid.getIndex(alloc, cp, .regular, null));
+}
+
+/// noctty: a Windows fallback face as discovery hands it over, owning its
+/// strings and coverage, for a font file at `path`.
+fn testWindowsDeferredFace(
+    alloc: Allocator,
+    path: []const u8,
+    coverage: []const DeferredFace.CodepointRange,
+) !DeferredFace {
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    errdefer alloc.free(path_z);
+    const family_name = try alloc.dupeSentinel(u8, "Removed Fallback", 0);
+    errdefer alloc.free(family_name);
+    const style_name = try alloc.dupeSentinel(u8, "Regular", 0);
+    errdefer alloc.free(style_name);
+    const full_name = try alloc.dupeSentinel(u8, "Removed Fallback Regular", 0);
+    errdefer alloc.free(full_name);
+    const owned_coverage = try alloc.dupe(DeferredFace.CodepointRange, coverage);
+    return .{ .win = .{
+        .alloc = alloc,
+        .path = path_z,
+        .face_index = 0,
+        .family_name = family_name,
+        .style_name = style_name,
+        .full_name = full_name,
+        .typographic_family = null,
+        .variations = &.{},
+        .color = false,
+        .coverage = owned_coverage,
+    } };
+}
+
+test "getIndex: a Windows fallback face whose file is gone is treated as no font" {
+    // noctty: discovery reads a face's coverage once per record set
+    // (F121), so a fallback font uninstalled or replaced while noctty runs
+    // still claims its codepoints, and FreeType's open of its file fails
+    // with CannotOpenResource. That must not become an error either.
+    if (comptime font.options.backend != .windows_freetype) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
+    var grid = try testGrid(.normal, alloc, lib);
+    defer grid.deinit(alloc);
+
+    // U+1F17C NEGATIVE SQUARED LATIN CAPITAL LETTER M, which the primary
+    // font does not have.
+    const cp = 0x1F17C;
+
+    // A file under the test's own temp dir that does not exist.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "removed-fallback.ttf" });
+    defer alloc.free(path);
+
+    var deferred = try testWindowsDeferredFace(alloc, path, &.{.{ .first = cp, .last = cp }});
+    _ = grid.resolver.collection.addDeferred(alloc, deferred, .{
+        .style = .regular,
+        .fallback = true,
+        .size_adjustment = .none,
+    }) catch |err| {
+        deferred.deinit();
+        return err;
+    };
+
+    try testing.expectEqual(null, try grid.getIndex(alloc, cp, .regular, null));
+
+    // The miss is cached rather than retried.
+    const key = CodepointKey.from(.{ .style = .regular, .codepoint = cp, .presentation = null });
+    try testing.expectEqual(@as(??Collection.Index, @as(?Collection.Index, null)), grid.codepoints.get(key));
+    try testing.expectEqual(null, try grid.getIndex(alloc, cp, .regular, null));
+}
+
 test "renderGlyph error after cache insert rolls back cache entry" {
     // This test verifies that when renderGlyph fails after inserting a cache
     // entry (via getOrPut), the errdefer properly removes the entry, preventing
@@ -491,8 +774,8 @@ test "renderGlyph error after cache insert rolls back cache entry" {
 
     // Get the glyph index for 'A'
     const glyph_index = glyph_index: {
-        grid.lock.lockShared();
-        defer grid.lock.unlockShared();
+        grid.lock.lockSharedUncancelable(testing.io);
+        defer grid.lock.unlockShared(testing.io);
         const face = try grid.resolver.collection.getFace(idx);
         break :glyph_index face.glyphIndex('A').?;
     };

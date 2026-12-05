@@ -196,7 +196,7 @@ jobs:
         shell: pwsh
         run: |
           $opts = @('--astdump-1a', "$env:RUNNER_TEMP/astdump-1a.exe", '--astdump-1b', "$env:RUNNER_TEMP/astdump-1b.exe")
-          python -I ci/controls.py @opts --appending --scope 1a . HEAD ci/lock-inventory-threads.tsv ci/lock-inventory-allow.txt ci/thread-entries.tsv ci/thread-anchors.tsv "$env:RUNNER_TEMP/role-control-appending"
+          python -I ci/controls.py @opts --appending --scope 1b . HEAD ci/lock-inventory-threads.tsv ci/lock-inventory-allow.txt ci/thread-entries.tsv ci/thread-anchors.tsv "$env:RUNNER_TEMP/role-control-appending"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Retain self-test summary

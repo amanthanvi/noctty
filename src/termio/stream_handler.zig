@@ -2,7 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
-const xev = @import("../global.zig").xev;
+const global = @import("../global.zig");
+const xev = global.xev;
 const apprt = @import("../apprt.zig");
 const build_config = @import("../build_config.zig");
 const configpkg = @import("../config.zig");
@@ -59,6 +60,14 @@ pub const StreamHandler = struct {
     /// The clipboard write access configuration.
     clipboard_write: configpkg.ClipboardAccess,
 
+    /// Maximum total decoded bytes per Kitty clipboard protocol
+    /// (OSC 5522) write transaction; exceeding it aborts with EFBIG.
+    clipboard_write_limit: usize,
+
+    /// Whether DECRQCRA may report the checksum of an area of the screen,
+    /// and XTCHECKSUM may change how it's calculated.
+    xt_checksum_report: bool,
+
     //---------------------------------------------------------------
     // Internal state
 
@@ -75,6 +84,18 @@ pub const StreamHandler = struct {
 
     /// The tmux control mode viewer state.
     tmux_viewer: if (tmux_enabled) ?*terminal.tmux.Viewer else void = if (tmux_enabled) null else {},
+
+    /// Session password grants for the Kitty clipboard protocol.
+    /// Requests carrying a granted password skip the permission prompt.
+    kitty_clipboard_grants: terminal.kitty.clipboard.Grants = .{},
+
+    /// The in-flight Kitty clipboard protocol (OSC 5522) write
+    /// transaction, if any.
+    kitty_clipboard_write: ?*terminal.kitty.clipboard.WriteState = null,
+
+    /// The refusal of the Kitty graphics animation commands, and its latch
+    /// on a refused chunked `a=f` (`kitty_animation_available`).
+    kitty_animation_refusal: KittyAnimationRefusal = .{},
 
     /// This is set to true when a message was written to the termio
     /// mailbox. This can be used by callers to determine if they need
@@ -102,9 +123,30 @@ pub const StreamHandler = struct {
     /// True if we have tmux control mode built in.
     pub const tmux_enabled = terminal.options.tmux_control_mode;
 
+    /// Whether DEC mode 2033 (`report_visibility`) and its query
+    /// `CSI ? 998 n` are available. They are not in Phase 1B (PLAN.md §3.6
+    /// and §9.7): a set or reset of 2033 is ignored, DECRQM 2033 is answered
+    /// as not recognized, `CSI ? 998 n` gets no reply, and no visibility
+    /// report is written (`Termio.visibilityReportBytes`). A shell gets a
+    /// report as typed text, and with no prompt-time reset a mode one program
+    /// set would send the next shell one on every tab switch or minimize.
+    /// G3-5's Phase 3 PR flips it, with those resets (PLAN.md §9.1, §9.7).
+    pub const report_visibility_available = false;
+
+    /// Whether the Kitty graphics animation commands (`a=f` transmit frame,
+    /// `a=a` control, `a=c` compose) run. They do not until Phase 3 (PLAN.md
+    /// §3.6, decision 33): the fork's renderer pacer does not drive Kitty
+    /// animation yet, so this handler refuses them before the terminal sees
+    /// them (`KittyAnimationRefusal`), and libghostty-vt keeps upstream's
+    /// animation code and tests. The Phase 3 PR `feat/kitty-animation`
+    /// removes the refusal.
+    pub const kitty_animation_available = false;
+
     pub fn deinit(self: *StreamHandler) void {
         self.apc.deinit();
         self.dcs.deinit();
+        self.kittyClipboardWriteAbort();
+        self.kitty_clipboard_grants.deinit(self.alloc);
         if (comptime tmux_enabled) tmux: {
             const viewer = self.tmux_viewer orelse break :tmux;
             viewer.deinit();
@@ -126,9 +168,12 @@ pub const StreamHandler = struct {
     pub fn changeConfig(self: *StreamHandler, config: *termio.DerivedConfig) void {
         self.osc_color_report_format = config.osc_color_report_format;
         self.clipboard_write = config.clipboard_write;
+        self.clipboard_write_limit = config.clipboard_write_limit;
         self.enquiry_response = config.enquiry_response;
+        self.xt_checksum_report = config.xt_checksum_report;
         self.terminal.setDefaultCursorStyle(config.cursor_style);
         self.terminal.setDefaultCursorBlink(config.cursor_blink);
+        self.terminal.setDefaultXtChecksum(config.xt_checksum_extension);
 
         // The config could have changed any of our colors, but the mode
         // 2031 report is sent by Termio.changeConfig. This runs on the io
@@ -138,11 +183,13 @@ pub const StreamHandler = struct {
 
     /// Inline, as upstream's is, except in Debug, where a real function
     /// keeps the renderer-state relock below recorded as its own: Zig 0.15.2
-    /// names the caller for a site inlined into it (PLAN.md §2.7 RQ11,
-    /// §19.1). Release code is the inline fn's, as Exec.zig's reader keeps
-    /// its always_inline processOutput call outside Debug.
+    /// named the caller for a site inlined into it (PLAN.md §2.7 RQ11,
+    /// §19.1), and 0.17.1 names the inline frame itself. The Debug function is
+    /// kept, by the 1B.9 ruling, as Exec.zig's Debug processOutput call is.
+    /// Release code is the inline fn's, as Exec.zig's reader keeps its
+    /// always_inline processOutput call outside Debug.
     const surface_message_writer_cc: std.builtin.CallingConvention =
-        if (builtin.mode == .Debug) .auto else .@"inline";
+        if (builtin.mode == .debug) .auto else .@"inline";
 
     fn surfaceMessageWriter(
         self: *StreamHandler,
@@ -156,7 +203,7 @@ pub const StreamHandler = struct {
             // we may have to do this.
             if (self.surface_mailbox.push(msg, .{ .instant = {} }) > 0) return;
             self.renderer_state.mutex.unlock();
-            defer self.renderer_state.mutex.lock();
+            defer self.renderer_state.mutex.lockUncancelable();
             if (self.surface_mailbox.push(msg, .{ .forever_unless = self.stopping }) > 0) return;
         }
         var dropped = msg;
@@ -189,7 +236,7 @@ pub const StreamHandler = struct {
         // wake up the renderer to allow it to process the message,
         // and then try again.
         self.renderer_state.mutex.unlock();
-        defer self.renderer_state.mutex.lock();
+        defer self.renderer_state.mutex.lockUncancelable();
         self.renderer_state.noteRenderWakeupNotify();
         self.renderer_state.noteWakeSource(.mailbox);
         renderer.Thread.sendMessage(
@@ -351,7 +398,12 @@ pub const StreamHandler = struct {
             .protected_mode_iso => self.terminal.setProtectedMode(.iso),
             .protected_mode_dec => self.terminal.setProtectedMode(.dec),
             .mouse_shift_capture => self.terminal.flags.mouse_shift_capture = if (value) .true else .false,
+            .xt_checksum_extension => if (self.xt_checksum_report) {
+                self.terminal.flags.xt_checksum = value.flags;
+            },
+            .request_xt_checksum => self.reportXtChecksum(value),
             .size_report => self.sendSizeReport(value),
+            .resize_window => self.surfaceMessageWriter(.{ .resize_window = value }),
             .xtversion => try self.reportXtversion(),
             .device_attributes => try self.deviceAttributes(value),
             .device_status => try self.deviceStatusReport(value.request),
@@ -421,10 +473,13 @@ pub const StreamHandler = struct {
             .apc_end => try self.apcEnd(value.terminated),
             .apc_put => self.apc.feed(self.alloc, value),
             .apc_put_slice => self.apc.feedSlice(self.alloc, value.bytes),
+            .kitty_clipboard => try self.kittyClipboard(value),
 
             // Unimplemented
             .title_push,
             .title_pop,
+            .kitty_dnd,
+            .osc_unknown,
             => {},
         }
     }
@@ -462,7 +517,7 @@ pub const StreamHandler = struct {
                         assert(self.tmux_viewer == null);
                         const viewer = try self.alloc.create(terminal.tmux.Viewer);
                         errdefer self.alloc.destroy(viewer);
-                        viewer.* = try .init(self.alloc);
+                        viewer.* = try .init(global.io(), self.alloc);
                         errdefer viewer.deinit();
                         self.tmux_viewer = viewer;
                         break :tmux;
@@ -532,73 +587,12 @@ pub const StreamHandler = struct {
             },
 
             .decrqss => |decrqss| {
-                var response: [128]u8 = undefined;
-                var stream = std.io.fixedBufferStream(&response);
-                const writer = stream.writer();
-
-                // Offset the stream position to just past the response prefix.
-                // We will write the "payload" (if any) below. If no payload is
-                // written then we send an invalid DECRPSS response.
-                const prefix_fmt = "\x1bP{d}$r";
-                const prefix_len = std.fmt.comptimePrint(prefix_fmt, .{0}).len;
-                stream.pos = prefix_len;
-
-                switch (decrqss) {
-                    // Invalid or unhandled request
-                    .none => {},
-
-                    .sgr => {
-                        const buf = try self.terminal.printAttributes(stream.buffer[stream.pos..]);
-
-                        // printAttributes wrote into our buffer, so adjust the stream
-                        // position
-                        stream.pos += buf.len;
-
-                        try writer.writeByte('m');
-                    },
-
-                    .decscusr => {
-                        const blink = self.terminal.modes.get(.cursor_blinking);
-                        const style: u8 = switch (self.terminal.screens.active.cursor.cursor_style) {
-                            .block => if (blink) 1 else 2,
-                            .underline => if (blink) 3 else 4,
-                            .bar => if (blink) 5 else 6,
-
-                            // Below here, the cursor styles aren't represented by
-                            // DECSCUSR so we map it to some other style.
-                            .block_hollow => if (blink) 1 else 2,
-                        };
-                        try writer.print("{d} q", .{style});
-                    },
-
-                    .decstbm => {
-                        try writer.print("{d};{d}r", .{
-                            self.terminal.scrolling_region.top + 1,
-                            self.terminal.scrolling_region.bottom + 1,
-                        });
-                    },
-
-                    .decslrm => {
-                        // We only send a valid response when left and right
-                        // margin mode (DECLRMM) is enabled.
-                        if (self.terminal.modes.get(.enable_left_and_right_margin)) {
-                            try writer.print("{d};{d}s", .{
-                                self.terminal.scrolling_region.left + 1,
-                                self.terminal.scrolling_region.right + 1,
-                            });
-                        }
-                    },
-                }
-
-                // Our response is valid if we have a response payload
-                const valid = stream.pos > prefix_len;
-
-                // Write the terminator
-                try writer.writeAll("\x1b\\");
-
-                // Write the response prefix into the buffer
-                _ = try std.fmt.bufPrint(response[0..prefix_len], prefix_fmt, .{@intFromBool(valid)});
-                const msg = try termio.Message.writeReq(self.alloc, response[0..stream.pos]);
+                var response: [terminal.dcs.Command.DECRQSS.max_response_bytes]u8 = undefined;
+                const encoded = try decrqss.encode(self.terminal, &response);
+                const msg = try termio.Message.writeReq(
+                    self.alloc,
+                    encoded,
+                );
                 self.messageWriter(msg);
             },
         }
@@ -617,8 +611,9 @@ pub const StreamHandler = struct {
 
         // log.warn("APC command: {}", .{cmd});
         switch (cmd) {
+            .unknown => return,
             .kitty => |*kitty_cmd| {
-                if (self.terminal.kittyGraphics(self.alloc, kitty_cmd)) |resp| {
+                if (self.kittyGraphics(kitty_cmd)) |resp| {
                     var buf: [1024]u8 = undefined;
                     var writer: std.Io.Writer = .fixed(&buf);
                     try resp.encode(&writer);
@@ -634,6 +629,42 @@ pub const StreamHandler = struct {
             // command without executing it or sending a reply.
             .glyph => {},
         }
+    }
+
+    /// Run a Kitty graphics command and return its reply, unless it is an
+    /// animation command, which this handler refuses until Phase 3
+    /// (`kitty_animation_available`, `KittyAnimationRefusal`).
+    fn kittyGraphics(
+        self: *StreamHandler,
+        cmd: *terminal.kitty.graphics.Command,
+    ) ?terminal.kitty.graphics.Response {
+        if (comptime !kitty_animation_available) {
+            const storage = &self.terminal.screens.active.kitty_images;
+            // A chunked load in progress that is a static image's, which every
+            // load is while the refusal stores no frame load.
+            const static_load = if (storage.loading) |loading| loading.frame == null else false;
+            switch (self.kitty_animation_refusal.check(cmd, static_load)) {
+                .pass => {},
+                .refused => |reply| {
+                    // Upstream's `execute` abandons a chunked load for a
+                    // transmit with another medium before it dispatches the
+                    // command, so a refused one abandons it too.
+                    if (cmd.transmission()) |t| {
+                        if (t.medium != .direct) {
+                            if (storage.loading) |loading| {
+                                loading.destroy(self.alloc);
+                                storage.loading = null;
+                            }
+                        }
+                    }
+
+                    // With Kitty graphics off the terminal answers nothing,
+                    // as upstream's `kitty.graphics.execute` does.
+                    return if (storage.enabled()) reply else null;
+                },
+            }
+        }
+        return self.terminal.kittyGraphics(global.io(), self.alloc, cmd);
     }
 
     inline fn bell(self: *StreamHandler) void {
@@ -737,11 +768,33 @@ pub const StreamHandler = struct {
     }
 
     fn requestMode(self: *StreamHandler, mode: terminal.Mode) !void {
+        // An unavailable mode is answered as one this terminal does not know.
+        if (mode == .report_visibility and !report_visibility_available) {
+            return self.sendModeReport(.{ .tag = .fromMode(mode), .state = .not_recognized });
+        }
         self.sendModeReport(self.terminal.modes.getReport(.fromMode(mode)));
     }
 
     fn requestModeUnknown(self: *StreamHandler, mode_raw: u16, ansi: bool) !void {
         self.sendModeReport(self.terminal.modes.getReport(.{ .value = mode_raw, .ansi = ansi }));
+    }
+
+    fn reportXtChecksum(self: *StreamHandler, req: terminal.xt_checksum.Request) void {
+        if (!self.xt_checksum_report) return;
+        var data: termio.Message.WriteReq.Small.Array = undefined;
+        var writer: std.Io.Writer = .fixed(&data);
+        terminal.xt_checksum.encode(
+            &writer,
+            req.id,
+            self.terminal.rectXtChecksum(req),
+        ) catch |err| {
+            log.err("error encoding checksum report err={}", .{err});
+            return;
+        };
+        self.messageWriter(.{ .write_small = .{
+            .data = data,
+            .len = @intCast(writer.buffered().len),
+        } });
     }
 
     fn sendModeReport(self: *StreamHandler, report: terminal.modes.Report) void {
@@ -809,6 +862,10 @@ pub const StreamHandler = struct {
         {
             return;
         }
+
+        // While mode 2033 is unavailable its set and reset are ignored, so it
+        // stays off and a set sends no report.
+        if (mode == .report_visibility and !report_visibility_available) return;
 
         // We first always set the raw mode on our mode state.
         self.terminal.modes.set(mode, enabled);
@@ -894,6 +951,13 @@ pub const StreamHandler = struct {
 
             .in_band_size_reports => if (enabled) self.messageWriter(.{
                 .size_report = .mode_2048,
+            }),
+
+            .report_visibility => if (enabled) self.messageWriter(.{
+                .visibility_report = .{
+                    .visible = self.terminal.flags.visible,
+                    .force = true,
+                },
             }),
 
             .focus_event => if (enabled) self.messageWriter(.{
@@ -1005,7 +1069,7 @@ pub const StreamHandler = struct {
                 // remainder for the row/column as base-10 numbers. This
                 // will support a very large terminal.
                 var msg: termio.Message = .{ .write_small = .{} };
-                const resp = try std.fmt.bufPrint(&msg.write_small.data, "\x1B[{};{}R", .{
+                const resp = try std.mem.print(&msg.write_small.data, "\x1B[{};{}R", .{
                     pos.y + 1,
                     pos.x + 1,
                 });
@@ -1030,6 +1094,12 @@ pub const StreamHandler = struct {
             },
 
             .color_scheme => self.messageWriter(.{ .color_scheme_report = .{ .force = true } }),
+
+            // Dropped, with no reply, while mode 2033 is unavailable.
+            .visibility => if (report_visibility_available) self.messageWriter(.{ .visibility_report = .{
+                .visible = self.terminal.flags.visible,
+                .force = true,
+            } }),
         }
     }
 
@@ -1064,6 +1134,14 @@ pub const StreamHandler = struct {
         self.terminal.fullReset();
         try self.setMouseShape(.text);
 
+        // RIS abandons a chunked Kitty graphics load (`Screen.reset` rebuilds
+        // the image storage), so it ends the animation refusal's latch too.
+        self.kitty_animation_refusal = .{};
+
+        // Full reset clears Kitty clipboard session grants.
+        self.kitty_clipboard_grants.deinit(self.alloc);
+        self.kitty_clipboard_grants = .{};
+
         // Reset resets our palette so we report it for mode 2031.
         self.messageWriter(.{ .color_scheme_report = .{ .force = false } });
 
@@ -1078,10 +1156,38 @@ pub const StreamHandler = struct {
         self.progressReport(.{ .state = .remove });
     }
 
+    /// The reset the `reset` binding starts (`Surface.performBindingAction`),
+    /// which the pty does not see. It runs on the UI thread with the renderer
+    /// state mutex held, which the reader also holds while it runs this
+    /// handler.
+    pub fn resetFromBinding(self: *StreamHandler) void {
+        // ConPTY asks for Win32 input mode once per session and again only
+        // after a RIS it parsed itself (adaptDispatch.cpp `HardReset`,
+        // `InjectionType::RIS`), so the mode it asked for survives a reset
+        // the user started.
+        const win32_input = self.terminal.modes.get(.win32_input);
+        self.terminal.fullReset();
+        self.terminal.modes.set(.win32_input, win32_input);
+
+        // The reset abandons a chunked Kitty graphics load, as RIS does
+        // (`fullReset` above), so it ends the animation refusal's latch too.
+        self.kitty_animation_refusal = .{};
+    }
+
+    /// Record a Kitty clipboard protocol session grant so future
+    /// requests with this password skip the permission prompt.
+    pub fn kittyClipboardGrant(
+        self: *StreamHandler,
+        pw: []const u8,
+        dir: terminal.kitty.clipboard.Grants.Direction,
+    ) error{OutOfMemory}!void {
+        try self.kitty_clipboard_grants.grant(self.alloc, pw, dir, false);
+    }
+
     pub fn queryKittyKeyboard(self: *StreamHandler) !void {
         log.debug("querying kitty keyboard mode", .{});
         var data: termio.Message.WriteReq.Small.Array = undefined;
-        const resp = try std.fmt.bufPrint(&data, "\x1b[?{}u", .{
+        const resp = try std.mem.print(&data, "\x1b[?{}u", .{
             self.terminal.screens.active.kitty_keyboard.current().int(),
         });
 
@@ -1098,7 +1204,7 @@ pub const StreamHandler = struct {
     ) !void {
         log.debug("reporting XTVERSION: ghostty {s}", .{build_config.version_string});
         var buf: [288]u8 = undefined;
-        const resp = try std.fmt.bufPrint(
+        const resp = try std.mem.print(
             &buf,
             "\x1BP>|{s} {s}\x1B\\",
             .{
@@ -1192,6 +1298,410 @@ pub const StreamHandler = struct {
         });
     }
 
+    /// Handle one Kitty clipboard protocol (OSC 5522) packet.
+    fn kittyClipboard(
+        self: *StreamHandler,
+        v: terminal.osc.Command.KittyClipboardProtocol,
+    ) error{ OutOfMemory, WriteFailed }!void {
+        const kitty_clipboard = terminal.kitty.clipboard;
+
+        // Decode and validate the metadata. Malformed structure drops
+        // the packet without a response. Invalid decoded text on a write
+        // data or alias packet aborts an in-flight transaction.
+        var arena: std.heap.ArenaAllocator = .init(self.alloc);
+        defer arena.deinit();
+        const meta = (kitty_clipboard.Metadata.parse(
+            arena.allocator(),
+            v.metadata,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidValue => {
+                const state = self.kitty_clipboard_write orelse return;
+                switch (kitty_clipboard.Metadata.operation(v.metadata) orelse return) {
+                    .wdata, .walias => try self.kittyClipboardWriteFinish(
+                        state,
+                        .EINVAL,
+                        v.terminator,
+                    ),
+                    .read, .write => {},
+                }
+                return;
+            },
+        }) orelse return;
+
+        switch (meta.op) {
+            .read => try self.kittyClipboardRead(
+                &meta,
+                v.payload orelse "",
+                v.terminator,
+            ),
+
+            .write => try self.kittyClipboardWriteBegin(
+                &meta,
+                v.terminator,
+            ),
+
+            .wdata => try self.kittyClipboardWriteData(
+                &meta,
+                v.payload orelse "",
+                v.terminator,
+            ),
+
+            .walias => try self.kittyClipboardWriteAlias(
+                &meta,
+                v.payload orelse "",
+                v.terminator,
+            ),
+        }
+    }
+
+    fn kittyClipboardRead(
+        self: *StreamHandler,
+        meta: *const terminal.kitty.clipboard.Metadata,
+        payload: []const u8,
+        terminator: terminal.osc.Terminator,
+    ) !void {
+        const kitty_clipboard = terminal.kitty.clipboard;
+
+        // Everything about the request, including the request struct
+        // itself, lives in a single arena that crosses to the surface
+        // thread, which owns it from the moment the message is sent.
+        var arena: std.heap.ArenaAllocator = .init(self.alloc);
+        errdefer arena.deinit();
+        const alloc = arena.allocator();
+
+        // The payload is the requested MIME list. A read request with
+        // an undecodable payload is dropped without any response,
+        // matching kitty.
+        const decoded = kitty_clipboard.Payload.init(
+            alloc,
+            payload,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Invalid => {
+                arena.deinit();
+                return;
+            },
+        };
+        if (!decoded.isValidUtf8()) {
+            arena.deinit();
+            return;
+        }
+
+        // The targets type ('.') asks for the listing of available
+        // types rather than data. Requested types beyond the cap are
+        // dropped and simply never served, which is how the protocol
+        // reports an unavailable type anyway.
+        var mimes_buf: [kitty_clipboard.max_read_mimes][]const u8 = undefined;
+        var mimes_len: usize = 0;
+        var list = false;
+        var it = decoded.mimeIterator();
+        while (it.next()) |mime| {
+            if (std.mem.eql(u8, mime, kitty_clipboard.targets_mime)) {
+                list = true;
+                continue;
+            }
+            if (mimes_len == mimes_buf.len) continue;
+            mimes_buf[mimes_len] = mime;
+            mimes_len += 1;
+        }
+
+        // Per the spec a password without a name is no password. A
+        // stored session grant for it lets the surface skip its
+        // permission prompt.
+        const pw: []const u8 = if (meta.name.len > 0) meta.pw else "";
+        const granted = self.kittyClipboardReadGranted(pw, mimes_len);
+
+        const req = try alloc.create(apprt.ClipboardRequest.KittyRead);
+        const mimes = try alloc.alloc([:0]const u8, mimes_len);
+        for (mimes_buf[0..mimes_len], mimes) |src, *dst| {
+            dst.* = try alloc.dupeSentinel(u8, src, 0);
+        }
+        const id = try alloc.dupe(u8, meta.id);
+        const pw_owned = try alloc.dupe(u8, pw);
+        const name_owned = try alloc.dupeSentinel(u8, meta.name, 0);
+        req.* = .{
+            // The arena must be copied in last so it tracks every
+            // allocation above.
+            .arena = arena,
+            .location = switch (meta.loc) {
+                .primary => .primary,
+                else => .standard,
+            },
+            .mimes = mimes,
+            .list = list,
+            .id = id,
+            .pw = pw_owned,
+            .name = name_owned,
+            .granted = granted,
+            .terminator = terminator,
+        };
+
+        self.surfaceMessageWriter(.{ .kitty_clipboard_read = req });
+    }
+
+    /// Whether a session grant covers a read request, consuming
+    /// one-time grants. A prompt-exempt request never consults the
+    /// grants: consuming a one-time paste password on a listing would
+    /// burn the grant before the follow-up data read.
+    fn kittyClipboardReadGranted(
+        self: *StreamHandler,
+        pw: []const u8,
+        mimes_len: usize,
+    ) bool {
+        if (terminal.kitty.clipboard.readPromptExempt(mimes_len)) return false;
+        return self.kitty_clipboard_grants.use(self.alloc, pw, .read);
+    }
+
+    /// Begin a Kitty clipboard write transaction (type=write).
+    fn kittyClipboardWriteBegin(
+        self: *StreamHandler,
+        meta: *const terminal.kitty.clipboard.Metadata,
+        terminator: terminal.osc.Terminator,
+    ) error{ OutOfMemory, WriteFailed }!void {
+        // A new write silently replaces any in-flight transaction.
+        self.kittyClipboardWriteAbort();
+
+        // A write denied by policy can never succeed, so fail the
+        // transaction up front instead of spooling data we'd only
+        // throw away. Later wdata packets are ignored.
+        if (self.clipboard_write == .deny) {
+            log.info("application attempted to write clipboard, but 'clipboard-write' is set to deny", .{});
+            try self.kittyClipboardWriteStatus(
+                .EPERM,
+                meta.id,
+                terminator,
+            );
+            return;
+        }
+
+        const state = try self.alloc.create(terminal.kitty.clipboard.WriteState);
+        errdefer self.alloc.destroy(state);
+        state.* = try .init(self.alloc, meta, .{
+            .max_size = self.clipboard_write_limit,
+        });
+        self.kitty_clipboard_write = state;
+    }
+
+    /// Accumulate one wdata chunk, or commit the transaction when the
+    /// chunk carries no MIME type.
+    fn kittyClipboardWriteData(
+        self: *StreamHandler,
+        meta: *const terminal.kitty.clipboard.Metadata,
+        payload: []const u8,
+        terminator: terminal.osc.Terminator,
+    ) error{ OutOfMemory, WriteFailed }!void {
+        // Data without a transaction is silently ignored, matching
+        // kitty.
+        const state = self.kitty_clipboard_write orelse return;
+
+        // A wdata packet without a MIME type commits the transaction.
+        if (meta.mime.len == 0) return self.kittyClipboardWriteCommit(
+            state,
+            terminator,
+        );
+
+        state.data(
+            self.alloc,
+            meta,
+            payload,
+        ) catch |err| switch (err) {
+            // Failing to spool matches kitty's EIO for a failed buffer write.
+            error.OutOfMemory => {
+                try self.kittyClipboardWriteFinish(
+                    state,
+                    .EIO,
+                    terminator,
+                );
+                return error.OutOfMemory;
+            },
+
+            // Data over the write limit aborts the transaction and is
+            // reported to the client.
+            error.TooLarge => try self.kittyClipboardWriteFinish(
+                state,
+                .EFBIG,
+                terminator,
+            ),
+
+            // An invalid base64 payload stream aborts the transaction.
+            error.Invalid => try self.kittyClipboardWriteFinish(
+                state,
+                .EINVAL,
+                terminator,
+            ),
+        };
+    }
+
+    /// Register aliases from a walias packet.
+    fn kittyClipboardWriteAlias(
+        self: *StreamHandler,
+        meta: *const terminal.kitty.clipboard.Metadata,
+        payload: []const u8,
+        terminator: terminal.osc.Terminator,
+    ) error{ OutOfMemory, WriteFailed }!void {
+        // Aliases without a transaction are silently ignored. Once a
+        // transaction exists, a missing target MIME type is invalid and
+        // aborts the transaction.
+        const state = self.kitty_clipboard_write orelse return;
+        if (meta.mime.len == 0) return self.kittyClipboardWriteFinish(
+            state,
+            .EINVAL,
+            terminator,
+        );
+
+        state.alias(
+            self.alloc,
+            meta,
+            payload,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => {
+                try self.kittyClipboardWriteFinish(
+                    state,
+                    .EIO,
+                    terminator,
+                );
+                return error.OutOfMemory;
+            },
+
+            // An undecodable alias payload aborts the transaction.
+            error.Invalid => try self.kittyClipboardWriteFinish(
+                state,
+                .EINVAL,
+                terminator,
+            ),
+        };
+    }
+
+    /// Commit the transaction: resolve the final contents and forward
+    /// them to the surface thread, which owns policy, any permission
+    /// prompt, the clipboard write itself, and the final reply.
+    fn kittyClipboardWriteCommit(
+        self: *StreamHandler,
+        state: *terminal.kitty.clipboard.WriteState,
+        terminator: terminal.osc.Terminator,
+    ) error{ OutOfMemory, WriteFailed }!void {
+        self.kittyClipboardWriteSend(
+            state,
+            terminator,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => {
+                try self.kittyClipboardWriteFinish(
+                    state,
+                    .EIO,
+                    terminator,
+                );
+                return error.OutOfMemory;
+            },
+
+            // The last MIME type's payload stream was not correctly
+            // padded, which aborts the transaction.
+            error.Invalid => return try self.kittyClipboardWriteFinish(
+                state,
+                .EINVAL,
+                terminator,
+            ),
+        };
+
+        // The transaction is complete; the surface owns the reply.
+        self.kittyClipboardWriteAbort();
+    }
+
+    fn kittyClipboardWriteSend(
+        self: *StreamHandler,
+        state: *terminal.kitty.clipboard.WriteState,
+        terminator: terminal.osc.Terminator,
+    ) error{ OutOfMemory, Invalid }!void {
+        const committed = try state.commit(self.alloc);
+        defer committed.deinit(self.alloc);
+
+        // Per the spec a password without a name is no password. A
+        // stored session grant for it lets the surface skip its
+        // permission prompt.
+        const pw: []const u8 = if (committed.name.len > 0) committed.pw else "";
+        const granted = self.kitty_clipboard_grants.use(self.alloc, pw, .write);
+
+        // Everything about the request, including the request struct
+        // itself, lives in a single arena that crosses to the surface
+        // thread, which owns it from the moment the message is sent.
+        var arena: std.heap.ArenaAllocator = .init(self.alloc);
+        errdefer arena.deinit();
+        const alloc = arena.allocator();
+
+        const req = try alloc.create(apprt.ClipboardRequest.KittyWrite);
+        const contents = try alloc.alloc(
+            apprt.ClipboardContent,
+            committed.contents.len,
+        );
+        for (committed.contents, contents) |src, *dst| dst.* = .{
+            .mime = try alloc.dupeSentinel(u8, src.mime, 0),
+            .data = try alloc.dupeSentinel(u8, src.data, 0),
+        };
+        const id = try alloc.dupe(u8, committed.id);
+        const pw_owned = try alloc.dupe(u8, pw);
+        const name_owned = try alloc.dupeSentinel(u8, committed.name, 0);
+        req.* = .{
+            // The arena must be copied in last so it tracks every
+            // allocation above.
+            .arena = arena,
+            .location = switch (committed.loc) {
+                .primary => .primary,
+                else => .standard,
+            },
+            .contents = contents,
+            .id = id,
+            .pw = pw_owned,
+            .name = name_owned,
+            .granted = granted,
+            .terminator = terminator,
+        };
+
+        self.surfaceMessageWriter(.{ .kitty_clipboard_write = req });
+    }
+
+    /// Answer the write transaction with its final status and drop it.
+    /// The id echoed is the one from the transaction's opening write
+    /// packet, matching kitty.
+    fn kittyClipboardWriteFinish(
+        self: *StreamHandler,
+        state: *const terminal.kitty.clipboard.WriteState,
+        status: terminal.kitty.clipboard.Status,
+        terminator: terminal.osc.Terminator,
+    ) error{ OutOfMemory, WriteFailed }!void {
+        defer self.kittyClipboardWriteAbort();
+        try self.kittyClipboardWriteStatus(status, state.id, terminator);
+    }
+
+    /// Reply to a write transaction with a single status packet.
+    fn kittyClipboardWriteStatus(
+        self: *StreamHandler,
+        status: terminal.kitty.clipboard.Status,
+        id: []const u8,
+        terminator: terminal.osc.Terminator,
+    ) error{ OutOfMemory, WriteFailed }!void {
+        var stream: std.Io.Writer.Allocating = .init(self.alloc);
+        defer stream.deinit();
+        try (terminal.kitty.clipboard.Response{
+            .op = .write,
+            .status = status,
+            .id = id,
+            .terminator = terminator,
+        }).encode(&stream.writer);
+        self.messageWriter(.{ .write_alloc = .{
+            .alloc = self.alloc,
+            .data = try stream.toOwnedSlice(),
+        } });
+    }
+
+    /// Drop any in-flight write transaction without responding.
+    fn kittyClipboardWriteAbort(self: *StreamHandler) void {
+        if (self.kitty_clipboard_write) |state| {
+            state.deinit(self.alloc);
+            self.alloc.destroy(state);
+            self.kitty_clipboard_write = null;
+        }
+    }
+
     fn semanticPrompt(
         self: *StreamHandler,
         cmd: Stream.Action.SemanticPrompt,
@@ -1262,9 +1772,11 @@ pub const StreamHandler = struct {
         // its own, so upstream's below stays where upstream has it.
         if (comptime builtin.os.tag == .windows) if (conemu) plain: {
             var arena_alloc: std.heap.ArenaAllocator = .init(self.alloc);
-            var stack_alloc = std.heap.stackFallback(1024, arena_alloc.allocator());
+            // 0.15's `stackFallback(1024, ...)`: 0.17's BufferFirstAllocator.
+            var stack_alloc_buf: [1024]u8 = undefined;
+            var stack_alloc: std.heap.BufferFirstAllocator = .init(&stack_alloc_buf, arena_alloc.allocator());
             defer arena_alloc.deinit();
-            const path = internal_os.local_path.pwd(stack_alloc.get(), .{ .conemu = url }) catch |err| switch (err) {
+            const path = internal_os.local_path.pwd(stack_alloc.allocator(), .{ .conemu = url }) catch |err| switch (err) {
                 // Not a plain path: a URL, read below (noctty's cmd
                 // integration sends `kitty-shell-cwd://localhost/%P`).
                 error.NotPlainPath => break :plain,
@@ -1281,7 +1793,7 @@ pub const StreamHandler = struct {
         // for this OSC 7 context (e.g. kitty-shell-cwd expects the full,
         // unencoded path).
         const uri: std.Uri = internal_os.uri.parse(url, .{
-            .mac_address = comptime builtin.os.tag != .macos,
+            .mac_address = comptime builtin.target.os.tag != .macos,
             .raw_path = std.mem.startsWith(u8, url, "kitty-shell-cwd://"),
         }) catch |e| {
             log.warn("invalid url in OSC 7: {}", .{e});
@@ -1295,13 +1807,13 @@ pub const StreamHandler = struct {
             return;
         }
 
-        var host_buffer: [std.Uri.host_name_max]u8 = undefined;
-        const host = uri.getHost(&host_buffer) catch |err| switch (err) {
+        var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+        const host = osc7Host(uri, &host_buffer) catch |err| switch (err) {
             error.UriMissingHost => {
                 log.warn("OSC 7 uri must contain a hostname: {}", .{err});
                 return;
             },
-            error.UriHostTooLong => {
+            error.NameTooLong => {
                 log.warn("failed to get full hostname for OSC 7 validation: {}", .{err});
                 return;
             },
@@ -1319,16 +1831,17 @@ pub const StreamHandler = struct {
             },
         };
         if (!host_valid) {
-            log.warn("OSC 7 host ({s}) must be local", .{host});
+            log.warn("OSC 7 host ({f}) must be local", .{internal_os.redact.bytes(host)});
             return;
         }
 
         // We need the raw path, which might require unescaping. We try to
         // avoid making any heap allocations by using the stack first.
         var arena_alloc: std.heap.ArenaAllocator = .init(self.alloc);
-        var stack_alloc = std.heap.stackFallback(1024, arena_alloc.allocator());
+        var stack_alloc_buf: [1024]u8 = undefined;
+        var stack_alloc: std.heap.BufferFirstAllocator = .init(&stack_alloc_buf, arena_alloc.allocator());
         defer arena_alloc.deinit();
-        const scratch = stack_alloc.get();
+        const scratch = stack_alloc.allocator();
         const raw = try uri.path.toRawMaybeAlloc(scratch);
         const path = if (comptime builtin.os.tag == .windows)
             internal_os.local_path.pwd(scratch, .{ .url_path = raw }) catch |err| switch (err) {
@@ -1380,8 +1893,7 @@ pub const StreamHandler = struct {
         var fba: std.heap.FixedBufferAllocator = .init(&buffer);
         const alloc = fba.allocator();
 
-        var response: std.ArrayListUnmanaged(u8) = .empty;
-        const writer = response.writer(alloc);
+        var response: std.Io.Writer.Allocating = .init(alloc);
 
         var it = requests.constIterator(0);
         while (it.next()) |req| {
@@ -1487,7 +1999,7 @@ pub const StreamHandler = struct {
                             },
                         });
                     }
-                    mask.* = .initEmpty();
+                    mask.* = .empty;
                 },
 
                 .reset_special => log.warn(
@@ -1528,7 +2040,7 @@ pub const StreamHandler = struct {
 
                     switch (self.osc_color_report_format) {
                         .@"16-bit" => switch (kind) {
-                            .palette => |i| try writer.print(
+                            .palette => |i| try response.writer.print(
                                 "\x1b]4;{d};rgb:{x:0>4}/{x:0>4}/{x:0>4}",
                                 .{
                                     i,
@@ -1537,10 +2049,10 @@ pub const StreamHandler = struct {
                                     @as(u16, color.b) * 257,
                                 },
                             ),
-                            .dynamic => |dynamic| try writer.print(
+                            .dynamic => |dynamic| try response.writer.print(
                                 "\x1b]{d};rgb:{x:0>4}/{x:0>4}/{x:0>4}",
                                 .{
-                                    @intFromEnum(dynamic),
+                                    @backingInt(dynamic),
                                     @as(u16, color.r) * 257,
                                     @as(u16, color.g) * 257,
                                     @as(u16, color.b) * 257,
@@ -1550,7 +2062,7 @@ pub const StreamHandler = struct {
                         },
 
                         .@"8-bit" => switch (kind) {
-                            .palette => |i| try writer.print(
+                            .palette => |i| try response.writer.print(
                                 "\x1b]4;{d};rgb:{x:0>2}/{x:0>2}/{x:0>2}",
                                 .{
                                     i,
@@ -1559,10 +2071,10 @@ pub const StreamHandler = struct {
                                     @as(u16, color.b),
                                 },
                             ),
-                            .dynamic => |dynamic| try writer.print(
+                            .dynamic => |dynamic| try response.writer.print(
                                 "\x1b]{d};rgb:{x:0>2}/{x:0>2}/{x:0>2}",
                                 .{
-                                    @intFromEnum(dynamic),
+                                    @backingInt(dynamic),
                                     @as(u16, color.r),
                                     @as(u16, color.g),
                                     @as(u16, color.b),
@@ -1574,15 +2086,15 @@ pub const StreamHandler = struct {
                         .none => unreachable,
                     }
 
-                    try writer.writeAll(terminator.string());
+                    try response.writer.writeAll(terminator.string());
                 },
             }
         }
 
-        if (response.items.len > 0) {
+        if (response.writer.end > 0) {
             // If any of the operations were reports, finalize the report
             // string and send it to the terminal.
-            const msg = try termio.Message.writeReq(self.alloc, response.items);
+            const msg = try termio.Message.writeReq(self.alloc, response.writer.buffered());
             self.messageWriter(msg);
         }
     }
@@ -1765,12 +2277,182 @@ pub const StreamHandler = struct {
     }
 };
 
+/// Returns the raw (percent-decoded) host of an OSC 7 URI.
+///
+/// This deliberately does not check that the host is a valid RFC 1123
+/// hostname. The host only has to match the local hostname (see
+/// `internal_os.hostname.isLocal`), and local hostnames are often not
+/// valid RFC 1123 hostnames: macOS allows names like "Foo's MacBook Pro",
+/// some systems use underscores, and some report a MAC address.
+fn osc7Host(
+    uri: std.Uri,
+    buffer: *[std.Io.net.HostName.max_len]u8,
+) error{ UriMissingHost, NameTooLong }![]const u8 {
+    const component = uri.host orelse return error.UriMissingHost;
+    return component.toRaw(buffer) catch |err| switch (err) {
+        error.NoSpaceLeft => error.NameTooLong,
+    };
+}
+
+test "osc7Host accepts hostnames that are not RFC 1123" {
+    const testing = std.testing;
+
+    const Case = struct {
+        url: []const u8,
+        host: []const u8,
+        mac_address: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .url = "kitty-shell-cwd://Foo MacBook Pro/tmp", .host = "Foo MacBook Pro" },
+        .{ .url = "file://Foo's MacBook Pro/tmp", .host = "Foo's MacBook Pro" },
+        .{ .url = "file://my_host/tmp", .host = "my_host" },
+        .{ .url = "file://h%C3%B6st/tmp", .host = "höst" },
+        .{ .url = "file://example.com/tmp", .host = "example.com" },
+        .{
+            .url = "file://12:34:56:78:90:aa/tmp",
+            .host = "12:34:56:78:90:aa",
+            .mac_address = true,
+        },
+    };
+
+    for (cases) |case| {
+        const uri = try internal_os.uri.parse(case.url, .{
+            .mac_address = case.mac_address,
+            .raw_path = std.mem.startsWith(u8, case.url, "kitty-shell-cwd://"),
+        });
+        var buf: [std.Io.net.HostName.max_len]u8 = undefined;
+        try testing.expectEqualStrings(case.host, try osc7Host(uri, &buf));
+    }
+}
+
+test "osc7Host requires a host" {
+    const testing = std.testing;
+
+    const uri = try internal_os.uri.parse("file:///tmp", .{});
+    var buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    try testing.expectError(error.UriMissingHost, osc7Host(uri, &buf));
+}
+
+/// The refusal of the Kitty graphics animation commands until Phase 3
+/// (`StreamHandler.kitty_animation_available`; PLAN.md §3.6, decision 33).
+/// A refused command gets the protocol's error reply when it asks for one
+/// (`q=` respected) and leaves the terminal as it was: no animation state, no
+/// chunked load, nothing for the renderer to animate. Every other command
+/// passes through to the terminal, as upstream's.
+///
+/// Upstream joins a continuation chunk to an in-progress frame load even when
+/// the chunk does not repeat `a=f` (`transmit` in graphics_exec.zig), so a
+/// refusal that left no load behind would let the next chunks start a new
+/// image from partial frame data. So a refused direct-medium `a=f` with `m=1`
+/// latches: every following direct-medium transmit chunk (`a=t`, `a=T`, `a=f`
+/// or no `a=`) is swallowed until the one with `m=0`, which ends the latch and
+/// gets the one reply, carrying the first chunk's identifiers as upstream's
+/// reply to a chunked load does. The reply follows upstream's effective quiet
+/// for a chunked load (`execute` in graphics_exec.zig): it starts as the first
+/// chunk's `q=`, a later chunk with `q=0` or none inherits it, and one with
+/// `q>=1` replaces it. A transmit chunk with another medium abandons the latch,
+/// as upstream abandons a load, and is handled as a new command. Other actions
+/// (queries, placements, deletes, `a=a`, `a=c`) are handled as usual while it
+/// is latched, and leave the latch on. RIS ends it, as RIS abandons upstream's
+/// load (`StreamHandler.fullReset`).
+///
+/// Static images behave as upstream's: a direct-medium `a=f` chunk that
+/// arrives during a static image's chunked load joins that load, as upstream's
+/// does, so it passes through; a refused `a=f` with another medium abandons
+/// the load, as upstream's `execute` does before it dispatches the command
+/// (`StreamHandler.kittyGraphics`).
+const KittyAnimationRefusal = struct {
+    latch: ?Latch = null,
+
+    const graphics = terminal.kitty.graphics;
+
+    /// What a refused command is answered with.
+    const message = "EINVAL: unsupported action";
+
+    const Latch = struct {
+        /// The reply the last chunk gets.
+        response: graphics.Response,
+        /// The effective quiet.
+        quiet: graphics.Command.Quiet,
+    };
+
+    const Outcome = union(enum) {
+        /// Not refused: the terminal runs the command.
+        pass,
+        /// Refused or swallowed, with the reply to send, if any.
+        refused: ?graphics.Response,
+    };
+
+    /// `static_load`: the terminal has a static image's chunked load in
+    /// progress.
+    fn check(self: *KittyAnimationRefusal, cmd: *const graphics.Command, static_load: bool) Outcome {
+        if (self.latch) |*latch| latched: {
+            const t = switch (cmd.control) {
+                .transmit,
+                .transmit_and_display,
+                .transmit_animation_frame,
+                => cmd.transmission().?,
+                else => break :latched,
+            };
+
+            // Only direct data is sent in chunks.
+            if (t.medium != .direct) {
+                self.latch = null;
+                break :latched;
+            }
+
+            if (cmd.quiet != .no) latch.quiet = cmd.quiet;
+            if (t.more_chunks) return .{ .refused = null };
+            const done = latch.*;
+            self.latch = null;
+            return .{ .refused = reply(done.response, done.quiet) };
+        }
+
+        const ids = cmd.control.identifiers();
+        var response: graphics.Response = .{
+            .id = ids.image_id,
+            .image_number = ids.image_number,
+            .placement_id = ids.placement_id,
+            .message = message,
+        };
+        switch (cmd.control) {
+            .transmit_animation_frame => |f| {
+                const t = f.transmission;
+                // Upstream joins a direct `a=f` chunk to a static image's
+                // load in progress (`transmitAnimationFrame` hands it to
+                // `transmit`), which makes no frame, so it passes through.
+                if (static_load and t.medium == .direct) return .pass;
+
+                // As upstream's errors for `a=f` do, the reply echoes the
+                // client's frame number.
+                response.frame = f.edit_frame;
+                if (t.medium == .direct and t.more_chunks) {
+                    self.latch = .{ .response = response, .quiet = cmd.quiet };
+                    return .{ .refused = null };
+                }
+            },
+            .control_animation, .compose_animation => {},
+            else => return .pass,
+        }
+        return .{ .refused = reply(response, cmd.quiet) };
+    }
+
+    /// Upstream's quiet rule, for an error: `q=1` suppresses only success.
+    fn reply(response: graphics.Response, quiet: graphics.Command.Quiet) ?graphics.Response {
+        if (response.empty()) return null;
+        return switch (quiet) {
+            .no, .ok => response,
+            .failures => null,
+        };
+    }
+};
+
 test "semantic output capture follows real stream handler parser" {
     // The pty reader feeds the stream (PLAN.md §2.7 RQ8).
     const role = thread_role.fixture(.reader);
     defer role.exit();
 
-    var term = try terminal.Terminal.init(std.testing.allocator, .{
+    var term = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{
         .cols = 80,
         .rows = 24,
     });
@@ -1787,26 +2469,35 @@ test "semantic output capture follows real stream handler parser" {
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(std.testing.allocator);
     defer app_queue.destroy(std.testing.allocator);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
         },
     };
 
-    var stream = StreamHandler.Stream.initAlloc(std.testing.allocator, .{
-        .alloc = std.testing.allocator,
-        .size = undefined,
-        .terminal = &term,
-        .termio_mailbox = &termio_mailbox,
-        .surface_mailbox = surface_mailbox,
-        .renderer_state = &renderer_state,
-        .renderer_mailbox = undefined,
-        .renderer_wakeup = undefined,
-        .enquiry_response = "",
-        .osc_color_report_format = .none,
-        .clipboard_write = .allow,
+    var stream = StreamHandler.Stream.init(.{
+        .allocator = std.testing.allocator,
+        .handler = .{
+            .alloc = std.testing.allocator,
+            .size = undefined,
+            .terminal = &term,
+            .termio_mailbox = &termio_mailbox,
+            .surface_mailbox = surface_mailbox,
+            .renderer_state = &renderer_state,
+            .renderer_mailbox = undefined,
+            .renderer_wakeup = undefined,
+            .enquiry_response = "",
+            .osc_color_report_format = .none,
+            .clipboard_write = .allow,
+            .clipboard_write_limit = 64 * 1024 * 1024, // clipboard-write-limit-bytes' default
+            .xt_checksum_report = false, // vt-xt-checksum-report's default
+        },
     });
     defer stream.deinit();
 
@@ -1966,7 +2657,7 @@ test "semantic output capture asks the consumer to forget typed input on a scree
 
 fn expectIssue149Write(mailbox: *termio.Mailbox, expected: []const u8) !void {
     const message = switch (mailbox.*) {
-        .spsc => |*value| value.queue.pop() orelse return error.TestExpectedEqual,
+        .spsc => |*value| value.queue.pop(std.testing.io) orelse return error.TestExpectedEqual,
     };
     switch (message) {
         .write_small => |value| try std.testing.expectEqualStrings(
@@ -1984,7 +2675,7 @@ fn expectIssue149Write(mailbox: *termio.Mailbox, expected: []const u8) !void {
 fn countIssue149ColorSchemeReports(mailbox: *termio.Mailbox) usize {
     var count: usize = 0;
     switch (mailbox.*) {
-        .spsc => |*value| while (value.queue.pop()) |message| {
+        .spsc => |*value| while (value.queue.pop(std.testing.io)) |message| {
             if (message == .color_scheme_report) count += 1;
         },
     }
@@ -2001,7 +2692,7 @@ test "issue149 config change queues no color scheme report, even into a full mai
     const role = thread_role.fixture(.termio);
     defer role.exit();
 
-    var term = try terminal.Terminal.init(std.testing.allocator, .{
+    var term = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{
         .cols = 80,
         .rows = 24,
         .colors = .{
@@ -2024,26 +2715,35 @@ test "issue149 config change queues no color scheme report, even into a full mai
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(std.testing.allocator);
     defer app_queue.destroy(std.testing.allocator);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
         },
     };
 
-    var stream = StreamHandler.Stream.initAlloc(std.testing.allocator, .{
-        .alloc = std.testing.allocator,
-        .size = undefined,
-        .terminal = &term,
-        .termio_mailbox = &termio_mailbox,
-        .surface_mailbox = surface_mailbox,
-        .renderer_state = &renderer_state,
-        .renderer_mailbox = undefined,
-        .renderer_wakeup = undefined,
-        .enquiry_response = "",
-        .osc_color_report_format = .@"16-bit",
-        .clipboard_write = .allow,
+    var stream = StreamHandler.Stream.init(.{
+        .allocator = std.testing.allocator,
+        .handler = .{
+            .alloc = std.testing.allocator,
+            .size = undefined,
+            .terminal = &term,
+            .termio_mailbox = &termio_mailbox,
+            .surface_mailbox = surface_mailbox,
+            .renderer_state = &renderer_state,
+            .renderer_mailbox = undefined,
+            .renderer_wakeup = undefined,
+            .enquiry_response = "",
+            .osc_color_report_format = .@"16-bit",
+            .clipboard_write = .allow,
+            .clipboard_write_limit = 64 * 1024 * 1024, // clipboard-write-limit-bytes' default
+            .xt_checksum_report = false, // vt-xt-checksum-report's default
+        },
     });
     defer stream.deinit();
     _ = countIssue149ColorSchemeReports(&termio_mailbox);
@@ -2062,7 +2762,7 @@ test "issue149 config change queues no color scheme report, even into a full mai
     // A burst of query replies from the reader can fill the mailbox before a
     // reload reaches the IO thread.
     const queue = termio_mailbox.spsc.queue;
-    while (queue.push(.{ .inspector = false }, .{ .instant = {} }) > 0) {}
+    while (queue.push(std.testing.io, .{ .inspector = false }, .{ .instant = {} }) > 0) {}
     var light = try termio.DerivedConfig.init(std.testing.allocator, &config, .{ .theme = .light });
     defer light.deinit();
     stream.handler.changeConfig(&light);
@@ -2077,7 +2777,7 @@ test "issue149 OSC 10 and 11 queries format replies and preserve terminators" {
     const role = thread_role.fixture(.reader);
     defer role.exit();
 
-    var term = try terminal.Terminal.init(std.testing.allocator, .{
+    var term = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{
         .cols = 80,
         .rows = 24,
         .colors = .{
@@ -2100,26 +2800,35 @@ test "issue149 OSC 10 and 11 queries format replies and preserve terminators" {
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(std.testing.allocator);
     defer app_queue.destroy(std.testing.allocator);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
         },
     };
 
-    var stream = StreamHandler.Stream.initAlloc(std.testing.allocator, .{
-        .alloc = std.testing.allocator,
-        .size = undefined,
-        .terminal = &term,
-        .termio_mailbox = &termio_mailbox,
-        .surface_mailbox = surface_mailbox,
-        .renderer_state = &renderer_state,
-        .renderer_mailbox = undefined,
-        .renderer_wakeup = undefined,
-        .enquiry_response = "",
-        .osc_color_report_format = .@"16-bit",
-        .clipboard_write = .allow,
+    var stream = StreamHandler.Stream.init(.{
+        .allocator = std.testing.allocator,
+        .handler = .{
+            .alloc = std.testing.allocator,
+            .size = undefined,
+            .terminal = &term,
+            .termio_mailbox = &termio_mailbox,
+            .surface_mailbox = surface_mailbox,
+            .renderer_state = &renderer_state,
+            .renderer_mailbox = undefined,
+            .renderer_wakeup = undefined,
+            .enquiry_response = "",
+            .osc_color_report_format = .@"16-bit",
+            .clipboard_write = .allow,
+            .clipboard_write_limit = 64 * 1024 * 1024, // clipboard-write-limit-bytes' default
+            .xt_checksum_report = false, // vt-xt-checksum-report's default
+        },
     });
     defer stream.deinit();
 
@@ -2140,19 +2849,19 @@ test "a stopped reader gives up waiting on a full mailbox and sends nothing afte
     try h.init(std.testing.allocator, .{
         .stopping = &stop,
         // Longer than a small write, so the reply owns its bytes.
-        .enquiry_response = "x" ** 60,
+        .enquiry_response = &@as([60]u8, @splat('x')),
         .osc_color_report_format = .@"16-bit",
         .seen_title = false,
     });
     defer h.deinit(std.testing.allocator);
 
-    while (h.app_queue.push(.{ .quit = {} }, .{ .instant = {} }) != 0) {}
+    while (h.app_queue.push(std.testing.io, .{ .quit = {} }, .{ .instant = {} }) != 0) {}
     const termio_queue = h.termio_mailbox.spsc.queue;
-    while (termio_queue.push(.{ .linefeed_mode = false }, .{ .instant = {} }) != 0) {}
+    while (termio_queue.push(std.testing.io, .{ .linefeed_mode = false }, .{ .instant = {} }) != 0) {}
 
     // An OSC 52 write longer than a small surface message, so it owns its
     // bytes too; the testing allocator reports a dropped message not freed.
-    const clipboard = "\x1b]52;c;" ++ "QUJD" ** 75 ++ "\x07";
+    const clipboard = "\x1b]52;c;" ++ &@as(["QUJD".len * 75]u8, std.simd.repeat("QUJD".len * 75, "QUJD".*)) ++ "\x07";
 
     // Feeds output with the renderer mutex held, as the reader does.
     const Feed = struct {
@@ -2161,17 +2870,17 @@ test "a stopped reader gives up waiting on a full mailbox and sends nothing afte
         /// locks below for this one (test-harnesses.md INVENTORY-NAME-MATCH-01).
         renderer_mutex: *renderer.StateMutex,
         input: []const u8,
-        done: std.Thread.ResetEvent = .{},
+        done: std.Io.Event = .unset,
 
         fn run(self: *@This()) void {
             // As the pty reader, on a helper thread or nested in the test
             // thread's TestStream fixture (PLAN.md §2.7 RQ9, §19.5).
             const role = thread_role.enter(.reader);
             defer role.exit();
-            self.renderer_mutex.lock();
+            self.renderer_mutex.lockUncancelable();
             defer self.renderer_mutex.unlock();
             self.stream.nextSlice(self.input);
-            self.done.set();
+            self.done.set(std.testing.io);
         }
 
         /// Feed on another thread until it waits on the full `queue`, stop
@@ -2179,18 +2888,19 @@ test "a stopped reader gives up waiting on a full mailbox and sends nothing afte
         fn stoppedWhileWaiting(self: *@This(), queue: anytype, flag: *std.atomic.Value(bool)) !void {
             flag.store(false, .release);
             const thread = try std.Thread.spawn(.{}, run, .{self});
-            var timer = try std.time.Timer.start();
-            const waited = while (timer.read() < 5 * std.time.ns_per_s and !self.done.isSet()) {
-                queue.mutex.lock();
+            const io = std.testing.io;
+            const started: std.Io.Timestamp = .now(io, .awake);
+            const waited = while (started.untilNow(io, .awake).toNanoseconds() < 5 * std.time.ns_per_s and !self.done.isSet()) {
+                queue.mutex.lockUncancelable(io);
                 const waiting = queue.not_full_waiters;
-                queue.mutex.unlock();
+                queue.mutex.unlock(io);
                 if (waiting == 1) break true;
                 std.Thread.yield() catch {};
             } else false;
             flag.store(true, .release);
-            self.done.timedWait(5 * std.time.ns_per_s) catch {
+            self.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {
                 // Make room so the waiting feed can finish, then fail.
-                _ = queue.pop();
+                _ = queue.pop(io);
                 thread.join();
                 return error.StoppedReaderKeptWaiting;
             };
@@ -2230,8 +2940,8 @@ test "a reader's answerback into a full termio mailbox lets the IO thread take t
     defer h.deinit(std.testing.allocator);
 
     const queue = h.termio_mailbox.spsc.queue;
-    try std.testing.expect(queue.push(.{ .focused = true }, .{ .instant = {} }) > 0);
-    while (queue.push(.{ .linefeed_mode = false }, .{ .instant = {} }) != 0) {}
+    try std.testing.expect(queue.push(std.testing.io, .{ .focused = true }, .{ .instant = {} }) > 0);
+    while (queue.push(std.testing.io, .{ .linefeed_mode = false }, .{ .instant = {} }) != 0) {}
 
     const Io = struct {
         mailbox: *termio.Mailbox,
@@ -2246,14 +2956,14 @@ test "a reader's answerback into a full termio mailbox lets the IO thread take t
             termio.Thread.drainForTest(self.mailbox, self.state, &self.hook) catch |err| {
                 self.err = err;
                 // Make room, so the waiting reader does not wait forever.
-                while (self.mailbox.spsc.queue.pop()) |message| message.deinit();
+                while (self.mailbox.spsc.queue.pop(std.testing.io)) |message| message.deinit();
             };
         }
     };
     var io: Io = .{ .mailbox = &h.termio_mailbox, .state = &h.renderer_state };
 
     // The IO thread's hook waits for the mutex until send drops it.
-    h.renderer_mutex.lock();
+    h.renderer_mutex.lockUncancelable();
     const thread = std.Thread.spawn(.{}, Io.drainAsIoThread, .{&io}) catch |err| {
         h.renderer_mutex.unlock();
         return err;
@@ -2281,7 +2991,7 @@ test "PKG16 integrated cmd prompt clears stale keyboard modes" {
     // default cmd prompt codes into the bytes ConPTY forwards to this handler.
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    var env = std.process.EnvMap.init(arena.allocator());
+    var env = std.process.Environ.Map.init(arena.allocator());
     const integration = try @import("shell_integration.zig").setup(
         arena.allocator(),
         "C:\\unused",
@@ -2328,7 +3038,7 @@ test "cmd OSC 9;9 URI updates terminal pwd" {
     defer role.exit();
 
     const alloc = std.testing.allocator;
-    var term = try terminal.Terminal.init(alloc, .{
+    var term = try terminal.Terminal.init(std.testing.io, alloc, .{
         .cols = 80,
         .rows = 24,
     });
@@ -2345,26 +3055,35 @@ test "cmd OSC 9;9 URI updates terminal pwd" {
     const AppMailbox = @TypeOf(@as(apprt.surface.Mailbox, undefined).app);
     const app_queue = try AppMailbox.Queue.create(alloc);
     defer app_queue.destroy(alloc);
+    // `Mailbox.push` reads the surface's id; the stand-in has only that.
+    const stand_in = try std.testing.allocator.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+    defer std.testing.allocator.destroy(stand_in);
+    stand_in.id = 1;
     const surface_mailbox: apprt.surface.Mailbox = .{
-        .surface = undefined,
+        .surface = stand_in,
         .app = .{
             .rt_app = &rt_app,
             .mailbox = app_queue,
         },
     };
 
-    var stream = StreamHandler.Stream.initAlloc(alloc, .{
-        .alloc = alloc,
-        .size = undefined,
-        .terminal = &term,
-        .termio_mailbox = &termio_mailbox,
-        .surface_mailbox = surface_mailbox,
-        .renderer_state = &renderer_state,
-        .renderer_mailbox = undefined,
-        .renderer_wakeup = undefined,
-        .enquiry_response = "",
-        .osc_color_report_format = .none,
-        .clipboard_write = .allow,
+    var stream = StreamHandler.Stream.init(.{
+        .allocator = alloc,
+        .handler = .{
+            .alloc = alloc,
+            .size = undefined,
+            .terminal = &term,
+            .termio_mailbox = &termio_mailbox,
+            .surface_mailbox = surface_mailbox,
+            .renderer_state = &renderer_state,
+            .renderer_mailbox = undefined,
+            .renderer_wakeup = undefined,
+            .enquiry_response = "",
+            .osc_color_report_format = .none,
+            .clipboard_write = .allow,
+            .clipboard_write_limit = 64 * 1024 * 1024, // clipboard-write-limit-bytes' default
+            .xt_checksum_report = false, // vt-xt-checksum-report's default
+        },
     });
     defer stream.deinit();
     stream.handler.seen_title = true;
@@ -2372,9 +3091,9 @@ test "cmd OSC 9;9 URI updates terminal pwd" {
     stream.nextSlice("\x1b]9;9;kitty-shell-cwd://localhost/C:\\Users\\test\\project\x1b\\");
     try std.testing.expectEqualStrings("C:\\Users\\test\\project", term.getPwd().?);
 
-    var message = app_queue.pop().?;
+    var message = app_queue.pop(std.testing.io).?;
     message.deinit(alloc);
-    try std.testing.expect(app_queue.pop() == null);
+    try std.testing.expect(app_queue.pop(std.testing.io) == null);
 
     // A network or device cwd is refused whole: the previous pwd stays and
     // the surface is not told about a change.
@@ -2382,7 +3101,7 @@ test "cmd OSC 9;9 URI updates terminal pwd" {
     stream.nextSlice("\x1b]7;file://localhost/%5C%5Cserver%5Cshare\x1b\\");
     stream.nextSlice("\x1b]7;file://localhost//server/share\x1b\\");
     try std.testing.expectEqualStrings("C:\\Users\\test\\project", term.getPwd().?);
-    try std.testing.expect(app_queue.pop() == null);
+    try std.testing.expect(app_queue.pop(std.testing.io) == null);
 }
 
 test "OSC 7 pwd refuses network and device paths" {
@@ -2414,6 +3133,8 @@ const TestStream = struct {
     renderer_state: renderer.State,
     rt_app: apprt.App,
     app_queue: *AppMailbox.Queue,
+    /// `Mailbox.push` reads the surface's id; the stand-in has only that.
+    stand_in: *std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")),
     stream: StreamHandler.Stream,
     /// The fixture's role: a test feeds the stream as the pty reader does
     /// (PLAN.md §2.7 RQ8). Entered last in `init`, exited last in `deinit`,
@@ -2437,7 +3158,7 @@ const TestStream = struct {
         // The fork's cursor defaults (block, blinking) used to be the
         // handler's fields; upstream c594031d5 moved them into Terminal,
         // whose `default_cursor_blink` defaults to false.
-        self.term = try terminal.Terminal.init(alloc, .{
+        self.term = try terminal.Terminal.init(std.testing.io, alloc, .{
             .cols = 80,
             .rows = 24,
             .default_cursor_blink = true,
@@ -2453,23 +3174,31 @@ const TestStream = struct {
         self.rt_app.ui_thread_id = 0;
         self.app_queue = try AppMailbox.Queue.create(alloc);
         errdefer self.app_queue.destroy(alloc);
+        self.stand_in = try alloc.create(std.meta.Child(@FieldType(apprt.surface.Mailbox, "surface")));
+        errdefer alloc.destroy(self.stand_in);
+        self.stand_in.id = 1;
 
-        self.stream = StreamHandler.Stream.initAlloc(alloc, .{
-            .alloc = alloc,
-            .size = undefined,
-            .terminal = &self.term,
-            .termio_mailbox = &self.termio_mailbox,
-            .stopping = options.stopping,
-            .surface_mailbox = .{
-                .surface = undefined,
-                .app = .{ .rt_app = &self.rt_app, .mailbox = self.app_queue },
+        self.stream = StreamHandler.Stream.init(.{
+            .allocator = alloc,
+            .handler = .{
+                .alloc = alloc,
+                .size = undefined,
+                .terminal = &self.term,
+                .termio_mailbox = &self.termio_mailbox,
+                .stopping = options.stopping,
+                .surface_mailbox = .{
+                    .surface = self.stand_in,
+                    .app = .{ .rt_app = &self.rt_app, .mailbox = self.app_queue },
+                },
+                .renderer_state = &self.renderer_state,
+                .renderer_mailbox = undefined,
+                .renderer_wakeup = undefined,
+                .enquiry_response = options.enquiry_response,
+                .osc_color_report_format = options.osc_color_report_format,
+                .clipboard_write = .allow,
+                .clipboard_write_limit = 64 * 1024 * 1024, // clipboard-write-limit-bytes' default
+                .xt_checksum_report = false, // vt-xt-checksum-report's default
             },
-            .renderer_state = &self.renderer_state,
-            .renderer_mailbox = undefined,
-            .renderer_wakeup = undefined,
-            .enquiry_response = options.enquiry_response,
-            .osc_color_report_format = options.osc_color_report_format,
-            .clipboard_write = .allow,
         });
         self.stream.handler.seen_title = options.seen_title;
         self.role = thread_role.fixture(.reader);
@@ -2477,11 +3206,12 @@ const TestStream = struct {
 
     fn deinit(self: *TestStream, alloc: Allocator) void {
         self.stream.deinit();
-        while (self.app_queue.pop()) |value| {
+        while (self.app_queue.pop(std.testing.io)) |value| {
             var message = value;
             message.deinit(alloc);
         }
         self.app_queue.destroy(alloc);
+        alloc.destroy(self.stand_in);
         self.termio_mailbox.deinit(alloc);
         self.term.deinit(alloc);
         self.role.exit();
@@ -2490,7 +3220,7 @@ const TestStream = struct {
     /// The next surface message, or null when none is left. Skips the mouse
     /// shape a full reset sends.
     fn nextSurfaceMessage(self: *TestStream) ?apprt.surface.Message {
-        while (self.app_queue.pop()) |message| {
+        while (self.app_queue.pop(std.testing.io)) |message| {
             const payload = message.surface_message.message;
             if (payload == .set_mouse_shape) continue;
             return payload;
@@ -2599,7 +3329,7 @@ test "OSC 9;9 pwd keeps the network and device screening" {
     for ([_][]const u8{ "\\\\server\\share", "C:\\a\x7fb" }) |value| {
         var seq: std.ArrayList(u8) = .empty;
         defer seq.deinit(alloc);
-        try seq.writer(alloc).print("\x1b]9;9;{s}\x1b\\", .{value});
+        try seq.print(alloc, "\x1b]9;9;{s}\x1b\\", .{value});
         h.stream.nextSlice(seq.items);
         h.expectPwd("C:\\Users\\test") catch |err| {
             std.debug.print("accepted: {s}\n", .{value});
@@ -2658,7 +3388,7 @@ test "OSC 7 accepts this machine's name in any letter case" {
     for ([_][]const u8{ ours, lower, upper, absolute, "LocalHost" }) |host| {
         var seq: std.ArrayList(u8) = .empty;
         defer seq.deinit(alloc);
-        try seq.writer(alloc).print("\x1b]7;file://{s}/C:/Users/test\x1b\\", .{host});
+        try seq.print(alloc, "\x1b]7;file://{s}/C:/Users/test\x1b\\", .{host});
         h.stream.nextSlice(seq.items);
         h.expectPwd("C:\\Users\\test") catch |err| {
             std.debug.print("rejected host: {s}\n", .{host});
@@ -2694,7 +3424,7 @@ test "utf8Prefix never cuts a UTF-8 sequence" {
     }
 
     // The case from the report: 40 two-byte letters against a 63-byte title.
-    const title = "é" ** 40;
+    const title = &@as(["é".len * 40]u8, std.simd.repeat("é".len * 40, "é".*));
     try std.testing.expectEqual(@as(usize, 62), StreamHandler.utf8Prefix(title, 63).len);
     // Text that fits, ASCII or not, is returned whole.
     try std.testing.expectEqualStrings(title, StreamHandler.utf8Prefix(title, 80));
@@ -2715,9 +3445,9 @@ test "desktop notifications are cut on a code point boundary" {
     var seq: std.ArrayList(u8) = .empty;
     defer seq.deinit(alloc);
     try seq.appendSlice(alloc, "\x1b]777;notify;");
-    try seq.appendSlice(alloc, "é" ** 40);
+    try seq.appendSlice(alloc, &@as(["é".len * 40]u8, std.simd.repeat("é".len * 40, "é".*)));
     try seq.append(alloc, ';');
-    try seq.appendSlice(alloc, "é" ** 200);
+    try seq.appendSlice(alloc, &@as(["é".len * 200]u8, std.simd.repeat("é".len * 200, "é".*)));
     try seq.appendSlice(alloc, "\x1b\\");
     h.stream.nextSlice(seq.items);
 
@@ -2735,7 +3465,7 @@ test "desktop notifications are cut on a code point boundary" {
 fn popProgramStatusTestWrite(mailbox: *termio.Mailbox) ?[]const u8 {
     while (true) {
         const message = switch (mailbox.*) {
-            .spsc => |*value| value.queue.pop() orelse return null,
+            .spsc => |*value| value.queue.pop(std.testing.io) orelse return null,
         };
         switch (message) {
             .write_stable => |value| return value,
@@ -2777,7 +3507,7 @@ test "OSC 7501 answers the query once and forwards reports, prompts and resets" 
 
     // A report reaches the surface with its body. One longer than a small
     // message is allocated and freed with the message.
-    const long_msg = "QUFB" ** 80;
+    const long_msg = &@as(["QUFB".len * 80]u8, std.simd.repeat("QUFB".len * 80, "QUFB".*));
     h.stream.nextSlice("\x1b]7501;state=working:progress=40:msg=" ++ long_msg ++ "\x1b\\");
     {
         var message = h.nextSurfaceMessage().?;
@@ -2823,7 +3553,7 @@ test "OSC 22 with an empty shape gives the pointer back" {
 
     const S = struct {
         fn nextShape(queue: anytype) ?terminal.MouseShape {
-            while (queue.pop()) |message| switch (message.surface_message.message) {
+            while (queue.pop(std.testing.io)) |message| switch (message.surface_message.message) {
                 .set_mouse_shape => |shape| return shape,
                 else => {},
             };
@@ -2942,7 +3672,7 @@ test "CSI 19 t asks for the size in characters" {
 
     h.stream.nextSlice("\x1b[19t");
     const message = switch (h.termio_mailbox) {
-        .spsc => |*value| value.queue.pop() orelse return error.NoTermioMessage,
+        .spsc => |*value| value.queue.pop(std.testing.io) orelse return error.NoTermioMessage,
     };
     try std.testing.expectEqual(termio.Message.SizeReport.csi_19_t, message.size_report);
 }
@@ -2974,9 +3704,616 @@ test "glyph APC gets no reply from the app stream handler" {
 
     // A well-formed glyph query would elicit a reply if dispatched.
     h.stream.nextSlice("\x1b_25a1;q;cp=E0A0\x1b\\");
-    try std.testing.expect(h.termio_mailbox.spsc.queue.pop() == null);
+    try std.testing.expect(h.termio_mailbox.spsc.queue.pop(std.testing.io) == null);
 
     // A supported request still reaches the same reply queue.
     h.stream.nextSlice("\x1b[?6n");
     try expectIssue149Write(&h.termio_mailbox, "\x1b[?1;1;1R");
+}
+
+/// Fails the test when the handler queued a termio message.
+fn expectNoTermioMessage(h: *TestStream) !void {
+    const message = h.termio_mailbox.spsc.queue.pop(std.testing.io) orelse return;
+    message.deinit();
+    return error.UnexpectedTermioMessage;
+}
+
+/// Drops every queued termio message.
+fn dropTermioMessages(h: *TestStream) void {
+    while (h.termio_mailbox.spsc.queue.pop(std.testing.io)) |message| message.deinit();
+}
+
+// The VISGATE tests are §3.6's rows for mode 2033 and `CSI ? 998 n` while
+// `StreamHandler.report_visibility_available` is off. Each fails with it on.
+
+test "VISGATE: a set or reset of mode 2033 is ignored, and the set sends no report" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try h.init(alloc, .{});
+    defer h.deinit(alloc);
+
+    // A set leaves the mode off and queues no report (upstream's set sends
+    // one at once, forced).
+    h.stream.nextSlice("\x1b[?2033h");
+    try std.testing.expect(!h.term.modes.get(.report_visibility));
+    try expectNoTermioMessage(&h);
+
+    // A reset leaves the mode as it found it, shown on a set mode, which the
+    // stream cannot make while 2033 is unavailable.
+    h.term.modes.set(.report_visibility, true);
+    h.stream.nextSlice("\x1b[?2033l");
+    try std.testing.expect(h.term.modes.get(.report_visibility));
+    try expectNoTermioMessage(&h);
+}
+
+test "VISGATE: DECRQM 2033 is answered as not recognized" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try h.init(alloc, .{});
+    defer h.deinit(alloc);
+
+    h.stream.nextSlice("\x1b[?2033$p");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b[?2033;0$y");
+
+    // Also after a set, which is ignored.
+    h.stream.nextSlice("\x1b[?2033h");
+    dropTermioMessages(&h);
+    h.stream.nextSlice("\x1b[?2033$p");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b[?2033;0$y");
+
+    // Another mode is still answered from its state.
+    h.stream.nextSlice("\x1b[?2004$p");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b[?2004;2$y");
+}
+
+test "VISGATE: an occlusion change after CSI ? 2033 h sends nothing" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try h.init(alloc, .{});
+    defer h.deinit(alloc);
+
+    // What the set itself sends is the first VISGATE test's.
+    h.stream.nextSlice("\x1b[?2033h");
+    dropTermioMessages(&h);
+
+    var buf: [terminal.device_status.max_visibility_report_encode_size]u8 = undefined;
+    for ([_]bool{ false, true }) |visible| {
+        // What Surface.occlusionCallback asks of the IO thread, under the
+        // renderer state mutex: no report to queue.
+        const report = termio.Termio.occlusionReport(&h.term, visible);
+        try std.testing.expect(report == null);
+        // The change is still recorded for synchronous queries.
+        try std.testing.expectEqual(visible, h.term.flags.visible);
+        // And the IO thread writes no bytes for it.
+        try std.testing.expect(try termio.Termio.visibilityReportBytes(&h.term, visible, false, &buf) == null);
+    }
+}
+
+test "VISGATE: CSI ? 998 n is dropped" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try h.init(alloc, .{});
+    defer h.deinit(alloc);
+
+    h.stream.nextSlice("\x1b[?998n");
+    try expectNoTermioMessage(&h);
+
+    // Also after a set of 2033, which is ignored.
+    h.stream.nextSlice("\x1b[?2033h");
+    dropTermioMessages(&h);
+    h.stream.nextSlice("\x1b[?998n");
+    try expectNoTermioMessage(&h);
+
+    // A supported query still reaches the same reply queue.
+    h.stream.nextSlice("\x1b[?6n");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b[?1;1;1R");
+}
+
+// The KITTYANIM tests are §3.6's animation row and its chunked `a=f` latch
+// while `StreamHandler.kitty_animation_available` is off.
+
+/// The pixels of `kittyTestImage`: red, white and blue, RGB.
+const kitty_test_pixels = [_]u8{ 255, 0, 0, 255, 255, 255, 0, 0, 255 };
+
+/// Transmits a 3x1 RGB image with ID `id`, quietly.
+fn kittyTestImage(h: *TestStream, id: u32) !void {
+    var buf: [64]u8 = undefined;
+    h.stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b_Ga=t,f=24,s=3,v=1,i={},q=2;/wAA////AAD/\x1b\\", .{id}));
+    const img = h.term.screens.active.kitty_images.imageById(id) orelse return error.KittyTestImageMissing;
+    try std.testing.expectEqualSlices(u8, &kitty_test_pixels, img.data.bytes().?);
+}
+
+/// Expects image `id` as `kittyTestImage` made it: one frame with its
+/// pixels, no animation state, and no chunked load in the storage.
+fn expectKittyTestImageKept(h: *TestStream, id: u32) !void {
+    const storage = &h.term.screens.active.kitty_images;
+    const img = storage.imageById(id) orelse return error.KittyTestImageMissing;
+    try std.testing.expect(img.animation == null);
+    try std.testing.expect(img.frameData(2) == null);
+    try std.testing.expectEqualSlices(u8, &kitty_test_pixels, img.data.bytes().?);
+    try std.testing.expect(storage.loading == null);
+}
+
+/// Expects that the pacer's animation query (`renderer.Thread.Frame.animation`)
+/// wants no wake, for a renderer of `h`'s terminal with no custom shader and
+/// no presentation pending. In 1B that query reads no Kitty state (decision
+/// 33); Phase 3 wires Kitty animation into it. The positive control at the
+/// end shows the same query reporting a wake.
+fn expectNoAnimationWake(h: *TestStream) !void {
+    const GL = renderer.GenericRenderer(renderer.OpenGL);
+    var gl: GL = undefined;
+    gl.has_custom_shaders = false;
+    var r: renderer.Renderer = undefined;
+    if (comptime renderer.Renderer == GL) {
+        r.has_custom_shaders = false;
+    } else {
+        r.mutex = .init;
+        r.opengl = .init(&gl);
+        r.presentation_pending = .init(false);
+    }
+    var thread: renderer.Thread = undefined;
+    thread.renderer = &r;
+    thread.state = &h.renderer_state;
+    thread.config.custom_shader_animation = .always;
+    thread.flags.focused = true;
+    const frame: renderer.Thread.Frame = .{ .t = &thread };
+    try std.testing.expect(frame.animation() == null);
+
+    if (comptime renderer.Renderer == GL) r.has_custom_shaders = true else gl.has_custom_shaders = true;
+    try std.testing.expect(frame.animation() != null);
+}
+
+/// A graphics API whose textures need no cleanup, for the renderer's image
+/// state in a test.
+const KittyTestImages = @import("../renderer/image.zig").ForAPI(struct {
+    pub const Texture = struct {
+        pub fn deinit(self: @This()) void {
+            _ = self;
+        }
+    };
+});
+
+/// Expects the renderer to draw a placement of image `id`.
+fn expectKittyImageDrawn(h: *TestStream, id: u32) !void {
+    const alloc = std.testing.allocator;
+    var render_state: terminal.RenderState = .empty;
+    defer render_state.deinit(alloc);
+    try render_state.update(alloc, &h.term);
+    var images: KittyTestImages.State = .empty;
+    defer images.deinit(alloc);
+    images.kittyUpdate(alloc, &h.term, &render_state);
+    for (images.kitty_placements.items) |p| switch (p.image_id) {
+        .kitty => |drawn| if (drawn == id) return,
+        else => {},
+    };
+    return error.KittyImageNotDrawn;
+}
+
+/// Places image `id` at the cursor, quietly, and expects it drawn.
+fn expectKittyPlacementDraws(h: *TestStream, id: u32) !void {
+    var buf: [64]u8 = undefined;
+    h.stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b_Ga=p,i={},p=7,q=2\x1b\\", .{id}));
+    try expectKittyImageDrawn(h, id);
+}
+
+/// Opens a TestStream whose terminal has pixel metrics, as the renderer's
+/// placements need.
+fn initKittyTestStream(h: *TestStream, alloc: Allocator) !void {
+    try h.init(alloc, .{});
+    h.term.width_px = 800;
+    h.term.height_px = 480;
+}
+
+test "KITTYANIM: a=f is refused with the protocol's error reply and stores no frame" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    // Without q= and with q=1, which suppresses only success, the reply is
+    // the error; it echoes the frame number, as upstream's a=f errors do.
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=1,v=1;AAD/\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=f,i=1,r=1,f=24,s=1,v=1,q=1;AAD/\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=1;EINVAL: unsupported action\x1b\\");
+    // q=2 suppresses it.
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=1,v=1,q=2;AAD/\x1b\\");
+    try expectNoTermioMessage(&h);
+
+    try expectKittyTestImageKept(&h, 1);
+    try expectNoAnimationWake(&h);
+    try expectKittyPlacementDraws(&h, 1);
+}
+
+test "KITTYANIM: a=a is refused with the protocol's error reply and stores no animation" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    // Upstream answers a successful a=a with nothing at all.
+    h.stream.nextSlice("\x1b_Ga=a,i=1,s=3,v=1\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=a,i=1,c=1,q=1\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=a,i=1,s=3,q=2\x1b\\");
+    try expectNoTermioMessage(&h);
+
+    try expectKittyTestImageKept(&h, 1);
+    try expectNoAnimationWake(&h);
+    try expectKittyPlacementDraws(&h, 1);
+}
+
+test "KITTYANIM: a=c is refused with the protocol's error reply and composes nothing" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    // Frame 1's first pixel onto its last, which upstream composes in place.
+    h.stream.nextSlice("\x1b_Ga=c,i=1,r=1,c=1,x=2,w=1,h=1\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=c,i=1,r=1,c=1,x=2,w=1,h=1,q=1\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=c,i=1,r=1,c=1,x=2,w=1,h=1,q=2\x1b\\");
+    try expectNoTermioMessage(&h);
+
+    try expectKittyTestImageKept(&h, 1);
+    try expectNoAnimationWake(&h);
+    try expectKittyPlacementDraws(&h, 1);
+}
+
+/// Sends a three-chunk direct a=f for image 1 (the second chunk repeats
+/// a=f, the last has no a=), the quiet keys of each chunk given, and checks
+/// after each that no reply was queued before the last chunk and that no
+/// image was created or changed. Returns with the last chunk's reply, if
+/// any, still queued.
+fn sendKittyLatchedFrame(h: *TestStream, quiets: [3][]const u8) !void {
+    const chunks = [3][]const u8{ "a=f,i=1,f=24,s=3,v=1,m=1", "a=f,m=1", "m=0" };
+    const payloads = [3][]const u8{ "/wAA", "AAD/", "AP8A" };
+    for (chunks, quiets, payloads, 0..) |chunk, quiet, payload, i| {
+        var buf: [96]u8 = undefined;
+        h.stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b_G{s}{s};{s}\x1b\\", .{ chunk, quiet, payload }));
+        if (i < 2) try expectNoTermioMessage(h);
+        try expectKittyTestImageKept(h, 1);
+        try std.testing.expectEqual(@as(usize, 1), h.term.screens.active.kitty_images.images.count());
+    }
+}
+
+test "KITTYANIM: a refused three-chunk a=f with no q= replies once, on its last chunk" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    try sendKittyLatchedFrame(&h, .{ "", "", "" });
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    try expectNoTermioMessage(&h);
+}
+
+test "KITTYANIM: a refused three-chunk a=f with q=2 replies nothing" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    try sendKittyLatchedFrame(&h, .{ ",q=2", ",q=2", ",q=2" });
+    try expectNoTermioMessage(&h);
+}
+
+test "KITTYANIM: a refused chunked a=f with q=0, then q=2, then none is suppressed" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    // The second chunk's q=2 replaces the quiet, and the last inherits it.
+    try sendKittyLatchedFrame(&h, .{ ",q=0", ",q=2", "" });
+    try expectNoTermioMessage(&h);
+}
+
+test "KITTYANIM: a refused chunked a=f with q=2, then q=1, then none replies the error" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    // The second chunk's q=1 replaces the quiet, and q=1 suppresses only
+    // success.
+    try sendKittyLatchedFrame(&h, .{ ",q=2", ",q=1", "" });
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    try expectNoTermioMessage(&h);
+}
+
+test "KITTYANIM: a static three-chunk a=T loads and displays as upstream's" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+
+    // After a chunked a=f has ended, quietly (nothing here depends on the
+    // refusal), the next chunks are a load of their own again.
+    try kittyTestImage(&h, 1);
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1,q=2;/wAA\x1b\\");
+    h.stream.nextSlice("\x1b_Gm=1;AAD/\x1b\\");
+    h.stream.nextSlice("\x1b_Gm=0;AP8A\x1b\\");
+    try expectNoTermioMessage(&h);
+
+    h.stream.nextSlice("\x1b_Ga=T,f=24,s=3,v=1,i=2,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading != null);
+    h.stream.nextSlice("\x1b_Gm=1;////\x1b\\");
+    try expectNoTermioMessage(&h);
+    h.stream.nextSlice("\x1b_Gm=0;AAD/\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=2;OK\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading == null);
+
+    const img = storage.imageById(2) orelse return error.KittyTestImageMissing;
+    try std.testing.expectEqualSlices(u8, &kitty_test_pixels, img.data.bytes().?);
+    try expectKittyImageDrawn(&h, 2);
+}
+
+/// Writes `data` to a file in `dir` and returns the file's absolute path,
+/// base64 encoded, as a file (t=f) transmission's payload. The caller owns
+/// the returned memory. (graphics_exec.zig's `testFilePayload`.)
+fn kittyFilePayload(alloc: Allocator, dir: std.Io.Dir, data: []const u8) ![]u8 {
+    const io = std.testing.io;
+    try dir.writeFile(io, .{ .sub_path = "image.data", .data = data });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try dir.realPathFile(io, "image.data", &path_buf);
+    const encoder = std.base64.standard.Encoder;
+    const result = try alloc.alloc(u8, encoder.calcSize(len));
+    _ = encoder.encode(result, path_buf[0..len]);
+    return result;
+}
+
+test "KITTYANIM: a t=f command abandons a latched a=f load and runs" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    try kittyTestImage(&h, 1);
+
+    storage.image_limits.file = true;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const payload = try kittyFilePayload(alloc, tmp_dir.dir, &.{ 1, 2, 3 });
+    defer alloc.free(payload);
+
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    try expectKittyTestImageKept(&h, 1);
+
+    // A file transmission can't be a chunk: it abandons the latch and runs.
+    const file_cmd = try std.fmt.allocPrint(alloc, "\x1b_Ga=t,t=f,f=24,s=1,v=1,i=2;{s}\x1b\\", .{payload});
+    defer alloc.free(file_cmd);
+    h.stream.nextSlice(file_cmd);
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=2;OK\x1b\\");
+    const from_file = storage.imageById(2) orelse return error.KittyTestImageMissing;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, from_file.data.bytes().?);
+
+    // The latch is gone: a direct transmit is a command of its own again,
+    // not the latched load's last chunk.
+    h.stream.nextSlice("\x1b_Ga=t,f=24,s=1,v=1,i=3;AAD/\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=3;OK\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.imageById(3) != null);
+    try expectKittyTestImageKept(&h, 1);
+}
+
+/// Sends a static three-chunk a=T for image 2 with `kittyTestImage`'s pixels
+/// and expects it loaded, answered on its last chunk, and drawn.
+fn expectKittyStaticLoad(h: *TestStream) !void {
+    const storage = &h.term.screens.active.kitty_images;
+    h.stream.nextSlice("\x1b_Ga=T,f=24,s=3,v=1,i=2,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(h);
+    try std.testing.expect(storage.loading != null);
+    h.stream.nextSlice("\x1b_Gm=1;////\x1b\\");
+    try expectNoTermioMessage(h);
+    h.stream.nextSlice("\x1b_Gm=0;AAD/\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=2;OK\x1b\\");
+    try expectNoTermioMessage(h);
+    try std.testing.expect(storage.loading == null);
+    const img = storage.imageById(2) orelse return error.KittyTestImageMissing;
+    try std.testing.expectEqualSlices(u8, &kitty_test_pixels, img.data.bytes().?);
+    try expectKittyImageDrawn(h, 2);
+}
+
+test "KITTYANIM: RIS ends a latched a=f load, as it abandons upstream's, and a static a=T loads after it" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    try expectKittyTestImageKept(&h, 1);
+
+    // RIS rebuilds the image storage, which abandons upstream's load. What it
+    // reports itself (the mode 2031 report) is not this test's.
+    h.stream.nextSlice("\x1bc");
+    dropTermioMessages(&h);
+    try std.testing.expect(h.term.screens.active.kitty_images.imageById(1) == null);
+
+    // The next chunks are a load of their own, not the latch's.
+    try expectKittyStaticLoad(&h);
+}
+
+test "KITTYANIM: the reset binding ends a latched a=f load, and a static a=T loads after it" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    try expectKittyTestImageKept(&h, 1);
+
+    // What Surface's `reset` binding runs under the renderer state mutex. It
+    // keeps the Win32 input mode ConPTY asked for.
+    h.term.modes.set(.win32_input, true);
+    h.stream.handler.resetFromBinding();
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(h.term.modes.get(.win32_input));
+    try std.testing.expect(h.term.screens.active.kitty_images.imageById(1) == null);
+
+    // The program's next image is a load of its own, not the latch's chunks.
+    try expectKittyStaticLoad(&h);
+}
+
+test "KITTYANIM: a direct a=f chunk during a static chunked load joins it, as upstream's" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+
+    // The middle chunk repeats a=f: upstream's transmitAnimationFrame hands it
+    // to transmit, which continues the static load with its data.
+    h.stream.nextSlice("\x1b_Ga=T,f=24,s=3,v=1,i=2,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    h.stream.nextSlice("\x1b_Ga=f,m=1;////\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading != null);
+    h.stream.nextSlice("\x1b_Gm=0;AAD/\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=2;OK\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading == null);
+
+    const img = storage.imageById(2) orelse return error.KittyTestImageMissing;
+    try std.testing.expectEqualSlices(u8, &kitty_test_pixels, img.data.bytes().?);
+    try std.testing.expect(img.animation == null);
+    try expectKittyImageDrawn(&h, 2);
+}
+
+test "KITTYANIM: an a=f with another medium abandons a static chunked load, as upstream's, and is refused" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    try kittyTestImage(&h, 1);
+
+    storage.image_limits.file = true;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const payload = try kittyFilePayload(alloc, tmp_dir.dir, &.{ 1, 2, 3 });
+    defer alloc.free(payload);
+
+    h.stream.nextSlice("\x1b_Ga=T,f=24,s=3,v=1,i=2,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading != null);
+
+    // Upstream's execute abandons the load for a file command before it
+    // dispatches the a=f, which the refusal then refuses.
+    const file_cmd = try std.fmt.allocPrint(alloc, "\x1b_Ga=f,t=f,i=1,f=24,s=1,v=1;{s}\x1b\\", .{payload});
+    defer alloc.free(file_cmd);
+    h.stream.nextSlice(file_cmd);
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading == null);
+    try std.testing.expect(storage.imageById(2) == null);
+    try expectKittyTestImageKept(&h, 1);
+}
+
+test "kitty clipboard read: targets-only never consumes a one-time grant" {
+    const testing = std.testing;
+
+    var handler: StreamHandler = undefined;
+    handler.alloc = testing.allocator;
+    handler.kitty_clipboard_grants = .{};
+    defer handler.kitty_clipboard_grants.deinit(testing.allocator);
+    try handler.kitty_clipboard_grants.grant(testing.allocator, "otp", .read, true);
+
+    // A listing request must not burn the one-time paste password...
+    try testing.expect(!handler.kittyClipboardReadGranted("otp", 0));
+    // ...so the follow-up data read is still granted, exactly once.
+    try testing.expect(handler.kittyClipboardReadGranted("otp", 1));
+    try testing.expect(!handler.kittyClipboardReadGranted("otp", 1));
+}
+
+test "kitty clipboard write: oversized text replies EFBIG" {
+    const testing = std.testing;
+
+    var mailbox = try termio.Mailbox.initSPSC(testing.allocator);
+    defer mailbox.deinit(testing.allocator);
+
+    // A fork-side fix to this inherited test (upstream 70f006575, 1B.5):
+    // upstream locks the renderer-state mutex with no thread role and leaves
+    // `handler.stopping` undefined, which the fork's role layer (a PN4
+    // panic) and its stopped-reader check (`messageWriter`) reject. So it
+    // runs as the pty reader, which runs the stream handler with the
+    // renderer-state mutex held (PLAN.md 2.7 RQ9).
+    const role = thread_role.fixture(.reader);
+    defer role.exit();
+
+    // The fork's renderer-state mutex is its StateMutex (PLAN.md 2.7). Not
+    // `mutex`: the lock inventory would take the queues' `.mutex` locks in
+    // this file for this one (test-harnesses.md INVENTORY-NAME-MATCH-01).
+    var renderer_mutex: renderer.StateMutex = .{};
+    renderer_mutex.lockUncancelable();
+    defer renderer_mutex.unlock();
+
+    var renderer_state: renderer.State = .{
+        .mutex = &renderer_mutex,
+        .terminal = undefined,
+    };
+    var handler: StreamHandler = undefined;
+    handler.alloc = testing.allocator;
+    handler.termio_mailbox = &mailbox;
+    handler.renderer_state = &renderer_state;
+    // The fork's stopped-reader check (messageWriter) reads it; an
+    // undefined handler has no default.
+    handler.stopping = &never_stopped;
+    handler.clipboard_write = .allow;
+    handler.clipboard_write_limit = 4;
+    handler.kitty_clipboard_write = null;
+    defer handler.kittyClipboardWriteAbort();
+
+    const begin: terminal.kitty.clipboard.Metadata = .{
+        .op = .write,
+        .id = "macos",
+    };
+    try handler.kittyClipboardWriteBegin(&begin, .st);
+    const state = handler.kitty_clipboard_write.?;
+    try state.data(
+        testing.allocator,
+        &.{ .op = .wdata, .mime = "text/plain" },
+        "SGVsbA==", // "Hell"
+    );
+    try testing.expectError(error.TooLarge, state.data(
+        testing.allocator,
+        &.{ .op = .wdata, .mime = "text/plain" },
+        "bw==", // "o"
+    ));
+    try handler.kittyClipboardWriteFinish(state, .EFBIG, .st);
+    try testing.expect(handler.kitty_clipboard_write == null);
+
+    const response = mailbox.spsc.queue.pop(global.io());
+    try testing.expect(response != null);
+    const msg = response.?;
+    defer msg.deinit();
+    switch (msg) {
+        .write_alloc => |v| try testing.expectEqualStrings(
+            "\x1B]5522;type=write:status=EFBIG:id=macos\x1B\\",
+            v.data,
+        ),
+        else => try testing.expect(false),
+    }
+
+    // Teardown leaves no transaction that could be committed and
+    // forwarded to the macOS clipboard path.
+    try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
 }

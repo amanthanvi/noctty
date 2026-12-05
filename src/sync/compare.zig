@@ -19,6 +19,13 @@
 //! - each pair `<function key> <role>` is compared with the table: a key
 //!   that names no `.zig` file is UNQUALIFIED-KEY, a pair the table does not
 //!   hold PAIR-OUTSIDE-TABLE;
+//! - a key with no container (`<file>:<bare symbol>`, what DbgHelp gives a
+//!   container's function too) is matched as council G1 has it: when two
+//!   reviewed functions of its file have that bare name, as
+//!   `G1Left.g1Same` and `G1Right.g1Same` do, it is AMBIGUOUS-KEY and not
+//!   compared; when one does, it takes that function's key and keeps that
+//!   function's roles (`Table.reviewedNamed`; test-harnesses.md,
+//!   2026-11-27 ROLE-BARE-KEY-01);
 //! - the table: the reviewed seven-column one read in a phase's scope
 //!   (`Scope`), or the two-column form of the prototype's fixtures (no
 //!   scope); a row of the wrong form is BAD-TABLE, a key without its file
@@ -53,17 +60,18 @@ pub const Scope = enum {
 };
 
 /// The scope the test exe's own compares read the table in, and the one
-/// place this code names its tree. This is phase 1A's merged tree
-/// (`stone-1a`), whose table is approved in scope 1a; the fork-head
-/// control branch read `.fork` here, and the 1B branch sets `.@"1b"`.
+/// place this code names its tree. This is the 1B branch (v1.4.0 merged on
+/// 1A's tree), whose `merged-1b` rows apply before 1A's `merged` ones; 1A's
+/// tree read `.@"1a"` here and the fork-head control branch `.fork`.
 /// Nothing fails if a port forgets, since the isolated children's rows are
 /// `test` rows, which apply in every scope (test-harnesses.md, 2026-11-20
 /// ISOLATED-CHILD-01).
-pub const tree_scope: Scope = .@"1a";
+pub const tree_scope: Scope = .@"1b";
 
 pub const Kind = enum {
     bad_table,
     unqualified_key,
+    ambiguous_key,
     duplicate_identity,
     bad_dump,
     not_child_dump,
@@ -76,6 +84,7 @@ pub const Kind = enum {
         return switch (self) {
             .bad_table => "BAD-TABLE",
             .unqualified_key => "UNQUALIFIED-KEY",
+            .ambiguous_key => "AMBIGUOUS-KEY",
             .duplicate_identity => "DUPLICATE-IDENTITY",
             .bad_dump => "BAD-DUMP",
             .not_child_dump => "NOT-CHILD-DUMP",
@@ -84,6 +93,19 @@ pub const Kind = enum {
             .missing_dump => "MISSING-DUMP",
         };
     }
+};
+
+/// The kinds in the order the prototype's RESULT line lists them: by name
+/// (`sorted(kc.items())`).
+const kinds_by_name: []const Kind = sorted: {
+    var kinds = std.enums.values(Kind)[0..std.enums.values(Kind).len].*;
+    std.sort.insertion(Kind, &kinds, {}, struct {
+        fn less(_: void, x: Kind, y: Kind) bool {
+            return std.mem.order(u8, x.text(), y.text()) == .lt;
+        }
+    }.less);
+    const final = kinds;
+    break :sorted &final;
 };
 
 pub const Failure = struct {
@@ -149,7 +171,7 @@ pub const Report = struct {
         try writer.print("; {d} distinct pairs\n", .{self.distinct_pairs});
         if (self.passed()) return writer.writeAll("RESULT PASS (0 failures)\n");
         try writer.print("RESULT FAIL ({d} failures)", .{self.failures.items.len});
-        for (std.enums.values(Kind)) |kind| {
+        for (kinds_by_name) |kind| {
             const n = self.count(kind);
             if (n > 0) try writer.print(" {s}={d}", .{ kind.text(), n });
         }
@@ -230,7 +252,29 @@ pub fn isolated(
                 try report.fail(.unqualified_key, "{s}: ({s}, {s}) names no .zig file", .{ d.name, fn_key, role });
                 continue;
             }
-            const pair = try pairKey(a, try key(a, fn_key, options), role);
+            var pair_key = try key(a, fn_key, options);
+            if (testKey(fn_key) == null) {
+                const colon = std.mem.lastIndexOfScalar(u8, pair_key, ':').?;
+                const file = pair_key[0..colon];
+                const symbol = pair_key[colon + 1 ..];
+                const bare = std.mem.indexOfScalar(u8, symbol, '.') == null;
+                const functions: []const []const u8 = if (bare) try table.reviewedNamed(a, file, symbol) else &.{};
+                if (functions.len > 1) {
+                    try report.fail(.ambiguous_key, "{s}: {s} names more than one reviewed function", .{
+                        d.name, pair_key,
+                    });
+                    continue;
+                }
+                // DbgHelp names a container's function bare, as it does a plain one (src/sync/symbolise.zig's
+                // doc; its site-shape test names `Shapes.Holder.Inner.symboliseNestedSite`
+                // `symboliseNestedSite`), so a bare key takes the key of the one reviewed function of that name
+                // in its file, a container's (`Compression.step` in renderer/Thread.zig, which a composite with
+                // compression live records as `step`). Two such functions are the AMBIGUOUS-KEY above; that no
+                // unreviewed function of the name acquires is the lock inventory's gate (lock_inventory20.py),
+                // not this compare's.
+                if (functions.len == 1) pair_key = try join(a, file, functions[0]);
+            }
+            const pair = try pairKey(a, pair_key, role);
             try seen.put(a, pair, {});
             if (!table.allowed.contains(pair)) {
                 try report.fail(.pair_outside_table, "{s}: ({s}, {s})", .{ d.name, fn_key, role });
@@ -247,8 +291,21 @@ pub fn isolated(
 /// The table's allowed (function key, role) pairs.
 const Table = struct {
     allowed: std.StringHashMapUnmanaged(void) = .empty,
+    /// The reviewed functions of each file by bare name, keyed as
+    /// `pairKey(file, bare name)`: `Compression.step` and `step` in one
+    /// file are two under `step`. A test block has none (the prototype's
+    /// `container_names`).
+    named: std.StringHashMapUnmanaged(std.StringArrayHashMapUnmanaged(void)) = .empty,
 
     const Entry = struct { fn_key: []const u8, roles: []const u8, row: usize };
+
+    /// The reviewed functions of `file` whose bare name is `bare`, each as
+    /// the table names it (`Compression.step`), in table order; empty when
+    /// none is.
+    fn reviewedNamed(self: *const Table, a: Allocator, file: []const u8, bare: []const u8) Allocator.Error![]const []const u8 {
+        const functions = self.named.get(try pairKey(a, file, bare)) orelse return &.{};
+        return functions.keys();
+    }
 
     fn parse(a: Allocator, text: []const u8, scope: ?Scope, options: Options, report: *Report) Allocator.Error!Table {
         var entries: std.ArrayListUnmanaged(Entry) = .empty;
@@ -286,6 +343,14 @@ const Table = struct {
             var roles = std.mem.splitScalar(u8, e.roles, '|');
             while (roles.next()) |role| {
                 if (role.len > 0) try table.allowed.put(a, try pairKey(a, k, role), {});
+            }
+            if (testKey(e.fn_key) == null) {
+                const colon = std.mem.lastIndexOfScalar(u8, k, ':').?;
+                const symbol = k[colon + 1 ..];
+                const bare = if (std.mem.lastIndexOfScalar(u8, symbol, '.')) |dot| symbol[dot + 1 ..] else symbol;
+                const named = try table.named.getOrPut(a, try pairKey(a, k[0..colon], bare));
+                if (!named.found_existing) named.value_ptr.* = .empty;
+                try named.value_ptr.put(a, symbol, {});
             }
         }
         // Sorted by identity, as the prototype prints them.
@@ -649,6 +714,71 @@ test "the pair rules: suffix stripping, test keys, another file's same name, a k
     try testing.expect(bad.hasLine("FAIL BAD-DUMP b.pairs: no header"));
 }
 
+/// Council G1's fixtures (`ci/controls.py` `G1_TABLE`, `G1_ONE_TABLE` and
+/// `G1_CHILD`): two containers of one file, each with a function of one bare
+/// name, and a container whose function is the only one of its name there.
+const g1_file = "src/apprt/win32/terminal_window.zig";
+const g1_table = g1_file ++ ":G1Left.g1Same\tui\n" ++ g1_file ++ ":G1Right.g1Same\trenderer\n";
+const g1_one_table = g1_file ++ ":G1Only.g1One\trenderer\n";
+const g1_child = "# kind=child pid=801 start=134070000000000801\n";
+
+test "control 889: a container's key keeps its own container's role" {
+    var report = try expectReport(&.{.{
+        .name = "child.pairs",
+        .text = g1_child ++ g1_file ++ ":G1Left.g1Same ui\n" ++ g1_file ++ ":G1Right.g1Same renderer\n",
+    }}, g1_table, null, &.{});
+    defer report.deinit();
+    try testing.expectEqual(@as(usize, 2), report.distinct_pairs);
+}
+
+test "control 890: a bare key that two reviewed functions of its file share fails AMBIGUOUS-KEY" {
+    var report = try expectReport(&.{.{ .name = "child.pairs", .text = g1_child ++ g1_file ++ ":g1Same ui\n" }}, g1_table, null, &.{
+        .{ .ambiguous_key, 1 },
+    });
+    defer report.deinit();
+    try testing.expect(report.hasLine("FAIL AMBIGUOUS-KEY child.pairs: " ++ g1_file ++ ":g1Same names more than one reviewed function"));
+    // Refused, not compared: the pair is not counted as seen.
+    try testing.expectEqual(@as(usize, 0), report.distinct_pairs);
+}
+
+test "control 894: a bare key takes the key of its file's one reviewed function of that name" {
+    var report = try expectReport(&.{.{ .name = "child.pairs", .text = g1_child ++ g1_file ++ ":g1One renderer\n" }}, g1_one_table, null, &.{});
+    defer report.deinit();
+    try testing.expect(report.passed());
+    try testing.expectEqual(@as(usize, 1), report.distinct_pairs);
+}
+
+test "control 895: a bare key keeps the roles of the function whose key it takes" {
+    var report = try expectReport(&.{.{ .name = "child.pairs", .text = g1_child ++ g1_file ++ ":g1One ui\n" }}, g1_one_table, null, &.{
+        .{ .pair_outside_table, 1 },
+    });
+    defer report.deinit();
+    try testing.expect(report.hasLine("FAIL PAIR-OUTSIDE-TABLE child.pairs: (" ++ g1_file ++ ":g1One, ui)"));
+}
+
+test "G1 in the reviewed table's scope: the Compression scheduler's bare pairs take their wildcard row's keys" {
+    // The reviewed table's rows for renderer/Thread.zig (ROLE-BARE-KEY-01):
+    // the composite records `Compression.step` and `Compression.wake` bare.
+    const table = "src/renderer/Thread.zig\tscreen\tfp\trenderer\tfork\tr\tc\n" ++
+        "src/renderer/Thread.zig\t*[Compression.step,Compression.wake]\tfp\trenderer\tmerged\tr\t\n";
+    const pairs = "# kind=child pid=1 start=2\n" ++
+        "src/renderer/Thread.zig:wake renderer\n" ++
+        "src/renderer/Thread.zig:step renderer\n" ++
+        "src/renderer/Thread.zig:screen renderer\n";
+    var passed = try expectReport(&.{.{ .name = "c.pairs", .text = pairs }}, table, .@"1b", &.{});
+    defer passed.deinit();
+    try testing.expectEqual(@as(usize, 3), passed.distinct_pairs);
+    // In the fork's scope the merged row is not read.
+    var fork = try expectReport(&.{.{ .name = "c.pairs", .text = pairs }}, table, .fork, &.{.{ .pair_outside_table, 2 }});
+    defer fork.deinit();
+    // Another role still fails, naming the pair as recorded.
+    var other = try expectReport(&.{.{ .name = "c.pairs", .text = "# kind=child pid=1 start=2\nsrc/renderer/Thread.zig:step ui\n" }}, table, .@"1b", &.{
+        .{ .pair_outside_table, 1 },
+    });
+    defer other.deinit();
+    try testing.expect(other.hasLine("FAIL PAIR-OUTSIDE-TABLE c.pairs: (src/renderer/Thread.zig:step, ui)"));
+}
+
 test "a two-column table: BAD-TABLE for a seven-column row, UNQUALIFIED-KEY, DUPLICATE-IDENTITY by occurrence" {
     const table = "src/a.zig:f\tui\n" ++
         "# a comment\n\n" ++
@@ -719,6 +849,28 @@ test "the report prints the prototype's lines" {
             "RESULT FAIL (1 failures) PAIR-OUTSIDE-TABLE=1\n",
         out.written(),
     );
+
+    // Several kinds: the RESULT line lists them by name, as the prototype
+    // sorts its counter, not in this file's order.
+    var several = try expectReport(&.{
+        .{ .name = "a.pairs", .text = g1_child ++ g1_file ++ ":g1Same ui\nkeyCallback ui\n" ++ g1_file ++ ":g1Other ui\n" },
+        .{ .name = "b.pairs", .text = "" },
+    }, g1_table, null, &.{
+        .{ .ambiguous_key, 1 }, .{ .unqualified_key, 1 }, .{ .pair_outside_table, 1 }, .{ .bad_dump, 1 },
+    });
+    defer several.deinit();
+    var summary: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer summary.deinit();
+    try several.format(&summary.writer);
+    try testing.expect(std.mem.endsWith(u8, summary.written(), "\nRESULT FAIL (4 failures) AMBIGUOUS-KEY=1 BAD-DUMP=1 " ++
+        "PAIR-OUTSIDE-TABLE=1 UNQUALIFIED-KEY=1\n"));
+}
+
+test "the RESULT line's kinds are every kind once, by name" {
+    try testing.expectEqual(std.enums.values(Kind).len, kinds_by_name.len);
+    for (kinds_by_name[1..], kinds_by_name[0 .. kinds_by_name.len - 1]) |kind, before| {
+        try testing.expect(std.mem.order(u8, before.text(), kind.text()) == .lt);
+    }
 }
 
 test "qualified keys and suffix stripping" {

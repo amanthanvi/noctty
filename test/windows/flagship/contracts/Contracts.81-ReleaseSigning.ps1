@@ -415,7 +415,7 @@ function Invoke-PreflightTimestampProbe {
         Set-ProbeEnvironmentVariable -Name $entry.Key -Value $entry.Value
     }
     try {
-        $output = @(& pwsh -NoProfile -File $releasePreflight -Version 1.3.100 -RequireSigning 2>&1)
+        $output = @(& pwsh -NoProfile -File $releasePreflight -Version 1.4.100 -RequireSigning 2>&1)
         return [pscustomobject]@{
             ExitCode = $LASTEXITCODE
             Text = ($output | ForEach-Object { [string]$_ }) -join "`n"
@@ -1063,7 +1063,7 @@ try {
     # (3) The build wrapper keeps the PFX settings from zig build and hands
     # them to the packager, here a stand-in that reports what it received.
     $wrapperBin = Join-Path $signingEnvWrapperRepo 'zig-out\bin'
-    foreach ($runtimeFile in @('noctty.com', 'noctty.exe', 'ghostty-vt-stub\ghostty-vt.dll', 'noctty-terminal-handoff-proxy.dll')) {
+    foreach ($runtimeFile in @('noctty.com', 'noctty.exe', 'noctty-terminal-handoff-proxy.dll')) {
         $runtimePath = Join-Path $wrapperBin $runtimeFile
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $runtimePath))
         [IO.File]::WriteAllText($runtimePath, 'stand-in')

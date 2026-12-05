@@ -30,16 +30,6 @@ foreach ($path in @($portableRoot, $portableExe, $portableCommand, $portableReso
     }
 }
 
-# The portable ZIP's ghostty-vt.dll is the placeholder, not libghostty-vt: it
-# fails to load with ERROR_DLL_INIT_FAILED, exports nothing and says what it
-# is in its version resource.
-. (Join-Path $repoRoot 'scripts\ghostty-vt-stub.ps1')
-$dllSmoke = Join-Path $stageBase 'test_dll_init.exe'
-& zig cc (Join-Path $PSScriptRoot 'test_dll_init.c') -lshell32 -lversion -o $dllSmoke
-if ($LASTEXITCODE -ne 0) { throw "Packaged DLL smoke compilation failed: $LASTEXITCODE" }
-& $dllSmoke (Join-Path $portableRoot 'ghostty-vt.dll') $GhosttyVtStubDescription
-if ($LASTEXITCODE -ne 0) { throw "Packaged DLL smoke failed: $LASTEXITCODE" }
-
 & $shellHarness `
     -Shell cmd `
     -BinDir $portableRoot `
@@ -69,6 +59,13 @@ if ($LASTEXITCODE -ne 0) { throw "Packaged DLL smoke failed: $LASTEXITCODE" }
     -BinDir $portableRoot `
     -Arguments @('+list-colors') `
     -ExpectedText 'alice blue = #f0f8ff'
+
+# The last line too: a plain list that is never flushed is cut short, and its first line alone still matches.
+& $shellHarness `
+    -Shell cmd `
+    -BinDir $portableRoot `
+    -Arguments @('+list-colors') `
+    -ExpectedText 'YellowGreen = #9acd32'
 
 & $shellHarness `
     -Shell powershell `

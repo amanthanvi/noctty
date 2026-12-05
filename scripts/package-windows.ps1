@@ -41,7 +41,6 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot "symbols-verification.ps1")
 . (Join-Path $PSScriptRoot "signing-trust.ps1")
 . (Join-Path $PSScriptRoot "conpty-redist.ps1")
-. (Join-Path $PSScriptRoot "ghostty-vt-stub.ps1")
 
 $archInfo = Get-WindowsPackageArchitecture -Architecture $(if ($Architecture) { $Architecture } else { Get-DefaultWindowsPackageArchitecture })
 $Architecture = $archInfo.Name
@@ -74,18 +73,33 @@ $zigOutBin = Join-Path $repoRoot "zig-out/bin"
 $zigOutShare = Join-Path $repoRoot "zig-out/share"
 $exePath = Join-Path $zigOutBin "noctty.exe"
 $buildCapabilitiesPath = Join-Path $zigOutBin "noctty-build-capabilities.json"
+# The Monokai Pro license prohibits redistribution (https://monokai.pro/license).
+# Remove-UndistributableThemes takes these out of the stage and fails closed.
+# A theme that a theme pin adds or renames goes in this list, in Setup's
+# [InstallDelete] lines in dist/windows/noctty.iss and in
+# Contracts.91-Packaging.ps1. A listed theme the pin drops leaves this list
+# and Contracts.91's, and keeps its [InstallDelete] line, which removes the
+# copy an earlier install left.
+$themesExcludedFromDistribution = @(
+    "Monokai Classic",
+    "Monokai Pro",
+    "Monokai Pro Light",
+    "Monokai Pro Light Sun",
+    "Monokai Pro Machine",
+    "Monokai Pro Octagon",
+    "Monokai Pro Ristretto",
+    "Monokai Pro Spectrum"
+)
+
 # Paths under zig-out\bin; each is staged at the portable root under its leaf
 # name.
 $runtimeFiles = @(
     "noctty.com",
     "noctty.exe",
-    # The ghostty-vt.dll placeholder (src/build/GhosttyVtStub.zig), not
-    # libghostty-vt: it exports nothing and fails to load. The portable
-    # updater of 1.3.125 to 1.3.136 refuses a ZIP without a ghostty-vt.dll.
-    # Never stage zig-out\bin\ghostty-vt.dll, the -Demit-lib-vt=true library:
-    # portable_zip_carries_legacy_entries in src/update/portable_apply.zig
-    # says when the placeholder goes.
-    "ghostty-vt-stub\ghostty-vt.dll",
+    # Nothing under the retired name ghostty-vt.dll: v1.4.100 dropped the
+    # placeholder the portable ZIP carried there, and zig-out\bin\ghostty-vt.dll,
+    # the -Demit-lib-vt=true library, never ships
+    # (portable_zip_carries_legacy_entries in src/update/portable_apply.zig).
     "noctty-terminal-handoff-proxy.dll"
 )
 $licensePath = Join-Path $repoRoot "LICENSE"
@@ -191,6 +205,35 @@ function Copy-Tree {
 
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
+}
+
+# Takes the themes whose licence forbids redistribution out of the staged
+# share tree, and fails closed: no staged themes folder, a listed theme the
+# stage lacks (a theme pin that renamed or dropped it) and a staged theme the
+# pattern of Test-UndistributableThemeName still matches afterwards (one a
+# pin added) each stop packaging.
+function Remove-UndistributableThemes {
+    param(
+        [Parameter(Mandatory)] [string] $ThemesDirectory,
+        [Parameter(Mandatory)] [string[]] $Names
+    )
+
+    if (-not (Test-Path -LiteralPath $ThemesDirectory -PathType Container)) {
+        throw "No themes are staged: $ThemesDirectory is not a folder."
+    }
+    foreach ($name in $Names) {
+        $themePath = Join-Path $ThemesDirectory $name
+        if (-not (Test-Path -LiteralPath $themePath -PathType Leaf)) {
+            throw "Excluded theme '$name' is not in the staged themes. If the theme pin dropped it, take it out of the exclusion list and Contracts.91's and keep its [InstallDelete] line; if the pin renamed it, do that for the old name and add the new name to all three."
+        }
+        Remove-Item -LiteralPath $themePath -Force
+    }
+    $remaining = @(Get-ChildItem -LiteralPath $ThemesDirectory -Force |
+        Where-Object { Test-UndistributableThemeName -Name $_.Name } |
+        ForEach-Object Name)
+    if ($remaining.Count -ne 0) {
+        throw "Staged themes the Monokai Pro license forbids redistributing remain: $($remaining -join ', '). Add them to the exclusion list, Setup's [InstallDelete] lines and Contracts.91."
+    }
 }
 
 function Find-SignTool {
@@ -648,7 +691,18 @@ try {
         try {
             Remove-Item -LiteralPath $buildCapabilitiesPath -Force -ErrorAction SilentlyContinue
             # -Dstrip=false keeps the debug info the symbols zip is made from.
-            & zig build -Demit-exe=true -Doptimize=ReleaseFast -Dstrip=false "-Dtarget=$zigTarget" -Dcpu=baseline -Dcustom-shaders=true "-Dversion-string=$Version"
+            # lld-link keeps every unreferenced function once it writes a PDB,
+            # so the link needs /OPT:REF. On Zig 0.17 build.zig cannot put it
+            # into the links' environment (it runs in its own configure
+            # process), so it is set here, for this build only, and build.zig
+            # fails the install without it.
+            $previousLinkEnv = $env:_LINK_
+            $env:_LINK_ = (@($previousLinkEnv, '-OPT:REF') | Where-Object { $_ }) -join ' '
+            try {
+                & zig build -Demit-exe=true -Doptimize=ReleaseFast -Dstrip=false "-Dtarget=$zigTarget" -Dcpu=baseline -Dcustom-shaders=true "-Dversion-string=$Version"
+            } finally {
+                $env:_LINK_ = $previousLinkEnv
+            }
             if ($LASTEXITCODE -ne 0) {
                 throw "Zig build failed with exit code $LASTEXITCODE."
             }
@@ -706,10 +760,6 @@ try {
         }
     }
 
-    # The portable root's ghostty-vt.dll is the placeholder, never the
-    # library: a stub's size, no export or import table, its FileDescription.
-    Assert-GhosttyVtStub -Path (Join-Path $portableRoot "ghostty-vt.dll")
-
     # Portable staging's downgrade guard reads noctty.exe's fixed PE version.
     # Check both the display string and numeric fields, including the zero
     # fourth component, before producing any release artifacts.
@@ -739,6 +789,7 @@ try {
     if (Test-Path -LiteralPath $zigOutShare) {
         Copy-Tree -Source $zigOutShare -Destination $portableRoot
     }
+
     # A -Demit-lib-vt=true build installs libghostty-vt's pkg-config file
     # into zig-out\share, and packaging copies the tree as it finds it, so a
     # warm tree can still hold one. noctty ships no library for it to
@@ -798,6 +849,9 @@ try {
         Write-Host "Packaging phase: custom shader capability verified by hash-bound $Architecture build manifest"
     }
 
+    # After the last step that stages share\ and immediately before the
+    # portable ZIP, its manifest and Setup, which all read the stage.
+    Remove-UndistributableThemes -ThemesDirectory (Join-Path $portableRoot "share\ghostty\themes") -Names $themesExcludedFromDistribution
     Write-Host "Packaging phase: create portable zip"
     if (Test-Path -LiteralPath $zipPath) {
         Remove-Item -LiteralPath $zipPath -Force
@@ -848,8 +902,8 @@ try {
             $identity = Get-PeCodeViewIdentity -Path (Join-Path $portableRoot $binaryName)
             if ($null -eq $identity) { continue }
             # A PDB sits beside the build output its binary was staged from,
-            # so the placeholder's ghostty-vt.pdb comes from ghostty-vt-stub\
-            # and never from a library build's zig-out\bin\ghostty-vt.pdb.
+            # so it is the PDB of the file staged, not of another build's
+            # output under the same name.
             $runtimeSource = @($runtimeFiles | Where-Object { (Split-Path -Leaf $_) -ceq $binaryName })
             if ($runtimeSource.Count -ne 1) {
                 throw "Expected one runtime file staged as $binaryName, found $($runtimeSource.Count)."
