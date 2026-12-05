@@ -409,8 +409,11 @@ Each item names an area file and the paths and symbols its entries cover.
   `byKey`, `pinByKey`, `byTyped`, `preferred`, `quickSlot`; Visual Studio
   developer shells in `src/config/windows_visual_studio.zig`;
   `win32_elevation.RelaunchProfile`), safe mode's
-  `cmd.exe /D`, `CreateProcessW` name resolution, Git Bash discovery, WSL
-  (`wsl_env.zig`, the terminfo probe and its cache, `TERM`), the terminfo
+  `cmd.exe /D`, the `utf8-console` cmd preamble and how it names `chcp`
+  (`prepareCmdUtf8`, `cmdUtf8Preamble`, `isPlainCmdPath` in
+  `src/config/windows_shell.zig`), `CreateProcessW` name resolution, Git
+  Bash discovery, WSL (`wsl_env.zig`, the terminfo probe and its cache,
+  `TERM`), the terminfo
   install (`win32_terminfo.zig`), `noctty +list-profiles`
   (`src/cli/list_profiles.zig`, which applies the system color scheme through
   `os/color_scheme.zig`), what a log line may print of a command, an
@@ -548,7 +551,18 @@ Each item names an area file and the paths and symbols its entries cover.
   `-Dtarget` `win10`/`win10_rs5`, and the std APIs it gates), the
   terminal features each artifact builds (`Config.terminalOptions`: the
   app's `glyph_protocol = false`, libghostty-vt's `-Dvt-features`), packaging
-  (`scripts/package-windows.ps1`, `dist/windows/noctty.iss`, what Setup's
+  (`scripts/package-windows.ps1` and its wrapper
+  `scripts/build-package-windows.ps1`, and the PFX settings' time out of their
+  environment: `$callerSigningPfxSettings`, `$signingPfxSettingsSet`,
+  `Restore-CallerSigningPfxSettings`, and `-RemovedSettings` of
+  `Get-ArtifactSigningConfiguration` in `scripts/signing-trust.ps1`; the
+  packager's outermost finally and its resource record, `$signingResources`
+  (`-Resources` of `Get-SigningConfig`, `New-TemporaryPfxFile` and
+  `Get-ArtifactSigningConfig`), `$cleanupErrors` and `$packagingCompleted`;
+  their WhatIf refusal, `Assert-PackagingWithoutWhatIf` in
+  `scripts/windows-build-capabilities.ps1`; their contract and probes,
+  `Contracts.81-ReleaseSigning.ps1` and its `Set-ProbeEnvironmentVariable`;
+  `dist/windows/noctty.iss`, what Setup's
   `CloseApplications` closes, and what it installs and deletes; the
   runtime staging contract and its controls,
   `Get-RuntimeStagingProblems` and `Assert-StagingControlFails` in
@@ -566,15 +580,25 @@ Each item names an area file and the paths and symbols its entries cover.
   `dirCreateFileOnce` in `win32/sys.zig`, their callers, and the held-file
   fixture `HeldFile`); `pkg/wuffs/src/deflate.zig`,
   the raw DEFLATE decoder for update payloads; the files a portable payload
-  must hold and the ones it may drop: `managed_entries`, `retired_entries`,
+  must hold, may drop and may add: `managed_entries`, `retired_entries`,
   `legacy_updater_required_entries`, `portable_zip_carries_legacy_entries`,
   `requirePayloadEntries`, `swapPayload`, `rollback`, `fileMatches`,
-  `verifyBackupManifest`, `checkSetupRetiresLibVt` and
-  `checkPackagingStagesPlaceholders` in
-  `src/update/portable_apply.zig`, `verifyPortablePayload` and
+  `verifyBackupManifest`, `checkSetupRetiresLibVt`,
+  `checkPackagingStagesPlaceholders` and `isManagedRelativePath` in
+  `src/update/portable_apply.zig`, `verifyPortablePayload`,
+  `verifyPortablePayloadAgainstManifest` and
   `verifyInstalledPortablePayloadAgainstManifest` in
   `src/update/github_releases.zig`, and the packaging scripts'
-  `$runtimeFiles`), release workflows and package managers
+  `$runtimeFiles`; the third-party license notices both packages carry,
+  `dist/windows/THIRD-PARTY-NOTICES.txt`, staged under `share\`, and the
+  inventory behind them (`llvm-pdbutil` file lists, `@embedFile`, provenance
+  notes, `src/terminfo/caps.zig`, which carries ncurses' notice, and the
+  glyph sources in Nerd Fonts' `font-patcher` and
+  `SymbolsNerdFont-Regular.ttf` cmap); the Inno Setup runtime inventory
+  (`SetupLdr.dpr`, `Setup.dpr`, `ISCC.exe` and `ISCmplr.dll`;
+  `Find-InnoSetupCompiler`, `Assert-InnoSetupCompilerVersion`,
+  `Write-InnoSetupLicense`, the Setup agreement addendum, and the notice
+  pins in `Contracts.90-Workflows.ps1`)), release workflows and package managers
   (WinGet, Scoop, Chocolatey): `scripts/release-publication-state.ps1`
   (`Get-ReleaseByTag`, `Assert-RemoteReleaseTag`, `Get-CreatedReleaseDraft`,
   `Confirm-ReleasePublication`), `scripts/release-evidence.ps1`

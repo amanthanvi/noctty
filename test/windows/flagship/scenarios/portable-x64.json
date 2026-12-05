@@ -15,7 +15,8 @@
   ],
   "assertions": [
     { "id": "package-layout", "description": "Executable, command shim, DLL, and resources exist in the package." },
-    { "id": "cli-contract", "description": "Documented CLI actions return expected output from cmd and PowerShell." }
+    { "id": "cli-contract", "description": "Documented CLI actions return expected output from cmd and PowerShell." },
+    { "id": "portable-notices", "description": "The fresh ZIP contains the exact source notice at noctty/share/doc/noctty/THIRD-PARTY-NOTICES.txt. Skipped with -SkipPackage." }
   ],
   "artifacts": [
     { "kind": "result", "path": "result.json" },

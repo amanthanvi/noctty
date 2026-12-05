@@ -52,15 +52,13 @@ function Test-GhAttestationAvailable {
         throw "GitHub CLI $ghVersion is unsafe for attestation verification. Upgrade to $minimumGhAttestationVersion or later."
     }
 
+    # No environment may skip provenance: a PASS without it would not say
+    # whether the release workflow built these bytes.
     & gh attestation verify --help *> $null
-    if ($LASTEXITCODE -eq 0) { return $true }
-
-    $message = 'the installed GitHub CLI does not provide the gh attestation verify subcommand'
-    if ($env:GITHUB_ACTIONS -eq 'true') {
-        throw "Cannot verify build provenance attestations: $message. Upgrade gh on the runner."
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Cannot verify build provenance attestations: the installed GitHub CLI does not provide the gh attestation verify subcommand. Upgrade gh.'
     }
-    Write-Warning "Skipping build provenance attestation verification: $message. Upgrade gh to verify provenance."
-    return $false
+    return $true
 }
 
 function Assert-PublishedAttestation {
@@ -358,8 +356,6 @@ try {
 
     $attestationSummary = if ($verifyAttestations) {
         "$attestationEvidenceCount provenance attestations"
-    } elseif ($requiresAttestation) {
-        'provenance skipped because gh attestation verify is unavailable'
     } else {
         "provenance not required before v$firstAttestedVersion"
     }

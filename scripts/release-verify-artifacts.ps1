@@ -19,6 +19,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot 'windows-architecture.ps1')
+. (Join-Path $PSScriptRoot 'windows-package-notices.ps1')
 . (Join-Path $PSScriptRoot 'signing-trust.ps1')
 . (Join-Path $PSScriptRoot 'portable-manifest-verification.ps1')
 . (Join-Path $PSScriptRoot 'symbols-verification.ps1')
@@ -123,6 +124,10 @@ foreach ($architecture in (Get-WindowsPackageArchitectures)) {
         -Label "Portable manifest $architecture" `
         -AllowedPins $allowedPins `
         -TrustSelfSigned $TrustSelfSigned)
+
+    Assert-PortableNoticeArchive `
+        -ZipPath $portable `
+        -NoticePath (Join-Path $repoRoot 'dist/windows/THIRD-PARTY-NOTICES.txt')
 
     $extractDirectory = Join-Path $ExtractionRoot "noctty-release-verify-$architecture"
     if (Test-Path -LiteralPath $extractDirectory) {

@@ -61,7 +61,7 @@ $releasePreflightStepSha256 =
 $readinessPreflightStepSha256 =
     '153aa1d2b13ac09f38ba3269bc78840e57a93c98e54b99168a5d937b8dab7989'
 $releaseWorkflowSha256 =
-    '1d1abab9d4575ef95fb88f7b5ffbf302eeb9d169af458aae6b7cb53e4aa98d2d'
+    '0dd72e90ebeef4882b82b097a26a6de6bcbc9d3f768b8cd92342e46af4f2320f'
 $readinessWorkflowSha256 =
     '2eb792be279e5119aa2d63a44401d5bbd435af31e66e59b60fd61444439540ff'
 # Full-file pins deliberately make every workflow edit a semantic-review event,

@@ -336,9 +336,15 @@ pub const HostControls = struct {
         provider.raiseTextSelectionChanged();
     }
 
+    /// An overlay opens on no message, except one kept from a program's
+    /// prompt (`banner_kept_from_prompt`), which has not been on screen: a
+    /// link prompt, the palette, the picker, a rename or a close prompt that
+    /// replaces the prompt would otherwise drop it unseen. No overlay shows
+    /// it in its line (`Host.overlayBannerText`); the banner does, once no
+    /// overlay covers it.
     pub fn setOverlayDefaultBanner(self: *Host, mode: HostOverlayMode) !void {
         _ = mode;
-        try self.setBanner(.none, null);
+        try self.clearOverlayBanner();
     }
 
     pub fn ensureOverlayControls(self: *Host) !void {
@@ -812,7 +818,12 @@ pub const HostControls = struct {
         self.overlay_mode = .none;
         self.overlay_text_surface = null;
         self.clearOverlayCompletion();
-        runUiActionOrLog("overlay banner clear failed", self.setBanner(.none, null));
+        // A message raised while the overlay was open showed in its line and
+        // goes with it, except one kept from a program's prompt
+        // (`banner_kept_from_prompt`), which has not been on screen: it stays
+        // for the banner, which announces it at its first paint
+        // (`Host.bannerPainted`), however many overlays close first.
+        runUiActionOrLog("overlay banner clear failed", self.clearOverlayBanner());
         // Drop any active confirm payload. Both accept and cancel
         // paths route through hideOverlay, so this is the one place
         // the owned byte slices get freed. Accept/cancel callbacks
@@ -859,8 +870,9 @@ pub const HostControls = struct {
         if (restore_terminal_focus) {
             refocusActiveSurface(self);
         }
-        // `setBanner(.none, null)` above does nothing when only the update
-        // notice is up, and not every caller relayouts after this.
+        // `clearOverlayBanner` above does nothing when only the update
+        // notice is up or a kept message waits, and not every caller
+        // relayouts after this.
         self.syncBannerChild();
         if (dropped_cancel) |cancel| cancel(dropped_userdata, .dismissed);
     }
@@ -1026,7 +1038,7 @@ pub const HostControls = struct {
             .mode = self.overlay_mode,
             .typed = std.mem.trim(u8, query, " \t\r\n"),
             .banner_kind = self.banner_kind,
-            .banner = self.banner_text,
+            .banner = self.overlayBannerText(),
             .tab = if (surface) |value| self.app.hostTabStatus(value) else .{},
             .pane_count = if (self.activeTab()) |tab| tab.leafCount() else 1,
             .palette = self.palettePresentation(),
@@ -1050,6 +1062,7 @@ pub const HostControls = struct {
                 .accept = payload.accept_label,
                 .cancel = payload.cancel_label,
                 .caption = if (payload.preview) |preview| preview.caption else "",
+                .program_request = payload.program_request,
             } else null,
         };
     }

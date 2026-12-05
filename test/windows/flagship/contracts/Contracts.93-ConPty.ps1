@@ -10,6 +10,334 @@ Assert-WorkflowContract `
     -Path $windowsPackager `
     -Pattern '(?ms)\. \(Join-Path \$PSScriptRoot "conpty-redist\.ps1"\).*?foreach \(\$runtimeFile in \$runtimeFiles\).*?Invoke-SignFile.*?Install-ConPtyRedist.*?-PinPath \$conptyPinPath.*?-Architecture \$Architecture.*?-Destination \$portableRoot.*?-CacheRoot \$conptyCacheRoot.*?-RequireConPty:\$RequireConPty.*?if \(\$conptyStaged\) \{.*?Copy-Item.*?LICENSE-conpty\.txt.*?\}' `
     -Description 'Windows packaging stages pinned ConPTY after the noctty-only signing loop and includes its license only with the pair'
+# The third-party notices stay under share\: every portable updater from
+# 1.3.125 on refuses a payload file at the root that managed_entries does not
+# name, and accepts any file under share\. Each step is anchored at the start
+# of its line, so commenting one out fails the contract.
+Assert-WorkflowContract `
+    -Path $windowsPackager `
+    -Pattern '(?ms)^\$thirdPartyNoticesPath = Join-Path \$repoRoot "dist/windows/THIRD-PARTY-NOTICES\.txt"\r?$.*?^\s*Copy-Tree -Source \$zigOutShare -Destination \$portableRoot\r?$.*?^\s*\$thirdPartyNoticesStaged = Join-Path \$portableRoot "share\\doc\\noctty\\THIRD-PARTY-NOTICES\.txt"\r?$.*?^[ \t]*New-Item -ItemType Directory -Path \(Split-Path -Parent \$thirdPartyNoticesStaged\) -Force \| Out-Null\r?$.*?^[ \t]*Copy-Item -LiteralPath \$thirdPartyNoticesPath -Destination \$thirdPartyNoticesStaged -Force\r?$.*?^[ \t]*if \(-not \(Test-Path -LiteralPath \$thirdPartyNoticesStaged -PathType Leaf\)\) \{\s*throw "[^"\r\n]+"\s*\}.*?^[ \t]*if \(\(Get-FileSha256Lower -Path \$thirdPartyNoticesStaged\) -cne \(Get-FileSha256Lower -Path \$thirdPartyNoticesPath\)\) \{\s*throw "[^"\r\n]+"\s*\}.*?^\s*Write-Host "Packaging phase: create portable zip"\r?$' `
+    -Description 'Windows packaging creates the notices directory under share\doc\noctty, copies the notices and verifies their hash after the share tree and before making the portable ZIP and Setup'
+# Package notice controls use disposable inputs and the production checks.
+. (Join-Path $repoRoot 'scripts/windows-package-notices.ps1')
+function Assert-PackageNoticeFailure {
+    param([scriptblock] $Check, [string] $ExpectedMessage)
+
+    try {
+        & $Check
+    }
+    catch {
+        if ($_.Exception.Message -cnotmatch $ExpectedMessage) { throw }
+        return
+    }
+    throw "Package notice control expected a failure matching: $ExpectedMessage"
+}
+
+function Assert-PackagerInstallerStage {
+    param([string] $PackagerText, [string] $Fixture, [string] $RepoRoot)
+
+    # Execute the production installer branch with fixture paths and a compiler stub.
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($PackagerText, [ref]$tokens, [ref]$parseErrors)
+    $branches = $ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Clauses[0].Item1.Extent.Text -ceq '-not $SkipInstaller'
+    }, $true)
+    if ($parseErrors.Count -ne 0 -or $branches.Count -ne 1) {
+        throw 'Expected one parseable installer branch in the production packager.'
+    }
+    $installerStage = [scriptblock]::Create($branches[0].Extent.Text)
+    $compilerRoot = Join-Path $Fixture 'PATH compiler'
+    [void][IO.Directory]::CreateDirectory($compilerRoot)
+    $compilerStub = Join-Path $compilerRoot 'ISCC-stub.ps1'
+    [IO.File]::WriteAllText($compilerStub, @"
+if (-not [IO.File]::Exists((Join-Path `$stageBase 'setup-license.txt'))) {
+    throw 'The compiler was invoked before the agreement was written.'
+}
+[IO.File]::WriteAllText((Join-Path `$stageBase 'compiler-invoked'), 'invoked')
+exit `$compilerExit
+"@)
+    # Control discovery inputs so the stage can never call the machine's ISCC.
+    function Get-Command {
+        if (-not $case.NoPathCompiler) { [pscustomobject] @{ Source = $compilerStub } }
+    }
+    function Get-Item {}
+    function Test-Path {
+        param($LiteralPath, $PathType)
+
+        $LiteralPath.StartsWith("$Fixture\", [StringComparison]::OrdinalIgnoreCase) -and
+            (Microsoft.PowerShell.Management\Test-Path @PSBoundParameters)
+    }
+
+    $localAppData = $Fixture
+    $Version = '0.0.1'
+    $Architecture = 'arm64'
+    $SkipInstaller = $false
+    $licensePath = Join-Path $RepoRoot 'LICENSE'
+    $innoScriptPath = Join-Path $RepoRoot 'dist/windows/noctty.iss'
+    $enginePath = Join-Path $compilerRoot 'ISCmplr.dll'
+    $pin = Get-ReleaseInnoSetupVersion -WorkflowText ([IO.File]::ReadAllText((Join-Path $RepoRoot '.github/workflows/release.yml')))
+    $mismatch = if ($pin -ceq '6.7.3') { '6.7.4' } else { '6.7.3' }
+    $mismatchPattern = 'has version ' + [regex]::Escape($mismatch)
+    $nul = [char]0
+    foreach ($case in @(
+        @{ Name = 'release-match'; Strict = $true; Engine = $pin; Invokes = $true },
+        @{ Name = 'release-mismatch'; Strict = $true; Engine = $mismatch; Invokes = $false; Error = $mismatchPattern },
+        @{ Name = 'release-unreadable'; Strict = $true; Engine = 'unreadable'; Invokes = $false; Error = 'has version unreadable' },
+        @{ Name = 'release-shim'; Strict = $true; Invokes = $false; Error = 'has no colocated ISCmplr\.dll' },
+        @{ Name = 'release-no-iscc'; Strict = $true; NoPathCompiler = $true; Invokes = $false; Error = 'was not found' },
+        @{ Name = 'pr-mismatch'; Strict = $false; Engine = $mismatch; Invokes = $true; Warning = $mismatchPattern },
+        @{ Name = 'pr-shim'; Strict = $false; Invokes = $true; Warning = 'has version unreadable' },
+        @{ Name = 'pr-no-iscc'; Strict = $false; NoPathCompiler = $true; Invokes = $false; Warning = 'was not found.*Skipping installer build' },
+        @{ Name = 'pr-compile-error'; Strict = $false; Engine = $pin; Invokes = $true; ExitCode = 23; Error = 'ISCC\.exe failed with exit code 23' },
+        @{ Name = 'local-required-no-iscc'; Strict = $false; RequireInstaller = $true; NoPathCompiler = $true; Invokes = $false; Error = 'was not found' }
+    )) {
+        $requireModes = if ($case.Strict) { $false, $true } elseif ($case.RequireInstaller) { $true } else { $false }
+        foreach ($RequireInstaller in $requireModes) {
+            $stageBase = Join-Path $Fixture "$($case.Name)-$RequireInstaller"
+            [void][IO.Directory]::CreateDirectory($stageBase)
+            $portableRoot = Join-Path $stageBase 'noctty'
+            $RequirePinnedInnoSetup = $case.Strict
+            $compilerExit = [int]$case.ExitCode
+            if ($case.Engine) {
+                $engine = if ($case.Engine -ceq 'unreadable') { 'No version marker' } else { "Inno Setup$nul$nul$($case.Engine)$nul" }
+                [IO.File]::WriteAllText($enginePath, $engine)
+            } else {
+                [IO.File]::Delete($enginePath)
+            }
+
+            if ($case.Error) {
+                Assert-PackageNoticeFailure -ExpectedMessage $case.Error -Check { & $installerStage }
+            } else {
+                $warnings = @(& $installerStage 3>&1)
+                if ($case.Warning) {
+                    if ($warnings.Count -ne 1 -or $warnings[0] -isnot [Management.Automation.WarningRecord] -or
+                        $warnings[0].Message -cnotmatch $case.Warning) {
+                        throw "Expected warning for $($case.Name)."
+                    }
+                } elseif ($warnings.Count -ne 0) {
+                    throw 'A matching engine emitted an unexpected version warning.'
+                }
+            }
+
+            if ([IO.File]::Exists((Join-Path $stageBase 'setup-license.txt')) -ne $case.Invokes -or
+                [IO.File]::Exists((Join-Path $stageBase 'compiler-invoked')) -ne $case.Invokes) {
+                throw "Unexpected agreement or compiler side effects for $($case.Name) (RequireInstaller=$RequireInstaller)."
+            }
+        }
+    }
+}
+
+function Assert-InnoSetupDiscoveryOrder {
+    param([string] $Fixture)
+
+    # Discovery order, with fixture folders standing in for LocalAppData\Programs and both Program Files
+    # roots: a PATH compiler with its engine, then the App Paths registration, then 'Inno Setup 6', then
+    # real major folders from 6 up across all roots, highest number first. Inno Setup 5, a renamed copy
+    # and a folder named with a non-ASCII digit are never picked, and the last must not stop discovery.
+    # The stubs answer only the exact lookups discovery makes: ISCC.exe as an application on PATH, and the
+    # default value of the step's one App Paths key.
+    $pathHits = @()
+    $appPath = $null
+    $appKey = $null
+    function Get-Command {
+        param([string] $Name, [switch] $All, $CommandType)
+
+        if ($Name -ne 'ISCC.exe' -or "$CommandType" -ne 'Application') { return }
+        $hits = if ($All) { $pathHits } else { @($pathHits | Select-Object -First 1) }
+        foreach ($hit in $hits) { [pscustomobject] @{ Source = $hit } }
+    }
+    function Get-Item {
+        param([string] $LiteralPath)
+
+        if ($appPath -and $LiteralPath -eq "$appKey\Microsoft\Windows\CurrentVersion\App Paths\ISCC.exe") {
+            [pscustomobject] @{ Value = "`"$appPath`"" } |
+                Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($name) if ($name -ceq '') { $this.Value } } -PassThru
+        }
+    }
+    function Test-Path {
+        param($LiteralPath, $PathType)
+
+        $LiteralPath.StartsWith("$Fixture\", [StringComparison]::OrdinalIgnoreCase) -and
+            (Microsoft.PowerShell.Management\Test-Path @PSBoundParameters)
+    }
+    function New-CompilerFixture {
+        param([string] $Folder, [switch] $NoEngine)
+
+        [void][IO.Directory]::CreateDirectory($Folder)
+        [IO.File]::WriteAllText((Join-Path $Folder 'ISCC.exe'), 'non-executable compiler fixture')
+        if (-not $NoEngine) { [IO.File]::WriteAllText((Join-Path $Folder 'ISCmplr.dll'), 'engine fixture') }
+        Join-Path $Folder 'ISCC.exe'
+    }
+
+    $programs = Join-Path $Fixture 'Programs'
+    $x86 = Join-Path $Fixture 'Program Files (x86)'
+    $x64 = Join-Path $Fixture 'Program Files'
+    $folders = @{}
+    foreach ($install in @(
+        @($programs, 'Inno Setup 5'), @($programs, 'Inno Setup 6'), @($programs, 'Inno Setup 7'),
+        @($programs, 'Inno Setup 10'), @($programs, 'Inno Setup 6.old'),
+        @($programs, "Inno Setup $([char]0x0667)"), @($x86, 'Inno Setup 6'), @($x86, 'Inno Setup 9'),
+        @($x64, 'Inno Setup 6'), @($x64, 'Inno Setup 8')
+    )) {
+        $folders["$(Split-Path -Leaf $install[0])\$($install[1])"] = New-CompilerFixture (Join-Path $install[0] $install[1])
+    }
+    $shim = New-CompilerFixture (Join-Path $Fixture 'shim') -NoEngine
+    $onPath = New-CompilerFixture (Join-Path $Fixture 'path')
+    $registered = New-CompilerFixture (Join-Path $Fixture 'registered')
+
+    foreach ($step in @(
+        @{ PathHits = @($shim, $onPath); AppPath = $registered; AppKey = 'HKCU:\SOFTWARE'; Expected = $onPath },
+        @{ PathHits = @($shim); AppPath = $registered; AppKey = 'HKCU:\SOFTWARE'; Expected = $registered },
+        @{ PathHits = @($shim); AppPath = $registered; AppKey = 'HKLM:\SOFTWARE'; Expected = $registered },
+        @{ PathHits = @($shim); AppPath = $registered; AppKey = 'HKLM:\SOFTWARE\WOW6432Node'; Expected = $registered },
+        @{ PathHits = @($shim); Expected = $folders['Programs\Inno Setup 6'] },
+        @{ Uninstall = 'Programs\Inno Setup 6'; Expected = $folders['Program Files (x86)\Inno Setup 6'] },
+        @{ Uninstall = 'Program Files (x86)\Inno Setup 6'; Expected = $folders['Program Files\Inno Setup 6'] },
+        @{ Uninstall = 'Program Files\Inno Setup 6'; Expected = $folders['Programs\Inno Setup 10'] },
+        @{ Uninstall = 'Programs\Inno Setup 10'; Expected = $folders['Program Files (x86)\Inno Setup 9'] },
+        @{ Uninstall = 'Program Files (x86)\Inno Setup 9'; Expected = $folders['Program Files\Inno Setup 8'] },
+        @{ Uninstall = 'Program Files\Inno Setup 8'; Expected = $folders['Programs\Inno Setup 7'] },
+        @{ Uninstall = 'Programs\Inno Setup 7'; Expected = $null }
+    )) {
+        $pathHits = @($step.PathHits | Where-Object { $_ })
+        $appPath = $step.AppPath
+        $appKey = $step.AppKey
+        if ($step.Uninstall) { [IO.Directory]::Delete((Split-Path -Parent $folders[$step.Uninstall]), $true) }
+        $warnings = @()
+        $found = Find-InnoSetupCompiler -LocalAppData $Fixture -ProgramFilesRoots $x86, $x64 `
+            -WarningVariable warnings -WarningAction SilentlyContinue
+        if ($found -ne $step.Expected) {
+            throw "Inno Setup discovery chose '$found' where '$($step.Expected)' was expected."
+        }
+        if (-not $step.Expected -and ($warnings.Count -ne 1 -or "$($warnings[0])" -cnotmatch 'was not found')) {
+            throw 'Discovery with only Inno Setup 5, a renamed copy and a non-ASCII digit must warn that no compiler was found.'
+        }
+    }
+    Assert-PackageNoticeFailure -ExpectedMessage 'was not found' -Check {
+        Find-InnoSetupCompiler -LocalAppData $Fixture -ProgramFilesRoots $x86, $x64 -RequireInstaller
+    }
+
+    # Without -ProgramFilesRoots, the scan lists the per-user Programs folder and both real Program Files
+    # folders. The stub records the folders and lists nothing, so the machine's installs stay out of it.
+    $pathHits = @()
+    $appPath = $null
+    $scanned = [Collections.Generic.List[string]]::new()
+    function Get-ChildItem {
+        param([string] $LiteralPath)
+
+        $scanned.Add($LiteralPath)
+    }
+    [void](Find-InnoSetupCompiler -LocalAppData $Fixture -WarningAction SilentlyContinue)
+    $defaultRoots = @($programs, 'C:\Program Files (x86)', 'C:\Program Files') -join '|'
+    if (($scanned -join '|') -cne $defaultRoots) {
+        throw "Inno Setup discovery scanned '$($scanned -join '|')' where '$defaultRoots' was expected."
+    }
+}
+
+function Invoke-PackageNoticeControls {
+    param([string] $RepoRoot)
+
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $fixture = Join-Path $RepoRoot ('.zig-cache\package-notice-contract-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($fixture)
+    try {
+        $noticePath = Join-Path $fixture 'source-notice.txt'
+        [IO.File]::WriteAllText($noticePath, 'notice bytes')
+        $entry = 'noctty/share/doc/noctty/THIRD-PARTY-NOTICES.txt'
+        $windowsEntry = $entry.Replace('/', '\')
+        foreach ($case in @(
+            @{ Name = 'forward-slash'; Entries = @($entry) },
+            @{ Name = 'backslash'; Entries = @($windowsEntry) },
+            @{ Name = 'missing'; Entries = @(); Failure = 'found 0\.' },
+            @{ Name = 'root'; Entries = @('noctty/THIRD-PARTY-NOTICES.txt'); Failure = 'found 0\.' },
+            @{ Name = 'wrong-path'; Entries = @($entry.Replace('/noctty/', '/other/')); Failure = 'found 0\.' },
+            @{ Name = 'duplicate'; Entries = @($entry, $windowsEntry); Failure = 'found 2\.' },
+            @{ Name = 'changed'; Entries = @($entry); Body = 'changed bytes'; Failure = 'differs from the source' }
+        )) {
+            $zipPath = Join-Path $fixture "$($case.Name).zip"
+            $archive = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
+            try {
+                $body = if ($case.Body) { $case.Body } else { 'notice bytes' }
+                $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+                foreach ($name in $case.Entries) {
+                    $stream = $archive.CreateEntry($name).Open()
+                    try { $stream.Write($bytes, 0, $bytes.Length) }
+                    finally { $stream.Dispose() }
+                }
+            }
+            finally { $archive.Dispose() }
+
+            if ($case.Failure) {
+                Assert-PackageNoticeFailure -ExpectedMessage $case.Failure -Check {
+                    Assert-PortableNoticeArchive -ZipPath $zipPath -NoticePath $noticePath
+                }
+            } else {
+                Assert-PortableNoticeArchive -ZipPath $zipPath -NoticePath $noticePath
+            }
+        }
+
+        $compiler = Join-Path $fixture 'ISCC.exe'
+        $engine = Join-Path $fixture 'ISCmplr.dll'
+        [IO.File]::WriteAllText($compiler, 'non-executable compiler fixture')
+        $nul = [char]0
+        [IO.File]::WriteAllText($engine, "Inno Setup$($nul)$($nul)6.7.1$nul")
+        Assert-InnoSetupCompilerVersion -IsccPath $compiler -ExpectedVersion '6.7.1' -RequirePinnedInnoSetup
+        [IO.File]::WriteAllText($engine, "Inno Setup$($nul)$($nul)6.7.3$nul")
+        Assert-PackageNoticeFailure -ExpectedMessage 'has version 6\.7\.3' -Check {
+            Assert-InnoSetupCompilerVersion -IsccPath $compiler -ExpectedVersion '6.7.1' -RequirePinnedInnoSetup
+        }
+        $warnings = @(Assert-InnoSetupCompilerVersion -IsccPath $compiler -ExpectedVersion '6.7.1' 3>&1)
+        if ($warnings.Count -ne 1 -or $warnings[0] -isnot [Management.Automation.WarningRecord] -or
+            $warnings[0].Message -cnotmatch '6\.7\.3.*third-party notice may not match') {
+            throw 'The mismatched local compiler must emit a notice warning.'
+        }
+        [IO.File]::WriteAllText($engine, 'unreadable version')
+        Assert-PackageNoticeFailure -ExpectedMessage 'has version unreadable' -Check {
+            Assert-InnoSetupCompilerVersion -IsccPath $compiler -ExpectedVersion '6.7.1' -RequirePinnedInnoSetup
+        }
+
+        $licensePath = Join-Path $RepoRoot 'LICENSE'
+        $addendumPath = Join-Path $RepoRoot 'dist/windows/SETUP-RUNTIME-LICENSE.txt'
+        $agreementPath = Join-Path $fixture 'setup-license.txt'
+        Write-InnoSetupLicense -LicensePath $licensePath -AddendumPath $addendumPath -OutputPath $agreementPath
+        $mitLines = [IO.File]::ReadAllText($licensePath).TrimEnd([char[]]"`r`n") -split '\r\n|\r|\n'
+        $addendumLines = [IO.File]::ReadAllText($addendumPath) -split '\r\n|\r|\n'
+        $expectedAgreement = ($mitLines + '' + $addendumLines) -join "`r`n"
+        if ([IO.File]::ReadAllText($agreementPath) -cne $expectedAgreement) {
+            throw 'The Setup agreement must contain MIT followed by the approved runtime addendum, with CRLF endings.'
+        }
+
+        $savedExitCode = $global:LASTEXITCODE
+        try {
+            Assert-PackagerInstallerStage -PackagerText ([IO.File]::ReadAllText($windowsPackager)) -Fixture $fixture -RepoRoot $RepoRoot
+        }
+        finally {
+            $global:LASTEXITCODE = $savedExitCode
+        }
+        $discoveryFixture = Join-Path $fixture 'discovery'
+        [void][IO.Directory]::CreateDirectory($discoveryFixture)
+        try {
+            Assert-InnoSetupDiscoveryOrder -Fixture $discoveryFixture
+        }
+        finally {
+            $global:LASTEXITCODE = $savedExitCode
+        }
+    }
+    finally {
+        $resolvedFixture = (Resolve-Path -LiteralPath $fixture).Path
+        if (-not $resolvedFixture.StartsWith((Join-Path $RepoRoot '.zig-cache\package-notice-contract-'), [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Package notice controls fixture escaped the intended directory.'
+        }
+        Remove-Item -LiteralPath $resolvedFixture -Recurse -Force
+    }
+}
+
+Invoke-PackageNoticeControls -RepoRoot $repoRoot
+Write-Host 'Package notice controls: PASS (ZIP paths and bytes, compiler policy, CRLF agreement and installer stage).'
+
 Assert-WorkflowContract `
     -Path $windowsPackageBuilder `
     -Pattern '(?ms)\[switch\]\$RequireConPty.*?if \(\$RequireConPty\) \{\s*\$packageArgs\.RequireConPty = \$true\s*\}.*?package-windows\.ps1.*?@packageArgs' `

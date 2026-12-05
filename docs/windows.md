@@ -214,7 +214,7 @@ the normal packaged app environment.
 | `%LOCALAPPDATA%\noctty\config.ghostty`     | User config, written on first launch.                                                                                                                                                                                                |
 | `%LOCALAPPDATA%\noctty\session-state.json` | Window, tab, split, profile, cwd, and title restore state, saved only by the noctty process that owns it (see Session restore and recovery), and never in safe mode, when elevated through UAC, or with `window-save-state = never`. |
 | `%LOCALAPPDATA%\noctty\layouts\`           | Named layouts, stored as one-window session-state JSON documents.                                                                                                                                                                    |
-| `%LOCALAPPDATA%\noctty\crash\`             | Local crash dumps. Nothing here is uploaded automatically.                                                                                                                                                                           |
+| `%LOCALAPPDATA%\noctty\crash\`             | Local crash dumps (in portable mode, `crash\` beside `noctty.exe`). Nothing here is uploaded automatically.                                                                                                                          |
 | `%LOCALAPPDATA%\noctty\shell-integration\` | Installed shell-integration payloads and manual fallbacks.                                                                                                                                                                           |
 
 [PRIVACY.md](../PRIVACY.md) describes the other files and registry entries
@@ -396,6 +396,14 @@ was not run end to end through `wsl.exe` for this page. It reports the
 directory only; OSC 133 prompt and command marks still need a shell
 integration of their own.
 
+A Kitty image that a WSL program names by a Linux path (`/tmp/image.png`,
+`/mnt/c/...` included) or a `\\wsl.localhost` or `\\wsl$` path is not drawn;
+a drive-absolute path on a local Windows drive, such as
+`C:\Users\me\image.png`, is accepted. Like every Kitty image, it also needs a
+ConPTY that passes Kitty commands (use the bundled one) and the OpenGL
+renderer. See
+[A Kitty image sent by file path is not drawn](#a-kitty-image-sent-by-file-path-is-not-drawn).
+
 For `cmd.exe`, noctty wraps the inherited `PROMPT` (or cmd's `$P$G` default)
 so the shell emits OSC 133 A/B prompt marks and an OSC 9;9 working-directory
 report; a `PROMPT` set through `env = PROMPT=...` is applied afterward and
@@ -468,11 +476,14 @@ code page is a legacy CJK page (932, 936, 949, 950, or 1361); `always` ignores
 that guard; `never` leaves the encoding alone. The cmd preamble applies only to
 an interactive launch with no `/c`, `/r`, or `/k` payload: option switches such
 as `/d`, `/q`, and `/v:on` are kept in order ahead of it, and it is a no-op
-when the console already uses code page 65001. The PowerShell half runs inside
-the injected shell-integration script, so it does nothing with
-`shell-integration = none` or a command line that injection declines
-(`-Command` other than a Developer PowerShell's, `-File`, `-EncodedCommand`,
-`-NonInteractive`). WSL and Git Bash are unaffected.
+when the console already uses code page 65001. It runs `chcp.com` by its full
+path in the Windows system folder, so a `chcp.bat` or `chcp.cmd` in the folder
+a pane starts in never runs; on a system whose folder path would need quoting
+inside the command (a space or a cmd special character), the preamble is left
+out. The PowerShell half runs inside the injected shell-integration script, so
+it does nothing with `shell-integration = none` or a command line that
+injection declines (`-Command` other than a Developer PowerShell's, `-File`,
+`-EncodedCommand`, `-NonInteractive`). WSL and Git Bash are unaffected.
 
 WSL appears in the picker but never becomes the default shell implicitly,
 because `wsl.exe --status` can report a healthy installation even when
@@ -2765,9 +2776,12 @@ window. The running instance re-checks every argument regardless.
 
 ## Crash reports and diagnostics
 
-Crash dumps stay under `%LOCALAPPDATA%\noctty\crash`, and noctty never
-uploads anything from it. On Windows the Sentry initialization path is a
-no-op. Instead, noctty installs a local unhandled-exception filter that
+Crash dumps stay under `%LOCALAPPDATA%\noctty\crash` (under
+`%XDG_STATE_HOME%\noctty\crash` when that is set), and noctty never uploads
+anything from it. A portable copy writes them to the `crash` folder beside its
+`noctty.exe` instead, with that folder's permissions: whoever can read the
+portable folder can read its dumps. On Windows the Sentry initialization path
+is a no-op. Instead, noctty installs a local unhandled-exception filter that
 writes `.dmp` minidumps for process-level crash exceptions. Some hard-abort
 paths may still terminate before Windows can produce a dump.
 
@@ -2785,8 +2799,8 @@ can walk noctty's stacks without symbols, but only the PDBs turn frames into
 function names and source lines. Extract the zip and add its `symbols` folder
 to the debugger's symbol path. A debugger accepts a PDB only when its GUID and
 age equal the ones recorded in the binary, so a PDB from another build is
-rejected rather than misread. With `cdb` or WinDbg, and the dump from
-`%LOCALAPPDATA%\noctty\crash` (`noctty-<pid>-<timestamp>.dmp`):
+rejected rather than misread. With `cdb` or WinDbg, and the dump from the
+crash folder above (`noctty-<pid>-<timestamp>.dmp`):
 
 ```text
 cdb -z <dump>.dmp -y <extracted folder>\symbols -i <folder that holds the release's noctty.exe>
@@ -2984,6 +2998,98 @@ come. See the
 [query differential](windows-vt-conformance.md#measured-query-ownership-differential)
 and the
 [transport catalog](windows-vt-conformance.md#conpty-transport-generations-and-mangling-catalog).
+
+### A Kitty image sent by file path is not drawn
+
+A Kitty graphics command can name a file for noctty to read the image from:
+`t=f` for a file, or `t=t` for a temporary file that noctty tries to delete
+once its path passes the checks below, even if the image then fails to load.
+noctty opens that file only by a drive-absolute path on a local drive
+(`C:\...` or `C:/...` on a fixed, removable, CD-ROM or RAM disk), follows a
+symbolic link or junction on the way only when it leads to a local drive, and
+requires the opened file's final path to be on a drive letter
+(`terminal/kitty/windows.zig` `checkPath`, then `os/local_path.zig` `open`,
+then `checkCanonicalPath`, also in `terminal/kitty/windows.zig`, on the
+opened file). It refuses each of these without contacting a share:
+
+- a UNC path, including WSL's `\\wsl.localhost\<distro>\...` and
+  `\\wsl$\<distro>\...`, or a device path (`\\?\`, `\\.\`, `\??\`);
+- a path that is not drive-absolute: a relative path, or a Linux path that a
+  program inside WSL sends (`/tmp/image.png`, and `/mnt/c/Users/me/image.png`
+  too), which Windows would read as rooted on noctty's own current drive
+  (`\tmp\image.png` for the first);
+- a path with a component that names a reserved device (`CON`, `NUL`,
+  `COM1`);
+- a file on a mapped network drive or a SUBST drive, behind a link to a
+  share, or in an alternate data stream (`image.png:stream`).
+
+A cloud placeholder (OneDrive and the like) on a local drive opens as its
+provider presents it, which may first download it.
+
+A `t=t` file must also be in noctty's temporary folder (the one
+`GetTempPath` gives noctty, normally `%TMP%` or `%TEMP%`), with
+`tty-graphics-protocol` in its resolved path; otherwise it is refused and
+left in place. Shared memory (`t=s`) is not supported on Windows. A refused
+image draws nothing. While Kitty images are enabled (`image-storage-limit` is
+not 0), a transmission that carries an image id or number gets an error reply
+unless it sets `q=2`, and a query (`a=q`) gets one only with an image id
+(`i=`; see the replies item under
+[Inline graphics](#inline-graphics-replies-sixel-and-memory)):
+`EINVAL: invalid data` for a refused, missing or unreadable file,
+`EINVAL: file path too long` for one over 32,767 bytes,
+`EINVAL: temporary file not in temp dir` or
+`EINVAL: temporary file not named correctly` for a `t=t` file outside those
+rules, and `EINVAL: unsupported medium` for `t=s`.
+
+The WSL spellings are refused like any other UNC path. Opening one makes
+Windows resolve the name, and can make it connect and authenticate to a
+server; output from a program in a pane must not be able to cause that.
+WSL's own file provider normally serves `\\wsl.localhost` and `\\wsl$`
+locally, but noctty cannot tie an open to that provider beforehand. Windows
+picks the provider for a UNC name from its cache or by asking its registered
+network providers in order, so if WSL's does not claim the name, another one,
+such as SMB, could; the spelling alone does not tell noctty which provider
+will answer. The program in the pane also chooses every byte of the path, the
+distribution included, and Windows reads a file through `\\wsl$` as that
+distribution's default Linux user, who need not be the pane's user.
+
+A program running in WSL can still show images in two ways. Both need what
+every Kitty image needs: a ConPTY that passes Kitty commands, and the OpenGL
+renderer (see
+[GPU floor and OpenGL driver issues](#gpu-floor-and-opengl-driver-issues)).
+Use the bundled ConPTY, which passed a measured Kitty command byte for byte;
+the tested in-box conhost dropped the whole command, and a command that names
+a file travels the same way (see [ConPTY source](#conpty-source)).
+That command came from a native console program; neither way was run end to
+end through `wsl.exe` for this page. In each, keep the image and display
+keys, such as `a=T` to display the image and `f=100` for a PNG, and change
+the medium and its payload.
+
+- Send the image bytes inline (`t=d`, the default). If the file command used
+  `O` or `S`, send only the bytes they select and drop both keys. For a still
+  image, base64-encode the bytes and split the base64 text into chunks of at
+  most 4096 bytes, each but the last a multiple of 4 bytes, one Kitty command
+  per chunk: the image and display keys on the first only, later chunks with
+  only `m` (and `q`), `m=1` on every chunk but the last and `m=0` on the
+  last. Finish one image before sending another Kitty command. Resizing the
+  pane during a long transfer can break it (see the
+  [transport catalog](windows-vt-conformance.md#conpty-transport-generations-and-mangling-catalog)).
+- Write the image to a file on a local Windows drive (under `/mnt/c/`, for
+  example) and send, base64-encoded as for any file path, the Windows path
+  that `wslpath -a -w` prints for it, such as
+  `C:\Users\me\Pictures\image.png`. For `t=t`, write it under noctty's
+  temporary folder instead (normally
+  `/mnt/c/Users/<Windows user>/AppData/Local/Temp/`) with
+  `tty-graphics-protocol` in its name.
+
+Either way, noctty takes at most 400 MiB of image data (under that for a file
+read to its end without `S`) and at most 10,000 pixels a side, and
+`image-storage-limit` bounds what it keeps (see the memory item under
+[Inline graphics](#inline-graphics-replies-sixel-and-memory)).
+
+A program that sends only Linux paths shows no images in a WSL pane. If it
+has a Windows build that sends drive-absolute paths on a local drive, run
+that from a PowerShell or Command Prompt pane instead.
 
 ### Inline graphics: replies, Sixel and memory
 

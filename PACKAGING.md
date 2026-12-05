@@ -179,7 +179,16 @@ To refresh the pin:
    encoding.
 5. Package both architectures with `-RequireConPty`; the packager re-verifies
    the archive, each extracted file, and both PE machine types before staging.
-6. Build (it stages the new pair) and run
+6. Read Microsoft Terminal's `NOTICE.md`, `src/inc/LibraryIncludes.h`,
+   `vcpkg.json`, the dependency pins under `dep/` and every
+   `oss/*/cgmanifest.json` at the release tag that matches the new version.
+   Check the licenses of pinned header-only dependencies such as GSL, and
+   update the "ConPTY's third-party components" entry in
+   `dist/windows/THIRD-PARTY-NOTICES.txt`. Re-check the OpenConsole.exe parts
+   of its Unicode Character Database and X Window System color names entries
+   as well: `NOTICE.md` lists neither. The package itself carries no NOTICE
+   file.
+7. Build (it stages the new pair) and run
    `test/windows/hidden-win11-conpty-width.ps1` and
    `test/windows/hidden-win11-conpty-passthru.ps1` against `zig-out\bin`;
    ship the pin only when both pass. They check that the new pair gives each
@@ -187,16 +196,56 @@ To refresh the pin:
    resets on to noctty.
 
 Microsoft's MIT text is committed as `dist/windows/LICENSE-conpty.txt` and is
-staged beside noctty's `LICENSE` in every portable and installer package.
+staged beside noctty's `LICENSE` in every portable and installer package. It
+covers Microsoft's own code in ConPTY, not the third-party code inside
+`OpenConsole.exe`.
+
+The license notices for every other third-party component the packages carry
+(the libraries and fonts compiled into `noctty.exe`, the Zig runtime in
+`noctty.com`, Microsoft's interface in `noctty-terminal-handoff-proxy.dll`,
+the third-party code in ConPTY's `OpenConsole.exe` and in `Setup.exe`, and
+the themes and shell scripts under `share`) are in
+`dist/windows/THIRD-PARTY-NOTICES.txt`. Packaging stages it as
+`share\doc\noctty\THIRD-PARTY-NOTICES.txt` in both packages. It sits under
+`share` because every portable updater from 1.3.125 on refuses a payload file
+at the package root that its managed list does not name, and accepts any file
+under `share`. Each entry gives the component's license text unchanged from
+its own source. Update the file in the same change that adds, removes or
+bumps a dependency, a bundled font, the theme pin or a vendored file, or that
+ports code or a table from another project. A release build's PDB lists the
+source files compiled in, but not data embedded in them, `@embedFile`
+targets, Zig files that hold only tables, or the parts of a package under
+their own licenses (a subdirectory's COPYING, a license audit), so check
+those as well. It also cannot see inside a prebuilt binary noctty
+redistributes. Follow step 6 above whenever the ConPTY pin in
+`dist/windows/conpty-redist.json` changes. Re-check entry 33 whenever the
+Chocolatey Inno Setup `--version` pin in `.github/workflows/release.yml`
+changes, or when `Compression`, `ArchiveExtraction`, or `WizardStyle`
+changes in `dist/windows/noctty.iss`. Also review the Setup agreement's
+addendum in `dist/windows/SETUP-RUNTIME-LICENSE.txt`. Setup displays the
+repository's MIT license followed by this addendum.
 
 In a native Windows ARM64 PowerShell process, the packaging script defaults
 to ARM64. An x64/emulated shell defaults to x64, even on ARM64 hardware.
 Pass `-Architecture x64` or `-Architecture arm64` explicitly when you need a
 specific target.
 
-If Inno Setup is available on the machine, the packaging script can also
-build the installer. If it is not installed, the portable artifact and
-checksums are still produced so packaging can be validated locally.
+If Inno Setup is available, `scripts/package-windows.ps1` also builds the
+installer. A version mismatch warns during local builds and fails when the
+release workflow passes `-RequirePinnedInnoSetup`. The native ARM64 PR build
+uses the runner's compiler when available. The x64 smoke is portable-only.
+
+Discovery takes the first compiler with `ISCmplr.dll` beside it. It checks
+PATH, then App Paths, then the standard install roots. A PATH or App Paths
+compiler with its engine is used from whatever folder it is in. In the
+install roots, discovery prefers `Inno Setup 6`, then the highest
+`Inno Setup N` folder from 6 up, and skips Inno Setup 5 and renamed folders
+such as `Inno Setup 6.old`. If no candidate has its engine, local and ARM64
+PR builds fall back to the first PATH ISCC, including a package-manager
+shim, and warn if its version is unreadable; an App Paths or install-root
+compiler without its engine is never used. When no compiler is available, packaging
+warns and skips Setup unless it was explicitly required. An ISCC compile
+error fails packaging.
 
 To exercise the local signing path, export these environment variables
 first:
@@ -510,6 +559,21 @@ WinGetCreate includes the identifier when it opens a PR, but later edits can
 remove it. Retitling a PR or omitting the version is covered as long as either
 field retains the identifier. No all-open-PR enumeration is used: that caused
 measured 502s on winget-pkgs.
+
+Either of two checks makes the submitter report `already-present` and skip the
+official submission, and neither looks at who made the change:
+
+- The default branch: the version's folder exists there and holds
+  `AmanThanvi.noctty.yaml`. A merged PR counts only while its folder is still
+  there, so a reverted one no longer counts. A folder without that file stops
+  the run with `WinGetQueryFailed` instead.
+- The open PRs the search finds: a candidate counts when, as it is read, it
+  is open or merged and any of its changed files under the version's folder
+  has a status other than `removed`. A PR that only modifies a file there
+  counts too.
+
+When WinGet reports `already-present`, find the folder or PR behind it and
+check its installer URLs and SHA-256 values against the release by hand.
 
 - Secret: `WINGETCREATE_TOKEN`
 - Repo variable: `WINGET_PACKAGE_IDENTIFIER`
