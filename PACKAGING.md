@@ -232,11 +232,12 @@ license forbids redistribution. The eight Monokai Pro themes are left out
 by `$themesExcludedFromDistribution` and `Remove-UndistributableThemes` in
 `scripts/package-windows.ps1`, which stops packaging when a listed theme is
 missing from the stage or another Monokai Pro theme is still in it, and
-`Assert-PortableNoticeArchive` rejects one in a built portable ZIP. That
-list, Setup's `[InstallDelete]` lines for the same themes in
-`dist/windows/noctty.iss`, and the pins in
-`test/windows/flagship/contracts/Contracts.91-Packaging.ps1` change
-together.
+`Assert-PortableNoticeArchive` rejects one in a built portable ZIP. A theme
+that a pin adds or renames goes in that list, in Setup's `[InstallDelete]`
+lines in `dist/windows/noctty.iss` and in the pins in
+`test/windows/flagship/contracts/Contracts.91-Packaging.ps1`. A listed theme
+the pin drops leaves that list and Contracts.91's, and keeps its
+`[InstallDelete]` line, which removes the copy an earlier install left.
 
 In a native Windows ARM64 PowerShell process, the packaging script defaults
 to ARM64. An x64/emulated shell defaults to x64, even on ARM64 hardware.

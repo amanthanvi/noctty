@@ -75,8 +75,11 @@ $exePath = Join-Path $zigOutBin "noctty.exe"
 $buildCapabilitiesPath = Join-Path $zigOutBin "noctty-build-capabilities.json"
 # The Monokai Pro license prohibits redistribution (https://monokai.pro/license).
 # Remove-UndistributableThemes takes these out of the stage and fails closed.
-# Setup's [InstallDelete] lines in dist/windows/noctty.iss and
-# Contracts.91-Packaging.ps1 name the same themes; change all three together.
+# A theme that a theme pin adds or renames goes in this list, in Setup's
+# [InstallDelete] lines in dist/windows/noctty.iss and in
+# Contracts.91-Packaging.ps1. A listed theme the pin drops leaves this list
+# and Contracts.91's, and keeps its [InstallDelete] line, which removes the
+# copy an earlier install left.
 $themesExcludedFromDistribution = @(
     "Monokai Classic",
     "Monokai Pro",
@@ -205,20 +208,23 @@ function Copy-Tree {
 }
 
 # Takes the themes whose licence forbids redistribution out of the staged
-# share tree, and fails closed: a listed theme the stage lacks (a theme pin
-# that renamed or dropped it) and a staged theme the pattern of
-# Test-UndistributableThemeName still matches afterwards (one a pin added)
-# each stop packaging.
+# share tree, and fails closed: no staged themes folder, a listed theme the
+# stage lacks (a theme pin that renamed or dropped it) and a staged theme the
+# pattern of Test-UndistributableThemeName still matches afterwards (one a
+# pin added) each stop packaging.
 function Remove-UndistributableThemes {
     param(
         [Parameter(Mandatory)] [string] $ThemesDirectory,
         [Parameter(Mandatory)] [string[]] $Names
     )
 
+    if (-not (Test-Path -LiteralPath $ThemesDirectory -PathType Container)) {
+        throw "No themes are staged: $ThemesDirectory is not a folder."
+    }
     foreach ($name in $Names) {
         $themePath = Join-Path $ThemesDirectory $name
         if (-not (Test-Path -LiteralPath $themePath -PathType Leaf)) {
-            throw "Excluded theme '$name' is not in the staged themes; change the exclusion list, Setup's [InstallDelete] lines and Contracts.91 together."
+            throw "Excluded theme '$name' is not in the staged themes. If the theme pin dropped it, take it out of the exclusion list and Contracts.91's and keep its [InstallDelete] line; if the pin renamed it, do that for the old name and add the new name to all three."
         }
         Remove-Item -LiteralPath $themePath -Force
     }

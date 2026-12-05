@@ -195,7 +195,13 @@ function Invoke-ThemeExclusionControls {
 
         # A listed theme the stage lacks (a theme pin renamed or dropped it).
         $themes = New-ThemeExclusionStage -Root $fixture -Name 'missing' -Themes (@($names | Select-Object -Skip 1) + $kept)
-        Assert-ThemeExclusionFailure -ExpectedMessage "^Excluded theme '$([regex]::Escape($names[0]))' is not in the staged themes;" -Check {
+        Assert-ThemeExclusionFailure -ExpectedMessage "^Excluded theme '$([regex]::Escape($names[0]))' is not in the staged themes\. If the theme pin dropped it, .*keep its \[InstallDelete\] line" -Check {
+            Remove-UndistributableThemes -ThemesDirectory $themes -Names $names
+        }
+
+        # No themes folder in the stage: its own error, not the first listed name.
+        $themes = Join-Path $fixture 'no-themes'
+        Assert-ThemeExclusionFailure -ExpectedMessage '^No themes are staged: .*no-themes is not a folder\.$' -Check {
             Remove-UndistributableThemes -ThemesDirectory $themes -Names $names
         }
 
