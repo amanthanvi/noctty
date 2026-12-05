@@ -594,10 +594,19 @@ Each item names an area file and the paths and symbols its entries cover.
   inventory behind them (`llvm-pdbutil` file lists, `@embedFile`, provenance
   notes, `src/terminfo/caps.zig`, which carries ncurses' notice,
   `src/terminal/xt_checksum.zig`, which carries xterm's, the Unicode tables
-  checked into `src/build/uucode_tables.zig`, translate-c's
-  `lib/helpers.zig` (`pkg/translate-c/build.zig.zon`), and the
+  checked into `src/build/uucode_tables.zig`,
+  `src/unicode/generated_props.zig` and
+  `src/unicode/generated_symbols.zig`, translate-c's
+  `lib/helpers.zig` (`pkg/translate-c/build.zig.zon`), the
   glyph sources in Nerd Fonts' `font-patcher` and
-  `SymbolsNerdFont-Regular.ttf` cmap); the Inno Setup runtime inventory
+  `SymbolsNerdFont-Regular.ttf` cmap, and each bundled theme's own
+  license); the themes neither package carries
+  (`$themesExcludedFromDistribution` and `Remove-UndistributableThemes` in
+  `scripts/package-windows.ps1`, `Test-UndistributableThemeName` and
+  `Assert-PortableNoticeArchive` in `scripts/windows-package-notices.ps1`,
+  Setup's `[InstallDelete]` lines for them in `dist/windows/noctty.iss`,
+  and their pins and controls in `Contracts.91-Packaging.ps1`); the Inno
+  Setup runtime inventory
   (`SetupLdr.dpr`, `Setup.dpr`, `ISCC.exe` and `ISCmplr.dll`;
   `Find-InnoSetupCompiler`, `Assert-InnoSetupCompilerVersion`,
   `Write-InnoSetupLicense`, the Setup agreement addendum, and the notice

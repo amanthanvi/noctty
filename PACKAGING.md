@@ -182,9 +182,9 @@ To refresh the pin:
 6. Build (it stages the new pair) and run
    `test/windows/hidden-win11-conpty-width.ps1` and
    `test/windows/hidden-win11-conpty-passthru.ps1` against `zig-out\bin`;
-   ship the pin only when both pass. They check that the new pair gives each
-   code point the width noctty does and still passes the prompt-time mode
-   resets on to noctty.
+   ship the pin only when both pass and step 7 is done. They check that the
+   new pair gives each code point the width noctty does and still passes the
+   prompt-time mode resets on to noctty.
 7. Read Microsoft Terminal's `NOTICE.md`, `src/inc/LibraryIncludes.h`,
    `vcpkg.json`, the dependency pins under `dep/` and every
    `oss/*/cgmanifest.json` at the release tag that matches the new version.
@@ -224,6 +224,19 @@ changes, or when `Compression`, `ArchiveExtraction`, or `WizardStyle`
 changes in `dist/windows/noctty.iss`. Also review the Setup agreement's
 addendum in `dist/windows/SETUP-RUNTIME-LICENSE.txt`. Setup displays the
 repository's MIT license followed by this addendum.
+
+A theme pin bump re-audits each bundled theme's own license, not only the
+collection's: the theme entry in `dist/windows/THIRD-PARTY-NOTICES.txt` lists
+each theme's copyright and license. Neither package carries a theme whose
+license forbids redistribution. The eight Monokai Pro themes are left out
+by `$themesExcludedFromDistribution` and `Remove-UndistributableThemes` in
+`scripts/package-windows.ps1`, which stops packaging when a listed theme is
+missing from the stage or another Monokai Pro theme is still in it, and
+`Assert-PortableNoticeArchive` rejects one in a built portable ZIP. That
+list, Setup's `[InstallDelete]` lines for the same themes in
+`dist/windows/noctty.iss`, and the pins in
+`test/windows/flagship/contracts/Contracts.91-Packaging.ps1` change
+together.
 
 In a native Windows ARM64 PowerShell process, the packaging script defaults
 to ARM64. An x64/emulated shell defaults to x64, even on ARM64 hardware.

@@ -8635,6 +8635,12 @@ freely, subject to the following restrictions:
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
 
+===============================================================================
+30.33 Other bundled themes
+===============================================================================
+
+In:      share\ghostty\themes
+
 Themes for which no individual licence was found in the checked sources or for
 which no separate notice is required: 12-bit Rainbow, Aardvark Blue, Aardvark
 Ink, Abernathy, Adventure, Adventure Time, Afterglow, Aizen Dark, Aizen Light,
@@ -8661,7 +8667,7 @@ Liquid Carbon Transparent, London Bonfire Night, London Columbia Road, London
 Embankment Dusk, London Soho Night, Man Page, Mariana, Medallion, Mesila One,
 Miasma, Mirage, Misterioso, Mona Lisa, Monokai Remastered, Monokai Soda,
 Monokai Vivid, Moonwalk, N0Tch2K, Neon, Neopolitan, Night Lion V1, Night Lion
-V2, Niji, No Clown Fiesta, No Clown Fiesta Light, Nocturnal Winter, Novel,
+V2, No Clown Fiesta, No Clown Fiesta Light, Nocturnal Winter, Novel,
 novmbr, Obsidian, Ocean, Oceanic Next, Ollie, Outrun Electric, Overnight
 Slumber, owl, Oxide, Pale Night Hc, Pandora, Pencil Dark, Pencil Light,
 Peppermint, Phala Green Dark, Piatto Light, Pnevma, Powershell, Pro, Pro Light,

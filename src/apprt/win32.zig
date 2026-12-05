@@ -6483,12 +6483,14 @@ pub fn surfaceConfirmPasteCancel(userdata: ?*anyopaque, reason: ConfirmCancelRea
 /// under the `clipboard-read` policy in force now. A reload can save
 /// `deny` while a program's OSC 52 read prompt is open; that read then ends
 /// silently, as Cancel ends it. The user's own paste is no program request
-/// and proceeds. A Kitty clipboard read (OSC 5522) and its paste-event list
-/// are reads as well, so the same policy decides them.
+/// and proceeds; a paste while a program has paste events on (mode 5522)
+/// is the `.list` request, still the user's paste, which core always
+/// allows too. A Kitty clipboard read (OSC 5522) is a program's read, so
+/// the same policy decides it.
 fn confirmedPasteMayRun(request: apprt.ClipboardRequest, read: configpkg.ClipboardAccess) bool {
     return switch (request) {
-        .osc_52_read, .kitty_read, .list => read != .deny,
-        .paste, .osc_52_write, .kitty_write => true,
+        .osc_52_read, .kitty_read => read != .deny,
+        .paste, .list, .osc_52_write, .kitty_write => true,
     };
 }
 
@@ -16159,17 +16161,19 @@ test "win32 Allow on a clipboard prompt checks the policy in force at Allow" {
     try std.testing.expect(confirmedPasteMayRun(read, .ask));
     try std.testing.expect(confirmedPasteMayRun(read, .allow));
     try std.testing.expect(!confirmedPasteMayRun(read, .deny));
-    // A Kitty clipboard read and its paste-event list are reads too. The
-    // check reads only the request's tag, so the KittyRead is never touched.
+    // A Kitty clipboard read is a program's read too. The check reads only
+    // the request's tag, so the KittyRead is never touched.
     var kitty: apprt.ClipboardRequest.KittyRead = undefined;
-    for ([_]apprt.ClipboardRequest{ .{ .kitty_read = &kitty }, .{ .list = .standard } }) |program_read| {
-        try std.testing.expect(confirmedPasteMayRun(program_read, .ask));
-        try std.testing.expect(confirmedPasteMayRun(program_read, .allow));
-        try std.testing.expect(!confirmedPasteMayRun(program_read, .deny));
-    }
-    // The user's own paste is unchanged.
-    for ([_]configpkg.ClipboardAccess{ .ask, .allow, .deny }) |policy| {
-        try std.testing.expect(confirmedPasteMayRun(.{ .paste = .standard }, policy));
+    const kitty_read: apprt.ClipboardRequest = .{ .kitty_read = &kitty };
+    try std.testing.expect(confirmedPasteMayRun(kitty_read, .ask));
+    try std.testing.expect(confirmedPasteMayRun(kitty_read, .allow));
+    try std.testing.expect(!confirmedPasteMayRun(kitty_read, .deny));
+    // The user's own paste is unchanged, and so is its paste-event form
+    // (`.list`, while a program has mode 5522 on), as in core.
+    for ([_]apprt.ClipboardRequest{ .{ .paste = .standard }, .{ .list = .standard } }) |user_paste| {
+        for ([_]configpkg.ClipboardAccess{ .ask, .allow, .deny }) |policy| {
+            try std.testing.expect(confirmedPasteMayRun(user_paste, policy));
+        }
     }
 
     // A program's write (pure: nothing here opens the clipboard).
@@ -17208,6 +17212,34 @@ test "win32 kitty-clipboard-read: a program's own read is served only when nothi
     try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{"text/plain"}, false, "") });
     try std.testing.expect(!EmptyPasteClipboard.text_read);
     try fixture.expectReply("\x1b]5522;type=read:status=EPERM\x1b\\");
+}
+
+test "win32 kitty-clipboard-read: with no clipboard to read, a paste event fails and a program's read gets EIO" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const core = &fixture.surface.core_surface;
+    const eio = "\x1b]5522;type=read:status=EIO\x1b\\";
+    // No stand-in: a test build's read fails as a clipboard that will not
+    // open does (`kittyClipboardSource`), and never falls back to the real
+    // clipboard. Under `allow` nothing asks first, so every read below
+    // reaches the clipboard.
+    fixture.app.test_clipboard_source = null;
+    core.config.clipboard_read = .allow;
+
+    // A user's paste while paste events are on (`.list`): the error is
+    // returned and no event is sent.
+    try std.testing.expectError(error.TestClipboardUnavailable, fixture.surface.clipboardRequest(.standard, .{ .list = .standard }));
+    try fixture.expectSilent();
+
+    // A program's read, for text and for the type listing alone: the error
+    // comes before core's `completeClipboardRequest`, so core answers EIO and
+    // frees the request once (`std.testing.allocator` reports a leak).
+    try std.testing.expectError(error.TestClipboardUnavailable, core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{"text/plain"}, false, "") }));
+    try fixture.expectReply(eio);
+    try std.testing.expectError(error.TestClipboardUnavailable, core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{}, true, "") }));
+    try fixture.expectReply(eio);
 }
 
 test "win32 upstream 1.4 actions the runtime does not perform answer not performed" {

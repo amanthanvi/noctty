@@ -74,6 +74,9 @@ $zigOutShare = Join-Path $repoRoot "zig-out/share"
 $exePath = Join-Path $zigOutBin "noctty.exe"
 $buildCapabilitiesPath = Join-Path $zigOutBin "noctty-build-capabilities.json"
 # The Monokai Pro license prohibits redistribution (https://monokai.pro/license).
+# Remove-UndistributableThemes takes these out of the stage and fails closed.
+# Setup's [InstallDelete] lines in dist/windows/noctty.iss and
+# Contracts.91-Packaging.ps1 name the same themes; change all three together.
 $themesExcludedFromDistribution = @(
     "Monokai Classic",
     "Monokai Pro",
@@ -199,6 +202,32 @@ function Copy-Tree {
 
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
+}
+
+# Takes the themes whose licence forbids redistribution out of the staged
+# share tree, and fails closed: a listed theme the stage lacks (a theme pin
+# that renamed or dropped it) and a staged theme the pattern of
+# Test-UndistributableThemeName still matches afterwards (one a pin added)
+# each stop packaging.
+function Remove-UndistributableThemes {
+    param(
+        [Parameter(Mandatory)] [string] $ThemesDirectory,
+        [Parameter(Mandatory)] [string[]] $Names
+    )
+
+    foreach ($name in $Names) {
+        $themePath = Join-Path $ThemesDirectory $name
+        if (-not (Test-Path -LiteralPath $themePath -PathType Leaf)) {
+            throw "Excluded theme '$name' is not in the staged themes; change the exclusion list, Setup's [InstallDelete] lines and Contracts.91 together."
+        }
+        Remove-Item -LiteralPath $themePath -Force
+    }
+    $remaining = @(Get-ChildItem -LiteralPath $ThemesDirectory -Force |
+        Where-Object { Test-UndistributableThemeName -Name $_.Name } |
+        ForEach-Object Name)
+    if ($remaining.Count -ne 0) {
+        throw "Staged themes the Monokai Pro license forbids redistributing remain: $($remaining -join ', '). Add them to the exclusion list, Setup's [InstallDelete] lines and Contracts.91."
+    }
 }
 
 function Find-SignTool {
@@ -755,13 +784,6 @@ try {
         Copy-Tree -Source $zigOutShare -Destination $portableRoot
     }
 
-    $stagedThemesDir = Join-Path $portableRoot "share\ghostty\themes"
-    foreach ($theme in $themesExcludedFromDistribution) {
-        $stagedTheme = Join-Path $stagedThemesDir $theme
-        if (Test-Path -LiteralPath $stagedTheme) {
-            Remove-Item -LiteralPath $stagedTheme -Force
-        }
-    }
     # A -Demit-lib-vt=true build installs libghostty-vt's pkg-config file
     # into zig-out\share, and packaging copies the tree as it finds it, so a
     # warm tree can still hold one. noctty ships no library for it to
@@ -821,6 +843,9 @@ try {
         Write-Host "Packaging phase: custom shader capability verified by hash-bound $Architecture build manifest"
     }
 
+    # After the last step that stages share\ and immediately before the
+    # portable ZIP, its manifest and Setup, which all read the stage.
+    Remove-UndistributableThemes -ThemesDirectory (Join-Path $portableRoot "share\ghostty\themes") -Names $themesExcludedFromDistribution
     Write-Host "Packaging phase: create portable zip"
     if (Test-Path -LiteralPath $zipPath) {
         Remove-Item -LiteralPath $zipPath -Force
