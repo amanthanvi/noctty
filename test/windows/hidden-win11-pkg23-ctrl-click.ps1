@@ -501,6 +501,27 @@ function Write-Pkg23SetFiles([string] $Name, $Spec) {
 # A check named for the set it belongs to.
 function SetCheck([string] $Name, [bool] $Passed, $Expected, $Actual) { Check "set $($script:setName): $Name" $Passed $Expected $Actual }
 
+# The build mode a copy's own `+version` names (src/cli/version.zig prints `builtin.mode`), as the
+# canonical optimize name. Zig 0.15 prints `.ReleaseFast`; Zig 0.17.1 prints the std.lang.Optimize tag,
+# `.fast` (its tags are debug, safe, fast and small). The mode is the whole token after the last dot, and
+# any other spelling gives $null, which the caller refuses as before (test-harnesses.md, 2026-12-06
+# HARNESS-BUILD-MODE-017).
+function Get-VersionBuildMode([string] $VersionText) {
+    $match = [regex]::Match($VersionText, '(?m)^\s*-\s*build mode\s*:\s*(?:[A-Za-z_.]*\.)?(?<mode>[A-Za-z_]+)\s*$')
+    if (-not $match.Success) { return $null }
+    switch -CaseSensitive ($match.Groups['mode'].Value) {
+        'Debug' { return 'Debug' }
+        'ReleaseSafe' { return 'ReleaseSafe' }
+        'ReleaseFast' { return 'ReleaseFast' }
+        'ReleaseSmall' { return 'ReleaseSmall' }
+        'debug' { return 'Debug' }
+        'safe' { return 'ReleaseSafe' }
+        'fast' { return 'ReleaseFast' }
+        'small' { return 'ReleaseSmall' }
+    }
+    return $null
+}
+
 # The copy's build mode, from its own +version (src/cli/version.zig), before anything starts.
 function Get-Pkg23BuildMode {
     $stdout = Join-Path $work 'version.txt'
@@ -513,9 +534,9 @@ function Get-Pkg23BuildMode {
             throw '+version did not finish in 60 s. The outer job owns cleanup.'
         }
     } finally { [void][HiddenLocal]::CloseHandle($pi.thread); [void][HiddenLocal]::CloseHandle($pi.process) }
-    $match = [regex]::Match([IO.File]::ReadAllText($stdout), '(?m)^\s*-\s*build mode\s*:\s*(?:[A-Za-z_.]*\.)?(Debug|ReleaseSafe|ReleaseFast|ReleaseSmall)\s*$')
-    if ($code -ne 0 -or -not $match.Success) { return $null }
-    return $match.Groups[1].Value
+    $buildMode = Get-VersionBuildMode ([IO.File]::ReadAllText($stdout))
+    if ($code -ne 0 -or -not $buildMode) { return $null }
+    return $buildMode
 }
 
 # The trace file's bytes, or $null while it is absent or held without sharing.

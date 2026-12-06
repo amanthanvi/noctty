@@ -33,6 +33,7 @@ See also:
 - The hidden-desktop GUI workflow (`.github/workflows/gui-hidden.yml`: `changes`, the suite, and `gui-hidden-gate` through `scripts/ci-gate.ps1`) and its path selection (`scripts/ci-gui-selection.ps1`, which leaves `Get-CiPathNeeds` unchanged and adds the computed closure of the suite's scripts from `scripts/ci-script-closure.ps1`): the 2026-11-20 GUI-HIDDEN-DEFAULT-01 entry in test-harnesses.md.
 - A width pin in `src/build/uucode_config.zig` (`conpty_width_pins`) reaches noctty only through the checked-in tables regenerated from it, `src/build/uucode_tables.zig` and `src/unicode/generated_props.zig`, which this file's 2026-04-15 generated-tables entry keeps versioned: trap (1) of the 2026-11-26 CONPTY-WIDTH-18 entry in conpty.md.
 - Code behind a build option is not the only code no build analyses: a branch behind a comptime-false `const` in a source file (`enable_gl_debug_output` in `src/renderer/OpenGL.zig`) kept a Zig 0.15 spelling through the 0.17.1 port, the source-file form of trap (1) of the 2026-11-28 ZIG017-OPTIN-ARTIFACT-01 entry below: the 2026-11-29 COMPTIME-DEAD-SPELLING-01 entry in renderer.md.
+- What `+version` prints of the build mode under Zig 0.17.1 (`.fast`, not `.ReleaseFast`), which the soak, working-set, PKG-23 and frame-pacing harnesses read through `Get-VersionBuildMode` before a launch: the 2026-12-06 HARNESS-BUILD-MODE-017 entry in test-harnesses.md, which extends ZIG017-BUILD-GRAPH-01 below.
 
 <!-- prettier-ignore-end -->
 

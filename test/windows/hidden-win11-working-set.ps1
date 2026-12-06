@@ -460,6 +460,27 @@ public static class WorkingSetNative {
 '@
 }
 
+# The build mode a copy's own `+version` names (src/cli/version.zig prints `builtin.mode`), as the
+# canonical optimize name. Zig 0.15 prints `.ReleaseFast`; Zig 0.17.1 prints the std.lang.Optimize tag,
+# `.fast` (its tags are debug, safe, fast and small). The mode is the whole token after the last dot, and
+# any other spelling gives $null, which the caller refuses as before (test-harnesses.md, 2026-12-06
+# HARNESS-BUILD-MODE-017).
+function Get-VersionBuildMode([string] $VersionText) {
+    $match = [regex]::Match($VersionText, '(?m)^\s*-\s*build mode\s*:\s*(?:[A-Za-z_.]*\.)?(?<mode>[A-Za-z_]+)\s*$')
+    if (-not $match.Success) { return $null }
+    switch -CaseSensitive ($match.Groups['mode'].Value) {
+        'Debug' { return 'Debug' }
+        'ReleaseSafe' { return 'ReleaseSafe' }
+        'ReleaseFast' { return 'ReleaseFast' }
+        'ReleaseSmall' { return 'ReleaseSmall' }
+        'debug' { return 'Debug' }
+        'safe' { return 'ReleaseSafe' }
+        'fast' { return 'ReleaseFast' }
+        'small' { return 'ReleaseSmall' }
+    }
+    return $null
+}
+
 function Add-Line([string] $Path, [string] $Line) { [IO.File]::AppendAllText($Path, $Line + "`n", $script:Utf8) }
 
 function Get-Metadata([string] $Path) {
@@ -901,9 +922,9 @@ function Invoke-WorkingSetDriver {
             if ([WorkingSetNative]::WaitForSingleObject($check.process, 60000) -ne 0) { [WorkingSetNative]::Terminate($check.process, 1); throw '+version did not finish in 60 s.' }
             $versionExit = [WorkingSetNative]::ExitCode($check.process)
         } finally { [void][WorkingSetNative]::CloseHandle($check.thread); [void][WorkingSetNative]::CloseHandle($check.process) }
-        $modeMatch = [regex]::Match([IO.File]::ReadAllText($versionPath), '(?m)^\s*-\s*build mode\s*:\s*(?:[A-Za-z_.]*\.)?(Debug|ReleaseSafe|ReleaseFast|ReleaseSmall)\s*$')
-        if ($versionExit -ne 0 -or -not $modeMatch.Success) { throw "noctty +version exited $versionExit with no build mode line." }
-        $record.BuildMode = $modeMatch.Groups[1].Value
+        $buildMode = Get-VersionBuildMode ([IO.File]::ReadAllText($versionPath))
+        if ($versionExit -ne 0 -or -not $buildMode) { throw "noctty +version exited $versionExit with no build mode line." }
+        $record.BuildMode = $buildMode
         if (-not [string]::Equals([string]$record.BuildMode, $ExpectedBuildMode, [StringComparison]::Ordinal) -or -not [string]::Equals([string]$build.Optimize, $ExpectedBuildMode, [StringComparison]::Ordinal)) { $record.Error = 'BUILD-MODE'; Log "build mode $($record.BuildMode); not launched"; return 3 }
 
         $saveState = if ($Workload -eq 'session-capture') { 'always' } else { 'never' }

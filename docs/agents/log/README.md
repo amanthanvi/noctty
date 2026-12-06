@@ -676,6 +676,10 @@ Each item names an area file and the paths and symbols its entries cover.
   `Contracts.98-Pkg23CtrlClick.ps1`) and the Debug open-URL trace it reads
   (`recordOpenUrlForTest` and `NOCTTY_WIN32_OPEN_URL_TRACE_FILE` in
   `src/apprt/win32.zig`, `dispatchOpenTarget` in `src/apprt/win32/app.zig`),
+  the working-set harness (`test/windows/hidden-win11-working-set.ps1`), the
+  build mode the soak, working-set, PKG-23 and frame-pacing harnesses read
+  from a copy's own `+version` (`Get-VersionBuildMode`, its contract
+  `Contracts.98-HarnessBuildMode.ps1`),
   the hidden-desktop GUI suite
   (`test/windows/gui-hidden-runner.ps1` and its process audit: `JobWatch`
   and its stop, `NoteStop` and `StopRunJob`; `OpenJoiner`, `GoneBeforeStop`,
