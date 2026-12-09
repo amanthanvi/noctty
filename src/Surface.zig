@@ -1029,13 +1029,15 @@ pub fn init(
     };
     // The renderer's GL objects belong to this surface's context, which a
     // later step (`finalizeSurfaceInit`, the renderer thread) can leave
-    // un-current. Rebind it before deleting them, and abandon them if that
-    // fails, as `deinit` does: deletes without it would hit another pane's
-    // objects or no context at all.
+    // un-current. Rebind it before deleting them, and abandon them to the
+    // context's deletion if that fails, as `deinit` does: deletes without it
+    // would hit another pane's objects or no context at all. The renderer's
+    // memory is freed either way.
     errdefer if (renderer_impl.prepareSurfaceDeinit(rt_surface)) |_| {
         renderer_impl.deinit();
     } else |err| {
-        log.err("abandoning renderer resources after a failed surface init err={}", .{err});
+        log.err("abandoning renderer GPU objects to the context's deletion after a failed surface init err={}", .{err});
+        renderer_impl.deinitAbandoningGpuObjects();
     };
     if (comptime @hasDecl(apprt.Surface, "noteBenchmarkMemoryStage")) {
         rt_surface.noteBenchmarkMemoryStage(.renderer_initialized, null);
@@ -1352,9 +1354,10 @@ pub fn deinit(self: *Surface) void {
             log.err("error preparing renderer surface deinit err={}", .{err});
             // Deleting GL resources with no current context (or another
             // pane's context) is unsafe. Keep the rest of Surface teardown
-            // running, but deliberately abandon the renderer-owned resources
-            // in this exceptional path; destroying the WGL context later is
-            // safer than issuing deletes against the wrong share group.
+            // running, and leave the renderer's GL objects to the WGL
+            // context's deletion (the apprt's `releaseGL`, after this),
+            // which frees them since no context shares its objects. The
+            // renderer's memory is still freed.
             renderer_deinit_safe = false;
         };
     }
@@ -1365,7 +1368,8 @@ pub fn deinit(self: *Surface) void {
     if (renderer_deinit_safe) {
         self.renderer.deinit();
     } else {
-        log.err("abandoning renderer resources after surface context rebind failure", .{});
+        log.err("abandoning renderer GPU objects to the context's deletion after surface context rebind failure", .{});
+        self.renderer.deinitAbandoningGpuObjects();
     }
     self.io_thread.deinit();
     self.io.deinit();

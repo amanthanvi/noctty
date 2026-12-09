@@ -2140,6 +2140,17 @@ pub const Surface = struct {
     }
 
     pub fn makeGLContextCurrent(self: *Surface) !void {
+        return self.makeGLContextCurrentCapturing(null);
+    }
+
+    /// `makeGLContextCurrent`, also giving the failing `wglMakeCurrent`'s
+    /// whole Win32 code (the DWORD) through `native`. With `native`, the
+    /// thread's last error is cleared right before the call, so a driver that
+    /// fails without setting one reports 0, not a code an earlier call left;
+    /// the code is read at the failing call, since the startup record and
+    /// `unexpectedError` that follow can overwrite it. Without `native`
+    /// (every frame), the calls are `makeGLContextCurrent`'s own.
+    fn makeGLContextCurrentCapturing(self: *Surface, native: ?*u32) !void {
         const hdc = self.hdc orelse {
             recordOpenGLStartupError(.make_current, error.NoDeviceContext);
             return error.NoDeviceContext;
@@ -2153,11 +2164,58 @@ pub const Surface = struct {
             return;
         }
 
+        if (native != null) sys.SetLastError(0);
         if (sys.wglMakeCurrent(hdc, hglrc) == 0) {
-            const err = windows.kernel32.GetLastError();
+            // The whole DWORD, for `native`: an ICD's code such as 0xC0072054
+            // keeps the facility bits that tell it from opengl32's. std's
+            // `GetLastError` is typed `Win32Error`, an `enum(u16)` that holds
+            // only the low 16 bits, and that is what the startup record and
+            // `unexpectedError` take, so they get the value they always got.
+            const code = sys.GetLastError();
+            if (native) |out| out.* = code;
+            const err: windows.Win32Error = @enumFromInt(@as(u16, @truncate(code)));
             recordOpenGLStartupWin32Failure(.make_current, err);
             return windows.unexpectedError(err);
         }
+    }
+
+    /// `makeGLContextCurrent` for the core renderer's teardown
+    /// (`OpenGL.prepareSurfaceDeinit`, from core `Surface.deinit` and from a
+    /// failed core `Surface.init`). Besides `makeGLContextCurrent`'s calls it
+    /// reads the thread's current context and DC first (read again inside;
+    /// nothing runs between) and clears the thread's last error right before
+    /// `wglMakeCurrent`. When the rebind fails it logs one error line, in a
+    /// release build too, with the failing call's Win32 code and the state
+    /// that could explain it: which context this thread had current before
+    /// the call, whether the DC, context and window are there, whether the
+    /// window is visible and has a parent, and the DC's pixel format against
+    /// the one this pane set. Numbers, booleans and a fixed three-word tag
+    /// only (AGENTS.md "Logging").
+    pub fn makeGLContextCurrentForTeardown(self: *Surface) !void {
+        const context_before = contextBefore(sys.wglGetCurrentContext(), self.hglrc);
+        const dc_before_ours = self.hdc != null and sys.wglGetCurrentDC() == self.hdc;
+        var native: u32 = 0;
+        self.makeGLContextCurrentCapturing(&native) catch |err| {
+            const hwnd = self.hwnd;
+            const is_window = if (hwnd) |handle| sys.IsWindow(handle) != 0 else false;
+            log.err(
+                "win32 GL teardown rebind failed win32_error=0x{x} context_before={s} dc_before_ours={} hdc={} hglrc={} hwnd={} is_window={} visible={} has_parent={} pixel_format={d} pixel_format_set={d}",
+                .{
+                    native,
+                    @tagName(context_before),
+                    dc_before_ours,
+                    self.hdc != null,
+                    self.hglrc != null,
+                    hwnd != null,
+                    is_window,
+                    is_window and sys.IsWindowVisible(hwnd.?) != 0,
+                    is_window and sys.GetParent(hwnd.?) != null,
+                    if (self.hdc) |hdc| sys.GetPixelFormat(hdc) else 0,
+                    if (self.gl_pixel_format) |format| format.index else 0,
+                },
+            );
+            return err;
+        };
     }
 
     pub fn clearGLContextCurrent(self: *Surface) void {
@@ -5299,6 +5357,26 @@ pub const Surface = struct {
         self.hwnd = null;
     }
 };
+
+/// Which GL context the calling thread had current before a rebind: none,
+/// the pane's own, or another (another pane's).
+const ContextBefore = enum { none, this, other };
+
+fn contextBefore(current: HGLRC, ours: HGLRC) ContextBefore {
+    const context = current orelse return .none;
+    return if (context == ours) .this else .other;
+}
+
+test "win32 a GL teardown rebind names the context current before it" {
+    var own: u8 = 0;
+    var other: u8 = 0;
+    try std.testing.expectEqual(ContextBefore.none, contextBefore(null, &own));
+    try std.testing.expectEqual(ContextBefore.none, contextBefore(null, null));
+    try std.testing.expectEqual(ContextBefore.this, contextBefore(&own, &own));
+    try std.testing.expectEqual(ContextBefore.other, contextBefore(&other, &own));
+    // A pane whose context is gone has none of its own to be current.
+    try std.testing.expectEqual(ContextBefore.other, contextBefore(&other, null));
+}
 
 test "win32 a terminal text copy prepares its data before it empties the clipboard" {
     const Fake = clipboard_write.Fake;

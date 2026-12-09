@@ -100,6 +100,19 @@ pub fn ForAPI(comptime GraphicsAPI: type) type {
                 self.overlay_placements.deinit(alloc);
             }
 
+            /// `deinit` for a renderer whose graphics context could not be
+            /// made current: frees the images' data and the lists, and leaves
+            /// every texture to the context's own destruction.
+            pub fn deinitAbandoningTextures(self: *State, alloc: Allocator) void {
+                {
+                    var it = self.images.iterator();
+                    while (it.next()) |kv| kv.value_ptr.image.deinitAbandoningTexture(alloc);
+                    self.images.deinit(alloc);
+                }
+                self.kitty_placements.deinit(alloc);
+                self.overlay_placements.deinit(alloc);
+            }
+
             /// Release deleted images without uploading live pending images.
             /// The caller holds the draw lock and owns the graphics context if
             /// any ready textures can be present.
@@ -798,6 +811,12 @@ pub fn ForAPI(comptime GraphicsAPI: type) type {
                     .unload_ready,
                     => |t| t.deinit(),
                 }
+            }
+
+            /// `deinit` that leaves the texture, if there is one, to its
+            /// context's own destruction: frees the pending data alone.
+            pub fn deinitAbandoningTexture(self: Image, alloc: Allocator) void {
+                if (self.getPending()) |p| alloc.free(p.dataSlice());
             }
 
             /// Mark this image for unload whatever state it is in.
