@@ -119,7 +119,15 @@ Each item names an area file and the paths and symbols its entries cover.
 - [renderer.md](renderer.md): `src/renderer/` and
   `src/renderer.zig` (OpenGL/WGL,
   the D3D11 beta and GL-to-D3D11 fallback, who frees the config of a failed
-  `Renderer.init` in core `Surface.init`, frame pacing, the cursor blink
+  `Renderer.init` in core `Surface.init`, the renderer's teardown in core
+  `Surface.deinit` and a failed `Surface.init` when the pane's GL context
+  cannot be made current (`prepareSurfaceDeinit`,
+  `deinitAbandoningGpuObjects` and the `GpuObjects` modes of
+  `deinitInternal`, `State.deinitAbandoningTextures` and
+  `Image.deinitAbandoningTexture` in `image.zig`,
+  `Shaders.deinitAbandoningPipelines`, the test fixture
+  `generic.test_gl_teardown`, the Win32 `makeGLContextCurrentForTeardown`
+  and its log line, `releaseGL`), frame pacing, the cursor blink
   and their timers in `Pacer.zig` (`Pacer.turn`, `Pacer.Clock`, the port
   `Thread.Frame`, the test adapter `pacer_sim.zig`),
   `win32_power.renderer_clock` and the pacing timebase
