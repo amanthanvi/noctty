@@ -110,6 +110,7 @@ src/termio/mailbox.zig	send		ui|reader	upstream	relock from Surface (UI) and the
 #false-edge	src/termio/Termio.zig:resize	src/renderer/generic.zig:drawFrame	try frame.resize(	custom_shader_state.resize / state.resize is the shader state's
 #false-edge	src/termio/Termio.zig:resize	src/renderer/generic.zig:resize	try state.resize(api, width, height);	custom_shader_state.resize / state.resize is the shader state's
 #false-edge	src/termio/Termio.zig:resize	src/renderer/generic.zig:rebuildCells	try self.cells.resize(self.alloc, new_size);	cells.resize / bytes.resize is a list's
+#false-edge	src/termio/Termio.zig:resize	src/renderer/generic.zig:build	try r.cells.resize(alloc, .{ .columns = 8, .rows = 3 });	cells.resize / bytes.resize is a list's (test_gl_teardown, a test fixture)
 #false-edge	src/termio/Termio.zig:resize	src/terminal/resize_replay.zig:run	try bytes.resize(alloc, rest.len);	cells.resize / bytes.resize is a list's
 #false-edge	src/termio/Termio.zig:resize	src/terminal/resize_replay.zig:run	try t.resize(alloc, .{ .cols = cols, .rows = rows });	cells.resize / bytes.resize is a list's
 #false-edge	src/termio/Termio.zig:resize	src/terminal/Terminal.zig:resize	if (self.screens.get(.alternate)) |alt| try alt.resize(.{	primary.resize is terminal.Screen's

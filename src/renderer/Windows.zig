@@ -378,6 +378,62 @@ pub fn deinit(self: *Windows) void {
     self.* = undefined;
 }
 
+/// `deinit` after `prepareSurfaceDeinit` failed: OpenGL frees its memory and
+/// leaves its objects to the context's destruction
+/// (`GenericRenderer.deinitAbandoningGpuObjects`). Direct3D 11 needs no
+/// current context, and its `prepareSurfaceDeinit` cannot fail, so it is
+/// released as `deinit` releases it.
+pub fn deinitAbandoningGpuObjects(self: *Windows) void {
+    switch (self.active) {
+        .opengl => |v| {
+            v.deinitAbandoningGpuObjects();
+            self.alloc.destroy(v);
+        },
+        .d3d11 => |v| {
+            v.deinit();
+            self.alloc.destroy(v);
+        },
+    }
+    self.* = undefined;
+}
+
+test "the Windows renderer whose OpenGL context could not be made current frees the renderer and makes no GL call" {
+    const fixture = generic.test_gl_teardown;
+    const configpkg = @import("../config.zig");
+    const terminal = @import("../terminal/main.zig");
+    var config = try configpkg.Config.default(std.testing.allocator);
+    defer config.deinit();
+    var t = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{ .cols = 8, .rows = 3 });
+    defer t.deinit(std.testing.allocator);
+
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = counting.allocator();
+
+    const dispatch = fixture.Dispatch.install();
+    defer dispatch.restore();
+
+    var names: fixture.Names = .{};
+    const gl_renderer = try fixture.build(alloc, &config, &t, &names);
+    var windows: Windows = .{
+        .alloc = alloc,
+        .rt_surface = undefined,
+        .device = undefined,
+        .surface_mailbox = undefined,
+        .active = .{ .opengl = gl_renderer },
+        .thread = undefined,
+    };
+    windows.opengl.store(gl_renderer, .release);
+    try std.testing.expect(counting.allocated_bytes > counting.freed_bytes);
+
+    // What core `Surface.deinit` calls when `prepareSurfaceDeinit` failed:
+    // the renderer's memory and the heap renderer itself are freed, and no
+    // GL object is deleted against another pane's context or none.
+    windows.deinitAbandoningGpuObjects();
+    try std.testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+    try std.testing.expectEqual(counting.allocations, counting.deallocations);
+    try std.testing.expectEqual(@as(usize, 0), fixture.Dispatch.calls);
+}
+
 pub fn capture(self: *Windows, hdc: *anyopaque) !void {
     if (!build_config.renderer_test_tools) return error.TestToolsDisabled;
     self.mutex.lockUncancelable(global.io());

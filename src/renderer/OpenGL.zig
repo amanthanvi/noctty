@@ -186,6 +186,14 @@ pub fn deinit(self: *OpenGL) void {
     self.* = undefined;
 }
 
+/// `deinit` for a renderer whose context could not be made current
+/// (`prepareSurfaceDeinit` failed): the composed-present pipeline, its one
+/// object, is left to the context's destruction (`wglDeleteContext`), and it
+/// holds no memory of its own.
+pub fn deinitAbandoningGpuObjects(self: *OpenGL) void {
+    self.* = undefined;
+}
+
 /// Whether presenting converts the frame for a window that composes its
 /// alpha: only when blending is linear. Native blending already writes
 /// sRGB-premultiplied pixels.
@@ -487,7 +495,9 @@ pub fn threadExit(self: *const OpenGL) void {
 }
 
 fn makeSurfaceContextCurrentForDeinit(surface: anytype) !void {
-    try surface.makeGLContextCurrent();
+    // The same rebind as `makeGLContextCurrent`, which every frame takes,
+    // that also logs why it failed (its Win32 code and the window's state).
+    try surface.makeGLContextCurrentForTeardown();
 }
 
 /// Renderer resources are owned by a pane's WGL context. Core surface
@@ -509,7 +519,7 @@ test "OpenGL surface teardown makes the owning context current" {
     const Probe = struct {
         made_current: bool = false,
 
-        fn makeGLContextCurrent(self: *@This()) !void {
+        fn makeGLContextCurrentForTeardown(self: *@This()) !void {
             self.made_current = true;
         }
     };
