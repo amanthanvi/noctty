@@ -168,6 +168,16 @@ pub const Shaders = struct {
             alloc.free(self.post_pipelines);
         }
     }
+
+    /// `deinit` for a renderer whose context could not be made current:
+    /// frees the list of post pipelines and leaves every pipeline's objects
+    /// to the context's own destruction.
+    pub fn deinitAbandoningPipelines(self: *Shaders, alloc: Allocator) void {
+        if (self.defunct) return;
+        self.defunct = true;
+
+        if (self.post_pipelines.len > 0) alloc.free(self.post_pipelines);
+    }
 };
 
 /// The uniforms that are passed to our shaders.

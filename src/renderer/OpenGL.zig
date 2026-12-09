@@ -184,6 +184,14 @@ pub fn deinit(self: *OpenGL) void {
     self.* = undefined;
 }
 
+/// `deinit` for a renderer whose context could not be made current
+/// (`prepareSurfaceDeinit` failed): the composed-present pipeline, its one
+/// object, is left to the context's destruction (`wglDeleteContext`), and it
+/// holds no memory of its own.
+pub fn deinitAbandoningGpuObjects(self: *OpenGL) void {
+    self.* = undefined;
+}
+
 /// Whether presenting converts the frame for a window that composes its
 /// alpha: only when blending is linear. Native blending already writes
 /// sRGB-premultiplied pixels.

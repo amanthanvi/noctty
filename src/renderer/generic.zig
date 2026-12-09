@@ -413,6 +413,16 @@ pub const CommonFrameUpdate = struct {
     synchronized_output: bool = false,
 };
 
+/// What a renderer's teardown does with the objects it made in its graphics
+/// context (buffers, textures, framebuffers, programs, samplers).
+const GpuObjects = enum {
+    /// Delete them: their context is current on this thread.
+    delete,
+    /// Leave them to the context's own destruction: it could not be made
+    /// current. The renderer's memory is freed either way.
+    abandon,
+};
+
 /// Create a renderer type with the provided graphics API wrapper.
 ///
 /// The graphics API wrapper must provide the interface outlined below.
@@ -1085,20 +1095,46 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         }
 
         pub fn deinit(self: *Self) void {
-            self.deinitInternal(true);
+            self.deinitInternal(true, .delete);
         }
 
         /// Used after a backend replacement adopts the same config arena.
         pub fn deinitAfterBackendSwitch(self: *Self) void {
-            self.deinitInternal(false);
+            self.deinitInternal(false, .delete);
         }
 
-        fn deinitInternal(self: *Self, free_config: bool) void {
+        /// `deinit` for a renderer whose graphics context could not be made
+        /// current (`prepareSurfaceDeinit` failed). It frees everything the
+        /// renderer holds in memory and makes no call to the graphics API,
+        /// whose deletes would reach no context or another pane's. The
+        /// objects it made in that context are left to the context's own
+        /// destruction (`wglDeleteContext` in the Win32 `releaseGL`), which
+        /// frees them, since no context shares its objects. Skipping all of
+        /// `deinit` there leaked the memory too (GL-TEARDOWN-ABANDON-01 in
+        /// docs/agents/log/renderer.md).
+        pub fn deinitAbandoningGpuObjects(self: *Self) void {
+            comptime {
+                if (!@hasDecl(GraphicsAPI, "deinitAbandoningGpuObjects")) @compileError(
+                    "only a graphics API whose objects belong to a context can leave them to it",
+                );
+            }
+            self.deinitInternal(true, .abandon);
+        }
+
+        fn deinitInternal(
+            self: *Self,
+            free_config: bool,
+            comptime gpu: GpuObjects,
+        ) void {
             if (self.overlay) |*overlay| overlay.deinit(self.alloc);
             self.terminal_state.deinit(self.alloc);
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.deinit();
-            self.swap_chain.deinit();
+            // A frame's state is all objects in the graphics context.
+            switch (gpu) {
+                .delete => self.swap_chain.deinit(),
+                .abandon => {},
+            }
 
             if (DisplayLink != void) {
                 if (self.display_link) |display_link| {
@@ -1114,13 +1150,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             if (free_config) self.config.deinit();
 
-            self.images.deinit(self.alloc);
+            switch (gpu) {
+                .delete => self.images.deinit(self.alloc),
+                .abandon => self.images.deinitAbandoningTextures(self.alloc),
+            }
 
-            if (self.bg_image) |img| img.deinit(self.alloc);
+            if (self.bg_image) |img| switch (gpu) {
+                .delete => img.deinit(self.alloc),
+                .abandon => img.deinitAbandoningTexture(self.alloc),
+            };
 
-            self.deinitShaders();
+            switch (gpu) {
+                .delete => self.deinitShaders(),
+                .abandon => self.shaders.deinitAbandoningPipelines(self.alloc),
+            }
 
-            self.api.deinit();
+            switch (gpu) {
+                .delete => self.api.deinit(),
+                .abandon => self.api.deinitAbandoningGpuObjects(),
+            }
 
             self.* = undefined;
         }
@@ -4116,4 +4164,341 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
         }
     };
+}
+
+/// Test-only: an OpenGL renderer that holds memory as a live one does (its
+/// config, cells, render state, shaper, overlay, search matches, images with
+/// pending data, the list of post pipelines), with stand-in GL objects, and
+/// a GL dispatch table whose delete functions record the names they are
+/// given. Every other GL function is null, so a teardown that made any other
+/// GL call would panic rather than pass. Nothing here needs a GL context.
+pub const test_gl_teardown = struct {
+    const gl = @import("opengl");
+    const OpenGL = @import("OpenGL.zig");
+    pub const Gl = Renderer(OpenGL);
+    /// A GL object's name.
+    pub const Name = gl.c.GLuint;
+
+    const SwapChain = @FieldType(Gl, "swap_chain");
+    const FrameState = @typeInfo(@FieldType(SwapChain, "frames")).array.child;
+    const CustomShaderState = @typeInfo(@FieldType(FrameState, "custom_shader_state")).optional.child;
+    const Shaders = @FieldType(Gl, "shaders");
+    const Image = @typeInfo(@FieldType(Gl, "bg_image")).optional.child;
+
+    /// The GL names a fixture made: every object a full teardown deletes.
+    /// A pipeline's framebuffer and vertex array take name 0, which the
+    /// checks ignore: the fixture pins the renderer's teardown calls, not
+    /// what `Pipeline.deinit` does with its own objects.
+    pub const Names = struct {
+        made: [64]gl.c.GLuint = undefined,
+        len: usize = 0,
+
+        fn next(self: *Names) gl.c.GLuint {
+            const name: gl.c.GLuint = @intCast(self.len + 1);
+            self.made[self.len] = name;
+            self.len += 1;
+            return name;
+        }
+
+        pub fn slice(self: *const Names) []const gl.c.GLuint {
+            return self.made[0..self.len];
+        }
+    };
+
+    /// The GL dispatch table while a test runs: deletes recorded, nothing
+    /// else callable. `restore` puts the table it replaced back.
+    pub const Dispatch = struct {
+        saved: gl.glad.Context,
+
+        /// Every delete call, whatever names it was given.
+        pub var calls: usize = 0;
+        /// The nonzero names the deletes were given, in order.
+        var deleted: [64]gl.c.GLuint = undefined;
+        var deleted_len: usize = 0;
+
+        fn Conv(comptime field: []const u8) std.builtin.CallingConvention {
+            const Pfn = @typeInfo(@FieldType(gl.glad.Context, field)).optional.child;
+            return @typeInfo(@typeInfo(Pfn).pointer.child).@"fn".calling_convention;
+        }
+
+        fn note(name: gl.c.GLuint) void {
+            if (name == 0) return;
+            deleted[deleted_len] = name;
+            deleted_len += 1;
+        }
+
+        fn deleteMany(n: gl.c.GLsizei, names: [*c]const gl.c.GLuint) callconv(Conv("DeleteBuffers")) void {
+            calls += 1;
+            for (names[0..@intCast(n)]) |name| note(name);
+        }
+
+        fn deleteOne(name: gl.c.GLuint) callconv(Conv("DeleteProgram")) void {
+            calls += 1;
+            note(name);
+        }
+
+        pub fn install() Dispatch {
+            const result: Dispatch = .{ .saved = gl.glad.context };
+            calls = 0;
+            deleted_len = 0;
+            var table = std.mem.zeroes(gl.glad.Context);
+            table.DeleteBuffers = &deleteMany;
+            table.DeleteTextures = &deleteMany;
+            table.DeleteFramebuffers = &deleteMany;
+            table.DeleteRenderbuffers = &deleteMany;
+            table.DeleteSamplers = &deleteMany;
+            table.DeleteVertexArrays = &deleteMany;
+            table.DeleteProgram = &deleteOne;
+            table.DeleteShader = &deleteOne;
+            gl.glad.context = table;
+            return result;
+        }
+
+        pub fn restore(self: Dispatch) void {
+            gl.glad.context = self.saved;
+        }
+
+        /// The nonzero names the deletes since `install` were given, in the
+        /// order they were deleted.
+        pub fn deletedNames() []const gl.c.GLuint {
+            return deleted[0..deleted_len];
+        }
+    };
+
+    fn buffer(comptime B: type, names: *Names) B {
+        return .{ .buffer = .{ .id = names.next() }, .opts = .{}, .len = 1 };
+    }
+
+    fn texture(names: *Names) OpenGL.Texture {
+        return .{
+            .texture = .{ .id = names.next() },
+            .width = 1,
+            .height = 1,
+            .format = .rgba,
+            .target = .@"2D",
+        };
+    }
+
+    fn pipeline(names: *Names) OpenGL.Pipeline {
+        return .{
+            .program = .{ .id = names.next() },
+            .fbo = .{ .id = 0 },
+            .vao = .{ .id = 0 },
+            .stride = 0,
+            .blending_enabled = true,
+            .framebuffer_srgb = true,
+        };
+    }
+
+    fn pending(alloc: Allocator) !Image.Pending {
+        const data = try alloc.alloc(u8, 2 * 2 * 4);
+        @memset(data, 0x7f);
+        return .{ .width = 2, .height = 2, .pixel_format = .rgba, .data = data.ptr };
+    }
+
+    /// A renderer made with `alloc`, which its teardown frees with it.
+    /// `config` and `t` belong to the caller and must outlive the renderer.
+    pub fn build(
+        alloc: Allocator,
+        config: *const configpkg.Config,
+        t: *terminal.Terminal,
+        names: *Names,
+    ) !*Gl {
+        const r = try alloc.create(Gl);
+        r.* = undefined;
+        r.alloc = alloc;
+        r.config = try CommonDerivedConfig.init(alloc, config);
+        r.overlay = try Overlay.init(alloc, .{
+            .screen = .{ .width = 80, .height = 60 },
+            .cell = .{ .width = 10, .height = 20 },
+            .padding = .{},
+        });
+        r.terminal_state = .empty;
+        try r.terminal_state.update(alloc, t);
+        r.search_selected_match = .{
+            .arena = ArenaAllocator.init(alloc),
+            .match = .empty,
+        };
+        _ = try r.search_selected_match.?.arena.allocator().alloc(u8, 64);
+        r.search_matches = .{
+            .generation = 1,
+            .arena = ArenaAllocator.init(alloc),
+            .matches = &.{},
+        };
+        _ = try r.search_matches.?.arena.allocator().alloc(u8, 64);
+        r.cells = .{};
+        try r.cells.resize(alloc, .{ .columns = 8, .rows = 3 });
+        r.font_shaper = try font.Shaper.init(alloc, .{});
+        r.font_shaper_cache = font.ShaperCache.init();
+        var run: font.shape.TextRun = undefined;
+        run.hash = 1;
+        try r.font_shaper_cache.put(alloc, run, &.{
+            .{ .x = 0, .glyph_index = 0 },
+            .{ .x = 1, .glyph_index = 1 },
+        });
+
+        r.swap_chain = .{ .frames = undefined };
+        for (&r.swap_chain.frames) |*frame| frame.* = .{
+            .uniforms = buffer(@FieldType(FrameState, "uniforms"), names),
+            .split_dim_uniforms = buffer(@FieldType(FrameState, "split_dim_uniforms"), names),
+            .cells = buffer(@FieldType(FrameState, "cells"), names),
+            .cells_bg = buffer(@FieldType(FrameState, "cells_bg"), names),
+            .grayscale = texture(names),
+            .color = texture(names),
+            .target = .{
+                .storage = .offscreen,
+                .framebuffer = .{ .id = names.next() },
+                .renderbuffer = .{ .id = names.next() },
+                .texture = .{ .id = names.next() },
+                .width = 1,
+                .height = 1,
+            },
+            .bg_image_buffer = buffer(@FieldType(FrameState, "bg_image_buffer"), names),
+            .custom_shader_state = .{
+                .front_texture = texture(names),
+                .back_texture = texture(names),
+                .sampler = .{ .sampler = .{ .id = names.next() } },
+                .uniforms = buffer(@FieldType(CustomShaderState, "uniforms"), names),
+            },
+        };
+
+        r.images = .empty;
+        try r.images.images.put(alloc, .{ .kitty = 1 }, .{
+            .image = .{ .pending = try pending(alloc) },
+            .generation = 1,
+        });
+        try r.images.images.put(alloc, .{ .kitty = 2 }, .{
+            .image = .{ .ready = texture(names) },
+            .generation = 1,
+        });
+        try r.images.images.put(alloc, .{ .kitty = 3 }, .{
+            .image = .{ .unload_replace = .{
+                .texture = texture(names),
+                .pending = try pending(alloc),
+            } },
+            .generation = 1,
+        });
+        try r.images.kitty_placements.ensureTotalCapacity(alloc, 2);
+        try r.images.overlay_placements.ensureTotalCapacity(alloc, 2);
+        r.bg_image = .{ .replace = .{
+            .texture = texture(names),
+            .pending = try pending(alloc),
+        } };
+
+        var pipelines: @FieldType(Shaders, "pipelines") = undefined;
+        inline for (std.meta.fields(@TypeOf(pipelines))) |field| {
+            @field(pipelines, field.name) = pipeline(names);
+        }
+        const post = try alloc.alloc(OpenGL.Pipeline, 1);
+        post[0] = pipeline(names);
+        r.shaders = .{ .pipelines = pipelines, .post_pipelines = post };
+
+        r.api = .{
+            .alloc = alloc,
+            .blending = .native,
+            .rt_surface = undefined,
+            .vsync_enabled = false,
+            .default_framebuffer = .{ .id = 0 },
+            .default_framebuffer_srgb = false,
+            .present_composed = pipeline(names),
+        };
+        return r;
+    }
+};
+
+test "a renderer whose context could not be made current frees its memory and makes no GL call" {
+    const fixture = test_gl_teardown;
+    var config = try configpkg.Config.default(std.testing.allocator);
+    defer config.deinit();
+    var t = try terminal.Terminal.init(std.testing.allocator, .{ .cols = 8, .rows = 3 });
+    defer t.deinit(std.testing.allocator);
+
+    // Counts what the renderer's own allocator gives out and takes back;
+    // `std.testing.allocator` underneath reports anything left as a leak.
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = counting.allocator();
+
+    const dispatch = fixture.Dispatch.install();
+    defer dispatch.restore();
+
+    var names: fixture.Names = .{};
+    const r = try fixture.build(alloc, &config, &t, &names);
+    // Positive control: the renderer holds memory, which the old abandon
+    // path (no teardown at all) left allocated, and GL objects.
+    try std.testing.expect(counting.allocated_bytes > counting.freed_bytes);
+    try std.testing.expect(names.len > 0);
+
+    r.deinitAbandoningGpuObjects();
+    alloc.destroy(r);
+    try std.testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+    try std.testing.expectEqual(counting.allocations, counting.deallocations);
+    try std.testing.expectEqual(@as(usize, 0), fixture.Dispatch.calls);
+}
+
+test "a renderer whose context is current deletes every GL object it made, in deinit's order, and frees its memory" {
+    const fixture = test_gl_teardown;
+    var config = try configpkg.Config.default(std.testing.allocator);
+    defer config.deinit();
+    var t = try terminal.Terminal.init(std.testing.allocator, .{ .cols = 8, .rows = 3 });
+    defer t.deinit(std.testing.allocator);
+
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = counting.allocator();
+
+    const dispatch = fixture.Dispatch.install();
+    defer dispatch.restore();
+
+    var names: fixture.Names = .{};
+    const r = try fixture.build(alloc, &config, &t, &names);
+    try std.testing.expect(counting.allocated_bytes > counting.freed_bytes);
+
+    // The order `deinit` deleted the objects in before the abandon mode was
+    // split out of it, read from the renderer before its teardown: each
+    // frame's target, buffers, atlas textures and custom shader state; the
+    // image textures in the map's own order; the background image's; the
+    // pipelines' programs; the composed-present pipeline's.
+    const e = std.testing.allocator;
+    var expected: std.ArrayListUnmanaged(fixture.Name) = .empty;
+    defer expected.deinit(e);
+    for (r.swap_chain.frames) |frame| {
+        const custom = frame.custom_shader_state.?;
+        try expected.appendSlice(e, &.{
+            frame.target.framebuffer.id,
+            frame.target.renderbuffer.?.id,
+            frame.target.texture.?.id,
+            frame.uniforms.buffer.id,
+            frame.split_dim_uniforms.buffer.id,
+            frame.cells.buffer.id,
+            frame.cells_bg.buffer.id,
+            frame.grayscale.texture.id,
+            frame.color.texture.id,
+            frame.bg_image_buffer.buffer.id,
+            custom.front_texture.texture.id,
+            custom.back_texture.texture.id,
+            custom.sampler.sampler.id,
+            custom.uniforms.buffer.id,
+        });
+    }
+    var images = r.images.images.valueIterator();
+    while (images.next()) |value| switch (value.image) {
+        .pending, .unload_pending => {},
+        .replace, .unload_replace => |replace| try expected.append(e, replace.texture.texture.id),
+        .ready, .unload_ready => |texture| try expected.append(e, texture.texture.id),
+    };
+    try expected.append(e, r.bg_image.?.replace.texture.texture.id);
+    inline for (std.meta.fields(@TypeOf(r.shaders.pipelines))) |field| {
+        try expected.append(e, @field(r.shaders.pipelines, field.name).program.id);
+    }
+    for (r.shaders.post_pipelines) |pipeline| try expected.append(e, pipeline.program.id);
+    try expected.append(e, r.api.present_composed.?.program.id);
+    // The list names every object the fixture made, once.
+    const sorted = try e.dupe(fixture.Name, expected.items);
+    defer e.free(sorted);
+    std.mem.sort(fixture.Name, sorted, {}, std.sort.asc(fixture.Name));
+    try std.testing.expectEqualSlices(fixture.Name, names.slice(), sorted);
+
+    r.deinit();
+    alloc.destroy(r);
+    try std.testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+    try std.testing.expectEqualSlices(fixture.Name, expected.items, fixture.Dispatch.deletedNames());
 }
