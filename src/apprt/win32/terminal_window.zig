@@ -2144,13 +2144,13 @@ pub const Surface = struct {
     }
 
     /// `makeGLContextCurrent`, also giving the failing `wglMakeCurrent`'s
-    /// Win32 code through `native`. With `native`, the thread's last error is
-    /// cleared right before the call, so a driver that fails without setting
-    /// one reports 0, not a code an earlier call left; the code is read at
-    /// the failing call, since the startup record and `unexpectedError` that
-    /// follow can overwrite it. Without `native` (every frame), the calls are
-    /// `makeGLContextCurrent`'s own.
-    fn makeGLContextCurrentCapturing(self: *Surface, native: ?*windows.Win32Error) !void {
+    /// whole Win32 code (the DWORD) through `native`. With `native`, the
+    /// thread's last error is cleared right before the call, so a driver that
+    /// fails without setting one reports 0, not a code an earlier call left;
+    /// the code is read at the failing call, since the startup record and
+    /// `unexpectedError` that follow can overwrite it. Without `native`
+    /// (every frame), the calls are `makeGLContextCurrent`'s own.
+    fn makeGLContextCurrentCapturing(self: *Surface, native: ?*u32) !void {
         const hdc = self.hdc orelse {
             recordOpenGLStartupError(.make_current, error.NoDeviceContext);
             return error.NoDeviceContext;
@@ -2166,8 +2166,14 @@ pub const Surface = struct {
 
         if (native != null) sys.SetLastError(0);
         if (sys.wglMakeCurrent(hdc, hglrc) == 0) {
-            const err = windows.kernel32.GetLastError();
-            if (native) |out| out.* = err;
+            // The whole DWORD, for `native`: an ICD's code such as 0xC0072054
+            // keeps the facility bits that tell it from opengl32's. std's
+            // `GetLastError` is typed `Win32Error`, an `enum(u16)` that holds
+            // only the low 16 bits, and that is what the startup record and
+            // `unexpectedError` take, so they get the value they always got.
+            const code = sys.GetLastError();
+            if (native) |out| out.* = code;
+            const err: windows.Win32Error = @enumFromInt(@as(u16, @truncate(code)));
             recordOpenGLStartupWin32Failure(.make_current, err);
             return windows.unexpectedError(err);
         }
@@ -2188,14 +2194,14 @@ pub const Surface = struct {
     pub fn makeGLContextCurrentForTeardown(self: *Surface) !void {
         const context_before = contextBefore(sys.wglGetCurrentContext(), self.hglrc);
         const dc_before_ours = self.hdc != null and sys.wglGetCurrentDC() == self.hdc;
-        var native: windows.Win32Error = .SUCCESS;
+        var native: u32 = 0;
         self.makeGLContextCurrentCapturing(&native) catch |err| {
             const hwnd = self.hwnd;
             const is_window = if (hwnd) |handle| sys.IsWindow(handle) != 0 else false;
             log.err(
-                "win32 GL teardown rebind failed win32_error={d} context_before={s} dc_before_ours={} hdc={} hglrc={} hwnd={} is_window={} visible={} has_parent={} pixel_format={d} pixel_format_set={d}",
+                "win32 GL teardown rebind failed win32_error=0x{x} context_before={s} dc_before_ours={} hdc={} hglrc={} hwnd={} is_window={} visible={} has_parent={} pixel_format={d} pixel_format_set={d}",
                 .{
-                    @intFromEnum(native),
+                    native,
                     @tagName(context_before),
                     dc_before_ours,
                     self.hdc != null,

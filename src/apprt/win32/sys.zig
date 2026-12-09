@@ -480,6 +480,7 @@ pub extern "kernel32" fn GetFinalPathNameByHandleW(
 
 pub extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) DWORD;
 pub extern "kernel32" fn SetLastError(dwErrCode: DWORD) callconv(.winapi) void;
+pub extern "kernel32" fn GetLastError() callconv(.winapi) DWORD;
 
 pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) DWORD;
 
