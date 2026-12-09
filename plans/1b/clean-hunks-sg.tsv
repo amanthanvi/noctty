@@ -14,7 +14,7 @@
 #   A-14 xdg.dir's set-but-empty value on Windows (L4, 5 rows; the lead reversed Qe8L4-3's keep).
 # Lead rulings after the lanes: L1's formatter.zig:6548 (C-dfe4f4fdbbaa2f5a), upstream's twin of the PKG-53 port's test, keep -> adapted (Q-e8P-1 (c): both stay);
 #   L4's 5 src/os/xdg.zig rows, keep -> fix (A-14, Qe8L4-3 reversed).
-# The forward merges' 182 clean hunks (411c43c4d, 75dbd70b3, 677550d04, and 1B.9's 3cbcd6d37 with 41) are not here: each equals main's text at its merged commit (mechanical check, 182 keep; 3cbcd6d37's one block match whose context differs, a log-index line beside a resolved conflict, was read).
+# The forward merges' 186 clean hunks (411c43c4d, 75dbd70b3, 677550d04, 1B.9's 3cbcd6d37 with 41, and D166's 5e59dfb11 with 4) are not here: each equals main's text at its merged commit (mechanical check, 186 keep; 3cbcd6d37's one block match whose context differs, a log-index line beside a resolved conflict, was read).
 group	file	line	tier	scope	upstream_commit	disposition	why	entries	fix
 L1	src/terminal/PageList.zig	12	S	(top level)	ec5b369611ae	keep	simd import for ReflowCursor.bulk_group_len (ec5b36961's vectorized run scan); as upstream wrote it.	PageList.zig:12 (pin); terminal-core.md:2026-11-20 NODE-STONE-01 (upstream page model taken as written)	-
 L1	src/terminal/PageList.zig	15	S	(top level)	e01e75bbb228	keep	datastruct import for UntouchedPool/WasmPagePool (e01e75bbb, efa3c66ed); as upstream wrote it.	PageList.zig:15 (pin); terminal-core.md:2026-11-20 NODE-STONE-01	-

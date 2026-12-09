@@ -46,6 +46,18 @@ code head, with `--tip 3cbcd6d37`, `--forward bb74e9ece` added to the residual g
 `--fork bb74e9ece` for the dropped-delta generator. The residual generator left 6 rows to read. The dropped-delta
 generator left the 79,997 uucode rows, which match D-uucode-file and are collapsed again, and 22 others, each read.
 
+## At forward merge 4 (5e59dfb11)
+
+TD D166's forward merge (main fde39050e, #780) regenerated both ledgers from the 1B.11 records at the gated tip
+fb1161118 (`zig017\1b\1b11-records\`, B1's reads: one residual row re-keyed, 64 dropped-delta rows from 1B.9's
+notices commits), not from the ledgers committed at forward merge 3, with `--tip 5e59dfb11`, `--forward fde39050e`
+added to the residual generator's fork-side parents, and `--fork fde39050e` for the dropped-delta generator. The
+residual generator left 13 rows to read: 12 re-key rows #780 changed or whose diff it realigned, and #780's own
+Shaders hunk. The dropped-delta generator left the 79,997 uucode rows, which match D-uucode-file and are collapsed
+again, and 24 others, each read: main's #780 lines the merge respells for Zig 0.17.1, its SetLastError extern the
+branch already declares, image.zig's State realigned by #780's insertion, the four harnesses of 1B.11's 75b482f8b,
+and upstream lines regrouped beside #780's. The residual ledger, without its Reviewed line, passes `--check`.
+
 `plans/1b/dropped-delta.tsv` stores the 79,997 fork-delta rows of `src/build/uucode_tables.zig` as one row,
 `D-uucode-file` (QR-90 (a)); its header gives the rule that reproduces their count and the sha256 of their ids from a
 regenerated ledger. To use the committed ledger as `--prior`, give every one of those ids D-uucode-file's
