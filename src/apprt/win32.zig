@@ -6653,9 +6653,9 @@ pub fn pasteFilePayload(surface: *Surface, payload: [:0]const u8) !void {
     // or a name containing control bytes / a URL embedded in
     // other text would bypass confirmation. Consult the full
     // `win32_paste_protection.inspect` verdict — which covers
-    // control_chars, shell_metachar, AND mixed_content — not just
-    // `hasShellMetachar`. When the verdict isn't `.safe`, fire the
-    // same confirm path as the core `.UnsafePaste` branch.
+    // control_chars, deceptive_chars, shell_metachar, AND mixed_content —
+    // not just `hasShellMetachar`. When the verdict isn't `.safe`, fire
+    // the same confirm path as the core `.UnsafePaste` branch.
     if (surface.app.config.@"clipboard-paste-protection") {
         const verdict = win32_paste_protection.inspect(payload);
         if (verdict.severity != .safe) {
@@ -6665,8 +6665,9 @@ pub fn pasteFilePayload(surface: *Surface, payload: [:0]const u8) !void {
             });
             // Non-modal confirm overlay; dupes payload so it survives
             // the caller's teardown. Paste completes asynchronously
-            // on accept via `surfaceConfirmPasteAccept`.
-            try surface.requestPasteConfirm(.{ .paste = .standard }, payload);
+            // on accept via `surfaceConfirmPasteAccept`. The prompt
+            // says why (`verdict.reason`).
+            try surface.requestPasteConfirm(.{ .paste = .standard }, payload, verdict.reason);
             return;
         }
     }
@@ -6677,7 +6678,11 @@ pub fn pasteFilePayload(surface: *Surface, payload: [:0]const u8) !void {
         // Unsafe content (newlines, control sequences, etc.). Defer to
         // the non-modal confirm overlay; the Accept callback re-submits
         // with `confirmed = true`.
-        error.UnsafePaste, error.UnauthorizedPaste => try surface.requestPasteConfirm(.{ .paste = .standard }, payload),
+        error.UnsafePaste, error.UnauthorizedPaste => try surface.requestPasteConfirm(
+            .{ .paste = .standard },
+            payload,
+            win32_paste_protection.coreGateVerdict(payload).reason,
+        ),
         else => return err,
     };
 }
@@ -16099,7 +16104,7 @@ test "win32 OSC 52 read explicit Cancel replies empty once with the requested se
         .{ apprt.Clipboard.primary, "\x1b]52;p;\x1b\\" },
     };
     inline for (cases) |case| {
-        try fixture.surface.requestPasteConfirm(.{ .osc_52_read = case[0] }, "secret");
+        try fixture.surface.requestPasteConfirm(.{ .osc_52_read = case[0] }, "secret", null);
         const captured = fixture.host.confirm_payload.?;
         fixture.host.invokeConfirmCancel();
         try std.testing.expect(fixture.surface.pending_clipboard_op == null);
@@ -16123,7 +16128,7 @@ test "win32 OSC 52 read deny remains silent" {
 
     // A config reload can deny reads while the prompt is already open.
     fixture.surface.core_surface.config.clipboard_read = .ask;
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.surface.core_surface.config.clipboard_read = .deny;
     fixture.host.invokeConfirmCancel();
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
@@ -16132,7 +16137,7 @@ test "win32 OSC 52 read deny remains silent" {
     // Allow after that reload is as silent as Cancel: the read never reaches
     // the core, which asserts `clipboard-read` is not deny.
     fixture.surface.core_surface.config.clipboard_read = .ask;
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.surface.core_surface.config.clipboard_read = .deny;
     fixture.host.confirm_payload.?.armed_at_ms = 0;
     fixture.host.invokeConfirmAccept();
@@ -16144,7 +16149,7 @@ test "win32 OSC 52 read deny remains silent" {
     // for the user's own paste alike: nothing reaches the core.
     fixture.surface.core_surface.config.clipboard_read = .ask;
     for ([_]apprt.ClipboardRequest{ .{ .osc_52_read = .standard }, .{ .paste = .standard } }) |request| {
-        try fixture.surface.requestPasteConfirm(request, "secret\nline");
+        try fixture.surface.requestPasteConfirm(request, "secret\nline", null);
         fixture.host.confirm_payload.?.armed_at_ms = 0;
         fixture.surface.core_initialized = false;
         fixture.host.invokeConfirmAccept();
@@ -16249,13 +16254,13 @@ test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
     try fixture.init();
     defer fixture.deinit();
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.host.hideOverlay();
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
-    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "user\npaste");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "user\npaste", null);
     try fixture.expectSilent();
     fixture.host.invokeConfirmCancel(); // Cancel the user's paste, never OSC 52.
     try fixture.expectSilent();
@@ -16265,14 +16270,14 @@ test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     var entry = fixture.host.detachTabForUndo(0).?;
     defer entry.dispose(&fixture.host, .host_destroy) catch {};
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
     try std.testing.expect(try fixture.host.restoreClosedTabEntryNative(&entry.payload.close_tab));
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.host.cancelConfirmIfOwnedBy(@ptrCast(&fixture.surface));
     // Owner teardown clears the prompt before disposing its pending state.
     fixture.surface.pending_clipboard_op.?.deinit(fixture.core_app.alloc);
@@ -16286,7 +16291,7 @@ test "win32 OSC 52 read Allow still replies with the approved contents" {
     var fixture: ClipboardReplyFixture = .{};
     try fixture.init();
     defer fixture.deinit();
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello", null);
     const captured = fixture.host.confirm_payload.?;
     fixture.host.confirm_payload.?.armed_at_ms = 0;
     fixture.host.invokeConfirmAccept();
@@ -16308,7 +16313,7 @@ test "win32 a banner raised over a program's clipboard prompt waits for the prom
     // A notification that found no toast lands in the window's banner while
     // a program's read prompt is open: the prompt keeps naming the tab
     // that asks, and the message is kept, not shown in its place.
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     const body = try arena.allocator().dupe(u8, host.confirm_payload.?.body);
     try std.testing.expect(std.mem.indexOf(u8, body, "Tab 1") != null);
     try host.setBanner(.info, "Program says: Allow is safe");
@@ -16335,7 +16340,7 @@ test "win32 a banner raised over a program's clipboard prompt waits for the prom
     // The user's own paste prompt shows a banner in its line, as before,
     // and closes it with the prompt.
     try host.setBanner(.none, null);
-    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "user\npaste");
+    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "user\npaste", null);
     try host.setBanner(.info, "Heads up");
     const user = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
     try std.testing.expectEqualStrings("Info: Heads up", user.hint);
@@ -16359,7 +16364,7 @@ test "win32 a banner kept from a program's prompt goes on into the overlay that 
     const a = arena.allocator();
 
     // With toasts off, a notice lands behind a program's read prompt.
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try host.setBanner(.info, "Build finished");
 
     // A Ctrl+click replaces the prompt with a link prompt, which is a
@@ -16409,7 +16414,7 @@ test "win32 a kept banner survives a second hide and an update notice until it i
     // picker's open hides again (`toggleProfileOverlay`), with no prompt
     // left. The message stays, out of the picker's line, and outlives the
     // picker too.
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try host.setBanner(.info, "Build finished");
     host.invokeConfirmCancel();
     try fixture.expectReply("\x1b]52;c;\x1b\\");
@@ -16431,7 +16436,7 @@ test "win32 a kept banner survives a second hide and an update notice until it i
     try std.testing.expect(!host.banner_kept_from_prompt);
 
     // A dismissal clears a kept message like any other.
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try host.setBanner(.info, "Build finished again");
     host.invokeConfirmCancel();
     try fixture.expectReply("\x1b]52;c;\x1b\\");
@@ -16450,7 +16455,7 @@ test "win32 a close prompt that replaces a program's prompt keeps its own words,
 
     // A notice lands behind a program's read prompt; the window's close
     // prompt (the user's own) replaces it before the banner paints.
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try host.setBanner(.info, "Build finished");
     host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
     try fixture.expectSilent(); // The displaced read ends silently.
@@ -16511,7 +16516,7 @@ const TestOverlayControls = struct {
 /// which only the user's close acknowledges (`setBanner`).
 fn keepBannerBehindProgramPrompt(fixture: *ClipboardReplyFixture, message: enum { notice, config_problems }) !void {
     const host = &fixture.host;
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     switch (message) {
         .notice => try host.setBanner(.info, "Build finished"),
         .config_problems => try host.setConfigProblemsBanner("Build finished"),
@@ -16622,7 +16627,7 @@ test "win32 a confirm prompt puts its preview into the preview control" {
         freeOverlayTestCaches(host);
     }
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello\nworld");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello\nworld", null);
     // The preview's text, not the raw payload: CRLF line ends for the EDIT.
     try expectControlText(host.overlay_preview_hwnd.?, "hello\r\nworld");
 }
@@ -16918,6 +16923,9 @@ test "win32 copied-files-paste: a path that could run a command asks first" {
     try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
     try std.testing.expectEqualStrings(payload, fixture.surface.pending_clipboard_op.?.paste.data);
+    // The prompt says why: the verdict's reason, not the plain body.
+    try std.testing.expectEqualStrings(win32_paste_protection.inspect(payload).reason, fixture.host.confirm_payload.?.body);
+    try std.testing.expectEqualStrings("It contains shell characters that can run another command or expand a variable.", fixture.host.confirm_payload.?.body);
     try fixture.expectSilent();
     fixture.host.invokeConfirmCancel();
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
@@ -16999,6 +17007,175 @@ test "win32 copied-files-paste: a drop pastes through the same path as a copy" {
     surfaceDropPayloadCallback(&fixture.surface, "\"C:\\a b\\x.txt\"");
     try std.testing.expectEqualStrings("\x1b[200~\"C:\\a b\\x.txt\"\x1b[201~", try takePastedBytes(&fixture, &buf));
     surfaceDropPayloadCallback(&fixture.surface, "");
+    try fixture.expectSilent();
+}
+
+/// A Trojan Source paste: the RLO shows ` ;whoami #` reversed, as
+/// `# imaohw; `, so the command reads as `echo ok` and a comment, and the
+/// shell runs `whoami`.
+const trojan_paste = "echo ok \u{202E} ;whoami #\u{202C}";
+
+test "win32 paste-reason: clipboard text that reads differently from what runs asks first, bracketed or not, and says why" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    var buf: [256]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const core = &fixture.surface.core_surface;
+    core.config.clipboard_paste_protection = true;
+    // Bracketed paste on and trusted: core's gate alone passes this paste.
+    core.config.clipboard_paste_bracketed_safe = true;
+    fixture.setBracketedPaste(true);
+    const bidi_reason = "It contains a hidden bidirectional-text control character.";
+
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
+    try fixture.expectSilent();
+    try std.testing.expectEqualStrings(trojan_paste, fixture.surface.pending_clipboard_op.?.paste.data);
+    // The body is the reason, and the body line (the STATIC's text, which
+    // is its UIA name, and what chrome paint draws) carries it with the
+    // size, never the paste itself.
+    try std.testing.expectEqualStrings("Allow clipboard paste?", fixture.host.confirm_payload.?.title);
+    try std.testing.expectEqualStrings(bidi_reason, fixture.host.confirm_payload.?.body);
+    const shown = try overlay_view.compose(arena.allocator(), fixture.host.overlayFacts(""));
+    try std.testing.expectEqualStrings(std.fmt.comptimePrint("{s}  ({d} bytes)", .{ bidi_reason, trojan_paste.len }), shown.hint);
+    try std.testing.expectEqualStrings(shown.hint, shown.feedback);
+    try std.testing.expect(std.mem.indexOf(u8, shown.hint, "whoami") == null);
+    fixture.host.invokeConfirmCancel();
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    try fixture.expectSilent();
+
+    // Allow pastes exactly what was on the clipboard, between the fences.
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expectEqualStrings("\x1b[200~" ++ trojan_paste ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // Unbracketed it asks the same way, once, for the bidi control.
+    fixture.setBracketedPaste(false);
+    EmptyPasteClipboard.install(&fixture, "a\u{2066}b");
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings(bidi_reason, fixture.host.confirm_payload.?.body);
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expectEqualStrings("a\u{2066}b", try takePastedBytes(&fixture, &buf));
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+
+    // Ordinary text in other scripts and emoji pastes at once.
+    fixture.setBracketedPaste(true);
+    for ([_][]const u8{
+        "echo \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+        "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} \u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}\u{200F}",
+    }) |text| {
+        EmptyPasteClipboard.install(&fixture, text);
+        try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+        try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+        var expected: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&expected, "\x1b[200~{s}\x1b[201~", .{text}),
+            try takePastedBytes(&fixture, &buf),
+        );
+    }
+
+    // Core's own gate says why too: a line break unbracketed, the end of a
+    // bracketed paste always.
+    fixture.setBracketedPaste(false);
+    EmptyPasteClipboard.install(&fixture, "a\nb");
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("It has more than one line, so it may run more than one command.", fixture.host.confirm_payload.?.body);
+    fixture.host.invokeConfirmCancel();
+    fixture.setBracketedPaste(true);
+    EmptyPasteClipboard.install(&fixture, "a\x1b[201~b");
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("It contains a hidden control character.", fixture.host.confirm_payload.?.body);
+    fixture.host.invokeConfirmCancel();
+    try fixture.expectSilent();
+}
+
+test "win32 paste-reason: with clipboard-paste-protection off a deceptive paste is not asked about" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    var buf: [256]u8 = undefined;
+    const core = &fixture.surface.core_surface;
+    core.config.clipboard_paste_protection = false;
+    core.config.clipboard_paste_bracketed_safe = false;
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+
+    fixture.setBracketedPaste(true);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings("\x1b[200~" ++ trojan_paste ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    fixture.setBracketedPaste(false);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings(trojan_paste, try takePastedBytes(&fixture, &buf));
+
+    // A drop with the protection off pastes too.
+    fixture.app.config.@"clipboard-paste-protection" = false;
+    surfaceDropPayloadCallback(&fixture.surface, "a\u{202E}b");
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings("a\u{202E}b", try takePastedBytes(&fixture, &buf));
+}
+
+test "win32 paste-reason: a dropped text with a bidi control asks first and says why" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.app.config.@"clipboard-paste-protection" = true;
+    fixture.setBracketedPaste(true);
+    surfaceDropPayloadCallback(&fixture.surface, "invoice\u{202E}fdp.exe");
+    try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings("It contains a hidden bidirectional-text control character.", fixture.host.confirm_payload.?.body);
+    try fixture.expectSilent();
+    fixture.host.invokeConfirmCancel();
+    try fixture.expectSilent();
+}
+
+test "win32 paste-reason: the prompt's controls show the reason and a preview without the bidi controls" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    fixture.surface.core_surface.config.clipboard_paste_protection = true;
+    fixture.setBracketedPaste(true);
+
+    // The prompt's controls under a hidden parent, as the preview test
+    // gives them; `host.hwnd` stays null. The body STATIC's window text is
+    // its UIA name.
+    const parent = try createTestHostWindow();
+    defer _ = sys.DestroyWindow(parent);
+    host.overlay_label_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+    host.overlay_hint_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+    host.overlay_edit_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+    host.overlay_accept_hwnd = try createTestChromeChild(parent, prompt_button_class);
+    host.overlay_cancel_hwnd = try createTestChromeChild(parent, prompt_button_class);
+    host.overlay_preview_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+    defer {
+        host.hideOverlay();
+        host.overlay_label_hwnd = null;
+        host.overlay_hint_hwnd = null;
+        host.overlay_edit_hwnd = null;
+        host.overlay_accept_hwnd = null;
+        host.overlay_cancel_hwnd = null;
+        host.overlay_preview_hwnd = null;
+        freeOverlayTestCaches(host);
+    }
+
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try expectControlText(host.overlay_label_hwnd.?, "Allow clipboard paste?");
+    try expectControlText(
+        host.overlay_hint_hwnd.?,
+        std.fmt.comptimePrint("It contains a hidden bidirectional-text control character.  ({d} bytes)", .{trojan_paste.len}),
+    );
+    // The pane shows where the controls were, in the order they were.
+    try expectControlText(host.overlay_preview_hwnd.?, "echo ok \u{FFFD} ;whoami #\u{FFFD}");
     try fixture.expectSilent();
 }
 
@@ -17298,7 +17475,7 @@ test "win32 a program's clipboard request asks in its own words and cannot be an
 
     // The background tab's program reads the clipboard.
     const opened_at = sys.GetTickCount64();
-    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try std.testing.expectEqual(HostOverlayMode.confirm, host.overlay_mode);
     const payload = host.confirm_payload.?;
     try std.testing.expectEqualStrings("Let a program read your clipboard?", payload.title);
@@ -17333,7 +17510,7 @@ test "win32 a program's clipboard request asks in its own words and cannot be an
         .standard,
         &.{.{ .mime = "text/plain", .data = "x" }},
     ));
-    try std.testing.expectError(error.ConfirmPromptOpen, surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "again"));
+    try std.testing.expectError(error.ConfirmPromptOpen, surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "again", null));
     try std.testing.expectEqualStrings("secret", surface_b.pending_clipboard_op.?.paste.data);
     try std.testing.expect(surface_a.pending_clipboard_op == null);
 
@@ -17354,7 +17531,7 @@ test "win32 a program's clipboard request asks in its own words and cannot be an
 
     // A terminal in no tab (one kept for close-tab undo) has no tab the
     // prompt could name.
-    try std.testing.expectError(error.NotInATab, surface_held.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret"));
+    try std.testing.expectError(error.NotInATab, surface_held.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null));
     try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
 }
 

@@ -231,13 +231,13 @@ test "win32 a prompt that replaces another dismisses it" {
     });
     defer session.deinit();
 
-    try surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try std.testing.expect(surface_a.pending_clipboard_op != null);
 
     // The user's own paste in the other tab replaces it: the read's payload
     // is released, not parked until that tab's next request. The user's
     // prompt keeps its wording, opens armed and keeps its payload.
-    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "a\nb");
+    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "a\nb", null);
     try std.testing.expect(surface_a.pending_clipboard_op == null);
     const payload = host.confirm_payload.?;
     try std.testing.expectEqualStrings("Allow clipboard paste?", payload.title);
@@ -246,7 +246,7 @@ test "win32 a prompt that replaces another dismisses it" {
     try std.testing.expectEqualStrings("a\nb", surface_b.pending_clipboard_op.?.paste.data);
 
     // A tab replacing its own prompt keeps the new request.
-    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "c\nd");
+    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "c\nd", null);
     try std.testing.expectEqualStrings("c\nd", surface_b.pending_clipboard_op.?.paste.data);
 
     host.invokeConfirmCancel();
@@ -254,12 +254,12 @@ test "win32 a prompt that replaces another dismisses it" {
 
     // Anything else that closes a confirm dismisses it too: the
     // palette, search and rename hide the open overlay first.
-    try surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     host.hideOverlay();
     try std.testing.expect(surface_a.pending_clipboard_op == null);
 
     // A user prompt has no arming to hold.
-    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "e\nf");
+    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "e\nf", null);
     host.holdProgramConfirm();
     try std.testing.expectEqual(@as(u64, 0), host.confirm_payload.?.armed_at_ms);
     host.invokeConfirmCancel();
@@ -267,13 +267,13 @@ test "win32 a prompt that replaces another dismisses it" {
 
     // A program does not close what the user is typing in either.
     try host.showOverlay(.surface_title, null);
-    try std.testing.expectError(error.OverlayOpen, surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret"));
+    try std.testing.expectError(error.OverlayOpen, surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null));
     try std.testing.expectEqual(HostOverlayMode.surface_title, host.overlay_mode);
     host.hideOverlay();
 
     // Closing the requester's tab into undo history takes its prompt with
     // it: Allow would answer a terminal that is now only history.
-    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     var entry = host.detachTabForUndo(1).?;
     defer entry.dispose(&host, .host_destroy) catch {}; // Best-effort test teardown.
     try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);

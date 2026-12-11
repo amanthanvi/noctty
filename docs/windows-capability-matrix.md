@@ -30,7 +30,7 @@ Last reviewed: 2026-10-16 (jump list, native settings and scrollbar rows; render
 | [Configuration: `scrollbar`](https://ghostty.org/docs/config/reference)                                            | Per-pane graphical scrollbars honor `system` (Windows dynamic-scrollbar preference) or `never`; search matches appear as markers. See [search and scrollbars](#search-and-scrollbars).                                                                                                                                                                                                                                                 |
 | [Configuration: `notify-on-command-finish`](https://ghostty.org/docs/config/reference)                             | Focus policy, duration threshold, and bell/`notify` actions are applied; `notify` also needs `desktop-notifications`. See [notifications and progress](#notifications-and-progress).                                                                                                                                                                                                                                                   |
 | [Configuration: `clipboard-codepoint-map`](https://ghostty.org/docs/config/reference)                              | Selection copies apply the map before the clipboard write. See [clipboard and drag-drop](#clipboard-and-drag-drop).                                                                                                                                                                                                                                                                                                                    |
-| [Configuration: `clipboard-paste-protection`](https://ghostty.org/docs/config/reference)                           | Risky clipboard and dropped-content pastes use a native confirmation that previews the payload. See [clipboard and drag-drop](#clipboard-and-drag-drop).                                                                                                                                                                                                                                                                               |
+| [Configuration: `clipboard-paste-protection`](https://ghostty.org/docs/config/reference)                           | Risky clipboard and dropped-content pastes use a native confirmation that previews the payload and says why it asks; clipboard text with hidden bidi or C1 controls asks even when bracketed. See [clipboard and drag-drop](#clipboard-and-drag-drop).                                                                                                                                                                                 |
 | [Action reference: `copy_to_clipboard:html`](https://ghostty.org/docs/config/keybind/reference)                    | HTML copy writes CF_HTML and a plain-text fallback in one clipboard transaction.                                                                                                                                                                                                                                                                                                                                                       |
 | Kitty graphics protocol                                                                                            | Parser and renderer support ship, but child APC delivery depends on ConPTY. The bundled source passed the measured payload byte-exactly; the tested in-box fallback stripped it. Sixel is transported but not decoded or drawn, and the replies to Kitty commands, the memory they can use and `q=2` are covered in [inline graphics](windows.md#inline-graphics-replies-sixel-and-memory). See [ConPTY transport](#conpty-transport). |
 
@@ -558,7 +558,24 @@ pane's right edge. `never` removes only the visual widget.
 ### Clipboard and drag-drop
 
 `clipboard-paste-protection` controls confirmation for unsafe clipboard
-pastes and the stricter dropped-payload classifier. The confirmation shows the
+pastes and the stricter dropped-payload classifier. The prompt's body line
+says why it asks (more than one line, a hidden control character, shell
+characters, a web address inside other text, a hidden bidirectional-text
+control, and so on); it never quotes the paste. A clipboard text paste also
+asks, even when bracketed paste is on and `clipboard-paste-bracketed-safe`
+trusts it, when it holds characters that make it read differently from what
+runs: C1 controls (`U+0080`-`U+009F`), bidirectional embedding, override and
+isolate controls (`U+202A`-`U+202E`, `U+2066`-`U+2069`; "Trojan Source"), the
+line and paragraph separators `U+2028` and `U+2029`, and Unicode tag
+characters outside an emoji subdivision flag. Bracketed paste keeps the shell
+from running a line early, not the reader from misreading it. Characters that
+ordinary text carries are left alone: ZWJ (emoji), ZWNJ (Persian), the
+directional marks `U+200E`, `U+200F` and `U+061C`, the soft hyphen, and
+zero-width spaces. With `clipboard-paste-protection = false` none of this
+asks. All of this covers the pastes noctty makes (`paste_from_clipboard`,
+the context menu, right-click and middle-click paste, copied files, drops,
+quick select); Ctrl+V is unbound and reaches the program, so a paste
+PSReadLine makes on Ctrl+V is never checked. The confirmation shows the
 payload it is about in a read-only monospace pane, capped at 64 KiB of display
 (the full payload is still what Accept delivers). Three things are replaced with
 U+FFFD: invalid UTF-8 and NUL, neither of which survives the trip to a Win32

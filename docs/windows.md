@@ -2594,7 +2594,19 @@ scrolling.
 
 Pasting a clipboard that holds text sends the text, bracketed when the
 program turned on bracketed paste (mode 2004), after the usual paste
-protection.
+protection. When the paste prompt asks, its body line says why, such as
+"It has more than one line, so it may run more than one command." With
+`clipboard-paste-protection` on, text that reads differently from what runs
+asks first even when it would be bracketed: a hidden bidirectional-text
+control ("Trojan Source": `U+202A`-`U+202E`, `U+2066`-`U+2069`), a C1
+control, a Unicode line or paragraph separator, or Unicode tag characters
+outside an emoji flag. Emoji, Arabic, Persian, Hebrew and Thai text, with
+their joiners and directional marks, pastes without asking. The full list is
+in the [capability matrix](windows-capability-matrix.md#clipboard-and-drag-drop).
+Paste protection covers the pastes noctty makes (the ways listed below,
+copied files, drops and quick select). Ctrl+V is not bound, so it reaches the
+program: PowerShell's PSReadLine pastes on Ctrl+V by reading the clipboard
+itself, and noctty never sees or checks that paste.
 
 Files copied in Explorer (Copy, Ctrl+C) put no text on the clipboard, only
 their names. Pasting such a clipboard types the paths of all the copied files,
