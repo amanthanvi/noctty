@@ -785,6 +785,22 @@ pub extern "kernel32" fn ReOpenFile(
     dwFlagsAndAttributes: windows.DWORD,
 ) callconv(.winapi) windows.HANDLE;
 
+/// https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createfilemappingw
+/// Fails with NULL, not INVALID_HANDLE_VALUE. With `SEC_IMAGE_NO_EXECUTE` it
+/// asks Windows whether a file is a program image, without running it or
+/// any image-load callback; the file's handle needs `FILE_READ_DATA`
+/// (EDITOR-LAUNCH-16BIT in launch-and-paths.md).
+pub extern "kernel32" fn CreateFileMappingW(
+    hFile: windows.HANDLE,
+    lpFileMappingAttributes: ?*anyopaque,
+    flProtect: windows.DWORD,
+    dwMaximumSizeHigh: windows.DWORD,
+    dwMaximumSizeLow: windows.DWORD,
+    lpName: ?windows.LPCWSTR,
+) callconv(.winapi) ?windows.HANDLE;
+pub const PAGE_READONLY: windows.DWORD = 0x02;
+pub const SEC_IMAGE_NO_EXECUTE: windows.DWORD = 0x11000000;
+
 /// https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile
 /// The quit byte the IO thread writes to its reader's pipe (conpty-io-boundary
 /// 4.3: never the C runtime's write on a HANDLE).

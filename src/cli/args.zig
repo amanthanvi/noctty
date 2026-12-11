@@ -401,7 +401,7 @@ fn editorCommandProblem(err: anyerror) [:0]const u8 {
         error.EditorProgramNotExe => "the program must be a Windows program (.exe), not a .cmd, .bat or .ps1 " ++
             "script (for VS Code, name Code.exe, not code)" ++ lost_quotes,
         error.EditorProgramRefused => "the program would run the file it is given (a shell, a script host, an " ++
-            "interpreter or a package manager's shim); name an editor",
+            "interpreter or a Scoop shim); name an editor",
         error.EditorProgramMissing => "the program was not found on a local drive as written" ++ lost_quotes,
         error.EditorPlaceholders => "the arguments need {path}; only {path}, {line} and {col} are filled in, " ++
             "and only in the arguments" ++ lost_quotes,

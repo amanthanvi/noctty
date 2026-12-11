@@ -1644,12 +1644,13 @@ link: RepeatableLink = .{},
 ///
 /// The value is checked when the config loads, and a refused one is a config
 /// problem: a program that is not a full path to an existing Windows
-/// program (an `.exe` for x86, x64 or ARM64, not a DLL or a DOS program), a
-/// script (`.cmd`, `.bat`, `.ps1`), a package manager's shim, or a program
-/// that runs what it is given (cmd, PowerShell, pwsh, WSL, bash, zsh, fish,
-/// Nushell, Elvish, Windows Script Host, mshta, rundll32, Python, Perl, Ruby,
-/// PHP, Lua, Tcl, Node, Bun, Java and the like), and arguments without
-/// `{path}` or with another `{name}`.
+/// program this PC runs (an `.exe` whose headers are an x86, x64 or ARM64
+/// program's, not a DLL's or a DOS program's, that Windows maps as a program
+/// image without running it), a script (`.cmd`, `.bat`, `.ps1`), a Scoop
+/// shim, or a program that runs what it is given (cmd, PowerShell, pwsh,
+/// WSL, bash, zsh, fish, Nushell, Elvish, Windows Script Host, mshta,
+/// rundll32, Python, Perl, Ruby, PHP, Lua, Tcl, Node, Bun, Deno, Java and the
+/// like), and arguments without `{path}` or with another `{name}`.
 ///
 /// The editor opens only an existing file on a local drive that a Ctrl+click
 /// would open anyway, never a program or script. A link to a folder, a URL or

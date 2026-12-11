@@ -422,7 +422,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `src/config/windows_shell.zig`), `CreateProcessW` name resolution and
   what it does with a file that is no program (`editor_launch.start` in
   `src/os/editor_launch.zig`, and the check that keeps one from it,
-  `checkProgram` and `isProgramImage` in `src/config/editor_command.zig`), Git
+  `checkProgram`, `isProgramImage` and `machineRuns` in
+  `src/config/editor_command.zig`, `windows_ext.CreateFileMappingW` with
+  `SEC_IMAGE_NO_EXECUTE`), Git
   Bash discovery, WSL (`wsl_env.zig`, the terminfo probe and its cache,
   `TERM`), the terminfo
   install (`win32_terminfo.zig`), `noctty +list-profiles`

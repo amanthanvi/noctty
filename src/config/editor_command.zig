@@ -22,7 +22,8 @@ pub const Error = error{
     /// The program is not a full path on a local drive: PATH is never searched.
     EditorProgramNotAbsolute,
     /// The program, or the name its folder stores, is no `.exe`, or the
-    /// file is no Windows program (`isProgramImage`).
+    /// file is no Windows program this PC runs (`isProgramImage`, then
+    /// Windows' own image check, then `machineRuns`).
     EditorProgramNotExe,
     /// The program runs what it is given (`runs_its_argument`), or is a
     /// Scoop shim, which starts another program, maybe through a shell.
@@ -143,10 +144,10 @@ pub const EditorCommand = struct {
 /// file. The refusals of scripts and shims (`checkProgram`) cover the rest
 /// of the shells and launchers on `PATH`.
 const runs_its_argument = [_][]const u8{
-    "wsl",      "sh",      "conhost",  "wt",    "wscript", "cscript", "mshta",  "rundll32",
-    "regsvr32", "msiexec", "explorer", "sudo",  "runas",   "noctty",  "python", "pythonw",
-    "py",       "pyw",     "node",     "bun",   "perl",    "ruby",    "php",    "lua",
-    "tclsh",    "wish",    "java",     "javaw",
+    "wsl",      "sh",      "conhost",  "wt",   "wscript", "cscript", "mshta",  "rundll32",
+    "regsvr32", "msiexec", "explorer", "sudo", "runas",   "noctty",  "python", "pythonw",
+    "py",       "pyw",     "node",     "bun",  "deno",    "perl",    "ruby",   "php",
+    "lua",      "tclsh",   "wish",     "java", "javaw",
 };
 
 fn isExeName(name: []const u8) bool {
@@ -161,11 +162,12 @@ fn runsItsArgument(exe_name: []const u8) bool {
 }
 
 /// Checks `path` as an editor noctty may start: a full path on a local
-/// drive to an existing Windows program that is no shell, no
+/// drive to an existing Windows program this PC runs that is no shell, no
 /// `runs_its_argument` program and no Scoop shim. The file is opened
 /// through `local_path.open`, which contacts no share and refuses a link
-/// that leaves the local drives. The config load checks it, and the App
-/// again before each start.
+/// that leaves the local drives, and Windows maps it as a program image
+/// without running it. The config load checks it, and the App again before
+/// each start.
 pub fn checkProgram(alloc: Allocator, path: []const u8) (Allocator.Error || Error)!void {
     if (!os_path.isDriveAbsolutePath(path) or std.mem.indexOfScalar(u8, path[2..], ':') != null)
         return error.EditorProgramNotAbsolute;
@@ -199,6 +201,14 @@ pub fn checkProgram(alloc: Allocator, path: []const u8) (Allocator.Error || Erro
     var header: [image_header_len]u8 = undefined;
     const count = found.file.readPositionalAll(global.io(), &header, 0) catch return error.EditorProgramMissing;
     if (!isProgramImage(header[0..count])) return error.EditorProgramNotExe;
+    // Windows' own answer, without running it: an image section refuses a
+    // file whose headers pass but whose image does not (headers alone, a
+    // truncated program). It needs the FILE_READ_DATA `.data` gives.
+    const section = windows_ext.CreateFileMappingW(found.file.handle, null, windows_ext.PAGE_READONLY | windows_ext.SEC_IMAGE_NO_EXECUTE, 0, 0, null) orelse
+        return error.EditorProgramNotExe;
+    windows_ext.CloseHandle(section);
+    // An image section takes any of the three machines on any PC.
+    if (!machineRuns(nativeMachine(), imageMachine(header[0..count]))) return error.EditorProgramNotExe;
     // A Scoop shim reads `<name>.shim` beside it and starts what it names,
     // a `.cmd` or `.ps1` among them.
     const shim = try std.fmt.allocPrint(alloc, "{s}.shim", .{found.path[0 .. found.path.len - ".exe".len]});
@@ -238,6 +248,51 @@ fn isProgramImage(header: []const u8) bool {
 const image_file_executable_image: u16 = 0x0002;
 const image_file_dll: u16 = 0x2000;
 
+/// The machine of a header `isProgramImage` accepted.
+fn imageMachine(header: []const u8) u16 {
+    const pe = std.mem.readInt(u32, header[0x3c..0x40], .little);
+    return std.mem.readInt(u16, header[pe + 4 ..][0..2], .little);
+}
+
+/// This PC's machine, from `IsWow64Process2`, else the one noctty was built
+/// for, as `gl_startup.nativeMachineOrBuild` falls back.
+fn nativeMachine() u16 {
+    const arch = windows_ext.detectProcessArchitecture() orelse return windows_ext.build_machine;
+    if (arch.native_machine == windows_ext.IMAGE_FILE_MACHINE_UNKNOWN) return windows_ext.build_machine;
+    return arch.native_machine;
+}
+
+/// Whether a PC whose machine is `native` runs a program built for `image`:
+/// x64 Windows runs x64 and x86 programs, Windows on ARM runs ARM64, x64 and
+/// x86 ones, and x86 Windows runs x86 ones.
+fn machineRuns(native: u16, image: u16) bool {
+    const x86 = windows_ext.IMAGE_FILE_MACHINE_I386;
+    const x64 = windows_ext.IMAGE_FILE_MACHINE_AMD64;
+    const arm64 = windows_ext.IMAGE_FILE_MACHINE_ARM64;
+    return switch (native) {
+        x64 => image == x64 or image == x86,
+        arm64 => image == arm64 or image == x64 or image == x86,
+        x86 => image == x86,
+        else => image == native,
+    };
+}
+
+test "editor command: a program runs on its own machine, and x86 and x64 ones on Windows on ARM" {
+    const x86 = windows_ext.IMAGE_FILE_MACHINE_I386;
+    const x64 = windows_ext.IMAGE_FILE_MACHINE_AMD64;
+    const arm64 = windows_ext.IMAGE_FILE_MACHINE_ARM64;
+    for ([_]struct { u16, u16, bool }{
+        .{ x64, x64, true },     .{ x64, x86, true },   .{ x64, arm64, false },
+        .{ arm64, arm64, true }, .{ arm64, x64, true }, .{ arm64, x86, true },
+        .{ x86, x86, true },     .{ x86, x64, false },  .{ x86, arm64, false },
+    }) |case| {
+        std.testing.expectEqual(case[2], machineRuns(case[0], case[1])) catch |err| {
+            std.debug.print("native 0x{x:0>4} image 0x{x:0>4}\n", .{ case[0], case[1] });
+            return err;
+        };
+    }
+}
+
 /// The link opener's `isSafeLinkText` set: no control, bidi or invisible
 /// character, and valid UTF-8.
 fn isPlainText(text: []const u8) bool {
@@ -273,13 +328,15 @@ const Placeholders = struct {
     }
 };
 
-/// For tests: a stand-in editor `name` in `dir`, whose headers pass
-/// `isProgramImage` and nothing else. No test may start it: CreateProcessW
-/// can show a modal box for it (EDITOR-LAUNCH-16BIT). Its full path, owned by
-/// `alloc`.
+/// For tests: a stand-in editor `name` in `dir`, a copy of the system
+/// folder's `where.exe`, so it passes `checkProgram` on any PC. No test may
+/// start it (EDITOR-LAUNCH-16BIT). Its full path, owned by `alloc`.
 pub fn testProgram(alloc: Allocator, dir: std.Io.Dir, name: []const u8) ![:0]u8 {
-    const image = testImage(windows_ext.IMAGE_FILE_MACHINE_AMD64, image_file_executable_image, 0x20b);
-    try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = &image });
+    const system = try std.unicode.wtf16LeToWtf8Alloc(alloc, std.os.windows.getSystemDirectoryWtf16Le());
+    defer alloc.free(system);
+    const source = try std.fs.path.join(alloc, &.{ system, "where.exe" });
+    defer alloc.free(source);
+    try std.Io.Dir.cwd().copyFile(source, dir, name, std.testing.io, .{});
     return dir.realPathFileAlloc(std.testing.io, name, alloc);
 }
 
@@ -392,6 +449,9 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
     // Not a Windows program, whatever its name says.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "script.exe", .data = "@echo off\r\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dos.exe", .data = "MZ stand-in editor" });
+    // Headers `isProgramImage` takes, with no image behind them.
+    const headers_only = testImage(windows_ext.IMAGE_FILE_MACHINE_AMD64, image_file_executable_image, 0x20b);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "headers.exe", .data = &headers_only });
     try tmp.dir.createDirPath(std.testing.io, "folder.exe");
     _ = try testProgram(alloc, tmp.dir, "run.cmd");
     _ = try testProgram(alloc, tmp.dir, "shimmed.exe");
@@ -422,6 +482,7 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
         .{ "C:\\Ruby33-x64\\bin\\ruby.exe {path}", error.EditorProgramRefused },
         .{ "\"C:\\Program Files\\Java\\jdk-21\\bin\\javaw.exe\" {path}", error.EditorProgramRefused },
         .{ "C:\\tools\\bun.exe {path}", error.EditorProgramRefused },
+        .{ "C:\\Users\\me\\.deno\\bin\\deno.exe run {path}", error.EditorProgramRefused },
         .{ "\"{dir}\\PwSh.EXE\" {path}", error.EditorProgramRefused },
         .{ "\"{dir}\\shimmed.exe\" {path}", error.EditorProgramRefused },
         // Scripts, and files that are no Windows program.
@@ -430,6 +491,7 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
         .{ "C:\\x\\.exe {path}", error.EditorProgramNotExe },
         .{ "\"{dir}\\script.exe\" {path}", error.EditorProgramNotExe },
         .{ "\"{dir}\\dos.exe\" {path}", error.EditorProgramNotExe },
+        .{ "\"{dir}\\headers.exe\" {path}", error.EditorProgramNotExe },
         // Nothing there, a folder, a name Windows would read as another.
         .{ "\"{dir}\\missing.exe\" {path}", error.EditorProgramMissing },
         .{ "\"{dir}\\folder.exe\" {path}", error.EditorProgramMissing },
@@ -455,6 +517,22 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
             continue;
         };
         try std.testing.expectEqualStrings("kept", editor.text);
+    }
+
+    // A program for a machine this PC does not run: the stand-in with its
+    // machine set to ARM64, on a PC that is not ARM64. Windows maps it all
+    // the same.
+    if (nativeMachine() != windows_ext.IMAGE_FILE_MACHINE_ARM64) {
+        const foreign = try testProgram(alloc, tmp.dir, "foreign.exe");
+        const image = try tmp.dir.readFileAlloc(std.testing.io, "foreign.exe", alloc, .limited(1 << 20));
+        const pe = std.mem.readInt(u32, image[0x3c..0x40], .little);
+        std.mem.writeInt(u16, image[pe + 4 ..][0..2], windows_ext.IMAGE_FILE_MACHINE_ARM64, .little);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "foreign.exe", .data = image });
+        var editor: EditorCommand = .{ .text = "kept", .argv = &.{} };
+        std.testing.expectError(error.EditorProgramNotExe, editor.parseCLI(alloc, try std.fmt.allocPrint(alloc, "\"{s}\" {{path}}", .{foreign}))) catch {
+            std.debug.print("editor-command = (a program for ARM64 on this PC)\n", .{});
+            failed = true;
+        };
     }
     if (failed) return error.TestUnexpectedResult;
 
