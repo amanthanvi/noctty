@@ -27226,6 +27226,159 @@ test "win32 program status toast says which tab it is from in its attribution li
     try w.recorder.expect(.attribution, "Tab 2 of window 1: cargo build");
 }
 
+test "win32 taskbar attention follows program status from tabs that are not in front" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var w: ToastTestWindow = .{};
+    try w.init(false);
+    defer w.deinit();
+    const inserted = try toastTestSplit(&w);
+    defer {
+        var cleanup = inserted;
+        cleanup.deinit();
+    }
+    defer w.q.program_status.deinit(std.testing.allocator);
+    w.front.core().config.progress_style = true;
+    w.p.core().config.progress_style = true;
+    w.q.core().config.progress_style = true;
+    // `front` is the window's active tab; `p` and `q` are split panes of
+    // the tab behind it.
+    w.host.active_tab = 0;
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+
+    const alloc = std.testing.allocator;
+    var parser: terminal.osc.Parser = .init(alloc);
+    defer parser.deinit();
+    const Send = struct {
+        fn report(app: *App, surface: *Surface, p: *terminal.osc.Parser, body: []const u8) !void {
+            p.reset();
+            p.nextSlice(body);
+            try std.testing.expect(try app.performAction(
+                .{ .surface = surface.core() },
+                .program_status,
+                .{ .report = p.end('\x1b').?.program_status.report },
+            ));
+        }
+    };
+
+    // A pane in a background tab blocks: the button changes though nothing
+    // in the front tab did.
+    try Send.report(&w.app, &w.q, &parser, "7501;state=blocked:kind=permission");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+
+    // Another background pane fails: blocked still outranks it, as it does
+    // on the badge and for "go to the tab needing attention".
+    try Send.report(&w.app, &w.p, &parser, "7501;state=error");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+
+    // The blocked one is answered: it reports working, which is not
+    // attention, and the failure still is.
+    try Send.report(&w.app, &w.q, &parser, "7501;state=working");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+
+    // Its program ends: nothing is left of it, and the failure stays until
+    // it is seen.
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.q.core() }, .program_status, .program_ended));
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+
+    // The user looks at that tab: the failure is acknowledged, the badge
+    // goes, and so does the taskbar color.
+    const hwnd = try createTestHostWindow();
+    defer _ = sys.DestroyWindow(hwnd);
+    w.host.hwnd = hwnd;
+    defer w.host.hwnd = null;
+    w.host.active_tab = 1;
+    w.app.acknowledgeTabWithForeground(&w.host, 1, hwnd);
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+
+    // A failure in the tab behind, again, then a reset clears it.
+    w.host.active_tab = 0;
+    try Send.report(&w.app, &w.p, &parser, "7501;state=error");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.p.core() }, .program_status, .reset));
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+
+    // `progress-style = false` keeps a pane's status off the taskbar.
+    w.p.core().config.progress_style = false;
+    try Send.report(&w.app, &w.p, &parser, "7501;state=error");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+}
+
+test "win32 taskbar attention drops when the tab or pane showing it closes, and returns with undo" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var parser: terminal.osc.Parser = .init(alloc);
+    defer parser.deinit();
+
+    // Closing the tab into undo history, then undoing it.
+    {
+        var w: ToastTestWindow = .{};
+        try w.init(false);
+        defer w.deinit();
+        w.front.core().config.progress_style = true;
+        w.p.core().config.progress_style = true;
+        w.host.active_tab = 0;
+        parser.nextSlice("7501;state=blocked");
+        try std.testing.expect(try w.app.performAction(
+            .{ .surface = w.p.core() },
+            .program_status,
+            .{ .report = parser.end('\x1b').?.program_status.report },
+        ));
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+
+        var entry = w.host.detachTabForUndo(1).?;
+        defer entry.dispose(&w.host, .host_destroy) catch {}; // Best-effort test teardown.
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+
+        try std.testing.expect(try w.host.restoreClosedTabEntry(&entry.payload.close_tab));
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+    }
+
+    // Closing the pane for good: the whole tab, then one pane of a split.
+    {
+        var w: ToastTestWindow = .{};
+        try w.init(false);
+        defer w.deinit();
+        w.front.core().config.progress_style = true;
+        w.p.core().config.progress_style = true;
+        w.host.active_tab = 0;
+        parser.reset();
+        parser.nextSlice("7501;state=error");
+        try std.testing.expect(try w.app.performAction(
+            .{ .surface = w.p.core() },
+            .program_status,
+            .{ .report = parser.end('\x1b').?.program_status.report },
+        ));
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+        w.app.windowDestroyed(&w.p);
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+    }
+    {
+        var w: ToastTestWindow = .{};
+        try w.init(false);
+        defer w.deinit();
+        const inserted = try toastTestSplit(&w);
+        defer {
+            var cleanup = inserted;
+            cleanup.deinit();
+        }
+        w.front.core().config.progress_style = true;
+        w.p.core().config.progress_style = true;
+        w.q.core().config.progress_style = true;
+        defer w.q.program_status.deinit(alloc);
+        w.host.active_tab = 0;
+        parser.reset();
+        parser.nextSlice("7501;state=error");
+        try std.testing.expect(try w.app.performAction(
+            .{ .surface = w.q.core() },
+            .program_status,
+            .{ .report = parser.end('\x1b').?.program_status.report },
+        ));
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+        w.app.windowDestroyed(&w.q);
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+    }
+}
+
 /// Put `q` beside `p` in the second tab, the tab's focused pane staying
 /// `p`. The returned tree is freed by the caller.
 pub fn toastTestSplit(w: *ToastTestWindow) !SplitTreeSurface {

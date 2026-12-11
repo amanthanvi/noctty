@@ -647,6 +647,11 @@ pub const Host = struct {
     hidden_by_toggle: bool = false,
     tabs: std.ArrayListUnmanaged(Tab) = .empty,
     active_tab: usize = 0,
+    /// What the taskbar button last showed of the programs in every tab
+    /// (`taskbarAttention`), so `syncTaskbarAttention` updates it when news
+    /// comes from a tab that is not in front. Owned by
+    /// `App.syncTaskbarProgressForHost`.
+    taskbar_attention: win32_program_status.TaskbarAttention = .none,
     /// Retry failed label syncs even after layout has committed button placements.
     tab_buttons_dirty: bool = false,
     next_tab_id: u32 = 1,
@@ -1552,6 +1557,9 @@ pub const Host = struct {
         self.active_tab = activeTabAfterRemoval(self.active_tab, index, self.tabs.items.len);
         window_state.refreshBackgroundOpacity(self);
         self.notifyActiveTabUiaSelectionChanged(previous_tab_id);
+        // A closed tab's programs no longer color the taskbar button, though
+        // its panes stay alive in undo history.
+        self.syncTaskbarAttention();
 
         return .{
             .kind = .close_tab,
@@ -5556,6 +5564,7 @@ pub const Host = struct {
     /// what `ItemStatus` says changes other than by progress: a new state,
     /// a new request or result, or another record taking the lead.
     pub fn refreshTabStatus(self: *Host, index: usize) void {
+        defer self.syncTaskbarAttention();
         if (index >= self.tabs.items.len) return;
         const tab = &self.tabs.items[index];
         const previous = tab.status_indicator;
@@ -5588,6 +5597,29 @@ pub const Host = struct {
         }
     }
 
+    /// What the programs in every tab and pane of this window ask of the
+    /// taskbar button (see `win32_program_status.TaskbarAttention`).
+    pub fn taskbarAttention(self: *const Host) win32_program_status.TaskbarAttention {
+        var attention: win32_program_status.TaskbarAttention = .none;
+        for (self.tabs.items) |*tab| {
+            var it = tab.tree.iterator();
+            while (it.next()) |entry| {
+                const next = entry.view.taskbarAttention();
+                if (@backingInt(next) > @backingInt(attention)) attention = next;
+            }
+        }
+        return attention;
+    }
+
+    /// Update the taskbar button when the window's attention is not what it
+    /// last showed. Runs wherever tab status is recomputed and wherever a
+    /// tab leaves or joins the strip, so a background tab's news, its
+    /// acknowledgement and its closing all reach the button without a timer.
+    fn syncTaskbarAttention(self: *Host) void {
+        if (self.taskbarAttention() == self.taskbar_attention) return;
+        self.app.syncTaskbarProgressForHost(self.id);
+    }
+
     fn refreshAllTabStatus(self: *Host) void {
         for (0..self.tabs.items.len) |index| self.refreshTabStatus(index);
     }
@@ -5599,6 +5631,9 @@ pub const Host = struct {
     /// children of the Selection container, so the host's root is told its
     /// children changed.
     pub fn notifyTabListUiaChanged(self: *Host) void {
+        // The tab that left or joined may have been what colored the
+        // taskbar button.
+        self.syncTaskbarAttention();
         for (self.tabs.items) |tab| {
             if (tab.uia_provider) |provider| provider.syncCloseChild();
         }

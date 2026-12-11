@@ -444,6 +444,52 @@ pub fn taskbarReport(root: ?*const Record) ?progress_report.Report {
     };
 }
 
+/// What the programs in a window's tabs and panes ask of the taskbar
+/// button whichever tab is in front: one that failed, or one that is blocked
+/// on the user. The same surfaces, the same lifecycle (the headline record
+/// of each terminal, so an acknowledged or ended status is gone) and the
+/// same order as the tab badge and `nextNeedingUser`: blocked outranks
+/// failed (`Indicator.rank`). Done and working are not here: the taskbar
+/// never showed a done state, and a background bar would hide the front
+/// tab's own progress. The values are in rank order.
+pub const TaskbarAttention = enum {
+    none,
+    failed,
+    blocked,
+
+    /// This window's attention once a terminal showing `indicator` is
+    /// counted in.
+    pub fn note(self: TaskbarAttention, indicator: Indicator) TaskbarAttention {
+        const seen: TaskbarAttention = switch (indicator) {
+            .failed => .failed,
+            .blocked => .blocked,
+            .none, .working, .done => .none,
+        };
+        return @fromBackingInt(@intCast(@max(@backingInt(self), @backingInt(seen))));
+    }
+};
+
+/// What the taskbar button shows for a window: the front terminal's own
+/// `active` report (`taskbarReport` or OSC 9;4), turned to the paused state
+/// when any terminal in the window is blocked, or else to the error state
+/// when one failed. The state changes but the value stays: a bar the front
+/// terminal fills to 30% stays at 30% and turns yellow or red, as the
+/// taskbar draws a value in every state. With no value to keep (nothing
+/// shown, indeterminate, or no percentage) the bar is full, so the state is
+/// visible at all, as `taskbarReport` does for the root record.
+pub fn windowTaskbarReport(active: ?progress_report.Report, attention: TaskbarAttention) ?progress_report.Report {
+    const state: progress_report.State = switch (attention) {
+        .none => return active,
+        .blocked => .pause,
+        .failed => .@"error",
+    };
+    const kept: ?u8 = if (active) |value| switch (value.state) {
+        .set, .@"error", .pause => value.progress,
+        .remove, .indeterminate => null,
+    } else null;
+    return .{ .state = state, .progress = kept orelse 100 };
+}
+
 /// What a record says about itself, for a person: "needs permission",
 /// "failed".
 fn statePhrase(state: State, kind: ?Kind) []const u8 {
@@ -929,6 +975,89 @@ test "taskbar progress for the root record" {
     try testing.expect(taskbarReport(records.root()) == null);
     _ = try testApply(&records, "state=idle");
     try testing.expect(taskbarReport(records.root()) == null);
+}
+
+/// The attention of a window whose terminals hold `records`, as
+/// `Surface.taskbarAttention` counts each one.
+fn testAttention(windows_terminals: []const *const Records) TaskbarAttention {
+    var attention: TaskbarAttention = .none;
+    for (windows_terminals) |records| attention = attention.note(records.indicator());
+    return attention;
+}
+
+test "the taskbar shows a failed or blocked terminal anywhere in the window" {
+    const R = progress_report.Report;
+    const front_30: R = .{ .state = .set, .progress = 30 };
+    const front_indeterminate: R = .{ .state = .indeterminate };
+
+    const Row = struct {
+        active: ?R,
+        attention: TaskbarAttention,
+        want: ?R,
+    };
+    const rows = [_]Row{
+        // Active only: exactly what the front terminal shows.
+        .{ .active = null, .attention = .none, .want = null },
+        .{ .active = front_30, .attention = .none, .want = front_30 },
+        .{ .active = front_indeterminate, .attention = .none, .want = front_indeterminate },
+        // A background failure or block turns the state, and a full bar
+        // shows it when the front terminal has nothing to fill.
+        .{ .active = null, .attention = .failed, .want = .{ .state = .@"error", .progress = 100 } },
+        .{ .active = null, .attention = .blocked, .want = .{ .state = .pause, .progress = 100 } },
+        .{ .active = front_indeterminate, .attention = .failed, .want = .{ .state = .@"error", .progress = 100 } },
+        // OSC 9;4 progress on the front terminal keeps its value.
+        .{ .active = front_30, .attention = .failed, .want = .{ .state = .@"error", .progress = 30 } },
+        .{ .active = front_30, .attention = .blocked, .want = .{ .state = .pause, .progress = 30 } },
+        .{ .active = .{ .state = .pause, .progress = 40 }, .attention = .failed, .want = .{ .state = .@"error", .progress = 40 } },
+        // Blocked outranks failed, so a block turns a front error yellow
+        // too, as the badge and "go to the tab needing attention" rank it.
+        .{ .active = .{ .state = .@"error", .progress = 55 }, .attention = .blocked, .want = .{ .state = .pause, .progress = 55 } },
+        .{ .active = .{ .state = .@"error", .progress = 55 }, .attention = .failed, .want = .{ .state = .@"error", .progress = 55 } },
+    };
+    for (rows, 0..) |row, i| {
+        errdefer std.debug.print("row {d}\n", .{i});
+        try testing.expectEqual(row.want, windowTaskbarReport(row.active, row.attention));
+    }
+}
+
+test "window attention ranks like the tab badge, and only from what it shows" {
+    var front: Records = .{};
+    defer front.deinit(testing.allocator);
+    var blocked: Records = .{};
+    defer blocked.deinit(testing.allocator);
+    var failed: Records = .{};
+    defer failed.deinit(testing.allocator);
+    _ = try testApply(&blocked, "state=blocked:kind=permission");
+    _ = try testApply(&failed, "state=error");
+
+    // Working and done are not attention.
+    _ = try testApply(&front, "state=working:progress=30");
+    try testing.expectEqual(TaskbarAttention.none, testAttention(&.{&front}));
+    _ = try testApply(&front, "state=done");
+    try testing.expectEqual(TaskbarAttention.none, testAttention(&.{&front}));
+
+    try testing.expectEqual(TaskbarAttention.blocked, testAttention(&.{ &front, &blocked }));
+    try testing.expectEqual(TaskbarAttention.failed, testAttention(&.{ &front, &failed }));
+    // Both: blocked wins, wherever it is, as `nextNeedingUser` ranks them.
+    try testing.expectEqual(TaskbarAttention.blocked, testAttention(&.{ &blocked, &front, &failed }));
+    try testing.expectEqual(TaskbarAttention.blocked, testAttention(&.{ &failed, &blocked }));
+    try testing.expect(Indicator.rank(.failed) < Indicator.rank(.{ .blocked = null }));
+
+    // Seen: the badge goes and the taskbar with it. A blocked program stays
+    // until it is answered, which is a new report or its end.
+    try testing.expect(failed.acknowledge());
+    try testing.expectEqual(TaskbarAttention.none, testAttention(&.{&failed}));
+    try testing.expectEqual(TaskbarAttention.blocked, testAttention(&.{ &failed, &blocked }));
+    _ = blocked.programEnded(testing.allocator);
+    try testing.expectEqual(TaskbarAttention.none, testAttention(&.{ &failed, &blocked }));
+
+    // A child's failure counts, as it does for the badge, even though the
+    // root record is what the front terminal's own bar follows.
+    var child: Records = .{};
+    defer child.deinit(testing.allocator);
+    _ = try testApply(&child, "state=error:id=step");
+    try testing.expect(taskbarReport(child.root()) == null);
+    try testing.expectEqual(TaskbarAttention.failed, testAttention(&.{&child}));
 }
 
 test "sanitized text drops bidi controls and invisible characters" {

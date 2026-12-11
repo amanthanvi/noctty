@@ -5097,6 +5097,16 @@ pub const Surface = struct {
         return win32_program_status.taskbarReport(self.program_status.root());
     }
 
+    /// What this surface adds to its window's taskbar button whichever tab
+    /// is in front: the same headline its tab's badge shows
+    /// (`tabStatusHeadline`), so a status the badge no longer shows, seen or
+    /// ended, no longer colors the button. `progress-style = false` keeps it
+    /// off the taskbar as it does the surface's own bar.
+    pub fn taskbarAttention(self: *const Surface) win32_program_status.TaskbarAttention {
+        if (!self.core_surface.config.progress_style) return .none;
+        return win32_program_status.TaskbarAttention.none.note(.of(self.program_status.headline()));
+    }
+
     pub fn applyCursor(self: *Surface) bool {
         if (!self.mouse_visible) {
             _ = sys.SetCursor(null);

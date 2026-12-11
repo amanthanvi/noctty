@@ -185,7 +185,7 @@ Win32-validated VT protocol coverage is tracked in
   terminal progress reports when `progress-style` is enabled.
 - Program status ([OSC 7501](windows.md#program-status-osc-7501)): a program
   reports idle, working, done, blocked or failed, and tabs show a badge, the
-  taskbar shows progress, and `goto_attention` (no default key) jumps to the
+  taskbar button shows progress and any tab's blocked or failed status, and `goto_attention` (no default key) jumps to the
   most urgent other tab.
 - Session restore via `window-save-state`: windows, tabs, splits, profiles,
   working directories, and explicit titles come back; child processes do

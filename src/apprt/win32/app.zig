@@ -7554,15 +7554,21 @@ pub const App = struct {
     }
 
     pub fn syncTaskbarProgressForHost(self: *App, host_id: u32) void {
-        const taskbar = if (self.taskbar_progress) |*value| value else return;
         const host = self.registry.findHostById(host_id) orelse return;
+        // What the window's other tabs ask of the button, whichever tab is
+        // in front. Recorded even without a taskbar to tell, so the check
+        // that follows a status change compares with what a sync last saw.
+        const attention = host.taskbarAttention();
+        host.taskbar_attention = attention;
+        const taskbar = if (self.taskbar_progress) |*value| value else return;
         const hwnd = host.hwnd orelse return;
-        const report = if (self.registry.activeSurfaceForHost(host_id)) |surface|
+        const active = if (self.registry.activeSurfaceForHost(host_id)) |surface|
             surface.effectiveTaskbarProgress()
         else
             null;
+        const report = win32_program_status.windowTaskbarReport(active, attention);
         const state_name = if (report) |value| @tagName(value.state) else "remove";
-        std.log.debug("taskbar progress sync host_id={d} state={s}", .{ host_id, state_name });
+        std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host_id, state_name, @tagName(attention) });
         taskbar.apply(hwnd, report) catch |err| {
             std.log.warn("taskbar progress sync failed host_id={d} err={}; disabling native taskbar progress", .{ host_id, err });
             taskbar.deinit();
