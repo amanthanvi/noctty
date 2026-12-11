@@ -84,10 +84,10 @@ pub const Facts = struct {
         /// The size of the payload the preview pane shows
         /// (`confirm_text.Preview.caption`); empty when there is none.
         caption: []const u8 = "",
-        /// A program asked (`confirm_text.Prompt.program_request`): its
-        /// body line keeps naming the requester and the size, banner or
-        /// not (`confirmBody`).
-        program_request: bool = false,
+        /// A program asked, or a user's paste says why it is risky
+        /// (`confirm_text.Prompt.keeps_body`): its body line keeps the body
+        /// and the size, banner or not (`confirmBody`).
+        keeps_body: bool = false,
     };
 };
 
@@ -389,19 +389,20 @@ fn feedbackLine(arena: Allocator, facts: Facts, hint: []const u8) Allocator.Erro
 
 /// The confirm prompt's body line: a banner raised while the prompt is
 /// open, else the payload's body and the size of what the preview pane
-/// shows, which may be only its head. A program's prompt keeps its body and
-/// size whatever banner is up: a banner can carry text a program chose (a
-/// notification from any pane in the window), and it must not stand in for
-/// the line that names who asks and for how much. Such a banner waits for
-/// the prompt to close (`hideOverlay` keeps it). `Host.overlayFacts` never
-/// reaches that branch now: it passes no banner while a program's prompt
-/// is open or a message is kept (`Host.overlayBannerText`). The branch
-/// stays as a second guard for any other `Facts` a program's prompt is
-/// composed from.
+/// shows, which may be only its head. A prompt that keeps its body
+/// (`Facts.Confirm.keeps_body`: a program's, or a user's paste) keeps it and
+/// the size whatever banner is up: a banner can carry text a program chose
+/// (a notification from any pane in the window), and it must not stand in
+/// for the line that names who asks, or why a paste is risky, and for how
+/// much. Such a banner waits for the prompt to close (`hideOverlay` keeps
+/// it). `Host.overlayFacts` never reaches that branch now: it passes no
+/// banner while such a prompt is open or a message is kept
+/// (`Host.overlayBannerText`). The branch stays as a second guard for any
+/// other `Facts` such a prompt is composed from.
 fn confirmBody(arena: Allocator, facts: Facts) Allocator.Error![]const u8 {
-    const program_request = if (facts.confirm) |confirm| confirm.program_request else false;
+    const keeps_body = if (facts.confirm) |confirm| confirm.keeps_body else false;
     if (facts.banner) |banner| {
-        if (!program_request) return try bannerLine(arena, facts.banner_kind, banner);
+        if (!keeps_body) return try bannerLine(arena, facts.banner_kind, banner);
     }
     const confirm = facts.confirm orelse return "";
     if (confirm.caption.len == 0) return confirm.body;
@@ -792,9 +793,19 @@ test "win32 a program's confirm keeps its requester line and size under a banner
         .accept = "Allow",
         .cancel = "Cancel",
         .caption = "6 bytes",
-        .program_request = true,
+        .keeps_body = true,
     };
     const expected = "Tab 2 \"build\" asked to read your clipboard.  (6 bytes)";
+    // A user's paste prompt keeps its body the same way: the reason it
+    // gives is why the paste is risky.
+    const paste: Facts.Confirm = .{
+        .title = "Allow clipboard paste?",
+        .body = "It contains a hidden bidirectional-text control character.",
+        .accept = "Allow",
+        .cancel = "Cancel",
+        .caption = "24 bytes",
+        .keeps_body = true,
+    };
     const cases = [_]struct { kind: BannerKind, text: ?[]const u8 }{
         .{ .kind = .none, .text = null },
         .{ .kind = .none, .text = "Tab 1 \"x\" asked to read 0 bytes. Allow is safe." },
@@ -806,12 +817,20 @@ test "win32 a program's confirm keeps its requester line and size under a banner
         try std.testing.expectEqualStrings(expected, text.hint);
         try std.testing.expectEqualStrings(text.hint, text.feedback);
         try std.testing.expectEqualStrings(program.title, text.label.?);
+        const reason = try compose(a, .{ .mode = .confirm, .banner_kind = case.kind, .banner = case.text, .confirm = paste });
+        try std.testing.expectEqualStrings("It contains a hidden bidirectional-text control character.  (24 bytes)", reason.hint);
+        try std.testing.expectEqualStrings(reason.hint, reason.feedback);
     }
 
-    // The user's own prompt still shows a banner in its line.
-    var user = program;
-    user.program_request = false;
-    const shown = try compose(a, .{ .mode = .confirm, .banner_kind = .info, .banner = "Heads up", .confirm = user });
+    // Any other prompt of the user's, a close prompt, still shows a banner
+    // in its line.
+    const close: Facts.Confirm = .{
+        .title = "Close this window?",
+        .body = "A process is still running in this window. Closing the window will terminate it.",
+        .accept = "Close",
+        .cancel = "Cancel",
+    };
+    const shown = try compose(a, .{ .mode = .confirm, .banner_kind = .info, .banner = "Heads up", .confirm = close });
     try std.testing.expectEqualStrings("Info: Heads up", shown.hint);
 }
 

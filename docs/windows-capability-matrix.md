@@ -559,7 +559,7 @@ pane's right edge. `never` removes only the visual widget.
 
 `clipboard-paste-protection` controls confirmation for unsafe clipboard
 pastes and the stricter dropped-payload classifier. The prompt's body line
-says why it asks (more than one line, a hidden control character, shell
+says why it asks (a line break, a hidden control character, shell
 characters, a web address inside other text, a hidden bidirectional-text
 control, and so on); it never quotes the paste. A clipboard text paste also
 asks, even when bracketed paste is on and `clipboard-paste-bracketed-safe`
@@ -567,7 +567,7 @@ trusts it, when it holds characters that make it read differently from what
 runs: C1 controls (`U+0080`-`U+009F`), bidirectional embedding, override and
 isolate controls (`U+202A`-`U+202E`, `U+2066`-`U+2069`; "Trojan Source"), the
 line and paragraph separators `U+2028` and `U+2029`, and Unicode tag
-characters outside an emoji subdivision flag. Bracketed paste keeps the shell
+characters outside the England, Scotland and Wales flag emoji. Bracketed paste keeps the shell
 from running a line early, not the reader from misreading it. Characters that
 ordinary text carries are left alone: ZWJ (emoji), ZWNJ (Persian), the
 directional marks `U+200E`, `U+200F` and `U+061C`, the soft hyphen, and
@@ -575,7 +575,9 @@ zero-width spaces. With `clipboard-paste-protection = false` none of this
 asks. All of this covers the pastes noctty makes (`paste_from_clipboard`,
 the context menu, right-click and middle-click paste, copied files, drops,
 quick select); Ctrl+V is unbound and reaches the program, so a paste
-PSReadLine makes on Ctrl+V is never checked. The confirmation shows the
+PSReadLine makes on Ctrl+V is never checked, and a program with Kitty paste
+events on (mode 5522) gets a paste event and reads the text itself, which is
+not checked either. The confirmation shows the
 payload it is about in a read-only monospace pane, capped at 64 KiB of display
 (the full payload is still what Accept delivers). Three things are replaced with
 U+FFFD: invalid UTF-8 and NUL, neither of which survives the trip to a Win32

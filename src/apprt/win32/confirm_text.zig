@@ -33,6 +33,13 @@ pub const Prompt = struct {
     /// A link prompt (`Words.link`) sets it too, but the user's click
     /// raises it, so it replaces an open prompt.
     program_request: bool = false,
+    /// A banner raised while the prompt is open does not take its body line:
+    /// it waits for the banner bar (`Host.banner_kept_from_prompt`). A
+    /// program's prompt always keeps its body; a user's paste prompt keeps
+    /// it too, because its body is why the paste is risky, and a banner's
+    /// text can come from a program. Only the banner; arming and focus
+    /// follow `program_request`.
+    keeps_body: bool = false,
 };
 
 /// What a close that ends several terminals at once is closing. One pane
@@ -144,6 +151,7 @@ pub const Words = struct {
                 .body = if (paste.reason) |reason| (if (reason.len > 0) reason else plain_paste_body) else plain_paste_body,
                 .accept_label = "Allow",
                 .contents = paste.contents,
+                .keeps_body = true,
             },
             .program => |program| .{
                 .title = switch (program.request) {
@@ -716,6 +724,8 @@ test "a user's paste prompt says why it asks, in the body, and never quotes the 
     // controls.
     try std.testing.expectEqualStrings(contents, prompt.contents.?);
     try std.testing.expect(!prompt.program_request);
+    // A banner raised behind it must not take that line.
+    try std.testing.expect(prompt.keeps_body);
 
     // Every gate's reason is the body as given; an empty one is no reason.
     for ([_][]const u8{

@@ -86,6 +86,9 @@ pub const ConfirmPayload = struct {
     /// delivers the Surface's pending clipboard op, never these bytes.
     preview: ?confirm_text.Preview = null,
     program_request: bool = false,
+    /// A banner raised behind it is kept, not shown in its line
+    /// (`confirm_text.Prompt.keeps_body`; every program prompt).
+    keeps_body: bool = false,
     /// `GetTickCount64` before which Allow does nothing; 0 for prompts
     /// the user's own action raised.
     armed_at_ms: u64 = 0,
@@ -924,6 +927,7 @@ pub const HostControls = struct {
             .cancel_label = cancel_owned,
             .preview = preview,
             .program_request = prompt.program_request,
+            .keeps_body = prompt.program_request or prompt.keeps_body,
             .armed_at_ms = if (prompt.program_request) sys.GetTickCount64() + program_confirm_arming_ms else 0,
             .on_accept = on_accept,
             .on_cancel = on_cancel,
@@ -1009,6 +1013,13 @@ pub const HostControls = struct {
         return payload.program_request;
     }
 
+    /// An open prompt keeps its body line from a banner
+    /// (`ConfirmPayload.keeps_body`): a program's, or a user's paste.
+    pub fn confirmKeepsBody(self: *const Host) bool {
+        const payload = self.confirm_payload orelse return false;
+        return payload.keeps_body;
+    }
+
     /// If an active confirm overlay was opened with `ud` as its
     /// userdata, hide + deinit it WITHOUT dispatching the cancel
     /// callback. Called from `Surface.destroy` so a close-while-
@@ -1062,7 +1073,7 @@ pub const HostControls = struct {
                 .accept = payload.accept_label,
                 .cancel = payload.cancel_label,
                 .caption = if (payload.preview) |preview| preview.caption else "",
-                .program_request = payload.program_request,
+                .keeps_body = payload.keeps_body,
             } else null,
         };
     }

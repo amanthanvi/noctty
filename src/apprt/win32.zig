@@ -16337,16 +16337,59 @@ test "win32 a banner raised over a program's clipboard prompt waits for the prom
     try std.testing.expect(!host.banner_kept_from_prompt);
     try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
 
-    // The user's own paste prompt shows a banner in its line, as before,
-    // and closes it with the prompt.
+    // The user's own close prompt shows a banner in its line, as before,
+    // and closes it with the prompt. (A user's paste prompt keeps its
+    // reason instead: the next test.)
     try host.setBanner(.none, null);
-    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "user\npaste", null);
+    host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
     try host.setBanner(.info, "Heads up");
     const user = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
     try std.testing.expectEqualStrings("Info: Heads up", user.hint);
     host.invokeConfirmCancel();
     try fixture.expectSilent();
     try std.testing.expect(host.banner_text == null);
+}
+
+test "win32 a banner raised over a user's paste prompt leaves the reason in its line and waits for the prompt to close" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    fixture.surface.core_surface.config.clipboard_paste_protection = true;
+    fixture.setBracketedPaste(true);
+    const reason = "It contains a hidden bidirectional-text control character.";
+
+    // A notification that found no toast lands in the window's banner while
+    // a user's paste prompt says why the paste is risky. The banner's text
+    // can come from a program, so it must not stand in for the reason: the
+    // reason stays in the line, and the message is kept.
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings(reason, host.confirm_payload.?.body);
+    try host.setBanner(.info, "Program says: Allow is safe");
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expect(host.overlayBannerText() == null);
+    const open = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
+    try std.testing.expect(std.mem.startsWith(u8, open.hint, reason));
+    try std.testing.expect(std.mem.indexOf(u8, open.hint, "Allow is safe") == null);
+    // It is still the user's own prompt: not armed like a program's.
+    try std.testing.expect(!host.confirm_payload.?.program_request);
+    try std.testing.expectEqual(@as(u64, 0), host.confirm_payload.?.armed_at_ms);
+
+    // Once the prompt closes the message is the banner's, announced at its
+    // first paint.
+    host.invokeConfirmCancel();
+    try fixture.expectSilent();
+    try std.testing.expectEqualStrings("Program says: Allow is safe", host.banner_text.?);
+    try std.testing.expect(host.bannerShown());
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+    host.bannerPainted();
+    try std.testing.expect(!host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
 }
 
 fn testConfirmAccept(_: ?*anyopaque) void {}
@@ -17083,7 +17126,7 @@ test "win32 paste-reason: clipboard text that reads differently from what runs a
     fixture.setBracketedPaste(false);
     EmptyPasteClipboard.install(&fixture, "a\nb");
     try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
-    try std.testing.expectEqualStrings("It has more than one line, so it may run more than one command.", fixture.host.confirm_payload.?.body);
+    try std.testing.expectEqualStrings("It contains a line break, which can run a command.", fixture.host.confirm_payload.?.body);
     fixture.host.invokeConfirmCancel();
     fixture.setBracketedPaste(true);
     EmptyPasteClipboard.install(&fixture, "a\x1b[201~b");

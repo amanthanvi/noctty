@@ -81,7 +81,7 @@ const mixed_verdict: Verdict = .{
 };
 const newline_verdict: Verdict = .{
     .severity = .contains_newline,
-    .reason = "It has more than one line, so it may run more than one command.",
+    .reason = "It contains a line break, which can run a command.",
 };
 
 // ---------------------------------------------------------------------------
@@ -156,8 +156,9 @@ pub const Deception = enum {
     /// U+2028 LINE SEPARATOR or U+2029 PARAGRAPH SEPARATOR: many apps draw
     /// a line break there, but no shell ends a command at one.
     line_separator,
-    /// U+E0000..U+E007F outside a subdivision flag (`subdivisionFlagEnd`):
-    /// invisible, and able to spell out hidden ASCII.
+    /// U+E0000..U+E007F outside the England, Scotland and Wales flags
+    /// (`subdivisionFlagEnd`): invisible, and able to spell out hidden
+    /// ASCII.
     tag_character,
 
     pub fn verdict(self: Deception) Verdict {
@@ -199,26 +200,23 @@ pub fn findDeception(text: []const u8) ?Deception {
 const waving_black_flag: u21 = 0x1F3F4;
 const cancel_tag: u21 = 0xE007F;
 
+/// The tags of the RGI subdivision flags, the only emoji tag sequences
+/// UTS #51 recommends: England, Scotland and Wales, each its code in tag
+/// letters, then CANCEL TAG.
+const rgi_flag_tags = [_][]const u8{
+    "\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", // gbeng
+    "\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}", // gbsct
+    "\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}", // gbwls
+};
+
 /// Where the subdivision flag whose tags start at `start`, right after its
-/// U+1F3F4 WAVING BLACK FLAG, ends: three to seven tag digits and lowercase
-/// tag letters (a `unicode_subdivision_id`, UTS #35), then CANCEL TAG
-/// (UTS #51's emoji tag sequence; England, Scotland and Wales are the RGI
-/// ones). Null when the tags there are not one. The cap leaves a flag no
-/// room to carry hidden text beyond a subdivision code.
+/// U+1F3F4 WAVING BLACK FLAG, ends, when they are one of the three RGI
+/// flags (`rgi_flag_tags`); null for any other tags. Any code shaped like
+/// a subdivision would let chained flags carry hidden text a few letters
+/// at a time.
 fn subdivisionFlagEnd(text: []const u8, start: usize) ?usize {
-    var count: usize = 0;
-    var i = start;
-    while (i < text.len) {
-        const decoded = decodeAt(text, i);
-        switch (decoded.cp) {
-            0xE0030...0xE0039, 0xE0061...0xE007A => {
-                count += 1;
-                if (count > 7) return null;
-            },
-            cancel_tag => return if (count >= 3) i + decoded.len else null,
-            else => return null,
-        }
-        i += decoded.len;
+    for (rgi_flag_tags) |tags| {
+        if (std.mem.startsWith(u8, text[start..], tags)) return start + tags.len;
     }
     return null;
 }
@@ -552,10 +550,14 @@ test "findDeception: hidden controls, bidi controls, separators and stray tags a
         // emoji that is not the black flag.
         .{ "ls\u{E0072}\u{E006D}", .tag_character },
         .{ "\u{1F600}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", .tag_character },
-        // A black flag whose tags are not a subdivision code: too short,
-        // too long, an uppercase or space tag, no CANCEL TAG, a variation
-        // selector in between, or a second run after the flag.
+        // A black flag whose tags are not one of the three RGI flags: too
+        // short, too long, an uppercase or space tag, no CANCEL TAG, a
+        // variation selector in between, or a second run after the flag.
         .{ "\u{1F3F4}\u{E0067}\u{E0062}\u{E007F}", .tag_character },
+        // Shaped like a subdivision code but not an RGI flag: chained, such
+        // flags would carry hidden text a few letters at a time.
+        .{ "\u{1F3F4}\u{E0061}\u{E0031}\u{E0062}\u{E007F}", .tag_character }, // a1b
+        .{ "\u{1F3F4}\u{E0075}\u{E0073}\u{E0063}\u{E0061}\u{E007F}", .tag_character }, // usca
         .{ "\u{1F3F4}\u{E0061}\u{E0062}\u{E0063}\u{E0064}\u{E0065}\u{E0066}\u{E0067}\u{E0068}\u{E007F}", .tag_character },
         .{ "\u{1F3F4}\u{E0047}\u{E0042}\u{E0045}\u{E004E}\u{E0047}\u{E007F}", .tag_character },
         .{ "\u{1F3F4}\u{E0067}\u{E0020}\u{E0062}\u{E007F}", .tag_character },
