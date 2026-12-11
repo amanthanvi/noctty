@@ -424,7 +424,7 @@ Each item names an area file and the paths and symbols its entries cover.
   `src/os/editor_launch.zig`, and the check that keeps one from it,
   `checkProgram`, `isProgramImage` and `machineRuns` in
   `src/config/editor_command.zig`, `windows_ext.CreateFileMappingW` with
-  `SEC_IMAGE_NO_EXECUTE`), Git
+  `SEC_IMAGE_NO_EXECUTE`, `windows_ext.machineTypeAttributes`), Git
   Bash discovery, WSL (`wsl_env.zig`, the terminfo probe and its cache,
   `TERM`), the terminfo
   install (`win32_terminfo.zig`), `noctty +list-profiles`

@@ -458,6 +458,41 @@ pub fn detectProcessArchitecture() ?ProcessArchitecture {
     return resolveProcessArchitecture(process_machine, native_machine, build_machine);
 }
 
+/// `MACHINE_ATTRIBUTES` from processthreadsapi.h, a C enum (32 bits):
+/// `UserEnabled` means this PC runs user-mode programs built for the machine.
+pub const MACHINE_ATTRIBUTES_UserEnabled: u32 = 0x00000001;
+pub const MACHINE_ATTRIBUTES_KernelEnabled: u32 = 0x00000002;
+pub const MACHINE_ATTRIBUTES_Wow64Container: u32 = 0x00000004;
+
+const GetMachineTypeAttributesFn = *const fn (
+    Machine: u16,
+    MachineTypeAttributes: *u32,
+) callconv(.winapi) os_windows.HRESULT;
+
+/// The `MACHINE_ATTRIBUTES` Windows reports for programs built for
+/// `machine`, or null when it cannot say. `GetMachineTypeAttributes` is
+/// Windows 11's (build 22000) and absent from Windows 10, so it is resolved
+/// through `GetProcAddress`, as `IsWow64Process2` is above, never imported.
+pub fn machineTypeAttributes(machine: u16) ?u32 {
+    if (comptime builtin.os.tag != .windows) return null;
+    const module = GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("kernel32.dll")) orelse return null;
+    const entry = GetProcAddress(module, "GetMachineTypeAttributes") orelse return null;
+    const getMachineTypeAttributes: GetMachineTypeAttributesFn = @ptrCast(@alignCast(entry));
+    var attributes: u32 = 0;
+    if (getMachineTypeAttributes(machine, &attributes) < 0) return null;
+    return attributes;
+}
+
+test "GetMachineTypeAttributes, where Windows has it, says this PC runs its own build" {
+    // The SDK's values (processthreadsapi.h).
+    try std.testing.expectEqual(@as(u32, 1), MACHINE_ATTRIBUTES_UserEnabled);
+    try std.testing.expectEqual(@as(u32, 2), MACHINE_ATTRIBUTES_KernelEnabled);
+    try std.testing.expectEqual(@as(u32, 4), MACHINE_ATTRIBUTES_Wow64Container);
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    const attributes = machineTypeAttributes(build_machine) orelse return error.SkipZigTest;
+    try std.testing.expect(attributes & MACHINE_ATTRIBUTES_UserEnabled != 0);
+}
+
 test "Windows machine architecture names use the release artifact vocabulary" {
     try std.testing.expectEqualStrings("x64", machineArchitectureName(IMAGE_FILE_MACHINE_AMD64).?);
     try std.testing.expectEqualStrings("ARM64", machineArchitectureName(IMAGE_FILE_MACHINE_ARM64).?);

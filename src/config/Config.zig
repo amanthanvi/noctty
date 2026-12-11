@@ -1645,8 +1645,10 @@ link: RepeatableLink = .{},
 /// The value is checked when the config loads, and a refused one is a config
 /// problem: a program that is not a full path to an existing Windows
 /// program this PC runs (an `.exe` whose headers are an x86, x64 or ARM64
-/// program's, not a DLL's or a DOS program's, that Windows maps as a program
-/// image without running it), a script (`.cmd`, `.bat`, `.ps1`), a Scoop
+/// Windows GUI or console program's, not a DLL's, a DOS program's or a
+/// native-subsystem image's, that Windows maps as a program image without
+/// running it; an x64 program runs on Windows 11 on ARM, not Windows 10 on
+/// ARM), a script (`.cmd`, `.bat`, `.ps1`), a Scoop
 /// shim, or a program that runs what it is given (cmd, PowerShell, pwsh,
 /// WSL, bash, zsh, fish, Nushell, Elvish, Windows Script Host, mshta,
 /// rundll32, Python, Perl, Ruby, PHP, Lua, Tcl, Node, Bun, Deno, Java and the

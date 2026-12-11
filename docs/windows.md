@@ -2554,10 +2554,12 @@ path to an existing Windows program this PC runs, a script (`.cmd`, `.bat`,
 PowerShell, pwsh, WSL, bash, zsh, fish, Nushell, Elvish and other shells,
 Windows Script Host, mshta, rundll32, Python, Perl, Ruby, PHP, Lua, Tcl,
 Node, Bun, Deno, Java and the like. Opening a file with one of those could
-run it. A Windows program here is an `.exe` whose headers are a program's
-(x86, x64 or ARM64; not a DLL or a DOS program), that Windows maps as a
-program image without running it, and whose machine this PC runs (an ARM64
-program only on Windows on ARM). noctty checks it again before each start.
+run it. A Windows program here is an `.exe` whose headers are a Windows GUI
+or console program's (x86, x64 or ARM64; not a DLL, a DOS program or a
+native-subsystem image), that Windows maps as a program image without
+running it, and whose machine this PC runs: an ARM64 program only on Windows
+on ARM, and an x64 program on Windows 11 on ARM, not Windows 10 on ARM.
+noctty checks it again before each start.
 
 Only a link whose text ends in a line and column (`:12`, `:12:5`, `(12)` or
 `(12,5)`, each number from 1 to 2147483647) and names an existing file opens

@@ -208,7 +208,8 @@ pub fn checkProgram(alloc: Allocator, path: []const u8) (Allocator.Error || Erro
         return error.EditorProgramNotExe;
     windows_ext.CloseHandle(section);
     // An image section takes any of the three machines on any PC.
-    if (!machineRuns(nativeMachine(), imageMachine(header[0..count]))) return error.EditorProgramNotExe;
+    const machine = imageMachine(header[0..count]);
+    if (!machineRuns(nativeMachine(), machine, windows_ext.machineTypeAttributes(machine))) return error.EditorProgramNotExe;
     // A Scoop shim reads `<name>.shim` beside it and starts what it names,
     // a `.cmd` or `.ps1` among them.
     const shim = try std.fmt.allocPrint(alloc, "{s}.shim", .{found.path[0 .. found.path.len - ".exe".len]});
@@ -227,13 +228,16 @@ const image_header_len = 4096;
 /// Whether `header`, the start of a file, is a program CreateProcessW starts
 /// as one: an `MZ` header whose `e_lfanew` (at 0x3C) points to `PE\0\0`
 /// inside `header`, a file header for i386, AMD64 or ARM64 that marks an
-/// executable image and no DLL, and a PE32 or PE32+ optional header. A DOS
-/// program, a DLL or a damaged file is not.
+/// executable image and no DLL, and a PE32 or PE32+ optional header for the
+/// Windows GUI or console subsystem. A DOS program, a DLL, a native-subsystem
+/// image or a damaged file is not.
 fn isProgramImage(header: []const u8) bool {
     if (header.len < 0x40 or !std.mem.eql(u8, header[0..2], "MZ")) return false;
     const pe = std.mem.readInt(u32, header[0x3c..0x40], .little);
-    // The signature, the 20-byte file header and the optional header's magic.
-    if (pe > header.len - 26 or !std.mem.eql(u8, header[pe..][0..4], "PE\x00\x00")) return false;
+    // The signature, the 20-byte file header and the optional header up to
+    // its Subsystem (at 0x44 in PE32 and PE32+ alike).
+    if (header.len < image_headers_len or pe > header.len - image_headers_len or
+        !std.mem.eql(u8, header[pe..][0..4], "PE\x00\x00")) return false;
     const file_header = header[pe + 4 ..][0..20];
     switch (std.mem.readInt(u16, file_header[0..2], .little)) {
         windows_ext.IMAGE_FILE_MACHINE_I386, windows_ext.IMAGE_FILE_MACHINE_AMD64, windows_ext.IMAGE_FILE_MACHINE_ARM64 => {},
@@ -242,11 +246,17 @@ fn isProgramImage(header: []const u8) bool {
     const characteristics = std.mem.readInt(u16, file_header[18..20], .little);
     if (characteristics & image_file_executable_image == 0 or characteristics & image_file_dll != 0) return false;
     const magic = std.mem.readInt(u16, header[pe + 24 ..][0..2], .little);
-    return magic == 0x10b or magic == 0x20b;
+    if (magic != 0x10b and magic != 0x20b) return false;
+    const subsystem = std.mem.readInt(u16, header[pe + 24 + 0x44 ..][0..2], .little);
+    return subsystem == image_subsystem_windows_gui or subsystem == image_subsystem_windows_cui;
 }
 
+/// The bytes from `PE\0\0` to the end of the optional header's Subsystem.
+const image_headers_len = 4 + 20 + 0x46;
 const image_file_executable_image: u16 = 0x0002;
 const image_file_dll: u16 = 0x2000;
+const image_subsystem_windows_gui: u16 = 2;
+const image_subsystem_windows_cui: u16 = 3;
 
 /// The machine of a header `isProgramImage` accepted.
 fn imageMachine(header: []const u8) u16 {
@@ -262,35 +272,53 @@ fn nativeMachine() u16 {
     return arch.native_machine;
 }
 
-/// Whether a PC whose machine is `native` runs a program built for `image`:
-/// x64 Windows runs x64 and x86 programs, Windows on ARM runs ARM64, x64 and
-/// x86 ones, and x86 Windows runs x86 ones.
-fn machineRuns(native: u16, image: u16) bool {
+/// Whether a PC whose machine is `native` runs a program built for `image`.
+/// `attributes` is what Windows 11 says of `image`
+/// (`windows_ext.machineTypeAttributes`): it decides when there. Without
+/// it the PC is taken to be Windows 10, whose x64 runs x64 and x86 programs
+/// and whose ARM64 runs ARM64 and x86 ones (x64 emulation is Windows 11's).
+fn machineRuns(native: u16, image: u16, attributes: ?u32) bool {
+    if (attributes) |known| return known & windows_ext.MACHINE_ATTRIBUTES_UserEnabled != 0;
     const x86 = windows_ext.IMAGE_FILE_MACHINE_I386;
     const x64 = windows_ext.IMAGE_FILE_MACHINE_AMD64;
     const arm64 = windows_ext.IMAGE_FILE_MACHINE_ARM64;
     return switch (native) {
         x64 => image == x64 or image == x86,
-        arm64 => image == arm64 or image == x64 or image == x86,
+        arm64 => image == arm64 or image == x86,
         x86 => image == x86,
         else => image == native,
     };
 }
 
-test "editor command: a program runs on its own machine, and x86 and x64 ones on Windows on ARM" {
+test "editor command: a program runs where Windows says it does, else on its own machine and as x86" {
     const x86 = windows_ext.IMAGE_FILE_MACHINE_I386;
     const x64 = windows_ext.IMAGE_FILE_MACHINE_AMD64;
     const arm64 = windows_ext.IMAGE_FILE_MACHINE_ARM64;
-    for ([_]struct { u16, u16, bool }{
-        .{ x64, x64, true },     .{ x64, x86, true },   .{ x64, arm64, false },
-        .{ arm64, arm64, true }, .{ arm64, x64, true }, .{ arm64, x86, true },
-        .{ x86, x86, true },     .{ x86, x64, false },  .{ x86, arm64, false },
+    // What this x64 Windows 11 PC reports: x86 0x5, x64 0x3, ARM64 0x0.
+    const user = windows_ext.MACHINE_ATTRIBUTES_UserEnabled;
+    const kernel = windows_ext.MACHINE_ATTRIBUTES_KernelEnabled;
+    const wow64 = windows_ext.MACHINE_ATTRIBUTES_Wow64Container;
+    var failed = false;
+    for ([_]struct { u16, u16, ?u32, bool }{
+        // Windows 10 on ARM: no attributes, and no x64 emulation.
+        .{ arm64, arm64, null, true },      .{ arm64, x86, null, true },            .{ arm64, x64, null, false },
+        // Windows 11 on ARM: x64 runs when Windows says so.
+        .{ arm64, x64, user, true },        .{ arm64, arm64, user | kernel, true },
+        // x64 Windows 11, then Windows 10.
+        .{ x64, x86, user | wow64, true },
+        .{ x64, x64, user | kernel, true }, .{ x64, arm64, 0, false },              .{ x64, x64, null, true },
+        .{ x64, x86, null, true },          .{ x64, arm64, null, false },           .{ x86, x86, null, true },
+        .{ x86, x64, null, false },         .{ x86, arm64, null, false },
+        // Attributes without UserEnabled refuse, whatever the table says.
+                  .{ arm64, x64, kernel, false },
+        .{ x64, x86, wow64, false },        .{ x64, x64, 0, false },
     }) |case| {
-        std.testing.expectEqual(case[2], machineRuns(case[0], case[1])) catch |err| {
-            std.debug.print("native 0x{x:0>4} image 0x{x:0>4}\n", .{ case[0], case[1] });
-            return err;
+        std.testing.expectEqual(case[3], machineRuns(case[0], case[1], case[2])) catch {
+            std.debug.print("native 0x{x:0>4} image 0x{x:0>4} attributes {any}\n", .{ case[0], case[1], case[2] });
+            failed = true;
         };
     }
+    if (failed) return error.TestUnexpectedResult;
 }
 
 /// The link opener's `isSafeLinkText` set: no control, bidi or invisible
@@ -341,16 +369,17 @@ pub fn testProgram(alloc: Allocator, dir: std.Io.Dir, name: []const u8) ![:0]u8 
 }
 
 /// For tests: a DOS header whose `e_lfanew` is 0x40, then `PE\0\0`, a file
-/// header with `machine` and `characteristics`, and an optional header's
-/// `magic`.
-fn testImage(machine: u16, characteristics: u16, magic: u16) [0x40 + 26]u8 {
-    var image: [0x40 + 26]u8 = @splat(0);
+/// header with `machine` and `characteristics`, and an optional header with
+/// `magic` up to its Subsystem, the Windows GUI one.
+fn testImage(machine: u16, characteristics: u16, magic: u16) [0x40 + image_headers_len]u8 {
+    var image: [0x40 + image_headers_len]u8 = @splat(0);
     image[0..2].* = "MZ".*;
     std.mem.writeInt(u32, image[0x3c..0x40], 0x40, .little);
     image[0x40..0x44].* = "PE\x00\x00".*;
     std.mem.writeInt(u16, image[0x44..0x46], machine, .little);
     std.mem.writeInt(u16, image[0x56..0x58], characteristics, .little);
     std.mem.writeInt(u16, image[0x58..0x5a], magic, .little);
+    std.mem.writeInt(u16, image[0x9c..0x9e], image_subsystem_windows_gui, .little);
     return image;
 }
 
@@ -369,7 +398,11 @@ test "editor command: only a PE program for i386, AMD64 or ARM64 counts as a Win
     var padded: [0x400]u8 = @splat(0);
     @memcpy(padded[0..0x40], valid[0..0x40]);
     std.mem.writeInt(u32, padded[0x3c..0x40], 0x200, .little);
-    @memcpy(padded[0x200..][0..26], valid[0x40..]);
+    @memcpy(padded[0x200..][0..image_headers_len], valid[0x40..]);
+    var console = valid;
+    std.mem.writeInt(u16, console[0x9c..0x9e], image_subsystem_windows_cui, .little);
+    var native_subsystem = valid;
+    std.mem.writeInt(u16, native_subsystem[0x9c..0x9e], 1, .little);
     const x86 = testImage(windows_ext.IMAGE_FILE_MACHINE_I386, exe, 0x10b);
     const arm64 = testImage(windows_ext.IMAGE_FILE_MACHINE_ARM64, exe | 0x0020, 0x20b);
     const dll = testImage(amd64, exe | image_file_dll, 0x20b);
@@ -377,11 +410,13 @@ test "editor command: only a PE program for i386, AMD64 or ARM64 counts as a Win
     const arm32 = testImage(windows_ext.IMAGE_FILE_MACHINE_ARMNT, exe, 0x10b);
     const unknown = testImage(0x1234, exe, 0x20b);
     const rom = testImage(amd64, exe, 0x107);
+    var failed = false;
     for ([_]struct { []const u8, bool }{
         .{ &x86, true },
         .{ &valid, true },
         .{ &arm64, true },
         .{ &padded, true },
+        .{ &console, true },
         .{ "MZ", false },
         .{ "MZ stand-in editor", false },
         .{ "@echo off\r\n", false },
@@ -390,6 +425,7 @@ test "editor command: only a PE program for i386, AMD64 or ARM64 counts as a Win
         .{ &stub_at_zero, false },
         .{ &past_end, false },
         .{ &huge, false },
+        // Too short to hold the Subsystem.
         .{ valid[0 .. valid.len - 1], false },
         .{ valid[0..0x44], false },
         .{ &dll, false },
@@ -397,12 +433,14 @@ test "editor command: only a PE program for i386, AMD64 or ARM64 counts as a Win
         .{ &arm32, false },
         .{ &unknown, false },
         .{ &rom, false },
+        .{ &native_subsystem, false },
     }, 0..) |case, i| {
-        std.testing.expectEqual(case[1], isProgramImage(case[0])) catch |err| {
+        std.testing.expectEqual(case[1], isProgramImage(case[0])) catch {
             std.debug.print("case {d}\n", .{i});
-            return err;
+            failed = true;
         };
     }
+    if (failed) return error.TestUnexpectedResult;
 }
 
 test "editor command: a quoted program path and arguments are read as Windows reads them" {
@@ -451,6 +489,7 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dos.exe", .data = "MZ stand-in editor" });
     // Headers `isProgramImage` takes, with no image behind them.
     const headers_only = testImage(windows_ext.IMAGE_FILE_MACHINE_AMD64, image_file_executable_image, 0x20b);
+    try std.testing.expect(isProgramImage(&headers_only));
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "headers.exe", .data = &headers_only });
     try tmp.dir.createDirPath(std.testing.io, "folder.exe");
     _ = try testProgram(alloc, tmp.dir, "run.cmd");
