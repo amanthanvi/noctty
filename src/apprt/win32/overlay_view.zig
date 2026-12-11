@@ -300,7 +300,7 @@ fn paintLabel(arena: Allocator, facts: Facts) Allocator.Error![]const u8 {
         .search => "Find",
         .surface_title => "Window title",
         .tab_title => "Tab title",
-        .save_layout => "Save layout",
+        .save_layout => "Save layout:",
         .tab_overview => try tabOverviewLabel(arena, facts.tab),
         .confirm => confirmTitle(facts),
     };
@@ -1272,7 +1272,7 @@ test "win32 prompt_save_layout overlay view composes prompt chrome and live vali
     const a = arena.allocator();
 
     const empty = try compose(a, .{ .mode = .save_layout, .typed = "", .raw_typed = "" });
-    try std.testing.expectEqualStrings("Save layout", empty.paint_label);
+    try std.testing.expectEqualStrings("Save layout:", empty.paint_label);
     try std.testing.expectEqualStrings("Save layout:", empty.label.?);
     try std.testing.expectEqualStrings("Save", empty.buttons.?.accept);
     try std.testing.expectEqualStrings("Cancel", empty.buttons.?.cancel);

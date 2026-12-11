@@ -8389,6 +8389,14 @@ pub const Host = struct {
     }
 
     pub fn promptSaveLayout(self: *Host) !void {
+        if (self.quick_terminal) {
+            if (self.overlay_mode != .none) {
+                self.hideOverlay();
+                try self.layout();
+            }
+            try self.setBanner(.err, "Named layouts save regular windows only.");
+            return;
+        }
         if (self.overlay_mode == .save_layout) {
             self.hideOverlay();
             try self.layout();

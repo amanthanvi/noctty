@@ -2613,11 +2613,11 @@ pub const App = struct {
 
     fn saveNamedLayout(self: *App, target: apprt.Target, name: []const u8) bool {
         const surface = self.registry.findSurfaceForTarget(target) orelse {
-            log.warn("named layout save has no target surface name={s}", .{name});
+            log.warn("named layout save has no target surface name={f}", .{internal_os.redact.bytes(name)});
             return false;
         };
         const host = surface.host orelse {
-            log.warn("named layout save target has no host name={s}", .{name});
+            log.warn("named layout save target has no host name={f}", .{internal_os.redact.bytes(name)});
             return false;
         };
         return self.saveNamedLayoutForHost(host, host, name, .replace);
@@ -2660,7 +2660,7 @@ pub const App = struct {
             return false;
         };
         const path = self.namedLayoutPath(name) catch |err| {
-            log.warn("named layout save path resolution failed name={s} err={}", .{ name, err });
+            log.warn("named layout save path resolution failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
             banner_host.setBanner(.err, "Layout path is unavailable.") catch {};
             return false;
         };
@@ -2678,14 +2678,14 @@ pub const App = struct {
             0,
             &no_scrollback_budget,
         ) catch |err| {
-            log.warn("named layout save snapshot failed name={s} err={}", .{ name, err });
+            log.warn("named layout save snapshot failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
             banner_host.setBanner(.err, "Layout could not be saved.") catch {};
             return false;
         };
         // Launch refuses documents above this cap, so refuse to write one.
         // Saving must not report success for a layout that can never open.
         win32_layouts.validateLaunchSize(window) catch |err| {
-            log.warn("named layout save rejected oversized window name={s} err={}", .{ name, err });
+            log.warn("named layout save rejected oversized window name={f} err={}", .{ internal_os.redact.bytes(name), err });
             banner_host.setBanner(.err, "Layout has too many tabs or panes.") catch {};
             return false;
         };
@@ -2694,15 +2694,15 @@ pub const App = struct {
             self.core_app.alloc,
             .{ .windows = &layout_windows },
         ) catch |err| {
-            log.warn("named layout save encode failed name={s} err={}", .{ name, err });
+            log.warn("named layout save encode failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
             banner_host.setBanner(.err, "Layout could not be saved.") catch {};
             return false;
         };
         defer self.core_app.alloc.free(encoded);
         if (!namedLayoutEncodingFitsReadLimit(encoded.len)) {
             log.warn(
-                "named layout save rejected oversized encoding name={s} bytes={d}",
-                .{ name, encoded.len },
+                "named layout save rejected oversized encoding name={f} bytes={d}",
+                .{ internal_os.redact.bytes(name), encoded.len },
             );
             banner_host.setBanner(.err, "Layout data is too large.") catch {};
             return false;
@@ -2716,12 +2716,12 @@ pub const App = struct {
                     error.PathAlreadyExists => if (namedLayoutRegularFileExists(path)) {
                         return self.askBeforeReplacingNamedLayout(banner_host, source_host.id, name);
                     } else {
-                        log.warn("named layout save collided with non-file target name={s}", .{name});
+                        log.warn("named layout save collided with non-file target name={f}", .{internal_os.redact.bytes(name)});
                         banner_host.setBanner(.err, "Layout could not be saved.") catch {};
                         return false;
                     },
                     else => {
-                        log.warn("named layout save write failed name={s} err={}", .{ name, err });
+                        log.warn("named layout save write failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
                         banner_host.setBanner(.err, "Layout could not be saved.") catch {};
                         return false;
                     },
@@ -2729,7 +2729,7 @@ pub const App = struct {
             },
             .replace => {
                 writePersistentFileAlloc(self.core_app.alloc, path, encoded) catch |err| {
-                    log.warn("named layout save write failed name={s} err={}", .{ name, err });
+                    log.warn("named layout save write failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
                     banner_host.setBanner(.err, "Layout could not be saved.") catch {};
                     return false;
                 };
@@ -2768,7 +2768,7 @@ pub const App = struct {
     ) bool {
         const alloc = self.core_app.alloc;
         const owned = alloc.dupe(u8, name) catch |err| {
-            log.warn("named layout overwrite confirm allocation failed err={}", .{err});
+            log.warn("named layout overwrite confirm allocation failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
             prompt_host.setBanner(.err, "Layout could not be saved.") catch {};
             return false;
         };
@@ -2782,7 +2782,7 @@ pub const App = struct {
             prompt_host,
         ) catch |err| {
             alloc.free(owned);
-            log.warn("named layout overwrite confirm open failed err={}", .{err});
+            log.warn("named layout overwrite confirm open failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
             prompt_host.setBanner(.err, "Layout could not be saved.") catch {};
             return false;
         };

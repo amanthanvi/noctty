@@ -11560,6 +11560,8 @@ pub fn hostButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
             } else switch (wParam) {
                 c.VK_ESCAPE => {
                     v.hideOverlay();
+                    runUiActionOrLog("overlay dismiss layout refresh failed", v.layout());
+                    refocusActiveSurface(v);
                     return 0;
                 },
                 c.VK_TAB, c.VK_LEFT, c.VK_RIGHT => {
@@ -29373,6 +29375,68 @@ test "win32 prompt_save_layout asks once via confirm overlay before replacing an
                 try std.testing.expectEqualStrings("Second-1", replaced.tabs[0].layout.nodes[0].pane.tab_title_override.?);
                 try std.testing.expectEqualStrings("Second-2", replaced.tabs[1].layout.nodes[0].pane.tab_title_override.?);
             }
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout button-focused Escape dismisses prompt and restores pane space" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            try host.layout();
+            const closed_rect = pane.placement.rect;
+            const closed_height = closed_rect.bottom - closed_rect.top;
+
+            for ([_]bool{ true, false }) |use_accept| {
+                try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+                try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+                try std.testing.expect(pane.placement.rect.top > closed_rect.top);
+                try std.testing.expect((pane.placement.rect.bottom - pane.placement.rect.top) < closed_height);
+
+                const button = if (use_accept) host.overlay_accept_hwnd.? else host.overlay_cancel_hwnd.?;
+                _ = sys.SendMessageW(button, c.WM_KEYDOWN, c.VK_ESCAPE, 0);
+                try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+                try std.testing.expectEqual(closed_rect.top, pane.placement.rect.top);
+                try std.testing.expectEqual(closed_height, pane.placement.rect.bottom - pane.placement.rect.top);
+            }
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout refuses in quick terminal before opening prompt" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host: Host = undefined;
+            var surface: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{.{ .storage = &host, .id = 1, .register = true }},
+                .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+                .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+            });
+            defer session.deinit();
+            host.quick_terminal = true;
+
+            const controls = try TestOverlayControls.init(&host);
+            defer controls.deinit(&host);
+
+            try std.testing.expect(try app.performAction(.{ .surface = surface.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expectEqual(@as(?u32, null), host.save_layout_source_host_id);
+            try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+            try std.testing.expectEqualStrings("Named layouts save regular windows only.", host.banner_text orelse "");
         }
     }.body);
 }

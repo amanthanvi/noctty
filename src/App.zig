@@ -1480,7 +1480,7 @@ fn automationActionTargetError(
 ) ?anyerror {
     return switch (target) {
         .focused => null,
-        .surface_id => if (action.scope() == .app or action == .save_layout or action == .prompt_save_layout)
+        .surface_id => if (action.scope() == .app or action == .save_layout)
             error.InvalidAutomationTarget
         else
             null,
@@ -1537,7 +1537,6 @@ fn isSafeAutomationAction(action: input.Binding.Action) bool {
         .new_window,
         .launch_layout,
         .save_layout,
-        .prompt_save_layout,
         .new_tab,
         .previous_tab,
         .next_tab,
@@ -1591,16 +1590,6 @@ fn isSafeAutomationAction(action: input.Binding.Action) bool {
 
 test "named layout automation save requires the focused target" {
     const action = try input.Binding.Action.parse("save_layout:demo");
-    try std.testing.expect(automationActionTargetError(.focused, action) == null);
-    try std.testing.expectEqual(
-        error.InvalidAutomationTarget,
-        automationActionTargetError(.{ .surface_id = 42 }, action).?,
-    );
-}
-
-test "prompt_save_layout automation requires focused target and is safe" {
-    const action = try input.Binding.Action.parse("prompt_save_layout");
-    try std.testing.expect(isSafeAutomationAction(action));
     try std.testing.expect(automationActionTargetError(.focused, action) == null);
     try std.testing.expectEqual(
         error.InvalidAutomationTarget,
