@@ -1652,7 +1652,8 @@ link: RepeatableLink = .{},
 /// shim, or a program that runs what it is given (cmd, PowerShell, pwsh,
 /// WSL, bash, zsh, fish, Nushell, Elvish, Windows Script Host, mshta,
 /// rundll32, Python, Perl, Ruby, PHP, Lua, Tcl, Node, Bun, Deno, Java and the
-/// like), and arguments without `{path}` or with another `{name}`.
+/// like, also under a version-numbered name such as `python3.12.exe`), and
+/// arguments without `{path}` or with another `{name}`.
 ///
 /// The editor opens only an existing file on a local drive that a Ctrl+click
 /// would open anyway, never a program or script. A link to a folder, a URL or

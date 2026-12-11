@@ -141,13 +141,15 @@ pub const EditorCommand = struct {
 /// Programs that run what they are given, by name without `.exe`, besides
 /// the shells noctty knows (`shell_integration.shellNamed`: cmd, PowerShell,
 /// bash, zsh, fish, Nushell, Elvish): opening a file with one could run the
-/// file. The refusals of scripts and shims (`checkProgram`) cover the rest
-/// of the shells and launchers on `PATH`.
+/// file. Each also under a version-numbered name (`isVersion`). The refusals
+/// of scripts and shims (`checkProgram`) cover the rest of the shells and
+/// launchers on `PATH`.
 const runs_its_argument = [_][]const u8{
-    "wsl",      "sh",      "conhost",  "wt",   "wscript", "cscript", "mshta",  "rundll32",
-    "regsvr32", "msiexec", "explorer", "sudo", "runas",   "noctty",  "python", "pythonw",
-    "py",       "pyw",     "node",     "bun",  "deno",    "perl",    "ruby",   "php",
-    "lua",      "tclsh",   "wish",     "java", "javaw",
+    "wsl",      "sh",      "conhost",  "wt",      "wscript", "cscript", "mshta",  "rundll32",
+    "regsvr32", "msiexec", "explorer", "sudo",    "runas",   "noctty",  "python", "pythonw",
+    "py",       "pyw",     "node",     "bun",     "deno",    "perl",    "wperl",  "ruby",
+    "rubyw",    "php",     "php-win",  "php-cgi", "lua",     "tclsh",   "wish",   "java",
+    "javaw",
 };
 
 fn isExeName(name: []const u8) bool {
@@ -157,8 +159,39 @@ fn isExeName(name: []const u8) bool {
 fn runsItsArgument(exe_name: []const u8) bool {
     const stem = exe_name[0 .. exe_name.len - ".exe".len];
     if (shell_integration.shellNamed(stem) != null) return true;
-    for (runs_its_argument) |name| if (std.ascii.eqlIgnoreCase(stem, name)) return true;
+    for (runs_its_argument) |name| {
+        if (stem.len >= name.len and std.ascii.eqlIgnoreCase(stem[0..name.len], name) and isVersion(stem[name.len..]))
+            return true;
+    }
     return false;
+}
+
+/// Whether `text`, what follows a program's name, is nothing or a version:
+/// digits and dots, as in `python3`, `python3.12`, `lua54` or `perl5.38.2`.
+fn isVersion(text: []const u8) bool {
+    for (text) |ch| if (!std.ascii.isDigit(ch) and ch != '.') return false;
+    return true;
+}
+
+test "editor command: an interpreter is refused under a version-numbered name too" {
+    for ([_]struct { []const u8, bool }{
+        .{ "python.exe", true },      .{ "python3.exe", true },     .{ "PYTHON3.12.EXE", true },
+        .{ "pythonw3.12.exe", true }, .{ "py3.exe", true },         .{ "lua54.exe", true },
+        .{ "lua5.4.exe", true },      .{ "tclsh86.exe", true },     .{ "wish86.exe", true },
+        .{ "perl5.38.2.exe", true },  .{ "ruby3.3.exe", true },     .{ "rubyw.exe", true },
+        .{ "wperl.exe", true },       .{ "php-win.exe", true },     .{ "php8.3.exe", true },
+        .{ "node20.exe", true },      .{ "pwsh.exe", true },
+        // A name that only starts like one is not that program.
+               .{ "Code.exe", false },
+        .{ "notepad++.exe", false },  .{ "shotcut.exe", false },    .{ "pycharm64.exe", false },
+        .{ "nodepad.exe", false },    .{ "explorer++.exe", false }, .{ "sublime_text.exe", false },
+        .{ "wt-editor.exe", false },  .{ "javafx.exe", false },
+    }) |case| {
+        std.testing.expectEqual(case[1], runsItsArgument(case[0])) catch |err| {
+            std.debug.print("{s}\n", .{case[0]});
+            return err;
+        };
+    }
 }
 
 /// Checks `path` as an editor noctty may start: a full path on a local
@@ -214,10 +247,16 @@ pub fn checkProgram(alloc: Allocator, path: []const u8) (Allocator.Error || Erro
     // a `.cmd` or `.ps1` among them.
     const shim = try std.fmt.allocPrint(alloc, "{s}.shim", .{found.path[0 .. found.path.len - ".exe".len]});
     defer alloc.free(shim);
-    const opened = try local_path.open(alloc, shim, .{ .cloud = .refuse });
-    if (opened == .found) {
-        opened.found.deinit(alloc);
-        return error.EditorProgramRefused;
+    switch (try local_path.open(alloc, shim, .{ .cloud = .refuse })) {
+        .missing => {},
+        .found => |hit| {
+            hit.deinit(alloc);
+            return error.EditorProgramRefused;
+        },
+        // A `.shim` the open will not take (a cloud placeholder the shim
+        // would fetch, a link off the local drives) is still one the shim
+        // can read.
+        .refused => return error.EditorProgramRefused,
     }
 }
 
@@ -570,6 +609,21 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
         var editor: EditorCommand = .{ .text = "kept", .argv = &.{} };
         std.testing.expectError(error.EditorProgramNotExe, editor.parseCLI(alloc, try std.fmt.allocPrint(alloc, "\"{s}\" {{path}}", .{foreign}))) catch {
             std.debug.print("editor-command = (a program for ARM64 on this PC)\n", .{});
+            failed = true;
+        };
+    }
+
+    // A Scoop program whose `.shim` is a cloud placeholder: the open will not
+    // take the `.shim`, and the program beside it would still read it.
+    {
+        _ = try testProgram(alloc, tmp.dir, "cloudshim.exe");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cloudshim.shim", .data = "path = C:\\x\\x.cmd\r\n" });
+        local_path.test_cloud.name = "cloudshim.shim";
+        defer local_path.test_cloud.reset();
+        var editor: EditorCommand = .{ .text = "kept", .argv = &.{} };
+        const text = try std.fmt.allocPrint(alloc, "\"{s}\\cloudshim.exe\" {{path}}", .{dir});
+        std.testing.expectError(error.EditorProgramRefused, editor.parseCLI(alloc, text)) catch {
+            std.debug.print("editor-command = (a Scoop program whose .shim is a cloud placeholder)\n", .{});
             failed = true;
         };
     }

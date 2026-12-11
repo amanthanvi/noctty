@@ -2553,7 +2553,8 @@ path to an existing Windows program this PC runs, a script (`.cmd`, `.bat`,
 `.ps1`), a Scoop shim, and a program that runs what it is given: cmd,
 PowerShell, pwsh, WSL, bash, zsh, fish, Nushell, Elvish and other shells,
 Windows Script Host, mshta, rundll32, Python, Perl, Ruby, PHP, Lua, Tcl,
-Node, Bun, Deno, Java and the like. Opening a file with one of those could
+Node, Bun, Deno, Java and the like, also under a version-numbered name such
+as `python3.12.exe`. Opening a file with one of those could
 run it. A Windows program here is an `.exe` whose headers are a Windows GUI
 or console program's (x86, x64 or ARM64; not a DLL, a DOS program or a
 native-subsystem image), that Windows maps as a program image without
