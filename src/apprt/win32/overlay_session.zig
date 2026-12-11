@@ -153,6 +153,7 @@ fn overlayEditNameThunk(ctx: *anyopaque, buf: []u8) []const u8 {
         .search => "Search query",
         .surface_title => "Surface title",
         .tab_title => "Tab title",
+        .save_layout => "Layout name",
         .tab_overview => "Tab overview filter",
         .none, .confirm => "Overlay input",
     };
@@ -749,6 +750,7 @@ pub const HostControls = struct {
         const initial_text = initial orelse "";
         _ = try self.setOverlayEditText(initial_text);
         self.overlay_text_surface = if (shape.follows_active_surface) self.activeSurface() else null;
+        self.save_layout_source_host_id = if (mode == .save_layout) self.id else null;
 
         // Keep the syncs: their return values still drive `refreshChrome`,
         // and the control text they write is what the confirm prompt's
@@ -817,6 +819,7 @@ pub const HostControls = struct {
         self.revertPaletteThemePreview();
         self.overlay_mode = .none;
         self.overlay_text_surface = null;
+        self.save_layout_source_host_id = null;
         self.clearOverlayCompletion();
         // A message raised while the overlay was open showed in its line and
         // goes with it, except one kept from a program's prompt
@@ -1037,6 +1040,7 @@ pub const HostControls = struct {
         return .{
             .mode = self.overlay_mode,
             .typed = std.mem.trim(u8, query, " \t\r\n"),
+            .raw_typed = query,
             .banner_kind = self.banner_kind,
             .banner = self.overlayBannerText(),
             .tab = if (surface) |value| self.app.hostTabStatus(value) else .{},

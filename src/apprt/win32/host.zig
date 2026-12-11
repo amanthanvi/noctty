@@ -249,6 +249,7 @@ const CoreApp = @import("../../App.zig");
 const CoreSurface = @import("../../Surface.zig");
 const UpdateNotice = win32.UpdateNotice;
 const build_config = @import("../../build_config.zig");
+const win32_layouts = @import("../win32_layouts.zig");
 const hostWindowProc = win32.hostWindowProc;
 const palette_list_class_name = win32.palette_list_class_name;
 const TestSession = win32.TestSession;
@@ -698,6 +699,12 @@ pub const Host = struct {
     /// moving to another split pane). Only compared with `activeSurface()`,
     /// never dereferenced.
     overlay_text_surface: ?*const Surface = null,
+    /// Source window ID captured when `HostOverlayMode.save_layout` opens, so
+    /// submitting saves the window the prompt was opened from even if focus
+    /// moves elsewhere before Enter.
+    save_layout_source_host_id: ?u32 = null,
+    /// Layout overwrite waiting for `HostOverlayMode.confirm` approval.
+    pending_layout_save: ?PendingLayoutSave = null,
     /// Active confirm overlay payload when `overlay_mode == .confirm`.
     /// Owned byte slices (`title`, `body`, `accept_label`,
     /// `cancel_label`) are allocated via `app.core_app.alloc` and
@@ -1081,6 +1088,11 @@ pub const Host = struct {
     history_floor: u64 = 0,
     structural_undo_entries: win32_structural_history.List(StructuralUndoEntry) = .empty,
     structural_redo_entries: win32_structural_history.List(StructuralUndoEntry) = .empty,
+
+    pub const PendingLayoutSave = struct {
+        source_host_id: u32,
+        name: []u8,
+    };
 
     const StructuralHistoryDisposeMode = enum {
         normal,
@@ -3078,6 +3090,7 @@ pub const Host = struct {
         // A prompt still open when its window goes, such as a window-close
         // prompt whose last terminal exited meanwhile.
         if (self.confirm_payload) |*payload| payload.deinit(self.app.core_app.alloc);
+        self.clearPendingLayoutSave();
         if (self.overlay_completion_seed) |value| self.app.core_app.alloc.free(value);
         if (self.overlay_completion_value) |value| self.app.core_app.alloc.free(value);
         if (self.cached_overlay_edit) |value| self.app.core_app.alloc.free(value);
@@ -8354,6 +8367,39 @@ pub const Host = struct {
 
     pub const cancelConfirmIfOwnedBy = overlay_session.HostControls.cancelConfirmIfOwnedBy;
 
+    pub fn setPendingLayoutSave(self: *Host, source_host_id: u32, owned_name: []u8) void {
+        self.clearPendingLayoutSave();
+        self.pending_layout_save = .{
+            .source_host_id = source_host_id,
+            .name = owned_name,
+        };
+    }
+
+    pub fn takePendingLayoutSave(self: *Host) ?PendingLayoutSave {
+        const pending = self.pending_layout_save;
+        self.pending_layout_save = null;
+        return pending;
+    }
+
+    pub fn clearPendingLayoutSave(self: *Host) void {
+        if (self.pending_layout_save) |pending| {
+            self.app.core_app.alloc.free(pending.name);
+            self.pending_layout_save = null;
+        }
+    }
+
+    pub fn promptSaveLayout(self: *Host) !void {
+        if (self.overlay_mode == .save_layout) {
+            self.hideOverlay();
+            try self.layout();
+            return;
+        }
+        const source_host_id = self.id;
+        self.hideOverlay();
+        try self.showOverlay(.save_layout, null);
+        self.save_layout_source_host_id = source_host_id;
+    }
+
     pub fn overlayInitialText(self: *Host, mode: HostOverlayMode) ?[]const u8 {
         const surface = self.activeSurface() orelse return null;
         return switch (mode) {
@@ -8383,6 +8429,7 @@ pub const Host = struct {
                 const status = self.app.hostTabStatus(surface);
                 break :blk std.fmt.allocPrint(self.app.core_app.alloc, "{d}", .{status.index + 1}) catch null;
             },
+            .save_layout => null,
             // Confirm overlays don't carry editable text — the body is
             // held by `confirm_payload.body` and painted by the paint
             // branch. Returning null leaves the hidden EDIT empty.
@@ -9632,6 +9679,9 @@ pub const Host = struct {
 
     pub fn submitOverlay(self: *Host) !bool {
         _ = self.overlay_edit_hwnd orelse return false;
+        if (self.overlay_mode == .save_layout) {
+            return try self.submitSaveLayoutOverlay();
+        }
         const text = std.mem.trim(u8, try overlayEditText(self), " \t\r\n");
         // Confirm prompts must NOT take this path: their query EDIT is
         // hidden and always empty, so dismissing on "empty" would close
@@ -9696,6 +9746,7 @@ pub const Host = struct {
             .tab_title => {
                 try surface.setTabTitleOverride(if (text.len == 0) null else text);
             },
+            .save_layout => unreachable,
             .tab_overview => {
                 const requested = std.fmt.parseUnsigned(usize, text, 10) catch |err| {
                     log.warn("win32 tab overview invalid selection value={f} err={}", .{ internal_os.redact.bytes(text), err });
@@ -9721,6 +9772,25 @@ pub const Host = struct {
         try self.layout();
         try self.clearOverlayBanner();
         return true;
+    }
+
+    fn submitSaveLayoutOverlay(self: *Host) !bool {
+        const raw_name = try overlayEditText(self);
+        win32_layouts.validateName(raw_name) catch |err| {
+            const reason = win32_layouts.describeNameError(err);
+            try self.setBanner(.err, reason);
+            if (self.overlay_edit_uia_provider) |provider| {
+                win32_uia.events.raiseNotification(&provider.base, .action_aborted, reason);
+            }
+            return false;
+        };
+        const alloc = self.app.core_app.alloc;
+        const name = try alloc.dupe(u8, raw_name);
+        defer alloc.free(name);
+        const source_host_id = self.save_layout_source_host_id orelse self.id;
+        self.hideOverlay();
+        try self.layout();
+        return self.app.saveNamedLayoutFromPrompt(source_host_id, self, name);
     }
 
     pub fn shouldShowTabBar(self: *const Host) bool {
@@ -12315,6 +12385,7 @@ test "win32 overlayTextNeedsRefill refills on a tab switch and keeps typing othe
     try std.testing.expect(!overlayTextNeedsRefill(.search, one, two));
     try std.testing.expect(!overlayTextNeedsRefill(.command_palette, one, two));
     try std.testing.expect(!overlayTextNeedsRefill(.tab_overview, one, two));
+    try std.testing.expect(!overlayTextNeedsRefill(.save_layout, one, two));
 }
 
 test "win32 buildHostAwareBaseTitle prefixes host tab position" {

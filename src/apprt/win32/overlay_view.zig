@@ -9,6 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const windows_shell = @import("../../config/windows_shell.zig");
+const win32_layouts = @import("../win32_layouts.zig");
 const win32_theme = @import("../win32_theme.zig");
 const paint_text = @import("text.zig");
 const profile_pick = @import("profile_pick.zig");
@@ -31,6 +32,9 @@ pub const Facts = struct {
     mode: Mode,
     /// The query, trimmed (`Host.overlayFacts` trims the EDIT's text).
     typed: []const u8 = "",
+    /// The query before whitespace trimming, for modes whose validation
+    /// treats leading or trailing spaces as significant (`save_layout`).
+    raw_typed: ?[]const u8 = null,
     banner_kind: BannerKind = .none,
     banner: ?[]const u8 = null,
     /// Where the active terminal's tab sits.
@@ -185,6 +189,12 @@ pub fn shape(mode: Mode) Shape {
             .empty_submit_dismisses = true,
             .follows_active_surface = true,
         },
+        .save_layout => .{
+            .accept_visible = true,
+            .edit_visible = true,
+            .empty_submit_dismisses = false,
+            .follows_active_surface = false,
+        },
         .confirm => .{
             .accept_visible = true,
             .edit_visible = false,
@@ -276,6 +286,7 @@ fn controlLabel(arena: Allocator, facts: Facts) Allocator.Error!?[]const u8 {
         .search => null,
         .surface_title => "Window title:",
         .tab_title => "Tab title:",
+        .save_layout => "Save layout:",
         .tab_overview => try tabOverviewLabel(arena, facts.tab),
         .confirm => confirmTitle(facts),
     };
@@ -289,6 +300,7 @@ fn paintLabel(arena: Allocator, facts: Facts) Allocator.Error![]const u8 {
         .search => "Find",
         .surface_title => "Window title",
         .tab_title => "Tab title",
+        .save_layout => "Save layout",
         .tab_overview => try tabOverviewLabel(arena, facts.tab),
         .confirm => confirmTitle(facts),
     };
@@ -312,6 +324,7 @@ fn buttons(facts: Facts) ?Buttons {
         .profile => .{ .accept = profileAccept(facts), .cancel = "Close" },
         .search => .{ .accept = if (typed.len == 0) "Close" else "Find", .cancel = "Close" },
         .surface_title, .tab_title => .{ .accept = if (typed.len == 0) "Close" else "Apply", .cancel = "Cancel" },
+        .save_layout => .{ .accept = "Save", .cancel = "Cancel" },
         .tab_overview => .{ .accept = if (typed.len == 0) "Close" else "Go", .cancel = "Close" },
     };
 }
@@ -343,6 +356,20 @@ fn hintLine(arena: Allocator, facts: Facts) Allocator.Error![]const u8 {
                 "Rename tab {d}/{d}. Submit empty text to clear the override.",
                 .{ tab.index + 1, tab.total },
             ),
+        .save_layout => blk: {
+            const raw = facts.raw_typed orelse typed;
+            if (raw.len == 0) {
+                break :blk "Enter a layout name using ASCII letters, digits, spaces, '.', '_', or '-' (up to 64 bytes).";
+            }
+            win32_layouts.validateName(raw) catch |err| {
+                break :blk win32_layouts.describeNameError(err);
+            };
+            break :blk try std.fmt.allocPrint(
+                arena,
+                "Save current window as layout \"{s}\".",
+                .{raw},
+            );
+        },
         .tab_overview => blk: {
             if (tab.total <= 1) break :blk "Only one tab is open in this window.";
             if (typed.len == 0) {
@@ -679,6 +706,7 @@ test "win32 overlay shape: which controls each mode shows and what an empty quer
         // submit; an empty one means "cancel".
         .{ .mode = .surface_title, .accept = true, .edit = true, .dismisses = true, .follows = true },
         .{ .mode = .tab_title, .accept = true, .edit = true, .dismisses = true, .follows = true },
+        .{ .mode = .save_layout, .accept = true, .edit = true, .dismisses = false, .follows = false },
         .{ .mode = .tab_overview, .accept = true, .edit = true, .dismisses = true, .follows = false },
         // A confirm's EDIT is hidden and always empty, so dismissing on
         // "empty" would close the prompt without dispatching either
@@ -883,7 +911,7 @@ test "win32 command-palette-hint = false empties the palette's line and its row 
     try std.testing.expect(!feedbackRow(.command_palette, false, false));
     try std.testing.expect(feedbackRow(.command_palette, false, true));
     // The key is the palette's: every other overlay keeps its line.
-    for ([_]Mode{ .none, .profile, .search, .surface_title, .tab_title, .tab_overview, .confirm }) |mode| {
+    for ([_]Mode{ .none, .profile, .search, .surface_title, .tab_title, .save_layout, .tab_overview, .confirm }) |mode| {
         try std.testing.expect(feedbackRow(mode, false, false));
         const text = try compose(a, .{ .mode = mode, .palette_hint = false, .typed = "x" });
         const shown = try compose(a, .{ .mode = mode, .typed = "x" });
@@ -1236,4 +1264,24 @@ test "win32 transient overlay focus ring includes every visible control" {
     try std.testing.expectEqual(Slot.accept, nextFocus(.confirm, .cancel, true, .{ .edit = false, .preview = false, .accept = true, .cancel = true }));
     try std.testing.expectEqual(null, nextFocus(.command_palette, .edit, false, .{ .edit = true, .preview = false, .accept = false, .cancel = false }));
     try std.testing.expectEqual(null, nextFocus(.confirm, .cancel, false, .{ .edit = false, .preview = false, .accept = false, .cancel = true }));
+}
+
+test "win32 prompt_save_layout overlay view composes prompt chrome and live validation hints" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const empty = try compose(a, .{ .mode = .save_layout, .typed = "", .raw_typed = "" });
+    try std.testing.expectEqualStrings("Save layout", empty.paint_label);
+    try std.testing.expectEqualStrings("Save layout:", empty.label.?);
+    try std.testing.expectEqualStrings("Save", empty.buttons.?.accept);
+    try std.testing.expectEqualStrings("Cancel", empty.buttons.?.cancel);
+    try std.testing.expect(std.mem.indexOf(u8, empty.hint, "64 bytes") != null);
+
+    const leading_space = try compose(a, .{ .mode = .save_layout, .typed = "demo", .raw_typed = " demo" });
+    try std.testing.expectEqualStrings("Layout name cannot start or end with a space or period.", leading_space.hint);
+
+    const valid = try compose(a, .{ .mode = .save_layout, .typed = "Project Alpha", .raw_typed = "Project Alpha" });
+    try std.testing.expectEqualStrings("Save current window as layout \"Project Alpha\".", valid.hint);
+    try std.testing.expectEqualStrings("Save", valid.buttons.?.accept);
 }
