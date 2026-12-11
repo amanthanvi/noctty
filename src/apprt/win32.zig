@@ -12964,6 +12964,14 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                     // always produce a WM_SHOWWINDOW. The post coalesces.
                     v.scheduleCaptionUiaSync();
                 }
+                // Shown, by whatever path: a window hidden for
+                // `toggle_visibility` or the quick terminal's dismissal had
+                // nothing sent to its taskbar button (a window that is not
+                // shown is skipped), and a maximize binding or a restore
+                // shows it without the paths that sync. Not
+                // `WM_SHOWWINDOW`, which comes before the window is visible.
+                const pos: *const WINDOWPOS = @ptrFromInt(@as(usize, @bitCast(lParam)));
+                if (pos.flags & c.SWP_SHOWWINDOW != 0) v.app.syncTaskbarProgressForHost(v.id);
             }
             return result;
         },
@@ -27519,6 +27527,62 @@ test "win32 the taskbar keeps a pane's own value when it gets its config after a
         @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 30 }),
         w.host.taskbar_report,
     );
+}
+
+test "win32 a window that something else shows brings its taskbar button up to date" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var w: ToastTestWindow = .{};
+            try w.init(false);
+            defer w.deinit();
+            w.front.core().config.progress_style = true;
+            w.p.core().config.progress_style = true;
+            const hwnd = try createTestHostWindow();
+            defer _ = sys.DestroyWindow(hwnd);
+            w.host.hwnd = hwnd;
+            defer w.host.hwnd = null;
+            setWindowData(hwnd, &w.host);
+            defer setWindowData(hwnd, null);
+            w.host.active_tab = 0;
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
+
+            // Hidden for `toggle_visibility`, a tab behind the front one
+            // blocks: nothing is worked out for a window that is not shown.
+            w.host.hideForToggle();
+            try std.testing.expectEqual(@as(BOOL, 0), sys.IsWindowVisible(hwnd));
+            try std.testing.expect(w.host.hidden_by_toggle);
+            try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
+            try std.testing.expect(w.host.taskbar_report == null);
+
+            // Shown by a path that is not `showAfterToggle`, such as a
+            // maximize binding. Windows tells the window's procedure; here
+            // the notification is made by hand, with the flags a show
+            // carries, since the fixture's window is not a host window.
+            _ = sys.ShowWindow(hwnd, c.SW_MAXIMIZE);
+            try std.testing.expect(sys.IsWindowVisible(hwnd) != 0);
+            try std.testing.expect(w.host.taskbar_report == null);
+            var pos: WINDOWPOS = .{
+                .hwnd = hwnd,
+                .hwndInsertAfter = null,
+                .x = 0,
+                .y = 0,
+                .cx = 0,
+                .cy = 0,
+                .flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE,
+            };
+            const lparam: LPARAM = @bitCast(@intFromPtr(&pos));
+            // A change of place or size alone is not a show.
+            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, lparam);
+            try std.testing.expect(w.host.taskbar_report == null);
+            pos.flags |= c.SWP_SHOWWINDOW;
+            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, lparam);
+            try std.testing.expectEqual(
+                @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 100 }),
+                w.host.taskbar_report,
+            );
+        }
+    }.body);
 }
 
 /// Put `q` beside `p` in the second tab, the tab's focused pane staying
