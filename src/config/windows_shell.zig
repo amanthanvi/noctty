@@ -3055,21 +3055,21 @@ pub fn isWslArgv(argv: []const []const u8) bool {
 
 pub const isWslPath = internal_os.path.isWslPath;
 
-/// Translate a Windows drive-absolute path (`X:\a\b`, `x:/a/b`, `X:\`) into a
-/// POSIX path rooted under `mount_prefix` (`"/mnt"` for WSL, `""` for MSYS).
-fn driveAbsoluteToPosix(
-    alloc: Allocator,
-    path: []const u8,
-    mount_prefix: []const u8,
-) Allocator.Error!?[]const u8 {
+/// Translate a Windows or WSL-style path into a WSL path. Returns `null` for
+/// paths we can't confidently map.
+pub fn pathToWsl(alloc: Allocator, path: []const u8) !?[]const u8 {
+    if (path.len == 0) return null;
+    if (isWindowsUriPath(path)) return try pathToWsl(alloc, path[1..]);
+    if (isUncUriPath(path)) return try pathToWsl(alloc, path[1..]);
+    if (isWslPath(path)) return try normalizeWslPath(alloc, path);
+
     if (!isDriveAbsolutePath(path)) return null;
 
     const rest = trimLeadingSeparators(path[2..]);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
 
-    try buf.appendSlice(alloc, mount_prefix);
-    try buf.append(alloc, '/');
+    try buf.appendSlice(alloc, "/mnt/");
     try buf.append(alloc, std.ascii.toLower(path[0]));
     if (rest.len == 0) {
         return try buf.toOwnedSlice(alloc);
@@ -3078,24 +3078,6 @@ fn driveAbsoluteToPosix(
     try buf.append(alloc, '/');
     try appendNormalizedPath(&buf, alloc, rest);
     return try buf.toOwnedSlice(alloc);
-}
-
-/// Translate a Windows or WSL-style path into a WSL path. Returns `null` for
-/// paths we can't confidently map.
-pub fn pathToWsl(alloc: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
-    if (path.len == 0) return null;
-    if (isWindowsUriPath(path)) return try pathToWsl(alloc, path[1..]);
-    if (isUncUriPath(path)) return try pathToWsl(alloc, path[1..]);
-    if (isWslPath(path)) return try normalizeWslPath(alloc, path);
-
-    return try driveAbsoluteToPosix(alloc, path, "/mnt");
-}
-
-/// Translate a Windows drive-absolute path into its MSYS POSIX form
-/// (`X:\a\b` -> `/x/a/b`, `X:\` -> `/x`). Returns `null` for UNC or non-drive
-/// paths.
-pub fn pathToMsys(alloc: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
-    return try driveAbsoluteToPosix(alloc, path, "");
 }
 
 /// Machine lookups return owned paths or null, and fail only on allocation.
@@ -6914,35 +6896,6 @@ test "pathToWsl rejects a uri-carried unc path" {
     const wsl = (try pathToWsl(alloc, "/\\\\wsl.localhost\\Ubuntu\\home\\aman")).?;
     defer alloc.free(wsl);
     try testing.expectEqualStrings("/home/aman", wsl);
-}
-
-test "wsl-drop-paste: pathToMsys converts Windows drive paths and rejects UNC/relative" {
-    const testing = std.testing;
-    const alloc = testing.allocator;
-
-    const cases = [_]struct {
-        input: []const u8,
-        expected: ?[]const u8,
-    }{
-        .{ .input = "C:\\Users\\aman\\src", .expected = "/c/Users/aman/src" },
-        .{ .input = "C:\\", .expected = "/c" },
-        .{ .input = "d:\\work\\file.txt", .expected = "/d/work/file.txt" },
-        .{ .input = "C:/Users/aman/src", .expected = "/c/Users/aman/src" },
-        .{ .input = "\\\\server\\share\\dir\\file.txt", .expected = null },
-        .{ .input = "\\\\wsl.localhost\\Ubuntu\\home\\aman", .expected = null },
-        .{ .input = "C:relative.txt", .expected = null },
-        .{ .input = "", .expected = null },
-    };
-
-    for (cases) |case| {
-        const got = try pathToMsys(alloc, case.input);
-        defer if (got) |p| alloc.free(p);
-        if (case.expected) |want| {
-            try testing.expectEqualStrings(want, got orelse return error.TestUnexpectedResult);
-        } else {
-            try testing.expectEqual(@as(?[]const u8, null), got);
-        }
-    }
 }
 
 test "shellPwd drops invalid non-wsl cwd roots" {

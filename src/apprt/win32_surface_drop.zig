@@ -18,7 +18,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cf_html = @import("win32_clipboard_html.zig");
-const windows_shell = @import("../config/windows_shell.zig");
 
 // ---------------------------------------------------------------------------
 // Modifier flags
@@ -118,21 +117,60 @@ pub fn parentDir(path: []const u8) []const u8 {
     return ".";
 }
 
-/// Extract `<distro>` from a `\\wsl.localhost\<distro>...` or
-/// `\\wsl$\<distro>...` UNC path, or null when `path` is not a WSL UNC path
+const WslUncParts = struct {
+    distro: []const u8,
+    tail: []const u8,
+};
+
+/// Parse `\\wsl.localhost\<distro>[\<tail>]` or `\\wsl$\<distro>[\<tail>]`,
+/// returning null when `path` does not begin with either literal host prefix
 /// or has an empty distribution component.
-fn wslUncDistro(path: []const u8) ?[]const u8 {
+fn wslUncParts(path: []const u8) ?WslUncParts {
     for ([_][]const u8{
         "\\\\wsl.localhost\\",
         "\\\\wsl$\\",
     }) |prefix| {
         if (!std.mem.startsWith(u8, path, prefix)) continue;
         const rest = path[prefix.len..];
-        const sep = std.mem.indexOfAny(u8, rest, "/\\") orelse rest.len;
-        if (sep == 0) return null;
-        return rest[0..sep];
+        const sep = std.mem.indexOfAny(u8, rest, "/\\");
+        const distro = if (sep) |s| rest[0..s] else rest;
+        if (distro.len == 0) return null;
+        const tail = if (sep) |s| std.mem.trimStart(u8, rest[s..], "/\\") else "";
+        return .{ .distro = distro, .tail = tail };
     }
     return null;
+}
+
+/// Translate a Windows drive-absolute path (`X:\a\b`, `x:/a/b`, `X:\`) into a
+/// POSIX path rooted under `mount_prefix` (`"/mnt"` for WSL, `""` for MSYS).
+/// Returns null for UNC, relative, or empty paths.
+fn driveAbsoluteToPosix(
+    alloc: Allocator,
+    path: []const u8,
+    mount_prefix: []const u8,
+) Allocator.Error!?[]u8 {
+    if (path.len < 3 or !std.ascii.isAlphabetic(path[0]) or path[1] != ':' or
+        (path[2] != '\\' and path[2] != '/'))
+    {
+        return null;
+    }
+
+    const rest = std.mem.trimStart(u8, path[2..], "/\\");
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(alloc);
+
+    const cap = mount_prefix.len + 2 + (if (rest.len > 0) 1 + rest.len else 0);
+    try buf.ensureTotalCapacity(alloc, cap);
+    buf.appendSliceAssumeCapacity(mount_prefix);
+    buf.appendAssumeCapacity('/');
+    buf.appendAssumeCapacity(std.ascii.toLower(path[0]));
+    if (rest.len > 0) {
+        buf.appendAssumeCapacity('/');
+        for (rest) |c| {
+            buf.appendAssumeCapacity(if (c == '\\') '/' else c);
+        }
+    }
+    return try buf.toOwnedSlice(alloc);
 }
 
 /// Append `value` quoted as one POSIX shell word using single quotes, with
@@ -155,18 +193,17 @@ fn appendPosixSingleQuoted(
 
 /// Translate one Windows path into its POSIX form for a WSL pane.
 ///
-/// Reuses `windows_shell.pathToWsl`:
+/// Kept local to `src/apprt` (no imports outside this module root, which CI's
+/// raw `zig test src/apprt/win32_compositor_native.zig` step compiles under):
 /// - A drive-absolute path (`X:\a\b`, `x:/a/b`, or root `X:\`) becomes
 ///   `/mnt/x/a/b` (or `/mnt/x`) with a lowercase drive letter and forward
 ///   slashes. Assumes WSL's default `/mnt` automount root (if `/etc/wsl.conf`
 ///   sets a custom `[automount] root`, this still emits `/mnt/<drive>` because
 ///   no `wsl.exe` or `wslpath` process is spawned).
 /// - `\\wsl.localhost\<distro>\p` and `\\wsl$\<distro>\p` become `/p` (or `/`
-///   at the distro root) only when `distro` is non-null and matches `<distro>`
-///   ASCII case-insensitively. Because `windows_shell.pathToWsl` (via
-///   `os.path.normalizeWslPath`) strips the distribution name unconditionally,
-///   we check the distribution here first and leave non-matching or
-///   implicit-distribution WSL UNC paths in Windows form.
+///   at the distro root) only when the host prefix matches literally and
+///   `distro` is non-null and matches `<distro>` ASCII case-insensitively;
+///   otherwise the UNC path stays in Windows form.
 /// - Any other UNC path (`\\server\share\...`) and any non-drive path stays
 ///   unchanged in Windows form.
 ///
@@ -176,31 +213,40 @@ pub fn windowsPathToWsl(
     path: []const u8,
     distro: ?[]const u8,
 ) Allocator.Error![]const u8 {
-    if (wslUncDistro(path)) |path_distro| {
+    if (wslUncParts(path)) |unc| {
         const pane_distro = distro orelse return try alloc.dupe(u8, path);
-        if (pane_distro.len == 0 or !std.ascii.eqlIgnoreCase(path_distro, pane_distro)) {
+        if (pane_distro.len == 0 or !std.ascii.eqlIgnoreCase(unc.distro, pane_distro)) {
             return try alloc.dupe(u8, path);
         }
-        return (try windows_shell.pathToWsl(alloc, path)) orelse try alloc.dupe(u8, path);
+        if (unc.tail.len == 0) return try alloc.dupe(u8, "/");
+
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(alloc);
+        try buf.ensureTotalCapacity(alloc, 1 + unc.tail.len);
+        buf.appendAssumeCapacity('/');
+        for (unc.tail) |c| {
+            buf.appendAssumeCapacity(if (c == '\\') '/' else c);
+        }
+        return try buf.toOwnedSlice(alloc);
     }
 
-    if (windows_shell.isDriveAbsolutePath(path)) {
-        return (try windows_shell.pathToWsl(alloc, path)) orelse try alloc.dupe(u8, path);
+    if (try driveAbsoluteToPosix(alloc, path, "/mnt")) |translated| {
+        return translated;
     }
 
     return try alloc.dupe(u8, path);
 }
 
 /// Translate one Windows path into its MSYS POSIX form for a Git Bash pane
-/// (`X:\a\b` -> `/x/a/b`, `X:\` -> `/x`), reusing `windows_shell.pathToMsys`.
-/// UNC and non-drive paths stay unchanged in Windows form.
+/// (`X:\a\b` -> `/x/a/b`, `X:\` -> `/x`). UNC and non-drive paths stay
+/// unchanged in Windows form.
 ///
 /// Ownership: the returned slice is owned by `alloc`.
 pub fn windowsPathToMsys(
     alloc: Allocator,
     path: []const u8,
 ) Allocator.Error![]const u8 {
-    return (try windows_shell.pathToMsys(alloc, path)) orelse try alloc.dupe(u8, path);
+    return (try driveAbsoluteToPosix(alloc, path, "")) orelse try alloc.dupe(u8, path);
 }
 
 /// Produce a space-separated payload string from an array of file paths,
@@ -758,6 +804,29 @@ test "wsl-drop-paste: MSYS Git Bash translation and POSIX quoting table" {
 
     for (cases) |case| {
         const got = try formatFilePayloadForStyle(alloc, case.paths, case.mods, .msys);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case.expected, got);
+    }
+}
+
+test "wsl-drop-paste: windowsPathToMsys converts Windows drive paths and keeps UNC/relative" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        input: []const u8,
+        expected: []const u8,
+    }{
+        .{ .input = "C:\\Users\\aman\\src", .expected = "/c/Users/aman/src" },
+        .{ .input = "C:\\", .expected = "/c" },
+        .{ .input = "d:\\work\\file.txt", .expected = "/d/work/file.txt" },
+        .{ .input = "C:/Users/aman/src", .expected = "/c/Users/aman/src" },
+        .{ .input = "\\\\server\\share\\dir\\file.txt", .expected = "\\\\server\\share\\dir\\file.txt" },
+        .{ .input = "\\\\wsl.localhost\\Ubuntu\\home\\aman", .expected = "\\\\wsl.localhost\\Ubuntu\\home\\aman" },
+        .{ .input = "C:relative.txt", .expected = "C:relative.txt" },
+        .{ .input = "", .expected = "" },
+    };
+
+    for (cases) |case| {
+        const got = try windowsPathToMsys(alloc, case.input);
         defer alloc.free(got);
         try std.testing.expectEqualStrings(case.expected, got);
     }
