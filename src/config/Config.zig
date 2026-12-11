@@ -1616,6 +1616,41 @@ link: RepeatableLink = .{},
 /// Available since: 1.2.0
 @"link-previews": LinkPreviews = .true,
 
+/// The editor a Ctrl+click on a compiler's file location, such as
+/// `src\main.zig:142:9`, `src/app.ts:18` or `src\file.cs(12,3)`, opens the
+/// file in, at that line and column. Quick select's open (Ctrl with a label)
+/// does the same. Windows only. Unset by default: such a link then opens the
+/// file with the app Windows sets for it, as any file link does.
+///
+/// The value is a Windows command line. Its first word is the editor's full
+/// path, an `.exe` on a local drive, in double quotes when it holds a space;
+/// noctty does not search `PATH`. The arguments may hold `{path}` (the file,
+/// required), `{line}` and `{col}`, filled in inside the argument they are
+/// in, so `{path}:{line}:{col}` stays one argument. A link that names only a
+/// line gives `{col}` the value 1. Write `{path}` without quotes: noctty
+/// quotes each argument itself, and starts the editor directly, without a
+/// shell, so `%NAME%`, `&` and the like are passed as written. For example:
+///
+///     editor-command = "C:\Program Files\Microsoft VS Code\Code.exe" -g {path}:{line}:{col}
+///     editor-command = C:\Users\me\AppData\Local\Programs\Zed\zed.exe {path}:{line}:{col}
+///     editor-command = "C:\Program Files\Notepad++\notepad++.exe" -n{line} {path}
+///
+/// For VS Code, name `Code.exe`: the `code` command on `PATH` is a `.cmd`
+/// script. A value that starts and ends with a double quote loses that pair
+/// when the config is read, so do not end the line with a quote.
+///
+/// The value is checked when the config loads, and a refused one is a config
+/// problem: a program that is not a full path to an existing `.exe`, a
+/// script (`.cmd`, `.bat`, `.ps1`), a package manager's shim, or a program
+/// that runs what it is given (cmd, PowerShell, pwsh, WSL, bash, Windows
+/// Script Host, mshta, rundll32, Python, Node and the like), and arguments
+/// without `{path}` or with another `{name}`.
+///
+/// The editor opens only an existing file on a local drive that a Ctrl+click
+/// would open anyway, never a program or script. A link to a folder, a URL or
+/// any other target opens as before.
+@"editor-command": ?EditorCommand = null,
+
 /// Whether to start the window in a maximized state. This setting applies
 /// to new windows and does not apply to tabs, splits, etc. However, this setting
 /// will apply to all new windows, not just the first one.
@@ -6419,6 +6454,66 @@ test "profile keys: a line the loader refuses is reported at its line, without i
         try testing.expectEqualStrings("ok.exe", config.@"profile-command".get("ok").?);
         try testing.expectEqual(@as(usize, 0), config.@"profile-name".count());
     }
+}
+
+test "editor-command: a refused line is a config problem that quotes nothing, and the accepted value stays" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = try @import("editor_command.zig").testProgram(alloc, tmp.dir, "editor.exe");
+    defer alloc.free(exe);
+    const accepted = try std.fmt.allocPrint(alloc, "\"{s}\" -g {{path}}:{{line}}:{{col}}", .{exe});
+    defer alloc.free(accepted);
+    const text = try std.fmt.allocPrint(alloc, "editor-command = {s}\n" ++
+        "editor-command = C:\\Windows\\System32\\cmd.exe /c start secret-token {{path}}\n" ++
+        "editor-command = code --token=hidden-value {{path}}\n" ++
+        "editor-command = \"{s}\" --token=other-value\n", .{ accepted, exe });
+    defer alloc.free(text);
+
+    var cfg = try testLoadProfileText(alloc, text);
+    defer cfg.deinit();
+    const Want = struct { line: usize, message: []const u8 };
+    const wants = [_]Want{
+        .{ .line = 2, .message = "the program would run the file it is given" },
+        .{ .line = 3, .message = "the program must be its full path on a local drive" },
+        .{ .line = 4, .message = "the arguments need {path}" },
+    };
+    var found: usize = 0;
+    for (cfg._diagnostics.list.items) |diag| {
+        if (!std.mem.eql(u8, diag.key, "editor-command")) continue;
+        if (found == wants.len) return error.TestUnexpectedDiagnostic;
+        try testing.expectEqual(wants[found].line, diag.location.file.line);
+        testing.expect(std.mem.startsWith(u8, diag.message, wants[found].message)) catch |err| {
+            std.debug.print("line {d}: {s}\n", .{ wants[found].line, diag.message });
+            return err;
+        };
+        for ([_][]const u8{ "secret-token", "hidden-value", "other-value", "editor.exe" }) |hidden| {
+            try testing.expect(std.mem.indexOf(u8, diag.message, hidden) == null);
+        }
+        found += 1;
+    }
+    try testing.expectEqual(wants.len, found);
+
+    // The first line stays in force, and formats back as written.
+    const editor = cfg.@"editor-command" orelse return error.TestExpectedEditor;
+    try testing.expectEqualStrings(exe, editor.argv[0]);
+    const shown = try testFormatChanged(alloc, &cfg);
+    defer alloc.free(shown);
+    const line = try std.fmt.allocPrint(alloc, "editor-command = {s}\n", .{accepted});
+    defer alloc.free(line);
+    try testing.expect(std.mem.indexOf(u8, shown, line) != null);
+
+    // Unset by default, and an empty value unsets it again.
+    var defaults = try testLoadProfileText(alloc, "");
+    defer defaults.deinit();
+    try testing.expect(defaults.@"editor-command" == null);
+    const cleared_text = try std.fmt.allocPrint(alloc, "editor-command = {s}\neditor-command =\n", .{accepted});
+    defer alloc.free(cleared_text);
+    var cleared = try testLoadProfileText(alloc, cleared_text);
+    defer cleared.deinit();
+    try testing.expect(cleared.@"editor-command" == null);
 }
 
 test "a config line longer than the reader takes is reported once and the next line loads" {
@@ -11528,6 +11623,9 @@ pub const ShellIntegration = enum {
 
 /// See utf8-console.
 pub const Utf8Console = windows_shell.Utf8Console;
+
+/// See editor-command.
+pub const EditorCommand = @import("editor_command.zig").EditorCommand;
 
 /// See `visual-studio-profiles`.
 pub const VisualStudioProfiles = windows_shell.VisualStudioProfiles;

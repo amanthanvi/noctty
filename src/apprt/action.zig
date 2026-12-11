@@ -1063,6 +1063,13 @@ pub const OpenUrl = struct {
     /// path or arbitrary text rather than a well-formed URL.
     url: []const u8,
 
+    /// For `.unknown` link text that named a local file followed by a
+    /// compiler's line and column (`src/main.zig:12:5`): `url` is that
+    /// file, and this the place in it. Not part of the C struct.
+    location: ?Location = null,
+
+    pub const Location = @import("../os/local_path.zig").Location;
+
     /// Where the URL came from, used to decide how to open it.
     ///
     /// `text` and `html` come from Ghostty itself and can be opened

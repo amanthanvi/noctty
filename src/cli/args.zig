@@ -36,6 +36,14 @@ pub const Error = error{
     ProfileNoProgram,
     ProfileEnvNoName,
     ProfileNotUtf8,
+    /// A refused `editor-command` (`src/config/editor_command.zig`
+    /// `Error`). The message says why without quoting the value.
+    EditorCommandText,
+    EditorProgramNotAbsolute,
+    EditorProgramNotExe,
+    EditorProgramRefused,
+    EditorProgramMissing,
+    EditorPlaceholders,
 };
 
 /// Parse the command line arguments from iter into dst.
@@ -208,6 +216,13 @@ pub fn parse(
                 error.ProfileEnvNoName,
                 error.ProfileNotUtf8,
                 => |e| try formatProfileProblem(arena_alloc, key, value orelse "", e),
+                error.EditorCommandText,
+                error.EditorProgramNotAbsolute,
+                error.EditorProgramNotExe,
+                error.EditorProgramRefused,
+                error.EditorProgramMissing,
+                error.EditorPlaceholders,
+                => |e| editorCommandProblem(e),
                 else => try arena_alloc.printSentinel(
                     "unknown error {}",
                     .{err},
@@ -367,6 +382,24 @@ fn formatProfileProblem(
             .{id},
             0,
         ),
+        else => unreachable,
+    };
+}
+
+/// The message for a refused `editor-command`, which quotes nothing of the
+/// value.
+fn editorCommandProblem(err: anyerror) [:0]const u8 {
+    return switch (err) {
+        error.EditorCommandText => "holds a control or invisible character, or is not UTF-8",
+        error.EditorProgramNotAbsolute => "the program must be its full path on a local drive, such as " ++
+            "\"C:\\Program Files\\Microsoft VS Code\\Code.exe\"; PATH is not searched",
+        error.EditorProgramNotExe => "the program must be a Windows program (.exe), not a .cmd, .bat or .ps1 " ++
+            "script (for VS Code, name Code.exe, not code)",
+        error.EditorProgramRefused => "the program would run the file it is given (a shell, a script host, an " ++
+            "interpreter or a package manager's shim); name an editor",
+        error.EditorProgramMissing => "the program was not found on a local drive as written",
+        error.EditorPlaceholders => "the arguments need {path}; only {path}, {line} and {col} are filled in, " ++
+            "and only in the arguments",
         else => unreachable,
     };
 }

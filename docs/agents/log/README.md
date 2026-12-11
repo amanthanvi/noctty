@@ -503,7 +503,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `streamDelimiterEnding`, `parseIntoField`, `ProfileMap`,
   `Config.file_read_buffer_len`), a `command-palette-entry` action and the
   tagged-union parse it takes (`parseTaggedUnion`), Windows environment
-  expansion (`src/config/windows_shell.zig` `expandProfileText`),
+  expansion (`src/config/windows_shell.zig` `expandProfileText`), a
+  value that is a Windows command line and its write-back
+  (`src/config/editor_command.zig` `EditorCommand.formatEntry`),
   `--config-file` and
   `startup_cwd` on reload, diagnostics shown in the GUI, conditional replay
   (`Replay.Iterator`, `Config.finalize`, `loadTheme`,

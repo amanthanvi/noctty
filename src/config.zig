@@ -8,6 +8,7 @@ pub const conditional = @import("config/conditional.zig");
 pub const io = @import("config/io.zig");
 pub const string = @import("config/string.zig");
 pub const edit = @import("config/edit.zig");
+pub const editor_command = @import("config/editor_command.zig");
 pub const origin = @import("config/origin.zig");
 pub const pane_launch = @import("config/pane_launch.zig");
 pub const url = @import("config/url.zig");
