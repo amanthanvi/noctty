@@ -6997,11 +6997,15 @@ fn leadingIndentLen(line: []const u8) usize {
 }
 
 /// Return an assignment's key without treating literal value text as comments.
+/// A line written with a compatibility name that is a plain rename assigns
+/// the key it sets (`scrollback-limit` is `scrollback-limit-bytes`), as the
+/// loader reads it, so the last assignment is the last of either spelling.
 fn settingsAssignmentKey(line: []const u8) ?SettingsConfigKey {
     const stripped = std.mem.trimStart(u8, line, " \t");
     if (stripped.len == 0 or stripped[0] == '#' or stripped[0] == ';') return null;
     const eq = std.mem.indexOfScalar(u8, stripped, '=') orelse return null;
-    return std.meta.stringToEnum(SettingsConfigKey, std.mem.trimEnd(u8, stripped[0..eq], " \t"));
+    const name = std.mem.trimEnd(u8, stripped[0..eq], " \t");
+    return std.meta.stringToEnum(SettingsConfigKey, name) orelse configpkg.origin.alias(name).renamed;
 }
 
 fn appendSettingsPayload(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), payload: []const u8, ending: []const u8) !void {
@@ -9339,6 +9343,108 @@ test "win32 settings a reset of each kind of field saves its default and leaves 
     inline for (comptime std.enums.values(field_model.Kind)) |kind| {
         try std.testing.expectEqual(kind != .blur, kinds.contains(kind));
     }
+}
+
+test "win32 settings a save rewrites the last assignment of either spelling, so a reload gives the saved value" {
+    const alloc = std.testing.allocator;
+    // Before Ghostty 1.4's rename, Settings wrote `scrollback-limit`; the
+    // loader still takes it, and `background-blur-radius`, as plain
+    // renames. The last line of either spelling is the one in effect, so
+    // it is the one the save rewrites, with the name Settings writes.
+    const Case = struct { source: []const u8, edit: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        .{
+            .source = "# keep\nscrollback-limit = 2000\nfont-size = 13\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "# keep\nscrollback-limit-bytes = 5000\nfont-size = 13\n",
+        },
+        .{
+            .source = "scrollback-limit-bytes = 1000\nscrollback-limit = 2000\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 1000\nscrollback-limit-bytes = 5000\n",
+        },
+        .{
+            .source = "scrollback-limit = 2000\r\nscrollback-limit-bytes = 1000\r\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit = 2000\r\nscrollback-limit-bytes = 5000\r\n",
+        },
+        .{
+            .source = "background-blur = false\n  background-blur-radius = 20\n",
+            .edit = "background-blur = true\n",
+            .saved = "background-blur = false\n  background-blur = true\n",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("settings compatibility save of: {s}\n", .{case.source});
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        try settingsTestLoadText(&original, case.source);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try settingsTestLoadText(&pending, case.edit);
+        const edited = settingsUserEditedKeys(&original, &pending);
+        try std.testing.expectEqual(@as(usize, 1), edited.count());
+
+        const saved = try settingsTestSave(alloc, case.source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(case.saved, saved);
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        inline for (win32_settings.editable_keys) |key| {
+            try std.testing.expect(!pending.changed(&reloaded, key));
+        }
+    }
+}
+
+test "win32 settings a reset of the scrollback limit is not masked by a later line with its old name" {
+    const alloc = std.testing.allocator;
+    const field_model = @import("win32_settings_fields.zig");
+    const text = "scrollback-limit-bytes = 1000\nscrollback-limit = 2000\n";
+    var original = try configpkg.Config.default(alloc);
+    defer original.deinit();
+    try settingsTestLoadText(&original, text);
+    var defaults = try configpkg.Config.default(alloc);
+    defer defaults.deinit();
+    var reset = false;
+    inline for (field_model.form_fields) |row| if (comptime row.descriptor.key == .@"scrollback-limit-bytes") {
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try win32_settings.resetDraftRow(&pending, &original, &defaults, row);
+        const saved = try settingsTestSave(alloc, text, &original, &pending);
+        defer alloc.free(saved);
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        try std.testing.expect(!defaults.changed(&reloaded, .@"scrollback-limit-bytes"));
+        // The reset took the line in effect, and kept the earlier one.
+        try std.testing.expect(std.mem.startsWith(u8, saved, "scrollback-limit-bytes = 1000\nscrollback-limit-bytes = "));
+        try std.testing.expect(std.mem.indexOf(u8, saved, "scrollback-limit =") == null);
+        reset = true;
+    };
+    try std.testing.expect(reset);
+}
+
+test "win32 settings writes no key that a compatibility name sets other than by a plain rename" {
+    // A name that sets several keys, or a key for some values only, cannot
+    // be rewritten as one assignment of the key Settings edits, so the save
+    // does not read it as one (`settingsAssignmentKey`). That is right only
+    // while Settings writes none of those keys.
+    for (configpkg.Config.compatibility.keys()) |name| {
+        const alias = configpkg.origin.alias(name);
+        errdefer std.debug.print("settings compatibility name {s}\n", .{name});
+        try std.testing.expect(alias.keys.len != 0);
+        if (alias.renamed != null) continue;
+        inline for (win32_settings.editable_keys) |key| {
+            try std.testing.expect(std.mem.indexOfScalar(SettingsConfigKey, alias.keys, key) == null);
+        }
+    }
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"scrollback-limit-bytes"), settingsAssignmentKey("  scrollback-limit\t= 5000"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"background-blur"), settingsAssignmentKey("background-blur-radius = 20"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"copy-on-select"), settingsAssignmentKey("copy-on-select = true"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, null), settingsAssignmentKey("bold-is-bright = true"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, null), settingsAssignmentKey("cursor-invert-fg-bg = true"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, null), settingsAssignmentKey("# scrollback-limit = 5000"));
 }
 
 test "win32 settings fields found by a search and edited save themselves and leave the rest of the file as it was" {

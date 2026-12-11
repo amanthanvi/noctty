@@ -566,6 +566,25 @@ fn setsKey(name: []const u8, value: ?[]const u8, key: Key) bool {
     return std.mem.eql(u8, name, @tagName(key));
 }
 
+/// The keys a config line written with compatibility name `name` can set
+/// (empty for a name that is none), and whether it is a plain rename: one
+/// key, set whatever the value, so the line is an assignment of that key
+/// and can be written again as one (Settings' patcher,
+/// `settingsAssignmentKey`). A name that sets several keys, or a key only
+/// for some values, is no rename.
+pub const Alias = struct {
+    keys: []const Key,
+    renamed: ?Key,
+};
+
+pub fn alias(name: []const u8) Alias {
+    for (compatibility) |entry| if (std.mem.eql(u8, entry.name, name)) return .{
+        .keys = entry.keys,
+        .renamed = if (entry.when == .always and entry.keys.len == 1) entry.keys[0] else null,
+    };
+    return .{ .keys = &.{}, .renamed = null };
+}
+
 /// The keys `Config.compatibility`'s handlers set, and when. A handler runs
 /// only when the field's own parser refuses the argument, so a name that is
 /// also a field (`gtk-tabs-location`) sets the field for any other value.
