@@ -51,8 +51,9 @@ capable hardware device cannot be created. An unavailable D3D11 runtime or
 failed software initialization falls back to OpenGL. The host banner says
 which renderer a pane started on, and why, when you chose the D3D11 beta or a
 fallback happened in either direction. A pane that starts on OpenGL as
-configured shows no banner. Once OpenGL has failed to start, a later pane
-configured for OpenGL starts on Direct3D 11 without one. The inspector's panel
+configured shows no banner. Once OpenGL has failed to start, a later pane in
+the same process that is configured for OpenGL starts on Direct3D 11 without
+one. The inspector's panel
 gives the tab and pane counts and no renderer name, and `+version` reports
 whether the build includes the beta, not which renderer a pane uses. In a build
 that includes the beta (the default), each pane's start also writes
@@ -2643,9 +2644,9 @@ program: the empty paste consumes it, as in Windows Terminal. A program that
 exits without turning bracketed paste off leaves the shell receiving the empty
 paste on such a clipboard.
 
-A program that turned on Kitty paste events (mode 5522) gets a paste event
-instead of any of these pastes, whether bracketed paste is on or off: see
-[the Kitty clipboard protocol](#kitty-clipboard-protocol-osc-5522).
+In a writable pane, a program that turned on Kitty paste events (mode 5522)
+gets a paste event instead of any of these pastes, whether bracketed paste is
+on or off: see [the Kitty clipboard protocol](#kitty-clipboard-protocol-osc-5522).
 
 A clipboard of copied files is a paste like one of text, so Ctrl+Shift+V is
 consumed whether bracketed paste is on or off, and a paste prompt for a flagged
