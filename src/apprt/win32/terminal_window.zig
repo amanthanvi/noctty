@@ -5102,9 +5102,17 @@ pub const Surface = struct {
     /// (`tabStatusHeadline`), so a status the badge no longer shows, seen or
     /// ended, no longer colors the button. `progress-style = false` keeps it
     /// off the taskbar as it does the surface's own bar.
+    ///
+    /// A pane that reports nothing answers without its core config: a new
+    /// pane is in its tab, and so in every window-wide sync, while
+    /// `core_surface.init` runs (its actions reach the host's chrome), and
+    /// the config is not there yet. A status can only come from a running
+    /// core.
     pub fn taskbarAttention(self: *const Surface) win32_program_status.TaskbarAttention {
+        const attention = win32_program_status.TaskbarAttention.none.note(.of(self.program_status.headline()));
+        if (attention == .none) return .none;
         if (!self.core_surface.config.progress_style) return .none;
-        return win32_program_status.TaskbarAttention.none.note(.of(self.program_status.headline()));
+        return attention;
     }
 
     pub fn applyCursor(self: *Surface) bool {
