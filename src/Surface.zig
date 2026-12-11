@@ -3580,6 +3580,15 @@ pub fn launchesWsl(self: *const Surface) bool {
     };
 }
 
+/// The distribution named by `-d`/`--distribution` in this pane's `wsl.exe`
+/// launch command, or null when the pane is not WSL or its distribution is
+/// implicit (`termio.Exec.wslDistro`).
+pub fn wslDistro(self: *const Surface) ?[]const u8 {
+    return switch (self.io.backend) {
+        .exec => |*exec| exec.wslDistro(),
+    };
+}
+
 test "only a pane that is not WSL reads /c/x as C:\\x (#514)" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 

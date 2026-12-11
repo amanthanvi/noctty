@@ -111,8 +111,8 @@ pub fn drivePathToWindows(alloc: Allocator, drive: u8, rest: []const u8) Allocat
 /// or the UNC form Windows names a distro's files by.
 pub fn isWslPath(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "/") or
-        std.mem.startsWith(u8, path, "\\\\wsl.localhost\\") or
-        std.mem.startsWith(u8, path, "\\\\wsl$\\");
+        std.ascii.startsWithIgnoreCase(path, "\\\\wsl.localhost\\") or
+        std.ascii.startsWithIgnoreCase(path, "\\\\wsl$\\");
 }
 
 /// A distro's `\\wsl.localhost\D\rest` or `\\wsl$\D\rest` as its own `/rest`;
@@ -124,7 +124,7 @@ pub fn normalizeWslPath(alloc: Allocator, path: []const u8) Allocator.Error![]co
         "\\\\wsl.localhost\\",
         "\\\\wsl$\\",
     }) |prefix| {
-        if (!std.mem.startsWith(u8, path, prefix)) continue;
+        if (!std.ascii.startsWithIgnoreCase(path, prefix)) continue;
 
         const rest = path[prefix.len..];
         const distro_sep = std.mem.indexOfAny(u8, rest, "/\\") orelse return try alloc.dupe(u8, "/");

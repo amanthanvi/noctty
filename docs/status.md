@@ -145,7 +145,9 @@ Win32-validated VT protocol coverage is tracked in
   the way macOS Secure Keyboard Entry does.
 - Drag-and-drop of files, plain text, URLs, and HTML into a pane. Shift
   changes file/text handling, Ctrl suppresses file-path quoting, and Alt has
-  no assigned behavior.
+  no assigned behavior. WSL panes (and detected Git Bash panes) translate
+  dropped and pasted file paths to POSIX form (assuming WSL's default `/mnt`
+  automount root) and single-quote each path individually.
 - Per-pane docked scrollback search (`Ctrl+Shift+F`) with regex, case, and
   whole-word modes, result navigation, and match markers on the scrollbar.
 - Per-pane graphical scrollbars. `scrollbar = system` follows Windows'

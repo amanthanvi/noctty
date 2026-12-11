@@ -18,6 +18,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cf_html = @import("win32_clipboard_html.zig");
+const windows_shell = @import("../config/windows_shell.zig");
 
 // ---------------------------------------------------------------------------
 // Modifier flags
@@ -28,6 +29,27 @@ pub const Modifiers = packed struct {
     ctrl: bool = false,
     alt: bool = false,
     _padding: u5 = 0,
+};
+
+/// Target shell path conventions for dropped or pasted file paths (CF_HDROP).
+pub const FilePathStyle = union(enum) {
+    /// Native Windows paths quoted with `"..."` when shell-sensitive
+    /// characters are present.
+    windows,
+    /// POSIX paths for a WSL pane (`/mnt/x/...`, plus `/...` for matching
+    /// `\\wsl.localhost\<distro>` / `\\wsl$\<distro>`), single-quoted
+    /// individually for a POSIX shell.
+    wsl: struct {
+        /// The pane's explicit WSL distribution name (from `-d` /
+        /// `--distribution`), when known. Only `\\wsl.localhost\<distro>\...`
+        /// and `\\wsl$\<distro>\...` paths matching this distribution are
+        /// stripped to `/...`; other distributions and implicit-distro panes
+        /// keep their Windows UNC form.
+        distro: ?[]const u8 = null,
+    },
+    /// MSYS POSIX paths for a Git Bash pane (`/x/...`), single-quoted
+    /// individually for a POSIX shell.
+    msys,
 };
 
 // ---------------------------------------------------------------------------
@@ -96,7 +118,93 @@ pub fn parentDir(path: []const u8) []const u8 {
     return ".";
 }
 
-/// Produce a space-separated payload string from an array of file paths.
+/// Extract `<distro>` from a `\\wsl.localhost\<distro>...` or
+/// `\\wsl$\<distro>...` UNC path, or null when `path` is not a WSL UNC path
+/// or has an empty distribution component.
+fn wslUncDistro(path: []const u8) ?[]const u8 {
+    for ([_][]const u8{
+        "\\\\wsl.localhost\\",
+        "\\\\wsl$\\",
+    }) |prefix| {
+        if (!std.ascii.startsWithIgnoreCase(path, prefix)) continue;
+        const rest = path[prefix.len..];
+        const sep = std.mem.indexOfAny(u8, rest, "/\\") orelse rest.len;
+        if (sep == 0) return null;
+        return rest[0..sep];
+    }
+    return null;
+}
+
+/// Append `value` quoted as one POSIX shell word using single quotes, with
+/// each embedded `'` written as `'\''`.
+fn appendPosixSingleQuoted(
+    buf: *std.ArrayListUnmanaged(u8),
+    alloc: Allocator,
+    value: []const u8,
+) Allocator.Error!void {
+    try buf.append(alloc, '\'');
+    for (value) |c| {
+        if (c == '\'') {
+            try buf.appendSlice(alloc, "'\\''");
+        } else {
+            try buf.append(alloc, c);
+        }
+    }
+    try buf.append(alloc, '\'');
+}
+
+/// Translate one Windows path into its POSIX form for a WSL pane.
+///
+/// Reuses `windows_shell.pathToWsl`:
+/// - A drive-absolute path (`X:\a\b`, `x:/a/b`, or root `X:\`) becomes
+///   `/mnt/x/a/b` (or `/mnt/x`) with a lowercase drive letter and forward
+///   slashes. Assumes WSL's default `/mnt` automount root (if `/etc/wsl.conf`
+///   sets a custom `[automount] root`, this still emits `/mnt/<drive>` because
+///   no `wsl.exe` or `wslpath` process is spawned).
+/// - `\\wsl.localhost\<distro>\p` and `\\wsl$\<distro>\p` become `/p` (or `/`
+///   at the distro root) only when `distro` is non-null and matches `<distro>`
+///   ASCII case-insensitively. Because `windows_shell.pathToWsl` (via
+///   `os.path.normalizeWslPath`) strips the distribution name unconditionally,
+///   we check the distribution here first and leave non-matching or
+///   implicit-distribution WSL UNC paths in Windows form.
+/// - Any other UNC path (`\\server\share\...`) and any non-drive path stays
+///   unchanged in Windows form.
+///
+/// Ownership: the returned slice is owned by `alloc`.
+pub fn windowsPathToWsl(
+    alloc: Allocator,
+    path: []const u8,
+    distro: ?[]const u8,
+) Allocator.Error![]const u8 {
+    if (wslUncDistro(path)) |path_distro| {
+        const pane_distro = distro orelse return try alloc.dupe(u8, path);
+        if (pane_distro.len == 0 or !std.ascii.eqlIgnoreCase(path_distro, pane_distro)) {
+            return try alloc.dupe(u8, path);
+        }
+        return (try windows_shell.pathToWsl(alloc, path)) orelse try alloc.dupe(u8, path);
+    }
+
+    if (windows_shell.isDriveAbsolutePath(path)) {
+        return (try windows_shell.pathToWsl(alloc, path)) orelse try alloc.dupe(u8, path);
+    }
+
+    return try alloc.dupe(u8, path);
+}
+
+/// Translate one Windows path into its MSYS POSIX form for a Git Bash pane
+/// (`X:\a\b` -> `/x/a/b`, `X:\` -> `/x`), reusing `windows_shell.pathToMsys`.
+/// UNC and non-drive paths stay unchanged in Windows form.
+///
+/// Ownership: the returned slice is owned by `alloc`.
+pub fn windowsPathToMsys(
+    alloc: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    return (try windows_shell.pathToMsys(alloc, path)) orelse try alloc.dupe(u8, path);
+}
+
+/// Produce a space-separated payload string from an array of file paths for a
+/// native Windows shell.
 ///
 /// Each path is quoted with `"..."` when it contains shell-sensitive
 /// characters, with embedded `"` escaped as `\"`. Ctrl suppresses all
@@ -107,6 +215,31 @@ pub fn formatFilePayload(
     alloc: Allocator,
     paths: []const []const u8,
     modifiers: Modifiers,
+) Allocator.Error![]u8 {
+    return formatFilePayloadForStyle(alloc, paths, modifiers, .windows);
+}
+
+/// Produce a space-separated payload string from an array of file paths,
+/// formatted for `style` (native Windows, WSL POSIX, or MSYS Git Bash).
+///
+/// - `.windows`: unchanged Windows paths, double-quoted when
+///   `requiresQuoting` matches, with embedded `"` escaped as `\"`.
+/// - `.wsl`: each path is translated with `windowsPathToWsl` and single-quoted
+///   on its own for a POSIX shell (`'` written as `'\''`).
+/// - `.msys`: each path is translated with `windowsPathToMsys` and
+///   single-quoted on its own for a POSIX shell (`'` written as `'\''`).
+///
+/// In every style, Shift replaces each path with its parent directory before
+/// translation/quoting, Ctrl suppresses quoting (keeping translation for POSIX
+/// styles), and multiple paths are joined with a single space with no trailing
+/// space.
+///
+/// Ownership: the returned slice is owned by `alloc`.
+pub fn formatFilePayloadForStyle(
+    alloc: Allocator,
+    paths: []const []const u8,
+    modifiers: Modifiers,
+    style: FilePathStyle,
 ) Allocator.Error![]u8 {
     if (paths.len == 0) {
         return try alloc.alloc(u8, 0);
@@ -119,18 +252,42 @@ pub fn formatFilePayload(
         if (idx > 0) try buf.append(alloc, ' ');
 
         const path = if (modifiers.shift) parentDir(raw_path) else raw_path;
-        const needs_quote = !modifiers.ctrl and requiresQuoting(path);
+        switch (style) {
+            .windows => {
+                const needs_quote = !modifiers.ctrl and requiresQuoting(path);
 
-        if (needs_quote) try buf.append(alloc, '"');
+                if (needs_quote) try buf.append(alloc, '"');
 
-        for (path) |c| {
-            if (c == '"' and !modifiers.ctrl) {
-                try buf.append(alloc, '\\');
-            }
-            try buf.append(alloc, c);
+                for (path) |c| {
+                    if (c == '"' and !modifiers.ctrl) {
+                        try buf.append(alloc, '\\');
+                    }
+                    try buf.append(alloc, c);
+                }
+
+                if (needs_quote) try buf.append(alloc, '"');
+            },
+            .wsl => |wsl| {
+                const translated = try windowsPathToWsl(alloc, path, wsl.distro);
+                defer alloc.free(translated);
+
+                if (modifiers.ctrl) {
+                    try buf.appendSlice(alloc, translated);
+                } else {
+                    try appendPosixSingleQuoted(&buf, alloc, translated);
+                }
+            },
+            .msys => {
+                const translated = try windowsPathToMsys(alloc, path);
+                defer alloc.free(translated);
+
+                if (modifiers.ctrl) {
+                    try buf.appendSlice(alloc, translated);
+                } else {
+                    try appendPosixSingleQuoted(&buf, alloc, translated);
+                }
+            },
         }
-
-        if (needs_quote) try buf.append(alloc, '"');
     }
 
     return try buf.toOwnedSlice(alloc);
@@ -486,4 +643,140 @@ test "extractHtmlFragment: header offsets take precedence over markers" {
         "<html>hello world</html><!--StartFragment-->wrong<!--EndFragment-->";
     const frag = extractHtmlFragment(raw);
     try std.testing.expectEqualStrings("hello world", frag);
+}
+
+test "wsl-drop-paste: windowsPathToWsl table covers drives, roots, WSL UNC matching and other UNC" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        input: []const u8,
+        distro: ?[]const u8 = null,
+        expected: []const u8,
+    }{
+        .{ .input = "C:\\Users\\alice\\file.txt", .expected = "/mnt/c/Users/alice/file.txt" },
+        .{ .input = "C:\\", .expected = "/mnt/c" },
+        .{ .input = "d:\\", .expected = "/mnt/d" },
+        .{ .input = "d:\\src\\main.zig", .expected = "/mnt/d/src/main.zig" },
+        .{ .input = "C:/Users/alice/file.txt", .expected = "/mnt/c/Users/alice/file.txt" },
+        .{ .input = "C:\\Users\\café\\日本語\\😀.txt", .expected = "/mnt/c/Users/café/日本語/😀.txt" },
+        .{ .input = "\\\\wsl.localhost\\Ubuntu\\home\\alice\\file.txt", .distro = "Ubuntu", .expected = "/home/alice/file.txt" },
+        .{ .input = "\\\\wsl.localhost\\Ubuntu\\home\\alice\\file.txt", .distro = "ubuntu", .expected = "/home/alice/file.txt" },
+        .{ .input = "\\\\WSL.LOCALHOST\\Ubuntu\\home\\alice\\file.txt", .distro = "Ubuntu", .expected = "/home/alice/file.txt" },
+        .{ .input = "\\\\wsl$\\Ubuntu\\etc\\hosts", .distro = "Ubuntu", .expected = "/etc/hosts" },
+        .{ .input = "\\\\WSL$\\Ubuntu\\", .distro = "Ubuntu", .expected = "/" },
+        .{ .input = "\\\\wsl.localhost\\Ubuntu", .distro = "Ubuntu", .expected = "/" },
+        .{ .input = "\\\\wsl.localhost\\Debian\\home\\alice\\file.txt", .distro = "Ubuntu", .expected = "\\\\wsl.localhost\\Debian\\home\\alice\\file.txt" },
+        .{ .input = "\\\\wsl$\\Debian\\etc\\hosts", .distro = "Ubuntu", .expected = "\\\\wsl$\\Debian\\etc\\hosts" },
+        .{ .input = "\\\\wsl.localhost\\Ubuntu-22.04\\etc\\hosts", .distro = "Ubuntu", .expected = "\\\\wsl.localhost\\Ubuntu-22.04\\etc\\hosts" },
+        .{ .input = "\\\\wsl.localhost\\Ubuntu\\home\\alice\\file.txt", .distro = null, .expected = "\\\\wsl.localhost\\Ubuntu\\home\\alice\\file.txt" },
+        .{ .input = "\\\\wsl$\\Ubuntu\\etc\\hosts", .distro = null, .expected = "\\\\wsl$\\Ubuntu\\etc\\hosts" },
+        .{ .input = "\\\\wsl.localhost\\", .distro = "Ubuntu", .expected = "\\\\wsl.localhost\\" },
+        .{ .input = "\\\\server\\share\\dir\\file.txt", .distro = "Ubuntu", .expected = "\\\\server\\share\\dir\\file.txt" },
+        .{ .input = "\\\\server\\share\\dir\\file.txt", .distro = null, .expected = "\\\\server\\share\\dir\\file.txt" },
+        .{ .input = "C:relative.txt", .expected = "C:relative.txt" },
+    };
+
+    for (cases) |case| {
+        const got = try windowsPathToWsl(alloc, case.input, case.distro);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case.expected, got);
+    }
+}
+
+test "wsl-drop-paste: POSIX quoting and formatting table covers metacharacters, non-ASCII, multiple files and modifiers" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        paths: []const []const u8,
+        mods: Modifiers = .{},
+        distro: ?[]const u8 = null,
+        expected: []const u8,
+    }{
+        .{ .paths = &.{"C:\\Program Files\\my doc.txt"}, .expected = "'/mnt/c/Program Files/my doc.txt'" },
+        .{ .paths = &.{"C:\\Users\\o'connor\\it's.txt"}, .expected = "'/mnt/c/Users/o'\\''connor/it'\\''s.txt'" },
+        .{ .paths = &.{"C:\\weird\\say\"hi.txt"}, .expected = "'/mnt/c/weird/say\"hi.txt'" },
+        .{ .paths = &.{"C:\\tmp\\$HOME\\$(id).txt"}, .expected = "'/mnt/c/tmp/$HOME/$(id).txt'" },
+        .{ .paths = &.{"C:\\tmp\\`uname`.txt"}, .expected = "'/mnt/c/tmp/`uname`.txt'" },
+        .{ .paths = &.{"C:\\tmp\\hi!world.txt"}, .expected = "'/mnt/c/tmp/hi!world.txt'" },
+        .{ .paths = &.{"C:\\Users\\café\\résumé 日本語.txt"}, .expected = "'/mnt/c/Users/café/résumé 日本語.txt'" },
+        .{ .paths = &.{"C:\\"}, .expected = "'/mnt/c'" },
+        .{ .paths = &.{"e:\\work\\file.txt"}, .expected = "'/mnt/e/work/file.txt'" },
+        .{ .paths = &.{"\\\\wsl.localhost\\Ubuntu\\home\\a\\my file.txt"}, .distro = "Ubuntu", .expected = "'/home/a/my file.txt'" },
+        .{ .paths = &.{"\\\\wsl$\\Ubuntu\\var\\log\\it's.log"}, .distro = "Ubuntu", .expected = "'/var/log/it'\\''s.log'" },
+        .{ .paths = &.{"\\\\wsl.localhost\\Debian\\home\\a\\f.txt"}, .distro = "Ubuntu", .expected = "'\\\\wsl.localhost\\Debian\\home\\a\\f.txt'" },
+        .{ .paths = &.{"\\\\wsl.localhost\\Ubuntu\\home\\a\\f.txt"}, .distro = null, .expected = "'\\\\wsl.localhost\\Ubuntu\\home\\a\\f.txt'" },
+        .{ .paths = &.{"\\\\server\\share\\a b\\f.txt"}, .distro = "Ubuntu", .expected = "'\\\\server\\share\\a b\\f.txt'" },
+        // Quote each path on its own, joined by a single space with no trailing space.
+        .{ .paths = &.{ "C:\\a b", "C:\\c'd" }, .expected = "'/mnt/c/a b' '/mnt/c/c'\\''d'" },
+        .{
+            .paths = &.{
+                "C:\\plain\\a.txt",
+                "\\\\wsl.localhost\\Ubuntu\\home\\me\\b.txt",
+                "\\\\server\\share\\c.txt",
+            },
+            .distro = "Ubuntu",
+            .expected = "'/mnt/c/plain/a.txt' '/home/me/b.txt' '\\\\server\\share\\c.txt'",
+        },
+        .{ .paths = &.{"C:\\foo\\bar.txt"}, .mods = .{ .shift = true }, .expected = "'/mnt/c/foo'" },
+        .{ .paths = &.{"C:\\bar.txt"}, .mods = .{ .shift = true }, .expected = "'/mnt/c'" },
+        .{ .paths = &.{"\\\\wsl.localhost\\Ubuntu\\file.txt"}, .mods = .{ .shift = true }, .distro = "Ubuntu", .expected = "'/'" },
+        .{ .paths = &.{"C:\\Program Files\\it's.txt"}, .mods = .{ .ctrl = true }, .expected = "/mnt/c/Program Files/it's.txt" },
+        .{ .paths = &.{}, .expected = "" },
+    };
+
+    for (cases) |case| {
+        const got = try formatFilePayloadForStyle(alloc, case.paths, case.mods, .{ .wsl = .{ .distro = case.distro } });
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case.expected, got);
+    }
+}
+
+test "wsl-drop-paste: non-WSL formatting matches Windows payload byte-for-byte" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        paths: []const []const u8,
+        mods: Modifiers = .{},
+        expected: []const u8,
+    }{
+        .{ .paths = &.{"C:\\Users\\test\\file.txt"}, .expected = "C:\\Users\\test\\file.txt" },
+        .{ .paths = &.{"C:\\Program Files\\x"}, .expected = "\"C:\\Program Files\\x\"" },
+        .{ .paths = &.{"C:\\weird\\name\"escaped"}, .expected = "\"C:\\weird\\name\\\"escaped\"" },
+        .{ .paths = &.{ "C:\\a b\\x.txt", "C:\\plain\\y.txt" }, .expected = "\"C:\\a b\\x.txt\" C:\\plain\\y.txt" },
+        .{ .paths = &.{"\\\\wsl.localhost\\Ubuntu\\home\\a\\f.txt"}, .expected = "\\\\wsl.localhost\\Ubuntu\\home\\a\\f.txt" },
+        .{ .paths = &.{"\\\\server\\share\\a b\\f.txt"}, .expected = "\"\\\\server\\share\\a b\\f.txt\"" },
+        .{ .paths = &.{"C:\\foo\\bar.txt"}, .mods = .{ .shift = true }, .expected = "C:\\foo" },
+        .{ .paths = &.{"C:\\Program Files\\x"}, .mods = .{ .ctrl = true }, .expected = "C:\\Program Files\\x" },
+        .{ .paths = &.{}, .expected = "" },
+    };
+
+    for (cases) |case| {
+        const legacy = try formatFilePayload(alloc, case.paths, case.mods);
+        defer alloc.free(legacy);
+        const windows = try formatFilePayloadForStyle(alloc, case.paths, case.mods, .windows);
+        defer alloc.free(windows);
+        try std.testing.expectEqualStrings(case.expected, legacy);
+        try std.testing.expectEqualStrings(legacy, windows);
+    }
+}
+
+test "wsl-drop-paste: MSYS Git Bash translation and POSIX quoting table" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        paths: []const []const u8,
+        mods: Modifiers = .{},
+        expected: []const u8,
+    }{
+        .{ .paths = &.{"C:\\Users\\alice\\file.txt"}, .expected = "'/c/Users/alice/file.txt'" },
+        .{ .paths = &.{"C:\\"}, .expected = "'/c'" },
+        .{ .paths = &.{"d:\\work\\it's.txt"}, .expected = "'/d/work/it'\\''s.txt'" },
+        .{ .paths = &.{ "C:\\a b", "C:\\c'd" }, .expected = "'/c/a b' '/c/c'\\''d'" },
+        .{ .paths = &.{"\\\\server\\share\\a b\\f.txt"}, .expected = "'\\\\server\\share\\a b\\f.txt'" },
+        .{ .paths = &.{"C:\\foo\\bar.txt"}, .mods = .{ .shift = true }, .expected = "'/c/foo'" },
+        .{ .paths = &.{"C:\\Program Files\\x.txt"}, .mods = .{ .ctrl = true }, .expected = "/c/Program Files/x.txt" },
+        .{ .paths = &.{}, .expected = "" },
+    };
+
+    for (cases) |case| {
+        const got = try formatFilePayloadForStyle(alloc, case.paths, case.mods, .msys);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case.expected, got);
+    }
 }

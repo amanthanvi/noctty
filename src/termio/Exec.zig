@@ -208,6 +208,13 @@ pub fn launchesWsl(self: *const Exec) bool {
     return self.subprocess.wsl_launch;
 }
 
+/// The distribution named by `-d`/`--distribution` in this pane's `wsl.exe`
+/// launch command, or null when the pane is not WSL or its distribution is
+/// implicit (`Subprocess.wsl_distro`).
+pub fn wslDistro(self: *const Exec) ?[]const u8 {
+    return self.subprocess.wsl_distro;
+}
+
 /// Call to initialize the terminal state as necessary for this backend.
 /// This is called before any termio begins. This should not be called
 /// after termio begins because it may put the internal terminal state
@@ -896,6 +903,14 @@ const Subprocess = struct {
     /// surface may read it on its own thread (`Exec.launchesWsl`).
     wsl_launch: bool = false,
 
+    /// The distribution name given via `-d` or `--distribution` when this
+    /// launch starts `wsl.exe`, or null when the pane is not WSL, uses the
+    /// default distribution or `bash.exe`, or its command line cannot be
+    /// statically identified (for example a `cmd /C` pipeline or `%DISTRO%`).
+    /// Slice lives in `arena`; set by `init` and never changed, so the
+    /// surface may read it on its own thread (`Exec.wslDistro`).
+    wsl_distro: ?[]const u8 = null,
+
     rt_pre_exec_info: Command.RtPreExecInfo,
     rt_post_fork_info: Command.RtPostForkInfo,
     windows_job_object_plan: WindowsJobObjectPlan,
@@ -1263,6 +1278,10 @@ const Subprocess = struct {
         else
             false;
         if (wsl_launch) try wsl_env.forwardIdentity(&env, term_overridden);
+        const wsl_distro: ?[]const u8 = if (wsl_argv) |argv| distro: {
+            if (exec_command.windows_cmd_shell and !wsl_env.canProbeShell(exec_command.args[2])) break :distro null;
+            break :distro wsl_env.explicitDistribution(argv);
+        } else null;
         const wsl_probe: ?wsl_env.Probe = if (comptime builtin.os.tag == .windows) wsl: {
             const argv = wsl_argv orelse break :wsl null;
             if (term_overridden or std.mem.eql(u8, cfg.term, "xterm-256color")) break :wsl null;
@@ -1288,6 +1307,7 @@ const Subprocess = struct {
             .windows_job_object_plan = cfg.windows_job_object_plan,
             .wsl_probe = wsl_probe,
             .wsl_launch = wsl_launch,
+            .wsl_distro = wsl_distro,
 
             // Should be initialized with initTerminal call.
             .grid_size = .{},
@@ -3644,6 +3664,52 @@ test "a pane that starts WSL's bash.exe launcher runs WSL (#520 review)" {
             std.debug.print("case {d} WSLENV\n", .{index});
             return err;
         };
+    }
+}
+
+test "wsl-drop-paste: Exec records explicit WSL distribution from direct and shell launches" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const system_root = try std.testing.environ.getAlloc(a, "SystemRoot");
+    const system_bash = try std.fs.path.joinZ(a, &.{ system_root, "System32", "bash.exe" });
+    const system_bash_argv = [_][:0]const u8{system_bash};
+
+    const cases = [_]struct {
+        command: configpkg.Command,
+        wsl: bool,
+        distro: ?[]const u8,
+    }{
+        .{ .command = .{ .direct = &.{ "C:\\Windows\\System32\\wsl.exe", "-d", "Ubuntu" } }, .wsl = true, .distro = "Ubuntu" },
+        .{ .command = .{ .direct = &.{ "wsl.exe", "--distribution", "Debian", "--cd", "~" } }, .wsl = true, .distro = "Debian" },
+        .{ .command = .{ .shell = "wsl.exe -d \"My Distro\"" }, .wsl = true, .distro = "My Distro" },
+        .{ .command = .{ .direct = &.{"wsl.exe"} }, .wsl = true, .distro = null },
+        .{ .command = .{ .shell = "wsl.exe -d %DISTRO%" }, .wsl = true, .distro = null },
+        .{ .command = .{ .shell = "wsl.exe -d Ubuntu & wsl.exe -d Debian" }, .wsl = true, .distro = null },
+        .{ .command = .{ .direct = &system_bash_argv }, .wsl = true, .distro = null },
+        .{ .command = .{ .direct = &.{"C:\\Windows\\System32\\cmd.exe"} }, .wsl = false, .distro = null },
+        .{ .command = .{ .direct = &.{"C:\\Program Files\\Git\\bin\\bash.exe"} }, .wsl = false, .distro = null },
+    };
+
+    for (cases) |case| {
+        var exec = try Exec.init(testing.allocator, .{
+            .command = case.command,
+            .env = EnvMap.init(testing.allocator),
+            .resources_dir = null,
+            .term = "xterm-ghostty",
+            .rt_pre_exec_info = undefined,
+            .rt_post_fork_info = undefined,
+        });
+        defer exec.deinit();
+        try testing.expectEqual(case.wsl, exec.launchesWsl());
+        if (case.distro) |want| {
+            try testing.expectEqualStrings(want, exec.wslDistro() orelse return error.TestUnexpectedResult);
+        } else {
+            try testing.expectEqual(@as(?[]const u8, null), exec.wslDistro());
+        }
     }
 }
 

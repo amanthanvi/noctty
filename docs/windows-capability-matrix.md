@@ -576,7 +576,12 @@ Ghostty's GTK and macOS dialogs.
 
 CF_HTML copies also place a plain-text fallback on the clipboard. Dropped
 files, text, URLs, and HTML are converted to terminal input. Shift changes file/text handling, Ctrl
-suppresses file-path quoting, and Alt is reserved.
+suppresses file-path quoting, and Alt is reserved. For WSL panes, dropped files
+and pasted copied files (`CF_HDROP`) are translated to POSIX paths using WSL's
+default `/mnt` automount root (plus `/...` for matching `\\wsl.localhost` /
+`\\wsl$` paths) and single-quoted individually; detected Git Bash panes use
+MSYS `/x/...` form with the same single-quoting, while other panes keep Windows
+paths.
 
 `clipboard-codepoint-map` is applied by the shared selection formatter before
 plain, VT, or HTML bytes reach the clipboard. Clipboard reads, URL copies,

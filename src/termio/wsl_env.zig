@@ -257,6 +257,53 @@ fn selectorArgs(alloc: Allocator, argv: []const [:0]const u8) Allocator.Error!?[
     return try out.toOwnedSlice(alloc);
 }
 
+/// The distribution named by `-d` or `--distribution` in a `wsl.exe` session
+/// launch, or null when the command selects no single distribution by name
+/// (the default distribution, `--distribution-id`, `--system`, duplicate
+/// selectors, an unknown option, or a non-session command such as `--list`).
+/// Stops at `--`, `-e`/`--exec`, or the first non-option word so options
+/// belonging to the Linux command inside WSL are never read as `wsl.exe`'s.
+///
+/// The returned slice borrows directly from `argv`.
+pub fn explicitDistribution(argv: []const [:0]const u8) ?[]const u8 {
+    if (argv.len < 2) return null;
+
+    var distro: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        // The Linux command starts at `--`, at `-e`/`--exec`, or at the first
+        // word that is not an option; what follows is not wsl.exe's.
+        if (arg.len == 0 or arg[0] != '-' or std.mem.eql(u8, arg, "--") or
+            std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--exec")) break;
+
+        if (std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "--distribution")) {
+            if (i + 1 >= argv.len) return null;
+            const value = argv[i + 1];
+            if (value.len == 0 or distro != null) return null;
+            distro = value;
+            i += 1;
+            continue;
+        }
+
+        if (std.mem.eql(u8, arg, "-u") or std.mem.eql(u8, arg, "--user") or
+            std.mem.eql(u8, arg, "--cd") or std.mem.eql(u8, arg, "--shell-type"))
+        {
+            if (i + 1 >= argv.len) return null;
+            i += 1;
+            continue;
+        }
+
+        if (std.mem.startsWith(u8, arg, "--cd=")) continue;
+
+        // `--system`, `--distribution-id`, `--list`, `--shutdown`, etc.:
+        // either not a named user distribution or not a session launch.
+        return null;
+    }
+
+    return distro;
+}
+
 /// The command line that asks a distribution whether `term` has a terminfo
 /// entry: `argv[0]` (the `wsl.exe` that launches the session), the options
 /// picking the distribution and user, then `--exec infocmp <term>`. Null when
@@ -1745,4 +1792,39 @@ test "runProbe does not execute a PATHEXT sibling of a missing exe" {
     try env.put("PATHEXT", ".COM;.EXE;.BAT;.CMD");
     try std.testing.expectEqual(null, runProbe(alloc, &env, &.{ exe, "--exec", "infocmp", "xterm-ghostty" }, cwd));
     try std.testing.expectError(error.FileNotFound, td.dir.access(std.testing.io, "probe-executed.txt", .{}));
+}
+
+test "wsl-drop-paste: explicitDistribution parses -d and --distribution before Linux command" {
+    const cases = [_]struct {
+        argv: []const [:0]const u8,
+        expected: ?[]const u8,
+    }{
+        .{ .argv = &.{ "wsl.exe", "-d", "Ubuntu" }, .expected = "Ubuntu" },
+        .{ .argv = &.{ "C:\\Windows\\System32\\wsl.exe", "--distribution", "Debian" }, .expected = "Debian" },
+        .{ .argv = &.{ "wsl.exe", "--cd", "~", "-d", "Ubuntu" }, .expected = "Ubuntu" },
+        .{ .argv = &.{ "wsl.exe", "--cd=/tmp", "--user", "root", "--distribution", "My Distro", "--", "bash", "-d", "Other" }, .expected = "My Distro" },
+        .{ .argv = &.{ "wsl.exe", "-d", "Ubuntu", "-e", "ls", "-d", "/etc" }, .expected = "Ubuntu" },
+        .{ .argv = &.{ "wsl.exe", "-d", "Ubuntu", "--exec", "echo", "-d", "Other" }, .expected = "Ubuntu" },
+        .{ .argv = &.{ "wsl.exe", "--shell-type", "login", "-d", "Arch" }, .expected = "Arch" },
+        .{ .argv = &.{"wsl.exe"}, .expected = null },
+        .{ .argv = &.{ "wsl.exe", "--cd", "~" }, .expected = null },
+        .{ .argv = &.{ "wsl.exe", "echo", "-d", "Ubuntu" }, .expected = null },
+        .{ .argv = &.{ "wsl.exe", "--", "bash", "-d", "Ubuntu" }, .expected = null },
+        .{ .argv = &.{ "wsl.exe", "--cd", "-d" }, .expected = null },
+        .{ .argv = &.{ "wsl.exe", "-d" }, .expected = null },
+        .{ .argv = &.{ "wsl.exe", "-d", "" }, .expected = null },
+        .{ .argv = &.{ "wsl.exe", "-d", "Ubuntu", "-d", "Debian" }, .expected = null },
+        .{ .argv = &.{ "wsl.exe", "--distribution-id", "{12345678-1234-1234-1234-123456789abc}" }, .expected = null },
+        .{ .argv = &.{ "wsl.exe", "--system", "-d", "Ubuntu" }, .expected = null },
+        .{ .argv = &.{ "wsl.exe", "-d", "Ubuntu", "--update" }, .expected = null },
+    };
+
+    for (cases) |case| {
+        const actual = explicitDistribution(case.argv);
+        if (case.expected) |want| {
+            try std.testing.expectEqualStrings(want, actual orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), actual);
+        }
+    }
 }
