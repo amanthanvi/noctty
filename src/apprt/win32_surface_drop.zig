@@ -815,10 +815,10 @@ test "wsl-drop-paste: windowsPathToMsys converts Windows drive paths and keeps U
         input: []const u8,
         expected: []const u8,
     }{
-        .{ .input = "C:\\Users\\aman\\src", .expected = "/c/Users/aman/src" },
+        .{ .input = "C:\\Users\\alice\\src", .expected = "/c/Users/alice/src" },
         .{ .input = "C:\\", .expected = "/c" },
         .{ .input = "d:\\work\\file.txt", .expected = "/d/work/file.txt" },
-        .{ .input = "C:/Users/aman/src", .expected = "/c/Users/aman/src" },
+        .{ .input = "C:/Users/alice/src", .expected = "/c/Users/alice/src" },
         .{ .input = "\\\\server\\share\\dir\\file.txt", .expected = "\\\\server\\share\\dir\\file.txt" },
         .{ .input = "\\\\wsl.localhost\\Ubuntu\\home\\aman", .expected = "\\\\wsl.localhost\\Ubuntu\\home\\aman" },
         .{ .input = "C:relative.txt", .expected = "C:relative.txt" },
