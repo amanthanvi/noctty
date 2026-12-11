@@ -49,8 +49,8 @@ written for this fork.
 - **Know which tab needs you:** tools and coding agents that report their
   status ([OSC 7501](docs/windows.md#program-status-osc-7501)) mark their tab
   as working, blocked on you, done, or failed, and a notification tells you
-  when a background tab needs you. Claude Code and Codex do this without
-  setup; [prompt snippets](docs/agent-status.md) add your long commands.
+  when a background tab needs you. Claude Code and Codex do this
+  [without setup](docs/agent-status.md).
 - **Ghostty config and themes:** most Ghostty options and themes work as they
   are.
 - **Private by default:** no telemetry, and crash dumps never leave your PC.

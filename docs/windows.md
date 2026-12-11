@@ -1516,8 +1516,7 @@ they are idle, working (with optional progress), done, blocked on you (for a
 permission, an answer, or a sign-in), or failed. noctty answers the
 protocol's support query (`OSC 7501 ; ?`) and advertises it with the `Pst`
 terminfo capability, so a program can check before it reports. Claude Code
-and Codex report by themselves; [agent-status.md](agent-status.md) covers
-them and has prompt snippets that mark a tab when a long command ends.
+and Codex report by themselves: see [agent-status.md](agent-status.md).
 
 - **Tab badge.** A tab shows the most urgent status of the programs in its
   panes: a ring for working (a bright arc for the progress, when reported), a
