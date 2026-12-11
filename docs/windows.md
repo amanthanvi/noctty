@@ -49,8 +49,12 @@ renderer = d3d11
 D3D11 first tries hardware, then Microsoft's WARP software renderer if a
 capable hardware device cannot be created. An unavailable D3D11 runtime or
 failed software initialization falls back to OpenGL. Selection and fallback
-reasons appear in the host banner; the inspector shows the active backend and
-`+version` reports whether the build includes the beta.
+reasons appear in the host banner when a window starts on Direct3D 11, whether
+you chose it or fell back to it; an OpenGL window that starts normally shows no
+banner. The inspector's panel gives the tab and pane counts and no renderer
+name, and `+version` reports whether the build includes the beta, not which
+renderer a window uses. A startup log line, `renderer started backend=` with
+`opengl`, `d3d11` or `d3d11-warp`, goes to stderr.
 `renderer = d3d11-warp` selects WARP explicitly for driver diagnostics;
 `renderer = opengl` restores the default for newly created surfaces. Changing
 the backend preference does not interrupt an existing terminal session.
@@ -2642,6 +2646,43 @@ consumed whether bracketed paste is on or off, and a paste prompt for a flagged
 path takes the key too. The files are read on the UI thread with the clipboard
 open, as text is, so a source that renders them late (Explorer on a large
 folder or a network share) can stall the window for a moment.
+
+### Kitty clipboard protocol (OSC 5522)
+
+noctty serves the read side of the Kitty clipboard protocol (OSC 5522) for
+text, and nothing else:
+
+- A program that turns on Kitty paste events (mode 5522) gets a paste event
+  instead of the text when you paste. The event lists the clipboard's types:
+  `text/plain` when the clipboard holds text, and none otherwise. It carries a
+  one-time password, and no clipboard data is read for it.
+- The program's read of text with that password is served with no prompt, once.
+  A type listing needs no password. Without one, under the default
+  `clipboard-read = ask`, a read of data is answered `ENOSYS`, because Win32 has
+  no prompt for it yet. `clipboard-read = allow` serves it, and `deny` answers
+  `EPERM`.
+- Copied files and image formats are never listed or served.
+- Writes are not supported: a write is answered `ENOSYS`, or `EPERM` under
+  `clipboard-write = deny`, and the clipboard is not changed.
+
+### Images and remote agents
+
+An image copied to this PC's clipboard, from a screenshot tool, has no text, so
+noctty has no text to serve for it. With bracketed paste on, an image-only paste
+sends only the empty bracketed paste (`ESC[200~ESC[201~`); with bracketed paste
+off, it sends nothing. With paste events on (mode 5522), the event lists no
+types. No image bytes go to the program in any case.
+
+A program that reads the clipboard itself, such as an agent CLI running over
+SSH, reads the clipboard of the machine it runs on. Over SSH that is the remote
+host, which does not hold this PC's image, so pasting an image into it does not
+reach the agent.
+
+The workaround is to move the file yourself. Save the image to a file on this
+PC, copy it to the remote host over the SSH connection you already use (`scp`,
+or an SFTP client for the same host), and give the agent the path on the remote
+host. For example, from the folder that holds the file:
+`scp shot.png host:/home/you/shot.png`. noctty does not copy the file for you.
 
 ## Quick terminal and global hotkeys
 
