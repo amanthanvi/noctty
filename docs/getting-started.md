@@ -254,5 +254,7 @@ Explorer entry, then delete the folder. Neither removes
 - [status.md](status.md): what works, what is experimental, known caveats
 - [windows.md](windows.md): the Windows behavior reference
 - [automation.md](automation.md): drive noctty from the CLI
+- [agent-status.md](agent-status.md): coding agents and long commands in
+  background tabs
 - [HACKING.md](../HACKING.md) and [CONTRIBUTING.md](../CONTRIBUTING.md)
 - [Discussions](https://github.com/amanthanvi/noctty/discussions): questions
