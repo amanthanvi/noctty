@@ -4627,6 +4627,11 @@ pub const App = struct {
                         // step, which applies it for every window once.
                         surface.takeRuntimeConfig(value.config);
                         surface.setTabBackground(value.config.background);
+                        // `progress-style` may have changed: whether the pane's
+                        // status reaches the button is in its config, which
+                        // core stored before this action. A no-op while the
+                        // window's attention is what it showed.
+                        if (surface.host) |host| host.syncTaskbarAttention();
                         if (!self.app_wide_config_change) if (surface.host) |host| if (host.activeSurface() == surface) try window_state.applyConfig(host, value.config);
                         try surface.refreshScrollbarWindow();
                     },
@@ -7560,13 +7565,14 @@ pub const App = struct {
         // that follows a status change compares with what a sync last saw.
         const attention = host.taskbarAttention();
         host.taskbar_attention = attention;
-        const taskbar = if (self.taskbar_progress) |*value| value else return;
-        const hwnd = host.hwnd orelse return;
         const active = if (self.registry.activeSurfaceForHost(host_id)) |surface|
             surface.effectiveTaskbarProgress()
         else
             null;
         const report = win32_program_status.windowTaskbarReport(active, attention);
+        host.taskbar_report = report;
+        const taskbar = if (self.taskbar_progress) |*value| value else return;
+        const hwnd = host.hwnd orelse return;
         const state_name = if (report) |value| @tagName(value.state) else "remove";
         std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host_id, state_name, @tagName(attention) });
         taskbar.apply(hwnd, report) catch |err| {
@@ -7683,6 +7689,8 @@ pub const App = struct {
         found.host.syncSplitDim();
         self.commitShellSurfaceFocus(surface);
         runUiActionOrLog("input mode focus sync failed", found.host.refreshModeIndicator());
+        // The button follows the window's active pane, which this changed.
+        if (changed) self.syncTaskbarProgressForHost(found.host.id);
         return changed;
     }
 

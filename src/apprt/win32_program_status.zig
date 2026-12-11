@@ -34,6 +34,8 @@ const rgb = @import("win32_theme.zig").rgb;
 const osc = terminal.osc;
 const program_status = osc.program_status;
 pub const Report = osc.Command.ProgramStatus.Report;
+/// What the taskbar button shows: an OSC 9;4 report, as `taskbarReport` makes.
+pub const TaskbarReport = progress_report.Report;
 pub const State = osc.Command.ProgramStatus.State;
 pub const Kind = osc.Command.ProgramStatus.Kind;
 

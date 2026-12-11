@@ -27290,7 +27290,9 @@ test "win32 taskbar attention follows program status from tabs that are not in f
     w.app.acknowledgeTabWithForeground(&w.host, 1, hwnd);
     try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
 
-    // A failure in the tab behind, again, then a reset clears it.
+    // A failure in the tab behind, again, then a reset clears it. The test
+    // window is never shown, which would keep the host from syncing.
+    w.host.hwnd = null;
     w.host.active_tab = 0;
     try Send.report(&w.app, &w.p, &parser, "7501;state=error");
     try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
@@ -27377,6 +27379,124 @@ test "win32 taskbar attention drops when the tab or pane showing it closes, and 
         w.app.windowDestroyed(&w.q);
         try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
     }
+}
+
+/// Report `body` (an OSC 7501 body, with its number) from `surface`.
+fn sendProgramStatusForTest(app: *App, surface: *Surface, body: []const u8) !void {
+    var parser: terminal.osc.Parser = .init(std.testing.allocator);
+    defer parser.deinit();
+    parser.nextSlice(body);
+    try std.testing.expect(try app.performAction(
+        .{ .surface = surface.core() },
+        .program_status,
+        .{ .report = parser.end('\x1b').?.program_status.report },
+    ));
+}
+
+test "win32 the taskbar follows the pane the user clicks into, with a background tab blocked" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var w: ToastTestWindow = .{};
+    try w.init(false);
+    defer w.deinit();
+    defer w.front.program_status.deinit(std.testing.allocator);
+    defer w.q.program_status.deinit(std.testing.allocator);
+    const inserted = try toastTestSplit(&w);
+    defer {
+        var cleanup = inserted;
+        cleanup.deinit();
+    }
+    w.front.core().config.progress_style = true;
+    w.p.core().config.progress_style = true;
+    w.q.core().config.progress_style = true;
+    // Two panes of the window's second tab, each with its own OSC 9;4 value.
+    w.p.taskbar_progress = .{ .state = .set, .progress = 30 };
+    w.q.taskbar_progress = .{ .state = .set, .progress = 80 };
+    w.host.active_tab = 1;
+    _ = w.app.noteSurfaceFocused(&w.q);
+    _ = w.app.noteSurfaceFocused(&w.p);
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .set, .progress = 30 }),
+        w.host.taskbar_report,
+    );
+
+    // The first tab, behind, blocks: the button is paused at the active
+    // pane's value.
+    try sendProgramStatusForTest(&w.app, &w.front, "7501;state=blocked");
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 30 }),
+        w.host.taskbar_report,
+    );
+
+    // Clicking the other pane makes it the active one, and the value its own.
+    _ = w.app.noteSurfaceFocused(&w.q);
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 80 }),
+        w.host.taskbar_report,
+    );
+}
+
+test "win32 a progress-style change brings a background status on or off the taskbar" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var w: ToastTestWindow = .{};
+    try w.init(false);
+    defer w.deinit();
+    w.front.core().config.progress_style = true;
+    w.p.core().config.progress_style = true;
+    w.host.active_tab = 0;
+
+    try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+
+    // Core stores the pane's new config, then tells the runtime.
+    w.p.core().config.progress_style = false;
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.p.core() }, .config_change, .{ .config = &w.app.config }));
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+    try std.testing.expect(w.host.taskbar_report == null);
+
+    // On again by a reload, with no OSC 9;4 for core to replay: the status
+    // the pane still holds comes back.
+    w.p.core().config.progress_style = true;
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.p.core() }, .config_change, .{ .config = &w.app.config }));
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 100 }),
+        w.host.taskbar_report,
+    );
+}
+
+test "win32 a window that is not shown leaves the taskbar alone until it is shown" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var w: ToastTestWindow = .{};
+            try w.init(false);
+            defer w.deinit();
+            w.front.core().config.progress_style = true;
+            w.p.core().config.progress_style = true;
+            const hwnd = try createTestHostWindow();
+            defer _ = sys.DestroyWindow(hwnd);
+            w.host.hwnd = hwnd;
+            defer w.host.hwnd = null;
+            w.host.active_tab = 0;
+            try std.testing.expectEqual(@as(BOOL, 0), sys.IsWindowVisible(hwnd));
+
+            // A tab torn off into a window nobody has seen yet, or a window
+            // `toggle_visibility` hid: no sync, so no COM call for a button
+            // Explorer has not made, and nothing recorded as shown.
+            try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
+            try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+            try std.testing.expect(w.host.taskbar_report == null);
+
+            // Shown, the sync that follows the show still sees the change.
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+            try std.testing.expectEqual(
+                @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 100 }),
+                w.host.taskbar_report,
+            );
+        }
+    }.body);
 }
 
 /// Put `q` beside `p` in the second tab, the tab's focused pane staying
