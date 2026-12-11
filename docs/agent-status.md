@@ -61,9 +61,11 @@ it writes never reaches the pane.
 ## When the tab shows status but nothing else happens
 
 - A notification for a background tab needs `desktop-notifications = true`
-  (the default) and Windows letting noctty show notifications.
-- The taskbar button follows the active pane only, and
-  `progress-style = false` turns that off.
+  (the default). When Windows refuses the toast, noctty shows an in-app
+  banner instead.
+- The taskbar button shows the active pane's status only, and only while it
+  is working, blocked or failed: done shows no bar. `progress-style = false`
+  turns it off.
 
 ## Notifications from the agents themselves
 
@@ -79,9 +81,10 @@ tested.
 
 For a shell command that runs long, noctty can ring the bell or send a
 notification when it ends: set `notify-on-command-finish = unfocused` (it
-needs noctty's shell integration), add `notify-on-command-finish-action =
-bell,notify` for a notification, and change the 5-second threshold with
-`notify-on-command-finish-after`. This does not mark the tab for "Go to Tab
+needs noctty's shell integration, or a shell that marks its commands with
+OSC 133), add `notify-on-command-finish-action = bell,notify` for a
+notification (which also needs `desktop-notifications`), and change the
+5-second threshold with `notify-on-command-finish-after`. This does not mark the tab for "Go to Tab
 Needing Attention", which follows program status only.
 
 ## Go to the tab that needs you
