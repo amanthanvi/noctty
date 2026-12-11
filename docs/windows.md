@@ -2539,15 +2539,21 @@ Code, name `Code.exe`: the `code` command on `PATH` is a `.cmd` script.
 they are in, so `{path}:{line}:{col}` stays one argument; a location with
 only a line gives `{col}` the value 1. Write `{path}` without quotes. noctty
 starts the editor itself, without a shell, and quotes each argument, so a
-file name with spaces, `%`, `&` or `^` reaches the editor as written. A line
-that both starts and ends with a double quote loses that pair when the config
-is read, so do not end the line with one.
+file name with spaces, `%`, `&` or `^` reaches the editor as written. A value
+that both starts and ends with a double quote loses that outer pair when it is
+read, as every config value does, so such a value needs one more pair around
+it:
+
+```
+editor-command = ""C:\Program Files\Microsoft VS Code\Code.exe" --goto "{path}:{line}:{col}""
+```
 
 The config load refuses, as a config problem, a program that is not a full
 path to an existing `.exe`, a script (`.cmd`, `.bat`, `.ps1`), a package
 manager's shim, and a program that runs what it is given: cmd, PowerShell,
-pwsh, WSL, bash and other shells, Windows Script Host, mshta, rundll32,
-Python, Node and the like. Opening a file with one of those could run it.
+pwsh, WSL, bash, zsh, fish, Nushell, Elvish and other shells, Windows Script
+Host, mshta, rundll32, Python, Node and the like. Opening a file with one of
+those could run it.
 
 Only a link whose text ends in a line and column (`:12`, `:12:5`, `(12)` or
 `(12,5)`, each number from 1 to 2147483647) and names an existing file opens

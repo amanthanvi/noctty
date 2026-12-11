@@ -419,7 +419,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `win32_elevation.RelaunchProfile`), safe mode's
   `cmd.exe /D`, the `utf8-console` cmd preamble and how it names `chcp`
   (`prepareCmdUtf8`, `cmdUtf8Preamble`, `isPlainCmdPath` in
-  `src/config/windows_shell.zig`), `CreateProcessW` name resolution, Git
+  `src/config/windows_shell.zig`), `CreateProcessW` name resolution and
+  what it does with a file that is no program (`editor_launch.start` in
+  `src/os/editor_launch.zig`), Git
   Bash discovery, WSL (`wsl_env.zig`, the terminfo probe and its cache,
   `TERM`), the terminfo
   install (`win32_terminfo.zig`), `noctty +list-profiles`

@@ -76,7 +76,10 @@ fn writeArgument(writer: *std.Io.Writer, arg: []const u8) std.Io.Writer.Error!vo
 
 /// Starts `argv[0]`, the program's full path, with `argv` as its command
 /// line, inheriting no handle, and does not wait for it. The child starts on
-/// noctty's desktop, in noctty's directory and environment.
+/// noctty's desktop, in noctty's directory and environment. Give it only a
+/// checked program (`editor_command.checkProgram`): for a file with no PE
+/// image CreateProcessW can show Windows' modal "16-bit application" box,
+/// unless the inherited error mode hides it, and wait there.
 pub fn start(alloc: Allocator, argv: []const []const u8) !void {
     const application = try std.unicode.wtf8ToWtf16LeAllocZ(alloc, argv[0]);
     defer alloc.free(application);
@@ -88,9 +91,6 @@ pub fn start(alloc: Allocator, argv: []const []const u8) !void {
     if (windows_ext.CreateProcessW(application.ptr, line.ptr, null, null, 0, .{}, null, null, &startup, &process) == 0) {
         return switch (windows.GetLastError()) {
             .FILE_NOT_FOUND, .PATH_NOT_FOUND => error.FileNotFound,
-            // A file with no PE image: 216 on x64 Windows 11, where 193
-            // might be expected.
-            .BAD_EXE_FORMAT, .EXE_MACHINE_TYPE_MISMATCH => error.InvalidExe,
             else => error.StartFailed,
         };
     }
@@ -138,10 +138,5 @@ test "editor launch: a program that is not there is an error, and nothing else s
     const missing = try std.fs.path.join(std.testing.allocator, &.{ dir, "editor.exe" });
     defer std.testing.allocator.free(missing);
     try std.testing.expectError(error.FileNotFound, start(std.testing.allocator, &.{ missing, "x" }));
-    // A file that is no Windows program is refused by CreateProcessW.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "script.exe", .data = "@echo off\r\necho ran> \"%~dp0ran.txt\"\r\n" });
-    const script = try std.fs.path.join(std.testing.allocator, &.{ dir, "script.exe" });
-    defer std.testing.allocator.free(script);
-    try std.testing.expectError(error.InvalidExe, start(std.testing.allocator, &.{ script, "x" }));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "ran.txt", .{}));
 }

@@ -1636,15 +1636,18 @@ link: RepeatableLink = .{},
 ///     editor-command = "C:\Program Files\Notepad++\notepad++.exe" -n{line} {path}
 ///
 /// For VS Code, name `Code.exe`: the `code` command on `PATH` is a `.cmd`
-/// script. A value that starts and ends with a double quote loses that pair
-/// when the config is read, so do not end the line with a quote.
+/// script. A value that both starts and ends with a double quote loses that
+/// outer pair when it is read, as every config value does, so such a value
+/// needs one more pair around it:
+///
+///     editor-command = ""C:\Program Files\Microsoft VS Code\Code.exe" --goto "{path}:{line}:{col}""
 ///
 /// The value is checked when the config loads, and a refused one is a config
 /// problem: a program that is not a full path to an existing `.exe`, a
 /// script (`.cmd`, `.bat`, `.ps1`), a package manager's shim, or a program
-/// that runs what it is given (cmd, PowerShell, pwsh, WSL, bash, Windows
-/// Script Host, mshta, rundll32, Python, Node and the like), and arguments
-/// without `{path}` or with another `{name}`.
+/// that runs what it is given (cmd, PowerShell, pwsh, WSL, bash, zsh, fish,
+/// Nushell, Elvish, Windows Script Host, mshta, rundll32, Python, Node and
+/// the like), and arguments without `{path}` or with another `{name}`.
 ///
 /// The editor opens only an existing file on a local drive that a Ctrl+click
 /// would open anyway, never a program or script. A link to a folder, a URL or
@@ -6514,6 +6517,59 @@ test "editor-command: a refused line is a config problem that quotes nothing, an
     var cleared = try testLoadProfileText(alloc, cleared_text);
     defer cleared.deinit();
     try testing.expect(cleared.@"editor-command" == null);
+}
+
+test "editor-command: the documented lines load through the config file reader, and one that lost its outer quotes says why" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "Microsoft VS Code");
+    const code = try @import("editor_command.zig").testProgram(alloc, tmp.dir, "Microsoft VS Code/Code.exe");
+    defer alloc.free(code);
+    const zed = try @import("editor_command.zig").testProgram(alloc, tmp.dir, "zed.exe");
+    defer alloc.free(zed);
+
+    for ([_]struct { []const u8, []const u8, []const []const u8 }{
+        // docs/windows.md's form: the program quoted, the placeholders not.
+        .{ "editor-command = \"{exe}\" -g {path}:{line}:{col}\n", code, &.{ "-g", "{path}:{line}:{col}" } },
+        // A line that starts and ends with a quote, in one more pair.
+        .{ "editor-command = \"\"{exe}\" --goto \"{path}:{line}:{col}\"\"\n", code, &.{ "--goto", "{path}:{line}:{col}" } },
+        .{ "editor-command = \"\"{exe}\" \"{path}\"\"\n", zed, &.{"{path}"} },
+    }) |case| {
+        const text = try std.mem.replaceOwned(u8, alloc, case[0], "{exe}", case[1]);
+        defer alloc.free(text);
+        var cfg = try testLoadProfileText(alloc, text);
+        defer cfg.deinit();
+        for (cfg._diagnostics.list.items) |diag| try testing.expect(!std.mem.eql(u8, diag.key, "editor-command"));
+        const editor = cfg.@"editor-command" orelse return error.TestExpectedEditor;
+        try testing.expectEqual(case[2].len + 1, editor.argv.len);
+        try testing.expectEqualStrings(case[1], editor.argv[0]);
+        for (case[2], editor.argv[1..]) |want, got| try testing.expectEqualStrings(want, got);
+    }
+
+    // Without that pair the reader takes the outer quotes off: the program
+    // splits at its first space, or takes in the arguments, and the problem
+    // says why.
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "editor-command = \"{exe}\" --goto \"{path}:{line}:{col}\"\n", code, "the program must be a Windows program" },
+        .{ "editor-command = \"{exe}\" \"{path}\"\n", zed, "the arguments need {path}" },
+    }) |case| {
+        const text = try std.mem.replaceOwned(u8, alloc, case[0], "{exe}", case[1]);
+        defer alloc.free(text);
+        var cfg = try testLoadProfileText(alloc, text);
+        defer cfg.deinit();
+        try testing.expect(cfg.@"editor-command" == null);
+        var found = false;
+        for (cfg._diagnostics.list.items) |diag| {
+            if (!std.mem.eql(u8, diag.key, "editor-command")) continue;
+            try testing.expect(std.mem.startsWith(u8, diag.message, case[2]));
+            try testing.expect(std.mem.indexOf(u8, diag.message, "starts and ends with a double quote loses that pair") != null);
+            found = true;
+        }
+        try testing.expect(found);
+    }
 }
 
 test "a config line longer than the reader takes is reported once and the next line loads" {

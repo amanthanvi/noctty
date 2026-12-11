@@ -11,6 +11,7 @@ const formatterpkg = @import("formatter.zig");
 const global = @import("../global.zig");
 const local_path = @import("../os/local_path.zig");
 const os_path = @import("../os/path.zig");
+const shell_integration = @import("../termio/shell_integration.zig");
 
 /// Why a value was refused. `src/cli/args.zig` turns each into a message
 /// that quotes nothing of the value.
@@ -135,13 +136,15 @@ pub const EditorCommand = struct {
     }
 };
 
-/// Programs that run what they are given, by name without `.exe`: opening
-/// a file with one could run the file. The refusals of scripts and shims
-/// (`checkProgram`) cover the rest of the shells and launchers on `PATH`.
+/// Programs that run what they are given, by name without `.exe`, besides
+/// the shells noctty knows (`shell_integration.shellNamed`: cmd, PowerShell,
+/// bash, zsh, fish, Nushell, Elvish): opening a file with one could run the
+/// file. The refusals of scripts and shims (`checkProgram`) cover the rest
+/// of the shells and launchers on `PATH`.
 const runs_its_argument = [_][]const u8{
-    "cmd",     "powershell", "pwsh",   "wsl",      "bash",     "sh",      "conhost",  "wt",
-    "wscript", "cscript",    "mshta",  "rundll32", "regsvr32", "msiexec", "explorer", "sudo",
-    "runas",   "noctty",     "python", "pythonw",  "py",       "pyw",     "node",
+    "wsl",      "sh",      "conhost",  "wt",   "wscript", "cscript", "mshta",  "rundll32",
+    "regsvr32", "msiexec", "explorer", "sudo", "runas",   "noctty",  "python", "pythonw",
+    "py",       "pyw",     "node",
 };
 
 fn isExeName(name: []const u8) bool {
@@ -150,15 +153,17 @@ fn isExeName(name: []const u8) bool {
 
 fn runsItsArgument(exe_name: []const u8) bool {
     const stem = exe_name[0 .. exe_name.len - ".exe".len];
+    if (shell_integration.shellNamed(stem) != null) return true;
     for (runs_its_argument) |name| if (std.ascii.eqlIgnoreCase(stem, name)) return true;
     return false;
 }
 
 /// Checks `path` as an editor noctty may start: a full path on a local
-/// drive to an existing Windows program that is no `runs_its_argument`
-/// program and no Scoop shim. The file is opened through `local_path.open`,
-/// which contacts no share and refuses a link that leaves the local drives.
-/// The config load checks it, and the App again before each start.
+/// drive to an existing Windows program that is no shell, no
+/// `runs_its_argument` program and no Scoop shim. The file is opened
+/// through `local_path.open`, which contacts no share and refuses a link
+/// that leaves the local drives. The config load checks it, and the App
+/// again before each start.
 pub fn checkProgram(alloc: Allocator, path: []const u8) (Allocator.Error || Error)!void {
     if (!os_path.isDriveAbsolutePath(path) or std.mem.indexOfScalar(u8, path[2..], ':') != null)
         return error.EditorProgramNotAbsolute;
@@ -310,6 +315,8 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
         .{ "C:\\Windows\\System32\\wsl.exe vim {path}", error.EditorProgramRefused },
         .{ "\"C:\\Program Files\\Git\\bin\\BASH.EXE\" -c {path}", error.EditorProgramRefused },
         .{ "C:\\Windows\\System32\\rundll32.exe {path}", error.EditorProgramRefused },
+        .{ "C:\\Users\\me\\scoop\\apps\\nu\\current\\nu.exe {path}", error.EditorProgramRefused },
+        .{ "\"C:\\Program Files\\fish\\bin\\FISH.exe\" {path}", error.EditorProgramRefused },
         .{ "\"{dir}\\PwSh.EXE\" {path}", error.EditorProgramRefused },
         .{ "\"{dir}\\shimmed.exe\" {path}", error.EditorProgramRefused },
         // Scripts, and files that are no Windows program.
