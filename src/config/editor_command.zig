@@ -12,6 +12,7 @@ const global = @import("../global.zig");
 const local_path = @import("../os/local_path.zig");
 const os_path = @import("../os/path.zig");
 const shell_integration = @import("../termio/shell_integration.zig");
+const windows_ext = @import("../os/windows_ext.zig");
 
 /// Why a value was refused. `src/cli/args.zig` turns each into a message
 /// that quotes nothing of the value.
@@ -21,7 +22,7 @@ pub const Error = error{
     /// The program is not a full path on a local drive: PATH is never searched.
     EditorProgramNotAbsolute,
     /// The program, or the name its folder stores, is no `.exe`, or the
-    /// file is no Windows program.
+    /// file is no Windows program (`isProgramImage`).
     EditorProgramNotExe,
     /// The program runs what it is given (`runs_its_argument`), or is a
     /// Scoop shim, which starts another program, maybe through a shell.
@@ -142,9 +143,10 @@ pub const EditorCommand = struct {
 /// file. The refusals of scripts and shims (`checkProgram`) cover the rest
 /// of the shells and launchers on `PATH`.
 const runs_its_argument = [_][]const u8{
-    "wsl",      "sh",      "conhost",  "wt",   "wscript", "cscript", "mshta",  "rundll32",
-    "regsvr32", "msiexec", "explorer", "sudo", "runas",   "noctty",  "python", "pythonw",
-    "py",       "pyw",     "node",
+    "wsl",      "sh",      "conhost",  "wt",    "wscript", "cscript", "mshta",  "rundll32",
+    "regsvr32", "msiexec", "explorer", "sudo",  "runas",   "noctty",  "python", "pythonw",
+    "py",       "pyw",     "node",     "bun",   "perl",    "ruby",    "php",    "lua",
+    "tclsh",    "wish",    "java",     "javaw",
 };
 
 fn isExeName(name: []const u8) bool {
@@ -192,10 +194,11 @@ pub fn checkProgram(alloc: Allocator, path: []const u8) (Allocator.Error || Erro
     defer alloc.free(stored);
     if (!isExeName(stored)) return error.EditorProgramNotExe;
     if (runsItsArgument(stored)) return error.EditorProgramRefused;
-    // A script renamed `.exe` lacks the DOS header CreateProcessW wants.
-    var magic: [2]u8 = undefined;
-    const count = found.file.readPositionalAll(global.io(), &magic, 0) catch return error.EditorProgramMissing;
-    if (count != 2 or !std.mem.eql(u8, &magic, "MZ")) return error.EditorProgramNotExe;
+    // Anything but a Windows program can make CreateProcessW show Windows'
+    // modal 16-bit box on the UI thread (EDITOR-LAUNCH-16BIT).
+    var header: [image_header_len]u8 = undefined;
+    const count = found.file.readPositionalAll(global.io(), &header, 0) catch return error.EditorProgramMissing;
+    if (!isProgramImage(header[0..count])) return error.EditorProgramNotExe;
     // A Scoop shim reads `<name>.shim` beside it and starts what it names,
     // a `.cmd` or `.ps1` among them.
     const shim = try std.fmt.allocPrint(alloc, "{s}.shim", .{found.path[0 .. found.path.len - ".exe".len]});
@@ -206,6 +209,34 @@ pub fn checkProgram(alloc: Allocator, path: []const u8) (Allocator.Error || Erro
         return error.EditorProgramRefused;
     }
 }
+
+/// How much of a program `checkProgram` reads: its PE headers must start
+/// inside it.
+const image_header_len = 4096;
+
+/// Whether `header`, the start of a file, is a program CreateProcessW starts
+/// as one: an `MZ` header whose `e_lfanew` (at 0x3C) points to `PE\0\0`
+/// inside `header`, a file header for i386, AMD64 or ARM64 that marks an
+/// executable image and no DLL, and a PE32 or PE32+ optional header. A DOS
+/// program, a DLL or a damaged file is not.
+fn isProgramImage(header: []const u8) bool {
+    if (header.len < 0x40 or !std.mem.eql(u8, header[0..2], "MZ")) return false;
+    const pe = std.mem.readInt(u32, header[0x3c..0x40], .little);
+    // The signature, the 20-byte file header and the optional header's magic.
+    if (pe > header.len - 26 or !std.mem.eql(u8, header[pe..][0..4], "PE\x00\x00")) return false;
+    const file_header = header[pe + 4 ..][0..20];
+    switch (std.mem.readInt(u16, file_header[0..2], .little)) {
+        windows_ext.IMAGE_FILE_MACHINE_I386, windows_ext.IMAGE_FILE_MACHINE_AMD64, windows_ext.IMAGE_FILE_MACHINE_ARM64 => {},
+        else => return false,
+    }
+    const characteristics = std.mem.readInt(u16, file_header[18..20], .little);
+    if (characteristics & image_file_executable_image == 0 or characteristics & image_file_dll != 0) return false;
+    const magic = std.mem.readInt(u16, header[pe + 24 ..][0..2], .little);
+    return magic == 0x10b or magic == 0x20b;
+}
+
+const image_file_executable_image: u16 = 0x0002;
+const image_file_dll: u16 = 0x2000;
 
 /// The link opener's `isSafeLinkText` set: no control, bidi or invisible
 /// character, and valid UTF-8.
@@ -242,11 +273,79 @@ const Placeholders = struct {
     }
 };
 
-/// For tests: a stand-in editor `name` in `dir`, a file that starts as a
-/// Windows program does. Its full path, owned by `alloc`.
+/// For tests: a stand-in editor `name` in `dir`, whose headers pass
+/// `isProgramImage` and nothing else. No test may start it: CreateProcessW
+/// can show a modal box for it (EDITOR-LAUNCH-16BIT). Its full path, owned by
+/// `alloc`.
 pub fn testProgram(alloc: Allocator, dir: std.Io.Dir, name: []const u8) ![:0]u8 {
-    try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "MZ stand-in editor" });
+    const image = testImage(windows_ext.IMAGE_FILE_MACHINE_AMD64, image_file_executable_image, 0x20b);
+    try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = &image });
     return dir.realPathFileAlloc(std.testing.io, name, alloc);
+}
+
+/// For tests: a DOS header whose `e_lfanew` is 0x40, then `PE\0\0`, a file
+/// header with `machine` and `characteristics`, and an optional header's
+/// `magic`.
+fn testImage(machine: u16, characteristics: u16, magic: u16) [0x40 + 26]u8 {
+    var image: [0x40 + 26]u8 = @splat(0);
+    image[0..2].* = "MZ".*;
+    std.mem.writeInt(u32, image[0x3c..0x40], 0x40, .little);
+    image[0x40..0x44].* = "PE\x00\x00".*;
+    std.mem.writeInt(u16, image[0x44..0x46], machine, .little);
+    std.mem.writeInt(u16, image[0x56..0x58], characteristics, .little);
+    std.mem.writeInt(u16, image[0x58..0x5a], magic, .little);
+    return image;
+}
+
+test "editor command: only a PE program for i386, AMD64 or ARM64 counts as a Windows program" {
+    const exe = image_file_executable_image;
+    const amd64 = windows_ext.IMAGE_FILE_MACHINE_AMD64;
+    const valid = testImage(amd64, exe, 0x20b);
+    var past_end = valid;
+    std.mem.writeInt(u32, past_end[0x3c..0x40], valid.len - 25, .little);
+    var huge = valid;
+    std.mem.writeInt(u32, huge[0x3c..0x40], std.math.maxInt(u32), .little);
+    var dos_stub = valid;
+    dos_stub[0x40..0x44].* = "Th\x00\x00".*;
+    var stub_at_zero = valid;
+    std.mem.writeInt(u32, stub_at_zero[0x3c..0x40], 0, .little);
+    var padded: [0x400]u8 = @splat(0);
+    @memcpy(padded[0..0x40], valid[0..0x40]);
+    std.mem.writeInt(u32, padded[0x3c..0x40], 0x200, .little);
+    @memcpy(padded[0x200..][0..26], valid[0x40..]);
+    const x86 = testImage(windows_ext.IMAGE_FILE_MACHINE_I386, exe, 0x10b);
+    const arm64 = testImage(windows_ext.IMAGE_FILE_MACHINE_ARM64, exe | 0x0020, 0x20b);
+    const dll = testImage(amd64, exe | image_file_dll, 0x20b);
+    const not_executable = testImage(amd64, 0, 0x20b);
+    const arm32 = testImage(windows_ext.IMAGE_FILE_MACHINE_ARMNT, exe, 0x10b);
+    const unknown = testImage(0x1234, exe, 0x20b);
+    const rom = testImage(amd64, exe, 0x107);
+    for ([_]struct { []const u8, bool }{
+        .{ &x86, true },
+        .{ &valid, true },
+        .{ &arm64, true },
+        .{ &padded, true },
+        .{ "MZ", false },
+        .{ "MZ stand-in editor", false },
+        .{ "@echo off\r\n", false },
+        .{ "", false },
+        .{ &dos_stub, false },
+        .{ &stub_at_zero, false },
+        .{ &past_end, false },
+        .{ &huge, false },
+        .{ valid[0 .. valid.len - 1], false },
+        .{ valid[0..0x44], false },
+        .{ &dll, false },
+        .{ &not_executable, false },
+        .{ &arm32, false },
+        .{ &unknown, false },
+        .{ &rom, false },
+    }, 0..) |case, i| {
+        std.testing.expectEqual(case[1], isProgramImage(case[0])) catch |err| {
+            std.debug.print("case {d}\n", .{i});
+            return err;
+        };
+    }
 }
 
 test "editor command: a quoted program path and arguments are read as Windows reads them" {
@@ -292,11 +391,13 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
     const dir = std.fs.path.dirname(editor_exe).?;
     // Not a Windows program, whatever its name says.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "script.exe", .data = "@echo off\r\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dos.exe", .data = "MZ stand-in editor" });
     try tmp.dir.createDirPath(std.testing.io, "folder.exe");
     _ = try testProgram(alloc, tmp.dir, "run.cmd");
     _ = try testProgram(alloc, tmp.dir, "shimmed.exe");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "shimmed.shim", .data = "path = C:\\x\\x.cmd\r\n" });
     _ = try testProgram(alloc, tmp.dir, "PwSh.EXE");
+    var failed = false;
 
     for ([_]struct { []const u8, anyerror }{
         // PATH is never searched; `code` on PATH is a `.cmd` script.
@@ -317,6 +418,10 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
         .{ "C:\\Windows\\System32\\rundll32.exe {path}", error.EditorProgramRefused },
         .{ "C:\\Users\\me\\scoop\\apps\\nu\\current\\nu.exe {path}", error.EditorProgramRefused },
         .{ "\"C:\\Program Files\\fish\\bin\\FISH.exe\" {path}", error.EditorProgramRefused },
+        .{ "\"C:\\Program Files\\Git\\usr\\bin\\perl.exe\" {path}", error.EditorProgramRefused },
+        .{ "C:\\Ruby33-x64\\bin\\ruby.exe {path}", error.EditorProgramRefused },
+        .{ "\"C:\\Program Files\\Java\\jdk-21\\bin\\javaw.exe\" {path}", error.EditorProgramRefused },
+        .{ "C:\\tools\\bun.exe {path}", error.EditorProgramRefused },
         .{ "\"{dir}\\PwSh.EXE\" {path}", error.EditorProgramRefused },
         .{ "\"{dir}\\shimmed.exe\" {path}", error.EditorProgramRefused },
         // Scripts, and files that are no Windows program.
@@ -324,6 +429,7 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
         .{ "C:\\x\\run.ps1 {path}", error.EditorProgramNotExe },
         .{ "C:\\x\\.exe {path}", error.EditorProgramNotExe },
         .{ "\"{dir}\\script.exe\" {path}", error.EditorProgramNotExe },
+        .{ "\"{dir}\\dos.exe\" {path}", error.EditorProgramNotExe },
         // Nothing there, a folder, a name Windows would read as another.
         .{ "\"{dir}\\missing.exe\" {path}", error.EditorProgramMissing },
         .{ "\"{dir}\\folder.exe\" {path}", error.EditorProgramMissing },
@@ -342,12 +448,15 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
     }) |case| {
         const text = try std.mem.replaceOwned(u8, alloc, case[0], "{dir}", dir);
         var editor: EditorCommand = .{ .text = "kept", .argv = &.{} };
-        std.testing.expectError(case[1], editor.parseCLI(alloc, text)) catch |err| {
+        // Every case runs, so a failure names each line it concerns.
+        std.testing.expectError(case[1], editor.parseCLI(alloc, text)) catch {
             std.debug.print("editor-command = {s}\n", .{text});
-            return err;
+            failed = true;
+            continue;
         };
         try std.testing.expectEqualStrings("kept", editor.text);
     }
+    if (failed) return error.TestUnexpectedResult;
 
     // The control: the same folder's stand-in editor is taken.
     var editor: EditorCommand = undefined;

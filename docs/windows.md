@@ -2549,11 +2549,12 @@ editor-command = ""C:\Program Files\Microsoft VS Code\Code.exe" --goto "{path}:{
 ```
 
 The config load refuses, as a config problem, a program that is not a full
-path to an existing `.exe`, a script (`.cmd`, `.bat`, `.ps1`), a package
+path to an existing Windows program (an `.exe` for x86, x64 or ARM64, not a
+DLL or a DOS program), a script (`.cmd`, `.bat`, `.ps1`), a package
 manager's shim, and a program that runs what it is given: cmd, PowerShell,
 pwsh, WSL, bash, zsh, fish, Nushell, Elvish and other shells, Windows Script
-Host, mshta, rundll32, Python, Node and the like. Opening a file with one of
-those could run it.
+Host, mshta, rundll32, Python, Perl, Ruby, PHP, Lua, Tcl, Node, Bun, Java
+and the like. Opening a file with one of those could run it.
 
 Only a link whose text ends in a line and column (`:12`, `:12:5`, `(12)` or
 `(12,5)`, each number from 1 to 2147483647) and names an existing file opens
