@@ -5570,9 +5570,16 @@ pub const Host = struct {
     /// Recompute what tab `index` shows for its programs' status (OSC 7501)
     /// and repaint it when that changed. Assistive technology hears when
     /// what `ItemStatus` says changes other than by progress: a new state,
-    /// a new request or result, or another record taking the lead.
+    /// a new request or result, or another record taking the lead. Then the
+    /// taskbar button follows.
     pub fn refreshTabStatus(self: *Host, index: usize) void {
-        defer self.syncTaskbarAttention();
+        self.recomputeTabStatus(index);
+        self.syncTaskbarAttention();
+    }
+
+    /// `refreshTabStatus` without the taskbar sync, which looks at every pane
+    /// of the window: for a caller that recomputes many tabs and syncs once.
+    fn recomputeTabStatus(self: *Host, index: usize) void {
         if (index >= self.tabs.items.len) return;
         const tab = &self.tabs.items[index];
         const previous = tab.status_indicator;
@@ -5641,7 +5648,9 @@ pub const Host = struct {
     }
 
     fn refreshAllTabStatus(self: *Host) void {
-        for (0..self.tabs.items.len) |index| self.refreshTabStatus(index);
+        for (0..self.tabs.items.len) |index| self.recomputeTabStatus(index);
+        // One window-wide sync for the batch, not one per tab.
+        self.syncTaskbarAttention();
     }
 
     /// A tab joined or left the strip. Neither needs to change a selection (a
