@@ -647,15 +647,16 @@ pub const Host = struct {
     hidden_by_toggle: bool = false,
     tabs: std.ArrayListUnmanaged(Tab) = .empty,
     active_tab: usize = 0,
-    /// What the taskbar button last showed of the programs in every tab
-    /// (`taskbarAttention`), so `syncTaskbarAttention` updates it when news
-    /// comes from a tab that is not in front. Owned by
-    /// `App.syncTaskbarProgressForHost`.
+    /// What the programs in every tab asked of the taskbar button when
+    /// `App.syncTaskbarProgressForHost` last ran for this window
+    /// (`taskbarAttention`). Owned by that function.
     taskbar_attention: win32_program_status.TaskbarAttention = .none,
-    /// The report `App.syncTaskbarProgressForHost` last worked out for the
-    /// button, whether or not a taskbar could take it: what the window's
-    /// active pane and attention add up to. A test reads it where the
-    /// taskbar's COM object cannot be had.
+    /// The report that sync last worked out for the button, whether or not a
+    /// taskbar could take it: what the window's active pane and attention add
+    /// up to. `syncTaskbarAttention` compares it with `taskbarReportNow`, and
+    /// the sync's COM call is skipped only when both are null. A test reads
+    /// it where the taskbar's COM object cannot be had. Not updated while the
+    /// window is not shown.
     taskbar_report: ?win32_program_status.TaskbarReport = null,
     /// Retry failed label syncs even after layout has committed button placements.
     tab_buttons_dirty: bool = false,
@@ -5618,20 +5619,24 @@ pub const Host = struct {
         return attention;
     }
 
-    /// Update the taskbar button when the window's attention is not what it
+    /// What the button should show for this window now: the active pane's
+    /// own report with the window's attention put over it
+    /// (`win32_program_status.windowTaskbarReport`).
+    pub fn taskbarReportNow(self: *const Host) ?win32_program_status.TaskbarReport {
+        const active = if (self.activeSurface()) |surface| surface.effectiveTaskbarProgress() else null;
+        return win32_program_status.windowTaskbarReport(active, self.taskbarAttention());
+    }
+
+    /// Update the taskbar button when what it should show is not what it
     /// last showed. Runs wherever tab status is recomputed and wherever a
     /// tab leaves or joins the strip, so a background tab's news, its
     /// acknowledgement and its closing all reach the button without a timer.
-    ///
-    /// A window that is not shown has no taskbar button yet (a torn-off
-    /// tab's window before its first show, windows `toggle_visibility`
-    /// hid), and a call for it that fails would turn taskbar progress off
-    /// for the process. Nothing is recorded then, so the sync that follows
-    /// the show (`activateSurface`, or `showAfterToggle`) still sees the
-    /// change. A minimized window counts as shown: its button is the point.
+    /// The whole report is compared, not the attention alone: a pane's
+    /// config can make its own value eligible while the attention stays.
+    /// A window that is not shown is left to the sync that follows its show
+    /// (`App.syncTaskbarProgressForHost` does nothing for it).
     pub fn syncTaskbarAttention(self: *Host) void {
-        if (self.taskbarAttention() == self.taskbar_attention) return;
-        if (self.hwnd) |hwnd| if (sys.IsWindowVisible(hwnd) == 0) return;
+        if (std.meta.eql(self.taskbarReportNow(), self.taskbar_report)) return;
         self.app.syncTaskbarProgressForHost(self.id);
     }
 

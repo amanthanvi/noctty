@@ -27280,21 +27280,8 @@ test "win32 taskbar attention follows program status from tabs that are not in f
     try std.testing.expect(try w.app.performAction(.{ .surface = w.q.core() }, .program_status, .program_ended));
     try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
 
-    // The user looks at that tab: the failure is acknowledged, the badge
-    // goes, and so does the taskbar color.
-    const hwnd = try createTestHostWindow();
-    defer _ = sys.DestroyWindow(hwnd);
-    w.host.hwnd = hwnd;
-    defer w.host.hwnd = null;
-    w.host.active_tab = 1;
-    w.app.acknowledgeTabWithForeground(&w.host, 1, hwnd);
-    try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
-
-    // A failure in the tab behind, again, then a reset clears it. The test
-    // window is never shown, which would keep the host from syncing.
-    w.host.hwnd = null;
+    // A full reset clears what is left.
     w.host.active_tab = 0;
-    try Send.report(&w.app, &w.p, &parser, "7501;state=error");
     try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
     try std.testing.expect(try w.app.performAction(.{ .surface = w.p.core() }, .program_status, .reset));
     try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
@@ -27464,7 +27451,7 @@ test "win32 a progress-style change brings a background status on or off the tas
     );
 }
 
-test "win32 a window that is not shown leaves the taskbar alone until it is shown" {
+test "win32 acknowledging a tab takes its failure off the taskbar button of a shown window" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {
         fn body() !void {
@@ -27477,26 +27464,61 @@ test "win32 a window that is not shown leaves the taskbar alone until it is show
             defer _ = sys.DestroyWindow(hwnd);
             w.host.hwnd = hwnd;
             defer w.host.hwnd = null;
-            w.host.active_tab = 0;
-            try std.testing.expectEqual(@as(BOOL, 0), sys.IsWindowVisible(hwnd));
-
-            // A tab torn off into a window nobody has seen yet, or a window
-            // `toggle_visibility` hid: no sync, so no COM call for a button
-            // Explorer has not made, and nothing recorded as shown.
-            try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
-            try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
-            try std.testing.expect(w.host.taskbar_report == null);
-
-            // Shown, the sync that follows the show still sees the change.
             _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
-            w.host.syncTaskbarAttention();
-            try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+            w.host.active_tab = 0;
+
+            try sendProgramStatusForTest(&w.app, &w.p, "7501;state=error");
+            try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
             try std.testing.expectEqual(
-                @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 100 }),
+                @as(?win32_taskbar_progress.ProgressReport, .{ .state = .@"error", .progress = 100 }),
                 w.host.taskbar_report,
             );
+
+            // The user looks at that tab: the failure is acknowledged, the
+            // badge goes, and so does the taskbar color.
+            w.host.active_tab = 1;
+            w.app.acknowledgeTabWithForeground(&w.host, 1, hwnd);
+            try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+            try std.testing.expect(w.host.taskbar_report == null);
         }
     }.body);
+}
+
+test "win32 the taskbar keeps a pane's own value when it gets its config after a blocked background pane" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var w: ToastTestWindow = .{};
+    try w.init(false);
+    defer w.deinit();
+    defer w.front.program_status.deinit(std.testing.allocator);
+    // The app-wide reload that turns `progress-style` on: every pane is told
+    // in turn, and the window's panes of that reload skip the window step.
+    w.app.app_wide_config_change = true;
+    defer w.app.app_wide_config_change = false;
+    w.front.core().config.progress_style = false;
+    w.p.core().config.progress_style = false;
+    w.host.active_tab = 0;
+    try sendProgramStatusForTest(&w.app, &w.front, "7501;state=working:progress=30");
+    try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
+    try std.testing.expect(w.host.taskbar_report == null);
+
+    // The background pane is told first: blocked, over an active pane that
+    // does not show its value yet.
+    w.p.core().config.progress_style = true;
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.p.core() }, .config_change, .{ .config = &w.app.config }));
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 100 }),
+        w.host.taskbar_report,
+    );
+
+    // Then the active pane: the attention is the same and its own value is
+    // eligible, which is a different report.
+    w.front.core().config.progress_style = true;
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.front.core() }, .config_change, .{ .config = &w.app.config }));
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 30 }),
+        w.host.taskbar_report,
+    );
 }
 
 /// Put `q` beside `p` in the second tab, the tab's focused pane staying

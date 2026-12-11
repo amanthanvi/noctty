@@ -7560,19 +7560,30 @@ pub const App = struct {
 
     pub fn syncTaskbarProgressForHost(self: *App, host_id: u32) void {
         const host = self.registry.findHostById(host_id) orelse return;
+        // A window that is not shown has no taskbar button (a torn-off tab's
+        // window before its first show, a window `toggle_visibility` or a
+        // dismissed quick terminal hid), and a call that fails would turn
+        // taskbar progress off for every window. Nothing is worked out or
+        // recorded, so the sync that follows the show sees the difference:
+        // `activateSurface`, `Host.showAfterToggle`, the quick terminal's
+        // reopen. A minimized window counts as shown, as its button is the
+        // point; one with no HWND records without any COM call.
+        if (host.hwnd) |hwnd| if (sys.IsWindowVisible(hwnd) == 0) return;
         // What the window's other tabs ask of the button, whichever tab is
         // in front. Recorded even without a taskbar to tell, so the check
         // that follows a status change compares with what a sync last saw.
         const attention = host.taskbarAttention();
+        const report = host.taskbarReportNow();
+        const previous = host.taskbar_report;
         host.taskbar_attention = attention;
-        const active = if (self.registry.activeSurfaceForHost(host_id)) |surface|
-            surface.effectiveTaskbarProgress()
-        else
-            null;
-        const report = win32_program_status.windowTaskbarReport(active, attention);
         host.taskbar_report = report;
         const taskbar = if (self.taskbar_progress) |*value| value else return;
         const hwnd = host.hwnd orelse return;
+        // Hiding a window takes its button, and whether Explorer keeps the
+        // progress it had is not observable, so a report is applied again
+        // even when it is the one last applied. Nothing to show over nothing
+        // shown is no call.
+        if (report == null and previous == null) return;
         const state_name = if (report) |value| @tagName(value.state) else "remove";
         std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host_id, state_name, @tagName(attention) });
         taskbar.apply(hwnd, report) catch |err| {
