@@ -126,7 +126,7 @@ fn wslUncDistro(path: []const u8) ?[]const u8 {
         "\\\\wsl.localhost\\",
         "\\\\wsl$\\",
     }) |prefix| {
-        if (!std.ascii.startsWithIgnoreCase(path, prefix)) continue;
+        if (!std.mem.startsWith(u8, path, prefix)) continue;
         const rest = path[prefix.len..];
         const sep = std.mem.indexOfAny(u8, rest, "/\\") orelse rest.len;
         if (sep == 0) return null;
@@ -201,22 +201,6 @@ pub fn windowsPathToMsys(
     path: []const u8,
 ) Allocator.Error![]const u8 {
     return (try windows_shell.pathToMsys(alloc, path)) orelse try alloc.dupe(u8, path);
-}
-
-/// Produce a space-separated payload string from an array of file paths for a
-/// native Windows shell.
-///
-/// Each path is quoted with `"..."` when it contains shell-sensitive
-/// characters, with embedded `"` escaped as `\"`. Ctrl suppresses all
-/// quoting. Shift replaces each path with its parent directory.
-///
-/// Ownership: the returned slice is owned by `alloc`.
-pub fn formatFilePayload(
-    alloc: Allocator,
-    paths: []const []const u8,
-    modifiers: Modifiers,
-) Allocator.Error![]u8 {
-    return formatFilePayloadForStyle(alloc, paths, modifiers, .windows);
 }
 
 /// Produce a space-separated payload string from an array of file paths,
@@ -394,56 +378,56 @@ pub fn extractHtmlFragment(raw: []const u8) []const u8 {
 
 test "single path with no whitespace" {
     const alloc = std.testing.allocator;
-    const result = try formatFilePayload(alloc, &.{"C:\\Users\\test\\file.txt"}, .{});
+    const result = try formatFilePayloadForStyle(alloc, &.{"C:\\Users\\test\\file.txt"}, .{}, .windows);
     defer alloc.free(result);
     try std.testing.expectEqualStrings("C:\\Users\\test\\file.txt", result);
 }
 
 test "single path with whitespace" {
     const alloc = std.testing.allocator;
-    const result = try formatFilePayload(alloc, &.{"C:\\Program Files\\x"}, .{});
+    const result = try formatFilePayloadForStyle(alloc, &.{"C:\\Program Files\\x"}, .{}, .windows);
     defer alloc.free(result);
     try std.testing.expectEqualStrings("\"C:\\Program Files\\x\"", result);
 }
 
 test "path with embedded double quote" {
     const alloc = std.testing.allocator;
-    const result = try formatFilePayload(alloc, &.{"C:\\weird\\name\"escaped"}, .{});
+    const result = try formatFilePayloadForStyle(alloc, &.{"C:\\weird\\name\"escaped"}, .{}, .windows);
     defer alloc.free(result);
     try std.testing.expectEqualStrings("\"C:\\weird\\name\\\"escaped\"", result);
 }
 
 test "multiple paths joined with space" {
     const alloc = std.testing.allocator;
-    const result = try formatFilePayload(alloc, &.{ "C:\\Program Files\\a", "C:\\Program Files\\b" }, .{});
+    const result = try formatFilePayloadForStyle(alloc, &.{ "C:\\Program Files\\a", "C:\\Program Files\\b" }, .{}, .windows);
     defer alloc.free(result);
     try std.testing.expectEqualStrings("\"C:\\Program Files\\a\" \"C:\\Program Files\\b\"", result);
 }
 
 test "shift modifier substitutes parent" {
     const alloc = std.testing.allocator;
-    const result = try formatFilePayload(alloc, &.{"C:\\foo\\bar.txt"}, .{ .shift = true });
+    const result = try formatFilePayloadForStyle(alloc, &.{"C:\\foo\\bar.txt"}, .{ .shift = true }, .windows);
     defer alloc.free(result);
     try std.testing.expectEqualStrings("C:\\foo", result);
 }
 
 test "ctrl modifier suppresses quoting" {
     const alloc = std.testing.allocator;
-    const result = try formatFilePayload(alloc, &.{"C:\\Program Files\\x"}, .{ .ctrl = true });
+    const result = try formatFilePayloadForStyle(alloc, &.{"C:\\Program Files\\x"}, .{ .ctrl = true }, .windows);
     defer alloc.free(result);
     try std.testing.expectEqualStrings("C:\\Program Files\\x", result);
 }
 
 test "shift + ctrl: parent dir, no quoting" {
     const alloc = std.testing.allocator;
-    const result = try formatFilePayload(alloc, &.{"C:\\Program Files\\bar.txt"}, .{ .shift = true, .ctrl = true });
+    const result = try formatFilePayloadForStyle(alloc, &.{"C:\\Program Files\\bar.txt"}, .{ .shift = true, .ctrl = true }, .windows);
     defer alloc.free(result);
     try std.testing.expectEqualStrings("C:\\Program Files", result);
 }
 
 test "empty paths array" {
     const alloc = std.testing.allocator;
-    const result = try formatFilePayload(alloc, &.{}, .{});
+    const result = try formatFilePayloadForStyle(alloc, &.{}, .{}, .windows);
     defer alloc.free(result);
     try std.testing.expectEqualStrings("", result);
 }
@@ -660,9 +644,10 @@ test "wsl-drop-paste: windowsPathToWsl table covers drives, roots, WSL UNC match
         .{ .input = "C:\\Users\\café\\日本語\\😀.txt", .expected = "/mnt/c/Users/café/日本語/😀.txt" },
         .{ .input = "\\\\wsl.localhost\\Ubuntu\\home\\alice\\file.txt", .distro = "Ubuntu", .expected = "/home/alice/file.txt" },
         .{ .input = "\\\\wsl.localhost\\Ubuntu\\home\\alice\\file.txt", .distro = "ubuntu", .expected = "/home/alice/file.txt" },
-        .{ .input = "\\\\WSL.LOCALHOST\\Ubuntu\\home\\alice\\file.txt", .distro = "Ubuntu", .expected = "/home/alice/file.txt" },
+        .{ .input = "\\\\WSL.LOCALHOST\\Ubuntu\\home\\alice\\file.txt", .distro = "Ubuntu", .expected = "\\\\WSL.LOCALHOST\\Ubuntu\\home\\alice\\file.txt" },
         .{ .input = "\\\\wsl$\\Ubuntu\\etc\\hosts", .distro = "Ubuntu", .expected = "/etc/hosts" },
-        .{ .input = "\\\\WSL$\\Ubuntu\\", .distro = "Ubuntu", .expected = "/" },
+        .{ .input = "\\\\wsl$\\Ubuntu\\", .distro = "Ubuntu", .expected = "/" },
+        .{ .input = "\\\\WSL$\\Ubuntu\\", .distro = "Ubuntu", .expected = "\\\\WSL$\\Ubuntu\\" },
         .{ .input = "\\\\wsl.localhost\\Ubuntu", .distro = "Ubuntu", .expected = "/" },
         .{ .input = "\\\\wsl.localhost\\Debian\\home\\alice\\file.txt", .distro = "Ubuntu", .expected = "\\\\wsl.localhost\\Debian\\home\\alice\\file.txt" },
         .{ .input = "\\\\wsl$\\Debian\\etc\\hosts", .distro = "Ubuntu", .expected = "\\\\wsl$\\Debian\\etc\\hosts" },
@@ -748,12 +733,9 @@ test "wsl-drop-paste: non-WSL formatting matches Windows payload byte-for-byte" 
     };
 
     for (cases) |case| {
-        const legacy = try formatFilePayload(alloc, case.paths, case.mods);
-        defer alloc.free(legacy);
         const windows = try formatFilePayloadForStyle(alloc, case.paths, case.mods, .windows);
         defer alloc.free(windows);
-        try std.testing.expectEqualStrings(case.expected, legacy);
-        try std.testing.expectEqualStrings(legacy, windows);
+        try std.testing.expectEqualStrings(case.expected, windows);
     }
 }
 

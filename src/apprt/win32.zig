@@ -6738,7 +6738,6 @@ comptime {
     _ = win32_surface_drop.requiresQuoting;
     _ = win32_surface_drop.windowsPathToWsl;
     _ = win32_surface_drop.windowsPathToMsys;
-    _ = win32_surface_drop.formatFilePayload;
     _ = win32_surface_drop.formatFilePayloadForStyle;
     _ = win32_surface_drop.formatTextPayload;
     _ = win32_surface_drop.extractShellUrl;
@@ -24474,7 +24473,7 @@ test "security regression win32 paste WM_DROPFILES matches OLE formatting and cl
         "C:\\Program Files\\noctty.txt",
         "C:\\drop\\a& echo DROP_PROBE &.txt",
     };
-    const payload = try win32_surface_drop.formatFilePayload(std.testing.allocator, &paths, .{});
+    const payload = try win32_surface_drop.formatFilePayloadForStyle(std.testing.allocator, &paths, .{}, .windows);
     defer std.testing.allocator.free(payload);
 
     try std.testing.expectEqualStrings(

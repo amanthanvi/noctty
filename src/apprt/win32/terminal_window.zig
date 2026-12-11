@@ -4576,7 +4576,7 @@ pub const Surface = struct {
         return self.filePathStyle();
     }
 
-    // Must route through formatFilePayload + surfaceDropPayloadCallback so paste protection applies.
+    // Must route through formatFilePayloadForStyle + surfaceDropPayloadCallback so paste protection applies.
     pub fn handleDropFiles(self: *Surface, wParam: WPARAM) void {
         // `WM_DROPFILES` transfers ownership of the `HDROP` to us on every
         // path, so claim it before any early return.

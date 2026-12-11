@@ -2620,7 +2620,9 @@ single-quoted). Because detection comes from the pane's launch command, a WSL
 pane that later runs `ssh` to another host still translates Windows drive
 paths as `/mnt/...`. Panes started from the detected Git Bash profile
 translate drive paths to MSYS form (`'/c/a b/x.txt'`) and single-quote each
-path the same way.
+path the same way. The Git Bash profile can fall back to a `bash.exe` found
+only on `PATH` (MSYS2's or Cygwin's); it gets the same `/x/...` form, which
+Cygwin (`/cygdrive/x/...`) does not use.
 
 When a paste finds no text and no copied files on the clipboard, such as an
 image copied from a screenshot tool, and the program has bracketed paste on in
