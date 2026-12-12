@@ -10,7 +10,10 @@ looking at needs you.
 This page says what Claude Code and Codex need (nothing), what to check when
 a tab shows no status, and [what was tested](#what-was-tested). It was tested
 with the ConPTY that noctty ships, which noctty uses unless `noctty +version`
-says `ConPTY : inbox`.
+says `ConPTY : inbox`. A running noctty can also fall back to the in-box ConPTY
+after it starts, when the bundled one fails to create a pseudo console; it then
+shows a ConPTY fallback banner and logs a warning, while `noctty +version`,
+which creates no pseudo console, still says bundled.
 
 ## Claude Code
 
