@@ -14,8 +14,6 @@ const child_window = @import("child_window.zig");
 const chromeSyncOrLog = runtime.chromeSyncOrLog;
 const confirm_text = @import("confirm_text.zig");
 const confirmPromptUiaName = runtime.confirmPromptUiaName;
-const destroySubclassedWindow = runtime.destroySubclassedWindow;
-const detachChromeControlProvider = runtime.detachChromeControlProvider;
 const editSnapshot = child_window.editSnapshot;
 const hostButtonProc = runtime.hostButtonProc;
 const host_overlay_height = runtime.host_overlay_height;
@@ -156,6 +154,7 @@ fn overlayEditNameThunk(ctx: *anyopaque, buf: []u8) []const u8 {
         .search => "Search query",
         .surface_title => "Surface title",
         .tab_title => "Tab title",
+        .save_layout => "Layout name",
         .tab_overview => "Tab overview filter",
         .none, .confirm => "Overlay input",
     };
@@ -353,6 +352,14 @@ pub const HostControls = struct {
     pub fn ensureOverlayControls(self: *Host) !void {
         const hwnd = self.hwnd orelse return;
         if (self.overlay_edit_hwnd != null) return;
+        // Any `CreateWindowExW` below can fail. The guard above keys off
+        // `overlay_edit_hwnd`, so a control kept from a partial run would
+        // make every retry skip creation and leave the prompt without its
+        // later controls (an edit with no accept button: `showOverlay`
+        // returned without opening, and no later open could repair it).
+        // Unwind every control made so far, with its provider and saved
+        // wndproc, so the next open builds the whole set again.
+        errdefer self.destroyOverlayControls();
 
         self.overlay_label_hwnd = sys.CreateWindowExW(
             0,
@@ -374,16 +381,6 @@ pub const HostControls = struct {
             &self.overlay_title_uia_provider,
             &confirmTitleUiaName,
         );
-        // A later `CreateWindowExW` in this function can still fail. The
-        // guard at the top keys off `overlay_edit_hwnd`, so a retry after
-        // a partial run would skip straight past this control and
-        // overwrite its provider and saved wndproc without detaching
-        // them -- leaving a live HWND whose `GWLP_USERDATA` points at a
-        // Host that nothing will ever clean up through. Unwind instead.
-        errdefer {
-            detachChromeControlProvider(self.app, &self.overlay_title_uia_provider);
-            destroySubclassedWindow(&self.overlay_label_hwnd, &self.overlay_label_prev_proc);
-        }
 
         self.overlay_edit_hwnd = sys.CreateWindowExW(
             0,
@@ -453,10 +450,6 @@ pub const HostControls = struct {
             &self.overlay_body_uia_provider,
             &confirmBodyUiaName,
         );
-        errdefer {
-            detachChromeControlProvider(self.app, &self.overlay_body_uia_provider);
-            destroySubclassedWindow(&self.overlay_hint_hwnd, &self.overlay_hint_prev_proc);
-        }
 
         // Confirm preview. Read-only so it cannot be edited, multiline
         // with a vertical scrollbar so a long payload can be inspected,
@@ -752,6 +745,7 @@ pub const HostControls = struct {
         const initial_text = initial orelse "";
         _ = try self.setOverlayEditText(initial_text);
         self.overlay_text_surface = if (shape.follows_active_surface) self.activeSurface() else null;
+        self.save_layout_source_host_id = if (mode == .save_layout) self.id else null;
 
         // Keep the syncs: their return values still drive `refreshChrome`,
         // and the control text they write is what the confirm prompt's
@@ -820,6 +814,7 @@ pub const HostControls = struct {
         self.revertPaletteThemePreview();
         self.overlay_mode = .none;
         self.overlay_text_surface = null;
+        self.save_layout_source_host_id = null;
         self.clearOverlayCompletion();
         // A message raised while the overlay was open showed in its line and
         // goes with it, except one kept from a program's prompt
@@ -1048,6 +1043,7 @@ pub const HostControls = struct {
         return .{
             .mode = self.overlay_mode,
             .typed = std.mem.trim(u8, query, " \t\r\n"),
+            .raw_typed = query,
             .banner_kind = self.banner_kind,
             .banner = self.overlayBannerText(),
             .tab = if (surface) |value| self.app.hostTabStatus(value) else .{},
