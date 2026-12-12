@@ -752,6 +752,17 @@ test "origin: every compatibility name is mapped to the keys its handler sets" {
     }
 }
 
+test "origin: a compatibility name alias reads as a plain rename is one" {
+    // Its handler is `compatibilityRenamed` to that key, or the name is the
+    // key's own (`copy-on-select`), so a line with it can be written back
+    // as an assignment of the key.
+    inline for (compatibility) |entry| if (comptime alias(entry.name).renamed) |key| {
+        errdefer std.debug.print("origin: {s} is no plain rename of {s}\n", .{ entry.name, @tagName(key) });
+        const own = comptime std.mem.eql(u8, entry.name, @tagName(key));
+        try std.testing.expect(own or Config.compatibility.get(entry.name).? == cli_args.compatibilityRenamed(Config, @tagName(key)));
+    };
+}
+
 /// Command-line arguments with the places `Config.loadCliArgs` gives them.
 const TestArgs = struct {
     list: []const []const u8,

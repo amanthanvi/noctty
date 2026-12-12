@@ -7218,9 +7218,20 @@ pub fn patchOrAppendEdits(
                     const payload = std.mem.trimEnd(u8, scratch.written(), "\n");
                     const has_cr = std.mem.endsWith(u8, line, "\r");
                     const ending: []const u8 = if (has_cr) "\r\n" else if (index + 1 < lines.items.len) "\n" else dominant_ending;
-                    try out.appendSlice(alloc, line[0..leadingIndentLen(line)]);
-                    try appendSettingsPayload(alloc, out, payload, ending);
-                    if (has_cr) try out.append(alloc, '\r');
+                    // The line keeps its indentation unless that makes it
+                    // longer than the loader reads (`LineIterator.takes`),
+                    // which skips such a line whole: a name the rewrite
+                    // lengthens (`scrollback-limit` written back as
+                    // `scrollback-limit-bytes`) or a longer value.
+                    const start = out.items.len;
+                    for ([_][]const u8{ line[0..leadingIndentLen(line)], "" }) |indent| {
+                        out.shrinkRetainingCapacity(start);
+                        try out.appendSlice(alloc, indent);
+                        try appendSettingsPayload(alloc, out, payload, ending);
+                        if (has_cr) try out.append(alloc, '\r');
+                        const emitted = out.items[start..];
+                        if (cli_args.LineIterator.takes(emitted[0 .. std.mem.indexOfScalar(u8, emitted, '\n') orelse emitted.len])) break;
+                    }
                     if (index + 1 < lines.items.len) try out.append(alloc, '\n');
                     written.set(@backingInt(key));
                     handled = true;
@@ -9394,6 +9405,43 @@ test "win32 settings a save rewrites the last assignment of either spelling, so 
         inline for (win32_settings.editable_keys) |key| {
             try std.testing.expect(!pending.changed(&reloaded, key));
         }
+    }
+}
+
+test "win32 settings a save keeps a rewritten line no longer than the loader reads" {
+    const alloc = std.testing.allocator;
+    const max = cli_args.LineIterator.max_line_len;
+    const legacy = "scrollback-limit = 2000";
+    const short = "scrollback-limit-bytes = 1";
+    const saved_line = "scrollback-limit-bytes = 5000";
+    const Case = struct { source: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        // A line at the limit under the old name: with its indent, the
+        // longer name would make a line the loader skips, so the indent goes.
+        .{ .source = (comptime win32_repeat.repeat(" ", max - legacy.len)) ++ legacy ++ "\n", .saved = saved_line ++ "\n" },
+        // The same for a longer value under the line's own name.
+        .{ .source = (comptime win32_repeat.repeat(" ", max - short.len)) ++ short ++ "\n", .saved = saved_line ++ "\n" },
+        // An indent that leaves the line at the limit stays, a CRLF line's
+        // CR beyond it (`LineIterator.takes`).
+        .{ .source = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ legacy ++ "\r\n", .saved = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ saved_line ++ "\r\n" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("settings long line save of {d} bytes\n", .{case.source.len});
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        try settingsTestLoadText(&original, case.source);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try settingsTestLoadText(&pending, saved_line ++ "\n");
+
+        const saved = try settingsTestSave(alloc, case.source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(case.saved, saved);
+        // Read back with no problem (a skipped line is one), the saved value.
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        try std.testing.expectEqual(@as(usize, 5000), reloaded.@"scrollback-limit-bytes".value);
     }
 }
 
