@@ -258,19 +258,25 @@ pub fn checkProgram(alloc: Allocator, path: []const u8) (Allocator.Error || Erro
     const machine = imageMachine(header[0..count]);
     if (!machineRuns(nativeMachine(), machine, windows_ext.machineTypeAttributes(machine))) return error.EditorProgramNotExe;
     // A Scoop shim reads `<name>.shim` beside it and starts what it names,
-    // a `.cmd` or `.ps1` among them.
-    const shim = try std.fmt.allocPrint(alloc, "{s}.shim", .{found.path[0 .. found.path.len - ".exe".len]});
-    defer alloc.free(shim);
-    switch (try local_path.open(alloc, shim, .{ .cloud = .refuse })) {
-        .missing => {},
-        .found => |hit| {
-            hit.deinit(alloc);
-            return error.EditorProgramRefused;
-        },
-        // A `.shim` the open will not take (a cloud placeholder the shim
-        // would fetch, a link off the local drives) is still one the shim
-        // can read.
-        .refused => return error.EditorProgramRefused,
+    // a `.cmd` or `.ps1` among them. Beside both names: a shim reached by
+    // its 8.3 alias (`SHIMME~1.EXE`) keeps its `.shim` under the long one.
+    const folder = std.fs.path.dirname(found.path) orelse return error.EditorProgramMissing;
+    for ([_][]const u8{ std.fs.path.basename(found.path), stored }) |exe| {
+        const leaf = try std.fmt.allocPrint(alloc, "{s}.shim", .{exe[0 .. exe.len - ".exe".len]});
+        defer alloc.free(leaf);
+        const shim = try std.fs.path.join(alloc, &.{ folder, leaf });
+        defer alloc.free(shim);
+        switch (try local_path.open(alloc, shim, .{ .cloud = .refuse })) {
+            .missing => {},
+            .found => |hit| {
+                hit.deinit(alloc);
+                return error.EditorProgramRefused;
+            },
+            // A `.shim` the open will not take (a cloud placeholder the shim
+            // would fetch, a link off the local drives) is still one the
+            // shim can read.
+            .refused => return error.EditorProgramRefused,
+        }
     }
 }
 
@@ -660,6 +666,42 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
     var editor: EditorCommand = undefined;
     try editor.parseCLI(alloc, try std.fmt.allocPrint(alloc, "\"{s}\" {{path}}", .{editor_exe}));
     try std.testing.expectEqualStrings(editor_exe, editor.argv[0]);
+}
+
+test "editor command: a Scoop shim reached by its 8.3 alias is refused by its long name's .shim" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // In the temp folder: the checkout's drive may make no 8.3 names (a
+    // ReFS Dev Drive, a CI work drive).
+    var tmp = try @import("../os/TempDir.zig").init();
+    defer tmp.deinit();
+    const long = try testProgram(alloc, tmp.dir, "scoopeditor.exe");
+    const short = short: {
+        const GetShortPathNameW = struct {
+            extern "kernel32" fn GetShortPathNameW(long: [*:0]const u16, short: [*]u16, len: u32) callconv(.winapi) u32;
+        }.GetShortPathNameW;
+        const long_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, long);
+        var short_w: [std.os.windows.PATH_MAX_WIDE]u16 = undefined;
+        const len = GetShortPathNameW(long_w.ptr, &short_w, short_w.len);
+        if (len == 0 or len >= short_w.len) return error.Unexpected;
+        break :short try std.unicode.utf16LeToUtf8Alloc(alloc, short_w[0..len]);
+    };
+    if (std.mem.eql(u8, std.fs.path.basename(short), "scoopeditor.exe")) {
+        std.log.warn("no 8.3 alias for scoopeditor.exe; 8.3 names are off on this volume", .{});
+        return error.SkipZigTest;
+    }
+    const text = try std.fmt.allocPrint(alloc, "\"{s}\" {{path}}", .{short});
+
+    // The control: by its alias, without a `.shim`, the stand-in is taken.
+    var editor: EditorCommand = undefined;
+    try editor.parseCLI(alloc, text);
+    // With an inert `.shim` beside its long name, it is not.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "scoopeditor.shim", .data = "path = C:\\x\\x.cmd\r\n" });
+    var refused: EditorCommand = .{ .text = "kept", .argv = &.{} };
+    try std.testing.expectError(error.EditorProgramRefused, refused.parseCLI(alloc, text));
+    try std.testing.expectEqualStrings("kept", refused.text);
 }
 
 test "editor command: placeholders are filled inside their argument, and the value formats back" {

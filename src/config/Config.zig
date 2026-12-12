@@ -6557,12 +6557,12 @@ test "editor-command: the documented lines load through the config file reader, 
 
     // Without that pair the reader takes the outer quotes off: the program
     // splits at its first space, or takes in the arguments, and the problem
-    // says why. (Where the test folder's path holds a space, `zed.exe`'s
-    // splits at it too.)
-    const zed_splits = std.mem.indexOfScalar(u8, zed, ' ') != null;
-    for ([_]struct { []const u8, []const u8, []const u8 }{
-        .{ "editor-command = \"{exe}\" --goto \"{path}:{line}:{col}\"\n", code, "the program must be a Windows program" },
-        .{ "editor-command = \"{exe}\" \"{path}\"\n", zed, if (zed_splits) "the program must be a Windows program" else "the arguments need {path}" },
+    // says why. Which problem depends on where the test folder is (a space
+    // in its path splits `zed.exe`'s too, and `C:\tools.exe dir\...` splits
+    // into an `.exe` that is not there), so only the hint is checked.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "editor-command = \"{exe}\" --goto \"{path}:{line}:{col}\"\n", code },
+        .{ "editor-command = \"{exe}\" \"{path}\"\n", zed },
     }) |case| {
         const text = try std.mem.replaceOwned(u8, alloc, case[0], "{exe}", case[1]);
         defer alloc.free(text);
@@ -6572,7 +6572,6 @@ test "editor-command: the documented lines load through the config file reader, 
         var found = false;
         for (cfg._diagnostics.list.items) |diag| {
             if (!std.mem.eql(u8, diag.key, "editor-command")) continue;
-            try testing.expect(std.mem.startsWith(u8, diag.message, case[2]));
             try testing.expect(std.mem.indexOf(u8, diag.message, "starts and ends with a double quote loses that pair") != null);
             found = true;
         }
