@@ -400,11 +400,15 @@ pub const TargetLines = struct {
     }
 };
 
-/// The key an argument (`--key=value`, or `--key`) names, if any.
+/// The key an argument (`--key=value`, or `--key`) names, if any: by its
+/// name, or by a compatibility name that is a plain rename of it
+/// (`scrollback-limit` names `scrollback-limit-bytes`), as Settings' patcher
+/// reads a line (`settingsAssignmentKey`).
 fn argKey(arg: []const u8) ?Key {
     if (!std.mem.startsWith(u8, arg, "--")) return null;
     const body = arg[2..];
-    return std.meta.stringToEnum(Key, body[0 .. std.mem.indexOfScalar(u8, body, '=') orelse body.len]);
+    const name = body[0 .. std.mem.indexOfScalar(u8, body, '=') orelse body.len];
+    return std.meta.stringToEnum(Key, name) orelse origin.alias(name).renamed;
 }
 
 /// Write `key`'s value in `config` the way a config file sets it: a line
@@ -864,6 +868,22 @@ test "settings reference counts the lines of the config file that name each key"
     try testing.expectEqual(Lines{ .count = 2, .last = 5 }, lines.untaken[index(.keybind)]);
     try testing.expectEqual(Lines{}, lines.untaken[index(.theme)]);
     try testing.expectEqual(Lines{}, lines.set[index(.@"font-size")]);
+}
+
+test "settings reference counts a line with a renamed key's old name as naming that key" {
+    // A config that read nothing from the file, so no line was taken: a line
+    // written with a renamed key's old name names the key it sets.
+    var current = try Config.default(testing.allocator);
+    defer current.deinit();
+    var problems = try origin.Index.init(testing.allocator, &current);
+    defer problems.deinit(testing.allocator);
+    var lines = try TargetLines.init(testing.allocator, &problems, "f", "scrollback-limit = lots\n" ++
+        "font-size = 14\n" ++
+        "  background-blur-radius = 20\r\n");
+    defer lines.deinit(testing.allocator);
+    try testing.expectEqual(Lines{ .count = 1, .last = 1 }, lines.untaken[index(.@"scrollback-limit-bytes")]);
+    try testing.expectEqual(Lines{ .count = 1, .last = 3 }, lines.untaken[index(.@"background-blur")]);
+    try testing.expectEqual(Lines{ .count = 1, .last = 2 }, lines.untaken[index(.@"font-size")]);
 }
 
 test "settings reference rows carry the effective value, its count and the location" {
@@ -1513,6 +1533,12 @@ const changed_since = " when noctty read it; that line has changed since.";
 test "settings reference changed file: the same line, now a value the loader would refuse" {
     try expectChangedFile("font-size = 13\n", "font-size = abc\n", &.{
         .{ .key = .@"font-size", .text = "Set on line 1 of @" ++ changed_since ++ " Line 1 of @ mentions it, and does not take effect." },
+    });
+}
+
+test "settings reference changed file: a line with a renamed key's old name, now a value the loader would refuse" {
+    try expectChangedFile("font-size = 13\nscrollback-limit = 5000\n", "font-size = 13\nscrollback-limit = lots\n", &.{
+        .{ .key = .@"scrollback-limit-bytes", .text = "Set on line 2 of @" ++ changed_since ++ " Line 2 of @ mentions it, and does not take effect." },
     });
 }
 

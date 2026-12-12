@@ -85,9 +85,13 @@ count	src/termio/stream_handler.zig	1	history: the Debug-only real surfaceMessag
 count	src/testing/bounded_fuzz.zig	2	history: the campaign was first written for 0.15.2's fuzzer, and its byte adapter for 0.15's byte input (1B.6 item 18 settled 0.17.1's zero-length seed: docs/security-audit-paste-paths.md)
 count	src/update/github_releases.zig	2	history: why the updater's own zip extractor replaces std.zip.extract (0.15.2's flate and its `stream.err.?`) and reads a local extra area rather than discarding it (0.15.2's positional discard at the end of a file)
 count	src/update/http_windows.zig	1	history: identity coding first kept update bodies away from 0.15.2's std.compress decoders (#570)
+count	test/windows/bench-frame-pacing.ps1	1	the build-mode reader's documentation (HARNESS-BUILD-MODE-017, C2): the 0.15 `+version` spelling (`.ReleaseFast`) it still accepts beside Zig 0.17.1's std.lang.Optimize tag
 count	test/windows/ci-scripts.ps1	22	the ran-list compare's self-test fixtures: records built by 0.15.2, and the declared crossing 0.15.2=0.17.1 the compare accepts
 count	test/windows/flagship/contracts/Contracts.22-OpenFileDirectory.ps1	2	the contract's subject: product opens keep 0.15.2's refusal of a directory (ZIG017-OPENFILE-DIR-01), and a reviewed Linux site's reason
-count	test/windows/ran-list-approved-skips.tsv	4	approved skips whose requires names a 0.15.2 ReleaseSafe list (RQ16): main's lists until 1B lands, which the forward merges carry (see Qe9R-8)
+count	test/windows/flagship/contracts/Contracts.98-HarnessBuildMode.ps1	6	the build-mode contract's subject (HARNESS-BUILD-MODE-017, C2): its header names the 0.15 spelling, and its fixture lines are 0.15.2 `+version` output (captured from M-RF, or read from 0.15.2's std) that each harness must still map
+count	test/windows/hidden-win11-pkg23-ctrl-click.ps1	1	the build-mode reader's documentation (HARNESS-BUILD-MODE-017, C2): the 0.15 `+version` spelling (`.ReleaseFast`) it still accepts beside Zig 0.17.1's std.lang.Optimize tag
+count	test/windows/hidden-win11-working-set.ps1	1	the build-mode reader's documentation (HARNESS-BUILD-MODE-017, C2): the 0.15 `+version` spelling (`.ReleaseFast`) it still accepts beside Zig 0.17.1's std.lang.Optimize tag
+count	test/windows/interactive-win11-soak.ps1	1	the build-mode reader's documentation (HARNESS-BUILD-MODE-017, C2): the 0.15 `+version` spelling (`.ReleaseFast`) it still accepts beside Zig 0.17.1's std.lang.Optimize tag
 count	test/windows/ran-list-fixtures/bytes.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
 count	test/windows/ran-list-fixtures/dots_output.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
 count	test/windows/ran-list-fixtures/forge.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
