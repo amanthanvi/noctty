@@ -130,8 +130,8 @@ jobs:
 
       # The residue gate (ci/residue_gate17.py, PLAN.md section 7.8) enforces
       # on main: a finding, a stale allowance row, or a setup or input error
-      # fails the step. Its allowance is ci/residue-allow.tsv; a new mention
-      # needs a row there, and a row that permits nothing fails.
+      # fails the step. Version mentions are checked against
+      # ci/residue-allow.tsv, with exact counts where a row gives one.
       # It reads Zig only through ci/astdump.zig built with the tree's pinned
       # compiler, and it reads a fresh worktree of the commit, so files the
       # steps above leave in the checkout (ci/__pycache__) are not read.
