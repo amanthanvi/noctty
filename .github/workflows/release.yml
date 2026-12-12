@@ -237,7 +237,11 @@ jobs:
 
       - name: Run full test suite
         shell: pwsh
-        run: zig build test -Demit-test-exe=true -Dcustom-shaders=true --summary all --test-timeout 120s
+        # --test-timeout 240s, not 120s, as test.yml's full suite step (the 1B.6 timeout ruling, QR-63;
+        # ZIG017-DEBUG-TEST-TIME-01 in docs/agents/log/test-harnesses.md). Three tests run 45-60 s each
+        # in Debug on Zig 0.17.1 when run serially in CI, and timed out at 120 s in test.yml's
+        # four-shard run. A real hang still fails, 120 s later.
+        run: zig build test -Demit-test-exe=true -Dcustom-shaders=true --summary all --test-timeout 240s
 
       - name: Run native Win32 compositor tests
         shell: pwsh
