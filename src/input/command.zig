@@ -501,6 +501,12 @@ fn actionCommands(action: Action.Key) []const Command {
             .description = "Prompt for a new title for the current window.",
         }},
 
+        .prompt_save_layout => comptime &.{.{
+            .action = .prompt_save_layout,
+            .title = "Save Current Window as Layout…",
+            .description = "Prompt for a name and save the current window as a layout.",
+        }},
+
         .new_split => comptime &.{
             .{
                 .action = .{ .new_split = .left },
@@ -868,4 +874,15 @@ test "command defaults expose last-command and prompt navigation verbs" {
     }
 
     for (found) |value| try std.testing.expect(value);
+}
+
+test "command defaults register prompt_save_layout palette entry" {
+    var count: usize = 0;
+    for (defaults, defaultsC) |cmd, cval| {
+        if (std.mem.eql(u8, std.mem.span(cval.action), "prompt_save_layout")) {
+            count += 1;
+            try std.testing.expectEqualStrings("Save Current Window as Layout…", cmd.title);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), count);
 }

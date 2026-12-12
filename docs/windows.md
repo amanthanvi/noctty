@@ -48,9 +48,17 @@ renderer = d3d11
 
 D3D11 first tries hardware, then Microsoft's WARP software renderer if a
 capable hardware device cannot be created. An unavailable D3D11 runtime or
-failed software initialization falls back to OpenGL. Selection and fallback
-reasons appear in the host banner; the inspector shows the active backend and
-`+version` reports whether the build includes the beta.
+failed software initialization falls back to OpenGL. The host banner says
+which renderer a pane started on, and why, when you chose the D3D11 beta or a
+fallback happened in either direction. A pane that starts on OpenGL as
+configured shows no banner. Once OpenGL has failed to start, a later pane in
+the same process starts on Direct3D 11 without one when it is configured for
+OpenGL, or for the D3D11 beta with a background image or custom shaders, which
+Direct3D 11 then leaves out. The inspector's panel
+gives the tab and pane counts and no renderer name, and `+version` reports
+whether the build includes the beta, not which renderer a pane uses. In a build
+that includes the beta (the default), each pane's start also writes
+`renderer started backend=` with `opengl`, `d3d11` or `d3d11-warp` to stderr.
 `renderer = d3d11-warp` selects WARP explicitly for driver diagnostics;
 `renderer = opengl` restores the default for newly created surfaces. Changing
 the backend preference does not interrupt an existing terminal session.
@@ -266,7 +274,8 @@ above:
   [named layout](#named-layouts) in a new window. A layout records the profile
   each pane was opened with, not the command running in it (typing `wsl` in a
   PowerShell tab saves PowerShell). Open the tab from the profile (palette `~`
-  or the [▾] menu), then `save_layout:<name>` from a window with that one tab;
+  or the [▾] menu), then run **Save Current Window as Layout…** from the
+  command palette (or `save_layout:<name>`) from a window with that one tab;
   the layout then opens it on one key press, with no UAC prompt, in the noctty
   that runs the binding (so at that noctty's own level). This works for
   profiles that restore, such as a shell or a WSL distribution. A layout never
@@ -2267,11 +2276,15 @@ starts one shell per pane, using the working directories and profiles the
 file names. Anyone who can write to that directory can influence what your
 next layout launch runs, exactly as they could by editing your config.
 
-Bind `save_layout:<name>` to save or atomically replace a layout, and
-`launch_layout:<name>` to open it in a new window. Saved layouts also appear
-in the command palette as `Launch layout: <name>`. From the command line,
-`noctty +new-window --launch-layout=<name>` forwards the request to a
-running instance or launches cold when none is running.
+Run **Save Current Window as Layout…** from the command palette (or bind
+`prompt_save_layout`) to prompt for a name and save the window the prompt was
+opened from; if a layout with that name already exists, noctty asks once before
+replacing it. You can also bind `save_layout:<name>` to save or atomically
+replace a layout directly, and `launch_layout:<name>` to open it in a new
+window. Saved layouts appear in the command palette as `Launch layout: <name>`
+(filter with `^`). From the command line,
+`noctty +new-window --launch-layout=<name>` forwards the request to a running
+instance or launches cold when none is running.
 
 The warm (running-instance) half of that command is not a forwarded
 configuration argument. It is a dedicated IPC request whose whole payload
@@ -2594,7 +2607,22 @@ scrolling.
 
 Pasting a clipboard that holds text sends the text, bracketed when the
 program turned on bracketed paste (mode 2004), after the usual paste
-protection.
+protection. When the paste prompt asks, its body line says why, such as
+"It contains a line break, which can run a command." With
+`clipboard-paste-protection` on, text that reads differently from what runs
+asks first even when it would be bracketed: a hidden bidirectional-text
+control ("Trojan Source": `U+202A`-`U+202E`, `U+2066`-`U+2069`), a C1
+control, a Unicode line or paragraph separator, or Unicode tag characters
+outside the England, Scotland and Wales flag emoji. Emoji, Arabic, Persian,
+Hebrew and Thai text, with
+their joiners and directional marks, pastes without asking. The full list is
+in the [capability matrix](windows-capability-matrix.md#clipboard-and-drag-drop).
+Paste protection covers the pastes noctty makes (the ways listed below,
+copied files, drops and quick select). Ctrl+V is not bound, so it reaches the
+program: PowerShell's PSReadLine pastes on Ctrl+V by reading the clipboard
+itself, and noctty never sees or checks that paste. A program that turned on
+Kitty paste events (mode 5522) gets a paste event instead and reads the text
+itself, so that paste is not checked either.
 
 Files copied in Explorer (Copy, Ctrl+C) put no text on the clipboard, only
 their names. Pasting such a clipboard types the paths of all the copied files,
@@ -2654,11 +2682,51 @@ program: the empty paste consumes it, as in Windows Terminal. A program that
 exits without turning bracketed paste off leaves the shell receiving the empty
 paste on such a clipboard.
 
+In a writable pane, a program that turned on Kitty paste events (mode 5522)
+gets a paste event instead of any of these pastes, whether bracketed paste is
+on or off: see [the Kitty clipboard protocol](#kitty-clipboard-protocol-osc-5522).
+
 A clipboard of copied files is a paste like one of text, so Ctrl+Shift+V is
 consumed whether bracketed paste is on or off, and a paste prompt for a flagged
 path takes the key too. The files are read on the UI thread with the clipboard
 open, as text is, so a source that renders them late (Explorer on a large
 folder or a network share) can stall the window for a moment.
+
+### Kitty clipboard protocol (OSC 5522)
+
+noctty serves the read side of the Kitty clipboard protocol (OSC 5522) for
+text, and nothing else:
+
+- A program that turns on Kitty paste events (mode 5522) gets a paste event
+  instead of the text when you paste. The event lists the clipboard's types:
+  `text/plain` when the clipboard holds a text format, even an empty one, and
+  none otherwise. It carries a one-time password, and no clipboard data is read
+  for it.
+- The program's read of text that carries that password, with a `name` of its
+  own as the protocol requires, is served with no prompt, once. Under the default
+  `clipboard-read = ask`, a read of data without them is answered `ENOSYS`,
+  because Win32 has no prompt for it yet; `clipboard-read = allow` serves it. A
+  type listing needs no password. `clipboard-read = deny` answers every read
+  `EPERM`, listings and password reads included.
+- Copied files and image formats are never listed or served, and a read of the
+  primary selection is answered `ENOSYS`: Windows has one clipboard.
+- Writes are never applied: under `clipboard-write = deny` a write is answered
+  `EPERM` as it starts, otherwise a complete, valid write is answered `ENOSYS`,
+  and the clipboard is not changed. A write is answered `EFBIG` once its data
+  passes the size limit, and `EINVAL` for malformed data (a bad or unpadded
+  base64 payload, an alias without a target type), before it gets that far.
+
+### Images and remote agents
+
+A program that reads the clipboard itself reads the clipboard of the machine it
+runs on. For an agent CLI running over SSH that is the remote host, which does
+not hold this PC's image unless something bridges the two clipboards.
+
+The workaround is to move the file yourself. Save the image to a file on this
+PC, copy it to the remote host over the SSH connection you already use (`scp`,
+or an SFTP client for the same host), and give the agent the path on the remote
+host. For example, from the folder that holds the file:
+`scp shot.png host:/home/you/shot.png`. noctty does not copy the file for you.
 
 ## Quick terminal and global hotkeys
 

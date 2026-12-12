@@ -1385,7 +1385,7 @@ pub fn performAllAction(
     // A named layout is always a snapshot of the focused window. Global
     // bindings normally fan surface actions out to every surface, which would
     // rewrite the same layout once per pane and make iteration order observable.
-    if (action == .save_layout) {
+    if (action == .save_layout or action == .prompt_save_layout) {
         if (self.focusedSurface()) |surface| {
             _ = try surface.performBindingAction(action);
         }

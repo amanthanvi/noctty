@@ -364,6 +364,9 @@ pub const Action = union(Key) {
     /// Save the target surface's focused window as a named layout.
     save_layout: SaveLayout,
 
+    /// Prompt for a name and save the target surface's window as a named layout.
+    prompt_save_layout,
+
     /// Launch a saved named layout in a new window.
     launch_layout: LaunchLayout,
 
@@ -464,6 +467,7 @@ pub const Action = union(Key) {
         copy_title_to_clipboard,
         move_tab_to_new_window,
         save_layout,
+        prompt_save_layout,
         launch_layout,
         toggle_quick_select,
         cycle_focus_region,
