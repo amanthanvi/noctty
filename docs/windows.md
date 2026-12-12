@@ -2607,6 +2607,23 @@ allow it. Text on the clipboard always wins over copied files, a program's
 OSC 52 read never returns file names, and a clipboard with neither text nor
 files falls through to the empty paste below.
 
+When the target pane runs WSL (launched through `wsl.exe` or WSL's `bash.exe`
+launcher; not `ubuntu.exe`, `wsl` typed at a prompt, or an adopted console),
+dropped and pasted file paths are translated to POSIX paths using WSL's
+default `/mnt` automount root (`'/mnt/c/a b/x.txt'`) and single-quoted
+individually without spawning `wslpath`; if `/etc/wsl.conf` sets a custom
+automount root, drive paths still use `/mnt`. `\\wsl.localhost\<distro>\...`
+and `\\wsl$\<distro>\...` paths become `/...` when the pane's `-d` or
+`--distribution` argument names that distribution, while other distributions,
+implicit-distribution panes, and other UNC shares stay in Windows form (still
+single-quoted). Because detection comes from the pane's launch command, a WSL
+pane that later runs `ssh` to another host still translates Windows drive
+paths as `/mnt/...`. Panes started from the detected Git Bash profile
+translate drive paths to MSYS form (`'/c/a b/x.txt'`) and single-quote each
+path the same way. The Git Bash profile can fall back to a `bash.exe` found
+only on `PATH` (MSYS2's or Cygwin's); it gets the same `/x/...` form, which
+Cygwin (`/cygdrive/x/...`) does not use.
+
 When a paste finds no text and no copied files on the clipboard, such as an
 image copied from a screenshot tool, and the program has bracketed paste on in
 a writable pane,

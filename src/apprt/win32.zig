@@ -6581,8 +6581,12 @@ pub const ClipboardContents = union(enum) {
 
     /// The paths of a borrowed HDROP, which stays its owner's. Every field is
     /// owned by `alloc`.
-    fn fromHdrop(alloc: std.mem.Allocator, hdrop: *anyopaque) !ClipboardContents {
-        const payload = try win32_ole.extractHdrop(alloc, hdrop, .{});
+    fn fromHdrop(
+        alloc: std.mem.Allocator,
+        hdrop: *anyopaque,
+        file_path_style: win32_surface_drop.FilePathStyle,
+    ) !ClipboardContents {
+        const payload = try win32_ole.extractHdrop(alloc, hdrop, .{}, file_path_style);
         defer alloc.free(payload);
         if (payload.len == 0) return .none;
         return .{ .files = try alloc.dupeSentinel(u8, payload, 0) };
@@ -6623,6 +6627,7 @@ pub const ClipboardSource = struct {
 pub fn selectClipboardContents(
     alloc: std.mem.Allocator,
     include_files: bool,
+    file_path_style: win32_surface_drop.FilePathStyle,
     source: ClipboardSource,
 ) !ClipboardContents {
     if (try source.text(alloc)) |text| {
@@ -6632,7 +6637,7 @@ pub fn selectClipboardContents(
     if (!include_files) return .none;
 
     const hdrop = source.hdrop() orelse return .none;
-    return try ClipboardContents.fromHdrop(alloc, hdrop);
+    return try ClipboardContents.fromHdrop(alloc, hdrop, file_path_style);
 }
 
 /// Pastes the paths of dropped or copied files. `payload` is borrowed and
@@ -6731,7 +6736,9 @@ comptime {
     // Surface-level drag-drop payload parsing helpers.
     _ = win32_surface_drop.parentDir;
     _ = win32_surface_drop.requiresQuoting;
-    _ = win32_surface_drop.formatFilePayload;
+    _ = win32_surface_drop.windowsPathToWsl;
+    _ = win32_surface_drop.windowsPathToMsys;
+    _ = win32_surface_drop.formatFilePayloadForStyle;
     _ = win32_surface_drop.formatTextPayload;
     _ = win32_surface_drop.extractShellUrl;
     _ = win32_surface_drop.extractHtmlFragment;
@@ -16050,7 +16057,17 @@ const ClipboardReplyFixture = struct {
         // Where a paste event records the one-time password its read is
         // granted by; the rest of the stream handler is not used.
         core.io.terminal_stream.handler.kitty_clipboard_grants = .{};
+        // Initialize the backend tag and WSL launch metadata so file-drop and
+        // HDROP paste paths can query `launchesWsl()` / `wslDistro()` safely.
+        core.io.backend = .{ .exec = undefined };
+        core.io.backend.exec.subprocess.wsl_launch = false;
+        core.io.backend.exec.subprocess.wsl_distro = null;
         self.surface.core_initialized = true;
+    }
+
+    fn setWsl(self: *ClipboardReplyFixture, wsl: bool, distro: ?[]const u8) void {
+        self.surface.core_surface.io.backend.exec.subprocess.wsl_launch = wsl;
+        self.surface.core_surface.io.backend.exec.subprocess.wsl_distro = distro;
     }
 
     fn deinit(self: *ClipboardReplyFixture) void {
@@ -17000,6 +17017,101 @@ test "win32 copied-files-paste: a drop pastes through the same path as a copy" {
     try std.testing.expectEqualStrings("\x1b[200~\"C:\\a b\\x.txt\"\x1b[201~", try takePastedBytes(&fixture, &buf));
     surfaceDropPayloadCallback(&fixture.surface, "");
     try fixture.expectSilent();
+}
+
+test "wsl-drop-paste: copied files, OLE drop and WM_DROPFILES translate for WSL and Git Bash panes with paste protection" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    defer EmptyPasteClipboard.release();
+    var buf: [512]u8 = undefined;
+    fixture.setBracketedPaste(true);
+
+    const files = [_][]const u8{
+        "C:\\a b\\x.txt",
+        "C:\\c'd.txt",
+        "\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt",
+        "\\\\wsl.localhost\\Debian\\home\\me\\g.txt",
+        "\\\\server\\share\\h.txt",
+    };
+
+    // 1. Non-WSL pane keeps exact byte-for-byte Windows formatting.
+    const expected_windows = "\"C:\\a b\\x.txt\" \"C:\\c'd.txt\" \\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt \\\\wsl.localhost\\Debian\\home\\me\\g.txt \\\\server\\share\\h.txt";
+    EmptyPasteClipboard.installFiles(&fixture, &files);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("\x1b[200~" ++ expected_windows ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 2. WSL pane with explicit `-d Ubuntu`: drive paths -> /mnt/x/...,
+    // matching distro -> /..., non-matching distro & other UNC stay Windows
+    // form, each path single-quoted individually.
+    fixture.setWsl(true, "Ubuntu");
+    const expected_wsl_ubuntu = "'/mnt/c/a b/x.txt' '/mnt/c/c'\\''d.txt' '/home/me/f.txt' '\\\\wsl.localhost\\Debian\\home\\me\\g.txt' '\\\\server\\share\\h.txt'";
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("\x1b[200~" ++ expected_wsl_ubuntu ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 3. WSL pane with implicit distro: `\\wsl.localhost\Ubuntu\...` stays in
+    // Windows form while drive paths still translate to `/mnt/...`.
+    fixture.setWsl(true, null);
+    const expected_wsl_implicit = "'/mnt/c/a b/x.txt' '/mnt/c/c'\\''d.txt' '\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt' '\\\\wsl.localhost\\Debian\\home\\me\\g.txt' '\\\\server\\share\\h.txt'";
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("\x1b[200~" ++ expected_wsl_implicit ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 4. Paste protection still runs on the final translated WSL payload.
+    fixture.setWsl(true, "Ubuntu");
+    fixture.app.config.@"clipboard-paste-protection" = true;
+    EmptyPasteClipboard.installFiles(&fixture, &.{"C:\\drop\\a& echo PROBE &.txt"});
+    const expected_flagged = "'/mnt/c/drop/a& echo PROBE &.txt'";
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings(expected_flagged, fixture.surface.pending_clipboard_op.?.paste.data);
+    try fixture.expectSilent();
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expectEqualStrings("\x1b[200~" ++ expected_flagged ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 5. Legacy WM_DROPFILES on a WSL pane translates and single-quotes.
+    const drop_handle = try EmptyPasteClipboard.dropFiles(&.{ "C:\\a b\\x.txt", "\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt" });
+    fixture.surface.handleDropFiles(@intFromPtr(drop_handle));
+    try std.testing.expectEqualStrings("\x1b[200~'/mnt/c/a b/x.txt' '/home/me/f.txt'\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 6. OLE DropTarget on the same Surface translates via dropFilePathStyle.
+    const ole_source_vtable: win32_ole.IDataObjectVtbl = .{
+        .QueryInterface = undefined,
+        .AddRef = undefined,
+        .Release = undefined,
+        .GetData = struct {
+            fn get(_: *win32_ole.IDataObject, fmt: *const win32_ole.FORMATETC, med: *win32_ole.STGMEDIUM) callconv(.winapi) win32_ole.HRESULT {
+                if (fmt.cfFormat != c.CF_HDROP) return @bitCast(@as(u32, 0x80004005));
+                const h = EmptyPasteClipboard.dropFiles(&.{ "C:\\a b\\x.txt", "\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt" }) catch return @bitCast(@as(u32, 0x80004005));
+                med.* = .{ .tymed = 1, .u = .{ .hGlobal = h }, .pUnkForRelease = null };
+                return 0;
+            }
+        }.get,
+        .GetDataHere = undefined,
+        .QueryGetData = undefined,
+        .GetCanonicalFormatEtc = undefined,
+        .SetData = undefined,
+        .EnumFormatEtc = undefined,
+        .DAdvise = undefined,
+        .DUnadvise = undefined,
+        .EnumDAdvise = undefined,
+    };
+    var ole_data: win32_ole.IDataObject = .{ .vtbl = &ole_source_vtable };
+    var effect: win32_ole.DWORD = 0;
+    const dt = fixture.surface.drop_target.?;
+    try std.testing.expectEqual(@as(win32_ole.HRESULT, 0), dt.obj.vtbl.Drop(&dt.obj, &ole_data, 0, .{ .x = 0, .y = 0 }, &effect));
+    try std.testing.expectEqualStrings("\x1b[200~'/mnt/c/a b/x.txt' '/home/me/f.txt'\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 7. Git Bash pane (`launch_profile_key = "git-bash"`) uses MSYS `/x/...`
+    // form and POSIX single quotes for both clipboard paste and drop.
+    fixture.setWsl(false, null);
+    fixture.surface.launch_profile_key = "git-bash";
+    defer fixture.surface.launch_profile_key = null;
+    EmptyPasteClipboard.installFiles(&fixture, &.{ "C:\\a b\\x.txt", "C:\\c'd.txt" });
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("\x1b[200~'/c/a b/x.txt' '/c/c'\\''d.txt'\x1b[201~", try takePastedBytes(&fixture, &buf));
+    try std.testing.expectEqual(@as(win32_ole.HRESULT, 0), dt.obj.vtbl.Drop(&dt.obj, &ole_data, 0, .{ .x = 0, .y = 0 }, &effect));
+    try std.testing.expectEqualStrings("\x1b[200~'/c/a b/x.txt' '\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt'\x1b[201~", try takePastedBytes(&fixture, &buf));
 }
 
 /// A program's Kitty clipboard protocol (OSC 5522) read as the IO thread's
@@ -24361,7 +24473,7 @@ test "security regression win32 paste WM_DROPFILES matches OLE formatting and cl
         "C:\\Program Files\\noctty.txt",
         "C:\\drop\\a& echo DROP_PROBE &.txt",
     };
-    const payload = try win32_surface_drop.formatFilePayload(std.testing.allocator, &paths, .{});
+    const payload = try win32_surface_drop.formatFilePayloadForStyle(std.testing.allocator, &paths, .{}, .windows);
     defer std.testing.allocator.free(payload);
 
     try std.testing.expectEqualStrings(

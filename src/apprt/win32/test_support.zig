@@ -443,6 +443,7 @@ pub fn Fixtures(comptime runtime: anytype) type {
                             self.allocator,
                             @ptrCast(surface),
                             &surfaceDropPayloadCallback,
+                            &Surface.dropFilePathStyle,
                         ),
                     };
                     self.surfaces[self.surface_count] = .{

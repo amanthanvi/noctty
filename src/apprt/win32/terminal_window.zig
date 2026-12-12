@@ -158,6 +158,7 @@ const win32_paste_protection = @import("../win32_paste_protection.zig");
 const win32_program_status = @import("../win32_program_status.zig");
 const win32_scrollbar_geometry = @import("../win32_scrollbar_geometry.zig");
 const win32_shell = @import("../win32_shell.zig");
+const win32_surface_drop = @import("../win32_surface_drop.zig");
 const win32_surface_drop_target = @import("../win32_surface_drop_target.zig");
 const win32_taskbar_progress = @import("../win32_taskbar_progress.zig");
 const win32_terminal_accessibility = @import("../win32_terminal_accessibility.zig");
@@ -759,6 +760,7 @@ pub const Surface = struct {
             app.core_app.alloc,
             @ptrCast(self),
             &surfaceDropPayloadCallback,
+            &Surface.dropFilePathStyle,
         );
         errdefer {
             self.drop_target.?.deinit();
@@ -1894,9 +1896,9 @@ pub const Surface = struct {
         const contents: ClipboardContents = if (!wants_text)
             .none
         else if (comptime builtin.is_test)
-            try selectClipboardContents(alloc, false, try self.kittyClipboardSource())
+            try selectClipboardContents(alloc, false, .windows, try self.kittyClipboardSource())
         else
-            try self.readClipboard(false);
+            try self.readClipboard(false, .windows);
         const text: ?[:0]u8 = switch (contents) {
             .none => null,
             .text => |held| held,
@@ -1946,16 +1948,18 @@ pub const Surface = struct {
 
         // Only a user's paste takes copied files; a program's read is text.
         const include_files = state == .paste;
+        const file_path_style = if (include_files) self.filePathStyle() else .windows;
         // A test build never opens the real clipboard, which the window
         // station shares with the user: with no stand-in the read fails.
         const contents = if (comptime builtin.is_test)
             try selectClipboardContents(
                 self.app.core_app.alloc,
                 include_files,
+                file_path_style,
                 self.app.test_clipboard_source orelse return error.TestClipboardUnavailable,
             )
         else
-            try self.readClipboard(include_files);
+            try self.readClipboard(include_files, file_path_style);
         return self.completeClipboardRead(state, contents);
     }
 
@@ -4554,7 +4558,25 @@ pub const Surface = struct {
         self.positionImeWindow();
     }
 
-    // Must route through formatFilePayload + surfaceDropPayloadCallback so paste protection applies.
+    /// How dropped or copied file paths (CF_HDROP) should be translated and
+    /// quoted for this pane's shell.
+    pub fn filePathStyle(self: *const Surface) win32_surface_drop.FilePathStyle {
+        if (!self.core_initialized) return .windows;
+        if (self.core_surface.launchesWsl()) {
+            return .{ .wsl = .{ .distro = self.core_surface.wslDistro() } };
+        }
+        if (self.launch_profile_key) |key| {
+            if (windows_shell.storedProfileKeyEquals(key, "git-bash")) return .msys;
+        }
+        return .windows;
+    }
+
+    pub fn dropFilePathStyle(ctx: *anyopaque) win32_surface_drop.FilePathStyle {
+        const self: *const Surface = @ptrCast(@alignCast(ctx));
+        return self.filePathStyle();
+    }
+
+    // Must route through formatFilePayloadForStyle + surfaceDropPayloadCallback so paste protection applies.
     pub fn handleDropFiles(self: *Surface, wParam: WPARAM) void {
         // `WM_DROPFILES` transfers ownership of the `HDROP` to us on every
         // path, so claim it before any early return.
@@ -4564,7 +4586,7 @@ pub const Surface = struct {
         if (!self.core_initialized) return;
 
         const alloc = self.app.core_app.alloc;
-        const payload = win32_ole.extractHdrop(alloc, hDrop, .{}) catch |err| {
+        const payload = win32_ole.extractHdrop(alloc, hDrop, .{}, self.filePathStyle()) catch |err| {
             log.warn("win32 drop files format failed err={}", .{err});
             return;
         };
@@ -5299,11 +5321,20 @@ pub const Surface = struct {
     /// What the clipboard holds: its text, else (for `include_files`) the
     /// paths of copied files, else nothing. An open failure is an error, never
     /// an empty clipboard.
-    fn readClipboard(self: *Surface, include_files: bool) !ClipboardContents {
+    fn readClipboard(
+        self: *Surface,
+        include_files: bool,
+        file_path_style: win32_surface_drop.FilePathStyle,
+    ) !ClipboardContents {
         if (!openClipboard(self.hwnd)) return lastError();
         defer _ = sys.CloseClipboard();
 
-        return try selectClipboardContents(self.app.core_app.alloc, include_files, system_clipboard);
+        return try selectClipboardContents(
+            self.app.core_app.alloc,
+            include_files,
+            file_path_style,
+            system_clipboard,
+        );
     }
 
     /// The system clipboard, for `selectClipboardContents` (open) and
