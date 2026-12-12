@@ -665,6 +665,13 @@ pub const Host = struct {
     /// failed `ITaskbarList3` call turns native progress off for every
     /// window).
     taskbar_button_ready: bool = false,
+    /// The last report applied to the taskbar button showed something, and
+    /// no clear has been applied since. `taskbar_report` is what a sync last
+    /// recorded, which before the button is ready need not be what the
+    /// button was told; a cleared report is applied while this is set, on a
+    /// new button too, since whether Explorer keeps old progress is not
+    /// observable.
+    taskbar_button_shows: bool = false,
     /// Retry failed label syncs even after layout has committed button placements.
     tab_buttons_dirty: bool = false,
     next_tab_id: u32 = 1,

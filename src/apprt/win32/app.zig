@@ -7587,7 +7587,6 @@ pub const App = struct {
         // that follows a status change compares with what a sync last saw.
         const attention = host.taskbarAttention();
         const report = host.taskbarReportNow();
-        const previous = host.taskbar_report;
         host.taskbar_attention = attention;
         host.taskbar_report = report;
         const taskbar = if (self.taskbar_progress) |*value| value else return;
@@ -7598,16 +7597,19 @@ pub const App = struct {
         if (!host.taskbar_button_ready and self.taskbar_button_created_msg != 0) return;
         // Hiding a window takes its button, and whether Explorer keeps the
         // progress it had is not observable, so a report is applied again
-        // even when it is the one last applied. Nothing to show over nothing
-        // shown is no call.
-        if (report == null and previous == null) return;
+        // even when it is the one last applied. Nothing to show over a
+        // button last told nothing is no call; a clear recorded before the
+        // button was ready is still owed to it (`taskbar_button_shows`).
+        if (report == null and !host.taskbar_button_shows) return;
         const state_name = if (report) |value| @tagName(value.state) else "remove";
         std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host_id, state_name, @tagName(attention) });
-        taskbar.apply(hwnd, report) catch |err| {
+        if (taskbar.apply(hwnd, report)) {
+            host.taskbar_button_shows = report != null;
+        } else |err| {
             std.log.warn("taskbar progress sync failed host_id={d} err={}; disabling native taskbar progress", .{ host_id, err });
             taskbar.deinit();
             self.taskbar_progress = null;
-        };
+        }
     }
 
     /// A toast click with nothing to present (`initial-window = false`, or

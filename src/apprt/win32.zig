@@ -27910,6 +27910,26 @@ test "win32 a taskbar button is told nothing until Explorer says it exists, then
             try std.testing.expect(w.host.taskbar_button_ready);
             try std.testing.expectEqual(@as(usize, 3), recorder.state_calls);
             try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .paused), recorder.last_state);
+
+            // Hidden again, and the block ends while it is: the show records
+            // the cleared report before the new button is ready, and that
+            // button's message still applies the clear, since the button
+            // last showed the block. A later message has nothing to clear.
+            _ = sys.ShowWindow(hwnd, c.SW_HIDE);
+            pos.flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_HIDEWINDOW;
+            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            try sendProgramStatusForTest(&w.app, &w.p, "7501;state=idle");
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.ProgressReport, null), w.host.taskbarReportNow());
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
+            pos.flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW;
+            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.ProgressReport, null), w.host.taskbar_report);
+            try std.testing.expectEqual(@as(usize, 3), recorder.state_calls);
+            _ = hostWindowProc(hwnd, button_created, 0, 0);
+            try std.testing.expectEqual(@as(usize, 4), recorder.state_calls);
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .no_progress), recorder.last_state);
+            _ = hostWindowProc(hwnd, button_created, 0, 0);
+            try std.testing.expectEqual(@as(usize, 4), recorder.state_calls);
         }
     }.body);
 }
