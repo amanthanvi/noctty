@@ -6997,11 +6997,18 @@ fn leadingIndentLen(line: []const u8) usize {
 }
 
 /// Return an assignment's key without treating literal value text as comments.
+/// The line is read the way the loader reads it (`cli_args.LineIterator`):
+/// space, tab and CR trimmed at both ends, the name before any `=` (a line
+/// without one names the key it sets as a flag). A line written with a
+/// compatibility name that is a plain rename assigns the key it sets
+/// (`scrollback-limit` is `scrollback-limit-bytes`), so the last assignment
+/// is the last of either spelling.
 fn settingsAssignmentKey(line: []const u8) ?SettingsConfigKey {
-    const stripped = std.mem.trimStart(u8, line, " \t");
+    const stripped = std.mem.trim(u8, line, cli_args.whitespace ++ "\r");
     if (stripped.len == 0 or stripped[0] == '#' or stripped[0] == ';') return null;
-    const eq = std.mem.indexOfScalar(u8, stripped, '=') orelse return null;
-    return std.meta.stringToEnum(SettingsConfigKey, std.mem.trimEnd(u8, stripped[0..eq], " \t"));
+    const eq = std.mem.indexOfScalar(u8, stripped, '=') orelse stripped.len;
+    const name = std.mem.trimEnd(u8, stripped[0..eq], cli_args.whitespace);
+    return std.meta.stringToEnum(SettingsConfigKey, name) orelse configpkg.origin.alias(name).renamed;
 }
 
 fn appendSettingsPayload(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), payload: []const u8, ending: []const u8) !void {
@@ -7214,9 +7221,20 @@ pub fn patchOrAppendEdits(
                     const payload = std.mem.trimEnd(u8, scratch.written(), "\n");
                     const has_cr = std.mem.endsWith(u8, line, "\r");
                     const ending: []const u8 = if (has_cr) "\r\n" else if (index + 1 < lines.items.len) "\n" else dominant_ending;
-                    try out.appendSlice(alloc, line[0..leadingIndentLen(line)]);
-                    try appendSettingsPayload(alloc, out, payload, ending);
-                    if (has_cr) try out.append(alloc, '\r');
+                    // The line keeps its indentation unless that makes it
+                    // longer than the loader reads (`LineIterator.takes`),
+                    // which skips such a line whole: a name the rewrite
+                    // lengthens (`scrollback-limit` written back as
+                    // `scrollback-limit-bytes`) or a longer value.
+                    const start = out.items.len;
+                    for ([_][]const u8{ line[0..leadingIndentLen(line)], "" }) |indent| {
+                        out.shrinkRetainingCapacity(start);
+                        try out.appendSlice(alloc, indent);
+                        try appendSettingsPayload(alloc, out, payload, ending);
+                        if (has_cr) try out.append(alloc, '\r');
+                        const emitted = out.items[start..];
+                        if (cli_args.LineIterator.takes(emitted[0 .. std.mem.indexOfScalar(u8, emitted, '\n') orelse emitted.len])) break;
+                    }
                     if (index + 1 < lines.items.len) try out.append(alloc, '\n');
                     written.set(@backingInt(key));
                     handled = true;
@@ -9339,6 +9357,214 @@ test "win32 settings a reset of each kind of field saves its default and leaves 
     inline for (comptime std.enums.values(field_model.Kind)) |kind| {
         try std.testing.expectEqual(kind != .blur, kinds.contains(kind));
     }
+}
+
+test "win32 settings a save rewrites the last assignment of either spelling, so a reload gives the saved value" {
+    const alloc = std.testing.allocator;
+    // Before Ghostty 1.4's rename, Settings wrote `scrollback-limit`; the
+    // loader still takes it, and `background-blur-radius`, as plain
+    // renames. The last line of either spelling is the one in effect, so
+    // it is the one the save rewrites, with the name Settings writes.
+    const Case = struct { source: []const u8, edit: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        .{
+            .source = "# keep\nscrollback-limit = 2000\nfont-size = 13\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "# keep\nscrollback-limit-bytes = 5000\nfont-size = 13\n",
+        },
+        .{
+            .source = "scrollback-limit-bytes = 1000\nscrollback-limit = 2000\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 1000\nscrollback-limit-bytes = 5000\n",
+        },
+        .{
+            .source = "scrollback-limit = 2000\r\nscrollback-limit-bytes = 1000\r\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit = 2000\r\nscrollback-limit-bytes = 5000\r\n",
+        },
+        .{
+            .source = "background-blur = false\n  background-blur-radius = 20\n",
+            .edit = "background-blur = true\n",
+            .saved = "background-blur = false\n  background-blur = true\n",
+        },
+        // A line that starts with a CR (an LF-CR file) is one the loader
+        // reads, CR trimmed, so it is the last assignment, under either
+        // name.
+        .{
+            .source = "scrollback-limit = 2000\n\rscrollback-limit = 3000\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit = 2000\nscrollback-limit-bytes = 5000\n",
+        },
+        .{
+            .source = "scrollback-limit-bytes = 2000\n\rscrollback-limit-bytes = 3000\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 2000\nscrollback-limit-bytes = 5000\n",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("settings compatibility save of: {s}\n", .{case.source});
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        try settingsTestLoadText(&original, case.source);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try settingsTestLoadText(&pending, case.edit);
+        const edited = settingsUserEditedKeys(&original, &pending);
+        try std.testing.expectEqual(@as(usize, 1), edited.count());
+
+        const saved = try settingsTestSave(alloc, case.source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(case.saved, saved);
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        inline for (win32_settings.editable_keys) |key| {
+            try std.testing.expect(!pending.changed(&reloaded, key));
+        }
+    }
+}
+
+test "win32 settings a save keeps a rewritten line no longer than the loader reads" {
+    const alloc = std.testing.allocator;
+    const max = cli_args.LineIterator.max_line_len;
+    const legacy = "scrollback-limit = 2000";
+    const short = "scrollback-limit-bytes = 1";
+    const saved_line = "scrollback-limit-bytes = 5000";
+    const Case = struct { source: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        // A line at the limit under the old name: with its indent, the
+        // longer name would make a line the loader skips, so the indent goes.
+        .{ .source = (comptime win32_repeat.repeat(" ", max - legacy.len)) ++ legacy ++ "\n", .saved = saved_line ++ "\n" },
+        // The same for a longer value under the line's own name.
+        .{ .source = (comptime win32_repeat.repeat(" ", max - short.len)) ++ short ++ "\n", .saved = saved_line ++ "\n" },
+        // An indent that leaves the line at the limit stays, a CRLF line's
+        // CR beyond it (`LineIterator.takes`).
+        .{ .source = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ legacy ++ "\r\n", .saved = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ saved_line ++ "\r\n" },
+        // An LF line the rewrite makes exactly `max_line_len` long keeps
+        // its indent.
+        .{ .source = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ legacy ++ "\n", .saved = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ saved_line ++ "\n" },
+        // A last line without a newline: the indent stays while the line
+        // is no longer than the loader reads, and goes when it would be.
+        .{ .source = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ legacy, .saved = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ saved_line },
+        .{ .source = (comptime win32_repeat.repeat(" ", max - legacy.len)) ++ legacy, .saved = saved_line },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("settings long line save of {d} bytes\n", .{case.source.len});
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        try settingsTestLoadText(&original, case.source);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try settingsTestLoadText(&pending, saved_line ++ "\n");
+
+        const saved = try settingsTestSave(alloc, case.source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(case.saved, saved);
+        // Read back with no problem (a skipped line is one), the saved value.
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        try std.testing.expectEqual(@as(usize, 5000), reloaded.@"scrollback-limit-bytes".value);
+    }
+}
+
+test "win32 settings a reset of the scrollback limit is not masked by a later line with its old name" {
+    const alloc = std.testing.allocator;
+    const field_model = @import("win32_settings_fields.zig");
+    const text = "scrollback-limit-bytes = 1000\nscrollback-limit = 2000\n";
+    var original = try configpkg.Config.default(alloc);
+    defer original.deinit();
+    try settingsTestLoadText(&original, text);
+    var defaults = try configpkg.Config.default(alloc);
+    defer defaults.deinit();
+    var reset = false;
+    inline for (field_model.form_fields) |row| if (comptime row.descriptor.key == .@"scrollback-limit-bytes") {
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try win32_settings.resetDraftRow(&pending, &original, &defaults, row);
+        const saved = try settingsTestSave(alloc, text, &original, &pending);
+        defer alloc.free(saved);
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        try std.testing.expect(!defaults.changed(&reloaded, .@"scrollback-limit-bytes"));
+        // The reset took the line in effect, and kept the earlier one.
+        try std.testing.expect(std.mem.startsWith(u8, saved, "scrollback-limit-bytes = 1000\nscrollback-limit-bytes = "));
+        try std.testing.expect(std.mem.indexOf(u8, saved, "scrollback-limit =") == null);
+        reset = true;
+    };
+    try std.testing.expect(reset);
+}
+
+test "win32 settings writes no key that a compatibility name sets other than by a plain rename" {
+    // A name that sets several keys, or a key for some values only, cannot
+    // be rewritten as one assignment of the key Settings edits, so the save
+    // does not read it as one (`settingsAssignmentKey`). That is right only
+    // while Settings writes none of those keys.
+    for (configpkg.Config.compatibility.keys()) |name| {
+        const alias = configpkg.origin.alias(name);
+        errdefer std.debug.print("settings compatibility name {s}\n", .{name});
+        try std.testing.expect(alias.keys.len != 0);
+        if (alias.renamed != null) continue;
+        inline for (win32_settings.editable_keys) |key| {
+            try std.testing.expect(std.mem.indexOfScalar(SettingsConfigKey, alias.keys, key) == null);
+        }
+    }
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"scrollback-limit-bytes"), settingsAssignmentKey("  scrollback-limit\t= 5000"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"background-blur"), settingsAssignmentKey("background-blur-radius = 20"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"copy-on-select"), settingsAssignmentKey("copy-on-select = true"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, null), settingsAssignmentKey("bold-is-bright = true"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, null), settingsAssignmentKey("cursor-invert-fg-bg = true"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, null), settingsAssignmentKey("# scrollback-limit = 5000"));
+}
+
+test "win32 settings a save reads a line's key the way the loader reads that line" {
+    // The save finds the assignment in effect by its key
+    // (`settingsAssignmentKey`), and the loader decides which line that is
+    // (`cli_args.LineIterator`), so each shape of line must name the same
+    // key, or none, to both.
+    const shapes = [_][]const u8{
+        "scrollback-limit = 3000",
+        "\rscrollback-limit = 3000",
+        "\r\tscrollback-limit-bytes = 3000",
+        "\tscrollback-limit = 3000",
+        "  scrollback-limit-bytes = 3000",
+        "scrollback-limit = 3000\r",
+        "\rscrollback-limit = 3000\r",
+        " \t\r scrollback-limit\t= 3000 \r",
+        "font-size=13",
+        "background-blur-radius = 20",
+        "bold-is-bright = true",
+        "# scrollback-limit = 3000",
+        "\r# scrollback-limit = 3000",
+        "  # scrollback-limit = 3000\r",
+        "; scrollback-limit = 3000",
+        "scrollback-limit",
+        "scrollback-limit\r",
+        "\r  copy-on-select \r",
+        "scrollback-limit 3000",
+        "scrollback-limit\r= 3000",
+        "= 3000",
+        "",
+        "\r",
+        " \t\r ",
+    };
+    for (shapes, 0..) |shape, i| {
+        errdefer std.debug.print("settings line shape {d}\n", .{i});
+        var reader: std.Io.Reader = .fixed(shape);
+        var lines: cli_args.LineIterator = .init(&reader);
+        const loader: ?SettingsConfigKey = if (lines.next()) |entry| key: {
+            try std.testing.expect(entry.ptr != cli_args.LineIterator.skipped_line.ptr);
+            const body = entry[2..];
+            const name = body[0 .. std.mem.indexOfScalar(u8, body, '=') orelse body.len];
+            break :key std.meta.stringToEnum(SettingsConfigKey, name) orelse configpkg.origin.alias(name).renamed;
+        } else null;
+        try std.testing.expectEqual(loader, settingsAssignmentKey(shape));
+    }
+    // The loader reads these as the scrollback limit, so the table does not
+    // pass with both sides reading nothing.
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"scrollback-limit-bytes"), settingsAssignmentKey("\rscrollback-limit = 3000"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"scrollback-limit-bytes"), settingsAssignmentKey("scrollback-limit\r"));
 }
 
 test "win32 settings fields found by a search and edited save themselves and leave the rest of the file as it was" {
