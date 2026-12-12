@@ -48,9 +48,16 @@ renderer = d3d11
 
 D3D11 first tries hardware, then Microsoft's WARP software renderer if a
 capable hardware device cannot be created. An unavailable D3D11 runtime or
-failed software initialization falls back to OpenGL. Selection and fallback
-reasons appear in the host banner; the inspector shows the active backend and
-`+version` reports whether the build includes the beta.
+failed software initialization falls back to OpenGL. The host banner says
+which renderer a pane started on, and why, when you chose the D3D11 beta or a
+fallback happened in either direction. A pane that starts on OpenGL as
+configured shows no banner. Once OpenGL has failed to start, a later pane in
+the same process that is configured for OpenGL starts on Direct3D 11 without
+one. The inspector's panel
+gives the tab and pane counts and no renderer name, and `+version` reports
+whether the build includes the beta, not which renderer a pane uses. In a build
+that includes the beta (the default), each pane's start also writes
+`renderer started backend=` with `opengl`, `d3d11` or `d3d11-warp` to stderr.
 `renderer = d3d11-warp` selects WARP explicitly for driver diagnostics;
 `renderer = opengl` restores the default for newly created surfaces. Changing
 the backend preference does not interrupt an existing terminal session.
@@ -2637,11 +2644,49 @@ program: the empty paste consumes it, as in Windows Terminal. A program that
 exits without turning bracketed paste off leaves the shell receiving the empty
 paste on such a clipboard.
 
+In a writable pane, a program that turned on Kitty paste events (mode 5522)
+gets a paste event instead of any of these pastes, whether bracketed paste is
+on or off: see [the Kitty clipboard protocol](#kitty-clipboard-protocol-osc-5522).
+
 A clipboard of copied files is a paste like one of text, so Ctrl+Shift+V is
 consumed whether bracketed paste is on or off, and a paste prompt for a flagged
 path takes the key too. The files are read on the UI thread with the clipboard
 open, as text is, so a source that renders them late (Explorer on a large
 folder or a network share) can stall the window for a moment.
+
+### Kitty clipboard protocol (OSC 5522)
+
+noctty serves the read side of the Kitty clipboard protocol (OSC 5522) for
+text, and nothing else:
+
+- A program that turns on Kitty paste events (mode 5522) gets a paste event
+  instead of the text when you paste. The event lists the clipboard's types:
+  `text/plain` when the clipboard holds a text format, even an empty one, and
+  none otherwise. It carries a one-time password, and no clipboard data is read
+  for it.
+- The program's read of text that carries that password, with a `name` of its
+  own as the protocol requires, is served with no prompt, once. Under the default
+  `clipboard-read = ask`, a read of data without them is answered `ENOSYS`,
+  because Win32 has no prompt for it yet; `clipboard-read = allow` serves it. A
+  type listing needs no password. `clipboard-read = deny` answers every read
+  `EPERM`, listings and password reads included.
+- Copied files and image formats are never listed or served, and a read of the
+  primary selection is answered `ENOSYS`: Windows has one clipboard.
+- Writes are never applied: under `clipboard-write = deny` a write is answered
+  `EPERM` as it starts, otherwise a complete write is answered `ENOSYS`, and the
+  clipboard is not changed.
+
+### Images and remote agents
+
+A program that reads the clipboard itself reads the clipboard of the machine it
+runs on. For an agent CLI running over SSH that is the remote host, which does
+not hold this PC's image unless something bridges the two clipboards.
+
+The workaround is to move the file yourself. Save the image to a file on this
+PC, copy it to the remote host over the SSH connection you already use (`scp`,
+or an SFTP client for the same host), and give the agent the path on the remote
+host. For example, from the folder that holds the file:
+`scp shot.png host:/home/you/shot.png`. noctty does not copy the file for you.
 
 ## Quick terminal and global hotkeys
 

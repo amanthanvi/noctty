@@ -324,9 +324,9 @@ Each item names an area file and the paths and symbols its entries cover.
   restart after `restoreClosedTabEntryNative` and `redoSplitCreateEntry`,
   the `test_core_steps` seam of `applyDockedSearch`) and the
   layered overlay scrollbar
-  (`win32_scrollbar_geometry.zig`, heartbeat, alpha, markers, and the band
-  that keeps the mouse beside a split divider:
-  `Surface.scrollbarBandAtScreen`).
+  (`win32_scrollbar_geometry.zig`, its GDI paint `Surface.paintScrollbar`,
+  heartbeat, alpha, markers, and the band that keeps the mouse beside a
+  split divider: `Surface.scrollbarBandAtScreen`).
 - [tabs-panes.md](tabs-panes.md): tabs, splits and windows as
   a structure: `Surface.init` ordering, `activateSurface`, showing and hiding
   pane surfaces (occlusion, overlapping WGL children), `windowDestroyed`,

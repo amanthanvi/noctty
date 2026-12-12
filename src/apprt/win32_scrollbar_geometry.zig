@@ -24,9 +24,10 @@
 //! visible pop when the user scrolls again just as the bar is
 //! disappearing.
 //!
-//! The GL renderer in `src/renderer/OpenGL.zig` consumes `trackRect`,
-//! `thumbRect`, and `ScrollbarState.alpha` each frame to emit two
-//! quads into the overlay vertex buffer.
+//! The Win32 host paints the bar in `Surface.paintScrollbar`
+//! (`src/apprt/win32/terminal_window.zig`), a layered child window: it
+//! draws `trackRect`, `thumbRect`, and the match markers with GDI, and
+//! `ScrollbarState.alpha` sets the child's layered alpha.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
