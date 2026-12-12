@@ -542,7 +542,9 @@ A silent default is a change from earlier releases, which played the system
 sound on every bell: set `bell-features = system` to get it back.
 
 With `progress-style = true`, terminal progress reports map to normal, paused,
-error, or indeterminate taskbar states for the active pane in each host. If
+error, or indeterminate taskbar states for the active pane in each host; a
+blocked or failed OSC 7501 status in any tab or pane of the host turns the
+state to paused or error. If
 the taskbar COM interface fails, noctty disables the native indicator.
 
 ### Search and scrollbars

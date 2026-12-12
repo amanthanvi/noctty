@@ -647,6 +647,17 @@ pub const Host = struct {
     hidden_by_toggle: bool = false,
     tabs: std.ArrayListUnmanaged(Tab) = .empty,
     active_tab: usize = 0,
+    /// What the programs in every tab asked of the taskbar button when
+    /// `App.syncTaskbarProgressForHost` last ran for this window
+    /// (`taskbarAttention`). Owned by that function.
+    taskbar_attention: win32_program_status.TaskbarAttention = .none,
+    /// The report that sync last worked out for the button, whether or not a
+    /// taskbar could take it: what the window's active pane and attention add
+    /// up to. `syncTaskbarAttention` compares it with `taskbarReportNow`, and
+    /// the sync's COM call is skipped only when both are null. A test reads
+    /// it where the taskbar's COM object cannot be had. Not updated while the
+    /// window is not shown.
+    taskbar_report: ?win32_program_status.TaskbarReport = null,
     /// Retry failed label syncs even after layout has committed button placements.
     tab_buttons_dirty: bool = false,
     next_tab_id: u32 = 1,
@@ -1552,6 +1563,9 @@ pub const Host = struct {
         self.active_tab = activeTabAfterRemoval(self.active_tab, index, self.tabs.items.len);
         window_state.refreshBackgroundOpacity(self);
         self.notifyActiveTabUiaSelectionChanged(previous_tab_id);
+        // A closed tab's programs no longer color the taskbar button, though
+        // its panes stay alive in undo history.
+        self.syncTaskbarAttention();
 
         return .{
             .kind = .close_tab,
@@ -1614,6 +1628,8 @@ pub const Host = struct {
             value.tab = self.tabs.orderedRemove(insert_index);
             self.active_tab = previous_active;
             window_state.refreshBackgroundOpacity(self);
+            // The restore published the tab's status; the tab is gone again.
+            self.syncTaskbarAttention();
             return err;
         };
         if (shell_prepared) |*prepared| self.app.applyShellEffects(prepared.effects(), .{});
@@ -5554,8 +5570,16 @@ pub const Host = struct {
     /// Recompute what tab `index` shows for its programs' status (OSC 7501)
     /// and repaint it when that changed. Assistive technology hears when
     /// what `ItemStatus` says changes other than by progress: a new state,
-    /// a new request or result, or another record taking the lead.
+    /// a new request or result, or another record taking the lead. Then the
+    /// taskbar button follows.
     pub fn refreshTabStatus(self: *Host, index: usize) void {
+        self.recomputeTabStatus(index);
+        self.syncTaskbarAttention();
+    }
+
+    /// `refreshTabStatus` without the taskbar sync, which looks at every pane
+    /// of the window: for a caller that recomputes many tabs and syncs once.
+    fn recomputeTabStatus(self: *Host, index: usize) void {
         if (index >= self.tabs.items.len) return;
         const tab = &self.tabs.items[index];
         const previous = tab.status_indicator;
@@ -5588,8 +5612,45 @@ pub const Host = struct {
         }
     }
 
+    /// What the programs in every tab and pane of this window ask of the
+    /// taskbar button (see `win32_program_status.TaskbarAttention`).
+    pub fn taskbarAttention(self: *const Host) win32_program_status.TaskbarAttention {
+        var attention: win32_program_status.TaskbarAttention = .none;
+        for (self.tabs.items) |*tab| {
+            var it = tab.tree.iterator();
+            while (it.next()) |entry| {
+                const next = entry.view.taskbarAttention();
+                if (@backingInt(next) > @backingInt(attention)) attention = next;
+            }
+        }
+        return attention;
+    }
+
+    /// What the button should show for this window now: the active pane's
+    /// own report with the window's attention put over it
+    /// (`win32_program_status.windowTaskbarReport`).
+    pub fn taskbarReportNow(self: *const Host) ?win32_program_status.TaskbarReport {
+        const active = if (self.activeSurface()) |surface| surface.effectiveTaskbarProgress() else null;
+        return win32_program_status.windowTaskbarReport(active, self.taskbarAttention());
+    }
+
+    /// Update the taskbar button when what it should show is not what it
+    /// last showed. Runs wherever tab status is recomputed and wherever a
+    /// tab leaves or joins the strip, so a background tab's news, its
+    /// acknowledgement and its closing all reach the button without a timer.
+    /// The whole report is compared, not the attention alone: a pane's
+    /// config can make its own value eligible while the attention stays.
+    /// A window that is not shown is left to the sync that follows its show
+    /// (`App.syncTaskbarProgressForHost` does nothing for it).
+    pub fn syncTaskbarAttention(self: *Host) void {
+        if (std.meta.eql(self.taskbarReportNow(), self.taskbar_report)) return;
+        self.app.syncTaskbarProgressForHost(self.id);
+    }
+
     fn refreshAllTabStatus(self: *Host) void {
-        for (0..self.tabs.items.len) |index| self.refreshTabStatus(index);
+        for (0..self.tabs.items.len) |index| self.recomputeTabStatus(index);
+        // One window-wide sync for the batch, not one per tab.
+        self.syncTaskbarAttention();
     }
 
     /// A tab joined or left the strip. Neither needs to change a selection (a
@@ -5599,6 +5660,9 @@ pub const Host = struct {
     /// children of the Selection container, so the host's root is told its
     /// children changed.
     pub fn notifyTabListUiaChanged(self: *Host) void {
+        // The tab that left or joined may have been what colored the
+        // taskbar button.
+        self.syncTaskbarAttention();
         for (self.tabs.items) |tab| {
             if (tab.uia_provider) |provider| provider.syncCloseChild();
         }
@@ -6262,6 +6326,10 @@ pub const Host = struct {
         // (`destroy_after_structural_dispose`) stays hidden.
         if (self.destroy_after_structural_dispose and self.tabs.items.len == 0) return;
         self.setVisible(true);
+        // Changes while it was hidden were not sent to its button
+        // (`syncTaskbarAttention`), and `toggle_visibility` activates the
+        // pane of one window only.
+        self.app.syncTaskbarProgressForHost(self.id);
         try self.layout();
     }
 

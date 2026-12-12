@@ -1534,8 +1534,12 @@ terminfo capability, so a program can check before it reports.
   OSC 9;4 does: working is normal or indeterminate progress, blocked is the
   paused (yellow) bar and failed the error (red) bar. Once a program has
   reported status, OSC 9;4 from the same terminal no longer changes the
-  taskbar until a full reset, as the protocol asks. `progress-style = false`
-  turns this off too.
+  taskbar until a full reset, as the protocol asks. A program that is blocked
+  or failed in any other tab or split pane of the window turns the button
+  yellow or red too, even while noctty is minimized or behind another window:
+  blocked outranks failed, as on the tab badges and in `goto_attention`, and
+  the active pane's progress value stays. It clears when the badge does.
+  `progress-style = false` turns this off too.
 - **Notifications.** When a tab you are not looking at becomes blocked,
   done or failed, noctty shows a toast that names the program, the tab and,
   with more than one window open, the window; clicking it focuses that pane.
