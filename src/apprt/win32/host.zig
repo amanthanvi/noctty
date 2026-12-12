@@ -3120,20 +3120,12 @@ pub const Host = struct {
         self.* = undefined;
     }
 
-    pub fn destroyChildControls(self: *Host) void {
-        if (self.hwnd) |hwnd| {
-            if (sys.IsWindow(hwnd) != 0) {
-                setWindowData(hwnd, null);
-            }
-        }
-
-        for (self.tabs.items) |*tab| detachChromeControlProvider(self.app, &tab.uia_provider);
-        detachChromeControlProvider(self.app, &self.tab_container_uia_provider);
-        detachChromeControlProvider(self.app, &self.new_tab_uia_provider);
-        detachChromeControlProvider(self.app, &self.overflow_uia_provider);
-        detachChromeControlProvider(self.app, &self.banner_uia_provider);
-        for (&self.banner_button_uia_providers) |*provider| detachChromeControlProvider(self.app, provider);
-
+    /// The overlay's prompt controls (`ensureOverlayControls` makes them)
+    /// and their UIA providers, detached before each window goes. Also the
+    /// unwind of a failed `ensureOverlayControls`, whose guard keys off
+    /// `overlay_edit_hwnd`: a control left behind there would make every
+    /// later open skip creation and find the overlay incomplete.
+    pub fn destroyOverlayControls(self: *Host) void {
         detachChromeControlProvider(self.app, &self.overlay_title_uia_provider);
         detachChromeControlProvider(self.app, &self.overlay_body_uia_provider);
         destroySubclassedWindow(&self.overlay_label_hwnd, &self.overlay_label_prev_proc);
@@ -3181,6 +3173,23 @@ pub const Host = struct {
         self.overlay_button_prev_proc = null;
         destroySubclassedWindowWithPrev(&self.overlay_accept_hwnd, overlay_prev);
         destroySubclassedWindowWithPrev(&self.overlay_cancel_hwnd, overlay_prev);
+    }
+
+    pub fn destroyChildControls(self: *Host) void {
+        if (self.hwnd) |hwnd| {
+            if (sys.IsWindow(hwnd) != 0) {
+                setWindowData(hwnd, null);
+            }
+        }
+
+        for (self.tabs.items) |*tab| detachChromeControlProvider(self.app, &tab.uia_provider);
+        detachChromeControlProvider(self.app, &self.tab_container_uia_provider);
+        detachChromeControlProvider(self.app, &self.new_tab_uia_provider);
+        detachChromeControlProvider(self.app, &self.overflow_uia_provider);
+        detachChromeControlProvider(self.app, &self.banner_uia_provider);
+        for (&self.banner_button_uia_providers) |*provider| detachChromeControlProvider(self.app, provider);
+
+        self.destroyOverlayControls();
 
         const chrome_prev = self.chrome_button_prev_proc;
         self.chrome_button_prev_proc = null;

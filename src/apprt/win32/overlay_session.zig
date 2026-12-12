@@ -14,8 +14,6 @@ const child_window = @import("child_window.zig");
 const chromeSyncOrLog = runtime.chromeSyncOrLog;
 const confirm_text = @import("confirm_text.zig");
 const confirmPromptUiaName = runtime.confirmPromptUiaName;
-const destroySubclassedWindow = runtime.destroySubclassedWindow;
-const detachChromeControlProvider = runtime.detachChromeControlProvider;
 const editSnapshot = child_window.editSnapshot;
 const hostButtonProc = runtime.hostButtonProc;
 const host_overlay_height = runtime.host_overlay_height;
@@ -351,6 +349,14 @@ pub const HostControls = struct {
     pub fn ensureOverlayControls(self: *Host) !void {
         const hwnd = self.hwnd orelse return;
         if (self.overlay_edit_hwnd != null) return;
+        // Any `CreateWindowExW` below can fail. The guard above keys off
+        // `overlay_edit_hwnd`, so a control kept from a partial run would
+        // make every retry skip creation and leave the prompt without its
+        // later controls (an edit with no accept button: `showOverlay`
+        // returned without opening, and no later open could repair it).
+        // Unwind every control made so far, with its provider and saved
+        // wndproc, so the next open builds the whole set again.
+        errdefer self.destroyOverlayControls();
 
         self.overlay_label_hwnd = sys.CreateWindowExW(
             0,
@@ -372,16 +378,6 @@ pub const HostControls = struct {
             &self.overlay_title_uia_provider,
             &confirmTitleUiaName,
         );
-        // A later `CreateWindowExW` in this function can still fail. The
-        // guard at the top keys off `overlay_edit_hwnd`, so a retry after
-        // a partial run would skip straight past this control and
-        // overwrite its provider and saved wndproc without detaching
-        // them -- leaving a live HWND whose `GWLP_USERDATA` points at a
-        // Host that nothing will ever clean up through. Unwind instead.
-        errdefer {
-            detachChromeControlProvider(self.app, &self.overlay_title_uia_provider);
-            destroySubclassedWindow(&self.overlay_label_hwnd, &self.overlay_label_prev_proc);
-        }
 
         self.overlay_edit_hwnd = sys.CreateWindowExW(
             0,
@@ -451,10 +447,6 @@ pub const HostControls = struct {
             &self.overlay_body_uia_provider,
             &confirmBodyUiaName,
         );
-        errdefer {
-            detachChromeControlProvider(self.app, &self.overlay_body_uia_provider);
-            destroySubclassedWindow(&self.overlay_hint_hwnd, &self.overlay_hint_prev_proc);
-        }
 
         // Confirm preview. Read-only so it cannot be edited, multiline
         // with a vertical scrollbar so a long payload can be inspected,

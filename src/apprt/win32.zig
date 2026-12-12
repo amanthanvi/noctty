@@ -184,8 +184,6 @@ pub const overlay_session_runtime = .{
     .c = c,
     .chromeSyncOrLog = chromeSyncOrLog,
     .confirmPromptUiaName = confirmPromptUiaName,
-    .destroySubclassedWindow = destroySubclassedWindow,
-    .detachChromeControlProvider = detachChromeControlProvider,
     .hostButtonProc = hostButtonProc,
     .host_overlay_height = host_overlay_height,
     .log = log,
@@ -11704,6 +11702,37 @@ pub fn buttonTooltipAction(msg: UINT, wParam: WPARAM) ButtonTooltipAction {
     };
 }
 
+/// A press of the overlay's accept or cancel button: its `BN_CLICKED`, or a
+/// fresh Enter on it outside a confirm prompt (`hostButtonProc`). A confirm's
+/// callbacks can destroy the Host (a close-surface accept fires
+/// `DestroyWindow`, whose WM_DESTROY frees it; `invokeConfirmAccept`
+/// documents the order), and a submit or dismiss can close the overlay, so
+/// the caller touches nothing after this returns.
+fn overlayButtonClicked(v: *Host, button: enum { accept, cancel }) void {
+    if (v.overlay_mode == .confirm) {
+        switch (button) {
+            .accept => v.invokeConfirmAccept(),
+            .cancel => v.invokeConfirmCancel(),
+        }
+        return;
+    }
+    switch (button) {
+        .accept => if (v.overlay_mode == .profile) {
+            runUiActionOrLog("profile overlay submit failed", v.submitProfileOverlay(v.app.launcher_profile_target.withModifiers(
+                keyPressed(c.VK_SHIFT),
+                keyPressed(c.VK_CONTROL),
+            )));
+        } else {
+            runUiActionOrLog("overlay submit failed", v.submitOverlay());
+        },
+        .cancel => {
+            v.hideOverlay();
+            runUiActionOrLog("overlay dismiss layout refresh failed", v.layout());
+            refocusActiveSurface(v);
+        },
+    }
+}
+
 pub fn hostButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
     thread_role.assertWindowProc();
     const host = getHost(hwnd);
@@ -11792,6 +11821,18 @@ pub fn hostButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 },
                 c.VK_TAB, c.VK_LEFT, c.VK_RIGHT => {
                     _ = v.focusRelativeOverlayControl(hwnd, reverse);
+                    return 0;
+                },
+                // Enter presses the focused button, as on a confirm prompt
+                // and the banner: it reaches a BUTTON only through a dialog
+                // manager, which the host has none of (Space clicks it
+                // natively, on the key-up). A held Enter repeats into what
+                // the first press left focused, so a repeat presses nothing.
+                // May close the overlay: touch nothing after.
+                c.VK_RETURN => {
+                    if ((lParamBits(lParam) & c.KF_REPEAT) == 0) {
+                        overlayButtonClicked(v, if (hwnd == v.overlay_accept_hwnd) .accept else .cancel);
+                    }
                     return 0;
                 },
                 else => {},
@@ -12975,37 +13016,11 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                         }
                     },
                     2003 => if (expectedButtonClick(notify_code, child_hwnd, v.overlay_accept_hwnd)) {
-                        if (v.overlay_mode == .confirm) {
-                            // MUST NOT touch `v` after the callback
-                            // — a destructive accept (close-surface)
-                            // fires `DestroyWindow`, which triggers
-                            // the Host's WM_DESTROY path + frees the
-                            // Host struct. `invokeConfirmAccept`
-                            // itself documents this ordering invariant.
-                            v.invokeConfirmAccept();
-                            return 0;
-                        }
-                        if (v.overlay_mode == .profile) {
-                            runUiActionOrLog("profile overlay submit failed", v.submitProfileOverlay(v.app.launcher_profile_target.withModifiers(
-                                keyPressed(c.VK_SHIFT),
-                                keyPressed(c.VK_CONTROL),
-                            )));
-                        } else {
-                            runUiActionOrLog("overlay submit failed", v.submitOverlay());
-                        }
+                        overlayButtonClicked(v, .accept);
                         return 0;
                     },
                     2004 => if (expectedButtonClick(notify_code, child_hwnd, v.overlay_cancel_hwnd)) {
-                        if (v.overlay_mode == .confirm) {
-                            // Cancel callbacks can mutate or destroy
-                            // the Host. Use the same no-access-after
-                            // discipline as the accept path for safety.
-                            v.invokeConfirmCancel();
-                            return 0;
-                        }
-                        v.hideOverlay();
-                        runUiActionOrLog("overlay dismiss layout refresh failed", v.layout());
-                        refocusActiveSurface(v);
+                        overlayButtonClicked(v, .cancel);
                         return 0;
                     },
                     c.SEARCH_PREV_ID, c.SEARCH_NEXT_ID, c.SEARCH_REGEX_ID, c.SEARCH_CASE_ID, c.SEARCH_WORD_ID, c.SEARCH_CLOSE_ID => {
@@ -29663,6 +29678,163 @@ test "win32 prompt_save_layout refuses in quick terminal before opening prompt" 
             try std.testing.expectEqual(@as(?u32, null), host.save_layout_source_host_id);
             try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
             try std.testing.expectEqualStrings("Named layouts save regular windows only.", host.banner_text orelse "");
+        }
+    }.body);
+}
+
+/// Whether `name` (with `.json`) was saved under `root`'s `layouts` folder.
+fn testLayoutSaved(root: []const u8, comptime name: []const u8) !bool {
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", name ++ ".json" });
+    defer std.testing.allocator.free(path);
+    var loaded = win32_session_persistence.loadLayoutAlloc(
+        std.testing.allocator,
+        path,
+        win32_session_persistence.default_max_state_bytes,
+    );
+    defer loaded.deinit();
+    return switch (loaded) {
+        .loaded => true,
+        .missing => false,
+        else => error.TestUnexpectedLayoutFile,
+    };
+}
+
+test "win32 prompt_save_layout opens after a failed overlay control creation, which leaves no control behind" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        const WH_CBT: c_int = 5;
+        const HCBT_CREATEWND: c_int = 3;
+        const HookProc = *const fn (c_int, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+        /// `CBT_CREATEWNDW` (winuser.h, default packing): what an
+        /// `HCBT_CREATEWND` hook's lParam points at.
+        const CbtCreateWnd = extern struct {
+            lpcs: *const CREATESTRUCTW,
+            hwndInsertAfter: ?HWND,
+        };
+        extern "user32" fn SetWindowsHookExW(id: c_int, proc: HookProc, module: ?HINSTANCE, thread: u32) callconv(.winapi) ?*anyopaque;
+        extern "user32" fn UnhookWindowsHookEx(hook: *anyopaque) callconv(.winapi) BOOL;
+        extern "user32" fn CallNextHookEx(hook: ?*anyopaque, code: c_int, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT;
+
+        /// The child ID whose creation the hook refuses (a nonzero return
+        /// from `HCBT_CREATEWND` makes `CreateWindowExW` return NULL), or 0.
+        threadlocal var refused_id: usize = 0;
+        threadlocal var refusals: u32 = 0;
+
+        fn cbt(code: c_int, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+            if (code == HCBT_CREATEWND and refused_id != 0) {
+                const info: *const CbtCreateWnd = @ptrFromInt(@as(usize, @bitCast(lParam)));
+                if (@intFromPtr(info.lpcs.hMenu) == refused_id) {
+                    refusals += 1;
+                    return 1;
+                }
+            }
+            return CallNextHookEx(null, code, wParam, lParam);
+        }
+
+        fn body() !void {
+            try std.testing.expectEqual(@as(usize, 2 * @sizeOf(usize)), @sizeOf(CbtCreateWnd));
+            try std.testing.expectEqual(@as(usize, @sizeOf(usize)), @offsetOf(CbtCreateWnd, "hwndInsertAfter"));
+
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            // The overlay's controls are made at its first open.
+            try std.testing.expect(host.overlay_edit_hwnd == null);
+
+            const hook = SetWindowsHookExW(WH_CBT, &cbt, null, sys.GetCurrentThreadId()) orelse return error.TestExpectedHook;
+            defer _ = UnhookWindowsHookEx(hook);
+            defer refused_id = 0;
+            // The accept button (2003) comes after the label, the edit, the
+            // hint and the preview, so those exist when it fails.
+            refused_id = 2003;
+            refusals = 0;
+            if (app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {})) |_| {
+                return error.TestExpectedFailure;
+            } else |_| {}
+            try std.testing.expectEqual(@as(u32, 1), refusals);
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            // Nothing is left for the guard on `overlay_edit_hwnd` to take
+            // for a whole set, and no saved wndproc or provider outlives
+            // its control.
+            for ([_]?HWND{
+                host.overlay_label_hwnd,
+                host.overlay_edit_hwnd,
+                host.overlay_hint_hwnd,
+                host.overlay_preview_hwnd,
+                host.overlay_accept_hwnd,
+                host.overlay_cancel_hwnd,
+                host.palette_list_hwnd,
+            }) |control| try std.testing.expect(control == null);
+            for ([_]?*const anyopaque{
+                host.overlay_label_prev_proc,
+                host.overlay_edit_prev_proc,
+                host.overlay_hint_prev_proc,
+                host.overlay_preview_prev_proc,
+                host.overlay_button_prev_proc,
+            }) |proc| try std.testing.expect(proc == null);
+            try std.testing.expect(host.overlay_title_uia_provider == null);
+            try std.testing.expect(host.overlay_body_uia_provider == null);
+            try std.testing.expect(host.overlay_edit_uia_provider == null);
+
+            // The next open builds the whole set and opens the prompt.
+            refused_id = 0;
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+            for ([_]?HWND{ host.overlay_edit_hwnd, host.overlay_accept_hwnd, host.overlay_cancel_hwnd }) |control| {
+                const hwnd = control orelse return error.TestExpectedControl;
+                const style: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWL_STYLE))));
+                try std.testing.expect((style & c.WS_VISIBLE) != 0);
+            }
+            host.hideOverlay();
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout Enter on a focused button presses it once, and a held Enter presses nothing" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            // Enter's scan code, first press and auto-repeat (KF_REPEAT).
+            const enter_press: LPARAM = 0x001C0001;
+            const enter_repeat: LPARAM = enter_press | @as(LPARAM, c.KF_REPEAT);
+
+            // Save: a held Enter reaching the button presses nothing; a
+            // fresh one saves and closes the prompt.
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+            _ = try host.setOverlayEditText("held");
+            const accept = host.overlay_accept_hwnd.?;
+            _ = sys.SendMessageW(accept, c.WM_KEYDOWN, c.VK_RETURN, enter_repeat);
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+            try std.testing.expect(!try testLayoutSaved(root, "held"));
+            _ = sys.SendMessageW(accept, c.WM_KEYDOWN, c.VK_RETURN, enter_press);
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expectEqualStrings("Layout saved.", host.banner_text orelse "");
+            try std.testing.expect(try testLayoutSaved(root, "held"));
+
+            // Cancel: Enter closes the prompt and writes nothing.
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+            _ = try host.setOverlayEditText("dropped");
+            _ = sys.SendMessageW(host.overlay_cancel_hwnd.?, c.WM_KEYDOWN, c.VK_RETURN, enter_press);
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expect(!try testLayoutSaved(root, "dropped"));
         }
     }.body);
 }
