@@ -49,11 +49,14 @@ Each item names an area file and the paths and symbols its entries cover.
 
 - [conpty.md](conpty.md): `src/pty.zig`, the pty reader (and
   its stack size, `os.surfaceThreadSpawnConfig`, and how much of it code
-  uses, `stackUse` in `os/main.zig`, including the reparse walk the kitty
+  uses, `stackUse` in `os/main.zig`, `win32_prefixed_path.convert`'s frame
+  among it, including the reparse walk the kitty
   file open runs there: `os/local_path.zig` `walk`, `openRoot`,
-  `readLinkTarget`) and write pool in
+  `readLinkTarget`; and the stacks of the global `Io.Threaded` instance's
+  workers, `src/global.zig` `io_impl`) and write pool in
   `termio/Exec.zig`, `ResizePseudoConsole` and the renderer lock
-  `Termio.resize` holds across it, in-box conhost
+  `Termio.resize` holds across it (and its test seam
+  `Exec.test_resize_hook`), in-box conhost
   versus the bundled `conpty.dll`/`OpenConsole.exe`
   (`scripts/stage-conpty-redist.ps1`), what ConPTY's buffer holds after a
   resize, minimize, clear or undo and the column reflow that has to match it
@@ -64,7 +67,19 @@ Each item names an area file and the paths and symbols its entries cover.
   terminal replies reach a console program through ConPTY's input and in what
   shape (the reply-path harness
   `test/windows/hidden-win11-conpty-reply-path.ps1` and its reader
-  `test/windows/console-reply-reader.c`), the
+  `test/windows/console-reply-reader.c`), the width ConPTY gives a code
+  point and the pins that make noctty's match it (`conpty_width_pins` in
+  `src/build/uucode_config.zig`, the probe's table
+  `src/unicode/testdata/conpty_width.tsv` and its test in
+  `src/unicode/main.zig`, the width harness
+  `test/windows/hidden-win11-conpty-width.ps1` and its probe
+  `test/windows/conpty-width-probe.c`), the width it gives a grapheme
+  cluster and the cluster rule that has to match it
+  (`width_zero_in_grapheme` in `src/unicode/props_uucode.zig`,
+  `graphemeWidthEffect` in `src/unicode/grapheme.zig`), which sequences a
+  console host passes on to noctty and where (the passthrough harness
+  `test/windows/hidden-win11-conpty-passthru.ps1` and its probe
+  `test/windows/conpty-passthru-probe.c`, run at each ConPTY pin bump), the
   Ctrl+C-ignore attribute hosted shells inherit
   (`process_shared.enableGuiChildCtrlC` in `src/main_ghostty.zig`).
 - [shell-integration.md](shell-integration.md): scripts under
@@ -74,37 +89,53 @@ Each item names an area file and the paths and symbols its entries cover.
   `windows_visual_studio.devShellPrelude`, `win32_powershell_install.zig`):
   the OSC 133 and OSC 7 marks a shell emits and the directory and host names
   in them, Nushell's `@complete external` floor, PSReadLine hooks, execution
-  policy, keyboard-mode recovery at the prompt after a TUI leaves Kitty or
-  modifyOtherKeys flags set (`CSI <99u`, `CSI >4;0m`).
+  policy, keyboard-mode recovery at the prompt after a TUI leaves Kitty
+  keyboard, modifyOtherKeys or Kitty paste-event modes set (`CSI <99u`,
+  `CSI >4;0m`, `CSI ?5522l`; cmd's PROMPT: `buildCmdPrompt`,
+  `cmd_prompt_prefix`).
 - [terminal-core.md](terminal-core.md): `src/terminal/` (VT
   parser limits, `PageList` and its page serials (`page_serial_epoch`,
-  `nodeIsValid`, the source renewal in `PageList.split`), `PageList.Node`'s
+  `nodeIsValid`, the source renewal in `PageList.split`; the cursor page a
+  resize holds, `resize_cursor_page`, and `discardResizeCursorPage`),
+  `PageList.Node`'s
   accessors (`page()`, `rows()`, `cols()`, `capacity()`, `Node.Data`, and
   from the stepping-stone merge upstream's `pageIfResident()`,
   `pagePreservingState()`, `pageAssumeResident()`, `storage()` and
   `Node.owned`), the page owner in `destroyNodeExt` and `compact`, the
   Node section of `docs/upstream-merge-policy.md`, and their callers in
-  `src/inspector/widgets/pagelist.zig`, `snapshotDocumentWindow` in
-  `src/apprt/win32_uia/text.zig` and the session readers in
-  `src/apprt/win32/session.zig` (`captureTerminalScrollbackSnapshotAlloc`,
-  `terminalScreenIsUnpainted`), OSC parsers,
+  `src/inspector/widgets/pagelist.zig`, `snapshotDocumentWindow` and its
+  `formatDocument` in `src/apprt/win32_uia/text.zig` and the session
+  readers in `src/apprt/win32/session.zig`
+  (`captureTerminalScrollbackSnapshotAlloc` with `lastTextPin` and
+  `formatPlainPreserving`, `terminalScreenIsUnpainted`), OSC parsers,
   OSC 133 exit codes, prompt typeahead
   in `semantic_command.zig` and what drops its last command when rows or
   cells move (`invalidateRange`, `invalidateMarginShift`, from
-  `Terminal.scrollUp`), the scrollback search thread and its cached
+  `Terminal.scrollUp`) and the row marks a partial row move combines
+  (`Page.moveCells`, `Page.clonePartialRowFrom`,
+  `Row.SemanticPrompt.combine`), the scrollback search thread and its cached
   results (`ScreenSearch.pruneHistory`, `LiveNodes`), what a search window
   copies at append (`SlidingWindow.append`, `AppendResult`), the regex,
   whole-word and case matcher and its run-time failure latch
   (`search/pattern.zig`: `Pattern`), one query over a terminal and its
   reports (`search/query_search.zig`: `QuerySearch.step`), the selection
   and search-highlight rows of `RenderState` (`render.zig`),
-  `TerminalFormatter`/`ScreenFormatter` output for undo snapshots and Copy as
+  `TerminalFormatter`/`ScreenFormatter` output for undo snapshots (the
+  snapshot's own page walk: `captureTerminalUndoStateBytes`,
+  `formatTerminalUndoVt` and `terminalUndoTrailingBlankRows` in
+  `src/apprt/win32.zig`) and Copy as
   HTML, Kitty graphics commands, placements and deletes in
-  `kitty/graphics_command.zig`, `kitty/graphics_storage.zig` and
+  `kitty/graphics_command.zig`, `kitty/graphics_storage.zig` (an image's
+  age: `Image.transmission`, not `generation`) and
   `kitty/graphics_exec.zig`, the file reads of `kitty/graphics_image.zig`
   `readFile`, and tmux control mode in `tmux/`: `control.Parser`,
   `Layout.max_depth`, the `Viewer`), `os/file.zig` `allocTmpDir` and
-  `os/TempDir.zig`, OSC 7 and OSC 9;9 cwd reports
+  `os/TempDir.zig`, termio's default-off gates (the Kitty animation
+  refusal and its chunked `a=f` latch: `KittyAnimationRefusal`,
+  `kitty_animation_available`; mode 2033 and `CSI ? 998 n`:
+  `report_visibility_available`, with the occlusion seam
+  `Termio.occlusionReport` and `visibilityReportBytes`), OSC 7 and OSC 9;9
+  cwd reports
   (`termio/stream_handler.zig`, `os.hostname.isLocal`, `os/local_path.zig`
   `pwd`, and the stored-pwd spellings in `os/path.zig`), `src/Surface.zig`
   locking around links (the left release: `linkAtLocked`, `processLinks`,
@@ -117,7 +148,8 @@ Each item names an area file and the paths and symbols its entries cover.
   and `ShellExecute*` calls queued for the message loop
   (`App.deferShellRequest`, `drainDeferredOpens`).
 - [renderer.md](renderer.md): `src/renderer/` and
-  `src/renderer.zig` (OpenGL/WGL,
+  `src/renderer.zig` (OpenGL/WGL and its debug callback behind the
+  comptime-false `enable_gl_debug_output`,
   the D3D11 beta and GL-to-D3D11 fallback, who frees the config of a failed
   `Renderer.init` in core `Surface.init`, the renderer's teardown in core
   `Surface.deinit` and a failed `Surface.init` when the pane's GL context
@@ -151,9 +183,14 @@ Each item names an area file and the paths and symbols its entries cover.
   backend loads (the OpenGL32 static import), and the renderer-state mutex
   with its runtime thread-role layer (`src/sync/state_mutex.zig`:
   `StateMutex`, the types of its carriers, `assertHeld`, the demand acquire
-  `State.lockDemand` forwards to, the panics PN1 to PN7; the roles in
-  `src/sync/thread_role.zig`: `enter`, `fixture`, and `assertWindowProc`,
-  which every fork window and subclass procedure calls first; the
+  `State.lockDemand` forwards to, the panics PN1 to PN7, the call sites'
+  one spelling `lockUncancelable()` and `unlock()` and the test-only
+  `lock()`, and its inner `Io`, `innerIo`; the roles in
+  `src/sync/thread_role.zig`: `enter`, `fixture`, `enterIfNone`, which an
+  `Io` task opens with (`src/sync/io_tasks.zig`, acceptance test 19), and
+  `assertWindowProc`, which every fork window and subclass procedure calls
+  first; the global `Io`'s pool, `global.io_pool`; the other sync
+  primitive, `src/os/once.zig`; the
   pair recorder `src/sync/recorder.zig` and its dump `src/sync/dump.zig`;
   and a site it keys by build mode, `stream_handler.surfaceMessageWriter`'s
   calling convention).
@@ -238,7 +275,9 @@ Each item names an area file and the paths and symbols its entries cover.
   placement cache (`ChildPlacement`, `applyChromeChildRect` in
   `win32/child_window.zig`), tweens.
 - [chrome-overlays.md](chrome-overlays.md): the command
-  palette (`win32_palette.zig`, `win32/palette_controller.zig`, its live
+  palette (`win32_palette.zig`, `win32/palette_controller.zig`, the
+  commands it leaves out of upstream's defaults: `listsAction` in
+  `win32_palette_catalog.zig`, its live
   theme preview, one window's at a time (`Host.showOverlay`, which closes
   every other window's palette; `Surface.toggleTabOverview`, which closes
   what is open first like every overlay's open; the error
@@ -368,7 +407,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `origin.Derivation` at `.automatic`,
   `useRecovery`, the queries `defaultProfile`, `nocttyCommand`,
   `commandLineNamesProfile`, `filesDefine` and `defaultProfileForKey`, and
-  `keepSources`), profile
+  `keepSources`; the process environment it reads: `src/global.zig`
+  `environ`, `environMap` and `syncEnviron`, `os/env.zig` `setenv`), profile
   discovery and user-defined profiles (`src/config/windows_shell.zig`: the
   `profile-*` keys, `default-profile`, `profile-order`, `profile-hidden`,
   `verbatimCommandLine`, `arrangeProfiles`, profile key equality
@@ -414,7 +454,10 @@ Each item names an area file and the paths and symbols its entries cover.
   the empty bracketed paste and the paste of copied files
   (`Surface.completeClipboardPasteWithoutText`, `selectClipboardContents`,
   `win32_ole.extractHdrop`), OSC 52 prompts and
-  replies, paste protection (`win32_paste_protection.zig`), drag-and-drop
+  replies, Kitty paste events (mode 5522) and OSC 5522 reads
+  (`Surface.sendPasteEvent`, `serveKittyClipboardRead`,
+  `ClipboardSource.mimes`, `has_text`),
+  paste protection (`win32_paste_protection.zig`), drag-and-drop
   (`win32_surface_drop*.zig`), pending clipboard confirmations.
 - [settings.md](settings.md): the Settings window
   (`win32_settings.zig`, `win32_settings_fields.zig`): its controls and when
@@ -436,7 +479,8 @@ Each item names an area file and the paths and symbols its entries cover.
   where each shown value comes from (`config.origin`,
   `win32_settings_reference.savedOrigin`), the opacity trackbar and the number
   up-downs, the Profiles page (`ReferenceList`, `ListKind.profiles`,
-  `win32_settings_profiles.zig`) and the identity patcher that saves it
+  `win32_settings_profiles.zig`, and the `Lists` its model's moves and
+  hides give) and the identity patcher that saves it
   (`win32/settings_patch.zig`, `FileEnd`), the config line reader it shares
   with the loader (`cli/args.zig` `LineIterator.takes`, `read_failed`,
   `Config.loadReader`), the keyboard pin in Settings dialog tests
@@ -457,8 +501,10 @@ Each item names an area file and the paths and symbols its entries cover.
 - [config.md](config.md): config loading and reload outside
   the Settings window: the config file reader (`cli/args.zig` `LineIterator`,
   `streamDelimiterEnding`, `parseIntoField`, `ProfileMap`,
-  `Config.file_read_buffer_len`), Windows environment expansion
-  (`src/config/windows_shell.zig` `expandProfileText`), `--config-file` and
+  `Config.file_read_buffer_len`), a `command-palette-entry` action and the
+  tagged-union parse it takes (`parseTaggedUnion`), Windows environment
+  expansion (`src/config/windows_shell.zig` `expandProfileText`),
+  `--config-file` and
   `startup_cwd` on reload, diagnostics shown in the GUI, conditional replay
   (`Replay.Iterator`, `Config.finalize`, `loadTheme`,
   `changeConditionalState`), command-line values put
@@ -486,16 +532,33 @@ Each item names an area file and the paths and symbols its entries cover.
   `App.onEndSession`, `registerInstallerRestart`, the lifecycle window), the
   bell (its title glyph: `title_glyph`, `withTitleGlyph` in
   `win32/tab_label.zig`), taskbar progress and icon, crash minidumps and
-  Sentry, the COM apartment, default-terminal handoff, the CLI and the
+  Sentry, the COM apartment, default-terminal handoff, the CLI (the flush
+  of an action's buffered stdout: `src/cli/list_colors.zig`) and the
   `noctty.com` wrapper.
 - [build-release-ci.md](build-release-ci.md): `build.zig`
   (including the `bench:*` steps' `addBenchCoreImport`, and the test
   executable's mode, `-Dtest-optimize` through `Config.testModule`) and
-  resources, the
+  resources, Zig 0.17's build graph (the configure process, its cache and
+  what a build script reads at configure time; the host-tool steps
+  `src/build/ConptyRedist.zig` and `src/build/ThreadRoleTextCheck.zig`;
+  module modes, `SharedDeps.assertModuleOptimizeMode` and
+  `SharedDeps.uucodeModule`; what a `Run` step hands its child, as
+  `src/build/GhosttyPkgConfig.zig` does its generator
+  `src/extra/pkg-config.zig`, and the two checks that no build file copies
+  the environment into a step, `Contracts.21-BuildEnvironment.ps1` and
+  `scripts/check-configure-environment.ps1`; which files `test-lib-vt` parses and
+  compiles; the opt-in ConPTY host spike `src/conpty_host.zig`, which
+  test.yml's `Build ConPTY host spike` step builds, and the global state its
+  `serve` lacks), the ARM64 build's aarch64-only compile fixes (the handoff
+  proxy's `sanitize_c` in `src/build/TerminalHandoffProxy.zig`, the
+  `std_options` of highway's library root `pkg/highway/src/detect.zig`,
+  the early `<stdint.h>` in `pkg/dcimgui/ext.cpp`), the
   Zig global cache a build uses (`ZIG_GLOBAL_CACHE_DIR`, which
   `scripts/dev-windows.cmd` keeps when set and otherwise sets to
   `%LOCALAPPDATA%\zig`), the Windows target floor (`src/build/Config.zig`,
-  `-Dtarget` `win10`/`win10_rs5`, and the std APIs it gates), packaging
+  `-Dtarget` `win10`/`win10_rs5`, and the std APIs it gates), the
+  terminal features each artifact builds (`Config.terminalOptions`: the
+  app's `glyph_protocol = false`, libghostty-vt's `-Dvt-features`), packaging
   (`scripts/package-windows.ps1` and its wrapper
   `scripts/build-package-windows.ps1`, and the PFX settings' time out of their
   environment: `$callerSigningPfxSettings`, `$signingPfxSettingsSet`,
@@ -509,16 +572,26 @@ Each item names an area file and the paths and symbols its entries cover.
   `Contracts.81-ReleaseSigning.ps1` and its `Set-ProbeEnvironmentVariable`;
   `dist/windows/noctty.iss`, what Setup's
   `CloseApplications` closes, and what it installs and deletes; the
-  placeholder staging contract and its controls,
-  `Get-PlaceholderStagingProblems` and `Assert-PlaceholderControlFails` in
+  runtime staging contract and its controls,
+  `Get-RuntimeStagingProblems` and `Assert-StagingControlFails` in
   `Contracts.93-ConPty.ps1`), signing,
   the updater (including `RegisterApplicationRestart` while an installer
-  closes noctty, with `stagedInstallerRunning`; `pkg/wuffs/src/deflate.zig`,
+  closes noctty, with `stagedInstallerRunning`; the staging lock's and the
+  staged-Setup check's path compares, `lockedHandleMatchesPath` and
+  `processRunsFromStage`, over `win32/sys.zig`'s
+  `getFinalPathNameByHandle` and `eqlIgnoreCaseWtf16`, and its folder
+  identity fallback over `FILE_ID_INFO`, `stagedImageByIdentity` with
+  its root check `onStageRoot`, and `identityFrom`; the folders it makes
+  before that check, `makeDirPath`; what a sharing violation reads as
+  (`FileBusy`, `installerImageInUse`) and which opens wait for it (re-check
+  item 34: the one-attempt opens `openFileOnce`, `dirOpenFileOnce` and
+  `dirCreateFileOnce` in `win32/sys.zig`, their callers, and the held-file
+  fixture `HeldFile`); `pkg/wuffs/src/deflate.zig`,
   the raw DEFLATE decoder for update payloads; the files a portable payload
   must hold, may drop and may add: `managed_entries`, `retired_entries`,
   `legacy_updater_required_entries`, `portable_zip_carries_legacy_entries`,
   `requirePayloadEntries`, `swapPayload`, `rollback`, `fileMatches`,
-  `verifyBackupManifest`, `checkSetupRetiresLibVt`, `retired_placeholders`,
+  `verifyBackupManifest`, `checkSetupRetiresLibVt`,
   `checkPackagingStagesPlaceholders` and `isManagedRelativePath` in
   `src/update/portable_apply.zig`, `verifyPortablePayload`,
   `verifyPortablePayloadAgainstManifest` and
@@ -527,17 +600,27 @@ Each item names an area file and the paths and symbols its entries cover.
   `$runtimeFiles`; the third-party license notices both packages carry,
   `dist/windows/THIRD-PARTY-NOTICES.txt`, staged under `share\`, and the
   inventory behind them (`llvm-pdbutil` file lists, `@embedFile`, provenance
-  notes, `src/terminfo/caps.zig`, which carries ncurses' notice, and the
+  notes, `src/terminfo/caps.zig`, which carries ncurses' notice,
+  `src/terminal/xt_checksum.zig`, which carries xterm's, the Unicode tables
+  checked into `src/build/uucode_tables.zig`,
+  `src/unicode/generated_props.zig` and
+  `src/unicode/generated_symbols.zig`, translate-c's
+  `lib/helpers.zig` (`pkg/translate-c/build.zig.zon`), the
   glyph sources in Nerd Fonts' `font-patcher` and
-  `SymbolsNerdFont-Regular.ttf` cmap); the Inno Setup runtime inventory
+  `SymbolsNerdFont-Regular.ttf` cmap, and each bundled theme's own
+  license); the themes neither package carries
+  (`$themesExcludedFromDistribution` and `Remove-UndistributableThemes` in
+  `scripts/package-windows.ps1`, `Test-UndistributableThemeName` and
+  `Assert-PortableNoticeArchive` in `scripts/windows-package-notices.ps1`,
+  Setup's `[InstallDelete]` lines for them in `dist/windows/noctty.iss`,
+  and their pins and controls in `Contracts.91-Packaging.ps1`); the Inno
+  Setup runtime inventory
   (`SetupLdr.dpr`, `Setup.dpr`, `ISCC.exe` and `ISCmplr.dll`;
   `Find-InnoSetupCompiler`, `Assert-InnoSetupCompilerVersion`,
   `Write-InnoSetupLicense`, the Setup agreement addendum, and the notice
   pins in `Contracts.90-Workflows.ps1`); the portable ZIP's `ghostty-vt.dll`
-  placeholder:
-  `src/build/GhosttyVtStub.zig`, `src/ghostty_vt_stub/`,
-  `scripts/ghostty-vt-stub.ps1` `Assert-GhosttyVtStub`, and its packaged
-  smoke `test/windows/test_dll_init.c`), release workflows and package managers
+  placeholder, historical since v1.4.100 retired it), release workflows and
+  package managers
   (WinGet, Scoop, Chocolatey): `scripts/release-publication-state.ps1`
   (`Get-ReleaseByTag`, `Assert-RemoteReleaseTag`, `Get-CreatedReleaseDraft`,
   `Confirm-ReleasePublication`), `scripts/release-evidence.ps1`
@@ -575,7 +658,8 @@ Each item names an area file and the paths and symbols its entries cover.
   the overlay scrollbar) in the visible check `Invoke-VisibleD3D11Check.ps1`,
   the measure-AUMID builds an A/B compares
   (`Invoke-InteractiveWin11MeasureBuild` in
-  `scripts/interactive-win11-measure-lib.ps1`), the shared real-state guard
+  `scripts/interactive-win11-measure-lib.ps1`, and the package folder
+  it sets outside the source, `ZIG_LOCAL_PKG_DIR`), the shared real-state guard
   and its clipboard reading (`scripts/interactive-win11-state-guard.ps1`:
   `Test-InteractiveWin11ClipboardObservable`),
   the PKG-37, LAT-01 and LAT-02 measurement harnesses on the
@@ -600,6 +684,10 @@ Each item names an area file and the paths and symbols its entries cover.
   `Contracts.98-Pkg23CtrlClick.ps1`) and the Debug open-URL trace it reads
   (`recordOpenUrlForTest` and `NOCTTY_WIN32_OPEN_URL_TRACE_FILE` in
   `src/apprt/win32.zig`, `dispatchOpenTarget` in `src/apprt/win32/app.zig`),
+  the working-set harness (`test/windows/hidden-win11-working-set.ps1`), the
+  build mode the soak, working-set, PKG-23 and frame-pacing harnesses read
+  from a copy's own `+version` (`Get-VersionBuildMode`, its contract
+  `Contracts.98-HarnessBuildMode.ps1`),
   the hidden-desktop GUI suite
   (`test/windows/gui-hidden-runner.ps1` and its process audit: `JobWatch`
   and its stop, `NoteStop` and `StopRunJob`; `OpenJoiner`, `GoneBeforeStop`,
@@ -630,16 +718,22 @@ Each item names an area file and the paths and symbols its entries cover.
   shards (`src/test_runner.zig`, `src/test_shard.zig`, `-Dtest-shards`,
   `addTestRuns` in `build.zig`, and the names tests share across processes), the
   test runner's probe children and thread tests (`src/pty_transport_probe.zig`,
-  `std.Progress.lockStdErr`, the search-thread tests in
-  `src/terminal/search/Thread.zig`), the test exe's isolated children and
+  `std.debug.lockStderr`, 0.15.2's `std.Progress.lockStdErr`, the
+  search-thread tests in `src/terminal/search/Thread.zig`), a test that
+  can hang and its watchdog (`TestMouseSurface.click` in `src/Surface.zig`;
+  a re-entered `std.Io.Mutex`), the test exe's isolated children and
   their dispatch (`src/sync/isolated.zig`: `runChildIfRequested`, `run`,
   `expectPanic`, `expectOffTable`, `expectShapes`, the name rule
   `symbolise.names_checked`; `src/main.zig`'s first test), the layer's
-  acceptance tests there and in `src/sync/state_mutex.zig`, acceptance
-  test 9's checker `ci/thread_role_points.py` (its `Resolver`) with its
+  acceptance tests there and in `src/sync/state_mutex.zig` and
+  `src/sync/io_tasks.zig`, acceptance
+  test 9's checker `ci/thread_role_points.py` (its `Resolver`, and the
+  `Io` task entries `spawn_targets` binds, `task_target`) with its
   controls `ci/test_thread_role_points.py`, the
   thread-role dumps' symboliser and the in-process compare
-  (`src/sync/symbolise.zig`, DbgHelp's `SymFromAddrW`; `src/sync/compare.zig`;
+  (`src/sync/symbolise.zig`, DbgHelp's `SymFromAddrW` and inline frames,
+  `Session.locateSite` and `wrapper_skip`; `src/sync/compare.zig`, and the
+  run compare `ci/role_compare3.py` with its controls in `ci/controls.py`;
   the table they read, `ci/lock-inventory-threads.tsv`, what its static
   gate reads as a caller edge, and what its inventory reads as a
   renderer-state site, by a receiver's last name), the relock tests and
@@ -658,7 +752,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `clearOpenGLStartupFailure`) and the process's handle count a test
   compares (`GetProcessHandleCount`, which the IPC handle test in
   `src/apprt/win32/ipc_server.zig`, `testProcessHandleCount`, reads in an
-  isolated child), PSReadLine history isolation
+  isolated child), the per-user paths a redirected `LOCALAPPDATA` isolates
+  (`src/os/xdg.zig`: `dir`, `nonEmpty`), PSReadLine history isolation
   (`scripts/windows-harness-history.ps1`), the shell a fixture starts (the
   config line `Get-InteractiveWin11HostedPolicyConfig` writes, the shared
   helper's legacy `--command=cmd.exe`), a bash
@@ -678,7 +773,10 @@ Each item names an area file and the paths and symbols its entries cover.
   dropping `pub` from a declaration another file probes by name
   (`@hasDecl(apprt.Surface, ...)` in `src/Surface.zig` and
   `src/renderer/Thread.zig`, the runtime hooks such as
-  `noteRendererFollowupCallback`),
+  `noteRendererFollowupCallback`) or its own file probes (on Zig 0.17,
+  `Minimums` in `src/font/Metrics.zig`), a `std.Io.Dir` `openFile` or
+  `openFileAbsolute` that means a file (0.17's `allow_directory`, and the
+  contract that holds it, `Contracts.22-OpenFileDirectory.ps1`),
   adding a name to `src/apprt/win32.zig` or to one of its `*_runtime` bags
   (the budget in `win32/facade_budget.zig`, and the facade importer list in
   `Contracts.20-Zig.ps1`), `union(enum)` tests, PowerShell language traps

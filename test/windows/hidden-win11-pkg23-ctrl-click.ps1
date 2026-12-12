@@ -159,12 +159,12 @@ function Get-Pkg23SeamProblems([string] $AppText, [string] $Win32Text) {
         @{ Name = 'a link open past the confirmed schemes is queued as a target'; Pattern = '(?s)fn open\(self: LinkRequest, checked: \[\]const u8\) !void \{\s+const scheme = confirmedLinkScheme\(checked\) orelse return self\.app\.deferOpenTarget\(checked\);' }
         @{ Name = 'deferOpenTarget queues a target'; Pattern = '(?s)fn deferOpenTarget\(self: \*App, target: \[\]const u8\) !void \{\s+const alloc = self\.core_app\.alloc;\s+const owned = try alloc\.dupe\(u8, target\);\s+errdefer alloc\.free\(owned\);\s+try self\.deferShellRequest\(\.\{ \.target = owned \}\);\s+\}' }
         @{ Name = 'a queued target is dispatched through dispatchOpenTarget'; Pattern = '\.target => \|target\| return openWin32Target\(self\.core_app\.alloc, self, target, dispatchOpenTarget\),' }
-        @{ Name = 'in Debug, dispatchOpenTarget returns once the trace has recorded the URL'; Pattern = '(?s)fn dispatchOpenTarget\(self: \*App, target: \[\]const u8\) !void \{\s+if \(self\.test_open_target\) \|hook\| return hook\(self, target\);\s+if \(builtin\.mode == \.Debug and\s+try recordOpenUrlForTest\(self\.core_app\.alloc, target\)\) return;\s+return shellExecuteOpenTarget\(self, target\);\s+\}' }
+        @{ Name = 'in Debug, dispatchOpenTarget returns once the trace has recorded the URL'; Pattern = '(?s)fn dispatchOpenTarget\(self: \*App, target: \[\]const u8\) !void \{\s+if \(self\.test_open_target\) \|hook\| return hook\(self, target\);\s+if \(builtin\.mode == \.debug and\s+try recordOpenUrlForTest\(self\.core_app\.alloc, target\)\) return;\s+return shellExecuteOpenTarget\(self, target\);\s+\}' }
     )
     foreach ($rule in $appRules) { if ($AppText -cnotmatch $rule.Pattern) { $problems.Add($rule.Name) } }
     if ([regex]::Matches($AppText, 'shellExecuteOpenTarget\(').Count -ne 2) { $problems.Add('shellExecuteOpenTarget has its definition and one caller, dispatchOpenTarget') }
     $win32Rules = @(
-        @{ Name = 'the trace reads NOCTTY_WIN32_OPEN_URL_TRACE_FILE at each open, truncates the file, and then returns true'; Pattern = '(?s)pub fn recordOpenUrlForTest\(alloc: Allocator, url: \[\]const u8\) !bool \{.*?"NOCTTY_WIN32_OPEN_URL_TRACE_FILE",.*?const file = try std\.fs\.createFileAbsolute\(path, \.\{ \.truncate = true \}\);\s+defer file\.close\(\);\s+try writeOpenUrlTrace\(file, url\);\s+return true;' }
+        @{ Name = 'the trace reads NOCTTY_WIN32_OPEN_URL_TRACE_FILE at each open, truncates the file, and then returns true'; Pattern = '(?s)pub fn recordOpenUrlForTest\(alloc: Allocator, url: \[\]const u8\) !bool \{.*?"NOCTTY_WIN32_OPEN_URL_TRACE_FILE",.*?const file = try std\.Io\.Dir\.createFileAbsolute\(io, path, \.\{ \.truncate = true \}\);\s+defer file\.close\(io\);\s+try writeOpenUrlTrace\(io, file, url\);\s+return true;' }
         @{ Name = 'a trace record is the URL and one CRLF'; Pattern = 'try writer\.interface\.print\("\{s\}\\r\\n", \.\{url\}\);' }
     )
     foreach ($rule in $win32Rules) { if ($Win32Text -cnotmatch $rule.Pattern) { $problems.Add($rule.Name) } }
@@ -501,6 +501,27 @@ function Write-Pkg23SetFiles([string] $Name, $Spec) {
 # A check named for the set it belongs to.
 function SetCheck([string] $Name, [bool] $Passed, $Expected, $Actual) { Check "set $($script:setName): $Name" $Passed $Expected $Actual }
 
+# The build mode a copy's own `+version` names (src/cli/version.zig prints `builtin.mode`), as the
+# canonical optimize name. Zig 0.15 prints `.ReleaseFast`; Zig 0.17.1 prints the std.lang.Optimize tag,
+# `.fast` (its tags are debug, safe, fast and small). The mode is the whole token after the last dot, and
+# any other spelling gives $null, which the caller refuses as before (test-harnesses.md, 2026-12-06
+# HARNESS-BUILD-MODE-017).
+function Get-VersionBuildMode([string] $VersionText) {
+    $match = [regex]::Match($VersionText, '(?m)^\s*-\s*build mode\s*:\s*(?:[A-Za-z_.]*\.)?(?<mode>[A-Za-z_]+)\s*$')
+    if (-not $match.Success) { return $null }
+    switch -CaseSensitive ($match.Groups['mode'].Value) {
+        'Debug' { return 'Debug' }
+        'ReleaseSafe' { return 'ReleaseSafe' }
+        'ReleaseFast' { return 'ReleaseFast' }
+        'ReleaseSmall' { return 'ReleaseSmall' }
+        'debug' { return 'Debug' }
+        'safe' { return 'ReleaseSafe' }
+        'fast' { return 'ReleaseFast' }
+        'small' { return 'ReleaseSmall' }
+    }
+    return $null
+}
+
 # The copy's build mode, from its own +version (src/cli/version.zig), before anything starts.
 function Get-Pkg23BuildMode {
     $stdout = Join-Path $work 'version.txt'
@@ -513,9 +534,9 @@ function Get-Pkg23BuildMode {
             throw '+version did not finish in 60 s. The outer job owns cleanup.'
         }
     } finally { [void][HiddenLocal]::CloseHandle($pi.thread); [void][HiddenLocal]::CloseHandle($pi.process) }
-    $match = [regex]::Match([IO.File]::ReadAllText($stdout), '(?m)^\s*-\s*build mode\s*:\s*(?:[A-Za-z_.]*\.)?(Debug|ReleaseSafe|ReleaseFast|ReleaseSmall)\s*$')
-    if ($code -ne 0 -or -not $match.Success) { return $null }
-    return $match.Groups[1].Value
+    $buildMode = Get-VersionBuildMode ([IO.File]::ReadAllText($stdout))
+    if ($code -ne 0 -or -not $buildMode) { return $null }
+    return $buildMode
 }
 
 # The trace file's bytes, or $null while it is absent or held without sharing.

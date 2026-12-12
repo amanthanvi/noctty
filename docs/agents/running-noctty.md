@@ -81,7 +81,12 @@ entry when the rule here is not enough.
   the original `LOCALAPPDATA`), or, for a build root on another drive than
   that cache, to a cache on the build root's drive: a build root and its
   effective cache must share a drive (build-release-ci.md: 2026-11-13
-  BUILD-CROSS-DRIVE-CACHE). A test that
+  BUILD-CROSS-DRIVE-CACHE). Zig 0.17.1 also unpacks a build's packages into
+  `zig-pkg/` in the build root (`ZIG_LOCAL_PKG_DIR` moves it), which the
+  redirect does not move: leave `ZIG_LOCAL_PKG_DIR` unset or on the build
+  root's drive, since the packages' own build steps then run from it, as they
+  ran from the global cache before (inferred from 0.17.1's
+  `lib/compiler/Maker/Fetch.zig`, not yet measured). A test that
   reached the real `%LOCALAPPDATA%\noctty` once put the user's launches into
   safe mode. (window-frame.md: 2026-09-23 "Item (b) of the #262 entry";
   test-harnesses.md: 2026-09-23 #261 trap 2.) Give each PowerShell you type

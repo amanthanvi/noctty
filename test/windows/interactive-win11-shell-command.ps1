@@ -205,6 +205,8 @@ Assert-Contains -Text (Get-RequiredTextFile -Path $cmdHelpPath) -Expected 'Usage
 Assert-Contains -Text (Get-RequiredTextFile -Path $cmdVersionPath) -Expected 'Build Config' -Label 'cmd +version'
 Assert-Contains -Text (Get-RequiredTextFile -Path $cmdKeybindsPath) -Expected 'keybind = ctrl+shift+,=reload_config' -Label 'cmd +list-keybinds'
 Assert-Contains -Text (Get-RequiredTextFile -Path $cmdColorsPath) -Expected 'alice blue = #f0f8ff' -Label 'cmd +list-colors'
+# The last line too: a plain list that is never flushed is cut short, and its first line alone still matches.
+Assert-Contains -Text (Get-RequiredTextFile -Path $cmdColorsPath) -Expected 'YellowGreen = #9acd32' -Label 'cmd +list-colors (last line)'
 Assert-Contains -Text (Get-RequiredTextFile -Path $cmdThemesPath) -Expected '0x96f (resources)' -Label 'cmd +list-themes'
 
 $psResolvedPath = Join-Path $layout.Temp 'powershell-resolved.txt'
@@ -269,6 +271,8 @@ Assert-Contains -Text (Get-RequiredTextFile -Path $psHelpPath) -Expected 'Usage:
 Assert-Contains -Text (Get-RequiredTextFile -Path $psVersionPath) -Expected 'Build Config' -Label 'PowerShell +version'
 Assert-Contains -Text (Get-RequiredTextFile -Path $psKeybindsPath) -Expected 'keybind = ctrl+shift+,=reload_config' -Label 'PowerShell +list-keybinds'
 Assert-Contains -Text (Get-RequiredTextFile -Path $psColorsPath) -Expected 'alice blue = #f0f8ff' -Label 'PowerShell +list-colors'
+# The last line too: a plain list that is never flushed is cut short, and its first line alone still matches.
+Assert-Contains -Text (Get-RequiredTextFile -Path $psColorsPath) -Expected 'YellowGreen = #9acd32' -Label 'PowerShell +list-colors (last line)'
 Assert-Contains -Text (Get-RequiredTextFile -Path $psThemesPath) -Expected '0x96f (resources)' -Label 'PowerShell +list-themes'
 
 Write-Host "interactive-win11 shell command validation: PASS (cmd=$cmdStdoutPath, powershell=$psStdoutPath)"

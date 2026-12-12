@@ -128,14 +128,45 @@ jobs:
         # Enforced since the Phase 0b switch (#753). Contracts.90-Workflows.ps1 accepts only enforce.
         run: python -I ci/run_lints.py --win32-mode enforce
 
+      # The residue gate (ci/residue_gate17.py, PLAN.md section 7.8) runs
+      # report-only from the 1B toolchain cutover and at each forward merge,
+      # and enforces on the frozen tree; its allowance is ci/residue-allow.tsv.
+      # It reads Zig only through ci/astdump.zig built with the tree's pinned
+      # compiler, and it reads a fresh worktree of the commit, so files the
+      # steps above leave in the checkout (ci/__pycache__) are not read.
+      # Report-only exits 0 on findings; a setup or input error still fails.
+      # It reports even when a lint above fails (the 1B branch fails the
+      # Win32-identifier lint until 1B.5's re-pointing), and a cancelled job
+      # skips it.
+      - name: Setup Zig
+        if: ${{ !cancelled() }}
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Residue gate (report only)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          zig build-exe ci/astdump.zig -lc -O ReleaseSafe "-femit-bin=$env:RUNNER_TEMP/astdump.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tree = Join-Path $env:RUNNER_TEMP 'residue-tree'
+          git worktree add --detach $tree HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = @(python -I ci/residue_gate17.py $tree (Join-Path $tree 'ci/residue-allow.tsv') --astdump "$env:RUNNER_TEMP/astdump.exe" --report-only)
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          @($out | Where-Object { $_ -cmatch '^(?:COMMIT|RESULT) ' }) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          exit $code
 
       - name: Armed renderer-state thread gate
         shell: pwsh
         run: |
           $inventory = Join-Path $env:RUNNER_TEMP 'lock-inventory'
-          python -I ci/lock_inventory20.py . $inventory ci/lock-inventory-threads.tsv HEAD=1a
+          python -I ci/lock_inventory20.py . $inventory ci/lock-inventory-threads.tsv HEAD=1b
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I ci/thread_gate15.py check . HEAD 1a ci/lock-inventory-threads.tsv ci/lock-inventory-allow.txt $inventory ci/thread-entries.tsv ci/thread-anchors.tsv --arm-renderer-demand
+          python -I ci/thread_gate15.py check . HEAD 1b ci/lock-inventory-threads.tsv ci/lock-inventory-allow.txt $inventory ci/thread-entries.tsv ci/thread-anchors.tsv --arm-renderer-demand
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Thread role source checks
@@ -263,7 +294,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.tests == 'true'
     runs-on: windows-2025
-    timeout-minutes: 45
+    # 95, sized on the 1B branch (QR-73, 2026-11-27) for the nightly and dispatch path, which also runs the
+    # timing step: the suite took 33.6 min and the compositor step 2.1 (dispatch run 46003382377, which hit 45
+    # in the timing step), and a serial run of the test executable 36.9 (windows10-branches run 45995712109):
+    # about 75 min with set-up and the skip budget, +25% rounded up. A pull request runs neither the timing step nor the skip budget.
+    timeout-minutes: 95
 
     steps:
       - name: Checkout code
@@ -275,7 +310,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
           # Failed and cancelled jobs can save incomplete generated files.
           use-cache: false
 
@@ -284,11 +319,16 @@ jobs:
         shell: pwsh
         run: '"ZIG_GLOBAL_CACHE_DIR=$env:GITHUB_WORKSPACE\.zig-global-cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
       # Reuse only verified dependency packages, never compiler/build outputs.
+      # Zig 0.17 keeps each fetched package in the global cache's p/ as a tarball
+      # named by its hash, and unpacks it into the checkout's zig-pkg/, whose
+      # copies a later build uses without hashing them again. A job that unpacks
+      # a cached tarball hashes the result against the hash its build.zig.zon
+      # declares, so p/ is all any job caches: zig-pkg/ is rebuilt by each job.
       - name: Cache Zig dependency packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}\.zig-global-cache/p
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.15.2-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
 
       - name: Zig version
         run: zig version
@@ -314,7 +354,13 @@ jobs:
         # four cores, most of it in a few long tests. Four shards of the one
         # executable (src/test_runner.zig) run side by side, each test once,
         # and the Build Summary adds their counts up as before.
-        run: zig build test -Demit-test-exe=true -Dcustom-shaders=true -Dtest-shards=4 --summary all
+        # --test-timeout 240s, not 120s (the 1B.6 timeout ruling; ZIG017-DEBUG-TEST-TIME-01 in
+        # docs/agents/log/test-harnesses.md). Three tests run longer in Debug on Zig 0.17.1 and 1.4's code:
+        # PageList resize backfill keeps source pins (42.8-48.5 s locally), PageList resize (no reflow) more
+        # cols remaps viewport pin (54.7-62.7 s) and Terminal: printSlice differential fuzz vs print
+        # (57.6-59.4 s). CI runs about 2.1x local, and timed them out at 120 s. In ReleaseSafe the two PageList
+        # tests take 0.08 s, so the cost is Debug-only. A real hang still fails, 120 s later.
+        run: zig build test -Demit-test-exe=true -Dcustom-shaders=true -Dtest-shards=4 --summary all --test-timeout 240s
 
       - name: Native Win32 compositor tests
         run: zig test src/apprt/win32_compositor_native.zig -lc -luser32 -lkernel32
@@ -322,14 +368,18 @@ jobs:
       # Report only: the test runner prints no durations, so the suite's
       # executable runs once more under a timestamper. `zig build test` does not
       # install it; the install step does, from the compile the suite just
-      # cached. It costs a few minutes, so it runs on the nightly and on demand,
-      # not on pull requests. The timing is report-only; the per-test log it
+      # cached. It costs a serial run of the whole suite (36.9 minutes on the
+      # 1B branch, below), so it runs on the nightly and on demand, not on pull
+      # requests. The timing is report-only; the per-test log it
       # leaves is not: the skip budget below reads it, and fails when the run
       # left none or cut it off.
       - name: Per-test timing (report only)
         if: success() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         continue-on-error: true
-        timeout-minutes: 20
+        # 50, sized on the 1B branch (QR-73): the serial run took 36.9 min in windows10-branches run
+        # 45995712109 (the only complete one: this step was cut at test 2,106 of 8,125 in dispatch run
+        # 46003382377), plus its install build; +25% rounded up. Main took 8.3 (nightly 46116819283).
+        timeout-minutes: 50
         shell: pwsh
         run: |
           zig build -Demit-test-exe=true -Demit-exe=false -Dcustom-shaders=true
@@ -379,7 +429,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
           use-cache: false
 
       # setup-zig exports its own global cache even with use-cache disabled.
@@ -391,7 +441,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}\.zig-global-cache/p
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.15.2-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
 
       - name: Zig version
         run: zig version
@@ -441,7 +491,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
           use-cache: false
 
       # setup-zig exports its own global cache even with use-cache disabled.
@@ -453,7 +503,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}\.zig-global-cache/p
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.15.2-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
 
       - name: Zig version
         run: zig version
@@ -462,6 +512,12 @@ jobs:
         # This traverses the default build graph too; a preceding plain
         # `zig build` duplicated the same Windows compile/link work.
         run: zig build -Demit-exe=true
+
+      # PLAN.md §2.7 acceptance test 14: the standalone ConPTY host spike
+      # (src/conpty_host.zig) compiles with the thread-role option off. No job
+      # built it until 1B.6, so it rotted on the Zig 0.17 port unseen.
+      - name: Build ConPTY host spike
+        run: zig build -Demit-conpty-host=true
 
       - name: Verify lazy OpenGL import contract
         shell: pwsh
@@ -504,7 +560,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
           use-cache: false
 
       # setup-zig exports its own global cache even with use-cache disabled.
@@ -516,7 +572,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}\.zig-global-cache/p
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.15.2-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
 
       - name: Zig version
         run: zig version
@@ -558,7 +614,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
           use-cache: false
 
       # setup-zig exports its own global cache even with use-cache disabled.
@@ -570,7 +626,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}\.zig-global-cache/p
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.15.2-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
 
       - name: Zig version
         run: zig version
@@ -592,7 +648,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.lib_vt == 'true'
     runs-on: windows-2025
-    timeout-minutes: 30
+    # Measured on windows-2025 with Zig 0.17.1: the test step alone took 26 min
+    # (633281171) and ran past 29.5 (c263997e1, cancelled); the same build and
+    # run take 12.5 min on a fast workstation. Then the configure sentinel and
+    # the ReleaseFast oracle build. 60 leaves about half as margin.
+    timeout-minutes: 60
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -601,7 +661,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
           use-cache: false
 
       # setup-zig exports its own global cache even with use-cache disabled.
@@ -613,15 +673,56 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}\.zig-global-cache/p
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.15.2-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+      # ZIG017-RUN-ENV-01: a configure that copies the environment into a
+      # Run step writes it into the build cache. Configures the app and
+      # lib-vt with a sentinel variable set and fails if any cache file
+      # holds it (names only), the dependencies' build scripts included.
+      - name: The build configuration holds no environment copy
+        shell: pwsh
+        run: ./scripts/check-configure-environment.ps1
       # Not sharded: its two test executables already run side by side, and
       # two shards each (four processes) left the step's time unchanged
       # (TEST-SHARDS-01 in docs/agents/log/test-harnesses.md).
       - name: Run libghostty-vt and C API tests
-        run: zig build test-lib-vt -Demit-lib-vt=true --summary all
+        # 240 s, as the full suite's step says why (the same PageList and Terminal tests run here).
+        run: zig build test-lib-vt -Demit-lib-vt=true --summary all --test-timeout 240s
 
       - name: Build app-profile differential oracle (no capture)
-        run: zig build oracle -Dvt-api=stone_flag -Dsimd=true -Doptimize=ReleaseFast -Dcpu=baseline -Dcustom-shaders=true --summary all
+        run: zig build oracle -Dvt-api=v140 -Dsimd=true -Doptimize=ReleaseFast -Dcpu=baseline -Dcustom-shaders=true --summary all
+
+  windows-examples:
+    name: Windows libghostty-vt Examples
+    needs: changes
+    if: needs.changes.outputs.lib_vt == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      # setup-zig exports its own global cache even with use-cache disabled.
+      - name: Configure Zig package cache
+        shell: pwsh
+        run: '"ZIG_GLOBAL_CACHE_DIR=$env:GITHUB_WORKSPACE\.zig-global-cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
+      # Reuse only verified dependency packages, never compiler/build outputs.
+      - name: Cache Zig dependency packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}\.zig-global-cache/p
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon', 'example/*/build.zig.zon') }}
+      # Upstream's build-examples-cmake-windows, plus the Zig examples
+      # (PLAN decision 15): every example builds, the failures are listed.
+      - name: Build the libghostty-vt examples
+        shell: pwsh
+        run: ./scripts/build-examples-windows.ps1
 
   windows-conpty-probes:
     name: Windows ConPTY Probes (experimental)
@@ -638,7 +739,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
           use-cache: false
 
       # setup-zig exports its own global cache even with use-cache disabled.
@@ -650,7 +751,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}\.zig-global-cache/p
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.15.2-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
       - name: Run opt-in ConPTY transport and key input probes
         timeout-minutes: 15
         # prettier-ignore
@@ -658,7 +759,7 @@ jobs:
           NOCTTY_RUN_CONPTY_TRANSPORT_TEST: "1"
           NOCTTY_CONPTY_TRANSPORT_PROBE: "1"
           NOCTTY_CONPTY_KEY_INPUT_PROBE: "1"
-        run: zig build test -Demit-test-exe=true -Dcustom-shaders=true -Dtest-filter=ConPTY --summary all
+        run: zig build test -Demit-test-exe=true -Dcustom-shaders=true -Dtest-filter=ConPTY --summary all --test-timeout 120s
 
   windows-portable-smoke:
     name: Windows x64 Portable Package Smoke
@@ -676,7 +777,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
           use-cache: false
 
       # setup-zig exports its own global cache even with use-cache disabled.
@@ -688,7 +789,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}\.zig-global-cache/p
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.15.2-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
 
       - name: Run portable package CLI smoke
         shell: pwsh
@@ -728,7 +829,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
           use-cache: false
 
       # setup-zig exports its own global cache even with use-cache disabled.
@@ -740,7 +841,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}\.zig-global-cache/p
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.15.2-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
 
       - name: Measure and compare with the previous nightly
         shell: pwsh
@@ -774,6 +875,7 @@ jobs:
         renderer-smoke,
         cross-arm64,
         windows-lib-vt,
+        windows-examples,
         windows-portable-smoke,
       ]
     # always(), not !cancelled(): under !cancelled() a cancelled run skips the
@@ -794,7 +896,7 @@ jobs:
         shell: pwsh
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: ./scripts/ci-gate.ps1 -NeedsJson $env:NEEDS_JSON -Expect checks:always,tests:tests,bench:bench,build:build,renderer-smoke:renderer_smoke,cross-arm64:cross_arm64,windows-lib-vt:lib_vt,windows-portable-smoke:portable_smoke
+        run: ./scripts/ci-gate.ps1 -NeedsJson $env:NEEDS_JSON -Expect checks:always,tests:tests,bench:bench,build:build,renderer-smoke:renderer_smoke,cross-arm64:cross_arm64,windows-lib-vt:lib_vt,windows-examples:lib_vt,windows-portable-smoke:portable_smoke
 
   windows-interactive:
     name: Windows 11 Interactive Composite
@@ -816,7 +918,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
           # Ephemeral retries must start clean. setup-zig saves failed local
           # caches and otherwise restores the broken build runner on retry.
           use-cache: false

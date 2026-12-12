@@ -1,0 +1,189 @@
+file	e6T_coverage	this_search_at_pin
+.github/ISSUE_TEMPLATE/config.yml	not searched: not .zig, outside src/, absent at v1.4.0	pin equals the cut
+.github/workflows/test.yml	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+.gitignore	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+AGENTS.md	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+CODEOWNERS	not searched: not .zig, outside src/	pin equals the cut
+HACKING.md	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+PACKAGING.md	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+build.zig	not searched: outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+build.zig.zon	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+build.zig.zon.json	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+build.zig.zon.nix	not searched: not .zig, outside src/	pin equals the cut
+build.zig.zon.txt	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+flake.lock	not searched: not .zig, outside src/	pin equals the cut
+flake.nix	not searched: not .zig, outside src/	pin equals the cut
+include/ghostty/vt/modes.h	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+include/ghostty/vt/osc.h	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+include/ghostty/vt/paste.h	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+include/ghostty/vt/sys.h	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+include/ghostty/vt/terminal.h	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+nix/build-support/check-zig-cache.sh	not searched: not .zig, outside src/	pin equals the cut
+nix/build-support/update-mirror.nu	not searched: not .zig, outside src/	pin equals the cut
+nix/devShell.nix	not searched: not .zig, outside src/	pin equals the cut
+nix/libghostty-vt.nix	not searched: not .zig, outside src/	pin equals the cut
+pkg/breakpad/build.zig	not searched: outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+pkg/harfbuzz/build.zig	not searched: outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+pkg/opengl/build.zig	not searched: outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+pkg/simdutf/build.zig	not searched: outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+pkg/wuffs/src/deflate.zig	not searched: outside src/, absent at v1.4.0	searched: 3 cut tests, 0 shared with v1.4.0
+pkg/wuffs/src/main.zig	not searched: outside src/	searched: 0 cut tests, 0 shared with v1.4.0
+pkg/wuffs/src/zlib.zig	not searched: outside src/	searched: 7 cut tests, 0 shared with v1.4.0
+src/App.zig	searched by e6T	-
+src/Command.zig	searched by e6T	-
+src/Surface.zig	searched by e6T	-
+src/apprt/action.zig	searched by e6T	-
+src/apprt/structs.zig	searched by e6T	-
+src/benchmark/Benchmark.zig	searched by e6T	-
+src/benchmark/TerminalStream.zig	searched by e6T	-
+src/build/CombineArchivesStep.zig	not searched: 8ee181cd1 equals the cut	pin equals the cut
+src/build/Config.zig	searched by e6T	-
+src/build/GhosttyDist.zig	not searched: 8ee181cd1 equals the cut	pin equals the cut
+src/build/GhosttyDocs.zig	searched by e6T	-
+src/build/GhosttyExe.zig	searched by e6T	-
+src/build/GhosttyLibVt.zig	searched by e6T	-
+src/build/GhosttyResources.zig	searched by e6T	-
+src/build/GitVersion.zig	searched by e6T	-
+src/build/HelpStrings.zig	searched by e6T	-
+src/build/SharedDeps.zig	searched by e6T	-
+src/build/UnicodeTables.zig	not searched: 8ee181cd1 equals the cut	pin equals the cut
+src/build/webgen/main_commands.zig	searched by e6T	-
+src/cli/args.zig	searched by e6T	-
+src/cli/crash_report.zig	searched by e6T	-
+src/cli/diagnostic_bundle.zig	not searched: absent at v1.4.0	searched: 6 cut tests, 0 shared with v1.4.0
+src/cli/edit_config.zig	searched by e6T	-
+src/cli/explain_config.zig	searched by e6T	-
+src/cli/ghostty.zig	searched by e6T	-
+src/cli/help.zig	searched by e6T	-
+src/cli/list_keybinds.zig	searched by e6T	-
+src/cli/list_themes.zig	searched by e6T	-
+src/cli/new_tab.zig	searched by e6T	-
+src/cli/new_window.zig	searched by e6T	-
+src/cli/perform_action.zig	not searched: absent at v1.4.0	searched: 6 cut tests, 0 shared with v1.4.0
+src/cli/send_text.zig	not searched: absent at v1.4.0	searched: 1 cut tests, 0 shared with v1.4.0
+src/cli/ssh-cache/DiskCache.zig	searched by e6T	-
+src/cli/ssh.zig	searched by e6T	-
+src/cli/ssh_cache.zig	searched by e6T	-
+src/cli/toggle_quick_terminal.zig	searched by e6T	-
+src/cli/tui.zig	searched by e6T	-
+src/cli/validate_config.zig	searched by e6T	-
+src/cli/version.zig	searched by e6T	-
+src/config/Config.zig	searched by e6T	-
+src/config/command.zig	searched by e6T	-
+src/config/edit.zig	searched by e6T	-
+src/config/file_load.zig	searched by e6T	-
+src/config/formatter_file.zig	searched by e6T	-
+src/config/key.zig	not searched: 8ee181cd1 equals the cut	pin equals the cut
+src/config/theme.zig	searched by e6T	-
+src/config/url.zig	not searched: 8ee181cd1 equals the cut	pin equals the cut
+src/crash/dir.zig	searched by e6T	-
+src/crash/sentry.zig	searched by e6T	-
+src/datastruct/array_list_collection.zig	not searched: absent at v1.4.0, absent on 8ee181cd1	absent at the pin
+src/datastruct/blocking_queue.zig	searched by e6T	-
+src/datastruct/split_tree.zig	searched by e6T	-
+src/extra/bash.zig	searched by e6T	-
+src/extra/fish.zig	searched by e6T	-
+src/extra/zsh.zig	searched by e6T	-
+src/font/DeferredFace.zig	searched by e6T	-
+src/font/SharedGridSet.zig	searched by e6T	-
+src/font/discovery.zig	searched by e6T	-
+src/font/face/freetype.zig	searched by e6T	-
+src/font/shaper/harfbuzz.zig	searched by e6T	-
+src/global.zig	searched by e6T	-
+src/input/Binding.zig	searched by e6T	-
+src/input/command.zig	searched by e6T	-
+src/input/key_encode.zig	searched by e6T	-
+src/input/paste.zig	searched by e6T	-
+src/lib/allocator.zig	searched by e6T	-
+src/lib/allocator/convenience.zig	not searched: absent at v1.4.0, absent on 8ee181cd1	absent at the pin
+src/lib/enum.zig	searched by e6T	-
+src/lib/parse_int.zig	searched by e6T	-
+src/lib/types.zig	searched by e6T	-
+src/lib_vt.zig	searched by e6T	-
+src/main.zig	searched by e6T	-
+src/main_bench.zig	searched by e6T	-
+src/main_ghostty.zig	searched by e6T	-
+src/os/TempDir.zig	searched by e6T	-
+src/os/args.zig	not searched: absent at v1.4.0, absent on 8ee181cd1	absent at the pin
+src/os/env.zig	not searched: absent at v1.4.0	searched: 4 cut tests, 0 shared with v1.4.0
+src/os/homedir.zig	searched by e6T	-
+src/os/hostname.zig	searched by e6T	-
+src/os/locale.zig	searched by e6T	-
+src/os/main.zig	searched by e6T	-
+src/os/mouse.zig	not searched: 8ee181cd1 equals the cut	pin equals the cut
+src/os/open.zig	searched by e6T	-
+src/os/passwd.zig	searched by e6T	-
+src/os/path.zig	searched by e6T	-
+src/os/windows.zig	searched by e6T	-
+src/os/windows_ext.zig	not searched: absent at the cut, absent at v1.4.0	searched: 0 cut tests, 0 shared with v1.4.0
+src/os/xdg.zig	searched by e6T	-
+src/pty.zig	searched by e6T	-
+src/renderer.zig	searched by e6T	-
+src/renderer/OpenGL.zig	searched by e6T	-
+src/renderer/Overlay.zig	searched by e6T	-
+src/renderer/State.zig	searched by e6T	-
+src/renderer/Thread.zig	searched by e6T	-
+src/renderer/backend.zig	searched by e6T	-
+src/renderer/cell.zig	searched by e6T	-
+src/renderer/generic.zig	searched by e6T	-
+src/renderer/image.zig	searched by e6T	-
+src/renderer/opengl/Frame.zig	not searched: 8ee181cd1 equals the cut	pin equals the cut
+src/renderer/opengl/Target.zig	searched by e6T	-
+src/shell-integration/README.md	not searched: not .zig	pin equals the cut
+src/shell-integration/bash/ghostty.bash	not searched: not .zig	pin equals the cut
+src/terminal/PageList.zig	searched by e6T	-
+src/terminal/Parser.zig	searched by e6T	-
+src/terminal/Screen.zig	searched by e6T	-
+src/terminal/Tabstops.zig	searched by e6T	-
+src/terminal/Terminal.zig	searched by e6T	-
+src/terminal/apc/glyph.zig	searched by e6T	-
+src/terminal/apc/glyph/Glossary.zig	searched by e6T	-
+src/terminal/apc/glyph/request.zig	searched by e6T	-
+src/terminal/c/allocator.zig	searched by e6T	-
+src/terminal/c/formatter.zig	searched by e6T	-
+src/terminal/c/kitty_graphics.zig	searched by e6T	-
+src/terminal/c/osc.zig	searched by e6T	-
+src/terminal/c/selection.zig	searched by e6T	-
+src/terminal/c/sys.zig	searched by e6T	-
+src/terminal/c/terminal.zig	searched by e6T	-
+src/terminal/c/types.zig	searched by e6T	-
+src/terminal/color.zig	searched by e6T	-
+src/terminal/compress/Page.zig	searched by e6T	-
+src/terminal/formatter.zig	searched by e6T	-
+src/terminal/kitty/color.zig	searched by e6T	-
+src/terminal/kitty/graphics_command.zig	searched by e6T	-
+src/terminal/kitty/graphics_exec.zig	searched by e6T	-
+src/terminal/kitty/graphics_image.zig	searched by e6T	-
+src/terminal/kitty/graphics_storage.zig	searched by e6T	-
+src/terminal/kitty/graphics_unicode.zig	searched by e6T	-
+src/terminal/kitty/windows.zig	searched by e6T	-
+src/terminal/modes.zig	searched by e6T	-
+src/terminal/osc.zig	searched by e6T	-
+src/terminal/osc/parsers/change_window_title.zig	searched by e6T	-
+src/terminal/osc/parsers/clipboard_operation.zig	searched by e6T	-
+src/terminal/osc/parsers/color.zig	searched by e6T	-
+src/terminal/osc/parsers/hierarchical_context.zig	not searched: absent at the cut	searched: 0 cut tests, 0 shared with v1.4.0
+src/terminal/osc/parsers/kitty_clipboard_protocol.zig	searched by e6T	-
+src/terminal/osc/parsers/kitty_text_sizing.zig	searched by e6T	-
+src/terminal/osc/parsers/osc9.zig	searched by e6T	-
+src/terminal/osc/parsers/program_status.zig	searched by e6T	-
+src/terminal/osc/parsers/semantic_prompt.zig	searched by e6T	-
+src/terminal/page.zig	searched by e6T	-
+src/terminal/parse_table.zig	searched by e6T	-
+src/terminal/render.zig	searched by e6T	-
+src/terminal/search/Thread.zig	searched by e6T	-
+src/terminal/search/screen.zig	searched by e6T	-
+src/terminal/search/terminal.zig	searched by e6T	-
+src/terminal/stream.zig	searched by e6T	-
+src/terminal/stream_terminal.zig	searched by e6T	-
+src/terminal/tmux/control.zig	searched by e6T	-
+src/terminal/tmux/layout.zig	searched by e6T	-
+src/terminal/tmux/viewer.zig	searched by e6T	-
+src/termio/Exec.zig	searched by e6T	-
+src/termio/Termio.zig	searched by e6T	-
+src/termio/Thread.zig	searched by e6T	-
+src/termio/mailbox.zig	searched by e6T	-
+src/termio/message.zig	searched by e6T	-
+src/termio/shell_integration.zig	searched by e6T	-
+src/termio/stream_handler.zig	searched by e6T	-
+typos.toml	not searched: not .zig, outside src/	searched: 0 cut tests, 0 shared with v1.4.0

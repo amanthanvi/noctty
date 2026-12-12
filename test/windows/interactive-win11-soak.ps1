@@ -66,8 +66,8 @@ handle, and whether the copy's stderr log, noctty.log, carries the layer's marke
 <run>\role-manifest.tsv and <run>\role-supervisor\. It fails closed: a supervisor call that fails fails the
 driver; a copy that has not ended (no exit receipt), no dump, or any dump but the copy's own fails the harness
 (the driver exits 5 and harness.json lists RoleErrors). Symbolise the dump with the build's images and PDBs and
-compare it with `ci/role_compare3.py --run soak-releasesafe`: on 0.15.2 its pair checks are advisory and its
-launch, dump and seal checks gate.
+compare it with `ci/role_compare3.py --run soak-releasesafe --compiler 0.17`: on 0.17.1 its two pairs are
+required, and its launch, dump and seal checks gate.
 
 Safety (AGENTS.md "Running noctty"). Every process starts on the private desktop, named in lpDesktop, inside
 the job; input is posted, never SendInput, and nothing takes the foreground. The copy is portable with
@@ -487,6 +487,27 @@ public static class SoakNative {
 '@
 }
 
+# The build mode a copy's own `+version` names (src/cli/version.zig prints `builtin.mode`), as the
+# canonical optimize name. Zig 0.15 prints `.ReleaseFast`; Zig 0.17.1 prints the std.lang.Optimize tag,
+# `.fast` (its tags are debug, safe, fast and small). The mode is the whole token after the last dot, and
+# any other spelling gives $null, which the caller refuses as before (test-harnesses.md, 2026-12-06
+# HARNESS-BUILD-MODE-017).
+function Get-VersionBuildMode([string] $VersionText) {
+    $match = [regex]::Match($VersionText, '(?m)^\s*-\s*build mode\s*:\s*(?:[A-Za-z_.]*\.)?(?<mode>[A-Za-z_]+)\s*$')
+    if (-not $match.Success) { return $null }
+    switch -CaseSensitive ($match.Groups['mode'].Value) {
+        'Debug' { return 'Debug' }
+        'ReleaseSafe' { return 'ReleaseSafe' }
+        'ReleaseFast' { return 'ReleaseFast' }
+        'ReleaseSmall' { return 'ReleaseSmall' }
+        'debug' { return 'Debug' }
+        'safe' { return 'ReleaseSafe' }
+        'fast' { return 'ReleaseFast' }
+        'small' { return 'ReleaseSmall' }
+    }
+    return $null
+}
+
 function Add-Line([string] $Path, [string] $Line) {
     [IO.File]::AppendAllText($Path, $Line + "`n", $script:Utf8)
 }
@@ -598,9 +619,9 @@ function Invoke-SoakDriver {
             $versionExit = [SoakNative]::ExitCode($check.process)
         } finally { [void][SoakNative]::CloseHandle($check.thread); [void][SoakNative]::CloseHandle($check.process) }
         $versionText = [IO.File]::ReadAllText($versionPath)
-        $modeMatch = [regex]::Match($versionText, '(?m)^\s*-\s*build mode\s*:\s*(?:[A-Za-z_.]*\.)?(Debug|ReleaseSafe|ReleaseFast|ReleaseSmall)\s*$')
-        if ($versionExit -ne 0 -or -not $modeMatch.Success) { throw "noctty +version exited $versionExit with no build mode line." }
-        $harness.BuildMode = $modeMatch.Groups[1].Value
+        $buildMode = Get-VersionBuildMode $versionText
+        if ($versionExit -ne 0 -or -not $buildMode) { throw "noctty +version exited $versionExit with no build mode line." }
+        $harness.BuildMode = $buildMode
         if ($harness.BuildMode -cne $ExpectedBuildMode) {
             Log "build mode $($harness.BuildMode), expected $ExpectedBuildMode; not launched"
             $harness.Error = 'BUILD-MODE'

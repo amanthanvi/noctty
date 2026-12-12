@@ -39,21 +39,24 @@ documents below; read the section your task needs, not the whole document.
 
 - **Build:** `zig build`. It also stages the pinned `conpty.dll` and
   `OpenConsole.exe` beside the exe.
-- **Test (Zig):** `zig build test -Demit-test-exe=true --summary all` is the
+- **Test (Zig):** `zig build test -Demit-test-exe=true --summary all --test-timeout 120s` is the
   full suite and the only invocation that is evidence on its own: read the
   `N/M tests passed` line (`Build Summary: N/N steps succeeded` counts build
-  steps, not tests). `-Dtest-shards=4` runs it as four processes with the same
+  steps, not tests). `--test-timeout 120s` has Zig 0.17.1's build runner
+  report a test still running after two minutes as timed out instead of
+  waiting on it (CI passes it on every `zig build test` step).
+  `-Dtest-shards=4` runs it as four processes with the same
   count in about a third of the time. Bare `zig build test` errors in this
   fork; `build.zig` requires `-Demit-test-exe=true` or `-Dtest-filter`.
 - **Iterate:** `-Dtest-filter=<token>` runs the tests whose qualified name
   contains the token. Pass one token and quote it, because `zig build` reads
   the rest as step names. It is not evidence: the passed count includes about
-  70 unnamed `test { ... }` blocks that no filter excludes, so a token that
-  matches nothing still reports about 70 passes. A filtered build compiles
+  90 unnamed `test { ... }` blocks that no filter excludes, so a token that
+  matches nothing still reports about 90 passes. A filtered build compiles
   the whole tree (about a minute).
 - **Format:** `zig fmt .` for Zig, `prettier -w .` for everything else.
 - Run `zig build*` through `scripts/dev-windows.cmd` (or an equivalent VS-dev
-  and Zig 0.15.2 shell): the ambient shell can miss the native toolchain and
+  and Zig 0.17.1 shell): the ambient shell can miss the native toolchain and
   fail with misleading dependency errors.
 - Keep the build root and the effective Zig global cache on one drive. A build
   root on another drive (a review clone on `H:\scratch` with the default

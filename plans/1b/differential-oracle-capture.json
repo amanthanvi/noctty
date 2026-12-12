@@ -1,0 +1,794 @@
+{
+  "branch_head": "27017a39956d885d946b27e113490bf3b5eb4a94, the 1B.8 exit head R1B named (the pin bdaab78df, restores A-1 to A-15, part 5's compare.zig fix, the log batch, QR-83's 88c2a0a23)",
+  "build_commands": {
+    "branch": "dev-windows-017.cmd zig build oracle -Dvt-api=v140 -Dsimd=true -Doptimize=ReleaseFast -Dcpu=baseline -Dcustom-shaders=true --prefix H:\\scratch\\r1b\\e8O\\build-branch-exit --summary all",
+    "pre": "scripts\\dev-windows.cmd zig build oracle -Dvt-api=stone_flag -Dsimd=true -Doptimize=ReleaseFast -Dcpu=baseline -Dcustom-shaders=true --prefix H:\\scratch\\r1b\\e8O\\build-cut --summary all",
+    "upstream": "dev-windows-017.cmd zig build oracle -Dvt-api=v140 -Dsimd=true -Doptimize=ReleaseFast -Dcpu=baseline --prefix H:\\scratch\\r1b\\e8O\\build-v140 --summary all"
+  },
+  "capture_command": "python -I -B <side tree>\\test\\differential-oracle\\oracle.py capture --corpus CORPUS\\corpus.json --exe H:\\scratch\\r1b\\e8O\\build-<side>\\bin\\differential-oracle.exe --source-root <side tree> --out H:\\scratch\\r1b\\e8O\\capture-<side> --work H:\\scratch\\r1b\\e8O\\run-<side>",
+  "causes": {
+    "conpty-resize": {
+      "class": "fork-owned semantics",
+      "commit": "fork e7ac5d003 (PKG-14, #328); test resize_replay.zig conpty-shrink-rows-below-cursor.vt and conpty-shrink-cols-below-cursor.vt",
+      "ledger": "residual-ledger-1b8-prior.tsv#R-253e48f0b93b3024; residual-ledger-1b8-prior.tsv#R-6cb2b4ff8f8a3b30; residual-ledger-1b8-prior.tsv#R-d5b07ae56429ed7b",
+      "reason": "The fork's ConPTY resize rule (PKG-14): with ConPTY's no-pull flag, a shrink keeps the cursor's row active as the top row and drops what no longer fits below it, as ConPTY measured; upstream keeps the rows below."
+    },
+    "conpty-width-pin": {
+      "class": "fork-owned semantics",
+      "commit": "fork 23ec10333 and 4394eae56 (PLAN 7.7); test unicode: widths match the bundled ConPTY's measured widths",
+      "ledger": "residual-ledger-1b8-prior.tsv#R-ad2500e0dd64b218; residual-ledger-1b8-prior.tsv#R-a32101da4d6e63cc",
+      "reason": "The branch pins Unicode 18's newly wide code points to the bundled ConPTY's width 1 (src/build/uucode_config.zig conpty_width_pins); upstream gives them 2 columns."
+    },
+    "mark-after-pending-wrap": {
+      "class": "fork-owned semantics",
+      "commit": "fork 547bd5f72 (PKG-24, #333); test Terminal: zero-width character attaches to last column without wraparound",
+      "ledger": "residual-ledger-1b8-prior.tsv#R-852eb49c5bcdc046",
+      "reason": "With wraparound off (DECAWM reset), a zero-width mark after a character printed in the last column attaches to that character on the fork (its pending wrap is set either way); upstream attaches it to the cell to its left."
+    },
+    "prompt-redraw-resize": {
+      "class": "fork-owned semantics",
+      "commit": "fork 13d492d19 and 1f90900b5; test Screen: resize with prompt redraw keeps an earlier prompt the current one wraps from",
+      "ledger": "residual-ledger-1b8-prior.tsv#R-f9775f81bc154075; residual-ledger-1b8-prior.tsv#R-77b9a0e470966c8e",
+      "reason": "A resize's prompt redraw: a prompt mark (OSC 9;12 here) set mid-row on a wrapped row; the fork clears from the start of the prompt's own row, fixed before the reflow, and keeps the output row above it, while upstream clears the whole logical line."
+    },
+    "unicode-18": {
+      "class": "fork behaviour removed",
+      "commit": "upstream 12542b392 (uucode for Unicode 18), taken at 1B.3 in 8ba6ce1e7",
+      "ledger": "dropped-delta.tsv src/build/uucode_tables.zig (fork ff7414fe0's Unicode 17 table rows); residual-ledger-1b8-prior.tsv#R-3ed4e8db50cc7f9c",
+      "reason": "Unicode 18 data: code points that Unicode 18 assigns as zero-width marks (unassigned, one column, in the cut's Unicode 17 tables) attach to the previous cell on the branch and upstream."
+    },
+    "vt-formatter": {
+      "class": "fork behaviour removed",
+      "commit": "fork 9a624aac9 (#377, PKG-53) replaced by upstream e523cf810, 7a9c369cf, 23c7a3e5a, 997a2aff2, bae1c01fc, 510b253db, 152bdbc68, bd1c9cc8c and c7cbc9bfd (src/terminal/formatter.zig)",
+      "ledger": "dropped-delta.tsv#D-02e5057fc0a48179; dropped-delta.tsv#D-49585dc31e22d4d9; dropped-delta.tsv#D-b3d565a38d49bc3d; dropped-delta.tsv#D-aab857beb3eb7a50; dropped-delta.tsv#D-d9cb0d89181c6bbf; dropped-delta.tsv#D-80410fbc56510bea; dropped-delta.tsv#D-8402349b0f6adfbf",
+      "reason": "Only the VT encoding changed: v1.4.0's TerminalFormatter (tab stops and CSI H before the content, screen extras after the scrolling region, trailing blank rows kept, empty-cell runs as CUF, erased backgrounds as ECH, cell hyperlinks as OSC 8, pending wrap restored) replaced the fork's #377 order (content, tab stops, scrolling region, cursor last)."
+    }
+  },
+  "compare_command": "python -I -B test\\differential-oracle\\oracle.py compare capture-cut\\run-1 capture-branch-exit\\run-1 capture-v140\\run-1 --expected-corpus 768cc1063971ad5b90663475c9f1661d5fc09f2a87890ff6d1371fd0074652cb --declare-harness-change <harness-decl-cut-exit.txt> --declare-profile-differences profile-declarations-exit.json --triage triage.json --report compare-exit-triaged.json",
+  "controls": {
+    "native_checks_per_side": 14,
+    "oracle_controls": {
+      "QR-83 harness": 81,
+      "cut harness": 80
+    }
+  },
+  "corpus": "zig017/1b/baselines/e95d0bff3/corpus/corpus.json, frozen at the cut (4,024 cases: 4,001 fuzz seeds, 11 replay fixtures, 12 synthetic)",
+  "corpus_sha256": "768cc1063971ad5b90663475c9f1661d5fc09f2a87890ff6d1371fd0074652cb",
+  "coverage": {
+    "by_cause": {
+      "conpty-resize": 4,
+      "mark-after-pending-wrap": 1,
+      "prompt-redraw-resize": 1,
+      "unicode-18": 1,
+      "unicode-18 + conpty-width-pin": 3,
+      "vt-formatter": 8038,
+      "vt-formatter + conpty-resize": 4,
+      "vt-formatter + mark-after-pending-wrap": 1,
+      "vt-formatter + prompt-redraw-resize": 1,
+      "vt-formatter + unicode-18": 1,
+      "vt-formatter + unicode-18 + conpty-width-pin": 3
+    },
+    "counts": {
+      "bug candidate": 12,
+      "fork behaviour removed": 8040,
+      "fork-owned semantics": 6,
+      "no change": 8038
+    },
+    "differences": 8058,
+    "dumps_per_run": 16096,
+    "formats": [
+      "plain",
+      "vt"
+    ],
+    "formatter_evidence": {
+      "R1 direct": 7826,
+      "R1 transformed": 212
+    },
+    "input_kinds": {
+      "conpty_replay": 11,
+      "fuzz": 4001,
+      "synthetic": 12
+    },
+    "inputs": 4024,
+    "inputs_by_class": {
+      "bug candidate": 6,
+      "fork behaviour removed": 4021,
+      "fork-owned semantics": 4
+    },
+    "runs_per_side": 2,
+    "sizes": [
+      [
+        80,
+        24
+      ],
+      [
+        132,
+        43
+      ]
+    ],
+    "untriaged_dumps": 0
+  },
+  "evidence_method": "Formatter-only VT differences (R1): each side's VT dump replayed at the item's size into the cut's oracle executable gives a re-dump equal byte for byte to the cut's VT dump, so the cut's formatter sees the same terminal state on all three sides; 212 items whose dumps do not round-trip as captured (alt-screen history, DECCOLM) pass after removing the identical alt-screen and DECCOLM mode sequences from every side and replaying at 132 columns. The other causes were found per input: first diverging prefix, delta-debugged minimal inputs and probes on all three executables, and code-point isolation for the synthetic UTF-8 cases. Tools and runs: H:\\scratch\\r1b\\e8O\\tools.",
+  "execution": "Each build ran in the machine-wide build slot (slot.ps1, BelowNormal) after the quiet-window guard (wait-pause.ps1); 0.15.2 with H:\\scratch\\zig-global-cache and 0.17.1 with H:\\scratch\\zig-global-cache-0171 (different compilers, separate caches). Captures and compares ran after the same guard at BelowNormal outside the slot (no Zig). The cut and branch trees were detached worktrees under H:\\scratch\\r1b\\e8O, the upstream tree a detached v1.4.0 worktree with stage.py's overlay committed on its detached HEAD.",
+  "expected_corpus": "768cc1063971ad5b90663475c9f1661d5fc09f2a87890ff6d1371fd0074652cb",
+  "harness_change": "The cut captured with its own harness (293a2fea...); the branch and upstream with the QR-83 harness (913f3de2...): the cut still has the two legacy oracle files 1B deleted, the 0.15 readRequest limit in differential_oracle_adapter.zig, and oracle.py without QR-83's glyph_protocol line. The cut's shipped-profile assessment is unchanged under the new harness (its profile has no glyph_protocol option).",
+  "harness_check_run": "The pin with QR-83 (88c2a0a23) was captured first as a harness check (not counted): its 16,096 dumps equal the exit head's byte for byte (manifest 15b1a98c... versus ec1e61c9..., which differ in revision, provenance and exe only), so no case changed between the two and the triage is the same row for row.",
+  "harness_declarations": [
+    "293a2fea2b4e499574612ba0036029a3c4b6ee405748206a058580bcda199e03:913f3de2e38b2815ba257a6c062328e26c6fa6df15bd6476dfb9119bd49adcde"
+  ],
+  "limits": [
+    "The formatter evidence (R1) shows that the cut's formatter reads the same state from all three sides; what only v1.4.0's formatter writes (OSC 8 cell hyperlinks, CUF runs, ECH backgrounds, kept trailing blank rows, restored pending wrap) has no cut counterpart in these dumps.",
+    "Stone has no ConPTY flag; all three sides here take it (stone_flag at the cut, v140 on 0.17.1).",
+    "The dumps cover the active screen and its history, not the inactive screen or Kitty image data."
+  ],
+  "plan_section": "3.4, the 1B gate: the cut (pre-merge) versus the 1B branch versus v1.4.0's public lib-vt",
+  "profile_declarations": [
+    {
+      "new": {
+        "present": true,
+        "value": "8d6f248cdb0fc2ecd5e17c5282ef3f8a4b614beac12e6d27d12462cde59fe56b"
+      },
+      "old": {
+        "present": true,
+        "value": "d408dd38eed3e5204af841bcebf70502a4dbbb8399a3a3262be55059370bc018"
+      },
+      "option": "build_identity.zig_exe_sha256",
+      "reason": "The cut builds with Zig 0.15.2 (its pinned compiler); 1B and v1.4.0's lib-vt build with Zig 0.17.1 (PLAN 3.4, Q-1B8 part 8).",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": "eef7c0fca5081be826d9fafb67a3f763fd2cc5b5012862dabca254ae7acb457c"
+      },
+      "old": {
+        "present": true,
+        "value": "59722b08866d92b53a38ef3ba6926376c0e6334e985705eaa65c77596f7dc066"
+      },
+      "option": "build_identity.zig_lib_sha256",
+      "reason": "The 0.15.2 and 0.17.1 compilers ship different lib directories (std, libc headers, compiler_rt).",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": "0.17.1"
+      },
+      "old": {
+        "present": true,
+        "value": "0.15.2"
+      },
+      "option": "compiler_version",
+      "reason": "The cut is the Zig 0.15.2 tree before 1B; the 1B branch and v1.4.0's lib-vt are on Zig 0.17.1.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.color",
+      "reason": "v1.4.0's terminal build options add the color feature flag (on by default); the cut's options have no such field.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.formatter",
+      "reason": "v1.4.0's terminal build options add the formatter feature flag (on by default); the cut's options have no such field.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": false
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.glyph_protocol",
+      "reason": "v1.4.0 adds the glyph protocol option; the 1B app compiles it out (Config.terminalOptions(.ghostty), GLYPH-GATE-01, QR-83), and the cut has no such option.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.grid_introspection",
+      "reason": "v1.4.0's terminal build options add the grid_introspection feature flag (on by default); the cut's options have no such field.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.input_encode",
+      "reason": "v1.4.0's terminal build options add the input_encode feature flag (on by default); the cut's options have no such field.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.render_state",
+      "reason": "v1.4.0's terminal build options add the render_state feature flag (on by default); the cut's options have no such field.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.search",
+      "reason": "v1.4.0's terminal build options add the search feature flag (on by default); the cut's options have no such field.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.selection",
+      "reason": "v1.4.0's terminal build options add the selection feature flag (on by default); the cut's options have no such field.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.snapshot",
+      "reason": "v1.4.0's terminal build options add the snapshot feature flag (on by default); the cut's options have no such field.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": 4
+      },
+      "old": {
+        "present": true,
+        "value": 3
+      },
+      "option": "terminal_options.version_minor",
+      "reason": "The 1B app's version is 1.4.0-dev+windows (merged v1.4.0); the cut's is 1.3.2-dev+windows.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": 0
+      },
+      "old": {
+        "present": true,
+        "value": 2
+      },
+      "option": "terminal_options.version_patch",
+      "reason": "The 1B app's version is 1.4.0-dev+windows (merged v1.4.0); the cut's is 1.3.2-dev+windows.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": "1.4.0-dev+windows"
+      },
+      "old": {
+        "present": true,
+        "value": "1.3.2-dev+windows"
+      },
+      "option": "terminal_options.version_string",
+      "reason": "The 1B app's version is 1.4.0-dev+windows (merged v1.4.0); the cut's is 1.3.2-dev+windows.",
+      "side": "branch"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": "8d6f248cdb0fc2ecd5e17c5282ef3f8a4b614beac12e6d27d12462cde59fe56b"
+      },
+      "old": {
+        "present": true,
+        "value": "d408dd38eed3e5204af841bcebf70502a4dbbb8399a3a3262be55059370bc018"
+      },
+      "option": "build_identity.zig_exe_sha256",
+      "reason": "The cut builds with Zig 0.15.2 (its pinned compiler); 1B and v1.4.0's lib-vt build with Zig 0.17.1 (PLAN 3.4, Q-1B8 part 8).",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": "eef7c0fca5081be826d9fafb67a3f763fd2cc5b5012862dabca254ae7acb457c"
+      },
+      "old": {
+        "present": true,
+        "value": "59722b08866d92b53a38ef3ba6926376c0e6334e985705eaa65c77596f7dc066"
+      },
+      "option": "build_identity.zig_lib_sha256",
+      "reason": "The 0.15.2 and 0.17.1 compilers ship different lib directories (std, libc headers, compiler_rt).",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": "0.17.1"
+      },
+      "old": {
+        "present": true,
+        "value": "0.15.2"
+      },
+      "option": "compiler_version",
+      "reason": "The cut is the Zig 0.15.2 tree before 1B; the 1B branch and v1.4.0's lib-vt are on Zig 0.17.1.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": "lib"
+      },
+      "old": {
+        "present": true,
+        "value": "ghostty"
+      },
+      "option": "terminal_options.artifact",
+      "reason": "The upstream side is v1.4.0's public lib-vt module (artifact lib), as PLAN 3.4 names it; the cut is the app's terminal (artifact ghostty).",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.color",
+      "reason": "v1.4.0's terminal build options add the color feature flag (on by default); the cut's options have no such field.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.formatter",
+      "reason": "v1.4.0's terminal build options add the formatter feature flag (on by default); the cut's options have no such field.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.glyph_protocol",
+      "reason": "v1.4.0's public lib-vt keeps its -Dvt-features default, with the glyph protocol on; the cut has no such option.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.grid_introspection",
+      "reason": "v1.4.0's terminal build options add the grid_introspection feature flag (on by default); the cut's options have no such field.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.input_encode",
+      "reason": "v1.4.0's terminal build options add the input_encode feature flag (on by default); the cut's options have no such field.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": false
+      },
+      "old": {
+        "present": true,
+        "value": true
+      },
+      "option": "terminal_options.oniguruma",
+      "reason": "v1.4.0's public lib-vt disables Oniguruma by its measured Windows default (oracle README); not substituted.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.render_state",
+      "reason": "v1.4.0's terminal build options add the render_state feature flag (on by default); the cut's options have no such field.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.search",
+      "reason": "v1.4.0's terminal build options add the search feature flag (on by default); the cut's options have no such field.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.selection",
+      "reason": "v1.4.0's terminal build options add the selection feature flag (on by default); the cut's options have no such field.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": true
+      },
+      "old": {
+        "present": false
+      },
+      "option": "terminal_options.snapshot",
+      "reason": "v1.4.0's terminal build options add the snapshot feature flag (on by default); the cut's options have no such field.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": false
+      },
+      "old": {
+        "present": true,
+        "value": true
+      },
+      "option": "terminal_options.tmux_control_mode",
+      "reason": "v1.4.0's public lib-vt derives tmux control mode from Oniguruma, so it is off (oracle README).",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": null
+      },
+      "old": {
+        "present": true,
+        "value": "windows"
+      },
+      "option": "terminal_options.version_build",
+      "reason": "v1.4.0's lib-vt artifact carries its own library version (0.1.0-dev, no build tag), not the app's.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": 0
+      },
+      "old": {
+        "present": true,
+        "value": 1
+      },
+      "option": "terminal_options.version_major",
+      "reason": "v1.4.0's lib-vt artifact carries its own library version 0.1.0-dev, not the app's 1.3.2.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": 1
+      },
+      "old": {
+        "present": true,
+        "value": 3
+      },
+      "option": "terminal_options.version_minor",
+      "reason": "v1.4.0's lib-vt artifact carries its own library version 0.1.0-dev, not the app's 1.3.2.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": 0
+      },
+      "old": {
+        "present": true,
+        "value": 2
+      },
+      "option": "terminal_options.version_patch",
+      "reason": "v1.4.0's lib-vt artifact carries its own library version 0.1.0-dev, not the app's 1.3.2.",
+      "side": "upstream"
+    },
+    {
+      "new": {
+        "present": true,
+        "value": "0.1.0-dev"
+      },
+      "old": {
+        "present": true,
+        "value": "1.3.2-dev+windows"
+      },
+      "option": "terminal_options.version_string",
+      "reason": "v1.4.0's lib-vt artifact carries its own library version 0.1.0-dev, not the app's 1.3.2-dev+windows.",
+      "side": "upstream"
+    }
+  ],
+  "qr83": "shipped_profile expects glyph_protocol = false wherever a profile has the option (88c2a0a23); the cut's profile has no such option and keeps its assessment, so its capture, made with its own harness, is not refused as stale under the new one.",
+  "request_sha256": "e65b3429038b275d3ed0c8586947ace2cd00725fc2dcb677232921900d59ceb6",
+  "retained_files": {
+    "build-branch-exit.cmd": {
+      "path": "H:/scratch/r1b/e8O/build-branch-exit.cmd",
+      "sha256": "49a476f959a0ca61fc8921a1d806589d547820dd8a42801b0b66ac0ec84d5346"
+    },
+    "build-branch-exit.log": {
+      "path": "H:/scratch/r1b/e8O/build-branch-exit.log",
+      "sha256": "c6d9694564d6369aafaa05dffc5e98ebc9966bc507a11e92be826339c881d9d1"
+    },
+    "build-cut.cmd": {
+      "path": "H:/scratch/r1b/e8O/build-cut.cmd",
+      "sha256": "3418f710c08b36968376ad6836121e14f839bbba1ff0feb4f9de017ddf6ec97c"
+    },
+    "build-cut.log": {
+      "path": "H:/scratch/r1b/e8O/build-cut.log",
+      "sha256": "f557461e859367329a16bfd55da1c27c41636ac9d0f551569c47f9eedabbfeae"
+    },
+    "build-v140.cmd": {
+      "path": "H:/scratch/r1b/e8O/build-v140.cmd",
+      "sha256": "ecd2c9589dc980a1a9b43a7b3d125f0a3d2c3122d0af47312255dc1ab21286cc"
+    },
+    "build-v140.log": {
+      "path": "H:/scratch/r1b/e8O/build-v140.log",
+      "sha256": "388f8ddc16089f95f56acec3828273408f12370b511a82fad09dae9cb7cd22d6"
+    },
+    "capture-branch-exit.log": {
+      "path": "H:/scratch/r1b/e8O/capture-branch-exit.log",
+      "sha256": "321429b278cfc2cff29ca1f92a44ddb47fbe8f7cdb39840e698a17e065a87156"
+    },
+    "capture-branch-exit/completion.json": {
+      "path": "H:/scratch/r1b/e8O/capture-branch-exit/completion.json",
+      "sha256": "739b6336d2e4a1444509b72826e693a341b703d03863c9ca20d5ee9df50df42e"
+    },
+    "capture-cut.log": {
+      "path": "H:/scratch/r1b/e8O/capture-cut.log",
+      "sha256": "cc5ac581470e98bb221e88fb6dba15c2edb94c19926b14fa9dc6568ceeb636f2"
+    },
+    "capture-cut/completion.json": {
+      "path": "H:/scratch/r1b/e8O/capture-cut/completion.json",
+      "sha256": "1768387e6d692489f5b0f583f24ca8a0a4cb8954830cb751d6ef42058c6c4cbe"
+    },
+    "capture-side.ps1": {
+      "path": "H:/scratch/r1b/e8O/capture-side.ps1",
+      "sha256": "4ce7763c847dfedd30fc186aeade3ef2ac93f552d517b79e1a2b4306f495e7b8"
+    },
+    "capture-v140.log": {
+      "path": "H:/scratch/r1b/e8O/capture-v140.log",
+      "sha256": "3613dd69bb0e86fce9f13439fce302aa8f8d67e92b6fe92c95deba2345445f7b"
+    },
+    "capture-v140/completion.json": {
+      "path": "H:/scratch/r1b/e8O/capture-v140/completion.json",
+      "sha256": "6d98039b4310623056b18a64aa9a643f13453b93998cbe270f53f2c7b7bd8703"
+    },
+    "compare-exit-triaged.json": {
+      "path": "H:/scratch/r1b/e8O/compare-exit-triaged.json",
+      "sha256": "db5cfbf91aed17e0b392001e189a704e5d567a5785fdd0bc61bf325410ed786c"
+    },
+    "harness-decl-cut-exit.txt": {
+      "path": "H:/scratch/r1b/e8O/harness-decl-cut-exit.txt",
+      "sha256": "f4bf7dff11bf8baf12f2adbe48636f41970d8657ec1353c7c771aee240ce767e"
+    },
+    "native-controls-branch-exit.json": {
+      "path": "H:/scratch/r1b/e8O/native-controls-branch-exit.json",
+      "sha256": "ac88b1ba0228f51c601243115857aad668f4092d24ce96fd08c7730ab040a157"
+    },
+    "native-controls-cut.json": {
+      "path": "H:/scratch/r1b/e8O/native-controls-cut.json",
+      "sha256": "ac88b1ba0228f51c601243115857aad668f4092d24ce96fd08c7730ab040a157"
+    },
+    "native-controls-v140.json": {
+      "path": "H:/scratch/r1b/e8O/native-controls-v140.json",
+      "sha256": "ac88b1ba0228f51c601243115857aad668f4092d24ce96fd08c7730ab040a157"
+    },
+    "profile-declarations-exit.json": {
+      "path": "H:/scratch/r1b/e8O/profile-declarations-exit.json",
+      "sha256": "a50cc258c73551c468549e46c67ceea11b6963df9e0c6705f8439b69f4db1ba8"
+    },
+    "stage-v140.log": {
+      "path": "H:/scratch/r1b/e8O/stage-v140.log",
+      "sha256": "e50fe6a02886df088daebb8371dc803168ca86db5c556850753287b0aecc30b6"
+    },
+    "v140-overlay-patch/0001-oracle-stage-the-differential-oracle-instrumentation.patch": {
+      "path": "H:/scratch/r1b/e8O/v140-overlay-patch/0001-oracle-stage-the-differential-oracle-instrumentation.patch",
+      "sha256": "4e6c1f882164716d273ce31bd00ae38898e45a1092b517fee4f1844affbeaf83"
+    }
+  },
+  "schema": 1,
+  "scope": "Headless terminal semantics on Windows, three ways: the fork's app profile at the 1B cut e95d0bff3 on Zig 0.15.2, v1.4.0's public lib-vt (stage.py --api v140) on Zig 0.17.1, and the 1B branch's app profile on Zig 0.17.1. Each difference is classified by PLAN 3.4's table and triaged with its cause and ledger rows.",
+  "shipped_profile_declarations": [],
+  "sides": {
+    "branch": {
+      "build_identity": {
+        "dirty": false,
+        "revision": "27017a39956d885d946b27e113490bf3b5eb4a94",
+        "terminal_source": "app",
+        "vt_api": "v140",
+        "zig_exe_sha256": "8d6f248cdb0fc2ecd5e17c5282ef3f8a4b614beac12e6d27d12462cde59fe56b",
+        "zig_lib_sha256": "eef7c0fca5081be826d9fafb67a3f763fd2cc5b5012862dabca254ae7acb457c"
+      },
+      "completion_sha256": "739b6336d2e4a1444509b72826e693a341b703d03863c9ca20d5ee9df50df42e",
+      "corpus_source_revision": "e95d0bff3ad80c00534ee68b8c056c9e0a906041",
+      "exe_sha256": "3cc393aaff34b0b3e9f989cbc9c5e8eba47447cfda9e493fc2f617d7e6367448",
+      "harness_sources_sha256": "913f3de2e38b2815ba257a6c062328e26c6fa6df15bd6476dfb9119bd49adcde",
+      "label": "branch-exit",
+      "manifest_sha256s": {
+        "run-1": "ec1e61c9775408fd0a989b66926ed70cbdfd3b1fa6bd3890c184a80515699fbe",
+        "run-2": "ec1e61c9775408fd0a989b66926ed70cbdfd3b1fa6bd3890c184a80515699fbe"
+      },
+      "provenance": {
+        "instrumented_revision": "27017a39956d885d946b27e113490bf3b5eb4a94",
+        "production_revision": "27017a39956d885d946b27e113490bf3b5eb4a94"
+      },
+      "revision": "27017a39956d885d946b27e113490bf3b5eb4a94",
+      "shipped_profile": {
+        "applicable": true,
+        "differences": [],
+        "matches": true
+      }
+    },
+    "pre": {
+      "build_identity": {
+        "dirty": false,
+        "revision": "e95d0bff3ad80c00534ee68b8c056c9e0a906041",
+        "terminal_source": "app",
+        "vt_api": "stone_flag",
+        "zig_exe_sha256": "d408dd38eed3e5204af841bcebf70502a4dbbb8399a3a3262be55059370bc018",
+        "zig_lib_sha256": "59722b08866d92b53a38ef3ba6926376c0e6334e985705eaa65c77596f7dc066"
+      },
+      "completion_sha256": "1768387e6d692489f5b0f583f24ca8a0a4cb8954830cb751d6ef42058c6c4cbe",
+      "corpus_source_revision": "e95d0bff3ad80c00534ee68b8c056c9e0a906041",
+      "exe_sha256": "21c4e606503229bf463b9cefe681cc5a413313b33475557682362d191927b182",
+      "harness_sources_sha256": "293a2fea2b4e499574612ba0036029a3c4b6ee405748206a058580bcda199e03",
+      "label": "cut",
+      "manifest_sha256s": {
+        "run-1": "bc9cc766533e6793a0005f9c792862558230567446efa17923bbb10e39425110",
+        "run-2": "bc9cc766533e6793a0005f9c792862558230567446efa17923bbb10e39425110"
+      },
+      "provenance": {
+        "instrumented_revision": "e95d0bff3ad80c00534ee68b8c056c9e0a906041",
+        "production_revision": "e95d0bff3ad80c00534ee68b8c056c9e0a906041"
+      },
+      "revision": "e95d0bff3ad80c00534ee68b8c056c9e0a906041",
+      "shipped_profile": {
+        "applicable": true,
+        "differences": [],
+        "matches": true
+      }
+    },
+    "upstream": {
+      "build_identity": {
+        "dirty": false,
+        "revision": "54d9ce95a8023c51a7cfa877af77663d75709709",
+        "terminal_source": "public-lib-vt",
+        "vt_api": "v140",
+        "zig_exe_sha256": "8d6f248cdb0fc2ecd5e17c5282ef3f8a4b614beac12e6d27d12462cde59fe56b",
+        "zig_lib_sha256": "eef7c0fca5081be826d9fafb67a3f763fd2cc5b5012862dabca254ae7acb457c"
+      },
+      "completion_sha256": "6d98039b4310623056b18a64aa9a643f13453b93998cbe270f53f2c7b7bd8703",
+      "corpus_source_revision": "e95d0bff3ad80c00534ee68b8c056c9e0a906041",
+      "exe_sha256": "d346e37dad3fd507006dbca22f1beb9633fbcef7d82dd105e0d75b140d97c5a0",
+      "harness_sources_sha256": "913f3de2e38b2815ba257a6c062328e26c6fa6df15bd6476dfb9119bd49adcde",
+      "label": "v140",
+      "manifest_sha256s": {
+        "run-1": "d0a33af9d0d6c71a415ccd4eafe87b359f19885d9451c9da1c01e28aa15f2ca9",
+        "run-2": "d0a33af9d0d6c71a415ccd4eafe87b359f19885d9451c9da1c01e28aa15f2ca9"
+      },
+      "provenance": {
+        "instrumented_build_sha256": "a149b2c65616721fd944ab7e1c25655d8b5da4960271dcc5b2f7235890549272",
+        "instrumented_revision": "54d9ce95a8023c51a7cfa877af77663d75709709",
+        "original_build_sha256": "f6da05257b7ed00556019554acde8470c9b5343601a310df48a138becc7c205d",
+        "production_revision": "83fb95624b0439ee660c2679b43b38c8b63769cd",
+        "vt_api": "v140"
+      },
+      "revision": "83fb95624b0439ee660c2679b43b38c8b63769cd",
+      "shipped_profile": {
+        "applicable": false,
+        "differences": [
+          {
+            "new": {
+              "present": true,
+              "value": "lib"
+            },
+            "old": {
+              "present": true,
+              "value": "ghostty"
+            },
+            "option": "terminal_options.artifact"
+          },
+          {
+            "new": {
+              "present": true,
+              "value": true
+            },
+            "old": {
+              "present": true,
+              "value": false
+            },
+            "option": "terminal_options.glyph_protocol"
+          },
+          {
+            "new": {
+              "present": true,
+              "value": false
+            },
+            "old": {
+              "present": true,
+              "value": true
+            },
+            "option": "terminal_options.oniguruma"
+          },
+          {
+            "new": {
+              "present": true,
+              "value": false
+            },
+            "old": {
+              "present": true,
+              "value": true
+            },
+            "option": "terminal_options.tmux_control_mode"
+          }
+        ],
+        "matches": false
+      }
+    }
+  },
+  "status": "pass",
+  "triage_tsv_sha256": "20abaa5da7de80cb0be831002177b323b54d719ea96ddfc0084a2f9d67940e96"
+}
