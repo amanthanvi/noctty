@@ -457,7 +457,11 @@ Each item names an area file and the paths and symbols its entries cover.
   replies, Kitty paste events (mode 5522) and OSC 5522 reads
   (`Surface.sendPasteEvent`, `serveKittyClipboardRead`,
   `ClipboardSource.mimes`, `has_text`),
-  paste protection (`win32_paste_protection.zig`), drag-and-drop
+  paste protection (`win32_paste_protection.zig`: `inspect`, the
+  deceptive-character check `findDeception` and `inspectClipboardText`
+  that a clipboard text paste gets in `Surface.completeClipboardRead`,
+  `coreGateVerdict`, and the reason a user's paste prompt gives:
+  `Surface.requestPasteConfirm`'s `reason`), drag-and-drop
   (`win32_surface_drop*.zig`), pending clipboard confirmations.
 - [settings.md](settings.md): the Settings window
   (`win32_settings.zig`, `win32_settings_fields.zig`): its controls and when

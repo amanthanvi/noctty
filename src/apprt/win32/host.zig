@@ -929,8 +929,9 @@ pub const Host = struct {
     banner_focused: bool = false,
     /// A new update notice to announce once the banner is on screen.
     banner_announce_pending: bool = false,
-    /// The message (`banner_text`) was raised behind a program's prompt,
-    /// which does not show it, and has not been painted since. No overlay's
+    /// The message (`banner_text`) was raised behind a prompt that keeps
+    /// its body (`confirmKeepsBody`: a program's, or a user's paste), which
+    /// does not show it, and has not been painted since. No overlay's
     /// line shows it (`overlayBannerText`), and an overlay's own clears
     /// leave it (`clearOverlayBanner`: an overlay's open and close, a
     /// palette keystroke, `submitOverlay`), until its first paint announces
@@ -6385,10 +6386,10 @@ pub const Host = struct {
         try appendOwnedString(self.app.core_app.alloc, &self.banner_text, next_text);
         // This announces the banner itself, below.
         self.banner_announce_pending = false;
-        // A message raised behind a program's prompt is not shown there
-        // (`overlay_view.confirmBody`): it is kept, and announced at its
-        // first paint instead of now.
-        self.banner_kept_from_prompt = next_text != null and self.programConfirmOpen();
+        // A message raised behind a prompt that keeps its body (a program's,
+        // or a user's paste) is not shown there (`overlay_view.confirmBody`):
+        // it is kept, and announced at its first paint instead of now.
+        self.banner_kept_from_prompt = next_text != null and self.confirmKeepsBody();
         // A new message gets a full countdown of its own, from its first
         // paint (`bannerPainted`).
         self.banner_painted = false;
@@ -6411,13 +6412,13 @@ pub const Host = struct {
         // to put a banner raised mid-prompt on screen. Push it into the
         // control now instead of waiting for whatever runs `refreshChrome`
         // next, and announce it there: the host banner's own provider is
-        // on an HWND that stays hidden for the whole overlay. A program's
-        // prompt shows no message in its line (`overlayBannerText`): one
-        // raised or cleared behind it changes nothing there, so there is
-        // nothing to push or announce, and a raised one is kept for the
-        // banner. On a user's prompt this call has already cleared the
-        // kept flag.
-        if (self.overlay_mode == .confirm and !self.programConfirmOpen()) {
+        // on an HWND that stays hidden for the whole overlay. A prompt that
+        // keeps its body (a program's, or a user's paste) shows no message
+        // in its line (`overlayBannerText`): one raised or cleared behind
+        // it changes nothing there, so there is nothing to push or
+        // announce, and a raised one is kept for the banner. On any other
+        // prompt this call has already cleared the kept flag.
+        if (self.overlay_mode == .confirm and !self.confirmKeepsBody()) {
             _ = chromeSyncOrLog("confirm body banner sync failed", self.syncOverlayHint());
             if (self.confirmBodyTextPlaced()) {
                 if (self.overlay_body_uia_provider) |provider| provider.raiseLiveRegionChanged();
@@ -6596,13 +6597,13 @@ pub const Host = struct {
     }
 
     /// The message an open overlay's line shows: one raised while it is
-    /// open, never one kept from a program's prompt
+    /// open, never one kept from a prompt that keeps its body
     /// (`banner_kept_from_prompt`), which waits for the banner, whatever
-    /// overlay opens next, a user's own prompt included. A program's prompt
-    /// shows none: its body stays its own (`overlay_view.confirmBody`), and
-    /// nothing colours it.
+    /// overlay opens next, a user's own prompt included. Such a prompt (a
+    /// program's, or a user's paste) shows none: its body stays its own
+    /// (`overlay_view.confirmBody`), and nothing colours it.
     pub fn overlayBannerText(self: *const Host) ?[:0]const u8 {
-        if (self.banner_kept_from_prompt or self.programConfirmOpen()) return null;
+        if (self.banner_kept_from_prompt or self.confirmKeepsBody()) return null;
         return self.banner_text;
     }
 
@@ -8351,6 +8352,8 @@ pub const Host = struct {
     pub const holdProgramConfirmForKey = overlay_session.HostControls.holdProgramConfirmForKey;
 
     pub const programConfirmOpen = overlay_session.HostControls.programConfirmOpen;
+
+    pub const confirmKeepsBody = overlay_session.HostControls.confirmKeepsBody;
 
     pub const cancelConfirmIfOwnedBy = overlay_session.HostControls.cancelConfirmIfOwnedBy;
 

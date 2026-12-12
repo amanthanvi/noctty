@@ -33,6 +33,13 @@ pub const Prompt = struct {
     /// A link prompt (`Words.link`) sets it too, but the user's click
     /// raises it, so it replaces an open prompt.
     program_request: bool = false,
+    /// A banner raised while the prompt is open does not take its body line:
+    /// it waits for the banner bar (`Host.banner_kept_from_prompt`). A
+    /// program's prompt always keeps its body; a user's paste prompt keeps
+    /// it too, because its body is why the paste is risky, and a banner's
+    /// text can come from a program. Only the banner; arming and focus
+    /// follow `program_request`.
+    keeps_body: bool = false,
 };
 
 /// What a close that ends several terminals at once is closing. One pane
@@ -66,13 +73,19 @@ pub const Clipboard = union(enum) {
     pub const Request = enum { read, write };
 
     /// The user's own paste (a keybinding, a drop, a quick-select paste)
-    /// that paste protection stopped.
-    user_paste: []const u8,
+    /// that paste protection stopped, and why: the gate's
+    /// `win32_paste_protection.Verdict.reason`, which is the whole body,
+    /// because the body is one line that a lead-in would push the reason
+    /// off. A null or empty reason keeps the plain body.
+    user_paste: struct { contents: []const u8, reason: ?[]const u8 = null },
     /// A program's OSC 52 read or write has its own wording, so the prompt
     /// cannot be taken for the one the user's own unsafe paste raises, and
     /// it names the tab that asked.
     program: struct { request: Request, contents: ?[]const u8, asked_by: TabRef },
 };
+
+/// The body of a user's paste prompt whose gate gave no reason.
+const plain_paste_body = "noctty needs confirmation before completing this clipboard paste.";
 
 /// What Windows says opens a link's scheme, for `Words.link`.
 pub const LinkHandler = union(enum) {
@@ -133,11 +146,12 @@ pub const Words = struct {
     /// Sets `contents` and, for a program's request, `program_request`.
     pub fn clipboard(self: *Words, alloc: Allocator, what: Clipboard) Allocator.Error!Prompt {
         return switch (what) {
-            .user_paste => |contents| .{
+            .user_paste => |paste| .{
                 .title = "Allow clipboard paste?",
-                .body = "noctty needs confirmation before completing this clipboard paste.",
+                .body = if (paste.reason) |reason| (if (reason.len > 0) reason else plain_paste_body) else plain_paste_body,
                 .accept_label = "Allow",
-                .contents = contents,
+                .contents = paste.contents,
+                .keeps_body = true,
             },
             .program => |program| .{
                 .title = switch (program.request) {
@@ -687,11 +701,48 @@ test "a program's clipboard prompt names its tab and cannot be reordered by its 
     // The user's own paste keeps its own words and is no program request.
     var paste_words: Words = .{};
     defer paste_words.deinit(alloc);
-    const paste = try paste_words.clipboard(alloc, .{ .user_paste = "a\nb" });
+    const paste = try paste_words.clipboard(alloc, .{ .user_paste = .{ .contents = "a\nb" } });
     try std.testing.expectEqualStrings("Allow clipboard paste?", paste.title);
     try std.testing.expectEqualStrings("noctty needs confirmation before completing this clipboard paste.", paste.body);
     try std.testing.expectEqualStrings("a\nb", paste.contents.?);
     try std.testing.expect(!paste.program_request);
+}
+
+test "a user's paste prompt says why it asks, in the body, and never quotes the paste" {
+    const alloc = std.testing.allocator;
+    const paste_protection = @import("../win32_paste_protection.zig");
+    const contents = "echo \u{2066}safe\u{2069} ; rm -rf ~";
+    const verdict = paste_protection.inspectClipboardText(contents) orelse return error.TestExpectedVerdict;
+
+    var words: Words = .{};
+    defer words.deinit(alloc);
+    const prompt = try words.clipboard(alloc, .{ .user_paste = .{ .contents = contents, .reason = verdict.reason } });
+    try std.testing.expectEqualStrings("Allow clipboard paste?", prompt.title);
+    try std.testing.expectEqualStrings("It contains a hidden bidirectional-text control character.", prompt.body);
+    try std.testing.expect(std.mem.indexOf(u8, prompt.body, "rm -rf") == null);
+    // The payload goes only to the preview pane, which replaces the bidi
+    // controls.
+    try std.testing.expectEqualStrings(contents, prompt.contents.?);
+    try std.testing.expect(!prompt.program_request);
+    // A banner raised behind it must not take that line.
+    try std.testing.expect(prompt.keeps_body);
+
+    // Every gate's reason is the body as given; an empty one is no reason.
+    for ([_][]const u8{
+        paste_protection.inspect("a\x07b").reason,
+        paste_protection.inspect("%TEMP%\\x").reason,
+        paste_protection.coreGateVerdict("a\nb").reason,
+    }) |reason| {
+        var each: Words = .{};
+        defer each.deinit(alloc);
+        try std.testing.expectEqualStrings(reason, (try each.clipboard(alloc, .{ .user_paste = .{ .contents = "x", .reason = reason } })).body);
+    }
+    var empty: Words = .{};
+    defer empty.deinit(alloc);
+    try std.testing.expectEqualStrings(
+        "noctty needs confirmation before completing this clipboard paste.",
+        (try empty.clipboard(alloc, .{ .user_paste = .{ .contents = "x", .reason = "" } })).body,
+    );
 }
 
 test "a link prompt names the app, the scheme, or that no app is set" {

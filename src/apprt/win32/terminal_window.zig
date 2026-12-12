@@ -2005,6 +2005,27 @@ pub const Surface = struct {
             return try self.core_surface.completeClipboardPasteWithoutText();
         }
 
+        // Text that reads differently from what runs (a bidi override, a C1
+        // control, a hidden tag) asks first even when the paste is
+        // bracketed, which `clipboard-paste-bracketed-safe` trusts: the
+        // brackets keep the shell from running it early, not the user from
+        // misreading it. Read from the same config core's gate reads, so
+        // `clipboard-paste-protection = false` turns both off. Accept goes
+        // through `surfaceConfirmPasteAccept`, past core's gate too.
+        if (state == .paste and self.core_surface.config.clipboard_paste_protection) {
+            if (win32_paste_protection.inspectClipboardText(str)) |verdict| {
+                log.info("clipboard paste flagged severity={s} reason={s}", .{
+                    @tagName(verdict.severity),
+                    verdict.reason,
+                });
+                self.requestPasteConfirm(state, str, verdict.reason) catch |err| {
+                    std.log.warn("paste confirm dispatch failed err={}", .{err});
+                    return false;
+                };
+                return true;
+            }
+        }
+
         self.core_surface.completeClipboardRequest(state, .{
             .contents = &.{.{ .mime = "text/plain", .data = str }},
         }) catch |err| switch (err) {
@@ -2015,8 +2036,11 @@ pub const Surface = struct {
                 // `str` into surface-owned storage so the local
                 // `text` lifetime doesn't need to span the async
                 // gap. On accept `surfaceConfirmPasteAccept` calls
-                // `completeClipboardRequest(state, …, true)`.
-                self.requestPasteConfirm(state, str) catch |inner| {
+                // `completeClipboardRequest(state, …, true)`. A user's
+                // paste says why core's gate stopped it; a program's
+                // read names its tab instead.
+                const reason: ?[]const u8 = if (state == .paste) win32_paste_protection.coreGateVerdict(str).reason else null;
+                self.requestPasteConfirm(state, str, reason) catch |inner| {
                     std.log.warn("paste confirm dispatch failed err={}", .{inner});
                     return false;
                 };
@@ -3498,14 +3522,18 @@ pub const Surface = struct {
                         @tagName(verdict.severity),
                         verdict.reason,
                     });
-                    try self.requestPasteConfirm(.{ .paste = .standard }, payload);
+                    try self.requestPasteConfirm(.{ .paste = .standard }, payload, verdict.reason);
                     return;
                 }
             }
             self.core_surface.completeClipboardRequest(.{ .paste = .standard }, .{
                 .contents = &.{.{ .mime = "text/plain", .data = payload }},
             }) catch |err| switch (err) {
-                error.UnsafePaste, error.UnauthorizedPaste => try self.requestPasteConfirm(.{ .paste = .standard }, payload),
+                error.UnsafePaste, error.UnauthorizedPaste => try self.requestPasteConfirm(
+                    .{ .paste = .standard },
+                    payload,
+                    win32_paste_protection.coreGateVerdict(payload).reason,
+                ),
                 else => return err,
             };
             return;
@@ -5136,11 +5164,16 @@ pub const Surface = struct {
     /// cancel `surfaceConfirmPasteCancel` frees the payload and, only for
     /// an explicit OSC 52 read cancellation, sends an empty response.
     ///
+    /// `reason` is why the gate stopped a user's paste
+    /// (`win32_paste_protection.Verdict.reason`), which the prompt says; a
+    /// program's read names the tab that asked instead and passes null.
+    ///
     /// Queues a non-modal clipboard confirmation.
     pub fn requestPasteConfirm(
         self: *Surface,
         request: apprt.ClipboardRequest,
         data: []const u8,
+        reason: ?[]const u8,
     ) !void {
         const host = self.host orelse return error.NoHost;
         const alloc = self.app.core_app.alloc;
@@ -5170,7 +5203,7 @@ pub const Surface = struct {
         const asked: confirm_text.Clipboard = if (program_request)
             .{ .program = .{ .request = .read, .contents = data, .asked_by = self.tabRef() } }
         else
-            .{ .user_paste = data };
+            .{ .user_paste = .{ .contents = data, .reason = reason } };
         const prompt = try words.clipboard(alloc, asked);
         try host.showConfirm(prompt, surfaceConfirmPasteAccept, surfaceConfirmPasteCancel, self);
 
