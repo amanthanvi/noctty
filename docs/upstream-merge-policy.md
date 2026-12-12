@@ -542,6 +542,12 @@ The landing:
    gated tip, and confirm no other open pull request could merge while the
    hold is down. Leaving out `--admin` only refuses on the client side, so
    this reading is the real check.
+   - `gh pr merge` refuses a draft. If the pull request is a draft, mark it
+     ready with the hold still on
+     (`gh pr ready <PR> --repo amanthanvi/noctty`). Then read its head back
+     as the gated tip, and the pull request as no longer a draft
+     (`gh pr view <PR> --repo amanthanvi/noctty --json headRefOid,isDraft`),
+     before step 3.
 3. Disable the hold, merge, and re-enable the hold at once, with nothing else
    merged while it is down (the stepping stone's was down for six seconds).
    Merge the pull request as a merge commit pinned to the gated tip, never with
@@ -601,6 +607,79 @@ touches.
 
 The stepping stone landed this way as `f739b4c7b` (#748): its first parent is
 `358ce0f6a`, and its tree equals the gated tip `f0a5dc507`'s.
+
+**Changes that must be in the prerelease.** The hold has one exception above:
+a fix for a failure that reproduces at the merge SHA. A change that the
+landing review finds must ship in the prerelease (a pre-tag change) takes the
+route below instead. The maintainer opens it, once per landing:
+
+1. The landing merge goes first. It lands by the steps above, all four of
+   step 4's checks pass, and the Test run on the merge SHA is green before
+   any pre-tag change reaches `main`.
+2. Each pre-tag change is its own pull request against `main`. Before the
+   window opens, each is ready for review, green on hosted CI at its head,
+   and reviewed. A change that touches the renderer, termio, a lock or a
+   thread gets a separate review of that part first.
+3. **The trial.** Fix the order the changes merge in, so that each merges
+   cleanly onto the ones before it, and build any change that would
+   conflict on the head of the one before it. Before the window, merge them
+   locally in that order onto `main`'s head, each with the method it will
+   be merged with (`--merge`). Each must merge cleanly, and every gate the
+   changes add must pass on the result. Record the result's tree. If any
+   change's head moves, run the trial again.
+4. **One window.** With the hold still on, make step 2's reading for every
+   open pull request against `main` and against the branch the merge was
+   made on, not only the pre-tag changes. Also read the CI ruleset's
+   required status checks as not strict
+   (`strict_required_status_checks_policy` false): each change's checks on
+   its own head must stay valid while `main` moves under it. The
+   maintainer then disables the hold once. The changes merge one after
+   another, in the trial's order, each pinned to its reviewed head and
+   never with `--admin`:
+   `gh pr merge <PR> --repo amanthanvi/noctty --merge --match-head-commit <its head>`.
+   The hold is re-enabled at once and read back as active.
+   - If a merge fails inside the window, re-enable the hold at once and read
+     it back as active. The changes not yet merged wait for a window the
+     maintainer opens; its trial merges onto `main`'s head as it stands
+     then.
+   - A head that only some of the changes reached is not a tag candidate.
+5. **The read-back.** After every hold read-back, in every window, fetch
+   and read `origin/main`. At the final pre-tag head:
+   - `git log --first-parent <landing merge>..<final head>` holds the
+     changes' merge commits in window order, plus the one fix below if it
+     was used, and nothing else;
+   - each merge's second parent is the head it was pinned to;
+   - `git rev-parse <final head>^{tree}` equals the trial's tree.
+6. **Evidence at the final head.** The tag and `release.yml` read this SHA,
+   so it gets:
+   - a new full Test run (the dispatch above), with its portable smoke
+     artifact;
+   - the test ran-list compare (`scripts/compare-test-ran-list.ps1`) with
+     the in-repo approvals list (`test/windows/ran-list-approved-skips.tsv`)
+     as its only approvals input, with that file's SHA-256 recorded;
+   - the full suite in ReleaseSafe (`-Dtest-optimize=ReleaseSafe`), its
+     pass count read;
+   - `git diff <landing merge> <final head> --stat` equal to the union of
+     the changes' files (and the fix's, if used).
+
+   Record all four in the drift report. Measurements made at the gated tip
+   (soak, working set, throughput) and its hidden-desktop harness runs are
+   not repeated. The drift report says what the released executable differs
+   from the soaked one by, read from what `noctty.exe` builds from, not
+   from which files the changes touch.
+7. **A failure at the final head.** Item 6's checks have the one-new-run
+   budget above, and the same rule for a job with no verdict or a failure
+   outside the tree. A failure that reproduces gets one fix pull request,
+   reviewed under item 2's rule, which merges in another single window by
+   items 3 to 5. Item 6 then runs again at the new head, and nothing else
+   repeats. The fix's file delta goes into the drift report; if it changes
+   what `noctty.exe` builds from, the report's difference from the soaked
+   executable changes with it. A second failure that reproduces goes to the
+   maintainer.
+
+The hold is deleted once the prerelease is published from the final head.
+Follow-ups that the review did not make tag blockers are filed after that,
+as ordinary pull requests, and listed in the drift report.
 
 **Rollback.** Never `git revert -m 1` a landed upstream merge without a
 written plan to revert that revert before the next upstream merge. Git still
