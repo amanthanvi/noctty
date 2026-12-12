@@ -29,7 +29,7 @@ on:
         description: Promote only - release-manifest.json SHA-256 from the build run summary
         type: string
       version:
-        description: Release version to package, without a leading v. Use the noctty fork scheme such as 1.3.100
+        description: Release version to package, without a leading v. Use the noctty fork scheme that dist/windows/release-metadata.json sets, such as 1.4.100
         required: false
         type: string
       prerelease:
