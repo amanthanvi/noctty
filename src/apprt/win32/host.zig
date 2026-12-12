@@ -658,6 +658,11 @@ pub const Host = struct {
     /// it where the taskbar's COM object cannot be had. Not updated while the
     /// window is not shown.
     taskbar_report: ?win32_program_status.TaskbarReport = null,
+    /// Explorer has told this window its taskbar button exists
+    /// (`App.taskbar_button_created_msg`). Never cleared: a hidden window
+    /// gets a new button when shown again and the message again with it, so
+    /// the show-time sync may be early, and the message's sync covers it.
+    taskbar_button_ready: bool = false,
     /// Retry failed label syncs even after layout has committed button placements.
     tab_buttons_dirty: bool = false,
     next_tab_id: u32 = 1,
@@ -5644,6 +5649,16 @@ pub const Host = struct {
     /// (`App.syncTaskbarProgressForHost` does nothing for it).
     pub fn syncTaskbarAttention(self: *Host) void {
         if (std.meta.eql(self.taskbarReportNow(), self.taskbar_report)) return;
+        self.app.syncTaskbarProgressForHost(self.id);
+    }
+
+    /// Explorer made this window's taskbar button (the registered
+    /// `TaskbarButtonCreated` message). A new button shows nothing, so what
+    /// the window has now is applied even when it is what a sync last
+    /// recorded; `syncTaskbarProgressForHost` compares only to skip nothing
+    /// over nothing.
+    pub fn taskbarButtonCreated(self: *Host) void {
+        self.taskbar_button_ready = true;
         self.app.syncTaskbarProgressForHost(self.id);
     }
 

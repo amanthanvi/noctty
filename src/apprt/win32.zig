@@ -12279,6 +12279,12 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
     }
 
     const host = getHost(hwnd);
+    // A registered message, so no case of the switch below: the window's
+    // taskbar button exists now and can take what the window shows.
+    if (host) |v| if (msg != 0 and msg == v.app.taskbar_button_created_msg) {
+        v.taskbarButtonCreated();
+        return 0;
+    };
     switch (msg) {
         c.WM_WINHOSTTY_CONSOLE_VISIBILITY => {
             if (host != null) applyConsoleWindowVisibility(hwnd, wParam != 0);
@@ -12970,6 +12976,8 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 // shown is skipped), and a maximize binding or a restore
                 // shows it without the paths that sync. Not
                 // `WM_SHOWWINDOW`, which comes before the window is visible.
+                // Before the window's first `TaskbarButtonCreated` this only
+                // records, and that message applies it.
                 const pos: *const WINDOWPOS = @ptrFromInt(@as(usize, @bitCast(lParam)));
                 if (pos.flags & c.SWP_SHOWWINDOW != 0) v.app.syncTaskbarProgressForHost(v.id);
             }
@@ -27581,6 +27589,74 @@ test "win32 a window that something else shows brings its taskbar button up to d
                 @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 100 }),
                 w.host.taskbar_report,
             );
+        }
+    }.body);
+}
+
+test "win32 a taskbar button is told nothing until Explorer says it exists, then what the window shows" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var w: ToastTestWindow = .{};
+            try w.init(false);
+            defer w.deinit();
+            // The calls a sync makes, which a private desktop's failed
+            // `HrInit` otherwise leaves unseen.
+            var recorder: win32_taskbar_progress.testing.Recorder = .{};
+            w.app.taskbar_progress = recorder.progress();
+            defer w.app.taskbar_progress = null;
+            const button_created = sys.RegisterWindowMessageW(std.unicode.utf8ToUtf16LeStringLiteral("TaskbarButtonCreated"));
+            try std.testing.expect(button_created != 0);
+            w.app.taskbar_button_created_msg = button_created;
+            w.front.core().config.progress_style = true;
+            w.p.core().config.progress_style = true;
+            const hwnd = try createTestHostWindow();
+            defer _ = sys.DestroyWindow(hwnd);
+            w.host.hwnd = hwnd;
+            defer w.host.hwnd = null;
+            setWindowData(hwnd, &w.host);
+            defer setWindowData(hwnd, null);
+            w.host.active_tab = 0;
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
+
+            // Shown, and a tab behind the front one blocks, before Explorer
+            // has made the button: the sync records what the button should
+            // show and calls nothing, and so does the show-time sync.
+            try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
+            const blocked: ?win32_taskbar_progress.ProgressReport = .{ .state = .pause, .progress = 100 };
+            try std.testing.expectEqual(blocked, w.host.taskbar_report);
+            var pos: WINDOWPOS = .{
+                .hwnd = hwnd,
+                .hwndInsertAfter = null,
+                .x = 0,
+                .y = 0,
+                .cx = 0,
+                .cy = 0,
+                .flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW,
+            };
+            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            try std.testing.expectEqual(@as(usize, 0), recorder.state_calls);
+            try std.testing.expectEqual(@as(usize, 0), recorder.value_calls);
+
+            // The button exists: the report the sync recorded is applied,
+            // though nothing changed since it was recorded.
+            try std.testing.expectEqual(@as(LRESULT, 0), hostWindowProc(hwnd, button_created, 0, 0));
+            try std.testing.expect(w.host.taskbar_button_ready);
+            try std.testing.expectEqual(@as(usize, 1), recorder.state_calls);
+            try std.testing.expectEqual(@as(?HWND, hwnd), recorder.last_hwnd);
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .paused), recorder.last_state);
+            try std.testing.expectEqual(
+                @as(?win32_taskbar_progress.ProgressValue, .{ .completed = 100, .total = 100 }),
+                recorder.last_value,
+            );
+            try std.testing.expectEqual(blocked, w.host.taskbar_report);
+
+            // Explorer makes the button again (it restarted, or the window
+            // was shown again): the same report goes to the new button.
+            _ = hostWindowProc(hwnd, button_created, 0, 0);
+            try std.testing.expectEqual(@as(usize, 2), recorder.state_calls);
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .paused), recorder.last_state);
         }
     }.body);
 }

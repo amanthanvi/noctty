@@ -1079,6 +1079,13 @@ pub const App = struct {
     /// unavailable, in which case progress continues to render only in
     /// the window title/status text.
     taskbar_progress: ?win32_taskbar_progress.TaskbarProgress = null,
+    /// The registered `TaskbarButtonCreated` message, which Explorer sends a
+    /// window once its taskbar button exists (after each show that makes
+    /// one, and after Explorer restarts). No `ITaskbarList3` call is made
+    /// for a window before it has had one (`Host.taskbar_button_ready`).
+    /// 0 when the registration failed, or in a test that never made it:
+    /// then every shown window counts as having its button.
+    taskbar_button_created_msg: UINT = 0,
     /// Rate limit for program status (OSC 7501) notifications across all
     /// windows; each surface keeps its own last notification time too.
     program_status_notify: win32_program_status.NotifyLimiter = .{},
@@ -1382,6 +1389,7 @@ pub const App = struct {
             std.log.warn("taskbar progress init failed err={}; falling back to title-only progress", .{err});
             break :blk null;
         };
+        self.taskbar_button_created_msg = sys.RegisterWindowMessageW(std.unicode.utf8ToUtf16LeStringLiteral("TaskbarButtonCreated"));
         self.refreshSystemWheelSettings();
         self.refreshSystemScrollbarPreference();
         // The first system theme message compares with the theme the app
@@ -7135,6 +7143,11 @@ pub const App = struct {
             host,
         ) orelse return lastError();
         host.hwnd = hwnd;
+        // An elevated copy runs above Explorer's integrity level, and UIPI
+        // drops the message from Explorer unless the window lets it in;
+        // without it such a window would never count its button as made.
+        if (self.taskbar_button_created_msg != 0)
+            _ = sys.ChangeWindowMessageFilterEx(hwnd, self.taskbar_button_created_msg, c.MSGFLT_ALLOW, null);
         setWindowIcon(hwnd, self.hinstance);
         applyDwmThemeWithBuild(hwnd, &self.resolved_theme, self.shownConfig(), self.os_build);
         host.current_dpi = sys.GetDpiForWindow(hwnd);
@@ -7579,6 +7592,10 @@ pub const App = struct {
         host.taskbar_report = report;
         const taskbar = if (self.taskbar_progress) |*value| value else return;
         const hwnd = host.hwnd orelse return;
+        // Until Explorer says the button exists, the shell asks for no
+        // `ITaskbarList3` call, and one may be lost. What is recorded above
+        // is applied when that message comes (`Host.taskbarButtonCreated`).
+        if (!host.taskbar_button_ready and self.taskbar_button_created_msg != 0) return;
         // Hiding a window takes its button, and whether Explorer keeps the
         // progress it had is not observable, so a report is applied again
         // even when it is the one last applied. Nothing to show over nothing
