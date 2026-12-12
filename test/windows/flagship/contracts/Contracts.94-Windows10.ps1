@@ -141,7 +141,18 @@ function Assert-Win10Inventory([string] $Checklist) {
         }
     }
 }
+# The job's limit is the 125 minutes the comment above it sizes from a measured run (about 95 minutes, +25%). A
+# shorter limit cuts the job off before it collects its evidence, so the limit changes only with a new measurement
+# and this pin. Exactly one job-level limit, so a second line cannot override it.
+function Assert-Win10JobTimeout([string] $Job) {
+    $head = $Job -replace '(?s)\r?\n    steps:.*', ''
+    $limits = @([regex]::Matches($head, '(?m)^[ \t]*[''"]?timeout-minutes[''"]?[ \t]*:[^\r\n]*'))
+    if ($limits.Count -ne 1 -or $limits[0].Value.TrimEnd() -cne '    timeout-minutes: 125') {
+        throw 'Windows 10 job must keep exactly one job-level limit of 125 minutes.'
+    }
+}
 Assert-Win10Triggers $win10Workflow
+Assert-Win10JobTimeout $win10Job
 Assert-Win10Inventory $win10Checklist
 
 $win10Contracts = @(
@@ -197,9 +208,9 @@ $win10Contracts = @(
     @{
         File = $win10WorkflowPath
         Content = { $win10Workflow }
-        Pattern = '(?m)^    timeout-minutes: \d+\s*$'
+        Pattern = '(?m)^    timeout-minutes: 125\s*$'
         Kind = 'Text'
-        Description = 'the Windows 10 workflow bounds its job'
+        Description = 'the Windows 10 workflow bounds its job at the 125 minutes its comment sizes'
     }
     @{
         File = $win10WorkflowPath
@@ -276,7 +287,17 @@ foreach ($case in @(
     }
 }
 Assert-Win10Mutation 'extra push event' $win10Workflow ($win10Workflow.Replace("on:`n", "on:`n  push:`n")) ${function:Assert-Win10Triggers}
-Assert-Win10Mutation 'extra pull request path' $win10Workflow ($win10Workflow.Replace('      - .github/workflows/windows10-branches.yml', "      - .github/workflows/windows10-branches.yml`n      - src/**")) ${function:Assert-Win10Triggers}
+foreach ($case in @(
+    @{ Name = 'a too-short job limit (90 minutes, where the sizing run was cut off)'; To = '    timeout-minutes: 90' }
+    @{ Name = 'a one-minute job limit'; To = '    timeout-minutes: 1' }
+    @{ Name = 'a limit one minute short'; To = '    timeout-minutes: 124' }
+    @{ Name = 'the job limit removed'; To = '' }
+    @{ Name = 'the job limit as an expression'; To = '    timeout-minutes: ${{ 125 }}' }
+    @{ Name = 'a second, shorter job limit'; To = "    timeout-minutes: 125`n    timeout-minutes: 30" }
+)) {
+    Assert-Win10Mutation "job timeout: $($case.Name)" $win10Job ($win10Job.Replace('    timeout-minutes: 125', $case.To)) ${function:Assert-Win10JobTimeout}
+}
+Assert-Win10Mutation 'extra pull request path'$win10Workflow ($win10Workflow.Replace('      - .github/workflows/windows10-branches.yml', "      - .github/workflows/windows10-branches.yml`n      - src/**")) ${function:Assert-Win10Triggers}
 foreach ($symbol in $win10GateFunctions) {
     $withoutRow = [regex]::Replace($win10Checklist, ('(?m)^\|[^\r\n]*`' + [regex]::Escape($symbol) + '`[^\r\n]*\r?\n'), '')
     # A prose mention cannot replace an inventory table entry.

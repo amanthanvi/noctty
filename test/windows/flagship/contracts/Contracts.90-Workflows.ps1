@@ -395,6 +395,47 @@ foreach ($filtered in $filteredJobs) {
 }
 Write-Host "Filtered job coverage: $filteredMutationCount/$filteredMutationCount weakening mutations rejected"
 
+# The build job's 'Build ConPTY host spike' step is the only build of the
+# standalone ConPTY host (src/conpty_host.zig, built only with
+# -Demit-conpty-host); the executable build before it leaves that source
+# uncompiled. The coverage above keeps the step unconditional by its name, and
+# this pins what it runs: its YAML lines, comments and blank lines aside, are
+# exactly its name and this one command, so a step that keeps the name and
+# drops, replaces or wraps the command fails.
+function Test-ConptyHostBuildStep {
+    param([Parameter(Mandatory)] [string] $JobText)
+
+    try {
+        $step = Get-YamlStepBlock -Content $JobText -Name 'Build ConPTY host spike' -Source 'ConPTY host build step'
+    }
+    catch { return $false }
+    $lines = @($step -split '\r?\n' | Where-Object { $_ -notmatch '\A[ \t]*(?:#.*)?\z' } | ForEach-Object { $_.TrimEnd() })
+    return $lines.Count -eq 2 -and
+        $lines[0] -ceq '      - name: Build ConPTY host spike' -and
+        $lines[1] -ceq '        run: zig build -Demit-conpty-host=true'
+}
+$conptyHostBuildJob = Get-YamlJobText -Content $testWorkflowText -Name 'build' -Source $testWorkflow
+if (-not (Test-ConptyHostBuildStep -JobText $conptyHostBuildJob)) {
+    throw "The build job's 'Build ConPTY host spike' step must run exactly 'zig build -Demit-conpty-host=true' ($testWorkflow)."
+}
+$conptyHostCommand = '        run: zig build -Demit-conpty-host=true'
+$conptyHostMutations = @(
+    @{ Name = 'the command removed'; To = '' }
+    @{ Name = 'the command replaced'; To = '        run: zig version' }
+    @{ Name = 'the option turned off'; To = '        run: zig build -Demit-conpty-host=false' }
+    @{ Name = 'the option dropped'; To = '        run: zig build' }
+    @{ Name = 'the command commented out'; To = '        run: # zig build -Demit-conpty-host=true' }
+    @{ Name = 'the failure ignored'; To = "$conptyHostCommand || exit 0" }
+    @{ Name = 'a block scalar that runs something else'; To = "        run: |`n          zig version" }
+    @{ Name = 'another working directory'; To = "        working-directory: src`n$conptyHostCommand" }
+)
+foreach ($mutation in $conptyHostMutations) {
+    $mutant = $conptyHostBuildJob.Replace($conptyHostCommand, $mutation.To)
+    if ($mutant -ceq $conptyHostBuildJob) { throw "ConPTY host build step mutation '$($mutation.Name)' changed nothing." }
+    if (Test-ConptyHostBuildStep -JobText $mutant) { throw "ConPTY host build step accepted $($mutation.Name)." }
+}
+Write-Host "ConPTY host build step: command pinned; $($conptyHostMutations.Count)/$($conptyHostMutations.Count) mutations rejected"
+
 # Every Zig job restores only verified dependency packages, never build output
 # (a failed or cancelled job can save incomplete generated files).
 foreach ($zigJob in @(
