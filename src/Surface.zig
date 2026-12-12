@@ -8148,6 +8148,12 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             .{ .name = name },
         ),
 
+        .prompt_save_layout => return try self.rt_app.performAction(
+            .{ .surface = self },
+            .prompt_save_layout,
+            {},
+        ),
+
         .csi, .esc => |data| {
             // We need to send the CSI/ESC sequence as a single write request.
             // If you split it across two then the shell can interpret it

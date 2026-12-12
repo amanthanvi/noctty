@@ -947,9 +947,11 @@ try {
     # The prompt's own heading and body. Before they were exposed, a
     # screen-reader user reached Allow / Cancel and the payload preview
     # without ever being told what was being approved, so assert the two
-    # lines are real, named, on-screen elements rather than paint.
+    # lines are real, named, on-screen elements rather than paint. The body
+    # is why the paste asks (`win32_paste_protection.Verdict.reason`): a
+    # hidden control character for the NUL cells, else the line break.
     $titlePrefix = 'Allow clipboard paste?'
-    $bodyPrefix = 'noctty needs confirmation'
+    $bodyPrefix = 'It '
     $promptLines = Get-HintsConfirmPromptLines -HostHwnd $hostHwnd `
         -TitlePrefix $titlePrefix -BodyPrefix $bodyPrefix
     try {

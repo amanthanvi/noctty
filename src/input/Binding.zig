@@ -587,6 +587,9 @@ pub const Action = union(enum) {
     /// Save the focused window as the named layout.
     save_layout: []const u8,
 
+    /// Prompt for a name and save the focused window as a named layout.
+    prompt_save_layout,
+
     /// Open a new elevated window, optionally using the profile identified
     /// by the payload key. An empty payload uses the current/default profile.
     new_window_elevated: []const u8,
@@ -1486,6 +1489,7 @@ pub const Action = union(enum) {
             .set_surface_title,
             .set_tab_title,
             .save_layout,
+            .prompt_save_layout,
             .set_window_title,
             .clear_screen,
             .select_all,
@@ -3562,6 +3566,19 @@ test "named layout binding actions parse and classify" {
 
     try std.testing.expectError(Error.InvalidFormat, Action.parse("launch_layout"));
     try std.testing.expectError(Error.InvalidFormat, Action.parse("save_layout"));
+}
+
+test "prompt_save_layout parses without parameters and classifies as surface" {
+    const prompt = try Action.parse("prompt_save_layout");
+    try std.testing.expect(std.mem.eql(u8, @tagName(prompt), "prompt_save_layout"));
+    try std.testing.expectEqual(Action.Scope.surface, prompt.scope());
+
+    var buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer buf.deinit();
+    try prompt.format(&buf.writer);
+    try std.testing.expectEqualStrings("prompt_save_layout", buf.written());
+
+    try std.testing.expectError(Error.InvalidFormat, Action.parse("prompt_save_layout:demo"));
 }
 
 test "parse: action with enum" {

@@ -9,6 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const windows_shell = @import("../../config/windows_shell.zig");
+const win32_layouts = @import("../win32_layouts.zig");
 const win32_theme = @import("../win32_theme.zig");
 const paint_text = @import("text.zig");
 const profile_pick = @import("profile_pick.zig");
@@ -31,6 +32,9 @@ pub const Facts = struct {
     mode: Mode,
     /// The query, trimmed (`Host.overlayFacts` trims the EDIT's text).
     typed: []const u8 = "",
+    /// The query before whitespace trimming, for modes whose validation
+    /// treats leading or trailing spaces as significant (`save_layout`).
+    raw_typed: ?[]const u8 = null,
     banner_kind: BannerKind = .none,
     banner: ?[]const u8 = null,
     /// Where the active terminal's tab sits.
@@ -84,10 +88,10 @@ pub const Facts = struct {
         /// The size of the payload the preview pane shows
         /// (`confirm_text.Preview.caption`); empty when there is none.
         caption: []const u8 = "",
-        /// A program asked (`confirm_text.Prompt.program_request`): its
-        /// body line keeps naming the requester and the size, banner or
-        /// not (`confirmBody`).
-        program_request: bool = false,
+        /// A program asked, or a user's paste says why it is risky
+        /// (`confirm_text.Prompt.keeps_body`): its body line keeps the body
+        /// and the size, banner or not (`confirmBody`).
+        keeps_body: bool = false,
     };
 };
 
@@ -185,6 +189,12 @@ pub fn shape(mode: Mode) Shape {
             .empty_submit_dismisses = true,
             .follows_active_surface = true,
         },
+        .save_layout => .{
+            .accept_visible = true,
+            .edit_visible = true,
+            .empty_submit_dismisses = false,
+            .follows_active_surface = false,
+        },
         .confirm => .{
             .accept_visible = true,
             .edit_visible = false,
@@ -276,6 +286,7 @@ fn controlLabel(arena: Allocator, facts: Facts) Allocator.Error!?[]const u8 {
         .search => null,
         .surface_title => "Window title:",
         .tab_title => "Tab title:",
+        .save_layout => "Save layout:",
         .tab_overview => try tabOverviewLabel(arena, facts.tab),
         .confirm => confirmTitle(facts),
     };
@@ -289,6 +300,7 @@ fn paintLabel(arena: Allocator, facts: Facts) Allocator.Error![]const u8 {
         .search => "Find",
         .surface_title => "Window title",
         .tab_title => "Tab title",
+        .save_layout => "Save layout:",
         .tab_overview => try tabOverviewLabel(arena, facts.tab),
         .confirm => confirmTitle(facts),
     };
@@ -312,6 +324,7 @@ fn buttons(facts: Facts) ?Buttons {
         .profile => .{ .accept = profileAccept(facts), .cancel = "Close" },
         .search => .{ .accept = if (typed.len == 0) "Close" else "Find", .cancel = "Close" },
         .surface_title, .tab_title => .{ .accept = if (typed.len == 0) "Close" else "Apply", .cancel = "Cancel" },
+        .save_layout => .{ .accept = "Save", .cancel = "Cancel" },
         .tab_overview => .{ .accept = if (typed.len == 0) "Close" else "Go", .cancel = "Close" },
     };
 }
@@ -343,6 +356,20 @@ fn hintLine(arena: Allocator, facts: Facts) Allocator.Error![]const u8 {
                 "Rename tab {d}/{d}. Submit empty text to clear the override.",
                 .{ tab.index + 1, tab.total },
             ),
+        .save_layout => blk: {
+            const raw = facts.raw_typed orelse typed;
+            if (raw.len == 0) {
+                break :blk "Enter a layout name using ASCII letters, digits, spaces, '.', '_', or '-' (up to 64 bytes).";
+            }
+            win32_layouts.validateName(raw) catch |err| {
+                break :blk win32_layouts.describeNameError(err);
+            };
+            break :blk try std.fmt.allocPrint(
+                arena,
+                "Save current window as layout \"{s}\".",
+                .{raw},
+            );
+        },
         .tab_overview => blk: {
             if (tab.total <= 1) break :blk "Only one tab is open in this window.";
             if (typed.len == 0) {
@@ -389,19 +416,20 @@ fn feedbackLine(arena: Allocator, facts: Facts, hint: []const u8) Allocator.Erro
 
 /// The confirm prompt's body line: a banner raised while the prompt is
 /// open, else the payload's body and the size of what the preview pane
-/// shows, which may be only its head. A program's prompt keeps its body and
-/// size whatever banner is up: a banner can carry text a program chose (a
-/// notification from any pane in the window), and it must not stand in for
-/// the line that names who asks and for how much. Such a banner waits for
-/// the prompt to close (`hideOverlay` keeps it). `Host.overlayFacts` never
-/// reaches that branch now: it passes no banner while a program's prompt
-/// is open or a message is kept (`Host.overlayBannerText`). The branch
-/// stays as a second guard for any other `Facts` a program's prompt is
-/// composed from.
+/// shows, which may be only its head. A prompt that keeps its body
+/// (`Facts.Confirm.keeps_body`: a program's, or a user's paste) keeps it and
+/// the size whatever banner is up: a banner can carry text a program chose
+/// (a notification from any pane in the window), and it must not stand in
+/// for the line that names who asks, or why a paste is risky, and for how
+/// much. Such a banner waits for the prompt to close (`hideOverlay` keeps
+/// it). `Host.overlayFacts` never reaches that branch now: it passes no
+/// banner while such a prompt is open or a message is kept
+/// (`Host.overlayBannerText`). The branch stays as a second guard for any
+/// other `Facts` such a prompt is composed from.
 fn confirmBody(arena: Allocator, facts: Facts) Allocator.Error![]const u8 {
-    const program_request = if (facts.confirm) |confirm| confirm.program_request else false;
+    const keeps_body = if (facts.confirm) |confirm| confirm.keeps_body else false;
     if (facts.banner) |banner| {
-        if (!program_request) return try bannerLine(arena, facts.banner_kind, banner);
+        if (!keeps_body) return try bannerLine(arena, facts.banner_kind, banner);
     }
     const confirm = facts.confirm orelse return "";
     if (confirm.caption.len == 0) return confirm.body;
@@ -679,6 +707,7 @@ test "win32 overlay shape: which controls each mode shows and what an empty quer
         // submit; an empty one means "cancel".
         .{ .mode = .surface_title, .accept = true, .edit = true, .dismisses = true, .follows = true },
         .{ .mode = .tab_title, .accept = true, .edit = true, .dismisses = true, .follows = true },
+        .{ .mode = .save_layout, .accept = true, .edit = true, .dismisses = false, .follows = false },
         .{ .mode = .tab_overview, .accept = true, .edit = true, .dismisses = true, .follows = false },
         // A confirm's EDIT is hidden and always empty, so dismissing on
         // "empty" would close the prompt without dispatching either
@@ -792,9 +821,19 @@ test "win32 a program's confirm keeps its requester line and size under a banner
         .accept = "Allow",
         .cancel = "Cancel",
         .caption = "6 bytes",
-        .program_request = true,
+        .keeps_body = true,
     };
     const expected = "Tab 2 \"build\" asked to read your clipboard.  (6 bytes)";
+    // A user's paste prompt keeps its body the same way: the reason it
+    // gives is why the paste is risky.
+    const paste: Facts.Confirm = .{
+        .title = "Allow clipboard paste?",
+        .body = "It contains a hidden bidirectional-text control character.",
+        .accept = "Allow",
+        .cancel = "Cancel",
+        .caption = "24 bytes",
+        .keeps_body = true,
+    };
     const cases = [_]struct { kind: BannerKind, text: ?[]const u8 }{
         .{ .kind = .none, .text = null },
         .{ .kind = .none, .text = "Tab 1 \"x\" asked to read 0 bytes. Allow is safe." },
@@ -806,12 +845,20 @@ test "win32 a program's confirm keeps its requester line and size under a banner
         try std.testing.expectEqualStrings(expected, text.hint);
         try std.testing.expectEqualStrings(text.hint, text.feedback);
         try std.testing.expectEqualStrings(program.title, text.label.?);
+        const reason = try compose(a, .{ .mode = .confirm, .banner_kind = case.kind, .banner = case.text, .confirm = paste });
+        try std.testing.expectEqualStrings("It contains a hidden bidirectional-text control character.  (24 bytes)", reason.hint);
+        try std.testing.expectEqualStrings(reason.hint, reason.feedback);
     }
 
-    // The user's own prompt still shows a banner in its line.
-    var user = program;
-    user.program_request = false;
-    const shown = try compose(a, .{ .mode = .confirm, .banner_kind = .info, .banner = "Heads up", .confirm = user });
+    // Any other prompt of the user's, a close prompt, still shows a banner
+    // in its line.
+    const close: Facts.Confirm = .{
+        .title = "Close this window?",
+        .body = "A process is still running in this window. Closing the window will terminate it.",
+        .accept = "Close",
+        .cancel = "Cancel",
+    };
+    const shown = try compose(a, .{ .mode = .confirm, .banner_kind = .info, .banner = "Heads up", .confirm = close });
     try std.testing.expectEqualStrings("Info: Heads up", shown.hint);
 }
 
@@ -883,7 +930,7 @@ test "win32 command-palette-hint = false empties the palette's line and its row 
     try std.testing.expect(!feedbackRow(.command_palette, false, false));
     try std.testing.expect(feedbackRow(.command_palette, false, true));
     // The key is the palette's: every other overlay keeps its line.
-    for ([_]Mode{ .none, .profile, .search, .surface_title, .tab_title, .tab_overview, .confirm }) |mode| {
+    for ([_]Mode{ .none, .profile, .search, .surface_title, .tab_title, .save_layout, .tab_overview, .confirm }) |mode| {
         try std.testing.expect(feedbackRow(mode, false, false));
         const text = try compose(a, .{ .mode = mode, .palette_hint = false, .typed = "x" });
         const shown = try compose(a, .{ .mode = mode, .typed = "x" });
@@ -1236,4 +1283,24 @@ test "win32 transient overlay focus ring includes every visible control" {
     try std.testing.expectEqual(Slot.accept, nextFocus(.confirm, .cancel, true, .{ .edit = false, .preview = false, .accept = true, .cancel = true }));
     try std.testing.expectEqual(null, nextFocus(.command_palette, .edit, false, .{ .edit = true, .preview = false, .accept = false, .cancel = false }));
     try std.testing.expectEqual(null, nextFocus(.confirm, .cancel, false, .{ .edit = false, .preview = false, .accept = false, .cancel = true }));
+}
+
+test "win32 prompt_save_layout overlay view composes prompt chrome and live validation hints" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const empty = try compose(a, .{ .mode = .save_layout, .typed = "", .raw_typed = "" });
+    try std.testing.expectEqualStrings("Save layout:", empty.paint_label);
+    try std.testing.expectEqualStrings("Save layout:", empty.label.?);
+    try std.testing.expectEqualStrings("Save", empty.buttons.?.accept);
+    try std.testing.expectEqualStrings("Cancel", empty.buttons.?.cancel);
+    try std.testing.expect(std.mem.indexOf(u8, empty.hint, "64 bytes") != null);
+
+    const leading_space = try compose(a, .{ .mode = .save_layout, .typed = "demo", .raw_typed = " demo" });
+    try std.testing.expectEqualStrings("Layout name cannot start or end with a space or period.", leading_space.hint);
+
+    const valid = try compose(a, .{ .mode = .save_layout, .typed = "Project Alpha", .raw_typed = "Project Alpha" });
+    try std.testing.expectEqualStrings("Save current window as layout \"Project Alpha\".", valid.hint);
+    try std.testing.expectEqualStrings("Save", valid.buttons.?.accept);
 }
