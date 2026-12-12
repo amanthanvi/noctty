@@ -659,9 +659,11 @@ pub const Host = struct {
     /// window is not shown.
     taskbar_report: ?win32_program_status.TaskbarReport = null,
     /// Explorer has told this window its taskbar button exists
-    /// (`App.taskbar_button_created_msg`). Never cleared: a hidden window
-    /// gets a new button when shown again and the message again with it, so
-    /// the show-time sync may be early, and the message's sync covers it.
+    /// (`App.taskbar_button_created_msg`). Cleared when the window is hidden,
+    /// which takes its button: a window shown again gets a new button and
+    /// the message again with it, and until then a sync only records (a
+    /// failed `ITaskbarList3` call turns native progress off for every
+    /// window).
     taskbar_button_ready: bool = false,
     /// Retry failed label syncs even after layout has committed button placements.
     tab_buttons_dirty: bool = false,

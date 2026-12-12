@@ -265,6 +265,7 @@ pub const SWP_NOZORDER = 0x0004;
 pub const SWP_NOACTIVATE = 0x0010;
 pub const SWP_FRAMECHANGED = 0x0020;
 pub const SWP_SHOWWINDOW: UINT = 0x0040;
+pub const SWP_HIDEWINDOW: UINT = 0x0080;
 /// `ChangeWindowMessageFilterEx`'s action that lets a lower-integrity
 /// process send the message.
 pub const MSGFLT_ALLOW: u32 = 1;

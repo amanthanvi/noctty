@@ -12977,8 +12977,11 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 // shows it without the paths that sync. Not
                 // `WM_SHOWWINDOW`, which comes before the window is visible.
                 // Before the window's first `TaskbarButtonCreated` this only
-                // records, and that message applies it.
+                // records, and that message applies it. Hiding takes the
+                // button, so the button made at the next show is waited for
+                // the same way.
                 const pos: *const WINDOWPOS = @ptrFromInt(@as(usize, @bitCast(lParam)));
+                if (pos.flags & c.SWP_HIDEWINDOW != 0) v.taskbar_button_ready = false;
                 if (pos.flags & c.SWP_SHOWWINDOW != 0) v.app.syncTaskbarProgressForHost(v.id);
             }
             return result;
@@ -27652,10 +27655,24 @@ test "win32 a taskbar button is told nothing until Explorer says it exists, then
             );
             try std.testing.expectEqual(blocked, w.host.taskbar_report);
 
-            // Explorer makes the button again (it restarted, or the window
-            // was shown again): the same report goes to the new button.
+            // Explorer makes the button again (it restarted): the same
+            // report goes to the new button.
             _ = hostWindowProc(hwnd, button_created, 0, 0);
             try std.testing.expectEqual(@as(usize, 2), recorder.state_calls);
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .paused), recorder.last_state);
+
+            // Hidden, which takes the button, then shown again: the
+            // show-time sync waits for the new button's message as the
+            // first show did, and that message applies the report.
+            pos.flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_HIDEWINDOW;
+            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            pos.flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW;
+            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            try std.testing.expectEqual(@as(usize, 2), recorder.state_calls);
+            _ = hostWindowProc(hwnd, button_created, 0, 0);
+            try std.testing.expect(w.host.taskbar_button_ready);
+            try std.testing.expectEqual(@as(usize, 3), recorder.state_calls);
             try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .paused), recorder.last_state);
         }
     }.body);
