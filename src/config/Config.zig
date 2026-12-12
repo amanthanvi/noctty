@@ -6557,10 +6557,12 @@ test "editor-command: the documented lines load through the config file reader, 
 
     // Without that pair the reader takes the outer quotes off: the program
     // splits at its first space, or takes in the arguments, and the problem
-    // says why.
+    // says why. (Where the test folder's path holds a space, `zed.exe`'s
+    // splits at it too.)
+    const zed_splits = std.mem.indexOfScalar(u8, zed, ' ') != null;
     for ([_]struct { []const u8, []const u8, []const u8 }{
         .{ "editor-command = \"{exe}\" --goto \"{path}:{line}:{col}\"\n", code, "the program must be a Windows program" },
-        .{ "editor-command = \"{exe}\" \"{path}\"\n", zed, "the arguments need {path}" },
+        .{ "editor-command = \"{exe}\" \"{path}\"\n", zed, if (zed_splits) "the program must be a Windows program" else "the arguments need {path}" },
     }) |case| {
         const text = try std.mem.replaceOwned(u8, alloc, case[0], "{exe}", case[1]);
         defer alloc.free(text);

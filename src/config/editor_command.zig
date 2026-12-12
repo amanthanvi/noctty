@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const formatterpkg = @import("formatter.zig");
+const LineIterator = @import("../cli/args.zig").LineIterator;
 const global = @import("../global.zig");
 const local_path = @import("../os/local_path.zig");
 const os_path = @import("../os/path.zig");
@@ -56,13 +57,17 @@ pub const EditorCommand = struct {
     pub fn parseCLI(self: *EditorCommand, alloc: Allocator, input_: ?[]const u8) !void {
         const input = std.mem.trim(u8, input_ orelse return error.ValueRequired, " \t");
         if (input.len == 0) return error.ValueRequired;
-        if (!isPlainText(input)) return error.EditorCommandText;
+        // A tab may separate arguments, as a space does, and no more.
+        if (!isPlainText(input, .{ .tab = true })) return error.EditorCommandText;
 
         const wide = try std.unicode.utf8ToUtf16LeAlloc(alloc, input);
         var iter = try std.process.Args.Iterator.Windows.init(alloc, wide);
         defer iter.deinit();
         var argv: std.ArrayList([:0]const u8) = .empty;
-        while (iter.next()) |arg| try argv.append(alloc, try alloc.dupeSentinel(u8, arg, 0));
+        while (iter.next()) |arg| {
+            if (std.mem.indexOfScalar(u8, arg, '\t') != null) return error.EditorCommandText;
+            try argv.append(alloc, try alloc.dupeSentinel(u8, arg, 0));
+        }
         if (argv.items.len == 0 or argv.items[0].len == 0) return error.EditorProgramNotAbsolute;
 
         // A folder may be named `{anything}`: only placeholders are refused.
@@ -93,11 +98,14 @@ pub const EditorCommand = struct {
 
     /// The value as written. The config reader takes one pair of quotes off
     /// a value that starts and ends with one, so such a value gets another.
+    /// A line longer than the reader takes (`LineIterator.max_line_len`)
+    /// drops its optional spaces, as `profile_map.writeLine` does: that form
+    /// is never longer than the line the value was read from.
     pub fn formatEntry(self: EditorCommand, formatter: formatterpkg.EntryFormatter) !void {
-        if (self.text.len >= 2 and self.text[0] == '"' and self.text[self.text.len - 1] == '"') {
-            return formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, self.text });
-        }
-        try formatter.formatEntry([]const u8, self.text);
+        const quote: []const u8 = if (self.text.len >= 2 and self.text[0] == '"' and self.text[self.text.len - 1] == '"') "\"" else "";
+        const spaced = formatter.name.len + " = ".len + 2 * quote.len + self.text.len <= LineIterator.max_line_len;
+        const equals: []const u8 = if (spaced) " = " else "=";
+        try formatter.writer.print("{s}{s}{s}{s}{s}\n", .{ formatter.name, equals, quote, self.text, quote });
     }
 
     /// The program and its arguments with each placeholder replaced inside
@@ -158,7 +166,9 @@ fn isExeName(name: []const u8) bool {
 
 fn runsItsArgument(exe_name: []const u8) bool {
     const stem = exe_name[0 .. exe_name.len - ".exe".len];
-    if (shell_integration.shellNamed(stem) != null) return true;
+    // A shell too under a version-numbered name (`bash5`, `pwsh7.4`): no
+    // shell's own name ends in a digit or a dot.
+    if (shell_integration.shellNamed(std.mem.trimEnd(u8, stem, "0123456789.")) != null) return true;
     for (runs_its_argument) |name| {
         if (stem.len >= name.len and std.ascii.eqlIgnoreCase(stem[0..name.len], name) and isVersion(stem[name.len..]))
             return true;
@@ -175,17 +185,21 @@ fn isVersion(text: []const u8) bool {
 
 test "editor command: an interpreter is refused under a version-numbered name too" {
     for ([_]struct { []const u8, bool }{
-        .{ "python.exe", true },      .{ "python3.exe", true },     .{ "PYTHON3.12.EXE", true },
-        .{ "pythonw3.12.exe", true }, .{ "py3.exe", true },         .{ "lua54.exe", true },
-        .{ "lua5.4.exe", true },      .{ "tclsh86.exe", true },     .{ "wish86.exe", true },
-        .{ "perl5.38.2.exe", true },  .{ "ruby3.3.exe", true },     .{ "rubyw.exe", true },
-        .{ "wperl.exe", true },       .{ "php-win.exe", true },     .{ "php8.3.exe", true },
+        .{ "python.exe", true },      .{ "python3.exe", true },       .{ "PYTHON3.12.EXE", true },
+        .{ "pythonw3.12.exe", true }, .{ "py3.exe", true },           .{ "lua54.exe", true },
+        .{ "lua5.4.exe", true },      .{ "tclsh86.exe", true },       .{ "wish86.exe", true },
+        .{ "perl5.38.2.exe", true },  .{ "ruby3.3.exe", true },       .{ "rubyw.exe", true },
+        .{ "wperl.exe", true },       .{ "php-win.exe", true },       .{ "php8.3.exe", true },
         .{ "node20.exe", true },      .{ "pwsh.exe", true },
+        // The shells too.
+                 .{ "bash5.exe", true },
+        .{ "pwsh7.4.exe", true },     .{ "ZSH5.9.exe", true },        .{ "nu0.99.exe", true },
+        .{ "cmd2.exe", true },
         // A name that only starts like one is not that program.
-               .{ "Code.exe", false },
-        .{ "notepad++.exe", false },  .{ "shotcut.exe", false },    .{ "pycharm64.exe", false },
-        .{ "nodepad.exe", false },    .{ "explorer++.exe", false }, .{ "sublime_text.exe", false },
-        .{ "wt-editor.exe", false },  .{ "javafx.exe", false },
+               .{ "Code.exe", false },         .{ "notepad++.exe", false },
+        .{ "shotcut.exe", false },    .{ "pycharm64.exe", false },    .{ "nodepad.exe", false },
+        .{ "explorer++.exe", false }, .{ "sublime_text.exe", false }, .{ "wt-editor.exe", false },
+        .{ "javafx.exe", false },
     }) |case| {
         std.testing.expectEqual(case[1], runsItsArgument(case[0])) catch |err| {
             std.debug.print("{s}\n", .{case[0]});
@@ -361,12 +375,13 @@ test "editor command: a program runs where Windows says it does, else on its own
 }
 
 /// The link opener's `isSafeLinkText` set: no control, bidi or invisible
-/// character, and valid UTF-8.
-fn isPlainText(text: []const u8) bool {
+/// character, and valid UTF-8; a tab only with `allow.tab`.
+fn isPlainText(text: []const u8, allow: struct { tab: bool = false }) bool {
     const view = std.unicode.Utf8View.init(text) catch return false;
     var it = view.iterator();
     while (it.nextCodepoint()) |cp| switch (cp) {
-        0x00...0x1F, 0x7F...0x9F, 0x061C, 0x200B...0x200F, 0x202A...0x202E, 0x2066...0x2069, 0x2028...0x2029, 0x2060, 0xFEFF => return false,
+        '\t' => if (!allow.tab) return false,
+        0x00...0x08, 0x0A...0x1F, 0x7F...0x9F, 0x061C, 0x200B...0x200F, 0x202A...0x202E, 0x2066...0x2069, 0x2028...0x2029, 0x2060, 0xFEFF => return false,
         else => {},
     };
     return true;
@@ -497,7 +512,14 @@ test "editor command: a quoted program path and arguments are read as Windows re
     for ([_]struct { []const u8, []const []const u8 }{
         // The three documented forms.
         .{ try std.fmt.allocPrint(alloc, "\"{s}\" -g {{path}}:{{line}}:{{col}}", .{code}), &.{ code, "-g", "{path}:{line}:{col}" } },
-        .{ try std.fmt.allocPrint(alloc, "{s} {{path}}:{{line}}:{{col}}", .{zed}), &.{ zed, "{path}:{line}:{col}" } },
+        // (Unquoted only where the test folder's path has no space.)
+        .{
+            if (std.mem.indexOfScalar(u8, zed, ' ') == null)
+                try std.fmt.allocPrint(alloc, "{s} {{path}}:{{line}}:{{col}}", .{zed})
+            else
+                try std.fmt.allocPrint(alloc, "\"{s}\" {{path}}:{{line}}:{{col}}", .{zed}),
+            &.{ zed, "{path}:{line}:{col}" },
+        },
         .{ try std.fmt.allocPrint(alloc, "\"{s}\" -n{{line}} {{path}}", .{npp}), &.{ npp, "-n{line}", "{path}" } },
         // Quotes group and come off, `\"` is a quote, and other braces, `%`
         // and cmd's metacharacters are text.
@@ -505,6 +527,8 @@ test "editor command: a quoted program path and arguments are read as Windows re
             try std.fmt.allocPrint(alloc, "  \"{s}\"  --goto \"{{path}}\" \"a b\" a\\\"b %X% & {{x {{}} {{ }}  ", .{zed}),
             &.{ zed, "--goto", "{path}", "a b", "a\"b", "%X%", "&", "{x", "{}", "{", "}" },
         },
+        // A tab separates arguments as a space does.
+        .{ try std.fmt.allocPrint(alloc, "\"{s}\"\t-n{{line}}\t {{path}}", .{npp}), &.{ npp, "-n{line}", "{path}" } },
     }) |case| {
         var editor: EditorCommand = undefined;
         try editor.parseCLI(alloc, case[0]);
@@ -584,6 +608,9 @@ test "editor command: a shell, a script, a shim or a program not on disk is refu
         .{ "\"{dir}\\editor.exe\" {path}\x1b[2J", error.EditorCommandText },
         .{ "\"{dir}\\editor.exe\" {path}\u{202E}", error.EditorCommandText },
         .{ "\"{dir}\\editor.exe\" {path} \xff", error.EditorCommandText },
+        // A tab separates arguments, and is refused inside one.
+        .{ "\"{dir}\\editor.exe\" \"{path}\tx\"", error.EditorCommandText },
+        .{ "\"{dir}\\editor.exe\t\" {path}", error.EditorCommandText },
         .{ " \t ", error.ValueRequired },
     }) |case| {
         const text = try std.mem.replaceOwned(u8, alloc, case[0], "{dir}", dir);
@@ -668,16 +695,39 @@ test "editor command: placeholders are filled inside their argument, and the val
     }
 
     // A value that starts and ends with a quote gets one more pair, which
-    // the config reader takes off again.
-    for ([_][]const u8{ text, try std.fmt.allocPrint(arena.allocator(), "\"{s}\" \"{{path}}\"", .{exe}) }) |value| {
+    // the config reader takes off again. The longest values the reader takes
+    // (written `key=value`, the quoted one in its extra pair) come back
+    // without the optional spaces, which would make the line too long.
+    const a = arena.allocator();
+    const line_max = LineIterator.max_line_len;
+    const plain = try std.fmt.allocPrint(a, "\"{s}\" {{path}} ", .{exe});
+    const quoted = try std.fmt.allocPrint(a, "\"{s}\" \"{{path}}", .{exe});
+    const plain_pad = try a.alloc(u8, line_max - "editor-command=".len - plain.len);
+    @memset(plain_pad, 'x');
+    const quoted_pad = try a.alloc(u8, line_max - "editor-command=\"\"".len - quoted.len - 1);
+    @memset(quoted_pad, 'x');
+    for ([_]struct { []const u8, []const u8 }{
+        .{ text, "editor-command = " },
+        .{ try std.fmt.allocPrint(a, "\"{s}\" \"{{path}}\"", .{exe}), "editor-command = \"" },
+        .{ try std.mem.concat(a, u8, &.{ plain, plain_pad }), "editor-command=" },
+        .{ try std.mem.concat(a, u8, &.{ quoted, quoted_pad, "\"" }), "editor-command=\"" },
+    }) |case| {
+        const value = case[0];
         var parsed: EditorCommand = undefined;
-        try parsed.parseCLI(arena.allocator(), value);
+        try parsed.parseCLI(a, value);
         var buf: std.Io.Writer.Allocating = .init(alloc);
         defer buf.deinit();
         try parsed.formatEntry(formatterpkg.entryFormatter("editor-command", &buf.writer));
-        var written = std.mem.trimEnd(u8, buf.written()["editor-command = ".len..], "\n");
-        if (written[0] == '"' and written[written.len - 1] == '"') written = written[1 .. written.len - 1];
-        try std.testing.expectEqualStrings(value, written);
-        try std.testing.expect((try parsed.clone(arena.allocator())).equal(parsed));
+        try std.testing.expect(std.mem.startsWith(u8, buf.written(), case[1]));
+        // Read back as the loader reads it.
+        var reader: std.Io.Reader = .fixed(buf.written());
+        var lines: LineIterator = .{ .r = &reader };
+        const arg = lines.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(arg.ptr != LineIterator.skipped_line.ptr);
+        try std.testing.expect(std.mem.startsWith(u8, arg, "--editor-command="));
+        var reread: EditorCommand = undefined;
+        try reread.parseCLI(a, arg["--editor-command=".len..]);
+        try std.testing.expectEqualStrings(value, reread.text);
+        try std.testing.expect((try parsed.clone(a)).equal(parsed));
     }
 }
