@@ -52,8 +52,9 @@ failed software initialization falls back to OpenGL. The host banner says
 which renderer a pane started on, and why, when you chose the D3D11 beta or a
 fallback happened in either direction. A pane that starts on OpenGL as
 configured shows no banner. Once OpenGL has failed to start, a later pane in
-the same process that is configured for OpenGL starts on Direct3D 11 without
-one. The inspector's panel
+the same process starts on Direct3D 11 without one when it is configured for
+OpenGL, or for the D3D11 beta with a background image or custom shaders, which
+Direct3D 11 then leaves out. The inspector's panel
 gives the tab and pane counts and no renderer name, and `+version` reports
 whether the build includes the beta, not which renderer a pane uses. In a build
 that includes the beta (the default), each pane's start also writes
@@ -2673,8 +2674,10 @@ text, and nothing else:
 - Copied files and image formats are never listed or served, and a read of the
   primary selection is answered `ENOSYS`: Windows has one clipboard.
 - Writes are never applied: under `clipboard-write = deny` a write is answered
-  `EPERM` as it starts, otherwise a complete write is answered `ENOSYS`, and the
-  clipboard is not changed.
+  `EPERM` as it starts, otherwise a complete, valid write is answered `ENOSYS`,
+  and the clipboard is not changed. A write is answered `EFBIG` once its data
+  passes the size limit, and `EINVAL` for malformed data (a bad or unpadded
+  base64 payload, an alias without a target type), before it gets that far.
 
 ### Images and remote agents
 
