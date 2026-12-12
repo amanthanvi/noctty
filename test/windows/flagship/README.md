@@ -96,8 +96,10 @@ $pins.GetEnumerator() | ForEach-Object { '{0} = {1}' -f $_.Key, $_.Value }
 
 On an unedited tree the nine printed values equal the nine committed ones.
 Update only the corresponding values near the top of
-`Contracts.80-Release.ps1`, then rerun the contract entry point. The mutation
-tests must remain green.
+`Contracts.80-Release.ps1`. A `release.yml` edit also re-pins its value in
+`Contracts.90-Workflows.ps1`'s `$frozenSetSha256`, which must equal
+Contracts.80's `$releaseWorkflowSha256`. Then rerun the contract entry point.
+The mutation tests must remain green.
 
 Hosted Windows CI runs the x64 portable smoke through
 `Invoke-PortableSmoke.ps1`. The full composite runs only on opted-in
