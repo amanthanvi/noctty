@@ -2513,6 +2513,68 @@ file and `/c/x/run.cmd` are refused, while `/c/x/config.fish` opens like any
 document. A drive's root is never opened from text, just as `C:\` is not a
 link: `/c` alone is a switch in `cmd /c` far more often than a drive.
 
+### Opening a file location in your editor
+
+Set `editor-command` to open a compiler's file location, such as
+`src\main.zig:142:9`, `src/app.ts:18` or `src\file.cs(12,3)`, in your
+editor at that line and column, with a Ctrl+click or with Ctrl in quick
+select:
+
+```
+editor-command = "C:\Program Files\Microsoft VS Code\Code.exe" -g {path}:{line}:{col}
+```
+
+```
+editor-command = C:\Users\me\AppData\Local\Programs\Zed\zed.exe {path}:{line}:{col}
+```
+
+```
+editor-command = "C:\Program Files\Notepad++\notepad++.exe" -n{line} {path}
+```
+
+The first word is the editor's full path, an `.exe` on a local drive, in
+double quotes when it holds a space; noctty does not search `PATH`. For VS
+Code, name `Code.exe`: the `code` command on `PATH` is a `.cmd` script.
+`{path}` (required), `{line}` and `{col}` are filled in inside the argument
+they are in, so `{path}:{line}:{col}` stays one argument; a location with
+only a line gives `{col}` the value 1. Write `{path}` without quotes. noctty
+starts the editor itself, without a shell, and quotes each argument, so a
+file name with spaces, `%`, `&` or `^` reaches the editor as written. A value
+that both starts and ends with a double quote loses that outer pair when it is
+read, as every config value does, so such a value needs one more pair around
+it:
+
+```
+editor-command = ""C:\Program Files\Microsoft VS Code\Code.exe" --goto "{path}:{line}:{col}""
+```
+
+The config load refuses, as a config problem, a program that is not a full
+path to an existing Windows program this PC runs, a script (`.cmd`, `.bat`,
+`.ps1`), a Scoop shim, and a program that runs what it is given: cmd,
+PowerShell, pwsh, WSL, bash, zsh, fish, Nushell, Elvish and other shells,
+Windows Script Host, mshta, rundll32, Python, Perl, Ruby, PHP, Lua, Tcl,
+Node, Bun, Deno, Java and the like, also under a version-numbered name such
+as `python3.12.exe`. Opening a file with one of those could
+run it. A Windows program here is an `.exe` whose headers are a Windows GUI
+or console program's (x86, x64 or ARM64; not a DLL, a DOS program or a
+native-subsystem image), that Windows maps as a program image without
+running it, and whose machine this PC runs: an ARM64 program only on Windows
+on ARM, and an x64 program on Windows 11 on ARM, not Windows 10 on ARM.
+noctty checks it again before each start.
+
+Only a link whose text ends in a line and column (`:12`, `:12:5`, `(12)` or
+`(12,5)`, each number from 1 to 2147483647) and names an existing file opens
+in the editor, and only a file a Ctrl+click would open anyway: on a local
+drive, and not a program or a file Windows would run or install. A relative
+path resolves against the pane's directory, as for any link, and a file
+whose whole name ends like a location (`report(1)`) is still that file, with
+no location. It opens at once, as a local file opens without
+`editor-command`. If the editor does not start, the banner says the link was
+not opened. A link to a folder, a URL, a file link
+with no location, and everything else open as before, and without
+`editor-command` nothing changes. A bare file name with no folder
+(`main.zig:12`) is not a link.
+
 A pane counts as WSL when its command starts `wsl.exe` or WSL's `bash.exe`
 launcher (the one in the Windows folder, or the WindowsApps alias), directly
 or as `command = wsl.exe ...`; a bare `bash` counts when the first `bash` on

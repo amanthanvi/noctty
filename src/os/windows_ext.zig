@@ -458,6 +458,41 @@ pub fn detectProcessArchitecture() ?ProcessArchitecture {
     return resolveProcessArchitecture(process_machine, native_machine, build_machine);
 }
 
+/// `MACHINE_ATTRIBUTES` from processthreadsapi.h, a C enum (32 bits):
+/// `UserEnabled` means this PC runs user-mode programs built for the machine.
+pub const MACHINE_ATTRIBUTES_UserEnabled: u32 = 0x00000001;
+pub const MACHINE_ATTRIBUTES_KernelEnabled: u32 = 0x00000002;
+pub const MACHINE_ATTRIBUTES_Wow64Container: u32 = 0x00000004;
+
+const GetMachineTypeAttributesFn = *const fn (
+    Machine: u16,
+    MachineTypeAttributes: *u32,
+) callconv(.winapi) os_windows.HRESULT;
+
+/// The `MACHINE_ATTRIBUTES` Windows reports for programs built for
+/// `machine`, or null when it cannot say. `GetMachineTypeAttributes` is
+/// Windows 11's (build 22000) and absent from Windows 10, so it is resolved
+/// through `GetProcAddress`, as `IsWow64Process2` is above, never imported.
+pub fn machineTypeAttributes(machine: u16) ?u32 {
+    if (comptime builtin.os.tag != .windows) return null;
+    const module = GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("kernel32.dll")) orelse return null;
+    const entry = GetProcAddress(module, "GetMachineTypeAttributes") orelse return null;
+    const getMachineTypeAttributes: GetMachineTypeAttributesFn = @ptrCast(@alignCast(entry));
+    var attributes: u32 = 0;
+    if (getMachineTypeAttributes(machine, &attributes) < 0) return null;
+    return attributes;
+}
+
+test "GetMachineTypeAttributes, where Windows has it, says this PC runs its own build" {
+    // The SDK's values (processthreadsapi.h).
+    try std.testing.expectEqual(@as(u32, 1), MACHINE_ATTRIBUTES_UserEnabled);
+    try std.testing.expectEqual(@as(u32, 2), MACHINE_ATTRIBUTES_KernelEnabled);
+    try std.testing.expectEqual(@as(u32, 4), MACHINE_ATTRIBUTES_Wow64Container);
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    const attributes = machineTypeAttributes(build_machine) orelse return error.SkipZigTest;
+    try std.testing.expect(attributes & MACHINE_ATTRIBUTES_UserEnabled != 0);
+}
+
 test "Windows machine architecture names use the release artifact vocabulary" {
     try std.testing.expectEqualStrings("x64", machineArchitectureName(IMAGE_FILE_MACHINE_AMD64).?);
     try std.testing.expectEqualStrings("ARM64", machineArchitectureName(IMAGE_FILE_MACHINE_ARM64).?);
@@ -784,6 +819,22 @@ pub extern "kernel32" fn ReOpenFile(
     dwShareMode: windows.DWORD,
     dwFlagsAndAttributes: windows.DWORD,
 ) callconv(.winapi) windows.HANDLE;
+
+/// https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createfilemappingw
+/// Fails with NULL, not INVALID_HANDLE_VALUE. With `SEC_IMAGE_NO_EXECUTE` it
+/// asks Windows whether a file is a program image, without running it or
+/// any image-load callback; the file's handle needs `FILE_READ_DATA`
+/// (EDITOR-LAUNCH-16BIT in launch-and-paths.md).
+pub extern "kernel32" fn CreateFileMappingW(
+    hFile: windows.HANDLE,
+    lpFileMappingAttributes: ?*anyopaque,
+    flProtect: windows.DWORD,
+    dwMaximumSizeHigh: windows.DWORD,
+    dwMaximumSizeLow: windows.DWORD,
+    lpName: ?windows.LPCWSTR,
+) callconv(.winapi) ?windows.HANDLE;
+pub const PAGE_READONLY: windows.DWORD = 0x02;
+pub const SEC_IMAGE_NO_EXECUTE: windows.DWORD = 0x11000000;
 
 /// https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile
 /// The quit byte the IO thread writes to its reader's pipe (conpty-io-boundary

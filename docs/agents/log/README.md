@@ -419,7 +419,12 @@ Each item names an area file and the paths and symbols its entries cover.
   `win32_elevation.RelaunchProfile`), safe mode's
   `cmd.exe /D`, the `utf8-console` cmd preamble and how it names `chcp`
   (`prepareCmdUtf8`, `cmdUtf8Preamble`, `isPlainCmdPath` in
-  `src/config/windows_shell.zig`), `CreateProcessW` name resolution, Git
+  `src/config/windows_shell.zig`), `CreateProcessW` name resolution and
+  what it does with a file that is no program (`editor_launch.start` in
+  `src/os/editor_launch.zig`, and the check that keeps one from it,
+  `checkProgram`, `isProgramImage` and `machineRuns` in
+  `src/config/editor_command.zig`, `windows_ext.CreateFileMappingW` with
+  `SEC_IMAGE_NO_EXECUTE`, `windows_ext.machineTypeAttributes`), Git
   Bash discovery, WSL (`wsl_env.zig`, the terminfo probe and its cache,
   `TERM`), the terminfo
   install (`win32_terminfo.zig`), `noctty +list-profiles`
@@ -503,7 +508,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `streamDelimiterEnding`, `parseIntoField`, `ProfileMap`,
   `Config.file_read_buffer_len`), a `command-palette-entry` action and the
   tagged-union parse it takes (`parseTaggedUnion`), Windows environment
-  expansion (`src/config/windows_shell.zig` `expandProfileText`),
+  expansion (`src/config/windows_shell.zig` `expandProfileText`), a
+  value that is a Windows command line and its write-back
+  (`src/config/editor_command.zig` `EditorCommand.formatEntry`),
   `--config-file` and
   `startup_cwd` on reload, diagnostics shown in the GUI, conditional replay
   (`Replay.Iterator`, `Config.finalize`, `loadTheme`,
