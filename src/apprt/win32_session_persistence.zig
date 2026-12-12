@@ -169,6 +169,25 @@ pub fn writeFileAtomic(absolute_path: []const u8, temporary_path: []const u8, by
     temporary_created = false;
 }
 
+/// Atomically create `absolute_path` from `temporary_path` without replacing
+/// an existing destination (`error.PathAlreadyExists`).
+pub fn writeFileAtomicNoReplace(absolute_path: []const u8, temporary_path: []const u8, bytes: []const u8) !void {
+    var temporary_created = false;
+    errdefer if (temporary_created) deleteFileIfPresent(temporary_path) catch {};
+
+    const io = global.io();
+    {
+        var file = try std.Io.Dir.createFileAbsolute(io, temporary_path, .{ .truncate = true });
+        temporary_created = true;
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+        try file.sync(io);
+    }
+
+    try renameNoReplace(io, temporary_path, absolute_path);
+    temporary_created = false;
+}
+
 pub const AtomicReplaceFailure = struct {
     replace_error: u32,
     move_error: u32,

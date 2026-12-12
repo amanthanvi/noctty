@@ -10242,6 +10242,7 @@ fn hostActivationFocusTarget(
         .search,
         .surface_title,
         .tab_title,
+        .save_layout,
         .tab_overview,
         => edit orelse surface,
         .confirm => accept orelse cancel orelse surface,
@@ -11559,6 +11560,8 @@ pub fn hostButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
             } else switch (wParam) {
                 c.VK_ESCAPE => {
                     v.hideOverlay();
+                    runUiActionOrLog("overlay dismiss layout refresh failed", v.layout());
+                    refocusActiveSurface(v);
                     return 0;
                 },
                 c.VK_TAB, c.VK_LEFT, c.VK_RIGHT => {
@@ -12711,6 +12714,14 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                             if (v.overlay_mode == .command_palette) {
                                 runUiActionOrLog("overlay completion sync failed", v.syncOverlayCompletionState());
                                 runUiActionOrLog("command palette banner sync failed", v.syncCommandPaletteBanner());
+                            } else if (v.overlay_mode == .save_layout) {
+                                runUiActionOrLog("save layout banner clear failed", v.clearOverlayBanner());
+                                const label_changed = v.syncOverlayLabel() catch false;
+                                const hint_changed = v.syncOverlayHint() catch false;
+                                const buttons_changed = v.syncOverlayButtons() catch false;
+                                if (label_changed or hint_changed or buttons_changed) {
+                                    v.invalidateOverlayText();
+                                }
                             } else {
                                 _ = v.syncOverlayLabel() catch false;
                                 _ = v.syncOverlayHint() catch false;
@@ -28138,6 +28149,7 @@ test "win32 host activation keeps focus within transient UI" {
         HostOverlayMode.search,
         HostOverlayMode.surface_title,
         HostOverlayMode.tab_title,
+        HostOverlayMode.save_layout,
         HostOverlayMode.tab_overview,
     }) |mode| {
         try std.testing.expectEqual(edit, hostActivationFocusTarget(mode, edit, accept, cancel, surface).?);
@@ -28217,7 +28229,7 @@ test "win32 confirm prompt UIA name reports only a live prompt" {
     // Outside `.confirm` the control is hidden and still holds the
     // previous overlay's label. Reporting it would have a reader announce
     // a prompt that is not open.
-    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title }) |mode| {
+    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title, .save_layout }) |mode| {
         try std.testing.expectEqualStrings("", confirmPromptUiaName(mode, title, &buf, "Confirm"));
     }
 
@@ -28273,7 +28285,7 @@ test "win32 confirm prompt lines fall back to paint independently" {
 
     // Never in any other mode: those paint their own label and feedback
     // line and keep both controls hidden.
-    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title }) |mode| {
+    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title, .save_layout }) |mode| {
         try std.testing.expect(!confirmPromptLineOwnedByChild(mode, hwnd, shown));
     }
 }
@@ -29028,6 +29040,403 @@ test "win32 a split window's host procedure gives the dividers their press, move
             _ = hostWindowProc(window, c.WM_LBUTTONUP, 0, paneDividerTestLParam(400, 300));
             try std.testing.expect(host.pane_divider_drag == null);
             try std.testing.expect(paneDividerTestRatio(&host, .root) > after_loss);
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout validates names with 64-byte limit and keeps prompt open on error" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host: Host = undefined;
+            var surface: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{.{ .storage = &host, .id = 1, .register = true }},
+                .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+                .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+            });
+            defer session.deinit();
+
+            const parent = try createTestHostWindow();
+            defer _ = sys.DestroyWindow(parent);
+            host.overlay_label_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+            host.overlay_hint_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+            host.overlay_edit_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+            host.overlay_accept_hwnd = try createTestChromeChild(parent, prompt_button_class);
+            host.overlay_cancel_hwnd = try createTestChromeChild(parent, prompt_button_class);
+            defer {
+                host.hideOverlay();
+                host.overlay_label_hwnd = null;
+                host.overlay_hint_hwnd = null;
+                host.overlay_edit_hwnd = null;
+                host.overlay_accept_hwnd = null;
+                host.overlay_cancel_hwnd = null;
+                freeOverlayTestCaches(&host);
+            }
+
+            try std.testing.expect(try app.performAction(.{ .surface = surface.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+
+            var uia_name_buf: [64]u8 = undefined;
+            const edit_uia = host.overlayEditUiaState();
+            try std.testing.expectEqualStrings("Layout name", edit_uia.name(edit_uia.ctx, &uia_name_buf));
+            try expectControlText(host.overlay_label_hwnd.?, "Save layout:");
+            try expectControlText(host.overlay_accept_hwnd.?, "Save");
+            try expectControlText(host.overlay_cancel_hwnd.?, "Cancel");
+
+            const exact_64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            comptime std.debug.assert(exact_64.len == 64);
+            const invalid_cases = [_]struct { input: []const u8, expected: []const u8 }{
+                .{ .input = "", .expected = "Enter a layout name." },
+                .{ .input = " demo", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = "demo ", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = ".hidden", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = "demo.", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = "bad/name", .expected = "Layout name can use only ASCII letters, digits, spaces, '.', '_', and '-'." },
+                .{ .input = "CON", .expected = "Layout name cannot use a reserved Windows device name." },
+                // 64 code points, 65 UTF-8 bytes: `validateName` checks the 64-byte cap first.
+                .{ .input = exact_64[0..63] ++ "\u{00e9}", .expected = "Layout name is too long (maximum 64 bytes)." },
+                // 63 code points, 64 UTF-8 bytes: fits the 64-byte cap, rejected as non-ASCII.
+                .{ .input = exact_64[0..62] ++ "\u{00e9}", .expected = "Layout name can use only ASCII letters, digits, spaces, '.', '_', and '-'." },
+            };
+            for (invalid_cases) |case| {
+                _ = try host.setOverlayEditText(case.input);
+                try std.testing.expect(!try host.submitOverlay());
+                try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+                try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+                try std.testing.expectEqualStrings(case.expected, host.banner_text orelse "");
+            }
+
+            // Escape / cancel dismisses without writing a file.
+            host.hideOverlay();
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+
+            // Exact 64-byte ASCII name succeeds.
+            try std.testing.expect(try app.performAction(.{ .surface = surface.core() }, .prompt_save_layout, {}));
+            _ = try host.setOverlayEditText(exact_64);
+            try std.testing.expect(try host.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expectEqual(HostBannerKind.info, host.banner_kind);
+            try std.testing.expectEqualStrings("Layout saved.", host.banner_text orelse "");
+
+            const saved_path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", exact_64 ++ ".json" });
+            defer std.testing.allocator.free(saved_path);
+            var loaded = win32_session_persistence.loadLayoutAlloc(
+                std.testing.allocator,
+                saved_path,
+                win32_session_persistence.default_max_state_bytes,
+            );
+            defer loaded.deinit();
+            try std.testing.expect(loaded == .loaded);
+            try std.testing.expectEqual(@as(usize, 1), loaded.loaded.value.windows.len);
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout saves the source window captured at open even after focus moves" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host_a: Host = undefined;
+            var host_b: Host = undefined;
+            var surface_a1: Surface = undefined;
+            var surface_a2: Surface = undefined;
+            var surface_b1: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{
+                    .{ .storage = &host_b, .id = 2, .register = true, .next_tab_id = 2 },
+                    .{ .storage = &host_a, .id = 1, .register = true, .next_tab_id = 3 },
+                },
+                .surfaces = &.{
+                    .{ .storage = &surface_a1, .host = &host_a, .register = true },
+                    .{ .storage = &surface_a2, .host = &host_a, .register = true },
+                    .{ .storage = &surface_b1, .host = &host_b, .register = true },
+                },
+                .tabs = &.{
+                    .{ .host = &host_a, .surface = &surface_a1, .id = 1 },
+                    .{ .host = &host_a, .surface = &surface_a2, .id = 2 },
+                    .{ .host = &host_b, .surface = &surface_b1, .id = 1 },
+                },
+            });
+            defer session.deinit();
+            surface_a1.tab_title_override = "Alpha";
+            surface_a2.tab_title_override = "Beta";
+            surface_b1.tab_title_override = "Other";
+            defer {
+                surface_a1.tab_title_override = null;
+                surface_a2.tab_title_override = null;
+                surface_b1.tab_title_override = null;
+            }
+
+            const controls_a = try TestOverlayControls.init(&host_a);
+            defer controls_a.deinit(&host_a);
+
+            // Open the prompt on Window A (2 tabs), then move focus to Window B (1 tab)
+            // before submitting Window A's prompt.
+            surface_a1.window_focused = true;
+            surface_b1.window_focused = false;
+            core_app.focused_surface = surface_a1.core();
+            defer core_app.focused_surface = null;
+            app.activateSurface(&surface_a1);
+            try std.testing.expect(try app.performAction(.{ .surface = surface_a1.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host_a.overlay_mode);
+            try std.testing.expectEqual(@as(?u32, host_a.id), host_a.save_layout_source_host_id);
+
+            surface_a1.window_focused = false;
+            surface_b1.window_focused = true;
+            core_app.focused_surface = surface_b1.core();
+            app.activateSurface(&surface_b1);
+            try std.testing.expectEqual(@as(?*Surface, &surface_b1), app.registry.primarySurface());
+            try std.testing.expectEqual(@as(?*Surface, &surface_b1), app.registry.focusedSurfaceForUndoRedo());
+            try std.testing.expectEqual(surface_b1.core(), core_app.focused_surface.?);
+
+            _ = try host_a.setOverlayEditText("Project Alpha");
+            try std.testing.expect(try host_a.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
+
+            const saved_path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", "Project Alpha.json" });
+            defer std.testing.allocator.free(saved_path);
+            var loaded = win32_session_persistence.loadLayoutAlloc(
+                std.testing.allocator,
+                saved_path,
+                win32_session_persistence.default_max_state_bytes,
+            );
+            defer loaded.deinit();
+            try std.testing.expect(loaded == .loaded);
+            try std.testing.expectEqual(@as(usize, 1), loaded.loaded.value.windows.len);
+            const saved_window = loaded.loaded.value.windows[0];
+            try std.testing.expectEqual(@as(usize, 2), saved_window.tabs.len);
+            try std.testing.expectEqualStrings("Alpha", saved_window.tabs[0].layout.nodes[0].pane.tab_title_override.?);
+            try std.testing.expectEqualStrings("Beta", saved_window.tabs[1].layout.nodes[0].pane.tab_title_override.?);
+
+            // The saved layout immediately appears in the palette's layout launcher (`^`).
+            host_b.palette_catalog = try PaletteCatalog.init(&host_b.palette_catalog_items, &host_b.palette_catalog_payloads);
+            defer host_b.palette_catalog = null;
+            host_b.palette_catalog_label_count = 0;
+            defer host_b.clearPaletteLayoutNames();
+            host_b.appendSavedLayoutsToPalette(&host_b.palette_catalog.?);
+            var ranked_buf: [8]PaletteRanked = undefined;
+            const ranked = host_b.palette_catalog.?.rank("^Project Alpha", .{}, &ranked_buf);
+            try std.testing.expectEqual(@as(usize, 1), ranked.len);
+            const descriptor = host_b.palette_catalog.?.descriptorFor(ranked[0]).?;
+            try std.testing.expectEqualStrings("Launch layout: Project Alpha", descriptor.item.title);
+            try std.testing.expectEqualStrings("Project Alpha", descriptor.payload.layout);
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout asks once via confirm overlay before replacing an existing layout" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host_a: Host = undefined;
+            var host_b: Host = undefined;
+            var surface_a1: Surface = undefined;
+            var surface_b1: Surface = undefined;
+            var surface_b2: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{
+                    .{ .storage = &host_a, .id = 1, .register = true, .next_tab_id = 2 },
+                    .{ .storage = &host_b, .id = 2, .register = true, .next_tab_id = 3 },
+                },
+                .surfaces = &.{
+                    .{ .storage = &surface_a1, .host = &host_a, .register = true },
+                    .{ .storage = &surface_b1, .host = &host_b, .register = true },
+                    .{ .storage = &surface_b2, .host = &host_b, .register = true },
+                },
+                .tabs = &.{
+                    .{ .host = &host_a, .surface = &surface_a1, .id = 1 },
+                    .{ .host = &host_b, .surface = &surface_b1, .id = 1 },
+                    .{ .host = &host_b, .surface = &surface_b2, .id = 2 },
+                },
+            });
+            defer session.deinit();
+            surface_a1.tab_title_override = "First";
+            surface_b1.tab_title_override = "Second-1";
+            surface_b2.tab_title_override = "Second-2";
+            defer {
+                surface_a1.tab_title_override = null;
+                surface_b1.tab_title_override = null;
+                surface_b2.tab_title_override = null;
+            }
+
+            const controls_a = try TestOverlayControls.init(&host_a);
+            defer controls_a.deinit(&host_a);
+            const controls_b = try TestOverlayControls.init(&host_b);
+            defer controls_b.deinit(&host_b);
+
+            const saved_path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", "daily.json" });
+            defer std.testing.allocator.free(saved_path);
+
+            // First save of "daily" writes right away with no confirmation prompt.
+            try std.testing.expect(try app.performAction(.{ .surface = surface_a1.core() }, .prompt_save_layout, {}));
+            _ = try host_a.setOverlayEditText("daily");
+            try std.testing.expect(try host_a.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
+            try std.testing.expectEqualStrings("Layout saved.", host_a.banner_text orelse "");
+
+            // Saving "daily" again from Window B asks once through the confirm overlay
+            // instead of overwriting the file immediately.
+            app.activateSurface(&surface_b1);
+            try std.testing.expect(try app.performAction(.{ .surface = surface_b1.core() }, .prompt_save_layout, {}));
+            _ = try host_b.setOverlayEditText("daily");
+            try std.testing.expect(try host_b.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
+            try std.testing.expectEqualStrings("Replace saved layout?", host_b.confirm_payload.?.title);
+            try std.testing.expectEqualStrings("Replace", host_b.confirm_payload.?.accept_label);
+
+            {
+                var before_cancel = win32_session_persistence.loadLayoutAlloc(
+                    std.testing.allocator,
+                    saved_path,
+                    win32_session_persistence.default_max_state_bytes,
+                );
+                defer before_cancel.deinit();
+                try std.testing.expectEqual(@as(usize, 1), before_cancel.loaded.value.windows[0].tabs.len);
+            }
+
+            // Cancelling the confirm overlay leaves the existing file untouched.
+            host_b.invokeConfirmCancel();
+            try std.testing.expectEqual(HostOverlayMode.none, host_b.overlay_mode);
+            {
+                var after_cancel = win32_session_persistence.loadLayoutAlloc(
+                    std.testing.allocator,
+                    saved_path,
+                    win32_session_persistence.default_max_state_bytes,
+                );
+                defer after_cancel.deinit();
+                try std.testing.expectEqual(@as(usize, 1), after_cancel.loaded.value.windows[0].tabs.len);
+                try std.testing.expectEqualStrings("First", after_cancel.loaded.value.windows[0].tabs[0].layout.nodes[0].pane.tab_title_override.?);
+            }
+
+            // Accepting the confirm overlay replaces the file with Window B's 2-tab layout,
+            // even if focus moved back to Window A while the confirm prompt was open.
+            surface_a1.window_focused = false;
+            surface_b1.window_focused = true;
+            core_app.focused_surface = surface_b1.core();
+            defer core_app.focused_surface = null;
+            try std.testing.expect(try app.performAction(.{ .surface = surface_b1.core() }, .prompt_save_layout, {}));
+            _ = try host_b.setOverlayEditText("daily");
+            try std.testing.expect(try host_b.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
+            surface_b1.window_focused = false;
+            surface_a1.window_focused = true;
+            core_app.focused_surface = surface_a1.core();
+            app.activateSurface(&surface_a1);
+            host_b.invokeConfirmAccept();
+            try std.testing.expectEqual(HostOverlayMode.none, host_b.overlay_mode);
+            try std.testing.expectEqualStrings("Layout saved.", host_b.banner_text orelse "");
+
+            {
+                var after_accept = win32_session_persistence.loadLayoutAlloc(
+                    std.testing.allocator,
+                    saved_path,
+                    win32_session_persistence.default_max_state_bytes,
+                );
+                defer after_accept.deinit();
+                const replaced = after_accept.loaded.value.windows[0];
+                try std.testing.expectEqual(@as(usize, 2), replaced.tabs.len);
+                try std.testing.expectEqualStrings("Second-1", replaced.tabs[0].layout.nodes[0].pane.tab_title_override.?);
+                try std.testing.expectEqualStrings("Second-2", replaced.tabs[1].layout.nodes[0].pane.tab_title_override.?);
+            }
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout button-focused Escape dismisses prompt and restores pane space" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            try host.layout();
+            const closed_rect = pane.placement.rect;
+            const closed_height = closed_rect.bottom - closed_rect.top;
+
+            for ([_]bool{ true, false }) |use_accept| {
+                try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+                try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+                try std.testing.expect(pane.placement.rect.top > closed_rect.top);
+                try std.testing.expect((pane.placement.rect.bottom - pane.placement.rect.top) < closed_height);
+
+                const button = if (use_accept) host.overlay_accept_hwnd.? else host.overlay_cancel_hwnd.?;
+                _ = sys.SendMessageW(button, c.WM_KEYDOWN, c.VK_ESCAPE, 0);
+                try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+                try std.testing.expectEqual(closed_rect.top, pane.placement.rect.top);
+                try std.testing.expectEqual(closed_height, pane.placement.rect.bottom - pane.placement.rect.top);
+            }
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout refuses in quick terminal before opening prompt" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host: Host = undefined;
+            var surface: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{.{ .storage = &host, .id = 1, .register = true }},
+                .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+                .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+            });
+            defer session.deinit();
+            host.quick_terminal = true;
+
+            const controls = try TestOverlayControls.init(&host);
+            defer controls.deinit(&host);
+
+            try std.testing.expect(try app.performAction(.{ .surface = surface.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expectEqual(@as(?u32, null), host.save_layout_source_host_id);
+            try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+            try std.testing.expectEqualStrings("Named layouts save regular windows only.", host.banner_text orelse "");
         }
     }.body);
 }

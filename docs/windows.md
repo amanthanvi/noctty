@@ -266,7 +266,8 @@ above:
   [named layout](#named-layouts) in a new window. A layout records the profile
   each pane was opened with, not the command running in it (typing `wsl` in a
   PowerShell tab saves PowerShell). Open the tab from the profile (palette `~`
-  or the [▾] menu), then `save_layout:<name>` from a window with that one tab;
+  or the [▾] menu), then run **Save Current Window as Layout…** from the
+  command palette (or `save_layout:<name>`) from a window with that one tab;
   the layout then opens it on one key press, with no UAC prompt, in the noctty
   that runs the binding (so at that noctty's own level). This works for
   profiles that restore, such as a shell or a WSL distribution. A layout never
@@ -2267,11 +2268,15 @@ starts one shell per pane, using the working directories and profiles the
 file names. Anyone who can write to that directory can influence what your
 next layout launch runs, exactly as they could by editing your config.
 
-Bind `save_layout:<name>` to save or atomically replace a layout, and
-`launch_layout:<name>` to open it in a new window. Saved layouts also appear
-in the command palette as `Launch layout: <name>`. From the command line,
-`noctty +new-window --launch-layout=<name>` forwards the request to a
-running instance or launches cold when none is running.
+Run **Save Current Window as Layout…** from the command palette (or bind
+`prompt_save_layout`) to prompt for a name and save the window the prompt was
+opened from; if a layout with that name already exists, noctty asks once before
+replacing it. You can also bind `save_layout:<name>` to save or atomically
+replace a layout directly, and `launch_layout:<name>` to open it in a new
+window. Saved layouts appear in the command palette as `Launch layout: <name>`
+(filter with `^`). From the command line,
+`noctty +new-window --launch-layout=<name>` forwards the request to a running
+instance or launches cold when none is running.
 
 The warm (running-instance) half of that command is not a forwarded
 configuration argument. It is a dedicated IPC request whose whole payload

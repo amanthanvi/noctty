@@ -197,6 +197,21 @@ test "the Win32 palette lists Open Config once, the Settings row, not Open Confi
     try std.testing.expectEqual(@as(usize, 1), open_config_rows);
 }
 
+test "prompt_save_layout is listed and rankable in the Win32 command palette" {
+    const snap = Snapshot.fromDefaults();
+    var item_storage: [command.defaults.len]catalog.Item = undefined;
+    var payload_storage: [command.defaults.len]catalog.Payload = undefined;
+    var universal_catalog = try catalog.Catalog.init(&item_storage, &payload_storage);
+    try universal_catalog.appendActionSnapshot(snap);
+
+    var ranked_storage: [16]catalog.Ranked = undefined;
+    const ranked = universal_catalog.rank("save current window as layout", .{}, &ranked_storage);
+    try std.testing.expect(ranked.len > 0);
+    const descriptor = universal_catalog.descriptorFor(ranked[0]).?;
+    try std.testing.expectEqualStrings("Save Current Window as Layout…", descriptor.item.title);
+    try std.testing.expectEqualStrings("prompt_save_layout", descriptor.payload.action.action);
+}
+
 test {
     _ = catalog;
 }

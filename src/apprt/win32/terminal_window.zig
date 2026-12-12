@@ -2750,6 +2750,11 @@ pub const Surface = struct {
         try host.showOverlay(mode, initial);
     }
 
+    pub fn promptSaveLayout(self: *Surface) !void {
+        const host = self.host orelse return;
+        try host.promptSaveLayout();
+    }
+
     pub fn toggleCommandPalette(self: *Surface) !bool {
         const host = self.host orelse return false;
         if (host.overlay_mode == .command_palette) {

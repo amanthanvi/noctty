@@ -170,6 +170,21 @@ pub const Words = struct {
         };
     }
 
+    /// The prompt raised before replacing an existing saved layout from the
+    /// interactive Save Layout prompt. `name` has already passed
+    /// `win32_layouts.validateName` (at most 64 ASCII bytes).
+    pub fn replaceLayout(self: *Words, name: []const u8) Prompt {
+        return .{
+            .title = "Replace saved layout?",
+            .body = std.fmt.bufPrint(
+                &self.body_buf,
+                "A saved layout named \u{201C}{s}\u{201D} already exists. Replacing it overwrites the saved tabs and splits.",
+                .{name},
+            ) catch "A saved layout with this name already exists. Replacing it overwrites the saved tabs and splits.",
+            .accept_label = "Replace",
+        };
+    }
+
     /// Names a tab behind the front one in `prompt`. The title needs no
     /// memory, so it names the tab even when `body` could not be made, and
     /// the prompt then keeps its plain body.

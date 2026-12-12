@@ -55,6 +55,17 @@ pub fn validateName(name: []const u8) NameError!void {
     if (isReservedDeviceName(device_stem)) return error.ReservedDeviceName;
 }
 
+/// Explain why `validateName` rejected a layout name.
+pub fn describeNameError(err: NameError) []const u8 {
+    return switch (err) {
+        error.EmptyName => "Enter a layout name.",
+        error.NameTooLong => "Layout name is too long (maximum 64 bytes).",
+        error.LeadingOrTrailingSpaceOrDot => "Layout name cannot start or end with a space or period.",
+        error.InvalidCharacter => "Layout name can use only ASCII letters, digits, spaces, '.', '_', and '-'.",
+        error.ReservedDeviceName => "Layout name cannot use a reserved Windows device name.",
+    };
+}
+
 fn isReservedDeviceName(name: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(name, "CON") or
         std.ascii.eqlIgnoreCase(name, "PRN") or
