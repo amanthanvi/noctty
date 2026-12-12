@@ -14,8 +14,6 @@ const child_window = @import("child_window.zig");
 const chromeSyncOrLog = runtime.chromeSyncOrLog;
 const confirm_text = @import("confirm_text.zig");
 const confirmPromptUiaName = runtime.confirmPromptUiaName;
-const destroySubclassedWindow = runtime.destroySubclassedWindow;
-const detachChromeControlProvider = runtime.detachChromeControlProvider;
 const editSnapshot = child_window.editSnapshot;
 const hostButtonProc = runtime.hostButtonProc;
 const host_overlay_height = runtime.host_overlay_height;
@@ -86,6 +84,9 @@ pub const ConfirmPayload = struct {
     /// delivers the Surface's pending clipboard op, never these bytes.
     preview: ?confirm_text.Preview = null,
     program_request: bool = false,
+    /// A banner raised behind it is kept, not shown in its line
+    /// (`confirm_text.Prompt.keeps_body`; every program prompt).
+    keeps_body: bool = false,
     /// `GetTickCount64` before which Allow does nothing; 0 for prompts
     /// the user's own action raised.
     armed_at_ms: u64 = 0,
@@ -153,6 +154,7 @@ fn overlayEditNameThunk(ctx: *anyopaque, buf: []u8) []const u8 {
         .search => "Search query",
         .surface_title => "Surface title",
         .tab_title => "Tab title",
+        .save_layout => "Layout name",
         .tab_overview => "Tab overview filter",
         .none, .confirm => "Overlay input",
     };
@@ -231,13 +233,13 @@ test "win32 a prompt that replaces another dismisses it" {
     });
     defer session.deinit();
 
-    try surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try std.testing.expect(surface_a.pending_clipboard_op != null);
 
     // The user's own paste in the other tab replaces it: the read's payload
     // is released, not parked until that tab's next request. The user's
     // prompt keeps its wording, opens armed and keeps its payload.
-    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "a\nb");
+    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "a\nb", null);
     try std.testing.expect(surface_a.pending_clipboard_op == null);
     const payload = host.confirm_payload.?;
     try std.testing.expectEqualStrings("Allow clipboard paste?", payload.title);
@@ -246,7 +248,7 @@ test "win32 a prompt that replaces another dismisses it" {
     try std.testing.expectEqualStrings("a\nb", surface_b.pending_clipboard_op.?.paste.data);
 
     // A tab replacing its own prompt keeps the new request.
-    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "c\nd");
+    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "c\nd", null);
     try std.testing.expectEqualStrings("c\nd", surface_b.pending_clipboard_op.?.paste.data);
 
     host.invokeConfirmCancel();
@@ -254,12 +256,12 @@ test "win32 a prompt that replaces another dismisses it" {
 
     // Anything else that closes a confirm dismisses it too: the
     // palette, search and rename hide the open overlay first.
-    try surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     host.hideOverlay();
     try std.testing.expect(surface_a.pending_clipboard_op == null);
 
     // A user prompt has no arming to hold.
-    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "e\nf");
+    try surface_b.requestPasteConfirm(.{ .paste = .standard }, "e\nf", null);
     host.holdProgramConfirm();
     try std.testing.expectEqual(@as(u64, 0), host.confirm_payload.?.armed_at_ms);
     host.invokeConfirmCancel();
@@ -267,13 +269,13 @@ test "win32 a prompt that replaces another dismisses it" {
 
     // A program does not close what the user is typing in either.
     try host.showOverlay(.surface_title, null);
-    try std.testing.expectError(error.OverlayOpen, surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret"));
+    try std.testing.expectError(error.OverlayOpen, surface_a.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null));
     try std.testing.expectEqual(HostOverlayMode.surface_title, host.overlay_mode);
     host.hideOverlay();
 
     // Closing the requester's tab into undo history takes its prompt with
     // it: Allow would answer a terminal that is now only history.
-    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     var entry = host.detachTabForUndo(1).?;
     defer entry.dispose(&host, .host_destroy) catch {}; // Best-effort test teardown.
     try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
@@ -350,6 +352,14 @@ pub const HostControls = struct {
     pub fn ensureOverlayControls(self: *Host) !void {
         const hwnd = self.hwnd orelse return;
         if (self.overlay_edit_hwnd != null) return;
+        // Any `CreateWindowExW` below can fail. The guard above keys off
+        // `overlay_edit_hwnd`, so a control kept from a partial run would
+        // make every retry skip creation and leave the prompt without its
+        // later controls (an edit with no accept button: `showOverlay`
+        // returned without opening, and no later open could repair it).
+        // Unwind every control made so far, with its provider and saved
+        // wndproc, so the next open builds the whole set again.
+        errdefer self.destroyOverlayControls();
 
         self.overlay_label_hwnd = sys.CreateWindowExW(
             0,
@@ -371,16 +381,6 @@ pub const HostControls = struct {
             &self.overlay_title_uia_provider,
             &confirmTitleUiaName,
         );
-        // A later `CreateWindowExW` in this function can still fail. The
-        // guard at the top keys off `overlay_edit_hwnd`, so a retry after
-        // a partial run would skip straight past this control and
-        // overwrite its provider and saved wndproc without detaching
-        // them -- leaving a live HWND whose `GWLP_USERDATA` points at a
-        // Host that nothing will ever clean up through. Unwind instead.
-        errdefer {
-            detachChromeControlProvider(self.app, &self.overlay_title_uia_provider);
-            destroySubclassedWindow(&self.overlay_label_hwnd, &self.overlay_label_prev_proc);
-        }
 
         self.overlay_edit_hwnd = sys.CreateWindowExW(
             0,
@@ -450,10 +450,6 @@ pub const HostControls = struct {
             &self.overlay_body_uia_provider,
             &confirmBodyUiaName,
         );
-        errdefer {
-            detachChromeControlProvider(self.app, &self.overlay_body_uia_provider);
-            destroySubclassedWindow(&self.overlay_hint_hwnd, &self.overlay_hint_prev_proc);
-        }
 
         // Confirm preview. Read-only so it cannot be edited, multiline
         // with a vertical scrollbar so a long payload can be inspected,
@@ -749,6 +745,7 @@ pub const HostControls = struct {
         const initial_text = initial orelse "";
         _ = try self.setOverlayEditText(initial_text);
         self.overlay_text_surface = if (shape.follows_active_surface) self.activeSurface() else null;
+        self.save_layout_source_host_id = if (mode == .save_layout) self.id else null;
 
         // Keep the syncs: their return values still drive `refreshChrome`,
         // and the control text they write is what the confirm prompt's
@@ -817,6 +814,7 @@ pub const HostControls = struct {
         self.revertPaletteThemePreview();
         self.overlay_mode = .none;
         self.overlay_text_surface = null;
+        self.save_layout_source_host_id = null;
         self.clearOverlayCompletion();
         // A message raised while the overlay was open showed in its line and
         // goes with it, except one kept from a program's prompt
@@ -924,6 +922,7 @@ pub const HostControls = struct {
             .cancel_label = cancel_owned,
             .preview = preview,
             .program_request = prompt.program_request,
+            .keeps_body = prompt.program_request or prompt.keeps_body,
             .armed_at_ms = if (prompt.program_request) sys.GetTickCount64() + program_confirm_arming_ms else 0,
             .on_accept = on_accept,
             .on_cancel = on_cancel,
@@ -1009,6 +1008,13 @@ pub const HostControls = struct {
         return payload.program_request;
     }
 
+    /// An open prompt keeps its body line from a banner
+    /// (`ConfirmPayload.keeps_body`): a program's, or a user's paste.
+    pub fn confirmKeepsBody(self: *const Host) bool {
+        const payload = self.confirm_payload orelse return false;
+        return payload.keeps_body;
+    }
+
     /// If an active confirm overlay was opened with `ud` as its
     /// userdata, hide + deinit it WITHOUT dispatching the cancel
     /// callback. Called from `Surface.destroy` so a close-while-
@@ -1037,6 +1043,7 @@ pub const HostControls = struct {
         return .{
             .mode = self.overlay_mode,
             .typed = std.mem.trim(u8, query, " \t\r\n"),
+            .raw_typed = query,
             .banner_kind = self.banner_kind,
             .banner = self.overlayBannerText(),
             .tab = if (surface) |value| self.app.hostTabStatus(value) else .{},
@@ -1062,7 +1069,7 @@ pub const HostControls = struct {
                 .accept = payload.accept_label,
                 .cancel = payload.cancel_label,
                 .caption = if (payload.preview) |preview| preview.caption else "",
-                .program_request = payload.program_request,
+                .keeps_body = payload.keeps_body,
             } else null,
         };
     }

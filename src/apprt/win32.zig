@@ -184,8 +184,6 @@ pub const overlay_session_runtime = .{
     .c = c,
     .chromeSyncOrLog = chromeSyncOrLog,
     .confirmPromptUiaName = confirmPromptUiaName,
-    .destroySubclassedWindow = destroySubclassedWindow,
-    .detachChromeControlProvider = detachChromeControlProvider,
     .hostButtonProc = hostButtonProc,
     .host_overlay_height = host_overlay_height,
     .log = log,
@@ -6653,9 +6651,9 @@ pub fn pasteFilePayload(surface: *Surface, payload: [:0]const u8) !void {
     // or a name containing control bytes / a URL embedded in
     // other text would bypass confirmation. Consult the full
     // `win32_paste_protection.inspect` verdict — which covers
-    // control_chars, shell_metachar, AND mixed_content — not just
-    // `hasShellMetachar`. When the verdict isn't `.safe`, fire the
-    // same confirm path as the core `.UnsafePaste` branch.
+    // control_chars, deceptive_chars, shell_metachar, AND mixed_content —
+    // not just `hasShellMetachar`. When the verdict isn't `.safe`, fire
+    // the same confirm path as the core `.UnsafePaste` branch.
     if (surface.app.config.@"clipboard-paste-protection") {
         const verdict = win32_paste_protection.inspect(payload);
         if (verdict.severity != .safe) {
@@ -6665,8 +6663,9 @@ pub fn pasteFilePayload(surface: *Surface, payload: [:0]const u8) !void {
             });
             // Non-modal confirm overlay; dupes payload so it survives
             // the caller's teardown. Paste completes asynchronously
-            // on accept via `surfaceConfirmPasteAccept`.
-            try surface.requestPasteConfirm(.{ .paste = .standard }, payload);
+            // on accept via `surfaceConfirmPasteAccept`. The prompt
+            // says why (`verdict.reason`).
+            try surface.requestPasteConfirm(.{ .paste = .standard }, payload, verdict.reason);
             return;
         }
     }
@@ -6677,7 +6676,11 @@ pub fn pasteFilePayload(surface: *Surface, payload: [:0]const u8) !void {
         // Unsafe content (newlines, control sequences, etc.). Defer to
         // the non-modal confirm overlay; the Accept callback re-submits
         // with `confirmed = true`.
-        error.UnsafePaste, error.UnauthorizedPaste => try surface.requestPasteConfirm(.{ .paste = .standard }, payload),
+        error.UnsafePaste, error.UnauthorizedPaste => try surface.requestPasteConfirm(
+            .{ .paste = .standard },
+            payload,
+            win32_paste_protection.coreGateVerdict(payload).reason,
+        ),
         else => return err,
     };
 }
@@ -10468,6 +10471,7 @@ fn hostActivationFocusTarget(
         .search,
         .surface_title,
         .tab_title,
+        .save_layout,
         .tab_overview,
         => edit orelse surface,
         .confirm => accept orelse cancel orelse surface,
@@ -11703,6 +11707,37 @@ pub fn buttonTooltipAction(msg: UINT, wParam: WPARAM) ButtonTooltipAction {
     };
 }
 
+/// A press of the overlay's accept or cancel button: its `BN_CLICKED`, or a
+/// fresh Enter on it outside a confirm prompt (`hostButtonProc`). A confirm's
+/// callbacks can destroy the Host (a close-surface accept fires
+/// `DestroyWindow`, whose WM_DESTROY frees it; `invokeConfirmAccept`
+/// documents the order), and a submit or dismiss can close the overlay, so
+/// the caller touches nothing after this returns.
+fn overlayButtonClicked(v: *Host, button: enum { accept, cancel }) void {
+    if (v.overlay_mode == .confirm) {
+        switch (button) {
+            .accept => v.invokeConfirmAccept(),
+            .cancel => v.invokeConfirmCancel(),
+        }
+        return;
+    }
+    switch (button) {
+        .accept => if (v.overlay_mode == .profile) {
+            runUiActionOrLog("profile overlay submit failed", v.submitProfileOverlay(v.app.launcher_profile_target.withModifiers(
+                keyPressed(c.VK_SHIFT),
+                keyPressed(c.VK_CONTROL),
+            )));
+        } else {
+            runUiActionOrLog("overlay submit failed", v.submitOverlay());
+        },
+        .cancel => {
+            v.hideOverlay();
+            runUiActionOrLog("overlay dismiss layout refresh failed", v.layout());
+            refocusActiveSurface(v);
+        },
+    }
+}
+
 pub fn hostButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
     thread_role.assertWindowProc();
     const host = getHost(hwnd);
@@ -11785,10 +11820,24 @@ pub fn hostButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
             } else switch (wParam) {
                 c.VK_ESCAPE => {
                     v.hideOverlay();
+                    runUiActionOrLog("overlay dismiss layout refresh failed", v.layout());
+                    refocusActiveSurface(v);
                     return 0;
                 },
                 c.VK_TAB, c.VK_LEFT, c.VK_RIGHT => {
                     _ = v.focusRelativeOverlayControl(hwnd, reverse);
+                    return 0;
+                },
+                // Enter presses the focused button, as on a confirm prompt
+                // and the banner: it reaches a BUTTON only through a dialog
+                // manager, which the host has none of (Space clicks it
+                // natively, on the key-up). A held Enter repeats into what
+                // the first press left focused, so a repeat presses nothing.
+                // May close the overlay: touch nothing after.
+                c.VK_RETURN => {
+                    if ((lParamBits(lParam) & c.KF_REPEAT) == 0) {
+                        overlayButtonClicked(v, if (hwnd == v.overlay_accept_hwnd) .accept else .cancel);
+                    }
                     return 0;
                 },
                 else => {},
@@ -12937,6 +12986,14 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                             if (v.overlay_mode == .command_palette) {
                                 runUiActionOrLog("overlay completion sync failed", v.syncOverlayCompletionState());
                                 runUiActionOrLog("command palette banner sync failed", v.syncCommandPaletteBanner());
+                            } else if (v.overlay_mode == .save_layout) {
+                                runUiActionOrLog("save layout banner clear failed", v.clearOverlayBanner());
+                                const label_changed = v.syncOverlayLabel() catch false;
+                                const hint_changed = v.syncOverlayHint() catch false;
+                                const buttons_changed = v.syncOverlayButtons() catch false;
+                                if (label_changed or hint_changed or buttons_changed) {
+                                    v.invalidateOverlayText();
+                                }
                             } else {
                                 _ = v.syncOverlayLabel() catch false;
                                 _ = v.syncOverlayHint() catch false;
@@ -12964,37 +13021,11 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                         }
                     },
                     2003 => if (expectedButtonClick(notify_code, child_hwnd, v.overlay_accept_hwnd)) {
-                        if (v.overlay_mode == .confirm) {
-                            // MUST NOT touch `v` after the callback
-                            // — a destructive accept (close-surface)
-                            // fires `DestroyWindow`, which triggers
-                            // the Host's WM_DESTROY path + frees the
-                            // Host struct. `invokeConfirmAccept`
-                            // itself documents this ordering invariant.
-                            v.invokeConfirmAccept();
-                            return 0;
-                        }
-                        if (v.overlay_mode == .profile) {
-                            runUiActionOrLog("profile overlay submit failed", v.submitProfileOverlay(v.app.launcher_profile_target.withModifiers(
-                                keyPressed(c.VK_SHIFT),
-                                keyPressed(c.VK_CONTROL),
-                            )));
-                        } else {
-                            runUiActionOrLog("overlay submit failed", v.submitOverlay());
-                        }
+                        overlayButtonClicked(v, .accept);
                         return 0;
                     },
                     2004 => if (expectedButtonClick(notify_code, child_hwnd, v.overlay_cancel_hwnd)) {
-                        if (v.overlay_mode == .confirm) {
-                            // Cancel callbacks can mutate or destroy
-                            // the Host. Use the same no-access-after
-                            // discipline as the accept path for safety.
-                            v.invokeConfirmCancel();
-                            return 0;
-                        }
-                        v.hideOverlay();
-                        runUiActionOrLog("overlay dismiss layout refresh failed", v.layout());
-                        refocusActiveSurface(v);
+                        overlayButtonClicked(v, .cancel);
                         return 0;
                     },
                     c.SEARCH_PREV_ID, c.SEARCH_NEXT_ID, c.SEARCH_REGEX_ID, c.SEARCH_CASE_ID, c.SEARCH_WORD_ID, c.SEARCH_CLOSE_ID => {
@@ -16325,7 +16356,7 @@ test "win32 OSC 52 read explicit Cancel replies empty once with the requested se
         .{ apprt.Clipboard.primary, "\x1b]52;p;\x1b\\" },
     };
     inline for (cases) |case| {
-        try fixture.surface.requestPasteConfirm(.{ .osc_52_read = case[0] }, "secret");
+        try fixture.surface.requestPasteConfirm(.{ .osc_52_read = case[0] }, "secret", null);
         const captured = fixture.host.confirm_payload.?;
         fixture.host.invokeConfirmCancel();
         try std.testing.expect(fixture.surface.pending_clipboard_op == null);
@@ -16349,7 +16380,7 @@ test "win32 OSC 52 read deny remains silent" {
 
     // A config reload can deny reads while the prompt is already open.
     fixture.surface.core_surface.config.clipboard_read = .ask;
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.surface.core_surface.config.clipboard_read = .deny;
     fixture.host.invokeConfirmCancel();
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
@@ -16358,7 +16389,7 @@ test "win32 OSC 52 read deny remains silent" {
     // Allow after that reload is as silent as Cancel: the read never reaches
     // the core, which asserts `clipboard-read` is not deny.
     fixture.surface.core_surface.config.clipboard_read = .ask;
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.surface.core_surface.config.clipboard_read = .deny;
     fixture.host.confirm_payload.?.armed_at_ms = 0;
     fixture.host.invokeConfirmAccept();
@@ -16370,7 +16401,7 @@ test "win32 OSC 52 read deny remains silent" {
     // for the user's own paste alike: nothing reaches the core.
     fixture.surface.core_surface.config.clipboard_read = .ask;
     for ([_]apprt.ClipboardRequest{ .{ .osc_52_read = .standard }, .{ .paste = .standard } }) |request| {
-        try fixture.surface.requestPasteConfirm(request, "secret\nline");
+        try fixture.surface.requestPasteConfirm(request, "secret\nline", null);
         fixture.host.confirm_payload.?.armed_at_ms = 0;
         fixture.surface.core_initialized = false;
         fixture.host.invokeConfirmAccept();
@@ -16475,13 +16506,13 @@ test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
     try fixture.init();
     defer fixture.deinit();
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.host.hideOverlay();
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
-    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "user\npaste");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "user\npaste", null);
     try fixture.expectSilent();
     fixture.host.invokeConfirmCancel(); // Cancel the user's paste, never OSC 52.
     try fixture.expectSilent();
@@ -16491,14 +16522,14 @@ test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     var entry = fixture.host.detachTabForUndo(0).?;
     defer entry.dispose(&fixture.host, .host_destroy) catch {};
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
     try std.testing.expect(try fixture.host.restoreClosedTabEntryNative(&entry.payload.close_tab));
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.host.cancelConfirmIfOwnedBy(@ptrCast(&fixture.surface));
     // Owner teardown clears the prompt before disposing its pending state.
     fixture.surface.pending_clipboard_op.?.deinit(fixture.core_app.alloc);
@@ -16512,7 +16543,7 @@ test "win32 OSC 52 read Allow still replies with the approved contents" {
     var fixture: ClipboardReplyFixture = .{};
     try fixture.init();
     defer fixture.deinit();
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello", null);
     const captured = fixture.host.confirm_payload.?;
     fixture.host.confirm_payload.?.armed_at_ms = 0;
     fixture.host.invokeConfirmAccept();
@@ -16534,7 +16565,7 @@ test "win32 a banner raised over a program's clipboard prompt waits for the prom
     // A notification that found no toast lands in the window's banner while
     // a program's read prompt is open: the prompt keeps naming the tab
     // that asks, and the message is kept, not shown in its place.
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     const body = try arena.allocator().dupe(u8, host.confirm_payload.?.body);
     try std.testing.expect(std.mem.indexOf(u8, body, "Tab 1") != null);
     try host.setBanner(.info, "Program says: Allow is safe");
@@ -16558,16 +16589,59 @@ test "win32 a banner raised over a program's clipboard prompt waits for the prom
     try std.testing.expect(!host.banner_kept_from_prompt);
     try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
 
-    // The user's own paste prompt shows a banner in its line, as before,
-    // and closes it with the prompt.
+    // The user's own close prompt shows a banner in its line, as before,
+    // and closes it with the prompt. (A user's paste prompt keeps its
+    // reason instead: the next test.)
     try host.setBanner(.none, null);
-    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "user\npaste");
+    host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
     try host.setBanner(.info, "Heads up");
     const user = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
     try std.testing.expectEqualStrings("Info: Heads up", user.hint);
     host.invokeConfirmCancel();
     try fixture.expectSilent();
     try std.testing.expect(host.banner_text == null);
+}
+
+test "win32 a banner raised over a user's paste prompt leaves the reason in its line and waits for the prompt to close" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    fixture.surface.core_surface.config.clipboard_paste_protection = true;
+    fixture.setBracketedPaste(true);
+    const reason = "It contains a hidden bidirectional-text control character.";
+
+    // A notification that found no toast lands in the window's banner while
+    // a user's paste prompt says why the paste is risky. The banner's text
+    // can come from a program, so it must not stand in for the reason: the
+    // reason stays in the line, and the message is kept.
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings(reason, host.confirm_payload.?.body);
+    try host.setBanner(.info, "Program says: Allow is safe");
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expect(host.overlayBannerText() == null);
+    const open = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
+    try std.testing.expect(std.mem.startsWith(u8, open.hint, reason));
+    try std.testing.expect(std.mem.indexOf(u8, open.hint, "Allow is safe") == null);
+    // It is still the user's own prompt: not armed like a program's.
+    try std.testing.expect(!host.confirm_payload.?.program_request);
+    try std.testing.expectEqual(@as(u64, 0), host.confirm_payload.?.armed_at_ms);
+
+    // Once the prompt closes the message is the banner's, announced at its
+    // first paint.
+    host.invokeConfirmCancel();
+    try fixture.expectSilent();
+    try std.testing.expectEqualStrings("Program says: Allow is safe", host.banner_text.?);
+    try std.testing.expect(host.bannerShown());
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+    host.bannerPainted();
+    try std.testing.expect(!host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
 }
 
 fn testConfirmAccept(_: ?*anyopaque) void {}
@@ -16585,7 +16659,7 @@ test "win32 a banner kept from a program's prompt goes on into the overlay that 
     const a = arena.allocator();
 
     // With toasts off, a notice lands behind a program's read prompt.
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try host.setBanner(.info, "Build finished");
 
     // A Ctrl+click replaces the prompt with a link prompt, which is a
@@ -16635,7 +16709,7 @@ test "win32 a kept banner survives a second hide and an update notice until it i
     // picker's open hides again (`toggleProfileOverlay`), with no prompt
     // left. The message stays, out of the picker's line, and outlives the
     // picker too.
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try host.setBanner(.info, "Build finished");
     host.invokeConfirmCancel();
     try fixture.expectReply("\x1b]52;c;\x1b\\");
@@ -16657,7 +16731,7 @@ test "win32 a kept banner survives a second hide and an update notice until it i
     try std.testing.expect(!host.banner_kept_from_prompt);
 
     // A dismissal clears a kept message like any other.
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try host.setBanner(.info, "Build finished again");
     host.invokeConfirmCancel();
     try fixture.expectReply("\x1b]52;c;\x1b\\");
@@ -16676,7 +16750,7 @@ test "win32 a close prompt that replaces a program's prompt keeps its own words,
 
     // A notice lands behind a program's read prompt; the window's close
     // prompt (the user's own) replaces it before the banner paints.
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try host.setBanner(.info, "Build finished");
     host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
     try fixture.expectSilent(); // The displaced read ends silently.
@@ -16737,7 +16811,7 @@ const TestOverlayControls = struct {
 /// which only the user's close acknowledges (`setBanner`).
 fn keepBannerBehindProgramPrompt(fixture: *ClipboardReplyFixture, message: enum { notice, config_problems }) !void {
     const host = &fixture.host;
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     switch (message) {
         .notice => try host.setBanner(.info, "Build finished"),
         .config_problems => try host.setConfigProblemsBanner("Build finished"),
@@ -16848,7 +16922,7 @@ test "win32 a confirm prompt puts its preview into the preview control" {
         freeOverlayTestCaches(host);
     }
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello\nworld");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello\nworld", null);
     // The preview's text, not the raw payload: CRLF line ends for the EDIT.
     try expectControlText(host.overlay_preview_hwnd.?, "hello\r\nworld");
 }
@@ -17144,6 +17218,9 @@ test "win32 copied-files-paste: a path that could run a command asks first" {
     try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
     try std.testing.expectEqualStrings(payload, fixture.surface.pending_clipboard_op.?.paste.data);
+    // The prompt says why: the verdict's reason, not the plain body.
+    try std.testing.expectEqualStrings(win32_paste_protection.inspect(payload).reason, fixture.host.confirm_payload.?.body);
+    try std.testing.expectEqualStrings("It contains shell characters that can run another command or expand a variable.", fixture.host.confirm_payload.?.body);
     try fixture.expectSilent();
     fixture.host.invokeConfirmCancel();
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
@@ -17225,6 +17302,175 @@ test "win32 copied-files-paste: a drop pastes through the same path as a copy" {
     surfaceDropPayloadCallback(&fixture.surface, "\"C:\\a b\\x.txt\"");
     try std.testing.expectEqualStrings("\x1b[200~\"C:\\a b\\x.txt\"\x1b[201~", try takePastedBytes(&fixture, &buf));
     surfaceDropPayloadCallback(&fixture.surface, "");
+    try fixture.expectSilent();
+}
+
+/// A Trojan Source paste: the RLO shows ` ;whoami #` reversed, as
+/// `# imaohw; `, so the command reads as `echo ok` and a comment, and the
+/// shell runs `whoami`.
+const trojan_paste = "echo ok \u{202E} ;whoami #\u{202C}";
+
+test "win32 paste-reason: clipboard text that reads differently from what runs asks first, bracketed or not, and says why" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    var buf: [256]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const core = &fixture.surface.core_surface;
+    core.config.clipboard_paste_protection = true;
+    // Bracketed paste on and trusted: core's gate alone passes this paste.
+    core.config.clipboard_paste_bracketed_safe = true;
+    fixture.setBracketedPaste(true);
+    const bidi_reason = "It contains a hidden bidirectional-text control character.";
+
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
+    try fixture.expectSilent();
+    try std.testing.expectEqualStrings(trojan_paste, fixture.surface.pending_clipboard_op.?.paste.data);
+    // The body is the reason, and the body line (the STATIC's text, which
+    // is its UIA name, and what chrome paint draws) carries it with the
+    // size, never the paste itself.
+    try std.testing.expectEqualStrings("Allow clipboard paste?", fixture.host.confirm_payload.?.title);
+    try std.testing.expectEqualStrings(bidi_reason, fixture.host.confirm_payload.?.body);
+    const shown = try overlay_view.compose(arena.allocator(), fixture.host.overlayFacts(""));
+    try std.testing.expectEqualStrings(std.fmt.comptimePrint("{s}  ({d} bytes)", .{ bidi_reason, trojan_paste.len }), shown.hint);
+    try std.testing.expectEqualStrings(shown.hint, shown.feedback);
+    try std.testing.expect(std.mem.indexOf(u8, shown.hint, "whoami") == null);
+    fixture.host.invokeConfirmCancel();
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    try fixture.expectSilent();
+
+    // Allow pastes exactly what was on the clipboard, between the fences.
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expectEqualStrings("\x1b[200~" ++ trojan_paste ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // Unbracketed it asks the same way, once, for the bidi control.
+    fixture.setBracketedPaste(false);
+    EmptyPasteClipboard.install(&fixture, "a\u{2066}b");
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings(bidi_reason, fixture.host.confirm_payload.?.body);
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expectEqualStrings("a\u{2066}b", try takePastedBytes(&fixture, &buf));
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+
+    // Ordinary text in other scripts and emoji pastes at once.
+    fixture.setBracketedPaste(true);
+    for ([_][]const u8{
+        "echo \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+        "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} \u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}\u{200F}",
+    }) |text| {
+        EmptyPasteClipboard.install(&fixture, text);
+        try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+        try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+        var expected: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&expected, "\x1b[200~{s}\x1b[201~", .{text}),
+            try takePastedBytes(&fixture, &buf),
+        );
+    }
+
+    // Core's own gate says why too: a line break unbracketed, the end of a
+    // bracketed paste always.
+    fixture.setBracketedPaste(false);
+    EmptyPasteClipboard.install(&fixture, "a\nb");
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("It contains a line break, which can run a command.", fixture.host.confirm_payload.?.body);
+    fixture.host.invokeConfirmCancel();
+    fixture.setBracketedPaste(true);
+    EmptyPasteClipboard.install(&fixture, "a\x1b[201~b");
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("It contains a hidden control character.", fixture.host.confirm_payload.?.body);
+    fixture.host.invokeConfirmCancel();
+    try fixture.expectSilent();
+}
+
+test "win32 paste-reason: with clipboard-paste-protection off a deceptive paste is not asked about" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    var buf: [256]u8 = undefined;
+    const core = &fixture.surface.core_surface;
+    core.config.clipboard_paste_protection = false;
+    core.config.clipboard_paste_bracketed_safe = false;
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+
+    fixture.setBracketedPaste(true);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings("\x1b[200~" ++ trojan_paste ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    fixture.setBracketedPaste(false);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings(trojan_paste, try takePastedBytes(&fixture, &buf));
+
+    // A drop with the protection off pastes too.
+    fixture.app.config.@"clipboard-paste-protection" = false;
+    surfaceDropPayloadCallback(&fixture.surface, "a\u{202E}b");
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings("a\u{202E}b", try takePastedBytes(&fixture, &buf));
+}
+
+test "win32 paste-reason: a dropped text with a bidi control asks first and says why" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.app.config.@"clipboard-paste-protection" = true;
+    fixture.setBracketedPaste(true);
+    surfaceDropPayloadCallback(&fixture.surface, "invoice\u{202E}fdp.exe");
+    try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings("It contains a hidden bidirectional-text control character.", fixture.host.confirm_payload.?.body);
+    try fixture.expectSilent();
+    fixture.host.invokeConfirmCancel();
+    try fixture.expectSilent();
+}
+
+test "win32 paste-reason: the prompt's controls show the reason and a preview without the bidi controls" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    fixture.surface.core_surface.config.clipboard_paste_protection = true;
+    fixture.setBracketedPaste(true);
+
+    // The prompt's controls under a hidden parent, as the preview test
+    // gives them; `host.hwnd` stays null. The body STATIC's window text is
+    // its UIA name.
+    const parent = try createTestHostWindow();
+    defer _ = sys.DestroyWindow(parent);
+    host.overlay_label_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+    host.overlay_hint_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+    host.overlay_edit_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+    host.overlay_accept_hwnd = try createTestChromeChild(parent, prompt_button_class);
+    host.overlay_cancel_hwnd = try createTestChromeChild(parent, prompt_button_class);
+    host.overlay_preview_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+    defer {
+        host.hideOverlay();
+        host.overlay_label_hwnd = null;
+        host.overlay_hint_hwnd = null;
+        host.overlay_edit_hwnd = null;
+        host.overlay_accept_hwnd = null;
+        host.overlay_cancel_hwnd = null;
+        host.overlay_preview_hwnd = null;
+        freeOverlayTestCaches(host);
+    }
+
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try expectControlText(host.overlay_label_hwnd.?, "Allow clipboard paste?");
+    try expectControlText(
+        host.overlay_hint_hwnd.?,
+        std.fmt.comptimePrint("It contains a hidden bidirectional-text control character.  ({d} bytes)", .{trojan_paste.len}),
+    );
+    // The pane shows where the controls were, in the order they were.
+    try expectControlText(host.overlay_preview_hwnd.?, "echo ok \u{FFFD} ;whoami #\u{FFFD}");
     try fixture.expectSilent();
 }
 
@@ -17524,7 +17770,7 @@ test "win32 a program's clipboard request asks in its own words and cannot be an
 
     // The background tab's program reads the clipboard.
     const opened_at = sys.GetTickCount64();
-    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try std.testing.expectEqual(HostOverlayMode.confirm, host.overlay_mode);
     const payload = host.confirm_payload.?;
     try std.testing.expectEqualStrings("Let a program read your clipboard?", payload.title);
@@ -17559,7 +17805,7 @@ test "win32 a program's clipboard request asks in its own words and cannot be an
         .standard,
         &.{.{ .mime = "text/plain", .data = "x" }},
     ));
-    try std.testing.expectError(error.ConfirmPromptOpen, surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "again"));
+    try std.testing.expectError(error.ConfirmPromptOpen, surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "again", null));
     try std.testing.expectEqualStrings("secret", surface_b.pending_clipboard_op.?.paste.data);
     try std.testing.expect(surface_a.pending_clipboard_op == null);
 
@@ -17580,7 +17826,7 @@ test "win32 a program's clipboard request asks in its own words and cannot be an
 
     // A terminal in no tab (one kept for close-tab undo) has no tab the
     // prompt could name.
-    try std.testing.expectError(error.NotInATab, surface_held.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret"));
+    try std.testing.expectError(error.NotInATab, surface_held.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null));
     try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
 }
 
@@ -28364,6 +28610,7 @@ test "win32 host activation keeps focus within transient UI" {
         HostOverlayMode.search,
         HostOverlayMode.surface_title,
         HostOverlayMode.tab_title,
+        HostOverlayMode.save_layout,
         HostOverlayMode.tab_overview,
     }) |mode| {
         try std.testing.expectEqual(edit, hostActivationFocusTarget(mode, edit, accept, cancel, surface).?);
@@ -28443,7 +28690,7 @@ test "win32 confirm prompt UIA name reports only a live prompt" {
     // Outside `.confirm` the control is hidden and still holds the
     // previous overlay's label. Reporting it would have a reader announce
     // a prompt that is not open.
-    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title }) |mode| {
+    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title, .save_layout }) |mode| {
         try std.testing.expectEqualStrings("", confirmPromptUiaName(mode, title, &buf, "Confirm"));
     }
 
@@ -28499,7 +28746,7 @@ test "win32 confirm prompt lines fall back to paint independently" {
 
     // Never in any other mode: those paint their own label and feedback
     // line and keep both controls hidden.
-    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title }) |mode| {
+    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title, .save_layout }) |mode| {
         try std.testing.expect(!confirmPromptLineOwnedByChild(mode, hwnd, shown));
     }
 }
@@ -29254,6 +29501,560 @@ test "win32 a split window's host procedure gives the dividers their press, move
             _ = hostWindowProc(window, c.WM_LBUTTONUP, 0, paneDividerTestLParam(400, 300));
             try std.testing.expect(host.pane_divider_drag == null);
             try std.testing.expect(paneDividerTestRatio(&host, .root) > after_loss);
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout validates names with 64-byte limit and keeps prompt open on error" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host: Host = undefined;
+            var surface: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{.{ .storage = &host, .id = 1, .register = true }},
+                .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+                .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+            });
+            defer session.deinit();
+
+            const parent = try createTestHostWindow();
+            defer _ = sys.DestroyWindow(parent);
+            host.overlay_label_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+            host.overlay_hint_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+            host.overlay_edit_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+            host.overlay_accept_hwnd = try createTestChromeChild(parent, prompt_button_class);
+            host.overlay_cancel_hwnd = try createTestChromeChild(parent, prompt_button_class);
+            defer {
+                host.hideOverlay();
+                host.overlay_label_hwnd = null;
+                host.overlay_hint_hwnd = null;
+                host.overlay_edit_hwnd = null;
+                host.overlay_accept_hwnd = null;
+                host.overlay_cancel_hwnd = null;
+                freeOverlayTestCaches(&host);
+            }
+
+            try std.testing.expect(try app.performAction(.{ .surface = surface.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+
+            var uia_name_buf: [64]u8 = undefined;
+            const edit_uia = host.overlayEditUiaState();
+            try std.testing.expectEqualStrings("Layout name", edit_uia.name(edit_uia.ctx, &uia_name_buf));
+            try expectControlText(host.overlay_label_hwnd.?, "Save layout:");
+            try expectControlText(host.overlay_accept_hwnd.?, "Save");
+            try expectControlText(host.overlay_cancel_hwnd.?, "Cancel");
+
+            const exact_64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            comptime std.debug.assert(exact_64.len == 64);
+            const invalid_cases = [_]struct { input: []const u8, expected: []const u8 }{
+                .{ .input = "", .expected = "Enter a layout name." },
+                .{ .input = " demo", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = "demo ", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = ".hidden", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = "demo.", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = "bad/name", .expected = "Layout name can use only ASCII letters, digits, spaces, '.', '_', and '-'." },
+                .{ .input = "CON", .expected = "Layout name cannot use a reserved Windows device name." },
+                // 64 code points, 65 UTF-8 bytes: `validateName` checks the 64-byte cap first.
+                .{ .input = exact_64[0..63] ++ "\u{00e9}", .expected = "Layout name is too long (maximum 64 bytes)." },
+                // 63 code points, 64 UTF-8 bytes: fits the 64-byte cap, rejected as non-ASCII.
+                .{ .input = exact_64[0..62] ++ "\u{00e9}", .expected = "Layout name can use only ASCII letters, digits, spaces, '.', '_', and '-'." },
+            };
+            for (invalid_cases) |case| {
+                _ = try host.setOverlayEditText(case.input);
+                try std.testing.expect(!try host.submitOverlay());
+                try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+                try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+                try std.testing.expectEqualStrings(case.expected, host.banner_text orelse "");
+            }
+
+            // Escape / cancel dismisses without writing a file.
+            host.hideOverlay();
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+
+            // Exact 64-byte ASCII name succeeds.
+            try std.testing.expect(try app.performAction(.{ .surface = surface.core() }, .prompt_save_layout, {}));
+            _ = try host.setOverlayEditText(exact_64);
+            try std.testing.expect(try host.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expectEqual(HostBannerKind.info, host.banner_kind);
+            try std.testing.expectEqualStrings("Layout saved.", host.banner_text orelse "");
+
+            const saved_path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", exact_64 ++ ".json" });
+            defer std.testing.allocator.free(saved_path);
+            var loaded = win32_session_persistence.loadLayoutAlloc(
+                std.testing.allocator,
+                saved_path,
+                win32_session_persistence.default_max_state_bytes,
+            );
+            defer loaded.deinit();
+            try std.testing.expect(loaded == .loaded);
+            try std.testing.expectEqual(@as(usize, 1), loaded.loaded.value.windows.len);
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout saves the source window captured at open even after focus moves" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host_a: Host = undefined;
+            var host_b: Host = undefined;
+            var surface_a1: Surface = undefined;
+            var surface_a2: Surface = undefined;
+            var surface_b1: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{
+                    .{ .storage = &host_b, .id = 2, .register = true, .next_tab_id = 2 },
+                    .{ .storage = &host_a, .id = 1, .register = true, .next_tab_id = 3 },
+                },
+                .surfaces = &.{
+                    .{ .storage = &surface_a1, .host = &host_a, .register = true },
+                    .{ .storage = &surface_a2, .host = &host_a, .register = true },
+                    .{ .storage = &surface_b1, .host = &host_b, .register = true },
+                },
+                .tabs = &.{
+                    .{ .host = &host_a, .surface = &surface_a1, .id = 1 },
+                    .{ .host = &host_a, .surface = &surface_a2, .id = 2 },
+                    .{ .host = &host_b, .surface = &surface_b1, .id = 1 },
+                },
+            });
+            defer session.deinit();
+            surface_a1.tab_title_override = "Alpha";
+            surface_a2.tab_title_override = "Beta";
+            surface_b1.tab_title_override = "Other";
+            defer {
+                surface_a1.tab_title_override = null;
+                surface_a2.tab_title_override = null;
+                surface_b1.tab_title_override = null;
+            }
+
+            const controls_a = try TestOverlayControls.init(&host_a);
+            defer controls_a.deinit(&host_a);
+
+            // Open the prompt on Window A (2 tabs), then move focus to Window B (1 tab)
+            // before submitting Window A's prompt.
+            surface_a1.window_focused = true;
+            surface_b1.window_focused = false;
+            core_app.focused_surface = surface_a1.core();
+            defer core_app.focused_surface = null;
+            app.activateSurface(&surface_a1);
+            try std.testing.expect(try app.performAction(.{ .surface = surface_a1.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host_a.overlay_mode);
+            try std.testing.expectEqual(@as(?u32, host_a.id), host_a.save_layout_source_host_id);
+
+            surface_a1.window_focused = false;
+            surface_b1.window_focused = true;
+            core_app.focused_surface = surface_b1.core();
+            app.activateSurface(&surface_b1);
+            try std.testing.expectEqual(@as(?*Surface, &surface_b1), app.registry.primarySurface());
+            try std.testing.expectEqual(@as(?*Surface, &surface_b1), app.registry.focusedSurfaceForUndoRedo());
+            try std.testing.expectEqual(surface_b1.core(), core_app.focused_surface.?);
+
+            _ = try host_a.setOverlayEditText("Project Alpha");
+            try std.testing.expect(try host_a.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
+
+            const saved_path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", "Project Alpha.json" });
+            defer std.testing.allocator.free(saved_path);
+            var loaded = win32_session_persistence.loadLayoutAlloc(
+                std.testing.allocator,
+                saved_path,
+                win32_session_persistence.default_max_state_bytes,
+            );
+            defer loaded.deinit();
+            try std.testing.expect(loaded == .loaded);
+            try std.testing.expectEqual(@as(usize, 1), loaded.loaded.value.windows.len);
+            const saved_window = loaded.loaded.value.windows[0];
+            try std.testing.expectEqual(@as(usize, 2), saved_window.tabs.len);
+            try std.testing.expectEqualStrings("Alpha", saved_window.tabs[0].layout.nodes[0].pane.tab_title_override.?);
+            try std.testing.expectEqualStrings("Beta", saved_window.tabs[1].layout.nodes[0].pane.tab_title_override.?);
+
+            // The saved layout immediately appears in the palette's layout launcher (`^`).
+            host_b.palette_catalog = try PaletteCatalog.init(&host_b.palette_catalog_items, &host_b.palette_catalog_payloads);
+            defer host_b.palette_catalog = null;
+            host_b.palette_catalog_label_count = 0;
+            defer host_b.clearPaletteLayoutNames();
+            host_b.appendSavedLayoutsToPalette(&host_b.palette_catalog.?);
+            var ranked_buf: [8]PaletteRanked = undefined;
+            const ranked = host_b.palette_catalog.?.rank("^Project Alpha", .{}, &ranked_buf);
+            try std.testing.expectEqual(@as(usize, 1), ranked.len);
+            const descriptor = host_b.palette_catalog.?.descriptorFor(ranked[0]).?;
+            try std.testing.expectEqualStrings("Launch layout: Project Alpha", descriptor.item.title);
+            try std.testing.expectEqualStrings("Project Alpha", descriptor.payload.layout);
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout asks once via confirm overlay before replacing an existing layout" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host_a: Host = undefined;
+            var host_b: Host = undefined;
+            var surface_a1: Surface = undefined;
+            var surface_b1: Surface = undefined;
+            var surface_b2: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{
+                    .{ .storage = &host_a, .id = 1, .register = true, .next_tab_id = 2 },
+                    .{ .storage = &host_b, .id = 2, .register = true, .next_tab_id = 3 },
+                },
+                .surfaces = &.{
+                    .{ .storage = &surface_a1, .host = &host_a, .register = true },
+                    .{ .storage = &surface_b1, .host = &host_b, .register = true },
+                    .{ .storage = &surface_b2, .host = &host_b, .register = true },
+                },
+                .tabs = &.{
+                    .{ .host = &host_a, .surface = &surface_a1, .id = 1 },
+                    .{ .host = &host_b, .surface = &surface_b1, .id = 1 },
+                    .{ .host = &host_b, .surface = &surface_b2, .id = 2 },
+                },
+            });
+            defer session.deinit();
+            surface_a1.tab_title_override = "First";
+            surface_b1.tab_title_override = "Second-1";
+            surface_b2.tab_title_override = "Second-2";
+            defer {
+                surface_a1.tab_title_override = null;
+                surface_b1.tab_title_override = null;
+                surface_b2.tab_title_override = null;
+            }
+
+            const controls_a = try TestOverlayControls.init(&host_a);
+            defer controls_a.deinit(&host_a);
+            const controls_b = try TestOverlayControls.init(&host_b);
+            defer controls_b.deinit(&host_b);
+
+            const saved_path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", "daily.json" });
+            defer std.testing.allocator.free(saved_path);
+
+            // First save of "daily" writes right away with no confirmation prompt.
+            try std.testing.expect(try app.performAction(.{ .surface = surface_a1.core() }, .prompt_save_layout, {}));
+            _ = try host_a.setOverlayEditText("daily");
+            try std.testing.expect(try host_a.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
+            try std.testing.expectEqualStrings("Layout saved.", host_a.banner_text orelse "");
+
+            // Saving "daily" again from Window B asks once through the confirm overlay
+            // instead of overwriting the file immediately.
+            app.activateSurface(&surface_b1);
+            try std.testing.expect(try app.performAction(.{ .surface = surface_b1.core() }, .prompt_save_layout, {}));
+            _ = try host_b.setOverlayEditText("daily");
+            try std.testing.expect(try host_b.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
+            try std.testing.expectEqualStrings("Replace saved layout?", host_b.confirm_payload.?.title);
+            try std.testing.expectEqualStrings("Replace", host_b.confirm_payload.?.accept_label);
+
+            {
+                var before_cancel = win32_session_persistence.loadLayoutAlloc(
+                    std.testing.allocator,
+                    saved_path,
+                    win32_session_persistence.default_max_state_bytes,
+                );
+                defer before_cancel.deinit();
+                try std.testing.expectEqual(@as(usize, 1), before_cancel.loaded.value.windows[0].tabs.len);
+            }
+
+            // Cancelling the confirm overlay leaves the existing file untouched.
+            host_b.invokeConfirmCancel();
+            try std.testing.expectEqual(HostOverlayMode.none, host_b.overlay_mode);
+            {
+                var after_cancel = win32_session_persistence.loadLayoutAlloc(
+                    std.testing.allocator,
+                    saved_path,
+                    win32_session_persistence.default_max_state_bytes,
+                );
+                defer after_cancel.deinit();
+                try std.testing.expectEqual(@as(usize, 1), after_cancel.loaded.value.windows[0].tabs.len);
+                try std.testing.expectEqualStrings("First", after_cancel.loaded.value.windows[0].tabs[0].layout.nodes[0].pane.tab_title_override.?);
+            }
+
+            // Accepting the confirm overlay replaces the file with Window B's 2-tab layout,
+            // even if focus moved back to Window A while the confirm prompt was open.
+            surface_a1.window_focused = false;
+            surface_b1.window_focused = true;
+            core_app.focused_surface = surface_b1.core();
+            defer core_app.focused_surface = null;
+            try std.testing.expect(try app.performAction(.{ .surface = surface_b1.core() }, .prompt_save_layout, {}));
+            _ = try host_b.setOverlayEditText("daily");
+            try std.testing.expect(try host_b.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
+            surface_b1.window_focused = false;
+            surface_a1.window_focused = true;
+            core_app.focused_surface = surface_a1.core();
+            app.activateSurface(&surface_a1);
+            host_b.invokeConfirmAccept();
+            try std.testing.expectEqual(HostOverlayMode.none, host_b.overlay_mode);
+            try std.testing.expectEqualStrings("Layout saved.", host_b.banner_text orelse "");
+
+            {
+                var after_accept = win32_session_persistence.loadLayoutAlloc(
+                    std.testing.allocator,
+                    saved_path,
+                    win32_session_persistence.default_max_state_bytes,
+                );
+                defer after_accept.deinit();
+                const replaced = after_accept.loaded.value.windows[0];
+                try std.testing.expectEqual(@as(usize, 2), replaced.tabs.len);
+                try std.testing.expectEqualStrings("Second-1", replaced.tabs[0].layout.nodes[0].pane.tab_title_override.?);
+                try std.testing.expectEqualStrings("Second-2", replaced.tabs[1].layout.nodes[0].pane.tab_title_override.?);
+            }
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout button-focused Escape dismisses prompt and restores pane space" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            try host.layout();
+            const closed_rect = pane.placement.rect;
+            const closed_height = closed_rect.bottom - closed_rect.top;
+
+            for ([_]bool{ true, false }) |use_accept| {
+                try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+                try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+                try std.testing.expect(pane.placement.rect.top > closed_rect.top);
+                try std.testing.expect((pane.placement.rect.bottom - pane.placement.rect.top) < closed_height);
+
+                const button = if (use_accept) host.overlay_accept_hwnd.? else host.overlay_cancel_hwnd.?;
+                _ = sys.SendMessageW(button, c.WM_KEYDOWN, c.VK_ESCAPE, 0);
+                try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+                try std.testing.expectEqual(closed_rect.top, pane.placement.rect.top);
+                try std.testing.expectEqual(closed_height, pane.placement.rect.bottom - pane.placement.rect.top);
+            }
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout refuses in quick terminal before opening prompt" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host: Host = undefined;
+            var surface: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{.{ .storage = &host, .id = 1, .register = true }},
+                .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+                .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+            });
+            defer session.deinit();
+            host.quick_terminal = true;
+
+            const controls = try TestOverlayControls.init(&host);
+            defer controls.deinit(&host);
+
+            try std.testing.expect(try app.performAction(.{ .surface = surface.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expectEqual(@as(?u32, null), host.save_layout_source_host_id);
+            try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+            try std.testing.expectEqualStrings("Named layouts save regular windows only.", host.banner_text orelse "");
+        }
+    }.body);
+}
+
+/// Whether `name` (with `.json`) was saved under `root`'s `layouts` folder.
+fn testLayoutSaved(root: []const u8, comptime name: []const u8) !bool {
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", name ++ ".json" });
+    defer std.testing.allocator.free(path);
+    var loaded = win32_session_persistence.loadLayoutAlloc(
+        std.testing.allocator,
+        path,
+        win32_session_persistence.default_max_state_bytes,
+    );
+    defer loaded.deinit();
+    return switch (loaded) {
+        .loaded => true,
+        .missing => false,
+        else => error.TestUnexpectedLayoutFile,
+    };
+}
+
+test "win32 prompt_save_layout opens after a failed overlay control creation, which leaves no control behind" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        const WH_CBT: c_int = 5;
+        const HCBT_CREATEWND: c_int = 3;
+        const HookProc = *const fn (c_int, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+        /// `CBT_CREATEWNDW` (winuser.h, default packing): what an
+        /// `HCBT_CREATEWND` hook's lParam points at.
+        const CbtCreateWnd = extern struct {
+            lpcs: *const CREATESTRUCTW,
+            hwndInsertAfter: ?HWND,
+        };
+        extern "user32" fn SetWindowsHookExW(id: c_int, proc: HookProc, module: ?HINSTANCE, thread: u32) callconv(.winapi) ?*anyopaque;
+        extern "user32" fn UnhookWindowsHookEx(hook: *anyopaque) callconv(.winapi) BOOL;
+        extern "user32" fn CallNextHookEx(hook: ?*anyopaque, code: c_int, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT;
+
+        /// The child ID whose creation the hook refuses (a nonzero return
+        /// from `HCBT_CREATEWND` makes `CreateWindowExW` return NULL), or 0.
+        threadlocal var refused_id: usize = 0;
+        threadlocal var refusals: u32 = 0;
+
+        fn cbt(code: c_int, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+            if (code == HCBT_CREATEWND and refused_id != 0) {
+                const info: *const CbtCreateWnd = @ptrFromInt(@as(usize, @bitCast(lParam)));
+                if (@intFromPtr(info.lpcs.hMenu) == refused_id) {
+                    refusals += 1;
+                    return 1;
+                }
+            }
+            return CallNextHookEx(null, code, wParam, lParam);
+        }
+
+        fn body() !void {
+            try std.testing.expectEqual(@as(usize, 2 * @sizeOf(usize)), @sizeOf(CbtCreateWnd));
+            try std.testing.expectEqual(@as(usize, @sizeOf(usize)), @offsetOf(CbtCreateWnd, "hwndInsertAfter"));
+
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            // The overlay's controls are made at its first open.
+            try std.testing.expect(host.overlay_edit_hwnd == null);
+
+            const hook = SetWindowsHookExW(WH_CBT, &cbt, null, sys.GetCurrentThreadId()) orelse return error.TestExpectedHook;
+            defer _ = UnhookWindowsHookEx(hook);
+            defer refused_id = 0;
+            // The accept button (2003) comes after the label, the edit, the
+            // hint and the preview, so those exist when it fails.
+            refused_id = 2003;
+            refusals = 0;
+            if (app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {})) |_| {
+                return error.TestExpectedFailure;
+            } else |_| {}
+            try std.testing.expectEqual(@as(u32, 1), refusals);
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            // Nothing is left for the guard on `overlay_edit_hwnd` to take
+            // for a whole set, and no saved wndproc or provider outlives
+            // its control.
+            for ([_]?HWND{
+                host.overlay_label_hwnd,
+                host.overlay_edit_hwnd,
+                host.overlay_hint_hwnd,
+                host.overlay_preview_hwnd,
+                host.overlay_accept_hwnd,
+                host.overlay_cancel_hwnd,
+                host.palette_list_hwnd,
+            }) |control| try std.testing.expect(control == null);
+            for ([_]?*const anyopaque{
+                host.overlay_label_prev_proc,
+                host.overlay_edit_prev_proc,
+                host.overlay_hint_prev_proc,
+                host.overlay_preview_prev_proc,
+                host.overlay_button_prev_proc,
+            }) |proc| try std.testing.expect(proc == null);
+            try std.testing.expect(host.overlay_title_uia_provider == null);
+            try std.testing.expect(host.overlay_body_uia_provider == null);
+            try std.testing.expect(host.overlay_edit_uia_provider == null);
+
+            // The next open builds the whole set and opens the prompt.
+            refused_id = 0;
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+            for ([_]?HWND{ host.overlay_edit_hwnd, host.overlay_accept_hwnd, host.overlay_cancel_hwnd }) |control| {
+                const hwnd = control orelse return error.TestExpectedControl;
+                const style: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWL_STYLE))));
+                try std.testing.expect((style & c.WS_VISIBLE) != 0);
+            }
+            host.hideOverlay();
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout Enter on a focused button presses it once, and a held Enter presses nothing" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            // Enter's scan code, first press and auto-repeat (KF_REPEAT).
+            const enter_press: LPARAM = 0x001C0001;
+            const enter_repeat: LPARAM = enter_press | @as(LPARAM, c.KF_REPEAT);
+
+            // Save: a held Enter reaching the button presses nothing; a
+            // fresh one saves and closes the prompt.
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+            _ = try host.setOverlayEditText("held");
+            const accept = host.overlay_accept_hwnd.?;
+            _ = sys.SendMessageW(accept, c.WM_KEYDOWN, c.VK_RETURN, enter_repeat);
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+            try std.testing.expect(!try testLayoutSaved(root, "held"));
+            _ = sys.SendMessageW(accept, c.WM_KEYDOWN, c.VK_RETURN, enter_press);
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expectEqualStrings("Layout saved.", host.banner_text orelse "");
+            try std.testing.expect(try testLayoutSaved(root, "held"));
+
+            // Cancel: Enter closes the prompt and writes nothing.
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+            _ = try host.setOverlayEditText("dropped");
+            _ = sys.SendMessageW(host.overlay_cancel_hwnd.?, c.WM_KEYDOWN, c.VK_RETURN, enter_press);
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expect(!try testLayoutSaved(root, "dropped"));
         }
     }.body);
 }
