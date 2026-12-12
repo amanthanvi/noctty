@@ -657,7 +657,7 @@ route below instead. The maintainer opens it, once per landing:
    - the test ran-list compare (`scripts/compare-test-ran-list.ps1`) with
      the in-repo approvals list (`test/windows/ran-list-approved-skips.tsv`)
      as its only approvals input, with that file's SHA-256 recorded;
-   - the full suite in ReleaseSafe (`-Dtest-optimize=ReleaseSafe`), its
+   - the full suite in ReleaseSafe (`-Dtest-optimize=safe`), its
      pass count read;
    - `git diff <landing merge> <final head> --stat` equal to the union of
      the changes' files (and the fix's, if used).
