@@ -6998,12 +6998,17 @@ fn leadingIndentLen(line: []const u8) usize {
 
 /// Return an assignment's key without treating literal value text as comments.
 /// The line is read the way the loader reads it (`cli_args.LineIterator`):
-/// space, tab and CR trimmed at both ends, the name before any `=` (a line
-/// without one names the key it sets as a flag). A line written with a
+/// `line` is its bytes before the `\n`, every CR included; a line longer than
+/// the loader reads (`LineIterator.takes`) is skipped whole, so it names no
+/// key, and a save neither rewrites nor removes it. Otherwise space, tab and
+/// CR are trimmed at both ends, and the name is what comes before any `=` (a
+/// line without one names a key with no value: the key's parser decides
+/// whether it takes that, and a bool reads it as true). A line written with a
 /// compatibility name that is a plain rename assigns the key it sets
 /// (`scrollback-limit` is `scrollback-limit-bytes`), so the last assignment
 /// is the last of either spelling.
 fn settingsAssignmentKey(line: []const u8) ?SettingsConfigKey {
+    if (!cli_args.LineIterator.takes(line)) return null;
     const stripped = std.mem.trim(u8, line, cli_args.whitespace ++ "\r");
     if (stripped.len == 0 or stripped[0] == '#' or stripped[0] == ';') return null;
     const eq = std.mem.indexOfScalar(u8, stripped, '=') orelse stripped.len;
@@ -8387,13 +8392,26 @@ test "win32 the installer restart replays only the launch's last config file and
 }
 
 fn settingsTestLoadText(config: *configpkg.Config, text: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 0), try settingsTestLoadTextProblems(config, text));
+}
+
+/// Load `text` as a config file into `config`, and return how many
+/// diagnostics `config` holds afterwards.
+fn settingsTestLoadTextProblems(config: *configpkg.Config, text: []const u8) !usize {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = text });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", std.testing.allocator);
     defer std.testing.allocator.free(path);
     try config.loadFile(std.testing.allocator, path);
-    try std.testing.expect(config._diagnostics.empty());
+    return config._diagnostics.items().len;
+}
+
+/// Load `text`, whose lines longer than the loader reads number `skipped`:
+/// each is skipped with a diagnostic, and nothing else gives one.
+fn settingsTestLoadTextSkipping(config: *configpkg.Config, text: []const u8, skipped: usize) !void {
+    try std.testing.expectEqual(skipped, try settingsTestLoadTextProblems(config, text));
+    for (config._diagnostics.items()) |diag| try std.testing.expect(std.mem.endsWith(u8, diag.message, "was skipped"));
 }
 
 test "win32 settings patch replaces the whole font list and resets lower layers" {
@@ -9548,23 +9566,218 @@ test "win32 settings a save reads a line's key the way the loader reads that lin
         "",
         "\r",
         " \t\r ",
-    };
-    for (shapes, 0..) |shape, i| {
+    } ++ settings_test_long_lines.taken;
+    for (shapes ++ settings_test_long_lines.skipped, 0..) |shape, i| {
         errdefer std.debug.print("settings line shape {d}\n", .{i});
         var reader: std.Io.Reader = .fixed(shape);
         var lines: cli_args.LineIterator = .init(&reader);
         const loader: ?SettingsConfigKey = if (lines.next()) |entry| key: {
-            try std.testing.expect(entry.ptr != cli_args.LineIterator.skipped_line.ptr);
+            // The table says which lines the loader skips as too long.
+            const skipped = entry.ptr == cli_args.LineIterator.skipped_line.ptr;
+            try std.testing.expectEqual(i >= shapes.len, skipped);
+            if (skipped) break :key null;
             const body = entry[2..];
             const name = body[0 .. std.mem.indexOfScalar(u8, body, '=') orelse body.len];
             break :key std.meta.stringToEnum(SettingsConfigKey, name) orelse configpkg.origin.alias(name).renamed;
         } else null;
         try std.testing.expectEqual(loader, settingsAssignmentKey(shape));
     }
-    // The loader reads these as the scrollback limit, so the table does not
+    // The long lines the loader takes name their keys, so those rows do not
     // pass with both sides reading nothing.
+    for (settings_test_long_lines.taken) |shape| try std.testing.expect(settingsAssignmentKey(shape) != null);
+    // The loader's reader names the scrollback limit in both of these, so the
+    // table does not pass with both sides reading nothing. Naming a key is
+    // not setting it: the bare `scrollback-limit\r` has no value, which the
+    // limit's parser refuses (a diagnostic, the value unchanged), and a save
+    // that picks it as the last assignment writes a whole line over it.
     try std.testing.expectEqual(@as(?SettingsConfigKey, .@"scrollback-limit-bytes"), settingsAssignmentKey("\rscrollback-limit = 3000"));
     try std.testing.expectEqual(@as(?SettingsConfigKey, .@"scrollback-limit-bytes"), settingsAssignmentKey("scrollback-limit\r"));
+}
+
+/// Config lines (each without its `\n`) at and past the longest the loader
+/// reads (`cli_args.LineIterator.takes`), padded with the spaces it trims.
+const settings_test_long_lines = struct {
+    const max = cli_args.LineIterator.max_line_len;
+    const legacy = "scrollback-limit = 3000";
+    const canonical = "scrollback-limit-bytes = 3000";
+
+    fn pad(comptime count: usize) []const u8 {
+        return win32_repeat.repeat(" ", count);
+    }
+
+    /// Read: `max_line_len` bytes, or one more when the last is a CR.
+    const taken = [_][]const u8{
+        pad(max - legacy.len) ++ legacy,
+        pad(max - legacy.len) ++ legacy ++ "\r",
+        "\r" ++ pad(max - 1 - canonical.len) ++ canonical,
+        legacy ++ pad(max - legacy.len),
+    };
+
+    /// Skipped whole, with a diagnostic.
+    const skipped = [_][]const u8{
+        canonical_long,
+        legacy_long,
+        cr_led_long,
+        crlf_long,
+        legacy ++ pad(max + 1 - legacy.len),
+        pad(max + 1 - "link-url".len) ++ "link-url",
+        font_long,
+        default_profile_long,
+    };
+
+    const canonical_long = pad(max + 1 - canonical.len) ++ canonical;
+    const legacy_long = pad(max + 1 - legacy.len) ++ legacy;
+    /// A line of an LF-CR file: its leading CR counts toward the limit.
+    const cr_led_long = "\r" ++ pad(max - legacy.len) ++ legacy;
+    /// A CRLF line one byte past the limit its CR is allowed.
+    const crlf_long = pad(max + 1 - legacy.len) ++ legacy ++ "\r";
+    const font_long = pad(max + 1 - "font-family = B".len) ++ "font-family = B";
+    const default_profile_long = pad(max + 1 - "default-profile = cmd".len) ++ "default-profile = cmd";
+};
+
+test "win32 settings a save leaves a line longer than the loader reads as it was" {
+    // The loader skips such a line whole (a diagnostic), so it is never the
+    // assignment in effect: the save rewrites the last line the loader read,
+    // or appends one, and the long line stays byte for byte.
+    const alloc = std.testing.allocator;
+    const long = settings_test_long_lines;
+    const Case = struct { source: []const u8, edit: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        .{
+            .source = "scrollback-limit-bytes = 2000\n" ++ long.canonical_long ++ "\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 5000\n" ++ long.canonical_long ++ "\n",
+        },
+        .{
+            .source = "scrollback-limit = 2000\n" ++ long.legacy_long ++ "\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 5000\n" ++ long.legacy_long ++ "\n",
+        },
+        .{
+            .source = "scrollback-limit = 2000\n" ++ long.cr_led_long ++ "\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 5000\n" ++ long.cr_led_long ++ "\n",
+        },
+        .{
+            .source = "scrollback-limit = 2000\r\n" ++ long.crlf_long ++ "\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 5000\r\n" ++ long.crlf_long ++ "\n",
+        },
+        // No line the loader reads: the edit is appended.
+        .{
+            .source = long.canonical_long ++ "\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = long.canonical_long ++ "\nscrollback-limit-bytes = 5000\n",
+        },
+        // A list is replaced at its last assignment the loader reads, and an
+        // earlier one is removed, but not a long line.
+        .{
+            .source = "font-family = A\n" ++ long.font_long ++ "\nfont-family = A2\n",
+            .edit = "font-family = \nfont-family = C\n",
+            .saved = long.font_long ++ "\nfont-family = \nfont-family = C\n",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("settings save over a long line, source of {d} bytes\n", .{case.source.len});
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        try settingsTestLoadTextSkipping(&original, case.source, 1);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        // The clone keeps the skipped line's diagnostic; the edit adds none.
+        try settingsTestLoadTextSkipping(&pending, case.edit, 1);
+        const edited = settingsUserEditedKeys(&original, &pending);
+        try std.testing.expectEqual(@as(usize, 1), edited.count());
+
+        const saved = try settingsTestSave(alloc, case.source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(case.saved, saved);
+        // Read back, the long line is skipped again, and the file holds the
+        // draft.
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadTextSkipping(&reloaded, saved, 1);
+        inline for (win32_settings.editable_keys) |key| {
+            try std.testing.expect(!pending.changed(&reloaded, key));
+        }
+    }
+}
+
+test "win32 settings a reset that removes a key's lines leaves a line longer than the loader reads" {
+    // Default profile's "Automatic" is the absence of the line
+    // (`settingsEditRemovesLines`): every line the loader reads as one goes,
+    // and a long line, which it never reads, stays.
+    const alloc = std.testing.allocator;
+    const long = settings_test_long_lines;
+    var pending = try configpkg.Config.default(alloc);
+    defer pending.deinit();
+    try std.testing.expect(pending.@"default-profile" == null);
+    var edited: SettingsEditedKeySet = .empty;
+    edited.set(@backingInt(SettingsConfigKey.@"default-profile"));
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(alloc);
+    try patchOrAppendEdits(alloc, "default-profile = cmd\n" ++ long.default_profile_long ++ "\r\n\r  default-profile = pwsh\n# keep\n", &pending, edited, &out);
+    try std.testing.expectEqualStrings(long.default_profile_long ++ "\r\n# keep\n", out.items);
+}
+
+test "win32 settings a save rewrites a bare flag line in effect, so a reload gives the saved value" {
+    // A line with no `=` names a key with no value. A bool takes that as
+    // true, so such a line can be the assignment in effect, and the save
+    // rewrites it: rewriting an earlier `= false` instead would leave the
+    // bare line to read a saved false back as true.
+    const alloc = std.testing.allocator;
+    const Case = struct { source: []const u8, edit: []const u8, saved: []const u8, before: bool };
+    const cases = [_]Case{
+        .{
+            .source = "link-url = false\nlink-url\n",
+            .edit = "link-url = false\n",
+            .saved = "link-url = false\nlink-url = false\n",
+            .before = true,
+        },
+        .{
+            .source = "link-url = false\r\n  link-url \r\n# keep\r\n",
+            .edit = "link-url = false\n",
+            .saved = "link-url = false\r\n  link-url = false\r\n# keep\r\n",
+            .before = true,
+        },
+        .{
+            .source = "link-url\n\rlink-url = false\n",
+            .edit = "link-url = true\n",
+            .saved = "link-url\nlink-url = true\n",
+            .before = false,
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("settings bare flag save of: {s}\n", .{case.source});
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        // The loader takes the bare line, with no diagnostic.
+        try settingsTestLoadText(&original, case.source);
+        try std.testing.expectEqual(case.before, original.@"link-url");
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try settingsTestLoadText(&pending, case.edit);
+        try std.testing.expectEqual(!case.before, pending.@"link-url");
+
+        const saved = try settingsTestSave(alloc, case.source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(case.saved, saved);
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        try std.testing.expectEqual(!case.before, reloaded.@"link-url");
+    }
+
+    // A key whose parser needs a value refuses a bare line (a diagnostic,
+    // the value unchanged), so the line names the key without setting it.
+    var limit = try configpkg.Config.default(alloc);
+    defer limit.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try settingsTestLoadTextProblems(&limit, "scrollback-limit-bytes = 2000\nscrollback-limit\n"));
+    try std.testing.expectEqual(@as(usize, 2000), limit.@"scrollback-limit-bytes".value);
+    var copy = try configpkg.Config.default(alloc);
+    defer copy.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try settingsTestLoadTextProblems(&copy, "copy-on-select = none\ncopy-on-select\n"));
+    try std.testing.expectEqual(configpkg.Config.CopyOnSelect.none, copy.@"copy-on-select");
 }
 
 test "win32 settings fields found by a search and edited save themselves and leave the rest of the file as it was" {

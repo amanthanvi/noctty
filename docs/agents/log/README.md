@@ -485,7 +485,8 @@ Each item names an area file and the paths and symbols its entries cover.
   with the loader (`cli/args.zig` `LineIterator.takes`, `read_failed`,
   `Config.loadReader`), the keyboard pin in Settings dialog tests
   (`TestingKeyboard.pinNone`), and the save path (`settingsSaveAndReload`,
-  `patchOrAppendEdits`, save target, masked values, and the digest re-check
+  `patchOrAppendEdits` and its key matcher `settingsAssignmentKey`, save
+  target, masked values, and the digest re-check
   before the write: `App.settings_check`, `save_target.writeOver`).
 - [accessibility.md](accessibility.md): new widgets and UI
   events (adding a native widget, or changing its focus, children or
