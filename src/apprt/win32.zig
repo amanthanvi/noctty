@@ -27889,12 +27889,22 @@ test "win32 a taskbar button is told nothing until Explorer says it exists, then
 
             // Hidden, which takes the button, then shown again: the
             // show-time sync waits for the new button's message as the
-            // first show did, and that message applies the report.
+            // first show did, and that message applies the report. A
+            // message that comes while the window is hidden (queued before
+            // the hide) makes nothing ready. The test window's class is not
+            // the host's, so the position changes are handed to the host's
+            // procedure as `ShowWindow` would.
+            _ = sys.ShowWindow(hwnd, c.SW_HIDE);
             pos.flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_HIDEWINDOW;
             _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
             try std.testing.expect(!w.host.taskbar_button_ready);
+            _ = hostWindowProc(hwnd, button_created, 0, 0);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            try std.testing.expectEqual(@as(usize, 2), recorder.state_calls);
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
             pos.flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW;
             _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            try std.testing.expect(!w.host.taskbar_button_ready);
             try std.testing.expectEqual(@as(usize, 2), recorder.state_calls);
             _ = hostWindowProc(hwnd, button_created, 0, 0);
             try std.testing.expect(w.host.taskbar_button_ready);

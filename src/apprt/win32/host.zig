@@ -5660,6 +5660,11 @@ pub const Host = struct {
     /// recorded; `syncTaskbarProgressForHost` compares only to skip nothing
     /// over nothing.
     pub fn taskbarButtonCreated(self: *Host) void {
+        // A message queued before a hide can arrive after it, when the
+        // window has no button: readiness belongs to the button of the
+        // current show, whose own message comes after that show.
+        const hwnd = self.hwnd orelse return;
+        if (sys.IsWindowVisible(hwnd) == 0) return;
         self.taskbar_button_ready = true;
         self.app.syncTaskbarProgressForHost(self.id);
     }
