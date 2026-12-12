@@ -92,7 +92,6 @@ count	test/windows/flagship/contracts/Contracts.98-HarnessBuildMode.ps1	6	the bu
 count	test/windows/hidden-win11-pkg23-ctrl-click.ps1	1	the build-mode reader's documentation (HARNESS-BUILD-MODE-017, C2): the 0.15 `+version` spelling (`.ReleaseFast`) it still accepts beside Zig 0.17.1's std.lang.Optimize tag
 count	test/windows/hidden-win11-working-set.ps1	1	the build-mode reader's documentation (HARNESS-BUILD-MODE-017, C2): the 0.15 `+version` spelling (`.ReleaseFast`) it still accepts beside Zig 0.17.1's std.lang.Optimize tag
 count	test/windows/interactive-win11-soak.ps1	1	the build-mode reader's documentation (HARNESS-BUILD-MODE-017, C2): the 0.15 `+version` spelling (`.ReleaseFast`) it still accepts beside Zig 0.17.1's std.lang.Optimize tag
-count	test/windows/ran-list-approved-skips.tsv	4	approved skips whose requires names a 0.15.2 ReleaseSafe list (RQ16): main's lists until 1B lands, which the forward merges carry (see Qe9R-8)
 count	test/windows/ran-list-fixtures/bytes.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
 count	test/windows/ran-list-fixtures/dots_output.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
 count	test/windows/ran-list-fixtures/forge.results.txt	1	the ran-list compare's fixture text: a results record's compiler line as the 1A test runner wrote it
