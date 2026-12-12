@@ -128,16 +128,14 @@ jobs:
         # Enforced since the Phase 0b switch (#753). Contracts.90-Workflows.ps1 accepts only enforce.
         run: python -I ci/run_lints.py --win32-mode enforce
 
-      # The residue gate (ci/residue_gate17.py, PLAN.md section 7.8) runs
-      # report-only from the 1B toolchain cutover and at each forward merge,
-      # and enforces on the frozen tree; its allowance is ci/residue-allow.tsv.
+      # The residue gate (ci/residue_gate17.py, PLAN.md section 7.8) enforces
+      # on main: a finding, a stale allowance row, or a setup or input error
+      # fails the step. Version mentions are checked against
+      # ci/residue-allow.tsv, with exact counts where a row gives one.
       # It reads Zig only through ci/astdump.zig built with the tree's pinned
       # compiler, and it reads a fresh worktree of the commit, so files the
       # steps above leave in the checkout (ci/__pycache__) are not read.
-      # Report-only exits 0 on findings; a setup or input error still fails.
-      # It reports even when a lint above fails (the 1B branch fails the
-      # Win32-identifier lint until 1B.5's re-pointing), and a cancelled job
-      # skips it.
+      # It runs even when a lint above fails, and a cancelled job skips it.
       - name: Setup Zig
         if: ${{ !cancelled() }}
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -145,7 +143,7 @@ jobs:
           version: 0.17.1
           use-cache: false
 
-      - name: Residue gate (report only)
+      - name: Residue gate
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
@@ -154,7 +152,7 @@ jobs:
           $tree = Join-Path $env:RUNNER_TEMP 'residue-tree'
           git worktree add --detach $tree HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $out = @(python -I ci/residue_gate17.py $tree (Join-Path $tree 'ci/residue-allow.tsv') --astdump "$env:RUNNER_TEMP/astdump.exe" --report-only)
+          $out = @(python -I ci/residue_gate17.py $tree (Join-Path $tree 'ci/residue-allow.tsv') --astdump "$env:RUNNER_TEMP/astdump.exe")
           $code = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
           @($out | Where-Object { $_ -cmatch '^(?:COMMIT|RESULT) ' }) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append

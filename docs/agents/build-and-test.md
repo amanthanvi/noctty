@@ -16,7 +16,9 @@ in [log/](log/README.md).
   is trustworthy on its own, and `--summary all` is part of it: the count is
   the evidence. `--test-timeout 120s` has Zig 0.17.1's build runner report a
   test still running after two minutes as timed out instead of waiting on it
-  (CI passes it on every `zig build test` step).
+  CI passes a timeout on every `zig build test` step: 240 s on its full-suite
+  runs, where three Debug tests take 45-60 s on Zig 0.17.1 (test-harnesses.md:
+  2026-11-27 ZIG017-DEBUG-TEST-TIME-01).
   - `-Dtest-shards=4` runs it as four concurrent processes with the same
     count, about a third of the time (test-harnesses.md: 2026-11-11
     TEST-SHARDS-01).

@@ -73,6 +73,7 @@ const options = @import("options.zig");
 const Terminal = terminalpkg.Terminal;
 const global = @import("../global.zig");
 const compat_file = @import("../lib/compat/file.zig");
+const redact = @import("../os/redact.zig");
 
 const log = std.log.scoped(.@"terminal-snapshot-bench");
 
@@ -512,7 +513,7 @@ fn stepReport(ptr: *anyopaque) Benchmark.Error!void {
             .sub_path = path,
             .data = bytes,
         }) catch |err| {
-            log.warn("failed to write snapshot to {s} err={}", .{ path, err });
+            log.warn("failed to write snapshot path={f} err={}", .{ redact.bytes(path), err });
             return error.BenchmarkFailed;
         };
     }
