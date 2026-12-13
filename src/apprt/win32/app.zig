@@ -1081,12 +1081,13 @@ pub const App = struct {
     /// unavailable, in which case progress continues to render only in
     /// the window title/status text.
     taskbar_progress: ?win32_taskbar_progress.TaskbarProgress = null,
+    /// The desktop and taskbar that own all ready buttons.
+    taskbar_shell: ?win32_taskbar_progress.Shell = null,
     /// The registered `TaskbarButtonCreated` message, which Explorer sends a
     /// window once its taskbar button exists (after each show that makes
     /// one, and after Explorer restarts). No `ITaskbarList3` call is made
     /// for a window before it has had one (`Host.taskbar_button_ready`).
-    /// 0 when the registration failed, or in a test that never made it:
-    /// then every shown window counts as having its button.
+    /// Zero leaves title-only progress: there is no readiness signal.
     taskbar_button_created_msg: UINT = 0,
     /// Rate limit for program status (OSC 7501) notifications across all
     /// windows; each surface keeps its own last notification time too.
@@ -1391,11 +1392,13 @@ pub const App = struct {
         }
 
         self.initComApartment();
-        self.taskbar_progress = win32_taskbar_progress.TaskbarProgress.init() catch |err| blk: {
-            std.log.warn("taskbar progress init failed err={}; falling back to title-only progress", .{err});
-            break :blk null;
-        };
         self.taskbar_button_created_msg = sys.RegisterWindowMessageW(std.unicode.utf8ToUtf16LeStringLiteral("TaskbarButtonCreated"));
+        if (self.taskbar_button_created_msg == 0) {
+            log.warn("RegisterWindowMessageW failed kind=TaskbarButtonCreated err={d}", .{sys.GetLastError()});
+        } else if (!builtin.is_test) {
+            self.taskbar_shell = win32_taskbar_progress.Shell.current();
+            _ = self.initTaskbarProgress();
+        }
         self.refreshSystemWheelSettings();
         self.refreshSystemScrollbarPreference();
         // The first system theme message compares with the theme the app
@@ -2150,10 +2153,7 @@ pub const App = struct {
             toast.deinit();
             self.winrt_toast = null;
         }
-        if (self.taskbar_progress) |*taskbar| {
-            taskbar.deinit();
-            self.taskbar_progress = null;
-        }
+        self.releaseTaskbarProgress();
         if (self.jump_list) |*jump_list| {
             jump_list.deinit();
             self.jump_list = null;
@@ -7299,8 +7299,11 @@ pub const App = struct {
         // An elevated copy runs above Explorer's integrity level, and UIPI
         // drops the message from Explorer unless the window lets it in;
         // without it such a window would never count its button as made.
-        if (self.taskbar_button_created_msg != 0)
-            _ = sys.ChangeWindowMessageFilterEx(hwnd, self.taskbar_button_created_msg, c.MSGFLT_ALLOW, null);
+        if (self.taskbar_button_created_msg != 0 and
+            sys.ChangeWindowMessageFilterEx(hwnd, self.taskbar_button_created_msg, c.MSGFLT_ALLOW, null) == 0)
+        {
+            log.warn("ChangeWindowMessageFilterEx failed kind=TaskbarButtonCreated err={d}", .{sys.GetLastError()});
+        }
         setWindowIcon(hwnd, self.hinstance);
         applyDwmThemeWithBuild(hwnd, &self.resolved_theme, self.shownConfig(), self.os_build);
         host.current_dpi = sys.GetDpiForWindow(hwnd);
@@ -7724,44 +7727,159 @@ pub const App = struct {
         }
     }
 
+    fn initTaskbarProgress(self: *App) bool {
+        const replacement = win32_taskbar_progress.TaskbarProgress.init() catch |err| {
+            log.warn("taskbar progress init failed err={}", .{err});
+            return false;
+        };
+        // A failed reconnect need not take a still-usable interface away
+        // from the other windows. Release only after obtaining its successor.
+        self.releaseTaskbarProgress();
+        self.taskbar_progress = replacement;
+        return true;
+    }
+
+    fn releaseTaskbarProgress(self: *App) void {
+        if (self.taskbar_progress) |*taskbar| taskbar.deinit();
+        self.taskbar_progress = null;
+    }
+
+    /// Check at both the notification and the point of use. TaskbarCreated
+    /// comes too late to cover the gap without Explorer, can race a button's
+    /// message and can also be broadcast for a DPI change.
+    fn refreshTaskbarShell(self: *App) bool {
+        const shell = win32_taskbar_progress.Shell.current();
+        if (!std.meta.eql(shell, self.taskbar_shell)) {
+            for (self.registry.hosts.items) |host| host.taskbarButtonLost();
+            if (self.taskbar_shell != null) self.releaseTaskbarProgress();
+            self.taskbar_shell = shell;
+        }
+        return shell != null;
+    }
+
+    pub fn taskbarButtonReady(self: *App, host: *Host) void {
+        if (self.taskbar_button_created_msg == 0 or !self.refreshTaskbarShell()) return;
+        host.taskbar_button_ready = true;
+
+        // Consume all outstanding requests in one attempt. A failed
+        // replacement leaves peers on their existing interface and timers.
+        var reconnect = self.taskbar_progress == null;
+        for (self.registry.hosts.items) |other| {
+            if (other.taskbar_reconnect) reconnect = true;
+            other.taskbar_reconnect = false;
+        }
+        if (reconnect and self.initTaskbarProgress()) {
+            self.replayTaskbarButtons(host);
+            return;
+        }
+        self.syncTaskbarButton(host, .{ .created = true, .reconnecting = reconnect });
+    }
+
+    /// Apply every ready window's report to a new interface. A failure
+    /// stays with its window (`reconnecting`), so one bad replay cannot
+    /// replace the interface again under its peers.
+    fn replayTaskbarButtons(self: *App, announcing: ?*Host) void {
+        // Walk by id, looking each window up in the live registry. `apply`
+        // can wait on Explorer, and a message sent to this thread meanwhile
+        // can close a window and free its host (`App.removeHost`), which
+        // also reorders the list: neither a captured slice nor an index
+        // survives that.
+        const announcing_id: ?u32 = if (announcing) |value| value.id else null;
+        var after: ?u32 = null;
+        while (self.registry.nextHostAfter(after)) |ready| {
+            after = ready.id;
+            if (ready.taskbar_button_ready) self.syncTaskbarButton(ready, .{
+                .created = announcing_id != null and ready.id == announcing_id.?,
+                .reconnecting = true,
+            });
+        }
+    }
+
     pub fn syncTaskbarProgressForHost(self: *App, host_id: u32) void {
         const host = self.registry.findHostById(host_id) orelse return;
+        self.syncTaskbarButton(host, .{});
+    }
+
+    fn syncTaskbarButton(self: *App, host: *Host, options: struct {
+        created: bool = false,
+        reconnecting: bool = false,
+    }) void {
         // A window that is not shown has no taskbar button (a torn-off tab's
         // window before its first show, a window `toggle_visibility` or a
-        // dismissed quick terminal hid), and a call that fails would turn
-        // taskbar progress off for every window. Nothing is worked out or
+        // dismissed quick terminal hid). Nothing is worked out or
         // recorded, so the sync that follows the show sees the difference:
         // `activateSurface`, `Host.showAfterToggle`, the quick terminal's
         // reopen. A minimized window counts as shown, as its button is the
         // point; one with no HWND records without any COM call.
-        if (host.hwnd) |hwnd| if (sys.IsWindowVisible(hwnd) == 0) return;
+        if (host.hwnd) |hwnd| if (sys.IsWindowVisible(hwnd) == 0) {
+            host.taskbarButtonLost();
+            return;
+        };
         // What the window's other tabs ask of the button, whichever tab is
         // in front. Recorded even without a taskbar to tell, so the check
         // that follows a status change compares with what a sync last saw.
         const attention = host.taskbarAttention();
         const report = host.taskbarReportNow();
+        if (!std.meta.eql(report, host.taskbar_report)) host.stopTaskbarRetry();
         host.taskbar_attention = attention;
         host.taskbar_report = report;
-        const taskbar = if (self.taskbar_progress) |*value| value else return;
         const hwnd = host.hwnd orelse return;
         // Until Explorer says the button exists, the shell asks for no
         // `ITaskbarList3` call, and one may be lost. What is recorded above
         // is applied when that message comes (`Host.taskbarButtonCreated`).
-        if (!host.taskbar_button_ready and self.taskbar_button_created_msg != 0) return;
-        // Hiding a window takes its button, and whether Explorer keeps the
-        // progress it had is not observable, so a report is applied again
-        // even when it is the one last applied. Nothing to show over a
-        // button last told nothing is no call; a clear recorded before the
-        // button was ready is still owed to it (`taskbar_button_shows`).
-        if (report == null and !host.taskbar_button_shows) return;
+        if (self.taskbar_button_created_msg == 0 or !host.taskbar_button_ready) return;
+        // An early successful post after re-show must not spend the clear
+        // owed to the real button. Ordinary syncs still skip empty updates.
+        if (report == null and !host.taskbar_button_shows and
+            !(options.created and host.taskbar_replay_clear)) return;
+        if (!self.refreshTaskbarShell() or !host.taskbar_button_ready) return;
+        // No interface: a shell replacement released it and its successor
+        // failed to start. Start one here, as any sync retries a failed
+        // apply, and on failure arm this host's bounded retry rather than
+        // wait for another button message, which may never come while
+        // every window stays open. A reconnecting sync has just tried, so
+        // it only arms the retry.
+        if (self.taskbar_progress == null) {
+            if (options.reconnecting or !self.initTaskbarProgress()) {
+                host.scheduleTaskbarRetry(false);
+                return;
+            }
+            // Every ready window needs the new interface, as after an
+            // announcement's reconnect: a peer whose report has not
+            // changed is not synced again, and its retries may be spent.
+            self.replayTaskbarButtons(null);
+            return;
+        }
+        const taskbar = &self.taskbar_progress.?;
         const state_name = if (report) |value| @tagName(value.state) else "remove";
-        std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host_id, state_name, @tagName(attention) });
-        if (taskbar.apply(hwnd, report)) {
-            host.taskbar_button_shows = report != null;
+        std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host.id, state_name, @tagName(attention) });
+        const host_id = host.id;
+        const applied = taskbar.apply(hwnd, report);
+        // `apply` can wait on Explorer, and a message sent to this thread
+        // meanwhile can close this window and free its host
+        // (`App.removeHost`). Find it again before recording the result.
+        const live = self.registry.findHostById(host_id) orelse return;
+        if (applied) {
+            live.taskbar_button_shows = report != null;
+            // A successful post does not settle an owed clear
+            // (`taskbar_replay_clear`): after a re-show it can come from a
+            // stale announcement and miss the replacement button. The clear
+            // stays owed to later announcements, where an extra one is
+            // harmless and a skipped one leaves old progress showing.
+            live.stopTaskbarRetry();
         } else |err| {
-            std.log.warn("taskbar progress sync failed host_id={d} err={}; disabling native taskbar progress", .{ host_id, err });
-            taskbar.deinit();
-            self.taskbar_progress = null;
+            // Keep a failed clear pending even when a previous post seemed
+            // to clear the old button. A value failure came after setting a
+            // visible state, so record the result of apply's rollback.
+            live.taskbar_button_shows = switch (err) {
+                error.SetProgressStateFailed => live.taskbar_button_shows or report == null,
+                error.SetProgressValueFailed => false,
+                error.ResetProgressStateFailed => true,
+            };
+            // A failed replay belongs to this host. It cannot request a
+            // second replacement of the interface we just tried to renew.
+            live.scheduleTaskbarRetry(!options.reconnecting);
+            log.warn("taskbar progress sync failed err={}", .{err});
         }
     }
 

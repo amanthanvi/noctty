@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const windows = std.os.windows;
 const progress_report = @import("../progress_report.zig");
 const win32_types = @import("win32_types.zig");
@@ -127,10 +128,37 @@ pub const ApplyError = error{
     ResetProgressStateFailed,
 };
 
+/// Explorer can replace the primary taskbar without replacing the desktop.
+/// Neither window alone identifies the shell that announced a button.
+pub const Shell = struct {
+    desktop: HWND,
+    tray: HWND,
+
+    pub fn current() ?Shell {
+        if (builtin.is_test) {
+            const recorder = testing.current orelse return null;
+            return .{
+                .desktop = recorder.shell orelse return null,
+                .tray = recorder.tray orelse return null,
+            };
+        }
+        return .{
+            .desktop = sys.GetShellWindow() orelse return null,
+            .tray = sys.FindWindowW(std.unicode.utf8ToUtf16LeStringLiteral("Shell_TrayWnd"), null) orelse return null,
+        };
+    }
+};
+
 pub const TaskbarProgress = struct {
     taskbar: *ITaskbarList3,
 
     pub fn init() InitError!TaskbarProgress {
+        if (builtin.is_test) {
+            const recorder = testing.current orelse return error.Unavailable;
+            recorder.init_calls += 1;
+            if (recorder.fail_init) return error.InitializationFailed;
+            return recorder.progress();
+        }
         var raw: ?*anyopaque = null;
         const create_hr = sys.CoCreateInstance(
             &CLSID_TaskbarList,
@@ -181,19 +209,29 @@ pub const TaskbarProgress = struct {
     }
 };
 
-/// Test doubles. A test build has no taskbar to tell (`HrInit` fails on a
-/// private desktop), so a test that checks which calls a sync makes hands
-/// the App a `Recorder`'s `progress()`.
+/// A private desktop has no Explorer. Keep even a reconnect on the test
+/// thread's recorder, never a system taskbar.
 pub const testing = struct {
-    /// Every call succeeds; the progress calls are counted and the last of
-    /// each kind kept.
+    pub threadlocal var current: ?*Recorder = null;
+
     pub const Recorder = struct {
         iface: ITaskbarList3 = .{ .vtbl = &vtbl },
+        shell: ?HWND = null,
+        tray: ?HWND = null,
+        init_calls: usize = 0,
+        release_calls: usize = 0,
+        fail_init: bool = false,
+        fail_state: bool = false,
+        fail_value: bool = false,
+        fail_clear: bool = false,
         state_calls: usize = 0,
         value_calls: usize = 0,
         last_hwnd: ?HWND = null,
         last_state: ?TBPFLAG = null,
         last_value: ?ProgressValue = null,
+        /// Runs inside each SetProgressState call, where a real
+        /// ITaskbarList3 can wait on Explorer and let a sent message run.
+        on_state: ?*const fn () void = null,
 
         pub fn progress(self: *Recorder) TaskbarProgress {
             return .{ .taskbar = &self.iface };
@@ -210,6 +248,11 @@ pub const testing = struct {
 
         fn count(_: *anyopaque) callconv(.winapi) u32 {
             return 1;
+        }
+
+        fn release(raw: *anyopaque) callconv(.winapi) u32 {
+            fromRaw(raw).release_calls += 1;
+            return 0;
         }
 
         fn ok(_: *anyopaque) callconv(.winapi) HRESULT {
@@ -229,7 +272,7 @@ pub const testing = struct {
             self.value_calls += 1;
             self.last_hwnd = hwnd;
             self.last_value = .{ .completed = completed, .total = total };
-            return 0;
+            return if (self.fail_value) -1 else 0;
         }
 
         fn setProgressState(raw: *anyopaque, hwnd: HWND, flags: DWORD) callconv(.winapi) HRESULT {
@@ -237,13 +280,15 @@ pub const testing = struct {
             self.state_calls += 1;
             self.last_hwnd = hwnd;
             self.last_state = @fromBackingInt(@intCast(flags));
-            return 0;
+            if (self.on_state) |hook| hook();
+            const fail = if (self.last_state == .no_progress) self.fail_clear else self.fail_state;
+            return if (fail) -1 else 0;
         }
 
         const vtbl: ITaskbarList3Vtbl = .{
             .QueryInterface = queryInterface,
             .AddRef = count,
-            .Release = count,
+            .Release = release,
             .HrInit = ok,
             .AddTab = tab,
             .DeleteTab = tab,
