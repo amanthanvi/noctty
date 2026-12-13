@@ -73,7 +73,7 @@ $win10ExpectedIds = @(1..$win10RowIds.Count | ForEach-Object { 'W10-{0:D2}' -f $
 # must stay in the job that runs unconditionally, because a green run is the evidence.
 $win10Job = Get-YamlJobText -Content $win10Workflow -Name 'server-2022' -Source $win10WorkflowPath
 function Get-Win10WorkflowStep([string] $Name, [string] $Job = $win10Job) {
-    $step = Get-YamlStepBlock -Content $Job -Name $Name -Source $win10WorkflowPath
+    $step = Get-YamlJobStepBlock -JobText $Job -Name $Name -Source $win10WorkflowPath
     return (($step -split "`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
 }
 function Get-Win10StepCode([string] $Step) {
@@ -151,8 +151,27 @@ function Assert-Win10JobTimeout([string] $Job) {
         throw 'Windows 10 job must keep exactly one job-level limit of 125 minutes.'
     }
 }
+# All explicit step limits in the report-only Windows 10 evidence job.
+$win10StepTimeouts = [ordered]@{
+    'Default-desktop nested-job oracle positive control' = 3
+    'Profile matrix on a hidden desktop' = 10
+    'Embedding idle exit leaves state alone' = 5
+    'Embedding window oracle negative control' = 5
+    'Build D3D11 lifecycle smoke tools' = 30
+    'Hidden-desktop WARP lifecycle smoke' = 10
+}
+function Assert-Win10StepTimeout([string] $Name, [string] $Step, [int] $Minutes) {
+    $limits = [regex]::Matches($Step, '(?m)^ {8}[''"]?timeout-minutes[''"]?[ \t]*:[^\r\n]*')
+    $expected = "        timeout-minutes: $Minutes"
+    if ($limits.Count -ne 1 -or -not [string]::Equals($limits[0].Value.TrimEnd(), $expected, [StringComparison]::Ordinal)) {
+        throw "Windows 10 step '$Name' must keep exactly one step-level limit of $Minutes minutes."
+    }
+}
 Assert-Win10Triggers $win10Workflow
 Assert-Win10JobTimeout $win10Job
+foreach ($stepName in $win10StepTimeouts.Keys) {
+    Assert-Win10StepTimeout $stepName (Get-Win10WorkflowStep $stepName) $win10StepTimeouts[$stepName]
+}
 Assert-Win10Inventory $win10Checklist
 
 $win10Contracts = @(
@@ -297,7 +316,22 @@ foreach ($case in @(
 )) {
     Assert-Win10Mutation "job timeout: $($case.Name)" $win10Job ($win10Job.Replace('    timeout-minutes: 125', $case.To)) ${function:Assert-Win10JobTimeout}
 }
-Assert-Win10Mutation 'extra pull request path'$win10Workflow ($win10Workflow.Replace('      - .github/workflows/windows10-branches.yml', "      - .github/workflows/windows10-branches.yml`n      - src/**")) ${function:Assert-Win10Triggers}
+foreach ($stepName in $win10StepTimeouts.Keys) {
+    $minutes = $win10StepTimeouts[$stepName]
+    $stepText = Get-Win10WorkflowStep $stepName
+    $limit = "        timeout-minutes: $minutes"
+    foreach ($case in @(
+        @{ Name = 'a one-minute limit'; To = '        timeout-minutes: 1' }
+        @{ Name = 'the limit removed'; To = '' }
+        @{ Name = 'the limit as an expression'; To = '        timeout-minutes: ${{ ' + $minutes + ' }}' }
+        @{ Name = 'a second, shorter limit'; To = "$limit`n        timeout-minutes: 1" }
+    )) {
+        Assert-Win10Mutation "$($stepName): $($case.Name)" $stepText ($stepText.Replace($limit, $case.To)) {
+            param($text) Assert-Win10StepTimeout $stepName $text $minutes
+        }
+    }
+}
+Assert-Win10Mutation 'extra pull request path' $win10Workflow ($win10Workflow.Replace('      - .github/workflows/windows10-branches.yml', "      - .github/workflows/windows10-branches.yml`n      - src/**")) ${function:Assert-Win10Triggers}
 foreach ($symbol in $win10GateFunctions) {
     $withoutRow = [regex]::Replace($win10Checklist, ('(?m)^\|[^\r\n]*`' + [regex]::Escape($symbol) + '`[^\r\n]*\r?\n'), '')
     # A prose mention cannot replace an inventory table entry.
