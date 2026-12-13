@@ -28997,6 +28997,33 @@ test "win32 taskbar retries an unavailable interface on a later button message" 
     }.body);
 }
 
+test "win32 taskbar retries an unavailable interface on its own timer" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.app.taskbar_progress = null;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 75 };
+            f.recorder.fail_init = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(0, f.recorder.state_calls);
+            try std.testing.expect(w.host.taskbar_retry_at != null);
+
+            // No second button message: the host's own retry starts the
+            // interface and applies the report (CodeRabbit on #801).
+            f.recorder.fail_init = false;
+            TaskbarFixture.retry(&w.host);
+            try std.testing.expectEqual(2, f.recorder.init_calls);
+            try std.testing.expectEqual(75, f.recorder.last_value.?.completed);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+        }
+    }.body);
+}
+
 test "win32 taskbar missing registered message keeps a visible window on title only" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {

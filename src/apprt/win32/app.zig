@@ -7818,7 +7818,17 @@ pub const App = struct {
         if (report == null and !host.taskbar_button_shows and
             !(options.created and host.taskbar_replay_clear)) return;
         if (!self.refreshTaskbarShell() or !host.taskbar_button_ready) return;
-        const taskbar = if (self.taskbar_progress) |*value| value else return;
+        // No interface: a shell replacement released it and its successor
+        // failed to start. Start one here, as any sync retries a failed
+        // apply, and on failure arm this host's bounded retry rather than
+        // wait for another button message, which may never come while
+        // every window stays open. A reconnecting sync has just tried, so
+        // it only arms the retry.
+        if (self.taskbar_progress == null and (options.reconnecting or !self.initTaskbarProgress())) {
+            host.scheduleTaskbarRetry(false);
+            return;
+        }
+        const taskbar = &self.taskbar_progress.?;
         const state_name = if (report) |value| @tagName(value.state) else "remove";
         std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host.id, state_name, @tagName(attention) });
         if (taskbar.apply(hwnd, report)) {
