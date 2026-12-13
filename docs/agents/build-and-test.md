@@ -15,17 +15,18 @@ in [log/](log/README.md).
   (full suite, several thousand tests, several minutes). This is the only invocation that
   is trustworthy on its own, and `--summary all` is part of it: the count is
   the evidence. `--test-timeout 120s` has Zig 0.17.1's build runner report a
-  test still running after two minutes as timed out instead of waiting on it
+  test still running after two minutes as timed out instead of waiting on it.
   CI passes a timeout on every `zig build test` step: 240 s on its full-suite
   runs, where three Debug tests take 45-60 s on Zig 0.17.1 (test-harnesses.md:
   2026-11-27 ZIG017-DEBUG-TEST-TIME-01).
   - `-Dtest-shards=4` runs it as four concurrent processes with the same
     count, about a third of the time (test-harnesses.md: 2026-11-11
     TEST-SHARDS-01).
-  - `-Dtest-optimize=ReleaseSafe` builds the test executable in that mode
-    (default Debug). `-Doptimize` does not set its mode, and any value but
-    Debug breaks its compile. The summary's `compile test ghostty-test <mode>`
-    line names the mode (build-release-ci.md: 2026-11-18 TEST-OPTIMIZE-01).
+  - On Zig 0.17.1, `-Dtest-optimize` selects the test executable's mode
+    independently of `-Doptimize`. It takes `debug` (the default), `safe`,
+    `fast` or `small`. Use `-Dtest-optimize=safe` for a ReleaseSafe build and
+    check the summary's `compile test ghostty-test safe` line (build-release-ci.md:
+    2026-11-18 TEST-OPTIMIZE-01 and 2026-11-27 ZIG017-AARCH64-THUNKS-01).
   - Bare `zig build test` errors in this fork.
   - `-Dtest-filter=<token>` (one token: quote it or use a no-space
     substring, or `zig build` reads the rest as step names) runs the tests

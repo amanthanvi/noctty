@@ -47,9 +47,13 @@ forward merge's `main` parent, and 1B's landing merge on `main`). Across it the
 mode is compared by meaning (Debug = debug, ReleaseSafe = safe, ReleaseFast =
 fast, ReleaseSmall = small: 0.17.1 renamed the optimize modes), and every other
 key stays as strict as without it (`source` by class, the rest exactly), options
-included: take a ReleaseSafe list with
-`-Dtest-optimize=ReleaseSafe` on both compilers (0.17.1 accepts it, and builds
-mode `safe`). The verdict names each crossing it used.
+included. Zig 0.17.1's spelling for a ReleaseSafe build is
+`-Dtest-optimize=safe`. When capturing a list to compare across that crossing
+with an older baseline, pass the capture's -BuildOptions the baseline's recorded
+option string exactly, or `none` where the baseline records `(none)`. Zig 0.17.1
+accepts the legacy `-Dtest-optimize=ReleaseSafe` spelling and builds mode
+`safe`.
+The verdict names each crossing it used.
 
 The later list fails the check when
   * an identity has fewer occurrences than the baselines give it (DROPPED),
