@@ -654,7 +654,10 @@ Each item names an area file and the paths and symbols its entries cover.
   the `main: CI gates` ruleset requires and their `always()`, Dependabot's
   `.github/dependabot.yml`, the action pins and the workflow digests the
   contracts pin), CRLF and
-  `.gitattributes` in shipped files.
+  `.gitattributes` in shipped files, and the `libghostty-vt`-only Nix layout
+  (`flake.nix`, `flake.lock`, `nix/`, and the zon2nix outputs
+  `build.zig.zon.nix`, `build.zig.zon.txt` and `build.zig.zon.json` that
+  `nix/build-support/check-zig-cache.sh` writes).
 - [docs-and-site.md](docs-and-site.md): site edits (`site/`,
   including styles, scripts and the generated CSP/asset hashes); changing
   what README.md, PRIVACY.md, PACKAGING.md, `docs/*.md` or install copy
