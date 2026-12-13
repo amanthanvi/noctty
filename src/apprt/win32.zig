@@ -16787,6 +16787,153 @@ test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
     try fixture.expectSilent();
 }
 
+test "win32 paste-confirm-replace-banner: dismissal reveals the warning and opening acknowledges it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+
+    host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
+    try std.testing.expectEqual(HostOverlayMode.confirm, host.overlay_mode);
+    try host.setConfigProblemsBanner("Config warning");
+    try host.setBanner(.info, "Build finished");
+    try std.testing.expectEqualStrings("Config warning", host.config_problems_text.?);
+    try std.testing.expectEqualStrings("Build finished", host.banner_text.?);
+
+    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "one\ntwo", null);
+    try std.testing.expect(host.banner_text == null);
+    try std.testing.expect(host.config_problems_text == null);
+    host.invokeConfirmCancel();
+    try std.testing.expect(!host.bannerShown());
+    try fixture.expectSilent();
+}
+
+test "win32 paste-confirm-replace: a failed replacement leaves the notice and covered warning alone" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    host.overlay_hint_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_label_class);
+    defer host.overlay_hint_hwnd = null;
+    host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
+    try host.setConfigProblemsBanner("Config warning");
+    try host.setBanner(.info, "Build finished");
+    host.test_confirm_write = &struct {
+        fn write(h: *Host, hwnd: HWND, text: [:0]const u16) !void {
+            if (hwnd == h.overlay_accept_hwnd and std.mem.eql(u16, text, std.unicode.utf8ToUtf16LeStringLiteral("Replace")))
+                return error.ConfirmWriteFailed;
+            try std.testing.expect(sys.SetWindowTextW(hwnd, text.ptr) != 0);
+        }
+    }.write;
+    try std.testing.expectError(error.ConfirmWriteFailed, host.showConfirm(.{
+        .title = "Replace?",
+        .body = "Replace tab",
+        .accept_label = "Replace",
+    }, testConfirmAccept, testConfirmCancel, null));
+    try std.testing.expectEqualStrings("Build finished", host.banner_text.?);
+    try std.testing.expectEqualStrings("Config warning", host.config_problems_text.?);
+    try expectControlText(host.overlay_hint_hwnd.?, "Info: Build finished");
+    try std.testing.expectEqualStrings("Info: Build finished", host.cached_overlay_hint.?);
+}
+
+test "win32 paste-confirm-replace: changing the preview needs no pane layout allocation" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    host.overlay_preview_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_edit_class);
+    defer host.overlay_preview_hwnd = null;
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello", null);
+
+    // Place the old preview and prove a full layout fails at the active
+    // tab's spatial allocation. Leave that fault in place for replacement.
+    var rect: RECT = undefined;
+    try std.testing.expect(sys.GetClientRect(controls.parent, &rect) != 0);
+    var changed = false;
+    try std.testing.expect(host.layoutChromeForRect(rect, &changed));
+    host.tab_buttons_dirty = false;
+    host.hwnd = controls.parent;
+    defer host.hwnd = null;
+    var failing = std.testing.FailingAllocator.init(fixture.core_app.alloc, .{ .fail_index = 0 });
+    host.test_layout_alloc = failing.allocator();
+    defer host.test_layout_alloc = null;
+    try std.testing.expectError(error.OutOfMemory, host.layout());
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(host.overlay_preview_placement.visible);
+    try expectControlText(host.overlay_preview_hwnd.?, "hello");
+    try host.showConfirm(.{ .title = "Close?", .body = "Close tab", .accept_label = "Close" }, testConfirmAccept, testConfirmCancel, null);
+    try std.testing.expect(!host.overlay_preview_placement.visible);
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    try fixture.expectSilent();
+}
+
+test "win32 paste-confirm-replace: a failed button write restores the original preview and Allow" {
+    try checkConfirmWriteFailure(false);
+}
+
+test "win32 paste-confirm-replace: a failed preview restore refuses the original read once" {
+    try checkConfirmWriteFailure(true);
+}
+
+fn checkConfirmWriteFailure(comptime fail_restore: bool) !void {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    host.overlay_preview_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_edit_class);
+    defer host.overlay_preview_hwnd = null;
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello", null);
+
+    host.test_confirm_write = &struct {
+        fn write(h: *Host, hwnd: HWND, text: [:0]const u16) !void {
+            if (fail_restore and hwnd == h.overlay_preview_hwnd and std.mem.eql(u16, text, std.unicode.utf8ToUtf16LeStringLiteral("hello")))
+                return error.ConfirmRestoreFailed;
+            try std.testing.expect(sys.SetWindowTextW(hwnd, text.ptr) != 0);
+            // A failing control can already have consumed the new text.
+            if (hwnd == h.overlay_accept_hwnd and std.mem.eql(u16, text, std.unicode.utf8ToUtf16LeStringLiteral("Close"))) {
+                try expectControlText(h.overlay_preview_hwnd.?, "replacement");
+                return error.ConfirmWriteFailed;
+            }
+        }
+    }.write;
+    const result = host.showConfirm(.{
+        .title = "Close?",
+        .body = "Close tab",
+        .contents = "replacement",
+        .accept_label = "Close",
+    }, testConfirmAccept, testConfirmCancel, null);
+    host.test_confirm_write = null;
+    if (fail_restore) {
+        try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+        try std.testing.expectError(error.ConfirmRestoreFailed, result);
+        try fixture.expectReply("\x1b]52;p;\x1b\\");
+    } else {
+        try std.testing.expectError(error.ConfirmWriteFailed, result);
+        try std.testing.expect(host.programConfirmOpen());
+        try expectControlText(host.overlay_preview_hwnd.?, "hello");
+        try expectControlText(host.overlay_accept_hwnd.?, "Allow");
+        host.confirm_payload.?.armed_at_ms = 0;
+        host.invokeConfirmAccept();
+        try fixture.expectReply("\x1b]52;p;aGVsbG8=\x1b\\");
+    }
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    host.invokeConfirmAccept();
+    host.invokeConfirmCancel();
+    try fixture.expectSilent();
+}
+
 test "win32 paste-confirm-oom: Allow still answers the original OSC 52 read once" {
     try checkPasteConfirmOom(.allow);
 }

@@ -97,6 +97,17 @@ pub const ConfirmPayload = struct {
     /// every other prompt.
     close_scope: ?confirm_text.CloseScope = null,
 
+    fn confirmFacts(self: ConfirmPayload) overlay_view.Facts.Confirm {
+        return .{
+            .title = self.title,
+            .body = self.body,
+            .accept = self.accept_label,
+            .cancel = self.cancel_label,
+            .caption = if (self.preview) |preview| preview.caption else "",
+            .keeps_body = self.keeps_body,
+        };
+    }
+
     pub fn deinit(self: *ConfirmPayload, alloc: std.mem.Allocator) void {
         alloc.free(self.title);
         alloc.free(self.body);
@@ -106,31 +117,28 @@ pub const ConfirmPayload = struct {
     }
 };
 
-fn beginConfirmOverlay(
-    host: *Host,
-    payload: ConfirmPayload,
-    ensure_controls: *const fn (*Host) anyerror!void,
-    present: *const fn (*Host) anyerror!void,
-) !void {
+fn beginConfirmOverlay(host: *Host, payload: ConfirmPayload) !void {
     // Lazy control creation finishes by resetting the overlay to its hidden
     // baseline. Do that before installing the confirm payload so first-use
     // initialization cannot discard the labels, body, and callbacks.
-    try ensure_controls(host);
+    try host.ensureOverlayControls();
     var previous = host.confirm_payload;
-    host.confirm_payload = payload;
-    // The caller frees the new payload on failure. Restore an open prompt
-    // or, on first use, hide any controls that presentation already showed.
-    errdefer {
-        host.confirm_payload = previous;
-        if (previous == null) {
+    if (previous == null) {
+        host.confirm_payload = payload;
+        errdefer {
+            // The caller still owns the failed prompt.
+            host.confirm_payload = null;
             host.hideOverlay();
-        } else {
-            // Layout can already have shown or hidden the preview.
-            host.invalidateOverlayText();
-            runUiActionOrLog("confirm layout restore failed", host.layout());
         }
+        return host.showOverlay(.confirm, null);
     }
-    try present(host);
+
+    host.showConfirmOverlay(payload) catch |err| {
+        // Never leave Allow armed for bytes the preview may no longer
+        // show. The original payload and operation are still installed.
+        if (err == error.ConfirmRestoreFailed) host.invokeConfirmCancel();
+        return err;
+    };
 
     // As in hideOverlay, dismiss only after the prompt is gone. The
     // requester installs its new operation when showConfirm returns.
@@ -936,13 +944,17 @@ pub const HostControls = struct {
             .on_accept = on_accept,
             .on_cancel = on_cancel,
             .userdata = userdata,
-        }, &Host.ensureOverlayControls, &Host.showConfirmOverlay);
+        });
     }
 
-    pub fn showConfirmOverlay(self: *Host) !void {
-        if (self.overlay_mode != .confirm or self.overlay_edit_hwnd == null)
-            return self.showOverlay(.confirm, null);
+    fn writeConfirmText(self: *Host, hwnd: HWND, text: [:0]const u16) !void {
+        if (@import("builtin").is_test) {
+            if (self.test_confirm_write) |write| return write(self, hwnd, text);
+        }
+        if (sys.SetWindowTextW(hwnd, text.ptr) == 0) return lastError();
+    }
 
+    pub fn showConfirmOverlay(self: *Host, payload: ConfirmPayload) !void {
         // The existing controls are already in confirm mode. Prepare all
         // their new text before changing any of them: restoring an old
         // prompt after an allocation failure must not need another allocation.
@@ -950,10 +962,10 @@ pub const HostControls = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const scratch = arena.allocator();
-        var facts = self.overlayFacts("");
-        facts.banner = null;
-        const text = try overlay_view.compose(scratch, facts);
-        const preview = self.confirm_payload.?.preview;
+        // Dismissal and opening together clear the feedback line. Kept
+        // messages wait for the banner and never appear in a prompt.
+        const text = try overlay_view.compose(scratch, .{ .mode = .confirm, .confirm = payload.confirmFacts() });
+        const preview = payload.preview;
         const Change = struct {
             hwnd: ?HWND,
             cache: *?[:0]const u8,
@@ -979,24 +991,38 @@ pub const HostControls = struct {
             change.previous = try std.unicode.utf8ToUtf16LeAllocZ(scratch, change.cache.* orelse "");
         }
 
-        try self.layout();
-        try self.setOverlayDefaultBanner(.confirm);
         for (changes, 0..) |change, i| {
             if (change.owned == null) continue;
-            if (sys.SetWindowTextW(change.hwnd.?, change.wide.ptr) == 0) {
-                const err = lastError();
-                for (changes[0..i]) |written| {
-                    if (written.owned != null) _ = sys.SetWindowTextW(written.hwnd.?, written.previous.ptr);
+            writeConfirmText(self, change.hwnd.?, change.wide) catch |err| {
+                // Include the failing HWND. It may have changed its text
+                // before reporting failure. Try every restore even if one fails.
+                var restored = true;
+                for (changes[0 .. i + 1]) |written| {
+                    if (written.owned == null) continue;
+                    writeConfirmText(self, written.hwnd.?, written.previous) catch {
+                        if (written.cache.*) |old| alloc.free(old);
+                        written.cache.* = null;
+                        restored = false;
+                    };
                 }
+                if (!restored) return error.ConfirmRestoreFailed;
                 return err;
-            }
+            };
         }
         for (changes) |change| {
             const owned = change.owned orelse continue;
             if (change.cache.*) |old| alloc.free(old);
             change.cache.* = owned;
         }
+        self.confirm_payload = payload;
+        self.commitConfirmBanners();
         self.invalidateOverlayText();
+        // Both prompts reserve the same band. The preview floats over
+        // the panes, so place it only now, without a fallible pane layout.
+        if (self.last_layout_client_rect) |rect| {
+            var changed = false;
+            _ = self.layoutChromeForRect(rect, &changed);
+        }
         finishConfirmOverlay(self, self.overlay_accept_hwnd orelse return, self.overlay_cancel_hwnd orelse return);
     }
 
@@ -1129,14 +1155,7 @@ pub const HostControls = struct {
                     .pinned = self.app.launcher_quick_slot_keys,
                 } } else .unavailable
             else if (self.profiles_requested) .detecting else .unavailable,
-            .confirm = if (self.confirm_payload) |payload| .{
-                .title = payload.title,
-                .body = payload.body,
-                .accept = payload.accept_label,
-                .cancel = payload.cancel_label,
-                .caption = if (payload.preview) |preview| preview.caption else "",
-                .keeps_body = payload.keeps_body,
-            } else null,
+            .confirm = if (self.confirm_payload) |payload| payload.confirmFacts() else null,
         };
     }
 

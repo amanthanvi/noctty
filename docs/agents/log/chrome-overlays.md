@@ -3,12 +3,12 @@
 Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
-- The 2026-04-17 canonical non-modal confirmation entry says `showConfirm` hides the previous overlay first. An open confirmation now stays until its replacement succeeds (2026-12-13 paste prompt replacement in clipboard.md).
+- The 2026-04-17 canonical non-modal confirmation entry says `showConfirm` hides the previous overlay first. An open confirmation now stays until its replacement succeeds, unless restoring its controls fails and it must be cancelled (2026-12-13 paste prompt replacement in clipboard.md).
 - 2026-09-10 "The terminal Surface is the TOPMOST child": true only for the first pane; see the 2026-10-15 `raiseChildToTop` entry in chrome-tabs-paint.md.
 - 2026-10-11 "Host banners and the update notice are on screen now" (BANNER-01): (1) its `.info` countdown "only while shown" counted a banner as shown once it was laid out visible in a visible window that was neither minimized nor cloaked, not once it was painted, so a UI thread that stayed busy past the countdown cleared the banner at its first idle moment (the 2026-10-20 FLAKY-D3D11-BANNER-UIA-01 entry in test-harnesses.md); since D3D11-BANNER-COUNTDOWN (#557) the countdown starts at the banner's first paint (`Host.banner_painted`), not when the message is set: the 2026-10-25 "An `.info` banner counts down from its first paint" entry in this file. (2) Its "Failures that used to be `.info` are `.err`" list missed a failed manual update check, which is now an `.err` banner too: the 2026-10-25 UPDATE-CHECK-FAILURE-SEVERITY entry in this file.
 
 See also:
-- The 2026-12-13 paste prompt replacement entry in clipboard.md covers control text, pending operations and the timing of dismissal.
+- The 2026-12-13 paste prompt replacement entry in clipboard.md covers control text and rollback, banner handling, pending operations and the timing of dismissal.
 - 2026-04-17 "`HostOverlayMode.confirm` is the canonical non-modal confirmation path": its "AGENTS.md:89" is the 2026-04-17 `Host.invokeConfirmAccept` entry in this file.
 - 2026-04-17 "Palette EN_CHANGE re-entry guard": its "AGENTS.md:75" was the 2026-04-16 Settings entry on `suppress_edit_events`, since rewritten as the 2026-04-16 "Settings owns the explicit 25-key persistence allowlist" entry in settings.md, which no longer describes the guard; the guard is `suppress_edit_events` in `win32_settings.zig`.
 - Custom `command-palette-entry` strings after a config reload (`RepeatableCommand.clone` rebuilds `value_c` through `Command.cval`): the 2026-10-19 `RepeatableCommand.clone` entry (#493) in config.md.
