@@ -21,6 +21,15 @@ allowed at most four channel levels of difference, one percent differing
 pixels, and 0.1 percent of pixels over two levels. Recovery and physical-size
 restoration must reproduce each backend's original frame exactly.
 
+The full run includes an OpenGL Kitty animation case. Use
+`-KittyAnimationOnly` to run it alone. The child transmits a red image and
+two frames, composes blue over green, deletes the blue source, places the
+image and loops. With the cursor hidden and the child silent, offscreen
+readbacks must show red, blue and red again without a redraw request.
+The child then stops playback and edits the root to green. Samples over
+the next 1.5 seconds must stay green. This case needs an OpenGL 4.3 driver
+and is excluded from `-WarpOnly`.
+
 Coverage includes device reconstruction, allocation/Present/creation/library
 failure escalation, resize, synthetic DPI scaling, minimized visibility,
 idle occlusion probes, tabs/splits and pane closure, streaming output under

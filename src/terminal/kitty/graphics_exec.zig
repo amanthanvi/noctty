@@ -46,6 +46,23 @@ pub fn execute(
     // this can change.
     var quiet = cmd.quiet;
 
+    // A direct frame may fail even before a LoadingImage exists (e.g.
+    // ENOENT or conflicting identifiers). Reply once, then discard its
+    // remaining chunks, including bare m=... commands parsed as a=t.
+    const images = &terminal.screens.active.kitty_images;
+    if (images.discarding_frame) switch (cmd.control) {
+        .transmit, .transmit_and_display, .transmit_animation_frame => {
+            const tx = cmd.transmission().?;
+            images.discarding_frame = tx.medium == .direct and tx.more_chunks;
+            if (tx.medium == .direct) return null;
+        },
+        else => {},
+    };
+    defer if (cmd.control == .transmit_animation_frame and images.loading == null) {
+        const tx = cmd.control.transmit_animation_frame.transmission;
+        images.discarding_frame = tx.medium == .direct and tx.more_chunks;
+    };
+
     // The protocol makes i and I mutually exclusive for every action, so this
     // must happen before dispatch and before an action can mutate storage.
     // https://sw.kovidgoyal.net/kitty/graphics-protocol/#requesting-image-ids-from-the-terminal
@@ -484,6 +501,9 @@ fn transmitAnimationFrame(
         var result = loading.response;
         loading.addData(alloc, cmd.data) catch |err| {
             encodeError(&result, err);
+            loading.destroy(alloc);
+            storage.loading = null;
+            storage.discarding_frame = cmd.transmission().?.more_chunks;
             return result;
         };
 
@@ -542,7 +562,7 @@ fn transmitAnimationFrame(
     };
     loading.frame = .{
         .cmd = f,
-        .image_generation = img.generation,
+        .image_transmission = img.transmission,
     };
     loading.response.id = img.id;
 
@@ -583,7 +603,7 @@ fn completeAnimationFrame(
 
     // Re-resolve the image: it may have been deleted, evicted, or
     // replaced while the frame data was being transmitted. The saved
-    // generation pins the exact image the load started against.
+    // transmission pins the exact image even across playback ticks.
     var img = storage.imagePtrByIdOrNumber(
         loading.image.id,
         loading.image.number,
@@ -591,7 +611,7 @@ fn completeAnimationFrame(
         result.message = "ENOENT: image not found";
         return result;
     };
-    if (img.generation != loading.frame.?.image_generation) {
+    if (img.transmission != loading.frame.?.image_transmission) {
         result.message = "ENOENT: image not found";
         return result;
     }
@@ -994,6 +1014,7 @@ fn delete(
     const storage = &terminal.screens.active.kitty_images;
 
     // Every delete command aborts an incomplete chunked upload.
+    storage.discarding_frame = false;
     if (storage.loading) |loading| {
         loading.destroy(alloc);
         storage.loading = null;
@@ -1100,12 +1121,13 @@ fn loadAndAddImage(
     return .{ .image = img, .display = display_ };
 }
 
-const EncodeableError = Image.Error || Allocator.Error;
+const EncodeableError = Image.Error || Allocator.Error || error{StorageFull};
 
 /// Encode an error code into a message for a response.
 fn encodeError(r: *Response, err: EncodeableError) void {
     switch (err) {
         error.OutOfMemory => r.message = "ENOMEM: out of memory",
+        error.StorageFull => r.message = "ENOSPC: animation frame storage full",
         error.InsufficientData => r.message = "ENODATA: insufficient data",
         error.InvalidData => r.message = "EINVAL: invalid data",
         error.DecompressionFailed => r.message = "EINVAL: decompression failed",

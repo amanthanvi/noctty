@@ -331,12 +331,15 @@ pub fn updateFrame(self: *Windows, state: *renderer.State, cursor_blink_visible:
     switch (self.active) {
         .opengl => |v| return v.updateFrame(state, cursor_blink_visible),
         .d3d11 => |v| {
-            const result = try v.updateFrame(state, cursor_blink_visible);
+            var result = try v.updateFrame(state, cursor_blink_visible);
             // Images include Kitty graphics and the generated hint overlay.
             if (v.images.hasLiveImages() and !self.fallback_blocked) {
                 if (!self.pending_fallback) log.warn("D3D11 does not support terminal images; using OpenGL", .{});
                 self.pending_fallback = true;
             }
+            // Only OpenGL draws images. Keep the first deadline for the
+            // switch, but don't keep waking D3D11 if OpenGL was rejected.
+            if (!self.pending_fallback) result.kitty_due_ms = null;
             return result;
         },
     }

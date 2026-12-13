@@ -57,9 +57,9 @@ fork with scheduled merge windows; see the
 - Bracketed paste, mouse tracking, OSC 8 hyperlinks, OSC 10 / 11 / 52 (all
   OSC 52 selectors target the single native Windows clipboard).
 - Bidi, combining marks, grapheme cluster rendering.
-- Kitty graphics protocol and inline image display. Sixel is passed through
-  by the bundled ConPTY but not decoded or drawn; see
-  [inline graphics](windows.md#inline-graphics-replies-sixel-and-memory).
+- Kitty graphics protocol, including animated inline images on OpenGL.
+  The bundled ConPTY passes Sixel through. Noctty does not decode or draw it.
+  See [inline graphics](windows.md#inline-graphics-replies-sixel-and-memory).
 - Kitty keyboard protocol with press, repeat, and release events, Caps Lock
   and Num Lock state, and left/right modifier identity.
 - Shell integration for bash, zsh, fish, elvish, nushell, PowerShell, and

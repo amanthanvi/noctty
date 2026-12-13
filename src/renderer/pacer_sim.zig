@@ -50,6 +50,8 @@ fail_drain: bool = false,
 // The terminal, which termio and the renderer share under State.mutex.
 /// Something the next frame update draws (`render_dirty.needsFrame`).
 work: bool = false,
+/// Optional real image storage, driven by this simulation's clock.
+kitty_terminal: ?*@import("../terminal/main.zig").Terminal = null,
 /// Synchronized output (mode 2026) holds the frame.
 sync: bool = false,
 /// The cursor's blinking mode.
@@ -400,8 +402,17 @@ pub fn update(sim: *Sim, request: Pacer.Update) Pacer.UpdateResult {
         sim.reserved = false;
         return .{ .updated = .{ .cursor_blinking = sim.blinking, .held = true, .presented = false } };
     }
+    const kitty_due_ms = if (!sim.sync and sim.kitty_terminal != null)
+        @import("image.zig").kittyAnimationDeadline(sim.kitty_terminal.?, sim.now_ns / ns_per_ms)
+    else
+        null;
     sim.present(true);
-    return .{ .updated = .{ .cursor_blinking = sim.blinking, .held = sim.sync, .presented = true } };
+    return .{ .updated = .{
+        .cursor_blinking = sim.blinking,
+        .held = sim.sync,
+        .presented = true,
+        .kitty_due_ms = kitty_due_ms,
+    } };
 }
 
 pub fn draw(sim: *Sim) bool {

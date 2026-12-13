@@ -662,7 +662,8 @@ pub const ScreenPlan = struct {
         }
 
         // Images oldest first: the decoder restores them in this order and
-        // stamps increasing generations, preserving eviction age.
+        // stamps fresh transmission IDs. A tick can restamp an older
+        // image's content generation without changing its eviction age.
         const images = try alloc.alloc(*const Image, storage.images.count());
         errdefer alloc.free(images);
         {
@@ -671,8 +672,8 @@ pub const ScreenPlan = struct {
             while (it.next()) |img| : (i += 1) images[i] = img;
             std.sort.pdq(*const Image, images, {}, struct {
                 fn lessThan(_: void, lhs: *const Image, rhs: *const Image) bool {
-                    if (lhs.generation != rhs.generation) {
-                        return lhs.generation < rhs.generation;
+                    if (lhs.transmission != rhs.transmission) {
+                        return lhs.transmission < rhs.transmission;
                     }
                     return lhs.id < rhs.id;
                 }
@@ -1770,12 +1771,12 @@ fn decodeLoading(
     errdefer loading.deinit(alloc);
 
     // A frame load completes only against the image it started on, which
-    // is identified by its generation. Stamps are process-local, so use
+    // is identified by its transmission. Stamps are process-local, so use
     // the restored image's fresh one.
     if (frame) |f| loading.frame = .{
         .cmd = f,
-        .image_generation = if (storage.imagePtrByIdOrNumber(id, number)) |img|
-            img.generation
+        .image_transmission = if (storage.imagePtrByIdOrNumber(id, number)) |img|
+            img.transmission
         else
             0,
     };
@@ -2648,6 +2649,29 @@ test "golden snapshot with an unknown record in every position" {
             testDecode(corrupted, test_decode_options),
         );
     }
+}
+
+test "a playback tick does not change eviction order across a snapshot" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    var t = try testAnimationTerminal();
+    defer t.deinit(testing.allocator);
+    const storage = &t.screens.active.kitty_images;
+    const limit = storage.total_bytes;
+    try testCommand(&t, "a=t,f=32,s=1,v=1,i=6,q=2", &testPixels(4, .{ 0, 0, 0, 255 }));
+    try testing.expectEqual(@as(?u64, 50), storage.animationTick(testing.io, 0));
+    try testing.expectEqual(@as(?u64, 70), storage.animationTick(testing.io, 50));
+    try testing.expect(storage.imageById(5).?.generation > storage.imageById(6).?.generation);
+
+    const encoded = try testEncode(&t);
+    defer testing.allocator.free(encoded);
+    var restored = try testDecode(encoded, .{
+        .max_continuation_bytes = 0,
+        .kitty_image_storage_limit = limit,
+    });
+    defer restored.deinit(testing.allocator);
+    const images = &restored.screens.active.kitty_images;
+    try testing.expect(images.imageById(5) == null);
+    try testing.expect(images.imageById(6) != null);
 }
 
 test "decode with a smaller limit keeps the newest images" {

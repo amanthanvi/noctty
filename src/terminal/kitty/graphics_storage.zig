@@ -162,6 +162,10 @@ pub const ImageStorage = struct {
     /// by a delete command or by a transmission that uses another medium.
     loading: ?*LoadingImage = null,
 
+    /// A rejected direct frame still owns its continuation chunks. They
+    /// carry no frame identifiers and would otherwise start a new image.
+    discarding_frame: bool = false,
+
     /// The limits of what medium types are allowed for image loading.
     image_limits: LoadingImage.Limits = .direct,
 
@@ -1249,10 +1253,14 @@ pub const ImageStorage = struct {
         io: std.Io,
         alloc: Allocator,
         img: *Image,
-    ) Allocator.Error!void {
+    ) (Allocator.Error || error{StorageFull})!void {
         if (img.format == .rgba) return;
         const old = img.data.bytes() orelse return;
 
+        // Even an in-place frame edit or composition can grow the root
+        // image. Check the replacement before allocating or mutating it.
+        const new_len = @as(usize, img.width) * img.height * 4;
+        if (new_len > self.total_limit -| (self.total_bytes - old.len)) return error.StorageFull;
         const rgba = try pixel.rgbaFromFormat(alloc, img.format, old);
         self.total_bytes -= old.len;
         self.total_bytes += rgba.len;
@@ -1279,12 +1287,9 @@ pub const ImageStorage = struct {
     ) Allocator.Error!void {
         if (bytes > self.total_limit) return error.OutOfMemory;
 
-        const total_bytes = self.total_bytes + bytes;
-        if (total_bytes > self.total_limit) {
-            const req_bytes = total_bytes - self.total_limit;
-            // Excess this large cannot be recovered by evicting other
-            // images (evictImageExcept also requires it).
-            if (req_bytes > self.total_limit) return error.OutOfMemory;
+        const available = self.total_limit -| self.total_bytes;
+        if (bytes > available) {
+            const req_bytes = bytes - available;
             log.info("evicting images for animation frame, evicting={}", .{req_bytes});
             if (!self.evictImageExcept(
                 io,
@@ -1836,8 +1841,9 @@ pub const ImageStorage = struct {
             alloc.free(removed.data);
         }
 
-        // Fix up the current frame.
-        const removed_idx: u32 = if (number == 1) 0 else number - 2;
+        // current_index includes the root, unlike frames.items. Removing
+        // the displayed middle frame changes the pixels at that index.
+        const removed_idx = number - 1;
         const remaining: u32 = @intCast(anim.frames.items.len);
         if (anim.current_index > remaining) {
             anim.current_index = remaining;

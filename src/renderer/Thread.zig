@@ -97,9 +97,8 @@ followup_h: xev.Timer,
 followup_c: xev.Completion = .{},
 followup_reset_c: xev.Completion = .{},
 
-/// The timer used for draw calls. Draw calls don't update from the
-/// terminal state so they're much cheaper. They're used for animation
-/// and are paused when the terminal is not focused.
+/// The animation timer. Shader-only ticks can draw the current frame,
+/// while a due Kitty frame needs a new terminal snapshot.
 draw_h: xev.Timer,
 draw_c: xev.Completion = .{},
 draw_reset_c: xev.Completion = .{},
@@ -578,9 +577,8 @@ fn drawFrameWithReservation(self: *Thread, now: bool, repaint_reserved: bool) bo
 
 /// renderer.Thread's adapter at the pacer's frame seam (`Pacer.turn`): the
 /// mailbox drain, the terminal reads, the frame update and its present, and
-/// the libxev timers. Public for termio's Kitty animation refusal tests,
-/// which ask its `animation()` (stream_handler.zig, KITTYANIM).
-pub const Frame = struct {
+/// the libxev timers.
+const Frame = struct {
     t: *Thread,
 
     pub fn drain(f: Frame) Pacer.Drained {
@@ -632,7 +630,7 @@ pub const Frame = struct {
         return state.terminal.modes.get(.cursor_blinking);
     }
 
-    /// Null when the animation timer is not wanted.
+    /// Draw-only cadence. Kitty deadlines come from the locked snapshot.
     pub fn animation(f: Frame) ?Pacer.AnimationWake {
         const t = f.t;
         if (comptime @hasDecl(rendererpkg.Renderer, "hasPendingPresentation")) {
@@ -704,6 +702,7 @@ pub const Frame = struct {
         return .{ .updated = .{
             .cursor_blinking = cursor_blinking,
             .held = held,
+            .kitty_due_ms = if (frame_update) |done| done.kitty_due_ms else null,
             .presented = t.drawFrameWithReservation(false, repaint_reserved),
         } };
     }

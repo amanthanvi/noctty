@@ -570,6 +570,8 @@ test "split dim uniforms blend in gamma space" {
 pub const CommonFrameUpdate = struct {
     cursor_blinking: bool,
     output_progress: ?renderer.State.OutputProgress = null,
+    /// Absolute on the renderer pacer's monotonic clock.
+    kitty_due_ms: ?u64 = null,
     /// Synchronized output (mode 2026) held the frame, so nothing
     /// was rebuilt and the previous frame is still current.
     synchronized_output: bool = false,
@@ -1764,6 +1766,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 overlay_features: []const Overlay.Feature,
                 cursor_blinking: bool,
                 output_progress: renderer.State.OutputProgress,
+                kitty_due_ms: ?u64,
             };
 
             // Update all our data as tightly as possible within the mutex.
@@ -1817,6 +1820,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // matches below.
                 const pre_update_rows = self.terminal_state.rows;
                 const pre_update_cols = self.terminal_state.cols;
+
+                // Advance before both the placement snapshot and the dirty
+                // stamp. A tick changes the displayed image's generation.
+                const kitty_due_ms = if (state.terminal.screens.active.kitty_images.images.count() != 0)
+                    @import("image.zig").kittyAnimationDeadline(
+                        state.terminal,
+                        @import("../os/monotonic.zig").nowNs() / std.time.ns_per_ms,
+                    )
+                else
+                    null;
 
                 // Begin the update of our terminal state. Work that
                 // doesn't require terminal access (e.g. style
@@ -1919,6 +1932,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .overlay_features = overlay_features,
                     .cursor_blinking = cursor_blinking,
                     .output_progress = state.outputProgress(),
+                    .kitty_due_ms = kitty_due_ms,
                 };
             };
 
@@ -2071,6 +2085,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return .{
                 .cursor_blinking = critical.cursor_blinking,
                 .output_progress = output_progress,
+                .kitty_due_ms = critical.kitty_due_ms,
             };
         }
 

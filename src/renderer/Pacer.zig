@@ -128,7 +128,7 @@ pub const UpdateResult = union(enum) {
     /// A queued paint still holds the repaint reservation. Nothing ran.
     coalesced,
     /// `cursor_blinking` is the mode in the snapshot the update drew.
-    updated: struct { cursor_blinking: bool, held: bool, presented: bool },
+    updated: struct { cursor_blinking: bool, held: bool, presented: bool, kitty_due_ms: ?u64 = null },
 };
 
 clock: Clock,
@@ -148,8 +148,12 @@ update_owed: bool = false,
 repaint_owed: bool = false,
 
 /// What `frame.animation()` reported when an input it depends on last
-/// changed. The animation timer runs while it is set.
+/// changed. A shader or an occluded D3D11 present needs periodic draws.
 animating: ?AnimationWake = null,
+
+/// The active screen's next Kitty frame needs an update, even with no
+/// output or cursor blink. Keep the deadline absolute across other wakes.
+kitty_due_ms: ?u64 = null,
 
 followup: Deadline = .{},
 animation: Deadline = .{},
@@ -241,9 +245,10 @@ pub fn turn(self: *Pacer, trigger: Trigger, frame: anytype) void {
                 // share one present slot per interval, and a draw-only tick
                 // would keep the slot while presenting stale frame data
                 // (#297).
-                if (self.update_owed) {
+                const kitty_due = if (self.kitty_due_ms) |at| self.nowMs() >= at else false;
+                if (self.update_owed or kitty_due) {
                     t.followup = self.pass(&t, .animation, frame);
-                } else {
+                } else if (self.animating != null) {
                     self.draw(frame);
                 }
                 if (!t.animation) self.reconcileAnimation(&t, frame, frame.inputs());
@@ -278,8 +283,14 @@ fn pass(self: *Pacer, t: *Turn, kind: Pass, frame: anytype) bool {
         .blink_visible = self.blink_visible,
         .present_held = present_held,
     })) {
-        .coalesced => {},
+        // The queued paint owns the retry wake. Don't keep polling a
+        // missed Kitty deadline while the UI thread is still painting.
+        .coalesced => self.kitty_due_ms = null,
         .updated => |updated| {
+            self.kitty_due_ms = updated.kitty_due_ms;
+            // A new or shortened gap can bring the timer forward. A
+            // stopped animation lets its last pending run lapse.
+            if (self.kitty_due_ms != null and self.animating == null) t.animation = true;
             if (!updated.cursor_blinking) self.blink_visible = true;
             if (in.focused and updated.cursor_blinking) self.armBlink(t, blinkIntervalMs());
             // A held update stays owed: termio's 1 s reset always wakes the
@@ -351,6 +362,7 @@ fn reconcile(
     // Hidden panes skip updateFrame, so a pane shown again presents a fresh
     // frame at once rather than an interval after its last one.
     if (changes.contains(.visibility) and in.visible) self.slot_ms = 0;
+    if (!in.visible) self.kitty_due_ms = null;
     if (changes.contains(.repaint)) self.repaint_owed = true;
     // Focus and input show the cursor and restart its blink; losing focus
     // lets a queued blink run lapse.
@@ -413,9 +425,14 @@ fn arm(self: *Pacer, t: *Turn, frame: anytype) void {
     if (!t.followup and !t.animation) return;
     const delay_ms = self.presentDelayMs(frame.inputs()) orelse return;
     if (t.followup) self.armDeadline(frame, .followup, &self.followup, delay_ms);
-    if (t.animation) if (self.animating) |wake| {
+    if (!t.animation) return;
+    if (self.animating) |wake| {
+        // Shader ticks already run at the pane's frame rate. While the
+        // D3D11 backend reports occlusion, keep its slower presentation retry.
         self.armDeadline(frame, .animation, &self.animation, @max(wake.delay_ms, delay_ms));
-    };
+    } else if (self.kitty_due_ms) |at| {
+        self.armDeadline(frame, .animation, &self.animation, @max(at -| self.nowMs(), delay_ms));
+    }
 }
 
 /// A focus or power change can shorten a slow pending deadline; nothing

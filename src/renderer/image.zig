@@ -9,6 +9,15 @@ const Overlay = @import("Overlay.zig");
 
 const log = std.log.scoped(.renderer_image);
 
+/// Tick under the same lock as the render snapshot, before it reads the
+/// image generations. The pacer and the snapshot use the same monotonic
+/// clock, so time spent building the frame counts toward its gap.
+pub fn kittyAnimationDeadline(t: *terminal.Terminal, now_ms: u64) ?u64 {
+    const storage = &t.screens.active.kitty_images;
+    const delay = storage.animationTick(global.io(), now_ms) orelse return null;
+    return now_ms +| delay;
+}
+
 /// Pending image data that needs to be uploaded to the GPU. It is CPU data,
 /// shared by the images of both graphics APIs (`ForAPI`), so a renderer that
 /// falls back from D3D11 to OpenGL keeps it.
