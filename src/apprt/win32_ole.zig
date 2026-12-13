@@ -16,8 +16,14 @@ pub fn htmlFormat() win32_types.UINT {
 }
 
 /// Borrow an HDROP; its caller retains ownership (DragFinish for WM_DROPFILES,
-/// ReleaseStgMedium for OLE). Paths are converted and formatted identically.
-pub fn extractHdrop(alloc: std.mem.Allocator, handle: *anyopaque, mods: drop.Modifiers) ![]u8 {
+/// ReleaseStgMedium for OLE). Paths are converted and formatted according to
+/// `style`.
+pub fn extractHdrop(
+    alloc: std.mem.Allocator,
+    handle: *anyopaque,
+    mods: drop.Modifiers,
+    style: drop.FilePathStyle,
+) ![]u8 {
     const count = sys.DragQueryFileW(handle, 0xFFFFFFFF, null, 0);
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     defer {
@@ -39,7 +45,7 @@ pub fn extractHdrop(alloc: std.mem.Allocator, handle: *anyopaque, mods: drop.Mod
         errdefer alloc.free(path);
         try paths.append(alloc, path);
     }
-    return drop.formatFilePayload(alloc, paths.items, mods);
+    return drop.formatFilePayloadForStyle(alloc, paths.items, mods, style);
 }
 
 test "HDROP extraction preserves UTF-16 CJK and surrogate-pair paths and modifiers" {
@@ -60,17 +66,48 @@ test "HDROP extraction preserves UTF-16 CJK and surrogate-pair paths and modifie
     _ = sys.GlobalUnlock(handle);
 
     const alloc = std.testing.allocator;
-    const plain = try extractHdrop(alloc, handle, .{});
+    const plain = try extractHdrop(alloc, handle, .{}, .windows);
     defer alloc.free(plain);
     try std.testing.expectEqualStrings("C:\\中\\😀.txt \"C:\\Program Files\\é.txt\"", plain);
-    const parent = try extractHdrop(alloc, handle, .{ .shift = true });
+    const parent = try extractHdrop(alloc, handle, .{ .shift = true }, .windows);
     defer alloc.free(parent);
     try std.testing.expectEqualStrings("C:\\中 \"C:\\Program Files\"", parent);
-    const raw = try extractHdrop(alloc, handle, .{ .ctrl = true });
+    const raw = try extractHdrop(alloc, handle, .{ .ctrl = true }, .windows);
     defer alloc.free(raw);
     try std.testing.expectEqualStrings("C:\\中\\😀.txt C:\\Program Files\\é.txt", raw);
     // Extraction borrows the handle, so it remains available to its owner.
     try std.testing.expectEqual(@as(win32_types.UINT, 2), sys.DragQueryFileW(handle, 0xFFFFFFFF, null, 0));
+}
+
+test "wsl-drop-paste: HDROP extraction formats WSL POSIX paths and preserves non-WSL paths" {
+    const Header = extern struct {
+        pFiles: u32 = @sizeOf(@This()),
+        point: win32_types.POINT = .{ .x = 0, .y = 0 },
+        fNC: i32 = 0,
+        fWide: i32 = 1,
+    };
+    const names = std.unicode.utf8ToUtf16LeStringLiteral("C:\\a b\\it's.txt\x00\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt\x00");
+    const name_bytes = std.mem.sliceAsBytes(names[0 .. names.len + 1]);
+    const header: Header = .{};
+    const handle = sys.GlobalAlloc(2, @sizeOf(Header) + name_bytes.len) orelse return error.OutOfMemory;
+    defer _ = sys.GlobalFree(handle);
+    const locked: [*]u8 = @ptrCast(sys.GlobalLock(handle) orelse return error.OutOfMemory);
+    @memcpy(locked[0..@sizeOf(Header)], std.mem.asBytes(&header));
+    @memcpy(locked[@sizeOf(Header)..][0..name_bytes.len], name_bytes);
+    _ = sys.GlobalUnlock(handle);
+
+    const alloc = std.testing.allocator;
+    const win_out = try extractHdrop(alloc, handle, .{}, .windows);
+    defer alloc.free(win_out);
+    try std.testing.expectEqualStrings("\"C:\\a b\\it's.txt\" \\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt", win_out);
+
+    const wsl_matched = try extractHdrop(alloc, handle, .{}, .{ .wsl = .{ .distro = "Ubuntu" } });
+    defer alloc.free(wsl_matched);
+    try std.testing.expectEqualStrings("'/mnt/c/a b/it'\\''s.txt' '/home/me/f.txt'", wsl_matched);
+
+    const wsl_implicit = try extractHdrop(alloc, handle, .{}, .{ .wsl = .{ .distro = null } });
+    defer alloc.free(wsl_implicit);
+    try std.testing.expectEqualStrings("'/mnt/c/a b/it'\\''s.txt' '\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt'", wsl_implicit);
 }
 
 pub const HRESULT = win32_types.HRESULT;
