@@ -665,6 +665,15 @@ pub const Host = struct {
     /// new button too, since whether Explorer keeps old progress is not
     /// observable.
     taskbar_button_shows: bool = false,
+    /// The last button was showing progress when it disappeared. A clear
+    /// accepted after re-show may have targeted a button that no longer
+    /// exists, so repeat it on subsequent announcements of this show.
+    taskbar_replay_clear: bool = false,
+    /// A failed delivery gets one request to replace the shared interface
+    /// and at most three local retries, all on this window's UI thread.
+    taskbar_reconnect: bool = false,
+    taskbar_retry_count: u8 = 0,
+    taskbar_retry_at: ?u64 = null,
     /// Retry failed label syncs even after layout has committed button placements.
     tab_buttons_dirty: bool = false,
     next_tab_id: u32 = 1,
@@ -3069,6 +3078,7 @@ pub const Host = struct {
     pub const paintPaletteList = palette_controller.HostControls.paintPaletteList;
 
     pub fn deinit(self: *Host) void {
+        self.taskbarButtonLost();
         self.power_notifications.deinit();
         // Stop the tween heartbeat timer before we tear down the
         // scheduler — leaving a SetTimer bound to a destroyed HWND
@@ -5666,7 +5676,8 @@ pub const Host = struct {
     /// Update the taskbar button when what it should show is not what it
     /// last showed. Runs wherever tab status is recomputed and wherever a
     /// tab leaves or joins the strip, so a background tab's news, its
-    /// acknowledgement and its closing all reach the button without a timer.
+    /// acknowledgement and its closing reach the button immediately. Only
+    /// a failed delivery needs a timer, which bypasses this equality check.
     /// The whole report is compared, not the attention alone: a pane's
     /// config can make its own value eligible while the attention stays.
     /// A window that is not shown is left to the sync that follows its show
@@ -5676,18 +5687,53 @@ pub const Host = struct {
         self.app.syncTaskbarProgressForHost(self.id);
     }
 
-    /// Explorer made this window's taskbar button (the registered
-    /// `TaskbarButtonCreated` message). A new button shows nothing, so what
-    /// the window has now is applied even when it is what a sync last
-    /// recorded; `syncTaskbarProgressForHost` compares only to skip nothing
-    /// over nothing.
+    /// A pre-hide message can arrive after re-show. GetMessageTime refers
+    /// to the last dequeued message, and two shows can share a tick. Accept
+    /// visible announcements and replay even an apparently successful clear.
     pub fn taskbarButtonCreated(self: *Host) void {
-        // A message queued before a hide can arrive after it, when the
-        // window has no button: readiness belongs to the button of the
-        // current show, whose own message comes after that show.
         const hwnd = self.hwnd orelse return;
         if (sys.IsWindowVisible(hwnd) == 0) return;
         self.app.taskbarButtonReady(self);
+    }
+
+    pub fn taskbarButtonLost(self: *Host) void {
+        if (self.taskbar_button_ready) self.taskbar_replay_clear = self.taskbar_button_shows;
+        self.taskbar_button_ready = false;
+        self.stopTaskbarRetry();
+    }
+
+    pub fn stopTaskbarRetry(self: *Host) void {
+        if (self.taskbar_retry_at != null) {
+            if (self.hwnd) |hwnd| _ = sys.KillTimer(hwnd, c.TASKBAR_RETRY_TIMER_ID);
+            self.taskbar_retry_at = null;
+        }
+        self.taskbar_retry_count = 0;
+        self.taskbar_reconnect = false;
+    }
+
+    pub fn scheduleTaskbarRetry(self: *Host, reconnect: bool) void {
+        const hwnd = self.hwnd orelse return;
+        const delays = [_]UINT{ 100, 500, 2000 };
+        if (!self.taskbar_button_ready or self.taskbar_retry_at != null or
+            self.taskbar_retry_count >= delays.len) return;
+        if (self.taskbar_retry_count == 0) self.taskbar_reconnect = reconnect;
+        const delay = delays[self.taskbar_retry_count];
+        self.taskbar_retry_count += 1;
+        if (sys.SetTimer(hwnd, c.TASKBAR_RETRY_TIMER_ID, delay, null) == 0) {
+            log.warn("taskbar retry timer failed err={d}", .{sys.GetLastError()});
+            return;
+        }
+        self.taskbar_retry_at = sys.GetTickCount64() + delay;
+    }
+
+    /// KillTimer leaves queued messages behind. A tick from a previous
+    /// delivery must not consume a newer deadline or restart a stopped retry.
+    pub fn taskbarRetryTick(self: *Host) void {
+        const at = self.taskbar_retry_at orelse return;
+        if (sys.GetTickCount64() < at) return;
+        if (self.hwnd) |hwnd| _ = sys.KillTimer(hwnd, c.TASKBAR_RETRY_TIMER_ID);
+        self.taskbar_retry_at = null;
+        if (self.taskbar_button_ready) self.app.syncTaskbarProgressForHost(self.id);
     }
 
     fn refreshAllTabStatus(self: *Host) void {

@@ -128,6 +128,27 @@ pub const ApplyError = error{
     ResetProgressStateFailed,
 };
 
+/// Explorer can replace the primary taskbar without replacing the desktop.
+/// Neither window alone identifies the shell that announced a button.
+pub const Shell = struct {
+    desktop: HWND,
+    tray: HWND,
+
+    pub fn current() ?Shell {
+        if (builtin.is_test) {
+            const recorder = testing.current orelse return null;
+            return .{
+                .desktop = recorder.shell orelse return null,
+                .tray = recorder.tray orelse return null,
+            };
+        }
+        return .{
+            .desktop = sys.GetShellWindow() orelse return null,
+            .tray = sys.FindWindowW(std.unicode.utf8ToUtf16LeStringLiteral("Shell_TrayWnd"), null) orelse return null,
+        };
+    }
+};
+
 pub const TaskbarProgress = struct {
     taskbar: *ITaskbarList3,
 
@@ -196,6 +217,7 @@ pub const testing = struct {
     pub const Recorder = struct {
         iface: ITaskbarList3 = .{ .vtbl = &vtbl },
         shell: ?HWND = null,
+        tray: ?HWND = null,
         init_calls: usize = 0,
         release_calls: usize = 0,
         fail_init: bool = false,

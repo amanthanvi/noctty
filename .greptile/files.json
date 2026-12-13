@@ -383,6 +383,7 @@
         "src/apprt/win32/app.zig",
         "src/apprt/win32/registry.zig",
         "src/apprt/win32/chrome_scene.zig",
+        "src/apprt/win32/consts.zig",
         "src/apprt/win32/host.zig",
         "src/apprt/win32/quick_terminal_host.zig",
         "src/apprt/win32/session.zig",

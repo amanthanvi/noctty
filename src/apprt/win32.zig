@@ -12871,6 +12871,10 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 if (host) |v| v.bannerExpiryTick();
                 return 0;
             }
+            if (wParam == c.TASKBAR_RETRY_TIMER_ID) {
+                if (host) |v| v.taskbarRetryTick();
+                return 0;
+            }
             if (wParam == c.INPUT_MODE_TIMER_ID) {
                 _ = sys.KillTimer(hwnd, c.INPUT_MODE_TIMER_ID);
                 if (host) |v| {
@@ -13458,7 +13462,7 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 // button, so the button made at the next show is waited for
                 // the same way.
                 const pos: *const WINDOWPOS = @ptrFromInt(@as(usize, @bitCast(lParam)));
-                if (pos.flags & c.SWP_HIDEWINDOW != 0) v.taskbar_button_ready = false;
+                if (pos.flags & c.SWP_HIDEWINDOW != 0) v.taskbarButtonLost();
                 if (pos.flags & c.SWP_SHOWWINDOW != 0) v.app.syncTaskbarProgressForHost(v.id);
             }
             return result;
@@ -13571,6 +13575,7 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
 
         c.WM_DESTROY => {
             if (host) |v| {
+                v.taskbarButtonLost();
                 v.destroyChildControls();
                 v.app.detachShellCompositorWindow(hwnd);
                 v.power_notifications.deinit();
@@ -28414,6 +28419,7 @@ const TaskbarFixture = struct {
         }
         // Two distinct window handles stand in for successive shells.
         self.recorder.shell = w.host.hwnd;
+        self.recorder.tray = w.host.hwnd;
         win32_taskbar_progress.testing.current = &self.recorder;
         w.app.taskbar_progress = self.recorder.progress();
     }
@@ -28432,6 +28438,13 @@ const TaskbarFixture = struct {
 
     fn created(host: *Host) void {
         _ = hostWindowProc(host.hwnd.?, host.app.taskbar_button_created_msg, 0, 0);
+    }
+
+    // Advance only a live deadline. The normal WM_TIMER handler still has
+    // to reject stale ticks, disarm the HWND timer and decide what to send.
+    fn retry(host: *Host) void {
+        if (host.taskbar_retry_at != null) host.taskbar_retry_at = 0;
+        _ = hostWindowProc(host.hwnd.?, c.WM_TIMER, c.TASKBAR_RETRY_TIMER_ID, 0);
     }
 
     // STATIC does not run the host wndproc. Deliver the position change
@@ -28518,7 +28531,8 @@ test "win32 a taskbar button is told nothing until Explorer says it exists, then
             // Hidden again, and the block ends while it is: the show records
             // the cleared report before the new button is ready, and that
             // button's message still applies the clear, since the button
-            // last showed the block. A later message has nothing to clear.
+            // last showed the block. Even a successful first clear can
+            // be a post to a missing button after a late notification.
             TaskbarFixture.show(&w.host, false);
             try sendProgramStatusForTest(&w.app, &w.p, "7501;state=idle");
             try std.testing.expectEqual(@as(?win32_taskbar_progress.ProgressReport, null), w.host.taskbarReportNow());
@@ -28528,8 +28542,12 @@ test "win32 a taskbar button is told nothing until Explorer says it exists, then
             _ = hostWindowProc(hwnd, button_created, 0, 0);
             try std.testing.expectEqual(@as(usize, 4), recorder.state_calls);
             try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .no_progress), recorder.last_state);
+            w.app.syncTaskbarProgressForHost(w.host.id);
+            try std.testing.expectEqual(4, recorder.state_calls);
+            // The actual new button receives the clear too.
             _ = hostWindowProc(hwnd, button_created, 0, 0);
-            try std.testing.expectEqual(@as(usize, 4), recorder.state_calls);
+            try std.testing.expectEqual(5, recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, recorder.last_state.?);
         }
     }.body);
 }
@@ -28575,6 +28593,227 @@ test "win32 taskbar waits through a missing shell and replays only to replacemen
             w.app.syncTaskbarProgressForHost(w.host.id);
             try std.testing.expectEqual(5, f.recorder.state_calls);
             try std.testing.expectEqual(w.other_host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
+test "win32 taskbar tracks taskbar replacement independently of the desktop and DPI" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 10 };
+            TaskbarFixture.created(&w.host);
+            const broadcast = sys.RegisterWindowMessageW(std.unicode.utf8ToUtf16LeStringLiteral("TaskbarCreated"));
+            try std.testing.expect(broadcast != 0);
+            _ = hostWindowProc(w.host.hwnd.?, broadcast, 0, 0);
+            w.app.syncTaskbarProgressForHost(w.host.id);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+
+            // Same desktop, different tray, with no observation of the gap.
+            f.recorder.tray = w.other_host.hwnd;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(40, f.recorder.last_value.?.completed);
+
+            f.recorder.tray = null;
+            w.app.syncTaskbarProgressForHost(w.host.id);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            f.recorder.tray = w.host.hwnd;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(4, f.recorder.state_calls);
+        }
+    }.body);
+}
+
+test "win32 taskbar retries a failed clear without another report or button and stops on success" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 10 };
+            TaskbarFixture.created(&w.host);
+            f.recorder.fail_clear = true;
+            w.front.taskbar_progress = null;
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expect(w.host.taskbar_retry_at != null);
+
+            // A queued tick can belong to an older deadline.
+            const deadline = w.host.taskbar_retry_at;
+            w.host.taskbar_retry_at = std.math.maxInt(u64);
+            const hwnd = w.host.hwnd.?;
+            _ = hostWindowProc(hwnd, c.WM_TIMER, c.TASKBAR_RETRY_TIMER_ID, 0);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            w.host.taskbar_retry_at = deadline;
+            f.recorder.fail_clear = false;
+
+            // Take the actual HWND timer message from the private thread.
+            // STATIC needs the same manual forwarding as for position changes.
+            const until = sys.GetTickCount64() + 2000;
+            while (w.host.taskbar_retry_at != null and sys.GetTickCount64() < until) {
+                var msg: MSG = undefined;
+                if (sys.PeekMessageW(&msg, hwnd, c.WM_TIMER, c.WM_TIMER, c.PM_REMOVE) == 0) {
+                    try std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
+                    continue;
+                }
+                if (msg.message == c.WM_QUIT) {
+                    sys.PostQuitMessage(@bitCast(@as(u32, @truncate(msg.wParam))));
+                    break;
+                }
+                try std.testing.expectEqual(c.TASKBAR_RETRY_TIMER_ID, msg.wParam);
+                _ = hostWindowProc(hwnd, msg.message, msg.wParam, msg.lParam);
+            }
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+            try std.testing.expectEqual(0, sys.KillTimer(w.host.hwnd.?, c.TASKBAR_RETRY_TIMER_ID));
+            TaskbarFixture.retry(&w.host);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(0, f.recorder.init_calls);
+        }
+    }.body);
+}
+
+test "win32 taskbar caps failed deliveries and starts fresh for a changed report" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 60 };
+            f.recorder.fail_state = true;
+            TaskbarFixture.created(&w.host);
+            for (0..6) |_| TaskbarFixture.retry(&w.host);
+            try std.testing.expectEqual(4, f.recorder.state_calls);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+
+            w.front.taskbar_progress = .{ .state = .set, .progress = 70 };
+            w.host.syncTaskbarAttention();
+            f.recorder.fail_state = false;
+            TaskbarFixture.retry(&w.host);
+            try std.testing.expectEqual(6, f.recorder.state_calls);
+            try std.testing.expectEqual(70, f.recorder.last_value.?.completed);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+        }
+    }.body);
+}
+
+test "win32 taskbar cancels a retry on hide, shell loss and host destruction" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            const hwnd = w.host.hwnd.?;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 60 };
+            f.recorder.fail_state = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_retry_at != null);
+            TaskbarFixture.show(&w.host, false);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+            try std.testing.expectEqual(0, sys.KillTimer(hwnd, c.TASKBAR_RETRY_TIMER_ID));
+            TaskbarFixture.show(&w.host, true);
+            TaskbarFixture.retry(&w.host);
+            try std.testing.expectEqual(1, f.recorder.state_calls);
+
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_retry_at != null);
+            f.recorder.shell = null;
+            TaskbarFixture.retry(&w.host);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+
+            f.recorder.shell = hwnd;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_retry_at != null);
+            // Only deliver the host's teardown. The fixture still owns STATIC.
+            defer w.host.hwnd = hwnd;
+            _ = hostWindowProc(hwnd, c.WM_DESTROY, 0, 0);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+            try std.testing.expectEqual(0, sys.KillTimer(hwnd, c.TASKBAR_RETRY_TIMER_ID));
+        }
+    }.body);
+}
+
+test "win32 taskbar failed reconnect serves only the announcing window and coalesces failures" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 15 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 30 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.created(&w.other_host);
+            f.recorder.fail_state = true;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 50 };
+            w.host.syncTaskbarAttention();
+            w.other.taskbar_progress = .{ .state = .set, .progress = 65 };
+            w.other_host.syncTaskbarAttention();
+            try std.testing.expectEqual(4, f.recorder.state_calls);
+
+            f.recorder.fail_state = false;
+            f.recorder.fail_init = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(5, f.recorder.state_calls);
+            try std.testing.expectEqual(w.host.hwnd, f.recorder.last_hwnd);
+            try std.testing.expect(w.other_host.taskbar_retry_at != null);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(0, f.recorder.release_calls);
+            TaskbarFixture.retry(&w.other_host);
+            try std.testing.expectEqual(65, f.recorder.last_value.?.completed);
+        }
+    }.body);
+}
+
+test "win32 taskbar a failed peer replay retries locally without another shared replacement" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 15 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 30 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.created(&w.other_host);
+            f.recorder.fail_clear = true;
+            w.front.taskbar_progress = null;
+            w.host.syncTaskbarAttention();
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(5, f.recorder.state_calls);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(6, f.recorder.state_calls);
+            f.recorder.fail_clear = false;
+            TaskbarFixture.retry(&w.host);
+            try std.testing.expectEqual(7, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+            try std.testing.expectEqual(w.host.hwnd, f.recorder.last_hwnd);
         }
     }.body);
 }
