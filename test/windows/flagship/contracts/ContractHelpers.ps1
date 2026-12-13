@@ -126,6 +126,35 @@ function Get-YamlStepBlock {
     $stepMatches[0].Value
 }
 
+# A job's `steps:` sequence: the lines after its one job-level `steps:` key, up
+# to the next job-level key or the job's end. Get-YamlStepBlock alone scans
+# whatever text it is given, so over a whole job it also finds a `- name:` line
+# that sits in a block scalar of job metadata (`env:`, `concurrency:`), where
+# no step runs.
+function Get-YamlJobStepsText {
+    param(
+        [Parameter(Mandatory)] [string] $JobText,
+        [Parameter(Mandatory)] [string] $Source
+    )
+
+    $sequences = [regex]::Matches($JobText, '(?ms)^    steps:[ \t]*(?:#[^\r\n]*)?\r?\n(?<items>.*?)(?=^ {0,4}[^\s#]|\z)')
+    if ($sequences.Count -ne 1) {
+        throw "Expected exactly one job-level steps sequence; found $($sequences.Count): $Source"
+    }
+    $sequences[0].Groups['items'].Value
+}
+
+# Get-YamlStepBlock within the job's steps sequence only.
+function Get-YamlJobStepBlock {
+    param(
+        [Parameter(Mandatory)] [string] $JobText,
+        [Parameter(Mandatory)] [string] $Name,
+        [Parameter(Mandatory)] [string] $Source
+    )
+
+    Get-YamlStepBlock -Content (Get-YamlJobStepsText -JobText $JobText -Source $Source) -Name $Name -Source $Source
+}
+
 function Assert-DeferredZigFixtureExecution {
     param(
         [Parameter(Mandatory)] [string] $WorkflowText,
