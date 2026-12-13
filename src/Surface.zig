@@ -3531,15 +3531,20 @@ pub fn pwd(
 }
 
 /// Opens the text of a link or a path the user picked. A file the text names
-/// is opened by its resolved path; anything else goes to the opener as
-/// written, which refuses what it must.
+/// is opened by its resolved path, with the line and column the text named
+/// after it (`apprt.action.OpenUrl.location`); anything else goes to the
+/// opener as written, which refuses what it must.
 ///
 /// Must be called without the renderer state mutex held (see
 /// `resolvePathForOpening`).
 pub fn openLinkText(self: *Surface, text: []const u8) !void {
-    const resolved_path = try self.resolvePathForOpening(text);
-    defer if (resolved_path) |p| self.alloc.free(p);
-    try self.openUrl(.{ .kind = .unknown, .url = resolved_path orelse text });
+    const link = try self.resolvePathForOpening(text);
+    defer if (link) |found| found.deinit(self.alloc);
+    try self.openUrl(.{
+        .kind = .unknown,
+        .url = if (link) |found| found.path else text,
+        .location = if (link) |found| found.location else null,
+    });
 }
 
 /// The path to open for link text, when that is not the text itself
@@ -3551,7 +3556,7 @@ pub fn openLinkText(self: *Surface, text: []const u8) !void {
 fn resolvePathForOpening(
     self: *Surface,
     path: []const u8,
-) Allocator.Error!?[]const u8 {
+) Allocator.Error!?internal_os.local_path.Link {
     const terminal_pwd: ?[]const u8 = if (std.fs.path.isAbsolute(path))
         null
     else
@@ -3569,7 +3574,7 @@ fn resolvePathForOpening(
         self.alloc.free(resolved);
         return null;
     };
-    return resolved;
+    return .{ .path = resolved };
 }
 
 /// Whether this pane runs WSL, as its launch command says
@@ -3601,14 +3606,68 @@ test "only a pane that is not WSL reads /c/x as C:\\x (#514)" {
     surface.io.backend = .{ .exec = undefined };
 
     surface.io.backend.exec.subprocess.wsl_launch = false;
-    const got = try surface.resolvePathForOpening(text);
-    defer if (got) |p| alloc.free(p);
-    try std.testing.expect(got != null);
-    try std.testing.expect(std.ascii.eqlIgnoreCase(file, got.?));
+    const got = try surface.resolvePathForOpening(text) orelse return error.TestExpectedLink;
+    defer got.deinit(alloc);
+    try std.testing.expect(std.ascii.eqlIgnoreCase(file, got.path));
 
     // In WSL `/c/x` is a Linux path: left to the opener as written, as before.
     surface.io.backend.exec.subprocess.wsl_launch = true;
     try std.testing.expect(try surface.resolvePathForOpening(text) == null);
+}
+
+test "link text hands the opener the file and the line and column it named" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.zig", .data = "" });
+    const file = try tmp.dir.realPathFileAlloc(std.testing.io, "main.zig", alloc);
+    defer alloc.free(file);
+    if (!configpkg.windows_shell.isDriveAbsolutePath(file)) return error.SkipZigTest;
+
+    const Hook = struct {
+        var url_buf: [1024]u8 = undefined;
+        var url_len: usize = 0;
+        var location: ?internal_os.local_path.Location = null;
+        var count: usize = 0;
+
+        fn open(_: *Surface, action: apprt.action.OpenUrl) anyerror!void {
+            count += 1;
+            if (action.url.len > url_buf.len) return error.TestUrlTooLong;
+            @memcpy(url_buf[0..action.url.len], action.url);
+            url_len = action.url.len;
+            location = action.location;
+        }
+    };
+    Hook.count = 0;
+    test_open_url = &Hook.open;
+    defer test_open_url = null;
+
+    // Absolute text never reads the pwd, so the surface needs only its
+    // allocator and its launch.
+    const surface = try alloc.create(Surface);
+    defer alloc.destroy(surface);
+    surface.alloc = alloc;
+    surface.io.backend = .{ .exec = undefined };
+    surface.io.backend.exec.subprocess.wsl_launch = false;
+
+    const located = try std.fmt.allocPrint(alloc, "{s}:142:9", .{file});
+    defer alloc.free(located);
+    try surface.openLinkText(located);
+    try std.testing.expectEqual(@as(usize, 1), Hook.count);
+    try std.testing.expectEqualStrings(file, Hook.url_buf[0..Hook.url_len]);
+    try std.testing.expectEqualDeep(@as(?internal_os.local_path.Location, .{ .line = 142, .col = 9 }), Hook.location);
+
+    // Text with no location, or that names no file, carries none.
+    const missing = try std.fmt.allocPrint(alloc, "{s}.missing:3", .{file});
+    defer alloc.free(missing);
+    for ([_][]const u8{ file, missing }) |text| {
+        try surface.openLinkText(text);
+        try std.testing.expectEqualStrings(text, Hook.url_buf[0..Hook.url_len]);
+        try std.testing.expect(Hook.location == null);
+    }
+    try std.testing.expectEqual(@as(usize, 3), Hook.count);
 }
 
 /// Returns the x/y coordinate of where the IME (Input Method Editor)
