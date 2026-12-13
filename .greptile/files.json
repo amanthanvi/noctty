@@ -411,6 +411,10 @@
       "scope": [
         "build.zig",
         "build.zig.zon",
+        "build.zig.zon.*",
+        "flake.nix",
+        "flake.lock",
+        "nix/**",
         "src/build/**",
         "src/extra/pkg-config.zig",
         "src/update/**",
