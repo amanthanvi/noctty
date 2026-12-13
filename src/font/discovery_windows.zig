@@ -598,13 +598,13 @@ pub const Windows = struct {
                     record.path = path;
                     records.appendAssumeCapacity(try copyRecord(alloc, record));
                 }
-                cache.note(p.key, first, faces.len);
+                cache.note(p.key, first, faces);
                 continue;
             };
 
             if (comptime builtin.is_test) if (self.test_scan_hook) |hook| hook.call(hook.ctx, self, path);
             const complete = try scanPath(alloc, lib, path, &records);
-            if (probe) |p| if (complete) cache.note(p.key, first, records.items.len - first);
+            if (probe) |p| if (complete) cache.note(p.key, first, records.items[first..]);
         }
 
         if (self.scanStopped()) return error.ScanStopped;

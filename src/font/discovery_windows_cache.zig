@@ -11,6 +11,7 @@ const xdg = @import("../os/xdg.zig");
 const isDriveAbsolutePath = @import("../os/path.zig").isDriveAbsolutePath;
 const sys = @import("../apprt/win32/sys.zig");
 const win = @import("../apprt/win32_types.zig");
+const windows_ext = @import("../os/windows_ext.zig");
 const Record = @import("discovery_windows.zig").Windows.Record;
 const Hash = std.crypto.hash.Blake3;
 const Key = [Hash.digest_length]u8;
@@ -40,6 +41,10 @@ pub fn openDir(alloc: Allocator) !std.Io.Dir {
     const root = std.fs.path.dirname(path) orelse return error.InvalidCacheRoot;
     if (!isDriveAbsolutePath(root) or root.len > std.os.windows.PATH_MAX_WIDE)
         return error.InvalidCacheRoot;
+    switch (windows_ext.driveTypeForLetter(root[0])) {
+        windows_ext.DRIVE_FIXED, windows_ext.DRIVE_REMOVABLE, windows_ext.DRIVE_RAMDISK => {},
+        else => return error.InvalidCacheRoot,
+    }
     const dir = try std.Io.Dir.cwd().createDirPathOpen(io, root, .{
         .open_options = .{ .follow_symlinks = false },
     });
@@ -102,10 +107,18 @@ pub fn probe(path: []const u8) ?Probe {
 
 /// Capture ranges, not pointers into the growing scan result. Only complete
 /// files are noted, in live order. A missing group is dropped on rewrite.
-pub fn note(self: *Cache, key: Key, first: usize, count: usize) void {
-    if (!self.writable or count == 0 or count > max_collection) return;
-    if (!self.entries.contains(key)) self.changed = true;
-    self.groups.append(self.arena.allocator(), .{ .key = key, .first = first, .count = count }) catch {
+pub fn note(self: *Cache, key: Key, first: usize, faces: []const Record) void {
+    if (!self.writable or faces.len == 0 or faces.len > max_collection) return;
+    if (!self.entries.contains(key)) {
+        // Retry odd names next time without rewriting all the other files.
+        for (faces) |face| {
+            for (names(face)) |name| if (name) |n| {
+                if (!validName(n)) return;
+            };
+        }
+        self.changed = true;
+    }
+    self.groups.append(self.arena.allocator(), .{ .key = key, .first = first, .count = faces.len }) catch {
         self.writable = false;
     };
 }
@@ -164,20 +177,11 @@ pub fn save(self: *Cache, dir: std.Io.Dir, records: []const Record) !void {
     defer output.deinit();
     const w = &output.writer;
     try w.writeAll(header);
-    groups: for (self.groups.items) |group| {
-        const start = output.written().len;
+    for (self.groups.items) |group| {
         try w.writeAll(&group.key);
         try w.writeInt(u16, @intCast(group.count), .little);
         for (records[group.first..][0..group.count]) |face| {
-            writeFace(w, face) catch |err| switch (err) {
-                // One odd name in a collection should not prevent caching
-                // thousands of other files. Retry just this file next time.
-                error.InvalidName => {
-                    w.end = start;
-                    continue :groups;
-                },
-                else => return err,
-            };
+            try writeFace(w, face);
             if (output.written().len > max_bytes - Hash.digest_length) return;
         }
     }
@@ -187,11 +191,42 @@ pub fn save(self: *Cache, dir: std.Io.Dir, records: []const Record) !void {
 
     // No writer lock required. The next scan validates every entry even
     // if two instances saw different snapshots and raced to replace it.
+    try replaceOnce(dir, output.written());
+}
+
+/// std.Io's Windows rename retries access denied for several seconds.
+/// Publish through the same exclusive handle, or leave the old cache alone.
+fn replaceOnce(dir: std.Io.Dir, data: []const u8) !void {
+    const w = std.os.windows;
     const io = global.io();
-    var tmp = try dir.createFileAtomic(io, filename, .{ .replace = true });
-    defer tmp.deinit(io);
-    try tmp.file.writeStreamingAll(io, output.written());
-    try tmp.replace(io);
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    var leaf: [16]u16 = undefined;
+    for (std.fmt.bytesToHex(random, .lower), &leaf) |c, *unit| unit.* = c;
+    const tmp: std.Io.File = .{
+        .handle = try sys.openFileOnce(&leaf, .{
+            .dir = dir.handle,
+            .access_mask = win.SYNCHRONIZE | win.GENERIC_WRITE | windows_ext.DELETE,
+            .share_access = 0,
+            .creation = @backingInt(w.FILE.CREATE_DISPOSITION.CREATE),
+        }),
+        .flags = .{ .nonblocking = false },
+    };
+    defer tmp.close(io);
+    var status: w.IO_STATUS_BLOCK = undefined;
+    errdefer {
+        var delete: w.FILE.DISPOSITION.INFORMATION = .{ .DeleteFile = .TRUE };
+        _ = w.ntdll.NtSetInformationFile(tmp.handle, &status, &delete, @sizeOf(@TypeOf(delete)), .Disposition);
+    }
+    try tmp.writeStreamingAll(io, data);
+    var rename: w.FILE.RENAME_INFORMATION = .init(.{
+        .Flags = .{ .REPLACE_IF_EXISTS = true },
+        .RootDirectory = dir.handle,
+        .FileName = std.unicode.utf8ToUtf16LeStringLiteral(filename),
+    });
+    const buf = rename.toBuffer();
+    if (w.ntdll.NtSetInformationFile(tmp.handle, &status, buf.ptr, @intCast(buf.len), .Rename) != .SUCCESS)
+        return error.CacheWriteFailed;
 }
 
 const Flags = packed struct(u8) {
@@ -251,6 +286,10 @@ fn readFace(r: *std.Io.Reader, index: i32) !Record {
     return face;
 }
 
+fn names(face: Record) [5]?[:0]const u8 {
+    return .{ face.family_name, face.style_name, face.full_name, face.typographic_family, face.typographic_style };
+}
+
 fn writeFace(w: *std.Io.Writer, face: Record) !void {
     const flags: Flags = .{
         .monospace = face.monospace,
@@ -264,15 +303,68 @@ fn writeFace(w: *std.Io.Writer, face: Record) !void {
     };
     try w.writeByte(@bitCast(flags));
     try w.writeInt(u16, face.weight, .little);
-    for ([_]?[:0]const u8{ face.family_name, face.style_name, face.full_name, face.typographic_family, face.typographic_style }) |maybe| {
+    for (names(face)) |maybe| {
         const name = maybe orelse continue;
-        if (!validName(name)) return error.InvalidName;
         try w.writeAll(name[0 .. name.len + 1]);
     }
     if (face.weight_axis) |axis| {
         try w.writeInt(i32, @intFromFloat(axis.minimum * 65536), .little);
         try w.writeInt(i32, @intFromFloat(axis.maximum * 65536), .little);
     }
+}
+
+test "font cache detects a same-size rewrite with the old last-write time" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "font.ttf", .data = "old" });
+    const path = try tmp.dir.realPathFileAlloc(io, "font.ttf", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const original = probe(path) orelse return error.TestUnexpectedResult;
+    const before = blk: {
+        defer original.file.close(io);
+        break :blk try original.file.stat(io);
+    };
+    try io.sleep(.fromMilliseconds(32), .awake);
+    {
+        const file = try tmp.dir.createFile(io, "font.ttf", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "new");
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = before.mtime } });
+    }
+    const rewritten = probe(path) orelse return error.TestUnexpectedResult;
+    defer rewritten.file.close(io);
+    const after = try rewritten.file.stat(io);
+    try std.testing.expectEqual(before.inode, after.inode);
+    try std.testing.expectEqual(before.size, after.size);
+    try std.testing.expectEqual(before.mtime, after.mtime);
+    if (before.ctime.nanoseconds == after.ctime.nanoseconds) return error.SkipZigTest;
+    try std.testing.expect(!std.mem.eql(u8, &original.key, &rewritten.key));
+}
+
+test "font cache leaves a busy destination intact and cleans up the temporary file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try replaceOnce(tmp.dir, "old");
+    {
+        const held = try sys.openFileOnce(std.unicode.utf8ToUtf16LeStringLiteral(filename), .{
+            .dir = tmp.dir.handle,
+            .access_mask = win.GENERIC_READ | win.SYNCHRONIZE,
+            .share_access = win.FILE_SHARE_READ,
+            .creation = win.FILE_OPEN,
+        });
+        defer std.os.windows.CloseHandle(held);
+        try std.testing.expectError(error.CacheWriteFailed, replaceOnce(tmp.dir, "new"));
+    }
+    var iter = tmp.dir.iterate();
+    const entry = try iter.next(io) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(filename, entry.name);
+    try std.testing.expect(try iter.next(io) == null);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("old", try tmp.dir.readFile(io, filename, &buf));
+    try replaceOnce(tmp.dir, "new");
+    try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, filename, &buf));
 }
 
 test "font cache validates collection sizes and fields even with a valid checksum" {
@@ -302,6 +394,12 @@ test "font cache validates collection sizes and fields even with a valid checksu
         .variable = true,
         .coverage = null,
     };
+    var uncacheable = face;
+    uncacheable.family_name = "Invalid\x1b";
+    var skipped = Cache.init(testing.allocator, null);
+    defer skipped.deinit();
+    skipped.note(key, 0, &.{ face, uncacheable });
+    try testing.expect(!skipped.changed and skipped.groups.items.len == 0);
     try writeFace(&w, face);
     try writeFace(&w, face);
     const end = w.end;
