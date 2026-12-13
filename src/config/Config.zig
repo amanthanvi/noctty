@@ -3911,6 +3911,10 @@ keybind: Keybinds = .{},
 /// 1 is fully opaque and a value of 0 is fully transparent. A value less than 0
 /// or greater than 1 will be clamped to the nearest valid value.
 ///
+/// When text is both faint (SGR 2) and reversed (SGR 7), noctty blends the
+/// foreground toward the cell background before swapping the colors. Either
+/// order gives the same subdued background and fully opaque text.
+///
 /// Available since Ghostty 1.2.0.
 @"faint-opacity": f64 = 0.5,
 
