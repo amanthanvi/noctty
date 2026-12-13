@@ -28393,31 +28393,77 @@ test "win32 a window that something else shows brings its taskbar button up to d
     }.body);
 }
 
+const TaskbarFixture = struct {
+    w: ToastTestWindow = .{},
+    recorder: win32_taskbar_progress.testing.Recorder = .{},
+
+    fn init(self: *TaskbarFixture, two_windows: bool) !void {
+        const w = &self.w;
+        try w.init(two_windows);
+        errdefer self.deinit();
+        w.app.taskbar_button_created_msg = sys.RegisterWindowMessageW(std.unicode.utf8ToUtf16LeStringLiteral("TaskbarButtonCreated"));
+        try std.testing.expect(w.app.taskbar_button_created_msg != 0);
+        w.front.core().config.progress_style = true;
+        w.p.core().config.progress_style = true;
+        for (w.app.registry.hosts.items) |host| {
+            const hwnd = try createTestHostWindow();
+            host.hwnd = hwnd;
+            host.active_tab = 0;
+            setWindowData(hwnd, host);
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
+        }
+        // Two distinct window handles stand in for successive shells.
+        self.recorder.shell = w.host.hwnd;
+        win32_taskbar_progress.testing.current = &self.recorder;
+        w.app.taskbar_progress = self.recorder.progress();
+    }
+
+    fn deinit(self: *TaskbarFixture) void {
+        for (self.w.app.registry.hosts.items) |host| {
+            const hwnd = host.hwnd orelse continue;
+            setWindowData(hwnd, null);
+            _ = sys.DestroyWindow(hwnd);
+            host.hwnd = null;
+        }
+        self.w.app.taskbar_progress = null;
+        win32_taskbar_progress.testing.current = null;
+        self.w.deinit();
+    }
+
+    fn created(host: *Host) void {
+        _ = hostWindowProc(host.hwnd.?, host.app.taskbar_button_created_msg, 0, 0);
+    }
+
+    // STATIC does not run the host wndproc. Deliver the position change
+    // after ShowWindow has changed IsWindowVisible.
+    fn show(host: *Host, visible: bool) void {
+        const hwnd = host.hwnd.?;
+        _ = sys.ShowWindow(hwnd, if (visible) c.SW_SHOWNOACTIVATE else c.SW_HIDE);
+        const flag: UINT = if (visible) c.SWP_SHOWWINDOW else c.SWP_HIDEWINDOW;
+        const pos: WINDOWPOS = .{
+            .hwnd = hwnd,
+            .hwndInsertAfter = null,
+            .x = 0,
+            .y = 0,
+            .cx = 0,
+            .cy = 0,
+            .flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | flag,
+        };
+        _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+    }
+};
+
 test "win32 a taskbar button is told nothing until Explorer says it exists, then what the window shows" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {
         fn body() !void {
-            var w: ToastTestWindow = .{};
-            try w.init(false);
-            defer w.deinit();
-            // The calls a sync makes, which a private desktop's failed
-            // `HrInit` otherwise leaves unseen.
-            var recorder: win32_taskbar_progress.testing.Recorder = .{};
-            w.app.taskbar_progress = recorder.progress();
-            defer w.app.taskbar_progress = null;
-            const button_created = sys.RegisterWindowMessageW(std.unicode.utf8ToUtf16LeStringLiteral("TaskbarButtonCreated"));
-            try std.testing.expect(button_created != 0);
-            w.app.taskbar_button_created_msg = button_created;
-            w.front.core().config.progress_style = true;
-            w.p.core().config.progress_style = true;
-            const hwnd = try createTestHostWindow();
-            defer _ = sys.DestroyWindow(hwnd);
-            w.host.hwnd = hwnd;
-            defer w.host.hwnd = null;
-            setWindowData(hwnd, &w.host);
-            defer setWindowData(hwnd, null);
-            w.host.active_tab = 0;
-            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            const recorder = &f.recorder;
+            const hwnd = w.host.hwnd.?;
+            const button_created = w.app.taskbar_button_created_msg;
 
             // Shown, and a tab behind the front one blocks, before Explorer
             // has made the button: the sync records what the button should
@@ -28425,16 +28471,7 @@ test "win32 a taskbar button is told nothing until Explorer says it exists, then
             try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
             const blocked: ?win32_taskbar_progress.ProgressReport = .{ .state = .pause, .progress = 100 };
             try std.testing.expectEqual(blocked, w.host.taskbar_report);
-            var pos: WINDOWPOS = .{
-                .hwnd = hwnd,
-                .hwndInsertAfter = null,
-                .x = 0,
-                .y = 0,
-                .cx = 0,
-                .cy = 0,
-                .flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW,
-            };
-            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            TaskbarFixture.show(&w.host, true);
             try std.testing.expect(!w.host.taskbar_button_ready);
             try std.testing.expectEqual(@as(usize, 0), recorder.state_calls);
             try std.testing.expectEqual(@as(usize, 0), recorder.value_calls);
@@ -28465,16 +28502,12 @@ test "win32 a taskbar button is told nothing until Explorer says it exists, then
             // the hide) makes nothing ready. The test window's class is not
             // the host's, so the position changes are handed to the host's
             // procedure as `ShowWindow` would.
-            _ = sys.ShowWindow(hwnd, c.SW_HIDE);
-            pos.flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_HIDEWINDOW;
-            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            TaskbarFixture.show(&w.host, false);
             try std.testing.expect(!w.host.taskbar_button_ready);
             _ = hostWindowProc(hwnd, button_created, 0, 0);
             try std.testing.expect(!w.host.taskbar_button_ready);
             try std.testing.expectEqual(@as(usize, 2), recorder.state_calls);
-            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
-            pos.flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW;
-            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            TaskbarFixture.show(&w.host, true);
             try std.testing.expect(!w.host.taskbar_button_ready);
             try std.testing.expectEqual(@as(usize, 2), recorder.state_calls);
             _ = hostWindowProc(hwnd, button_created, 0, 0);
@@ -28486,14 +28519,10 @@ test "win32 a taskbar button is told nothing until Explorer says it exists, then
             // the cleared report before the new button is ready, and that
             // button's message still applies the clear, since the button
             // last showed the block. A later message has nothing to clear.
-            _ = sys.ShowWindow(hwnd, c.SW_HIDE);
-            pos.flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_HIDEWINDOW;
-            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            TaskbarFixture.show(&w.host, false);
             try sendProgramStatusForTest(&w.app, &w.p, "7501;state=idle");
             try std.testing.expectEqual(@as(?win32_taskbar_progress.ProgressReport, null), w.host.taskbarReportNow());
-            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
-            pos.flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW;
-            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+            TaskbarFixture.show(&w.host, true);
             try std.testing.expectEqual(@as(?win32_taskbar_progress.ProgressReport, null), w.host.taskbar_report);
             try std.testing.expectEqual(@as(usize, 3), recorder.state_calls);
             _ = hostWindowProc(hwnd, button_created, 0, 0);
@@ -28501,6 +28530,203 @@ test "win32 a taskbar button is told nothing until Explorer says it exists, then
             try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .no_progress), recorder.last_state);
             _ = hostWindowProc(hwnd, button_created, 0, 0);
             try std.testing.expectEqual(@as(usize, 4), recorder.state_calls);
+        }
+    }.body);
+}
+
+test "win32 taskbar waits through a missing shell and replays only to replacement buttons" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 10 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 20 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+
+            f.recorder.shell = null;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 30 };
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expect(!w.host.taskbar_button_ready and !w.other_host.taskbar_button_ready);
+            try std.testing.expectEqual(w.front.taskbar_progress, w.host.taskbar_report);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+
+            f.recorder.shell = w.other_host.hwnd;
+            w.app.syncTaskbarProgressForHost(w.host.id);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(30, f.recorder.last_value.?.completed);
+            try std.testing.expect(!w.other_host.taskbar_button_ready);
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(4, f.recorder.state_calls);
+            try std.testing.expectEqual(20, f.recorder.last_value.?.completed);
+
+            // A replacement button can itself be the first sign of restart.
+            f.recorder.shell = w.host.hwnd;
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            w.app.syncTaskbarProgressForHost(w.host.id);
+            try std.testing.expectEqual(5, f.recorder.state_calls);
+            try std.testing.expectEqual(w.other_host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
+test "win32 taskbar successful rollback clears the button and keeps the desired report" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 10 };
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_button_shows);
+            f.recorder.fail_value = true;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 80 };
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+            try std.testing.expectEqual(w.front.taskbar_progress, w.host.taskbar_report);
+
+            f.recorder.fail_value = false;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_button_shows);
+            try std.testing.expectEqual(3, f.recorder.value_calls);
+            try std.testing.expectEqual(80, f.recorder.last_value.?.completed);
+        }
+    }.body);
+}
+
+test "win32 taskbar failed rollback owes a clear even on the first value" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 35 };
+            f.recorder.fail_value = true;
+            f.recorder.fail_clear = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expect(w.host.taskbar_button_shows);
+            w.front.taskbar_progress = null;
+            f.recorder.fail_clear = false;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+        }
+    }.body);
+}
+
+test "win32 taskbar failed clear leaves peers live and reconnect replays every ready window" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 10 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 20 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.created(&w.other_host);
+            f.recorder.fail_clear = true;
+            w.front.taskbar_progress = null;
+            w.host.syncTaskbarAttention();
+            try std.testing.expect(w.host.taskbar_button_shows);
+            try std.testing.expect(w.host.taskbar_report == null);
+            w.other.taskbar_progress = .{ .state = .set, .progress = 45 };
+            w.other_host.syncTaskbarAttention();
+            try std.testing.expectEqual(45, f.recorder.last_value.?.completed);
+
+            f.recorder.fail_clear = false;
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(1, f.recorder.release_calls);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(6, f.recorder.state_calls);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+            try std.testing.expectEqual(4, f.recorder.value_calls);
+            try std.testing.expectEqual(45, f.recorder.last_value.?.completed);
+        }
+    }.body);
+}
+
+test "win32 taskbar late pre-hide message after re-show cannot consume the real replay" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 25 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.show(&w.host, false);
+            TaskbarFixture.show(&w.host, true);
+            try std.testing.expectEqual(1, f.recorder.state_calls);
+
+            // The message from the previous show arrives too early.
+            f.recorder.fail_state = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expect(w.host.taskbar_button_shows);
+            f.recorder.fail_state = false;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(2, f.recorder.value_calls);
+            try std.testing.expectEqual(25, f.recorder.last_value.?.completed);
+        }
+    }.body);
+}
+
+test "win32 taskbar retries an unavailable interface on a later button message" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.app.taskbar_progress = null;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 75 };
+            f.recorder.fail_init = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(0, f.recorder.state_calls);
+            f.recorder.fail_init = false;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(2, f.recorder.init_calls);
+            try std.testing.expectEqual(75, f.recorder.last_value.?.completed);
+        }
+    }.body);
+}
+
+test "win32 taskbar missing registered message keeps a visible window on title only" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.app.taskbar_button_created_msg = 0;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 50 };
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(w.front.taskbar_progress, w.host.taskbar_report);
+            try std.testing.expectEqual(0, f.recorder.state_calls);
+            try std.testing.expectEqual(0, f.recorder.value_calls);
         }
     }.body);
 }

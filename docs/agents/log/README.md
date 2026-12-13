@@ -543,7 +543,12 @@ Each item names an area file and the paths and symbols its entries cover.
   Restart Manager close and a session end (`App.onQueryEndSession`,
   `App.onEndSession`, `registerInstallerRestart`, the lifecycle window), the
   bell (its title glyph: `title_glyph`, `withTitleGlyph` in
-  `win32/tab_label.zig`), taskbar progress and icon, crash minidumps and
+  `win32/tab_label.zig`), taskbar progress and icon (button readiness
+  across Explorer restarts and failed updates in `win32/app.zig`
+  `refreshTaskbarShell`, `taskbarButtonReady` and `syncTaskbarProgressForHost`,
+  `GetShellWindow` in `win32/sys.zig`, `Host.taskbar_button_ready` and
+  `taskbar_button_shows`, `win32_taskbar_progress.zig` and the
+  `TaskbarFixture` tests in `win32.zig`), crash minidumps and
   Sentry, the COM apartment, default-terminal handoff, the CLI (the flush
   of an action's buffered stdout: `src/cli/list_colors.zig`) and the
   `noctty.com` wrapper.

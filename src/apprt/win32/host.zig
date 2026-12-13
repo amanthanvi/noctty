@@ -652,19 +652,11 @@ pub const Host = struct {
     /// `App.syncTaskbarProgressForHost` last ran for this window
     /// (`taskbarAttention`). Owned by that function.
     taskbar_attention: win32_program_status.TaskbarAttention = .none,
-    /// The report that sync last worked out for the button, whether or not a
-    /// taskbar could take it: what the window's active pane and attention add
-    /// up to. `syncTaskbarAttention` compares it with `taskbarReportNow`, and
-    /// the sync's COM call is skipped only when both are null. A test reads
-    /// it where the taskbar's COM object cannot be had. Not updated while the
-    /// window is not shown.
+    /// The desired report at the last sync, including when delivery failed.
+    /// Hidden windows keep their previous report until the next show.
     taskbar_report: ?win32_program_status.TaskbarReport = null,
-    /// Explorer has told this window its taskbar button exists
-    /// (`App.taskbar_button_created_msg`). Cleared when the window is hidden,
-    /// which takes its button: a window shown again gets a new button and
-    /// the message again with it, and until then a sync only records (a
-    /// failed `ITaskbarList3` call turns native progress off for every
-    /// window).
+    /// Explorer announced this button. Hiding the window or losing that
+    /// shell invalidates the announcement.
     taskbar_button_ready: bool = false,
     /// The last report applied to the taskbar button showed something, and
     /// no clear has been applied since. `taskbar_report` is what a sync last
@@ -5695,8 +5687,7 @@ pub const Host = struct {
         // current show, whose own message comes after that show.
         const hwnd = self.hwnd orelse return;
         if (sys.IsWindowVisible(hwnd) == 0) return;
-        self.taskbar_button_ready = true;
-        self.app.syncTaskbarProgressForHost(self.id);
+        self.app.taskbarButtonReady(self);
     }
 
     fn refreshAllTabStatus(self: *Host) void {

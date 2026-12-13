@@ -386,6 +386,7 @@
         "src/apprt/win32/host.zig",
         "src/apprt/win32/quick_terminal_host.zig",
         "src/apprt/win32/session.zig",
+        "src/apprt/win32/sys.zig",
         "src/apprt/win32/terminal_window.zig",
         "src/apprt/win32/window_state.zig",
         "src/apprt/win32/notifications.zig",
