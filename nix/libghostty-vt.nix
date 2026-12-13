@@ -34,7 +34,13 @@ stdenv.mkDerivation (finalAttrs: {
     );
   };
 
-  deps = callPackage ../build.zig.zon.nix {name = "ghostty-cache-${finalAttrs.version}";};
+  # The flake's Zig 0.17.1 runs the packages' `zig fetch`. Passed explicitly:
+  # the locked nixpkgs carries Zig only up to 0.15.2, so `callPackage` would
+  # find no `zig_0_17` of its own.
+  deps = callPackage ../build.zig.zon.nix {
+    name = "ghostty-cache-${finalAttrs.version}";
+    inherit zig_0_17;
+  };
 
   nativeBuildInputs = [
     git

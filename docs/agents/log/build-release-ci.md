@@ -39,8 +39,8 @@ See also:
 
 - 2026-12-13: NIX-ZON-017 (1B.8's Nix port, follow-up U6). After the Zig 0.17.1 port, `build.zig.zon.txt` and
   `build.zig.zon.json` matched the fork's dependencies, but `build.zig.zon.nix` was still zon2nix's Zig 0.15 output
-  (`zig_0_15`, `linkFarm`, the 0.15 pins). Nothing in the fork evaluates it (its only caller went with
-  `nix/package.nix`), so no build or check noticed. Two traps.
+  (`zig_0_15`, `linkFarm`, the 0.15 pins). Its caller, `nix/libghostty-vt.nix` (`deps`, the package directory
+  `zig build --system` reads), runs only under Nix, and no CI job runs Nix, so nothing noticed. Three traps.
   (1) There is no Nix on the Windows machines, but the three files can still be regenerated exactly while the fork's
   dependency closure stays inside upstream's: every zon2nix entry is independent of the others, and the template around
   them is static (`src/header_0_17.nix` in zon2nix). Take upstream's `--17` output for the merged tag (`git show
@@ -55,6 +55,11 @@ See also:
   pins the same hash by `git+https://github.com/jacobsandlund/uucode#...`. zon2nix registers the root's dependencies
   first, so the root's URL wins. A depth-first walk reached vaxis first, took the git URL, and made the fork look
   different from upstream when it was not.
+  (3) The 0.17 template takes `zig_0_17` as an argument, and upstream's callers leave it to `callPackage`, which finds
+  it in upstream's locked nixpkgs (55ba7f49, Zig 0.13.0 to 0.17.0). The fork's locked nixpkgs (fef9403a) carries Zig
+  only up to 0.15.2, so the same call fails for a missing argument. `nix/libghostty-vt.nix` passes the flake's own
+  zig-overlay 0.17.1 (`inherit zig_0_17;`), which also keeps the packages' `zig fetch` on the build's compiler; keep
+  passing it when the nixpkgs lock moves.
   Rule: when the fork's closure is inside upstream's, regenerate by filtering upstream's output, after checking the walk
   against upstream's own entries. When the fork adds or re-pins a package upstream lacks, run
   `nix/build-support/check-zig-cache.sh --update` on a machine with Nix (zon2nix calls `nix-prefetch-git` and
