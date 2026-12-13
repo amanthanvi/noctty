@@ -364,6 +364,9 @@ pub const Action = union(Key) {
     /// Save the target surface's focused window as a named layout.
     save_layout: SaveLayout,
 
+    /// Prompt for a name and save the target surface's window as a named layout.
+    prompt_save_layout,
+
     /// Launch a saved named layout in a new window.
     launch_layout: LaunchLayout,
 
@@ -464,6 +467,7 @@ pub const Action = union(Key) {
         copy_title_to_clipboard,
         move_tab_to_new_window,
         save_layout,
+        prompt_save_layout,
         launch_layout,
         toggle_quick_select,
         cycle_focus_region,
@@ -1062,6 +1066,13 @@ pub const OpenUrl = struct {
     /// The URL to open. Depending on `kind`, this may be a plain file
     /// path or arbitrary text rather than a well-formed URL.
     url: []const u8,
+
+    /// For `.unknown` link text that named a local file followed by a
+    /// compiler's line and column (`src/main.zig:12:5`): `url` is that
+    /// file, and this the place in it. Not part of the C struct.
+    location: ?Location = null,
+
+    pub const Location = @import("../os/local_path.zig").Location;
 
     /// Where the URL came from, used to decide how to open it.
     ///

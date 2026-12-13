@@ -324,9 +324,9 @@ Each item names an area file and the paths and symbols its entries cover.
   restart after `restoreClosedTabEntryNative` and `redoSplitCreateEntry`,
   the `test_core_steps` seam of `applyDockedSearch`) and the
   layered overlay scrollbar
-  (`win32_scrollbar_geometry.zig`, heartbeat, alpha, markers, and the band
-  that keeps the mouse beside a split divider:
-  `Surface.scrollbarBandAtScreen`).
+  (`win32_scrollbar_geometry.zig`, its GDI paint `Surface.paintScrollbar`,
+  heartbeat, alpha, markers, and the band that keeps the mouse beside a
+  split divider: `Surface.scrollbarBandAtScreen`).
 - [tabs-panes.md](tabs-panes.md): tabs, splits and windows as
   a structure: `Surface.init` ordering, `activateSurface`, showing and hiding
   pane surfaces (occlusion, overlapping WGL children), `windowDestroyed`,
@@ -419,7 +419,12 @@ Each item names an area file and the paths and symbols its entries cover.
   `win32_elevation.RelaunchProfile`), safe mode's
   `cmd.exe /D`, the `utf8-console` cmd preamble and how it names `chcp`
   (`prepareCmdUtf8`, `cmdUtf8Preamble`, `isPlainCmdPath` in
-  `src/config/windows_shell.zig`), `CreateProcessW` name resolution, Git
+  `src/config/windows_shell.zig`), `CreateProcessW` name resolution and
+  what it does with a file that is no program (`editor_launch.start` in
+  `src/os/editor_launch.zig`, and the check that keeps one from it,
+  `checkProgram`, `isProgramImage` and `machineRuns` in
+  `src/config/editor_command.zig`, `windows_ext.CreateFileMappingW` with
+  `SEC_IMAGE_NO_EXECUTE`, `windows_ext.machineTypeAttributes`), Git
   Bash discovery, WSL (`wsl_env.zig`, the terminfo probe and its cache,
   `TERM`), the terminfo
   install (`win32_terminfo.zig`), `noctty +list-profiles`
@@ -457,7 +462,11 @@ Each item names an area file and the paths and symbols its entries cover.
   replies, Kitty paste events (mode 5522) and OSC 5522 reads
   (`Surface.sendPasteEvent`, `serveKittyClipboardRead`,
   `ClipboardSource.mimes`, `has_text`),
-  paste protection (`win32_paste_protection.zig`), drag-and-drop
+  paste protection (`win32_paste_protection.zig`: `inspect`, the
+  deceptive-character check `findDeception` and `inspectClipboardText`
+  that a clipboard text paste gets in `Surface.completeClipboardRead`,
+  `coreGateVerdict`, and the reason a user's paste prompt gives:
+  `Surface.requestPasteConfirm`'s `reason`), drag-and-drop
   (`win32_surface_drop*.zig`), pending clipboard confirmations.
 - [settings.md](settings.md): the Settings window
   (`win32_settings.zig`, `win32_settings_fields.zig`): its controls and when
@@ -504,7 +513,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `streamDelimiterEnding`, `parseIntoField`, `ProfileMap`,
   `Config.file_read_buffer_len`), a `command-palette-entry` action and the
   tagged-union parse it takes (`parseTaggedUnion`), Windows environment
-  expansion (`src/config/windows_shell.zig` `expandProfileText`),
+  expansion (`src/config/windows_shell.zig` `expandProfileText`), a
+  value that is a Windows command line and its write-back
+  (`src/config/editor_command.zig` `EditorCommand.formatEntry`),
   `--config-file` and
   `startup_cwd` on reload, diagnostics shown in the GUI, conditional replay
   (`Replay.Iterator`, `Config.finalize`, `loadTheme`,

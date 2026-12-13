@@ -102,6 +102,7 @@ const input = @import("../../input.zig");
 const installTerminfo = win32.installTerminfo;
 const installerRestartCommandLine = win32.installerRestartCommandLine;
 const internal_os = @import("../../os/main.zig");
+const editor_launch = internal_os.editor_launch;
 const global = @import("../../global.zig");
 const ipc_server = @import("ipc_server.zig");
 const isHighContrastActive = win32.isHighContrastActive;
@@ -797,7 +798,8 @@ pub const App = struct {
     /// unit test never launches a real handler.
     test_open_target: ?*const fn (app: *App, target: []const u8) anyerror!void = null,
     /// Stand-in for the remaining shell launchers; tests never launch OSK,
-    /// elevated windows or installers.
+    /// elevated windows, installers or `editor-command`'s editor (which it
+    /// gets once the editor's checks pass, with the exact argv).
     test_shell_request: ?*const fn (app: *App, request: *const DeferredOpen) anyerror!void = null,
     next_host_id: u32 = 1,
     /// Window activations so far, which orders `Host.activated`.
@@ -1173,6 +1175,9 @@ pub const App = struct {
     const DeferredOpen = union(enum) {
         target: []u8,
         text_editor: struct { path: []u8, from_settings: bool },
+        /// A file a link named with a line and column, for
+        /// `editor-command`'s editor (`openInEditor`).
+        editor: editor_launch.Launch,
         on_screen_keyboard,
         /// Install, once it is confirmed: for an installer copy
         /// `applyStagedUpdate` reaches `ShellExecuteW`, so it runs from the
@@ -1184,6 +1189,7 @@ pub const App = struct {
             switch (self) {
                 .target => |target| alloc.free(target),
                 .text_editor => |request| alloc.free(request.path),
+                .editor => |launch| launch.deinit(alloc),
                 .elevated_window => |launch| {
                     alloc.free(launch.parameters);
                     if (launch.cwd) |cwd| alloc.free(cwd);
@@ -2223,14 +2229,32 @@ pub const App = struct {
         return self.localAppDataPath("startup-attempts.json");
     }
 
+    /// Test-only root directory for named layouts (`<root>\layouts\<name>.json`),
+    /// used while `localAppDataPathAlloc` returns null under `builtin.is_test`.
+    pub var test_named_layouts_root: ?[]const u8 = null;
+
+    const LayoutOverwritePolicy = enum {
+        replace,
+        confirm,
+    };
+
+    fn namedLayoutRootPath(self: *const App, sub_path: []const u8) ?[]u8 {
+        if (builtin.is_test) {
+            if (test_named_layouts_root) |root| {
+                return std.fs.path.join(self.core_app.alloc, &.{ root, sub_path }) catch null;
+            }
+        }
+        return self.localAppDataPath(sub_path);
+    }
+
     fn namedLayoutPath(self: *const App, name: []const u8) ![]u8 {
         const relative = try win32_layouts.relativePathAlloc(self.core_app.alloc, name);
         defer self.core_app.alloc.free(relative);
-        return self.localAppDataPath(relative) orelse error.LocalAppDataUnavailable;
+        return self.namedLayoutRootPath(relative) orelse error.LocalAppDataUnavailable;
     }
 
     pub fn namedLayoutsDirectoryPath(self: *const App) ?[]u8 {
-        return self.localAppDataPath("layouts");
+        return self.namedLayoutRootPath("layouts");
     }
 
     pub const sessionStateEnabled = session_module.sessionStateEnabled;
@@ -2595,21 +2619,55 @@ pub const App = struct {
 
     fn saveNamedLayout(self: *App, target: apprt.Target, name: []const u8) bool {
         const surface = self.registry.findSurfaceForTarget(target) orelse {
-            log.warn("named layout save has no target surface name={s}", .{name});
+            log.warn("named layout save has no target surface name={f}", .{internal_os.redact.bytes(name)});
             return false;
         };
         const host = surface.host orelse {
-            log.warn("named layout save target has no host name={s}", .{name});
+            log.warn("named layout save target has no host name={f}", .{internal_os.redact.bytes(name)});
             return false;
         };
+        return self.saveNamedLayoutForHost(host, host, name, .replace);
+    }
+
+    pub fn saveNamedLayoutFromPrompt(
+        self: *App,
+        source_host_id: u32,
+        prompt_host: *Host,
+        name: []const u8,
+    ) bool {
+        return self.saveNamedLayoutByHostId(source_host_id, prompt_host, name, .confirm);
+    }
+
+    fn saveNamedLayoutByHostId(
+        self: *App,
+        source_host_id: u32,
+        banner_host: *Host,
+        name: []const u8,
+        overwrite: LayoutOverwritePolicy,
+    ) bool {
+        const source_host = self.registry.findHostById(source_host_id) orelse {
+            log.warn("named layout save source host is gone host_id={d} name={f}", .{ source_host_id, internal_os.redact.bytes(name) });
+            banner_host.setBanner(.err, "Source window is no longer open.") catch {};
+            return false;
+        };
+        return self.saveNamedLayoutForHost(source_host, banner_host, name, overwrite);
+    }
+
+    fn saveNamedLayoutForHost(
+        self: *App,
+        source_host: *Host,
+        banner_host: *Host,
+        name: []const u8,
+        overwrite: LayoutOverwritePolicy,
+    ) bool {
         win32_layouts.validateName(name) catch |err| {
-            log.warn("named layout save rejected invalid name name={s} err={}", .{ name, err });
-            host.setBanner(.err, "Invalid layout name.") catch {};
+            log.warn("named layout save rejected invalid name name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            banner_host.setBanner(.err, "Invalid layout name.") catch {};
             return false;
         };
         const path = self.namedLayoutPath(name) catch |err| {
-            log.warn("named layout save path resolution failed name={s} err={}", .{ name, err });
-            host.setBanner(.err, "Layout path is unavailable.") catch {};
+            log.warn("named layout save path resolution failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            banner_host.setBanner(.err, "Layout path is unavailable.") catch {};
             return false;
         };
         defer self.core_app.alloc.free(path);
@@ -2621,20 +2679,20 @@ pub const App = struct {
         var no_scrollback_budget: usize = 0;
         const window = buildSessionWindow(
             arena.allocator(),
-            host,
+            source_host,
             .layout,
             0,
             &no_scrollback_budget,
         ) catch |err| {
-            log.warn("named layout save snapshot failed name={s} err={}", .{ name, err });
-            host.setBanner(.err, "Layout could not be saved.") catch {};
+            log.warn("named layout save snapshot failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            banner_host.setBanner(.err, "Layout could not be saved.") catch {};
             return false;
         };
         // Launch refuses documents above this cap, so refuse to write one.
         // Saving must not report success for a layout that can never open.
         win32_layouts.validateLaunchSize(window) catch |err| {
-            log.warn("named layout save rejected oversized window name={s} err={}", .{ name, err });
-            host.setBanner(.err, "Layout has too many tabs or panes.") catch {};
+            log.warn("named layout save rejected oversized window name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            banner_host.setBanner(.err, "Layout has too many tabs or panes.") catch {};
             return false;
         };
         const layout_windows = [_]win32_session_state.Window{window};
@@ -2642,26 +2700,113 @@ pub const App = struct {
             self.core_app.alloc,
             .{ .windows = &layout_windows },
         ) catch |err| {
-            log.warn("named layout save encode failed name={s} err={}", .{ name, err });
-            host.setBanner(.err, "Layout could not be saved.") catch {};
+            log.warn("named layout save encode failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            banner_host.setBanner(.err, "Layout could not be saved.") catch {};
             return false;
         };
         defer self.core_app.alloc.free(encoded);
         if (!namedLayoutEncodingFitsReadLimit(encoded.len)) {
             log.warn(
-                "named layout save rejected oversized encoding name={s} bytes={d}",
-                .{ name, encoded.len },
+                "named layout save rejected oversized encoding name={f} bytes={d}",
+                .{ internal_os.redact.bytes(name), encoded.len },
             );
-            host.setBanner(.err, "Layout data is too large.") catch {};
+            banner_host.setBanner(.err, "Layout data is too large.") catch {};
             return false;
         }
-        writePersistentFileAlloc(self.core_app.alloc, path, encoded) catch |err| {
-            log.warn("named layout save write failed name={s} path={s} err={}", .{ name, path, err });
-            host.setBanner(.err, "Layout could not be saved.") catch {};
+        switch (overwrite) {
+            .confirm => {
+                if (namedLayoutRegularFileExists(path)) {
+                    return self.askBeforeReplacingNamedLayout(banner_host, source_host.id, name);
+                }
+                writePersistentFileNoReplaceAlloc(self.core_app.alloc, path, encoded) catch |err| switch (err) {
+                    error.PathAlreadyExists => if (namedLayoutRegularFileExists(path)) {
+                        return self.askBeforeReplacingNamedLayout(banner_host, source_host.id, name);
+                    } else {
+                        log.warn("named layout save collided with non-file target name={f}", .{internal_os.redact.bytes(name)});
+                        banner_host.setBanner(.err, "Layout could not be saved.") catch {};
+                        return false;
+                    },
+                    else => {
+                        log.warn("named layout save write failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+                        banner_host.setBanner(.err, "Layout could not be saved.") catch {};
+                        return false;
+                    },
+                };
+            },
+            .replace => {
+                writePersistentFileAlloc(self.core_app.alloc, path, encoded) catch |err| {
+                    log.warn("named layout save write failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+                    banner_host.setBanner(.err, "Layout could not be saved.") catch {};
+                    return false;
+                };
+            },
+        }
+        banner_host.setBanner(.info, "Layout saved.") catch {};
+        return true;
+    }
+
+    fn namedLayoutRegularFileExists(path: []const u8) bool {
+        const stat = std.Io.Dir.cwd().statFile(global.io(), path, .{}) catch return false;
+        return stat.kind == .file;
+    }
+
+    fn writePersistentFileNoReplaceAlloc(alloc: Allocator, path: []const u8, data: []const u8) !void {
+        if (std.fs.path.dirname(path)) |dir| {
+            std.Io.Dir.cwd().createDirPath(global.io(), dir) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            };
+        }
+        const temporary_path = try std.fmt.allocPrint(
+            alloc,
+            "{s}.tmp-{x}-{x}",
+            .{ path, sys.GetCurrentProcessId(), unixMillis() },
+        );
+        defer alloc.free(temporary_path);
+        try win32_session_persistence.writeFileAtomicNoReplace(path, temporary_path, data);
+    }
+
+    fn askBeforeReplacingNamedLayout(
+        self: *App,
+        prompt_host: *Host,
+        source_host_id: u32,
+        name: []const u8,
+    ) bool {
+        const alloc = self.core_app.alloc;
+        const owned = alloc.dupe(u8, name) catch |err| {
+            log.warn("named layout overwrite confirm allocation failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            prompt_host.setBanner(.err, "Layout could not be saved.") catch {};
             return false;
         };
-        host.setBanner(.info, "Layout saved.") catch {};
+        var words: confirm_text.Words = .{};
+        defer words.deinit(alloc);
+        const prompt = words.replaceLayout(name);
+        prompt_host.showConfirm(
+            prompt,
+            &layoutReplaceConfirmAccept,
+            &layoutReplaceConfirmCancel,
+            prompt_host,
+        ) catch |err| {
+            alloc.free(owned);
+            log.warn("named layout overwrite confirm open failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            prompt_host.setBanner(.err, "Layout could not be saved.") catch {};
+            return false;
+        };
+        prompt_host.setPendingLayoutSave(source_host_id, owned);
         return true;
+    }
+
+    fn layoutReplaceConfirmAccept(userdata: ?*anyopaque) void {
+        const prompt_host: *Host = @ptrCast(@alignCast(userdata orelse return));
+        const pending = prompt_host.takePendingLayoutSave() orelse return;
+        const app = prompt_host.app;
+        defer app.core_app.alloc.free(pending.name);
+        _ = app.saveNamedLayoutByHostId(pending.source_host_id, prompt_host, pending.name, .replace);
+    }
+
+    fn layoutReplaceConfirmCancel(userdata: ?*anyopaque, _: ConfirmCancelReason) void {
+        const prompt_host: *Host = @ptrCast(@alignCast(userdata orelse return));
+        prompt_host.clearPendingLayoutSave();
     }
 
     fn namedLayoutEncodingFitsReadLimit(bytes: usize) bool {
@@ -4385,6 +4530,14 @@ pub const App = struct {
                 return layoutActionResult(self.saveNamedLayout(target, value.name));
             },
 
+            .prompt_save_layout => {
+                if (self.registry.findSurfaceForTarget(target)) |surface| {
+                    try surface.promptSaveLayout();
+                    return true;
+                }
+                return false;
+            },
+
             .new_window_elevated => {
                 const alloc = self.core_app.alloc;
                 const source = self.registry.findSurfaceForTarget(target);
@@ -5107,7 +5260,7 @@ pub const App = struct {
             },
 
             .open_url => {
-                self.openLink(target, value.url) catch |err| {
+                self.openLink(target, value) catch |err| {
                     // A click that does nothing reads as a broken terminal.
                     if (err == error.OpenUrlRejected) {
                         _ = self.showHostBanner(target, .info, open_refused_banner) catch false;
@@ -9494,9 +9647,69 @@ pub const App = struct {
 
     /// `openUrl` for a link opened in a terminal, whose text the terminal's
     /// output chose: a scheme past the web and mail ones opens only once the
-    /// user confirms it in `target`'s window.
-    fn openLink(self: *App, target: apprt.Target, url: []const u8) !void {
-        return openWin32Target(self.core_app.alloc, LinkRequest{ .app = self, .target = target }, url, LinkRequest.open);
+    /// user confirms it in `target`'s window. A file the link names with a
+    /// line and column opens in `editor-command`'s editor when that is set
+    /// (`openInEditor`), at once, as any local file opens.
+    fn openLink(self: *App, target: apprt.Target, link: apprt.action.OpenUrl) !void {
+        if (try self.openInEditor(link)) return;
+        return openWin32Target(self.core_app.alloc, LinkRequest{ .app = self, .target = target }, link.url, LinkRequest.open);
+    }
+
+    /// Queues `editor-command`'s editor on the file `link` names, at the line
+    /// and column the link text named after it (`Surface.openLinkText`), for
+    /// the message loop to start (`startEditor`). False, having queued
+    /// nothing, for a link the editor does not take, which then opens as
+    /// before: no `editor-command`, no location, or no regular file the link
+    /// opener's gate passes (a folder, a program or script, a missing file,
+    /// a share).
+    fn openInEditor(self: *App, link: apprt.action.OpenUrl) !bool {
+        const editor = self.config.@"editor-command" orelse return false;
+        if (link.kind != .unknown) return false;
+        const location = link.location orelse return false;
+        const alloc = self.core_app.alloc;
+        const file = try editorFile(alloc, link.url) orelse return false;
+        const launch: editor_launch.Launch = launch: {
+            errdefer alloc.free(file);
+            const argv = try editor.expand(alloc, .{ .path = file, .line = location.line, .col = location.col });
+            break :launch .{ .file = file, .argv = argv };
+        };
+        errdefer launch.deinit(alloc);
+        try self.deferShellRequest(.{ .editor = launch });
+        return true;
+    }
+
+    /// The file `path` names, as the link opener's gate checks it, owned by
+    /// `alloc`, when it is a regular file the gate passes: drive-absolute,
+    /// local, no program or script, and not a folder. Null otherwise.
+    fn editorFile(alloc: Allocator, path: []const u8) !?[]u8 {
+        if (!isSafeLinkText(path) or !windows_shell.isDriveAbsolutePath(path)) return null;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const checked = try checkWin32LocalFile(arena.allocator(), path) orelse return null;
+        if (checked.kind != .file) return null;
+        return try alloc.dupe(u8, checked.path);
+    }
+
+    /// Starts the editor from the message loop, after checking its file
+    /// again, as a queued link is checked again, and its program, as the
+    /// config load checked it (`editor_command.checkProgram`). A failure
+    /// shows the link opener's banner; the log says only its kind.
+    fn startEditor(self: *App, request: *const DeferredOpen) !void {
+        const launch = &request.editor;
+        errdefer _ = self.showHostBanner(.app, .info, open_refused_banner) catch false;
+        const alloc = self.core_app.alloc;
+        const file = try editorFile(alloc, launch.file) orelse return error.OpenUrlRejected;
+        defer alloc.free(file);
+        if (!std.mem.eql(u8, file, launch.file)) return error.OpenUrlRejected;
+        configpkg.editor_command.checkProgram(alloc, launch.argv[0]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.OpenUrlRejected,
+        };
+        if (self.test_shell_request) |hook| return hook(self, request);
+        editor_launch.start(alloc, launch.argv) catch |err| {
+            log.warn("editor start failed err={} argv={f}", .{ err, internal_os.redact.argv(launch.argv) });
+            return err;
+        };
     }
 
     const LinkRequest = struct {
@@ -9588,6 +9801,7 @@ pub const App = struct {
         // Checked again just before dispatch, as when URL opens ran in place.
         switch (request.*) {
             .target => |target| return openWin32Target(self.core_app.alloc, self, target, dispatchOpenTarget),
+            .editor => return self.startEditor(request),
             .text_editor => |editor| {
                 openWin32Target(self.core_app.alloc, self, editor.path, dispatchTextEditor) catch |err| {
                     if (editor.from_settings and self.settings_window.hwnd != null) {
@@ -9606,7 +9820,7 @@ pub const App = struct {
         }
         if (self.test_shell_request) |hook| return hook(self, request);
         switch (request.*) {
-            .target, .text_editor => unreachable,
+            .target, .text_editor, .editor => unreachable,
             .apply_staged_update => {
                 if (self.settingsHoldInstall()) return;
                 try self.applyStagedUpdate();
@@ -9994,6 +10208,166 @@ pub const App = struct {
         try std.testing.expect(try host.restoreClosedTabEntry(&entry.payload.close_tab));
     }
 
+    test "a file link with a line and column opens in editor-command's editor with the exact argv" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var host: Host = undefined;
+        var surface: Surface = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .hosts = &.{.{ .storage = &host, .register = true, .next_tab_id = 2 }},
+            .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+            .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+        });
+        defer session.deinit();
+        defer app.discardDeferredOpens();
+        const alloc = core_app.alloc;
+
+        const Hook = struct {
+            var starts: std.ArrayList([]const []const u8) = .empty;
+            var opens: usize = 0;
+            var fail_start = false;
+
+            fn start(_: *App, request: *const DeferredOpen) anyerror!void {
+                const argv = request.editor.argv;
+                const copy = try std.testing.allocator.alloc([]const u8, argv.len);
+                for (argv, copy) |arg, *out| out.* = try std.testing.allocator.dupe(u8, arg);
+                try starts.append(std.testing.allocator, copy);
+                if (fail_start) return error.TestStartFailed;
+            }
+
+            fn open(_: *App, _: []const u8) anyerror!void {
+                opens += 1;
+            }
+
+            fn reset() void {
+                for (starts.items) |argv| {
+                    for (argv) |arg| std.testing.allocator.free(arg);
+                    std.testing.allocator.free(argv);
+                }
+                starts.clearAndFree(std.testing.allocator);
+                opens = 0;
+                fail_start = false;
+            }
+
+            /// What Surface.openLinkText sends for link text in `pane`.
+            fn click(a: *App, pane: *Surface, kind: apprt.action.OpenUrl.Kind, url: []const u8, location: ?apprt.action.OpenUrl.Location) !bool {
+                return a.performAction(.{ .surface = pane.core() }, .open_url, .{ .kind = kind, .url = url, .location = location });
+            }
+        };
+        Hook.reset();
+        defer Hook.reset();
+        app.test_shell_request = &Hook.start;
+        app.test_open_target = &Hook.open;
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "src dir");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src dir/main 100%.zig", .data = "const x = 1;\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "run.cmd", .data = "@echo off\r\n" });
+        const exe = try configpkg.editor_command.testProgram(alloc, tmp.dir, "editor.exe");
+        defer alloc.free(exe);
+        const file = try tmp.dir.realPathFileAlloc(std.testing.io, "src dir/main 100%.zig", alloc);
+        defer alloc.free(file);
+        const folder = try tmp.dir.realPathFileAlloc(std.testing.io, "src dir", alloc);
+        defer alloc.free(folder);
+        const script = try tmp.dir.realPathFileAlloc(std.testing.io, "run.cmd", alloc);
+        defer alloc.free(script);
+        const missing = try std.fmt.allocPrint(alloc, "{s}.missing", .{file});
+        defer alloc.free(missing);
+        if (!windows_shell.isDriveAbsolutePath(file)) return error.SkipZigTest;
+
+        var editor: configpkg.editor_command.EditorCommand = undefined;
+        const template = try std.fmt.allocPrint(alloc, "\"{s}\" -g {{path}}:{{line}}:{{col}} -n{{line}} {{path}}", .{exe});
+        defer alloc.free(template);
+        try editor.parseCLI(app.config._arena.?.allocator(), template);
+        app.config.@"editor-command" = editor;
+
+        // The click queues the editor, as it queues any local file, with no
+        // prompt; the message loop starts it once, with the exact argv: the
+        // path with its space and `%` is one argument.
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, file, .{ .line = 142, .col = 9 }));
+        try std.testing.expect(host.overlay_mode == .none);
+        try std.testing.expectEqual(@as(usize, 0), Hook.starts.items.len);
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expect(!app.runDeferredOpens());
+        try std.testing.expectEqual(@as(usize, 1), Hook.starts.items.len);
+        {
+            const located = try std.fmt.allocPrint(alloc, "{s}:142:9", .{file});
+            defer alloc.free(located);
+            const want: []const []const u8 = &.{ exe, "-g", located, "-n142", file };
+            const got = Hook.starts.items[0];
+            try std.testing.expectEqual(want.len, got.len);
+            for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+        }
+
+        // A line alone gives `{col}` 1.
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, file, .{ .line = 7 }));
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(@as(usize, 2), Hook.starts.items.len);
+        {
+            const located = try std.fmt.allocPrint(alloc, "{s}:7:1", .{file});
+            defer alloc.free(located);
+            try std.testing.expectEqualStrings(located, Hook.starts.items[1][2]);
+            try std.testing.expectEqualStrings("-n7", Hook.starts.items[1][3]);
+        }
+        try std.testing.expectEqual(@as(usize, 0), Hook.opens);
+
+        // What the editor does not take opens as before: no location, an
+        // OSC 8 target, a folder.
+        for ([_]struct { apprt.action.OpenUrl.Kind, []const u8, ?apprt.action.OpenUrl.Location }{
+            .{ .unknown, file, null },
+            .{ .osc8, file, .{ .line = 3 } },
+            .{ .unknown, folder, .{ .line = 3 } },
+        }) |case| {
+            const before = Hook.opens;
+            try std.testing.expect(try Hook.click(&app, &surface, case[0], case[1], case[2]));
+            try std.testing.expect(app.runDeferredOpens());
+            try std.testing.expectEqual(before + 1, Hook.opens);
+        }
+        // A script and a missing file are refused as before: the banner, and
+        // nothing queued.
+        for ([_][]const u8{ script, missing }) |target| {
+            try host.setBanner(.none, null);
+            try std.testing.expectError(error.OpenUrlRejected, Hook.click(&app, &surface, .unknown, target, .{ .line = 1 }));
+            try std.testing.expectEqualStrings(open_refused_banner, host.banner_text.?);
+            try std.testing.expectEqual(@as(usize, 0), app.deferred_opens.items.len);
+        }
+        try std.testing.expectEqual(@as(usize, 2), Hook.starts.items.len);
+
+        // The file is checked again before the start: one gone by then
+        // starts nothing, and the banner says so.
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "gone.zig", .data = "" });
+        const gone = try tmp.dir.realPathFileAlloc(std.testing.io, "gone.zig", alloc);
+        defer alloc.free(gone);
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, gone, .{ .line = 1 }));
+        try tmp.dir.deleteFile(std.testing.io, "gone.zig");
+        try host.setBanner(.none, null);
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqualStrings(open_refused_banner, host.banner_text.?);
+        try std.testing.expectEqual(@as(usize, 2), Hook.starts.items.len);
+
+        // A start that fails shows the same banner.
+        Hook.fail_start = true;
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, file, .{ .line = 1 }));
+        try host.setBanner(.none, null);
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(@as(usize, 3), Hook.starts.items.len);
+        try std.testing.expectEqualStrings(open_refused_banner, host.banner_text.?);
+        Hook.fail_start = false;
+
+        // Without editor-command the file opens as before.
+        app.config.@"editor-command" = null;
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, file, .{ .line = 142, .col = 9 }));
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(@as(usize, 4), Hook.opens);
+        try std.testing.expectEqual(@as(usize, 3), Hook.starts.items.len);
+    }
+
     test "a link asks first by the scheme before its first colon, in any case" {
         inline for (confirmed_link_schemes) |scheme| {
             try std.testing.expectEqualStrings(scheme, confirmedLinkScheme(scheme ++ ":x") orelse return error.TestExpectedScheme);
@@ -10253,6 +10627,20 @@ pub const App = struct {
     }
 
     fn prepareWin32LocalFile(alloc: Allocator, path: []const u8) !?[]const u8 {
+        const checked = try checkWin32LocalFile(alloc, path) orelse return null;
+        return checked.path;
+    }
+
+    /// A local path `checkWin32LocalFile` passed: the path to dispatch, and
+    /// what its handle says it is.
+    const CheckedLocalFile = struct {
+        path: []const u8,
+        kind: std.Io.File.Kind,
+    };
+
+    /// The checks `prepareWin32LocalFile` makes, which also say whether the
+    /// target is a folder or a file (`editorFile` takes only a file).
+    fn checkWin32LocalFile(alloc: Allocator, path: []const u8) !?CheckedLocalFile {
         if (!isSafeLinkText(path) or
             !windows_shell.isDriveAbsolutePath(path) or
             isWin32UncOrDevicePath(path)) return null;
@@ -10282,7 +10670,7 @@ pub const App = struct {
         // The exact dispatched path had to exist for that open. Query its
         // handle: reopening the path here could follow a swapped junction.
         const stat = file.stat(global.io()) catch return null;
-        if (stat.kind == .directory) return normalized;
+        if (stat.kind == .directory) return .{ .path = normalized, .kind = stat.kind };
         // The open also takes a name's 8.3 alias (`CMD~1` for `.cmd`,
         // `PAYLOA~1.LIB` for `payload.library-ms`), which the shell namespace
         // types by its long name: screen that name too.
@@ -10302,7 +10690,7 @@ pub const App = struct {
         for ([_][]const u8{ extension, long_extension }) |screened| {
             if (screened.len != 0 and try isDangerousHandlerExtension(alloc, screened)) return null;
         }
-        return normalized;
+        return .{ .path = normalized, .kind = stat.kind };
     }
 
     /// Windows associates even a leading-dot basename (".cmd"). Zig's
@@ -15065,8 +15453,8 @@ test "win32 link opener opens the Windows path of an MSYS2 link, never the text 
             const text = try internal_os.local_path.testMsysPath(alloc, prefix, windows_path);
             defer alloc.free(text);
             const mapped = try internal_os.local_path.linkTarget(alloc, text, .{ .wsl = false }) orelse return error.TestUnexpectedResult;
-            defer alloc.free(mapped);
-            try std.testing.expectEqual(case.allowed, try App.isAllowedWin32OpenTarget(alloc, mapped));
+            defer mapped.deinit(alloc);
+            try std.testing.expectEqual(case.allowed, try App.isAllowedWin32OpenTarget(alloc, mapped.path));
             // What a Ctrl+click handed the opener before #514.
             try std.testing.expect(!try App.isAllowedWin32OpenTarget(alloc, text));
         }
@@ -15077,8 +15465,8 @@ test "win32 link opener opens the Windows path of an MSYS2 link, never the text 
         if (internal_os.windows_ext.driveTypeForLetter(letter) != internal_os.windows_ext.DRIVE_NO_ROOT_DIR) continue;
         const text = [_]u8{ '/', std.ascii.toLower(letter), '/', 'x' };
         const mapped = try internal_os.local_path.linkTarget(alloc, &text, .{ .wsl = false }) orelse return error.TestUnexpectedResult;
-        defer alloc.free(mapped);
-        try std.testing.expect(!try App.isAllowedWin32OpenTarget(alloc, mapped));
+        defer mapped.deinit(alloc);
+        try std.testing.expect(!try App.isAllowedWin32OpenTarget(alloc, mapped.path));
         break;
     }
 }

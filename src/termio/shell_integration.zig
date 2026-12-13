@@ -288,7 +288,8 @@ pub fn detectShell(alloc: Allocator, command: config.Command) !?Shell {
     else
         basename;
 
-    if (std.ascii.eqlIgnoreCase(exe, "bash") or std.ascii.eqlIgnoreCase(exe, "bash.exe")) {
+    const shell = shellNamed(exe) orelse return null;
+    if (shell == .bash) {
         // Apple distributes their own patched version of Bash 3.2
         // on macOS that disables the ENV-based POSIX startup path.
         // This means we're unable to perform our automatic shell
@@ -302,9 +303,15 @@ pub fn detectShell(alloc: Allocator, command: config.Command) !?Shell {
                 return null;
             }
         }
-        return .bash;
     }
+    return shell;
+}
 
+/// The shell a program's file name names, without `.exe` on Windows: the
+/// names `detectShell` knows. `editor-command` refuses each of them
+/// (`config/editor_command.zig`).
+pub fn shellNamed(exe: []const u8) ?Shell {
+    if (std.ascii.eqlIgnoreCase(exe, "bash") or std.ascii.eqlIgnoreCase(exe, "bash.exe")) return .bash;
     if (shellNameMatches("elvish", exe)) return .elvish;
     if (shellNameMatches("fish", exe)) return .fish;
     if (shellNameMatches("nu", exe)) return .nushell;

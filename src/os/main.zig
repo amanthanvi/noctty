@@ -57,6 +57,7 @@ const kernel_info = if (builtin.os.tag == .linux) @import("kernel_info.zig") els
 // Namespaces
 pub const cgroup = @import("cgroup.zig");
 pub const edit = @import("edit.zig");
+pub const editor_launch = @import("editor_launch.zig");
 pub const hostname = @import("hostname.zig");
 pub const i18n = @import("i18n.zig");
 pub const mach = if (builtin.os.tag.isDarwin()) @import("mach.zig") else struct {};
@@ -309,5 +310,6 @@ test {
         _ = macos;
     } else if (comptime builtin.os.tag == .windows) {
         _ = local_path;
+        _ = editor_launch;
     }
 }

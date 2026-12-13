@@ -1,0 +1,32 @@
+# 1B keep-fork reviewed list: the keep-fork paths (docs/upstream-merge-policy.md, "Must keep fork content": every
+# `.github/**` and `nix/build-support/*` path of the fork parent, plus CONTRIBUTING.md, CODEOWNERS, README.md,
+# HACKING.md, PACKAGING.md, flake.nix, flake.lock, default.nix, shell.nix, build.zig.zon.nix, nix/devShell.nix,
+# nix/libghostty-vt.nix and nix/zigCacheHash.nix) whose content at the gated tip 0edc84a0c differs from the fork
+# parent fde39050e (main at the landing), each changed on purpose by the fork-side commits named in its row and
+# accepted at its step. The path-kinds check reads it as its reviewed file: `<path><TAB>...`, everything after the
+# first tab is the reason, and `#` lines are comments.
+# Reconciled 2026-12-12 against fde39050e..0edc84a0c: of the fork parent's 37 keep-fork paths, 19 differ at the tip
+# and each has a row; the other 18 hold the fork parent's content. commits: every non-merge commit in
+# `git log --no-merges fde39050e..0edc84a0c --not v1.4.0 -- <path>`, oldest first, plus any merge whose combined
+# diff (`git show --cc`) holds a line in neither parent: of the 50 fork-side merges only 3cbcd6d37 does (one line of
+# PACKAGING.md). The 1B.1 merge 738e3400f keeps its first parent's content in all 19. Subjects are shortened.
+# Columns: path<TAB>count<TAB>commits
+.github/dependabot.yml	1	c70026a7f ci: write dependabot's actions group pattern as a block sequence
+.github/workflows/cli-forwarder.yml	1	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1
+.github/workflows/conpty-sync.yml	1	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1
+.github/workflows/dev-shell.yml	1	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1
+.github/workflows/gui-hidden.yml	3	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1; 8c1ba6fbc ci(gui-hidden): the composite role compare prints its FAIL lines before it stops; 79054bbe7 ci(roles): run the inventory, the gate, the appending self-test and the composite compare in scope 1b
+.github/workflows/gui-probe.yml	1	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1
+.github/workflows/release.yml	4	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1; e4fc8fc72 ci: the suites' --test-timeout is 240 s, sized from the Debug-only slowdown; 2fa8ebadf ci: release.yml keeps its frozen --test-timeout 120s; c3e05c86c ci(release): write the mode input's options as a block sequence, and move its digest pins
+.github/workflows/test.yml	10	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1; 54b0a408b oracle: the 1B cutover of the differential oracle; 8b53e29e3 ci: the residue gate reports even when a lint before it fails; 18a8958f6 ci: the Windows libghostty-vt examples job; 21a6eba5e ci: refuse environment copies in every build file, and check the configured cache end to end; b319c21c6 ci: give the lib-vt job 60 minutes, from its measured time on Zig 0.17.1; e4fc8fc72 ci: the suites' --test-timeout is 240 s, sized from the Debug-only slowdown; 2f1d498e4 ci: size the test jobs from the 1B branch's measured runs; c8c2f8023 ci(test): build the ConPTY host spike in Windows Executable Build; 79054bbe7 ci(roles): run the inventory, the gate, the appending self-test and the composite compare in scope 1b
+.github/workflows/thread-gate-selftest.yml	1	79054bbe7 ci(roles): run the inventory, the gate, the appending self-test and the composite compare in scope 1b
+.github/workflows/windows-arm64.yml	3	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1; e4fc8fc72 ci: the suites' --test-timeout is 240 s, sized from the Debug-only slowdown; 393f5f42c ci(arm64): the native ARM64 job builds its tests ReleaseSafe
+.github/workflows/windows10-branches.yml	3	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1; e4fc8fc72 ci: the suites' --test-timeout is 240 s, sized from the Debug-only slowdown; 2f1d498e4 ci: size the test jobs from the 1B branch's measured runs
+CONTRIBUTING.md	1	8294af519 release: drop the ghostty-vt.dll placeholder, the rest of the list
+HACKING.md	1	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1
+PACKAGING.md	6	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1; 7a6f69eaa docs(packaging): the ConPTY pin refresh runs the width and passthrough harnesses; 5ff9fcf9c notices(1b): the v1.4.100 payload's third-party notices and the Monokai Pro exclusion; 747ff3dc5 notices(1b): fail-closed theme exclusion, from the notices review; fb1161118 notices(1b): a dropped theme keeps its [InstallDelete] line, and no staged themes is its own error; 3cbcd6d37 merge of main bb74e9ece: its resolution renumbers the ConPTY pin refresh's build-and-harness step from 6 to 7 below main's new notices step (the one line in neither parent)
+README.md	1	19faccc2d ci: run the branch's CI, scripts and docs on Zig 0.17.1
+flake.lock	2	58e2cf68c nix: move the libghostty-vt layout to Zig 0.17; 707db3620 nix: take v1.4.0's zon2nix input and lock node
+flake.nix	2	58e2cf68c nix: move the libghostty-vt layout to Zig 0.17; 707db3620 nix: take v1.4.0's zon2nix input and lock node
+nix/build-support/check-zig-cache.sh	1	58e2cf68c nix: move the libghostty-vt layout to Zig 0.17
+nix/libghostty-vt.nix	1	58e2cf68c nix: move the libghostty-vt layout to Zig 0.17

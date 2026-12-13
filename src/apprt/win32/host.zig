@@ -249,6 +249,7 @@ const CoreApp = @import("../../App.zig");
 const CoreSurface = @import("../../Surface.zig");
 const UpdateNotice = win32.UpdateNotice;
 const build_config = @import("../../build_config.zig");
+const win32_layouts = @import("../win32_layouts.zig");
 const hostWindowProc = win32.hostWindowProc;
 const palette_list_class_name = win32.palette_list_class_name;
 const TestSession = win32.TestSession;
@@ -698,6 +699,12 @@ pub const Host = struct {
     /// moving to another split pane). Only compared with `activeSurface()`,
     /// never dereferenced.
     overlay_text_surface: ?*const Surface = null,
+    /// Source window ID captured when `HostOverlayMode.save_layout` opens, so
+    /// submitting saves the window the prompt was opened from even if focus
+    /// moves elsewhere before Enter.
+    save_layout_source_host_id: ?u32 = null,
+    /// Layout overwrite waiting for `HostOverlayMode.confirm` approval.
+    pending_layout_save: ?PendingLayoutSave = null,
     /// Active confirm overlay payload when `overlay_mode == .confirm`.
     /// Owned byte slices (`title`, `body`, `accept_label`,
     /// `cancel_label`) are allocated via `app.core_app.alloc` and
@@ -929,8 +936,9 @@ pub const Host = struct {
     banner_focused: bool = false,
     /// A new update notice to announce once the banner is on screen.
     banner_announce_pending: bool = false,
-    /// The message (`banner_text`) was raised behind a program's prompt,
-    /// which does not show it, and has not been painted since. No overlay's
+    /// The message (`banner_text`) was raised behind a prompt that keeps
+    /// its body (`confirmKeepsBody`: a program's, or a user's paste), which
+    /// does not show it, and has not been painted since. No overlay's
     /// line shows it (`overlayBannerText`), and an overlay's own clears
     /// leave it (`clearOverlayBanner`: an overlay's open and close, a
     /// palette keystroke, `submitOverlay`), until its first paint announces
@@ -1081,6 +1089,11 @@ pub const Host = struct {
     history_floor: u64 = 0,
     structural_undo_entries: win32_structural_history.List(StructuralUndoEntry) = .empty,
     structural_redo_entries: win32_structural_history.List(StructuralUndoEntry) = .empty,
+
+    pub const PendingLayoutSave = struct {
+        source_host_id: u32,
+        name: []u8,
+    };
 
     const StructuralHistoryDisposeMode = enum {
         normal,
@@ -3078,6 +3091,7 @@ pub const Host = struct {
         // A prompt still open when its window goes, such as a window-close
         // prompt whose last terminal exited meanwhile.
         if (self.confirm_payload) |*payload| payload.deinit(self.app.core_app.alloc);
+        self.clearPendingLayoutSave();
         if (self.overlay_completion_seed) |value| self.app.core_app.alloc.free(value);
         if (self.overlay_completion_value) |value| self.app.core_app.alloc.free(value);
         if (self.cached_overlay_edit) |value| self.app.core_app.alloc.free(value);
@@ -3107,20 +3121,12 @@ pub const Host = struct {
         self.* = undefined;
     }
 
-    pub fn destroyChildControls(self: *Host) void {
-        if (self.hwnd) |hwnd| {
-            if (sys.IsWindow(hwnd) != 0) {
-                setWindowData(hwnd, null);
-            }
-        }
-
-        for (self.tabs.items) |*tab| detachChromeControlProvider(self.app, &tab.uia_provider);
-        detachChromeControlProvider(self.app, &self.tab_container_uia_provider);
-        detachChromeControlProvider(self.app, &self.new_tab_uia_provider);
-        detachChromeControlProvider(self.app, &self.overflow_uia_provider);
-        detachChromeControlProvider(self.app, &self.banner_uia_provider);
-        for (&self.banner_button_uia_providers) |*provider| detachChromeControlProvider(self.app, provider);
-
+    /// The overlay's prompt controls (`ensureOverlayControls` makes them)
+    /// and their UIA providers, detached before each window goes. Also the
+    /// unwind of a failed `ensureOverlayControls`, whose guard keys off
+    /// `overlay_edit_hwnd`: a control left behind there would make every
+    /// later open skip creation and find the overlay incomplete.
+    pub fn destroyOverlayControls(self: *Host) void {
         detachChromeControlProvider(self.app, &self.overlay_title_uia_provider);
         detachChromeControlProvider(self.app, &self.overlay_body_uia_provider);
         destroySubclassedWindow(&self.overlay_label_hwnd, &self.overlay_label_prev_proc);
@@ -3168,6 +3174,23 @@ pub const Host = struct {
         self.overlay_button_prev_proc = null;
         destroySubclassedWindowWithPrev(&self.overlay_accept_hwnd, overlay_prev);
         destroySubclassedWindowWithPrev(&self.overlay_cancel_hwnd, overlay_prev);
+    }
+
+    pub fn destroyChildControls(self: *Host) void {
+        if (self.hwnd) |hwnd| {
+            if (sys.IsWindow(hwnd) != 0) {
+                setWindowData(hwnd, null);
+            }
+        }
+
+        for (self.tabs.items) |*tab| detachChromeControlProvider(self.app, &tab.uia_provider);
+        detachChromeControlProvider(self.app, &self.tab_container_uia_provider);
+        detachChromeControlProvider(self.app, &self.new_tab_uia_provider);
+        detachChromeControlProvider(self.app, &self.overflow_uia_provider);
+        detachChromeControlProvider(self.app, &self.banner_uia_provider);
+        for (&self.banner_button_uia_providers) |*provider| detachChromeControlProvider(self.app, provider);
+
+        self.destroyOverlayControls();
 
         const chrome_prev = self.chrome_button_prev_proc;
         self.chrome_button_prev_proc = null;
@@ -6385,10 +6408,10 @@ pub const Host = struct {
         try appendOwnedString(self.app.core_app.alloc, &self.banner_text, next_text);
         // This announces the banner itself, below.
         self.banner_announce_pending = false;
-        // A message raised behind a program's prompt is not shown there
-        // (`overlay_view.confirmBody`): it is kept, and announced at its
-        // first paint instead of now.
-        self.banner_kept_from_prompt = next_text != null and self.programConfirmOpen();
+        // A message raised behind a prompt that keeps its body (a program's,
+        // or a user's paste) is not shown there (`overlay_view.confirmBody`):
+        // it is kept, and announced at its first paint instead of now.
+        self.banner_kept_from_prompt = next_text != null and self.confirmKeepsBody();
         // A new message gets a full countdown of its own, from its first
         // paint (`bannerPainted`).
         self.banner_painted = false;
@@ -6411,13 +6434,13 @@ pub const Host = struct {
         // to put a banner raised mid-prompt on screen. Push it into the
         // control now instead of waiting for whatever runs `refreshChrome`
         // next, and announce it there: the host banner's own provider is
-        // on an HWND that stays hidden for the whole overlay. A program's
-        // prompt shows no message in its line (`overlayBannerText`): one
-        // raised or cleared behind it changes nothing there, so there is
-        // nothing to push or announce, and a raised one is kept for the
-        // banner. On a user's prompt this call has already cleared the
-        // kept flag.
-        if (self.overlay_mode == .confirm and !self.programConfirmOpen()) {
+        // on an HWND that stays hidden for the whole overlay. A prompt that
+        // keeps its body (a program's, or a user's paste) shows no message
+        // in its line (`overlayBannerText`): one raised or cleared behind
+        // it changes nothing there, so there is nothing to push or
+        // announce, and a raised one is kept for the banner. On any other
+        // prompt this call has already cleared the kept flag.
+        if (self.overlay_mode == .confirm and !self.confirmKeepsBody()) {
             _ = chromeSyncOrLog("confirm body banner sync failed", self.syncOverlayHint());
             if (self.confirmBodyTextPlaced()) {
                 if (self.overlay_body_uia_provider) |provider| provider.raiseLiveRegionChanged();
@@ -6596,13 +6619,13 @@ pub const Host = struct {
     }
 
     /// The message an open overlay's line shows: one raised while it is
-    /// open, never one kept from a program's prompt
+    /// open, never one kept from a prompt that keeps its body
     /// (`banner_kept_from_prompt`), which waits for the banner, whatever
-    /// overlay opens next, a user's own prompt included. A program's prompt
-    /// shows none: its body stays its own (`overlay_view.confirmBody`), and
-    /// nothing colours it.
+    /// overlay opens next, a user's own prompt included. Such a prompt (a
+    /// program's, or a user's paste) shows none: its body stays its own
+    /// (`overlay_view.confirmBody`), and nothing colours it.
     pub fn overlayBannerText(self: *const Host) ?[:0]const u8 {
-        if (self.banner_kept_from_prompt or self.programConfirmOpen()) return null;
+        if (self.banner_kept_from_prompt or self.confirmKeepsBody()) return null;
         return self.banner_text;
     }
 
@@ -8352,7 +8375,50 @@ pub const Host = struct {
 
     pub const programConfirmOpen = overlay_session.HostControls.programConfirmOpen;
 
+    pub const confirmKeepsBody = overlay_session.HostControls.confirmKeepsBody;
+
     pub const cancelConfirmIfOwnedBy = overlay_session.HostControls.cancelConfirmIfOwnedBy;
+
+    pub fn setPendingLayoutSave(self: *Host, source_host_id: u32, owned_name: []u8) void {
+        self.clearPendingLayoutSave();
+        self.pending_layout_save = .{
+            .source_host_id = source_host_id,
+            .name = owned_name,
+        };
+    }
+
+    pub fn takePendingLayoutSave(self: *Host) ?PendingLayoutSave {
+        const pending = self.pending_layout_save;
+        self.pending_layout_save = null;
+        return pending;
+    }
+
+    pub fn clearPendingLayoutSave(self: *Host) void {
+        if (self.pending_layout_save) |pending| {
+            self.app.core_app.alloc.free(pending.name);
+            self.pending_layout_save = null;
+        }
+    }
+
+    pub fn promptSaveLayout(self: *Host) !void {
+        if (self.quick_terminal) {
+            if (self.overlay_mode != .none) {
+                self.hideOverlay();
+                try self.layout();
+            }
+            try self.setBanner(.err, "Named layouts save regular windows only.");
+            return;
+        }
+        if (self.overlay_mode == .save_layout) {
+            self.hideOverlay();
+            try self.layout();
+            return;
+        }
+        const source_host_id = self.id;
+        self.hideOverlay();
+        try self.showOverlay(.save_layout, null);
+        self.save_layout_source_host_id = source_host_id;
+    }
 
     pub fn overlayInitialText(self: *Host, mode: HostOverlayMode) ?[]const u8 {
         const surface = self.activeSurface() orelse return null;
@@ -8383,6 +8449,7 @@ pub const Host = struct {
                 const status = self.app.hostTabStatus(surface);
                 break :blk std.fmt.allocPrint(self.app.core_app.alloc, "{d}", .{status.index + 1}) catch null;
             },
+            .save_layout => null,
             // Confirm overlays don't carry editable text — the body is
             // held by `confirm_payload.body` and painted by the paint
             // branch. Returning null leaves the hidden EDIT empty.
@@ -9632,6 +9699,9 @@ pub const Host = struct {
 
     pub fn submitOverlay(self: *Host) !bool {
         _ = self.overlay_edit_hwnd orelse return false;
+        if (self.overlay_mode == .save_layout) {
+            return try self.submitSaveLayoutOverlay();
+        }
         const text = std.mem.trim(u8, try overlayEditText(self), " \t\r\n");
         // Confirm prompts must NOT take this path: their query EDIT is
         // hidden and always empty, so dismissing on "empty" would close
@@ -9696,6 +9766,7 @@ pub const Host = struct {
             .tab_title => {
                 try surface.setTabTitleOverride(if (text.len == 0) null else text);
             },
+            .save_layout => unreachable,
             .tab_overview => {
                 const requested = std.fmt.parseUnsigned(usize, text, 10) catch |err| {
                     log.warn("win32 tab overview invalid selection value={f} err={}", .{ internal_os.redact.bytes(text), err });
@@ -9721,6 +9792,25 @@ pub const Host = struct {
         try self.layout();
         try self.clearOverlayBanner();
         return true;
+    }
+
+    fn submitSaveLayoutOverlay(self: *Host) !bool {
+        const raw_name = try overlayEditText(self);
+        win32_layouts.validateName(raw_name) catch |err| {
+            const reason = win32_layouts.describeNameError(err);
+            try self.setBanner(.err, reason);
+            if (self.overlay_edit_uia_provider) |provider| {
+                win32_uia.events.raiseNotification(&provider.base, .action_aborted, reason);
+            }
+            return false;
+        };
+        const alloc = self.app.core_app.alloc;
+        const name = try alloc.dupe(u8, raw_name);
+        defer alloc.free(name);
+        const source_host_id = self.save_layout_source_host_id orelse self.id;
+        self.hideOverlay();
+        try self.layout();
+        return self.app.saveNamedLayoutFromPrompt(source_host_id, self, name);
     }
 
     pub fn shouldShowTabBar(self: *const Host) bool {
@@ -12315,6 +12405,7 @@ test "win32 overlayTextNeedsRefill refills on a tab switch and keeps typing othe
     try std.testing.expect(!overlayTextNeedsRefill(.search, one, two));
     try std.testing.expect(!overlayTextNeedsRefill(.command_palette, one, two));
     try std.testing.expect(!overlayTextNeedsRefill(.tab_overview, one, two));
+    try std.testing.expect(!overlayTextNeedsRefill(.save_layout, one, two));
 }
 
 test "win32 buildHostAwareBaseTitle prefixes host tab position" {
