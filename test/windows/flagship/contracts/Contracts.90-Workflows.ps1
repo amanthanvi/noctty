@@ -267,6 +267,25 @@ $examplesStep = Get-YamlStepBlock -Content $examplesJob -Name 'Build the libghos
 if ($examplesStep -notmatch '(?m)^        run: \./scripts/build-examples-windows\.ps1\s*$') {
     throw 'CI must build the libghostty-vt examples on Windows.'
 }
+# A mutation for the coverage checks below: the named step's lines moved out of
+# the job's steps sequence into a job-level block scalar (`<Key>: |`), where no
+# step runs. A scan of the whole job text would still find its `- name:` line,
+# so each check looks a step up in the steps sequence only
+# (Get-YamlJobStepBlock).
+function Move-YamlStepToJobMetadata {
+    param(
+        [Parameter(Mandatory)] [string] $JobText,
+        [Parameter(Mandatory)] [string] $Name,
+        [Parameter(Mandatory)] [string] $Key
+    )
+
+    $step = Get-YamlJobStepBlock -JobText $JobText -Name $Name -Source "moving '$Name' into job metadata"
+    $body = $step.TrimEnd([char[]]"`r`n")
+    $moved = $JobText.Replace($step, '').Replace("`n    steps:", "`n    ${Key}: |`n$body`n    steps:")
+    if ($moved -ceq $JobText -or $moved -notmatch ("(?m)^    $([regex]::Escape($Key)): \|")) { throw "Moving '$Name' into job metadata changed nothing." }
+    return $moved
+}
+
 # Required coverage must execute and propagate failures at both YAML levels.
 # The experimental ConPTY job is intentionally excluded from this contract.
 function Test-MandatoryWorkflowCoverage {
@@ -277,7 +296,7 @@ function Test-MandatoryWorkflowCoverage {
 
     if ($JobText -match '(?m)^    [''"]?(?:if|continue-on-error)[''"]?[ \t]*:') { return $false }
     foreach ($name in $StepNames) {
-        $step = Get-YamlStepBlock -Content $JobText -Name $name -Source 'required coverage'
+        try { $step = Get-YamlJobStepBlock -JobText $JobText -Name $name -Source 'required coverage' } catch { return $false }
         if ($step -match '(?m)^        [''"]?(?:if|continue-on-error)[''"]?[ \t]*:') { return $false }
     }
     return $true
@@ -314,6 +333,10 @@ foreach ($coverage in @(
         $mutations = @($coverage.Job.Replace('    steps:', "    $setting`n    steps:"))
         foreach ($name in $coverage.Steps) {
             $mutations += $coverage.Job.Replace("      - name: $name", "      - name: $name`n        $setting")
+            # Once per step, not per setting: its lines moved into job metadata.
+            if ($setting -ceq 'if: false') {
+                foreach ($key in @('concurrency', 'env')) { $mutations += Move-YamlStepToJobMetadata -JobText $coverage.Job -Name $name -Key $key }
+            }
         }
         foreach ($mutation in $mutations) {
             if (Test-MandatoryWorkflowCoverage -JobText $mutation -StepNames $coverage.Steps) {
@@ -352,7 +375,7 @@ function Test-FilteredJobCoverage {
     if ($JobText -notmatch ("(?m)^    if: needs\.changes\.outputs\.$Flag == 'true'\s*$")) { return $false }
     if ($JobText -match '(?m)^    [''"]?continue-on-error[''"]?[ \t]*:') { return $false }
     foreach ($name in $StepNames) {
-        $step = Get-YamlStepBlock -Content $JobText -Name $name -Source 'filtered job coverage'
+        try { $step = Get-YamlJobStepBlock -JobText $JobText -Name $name -Source 'filtered job coverage' } catch { return $false }
         if ($step -match '(?m)^        [''"]?(?:if|continue-on-error)[''"]?[ \t]*:') { return $false }
     }
     return $true
@@ -385,6 +408,7 @@ foreach ($filtered in $filteredJobs) {
         foreach ($setting in @('if: false', 'continue-on-error: true')) {
             $mutations += $jobText.Replace("      - name: $name", "      - name: $name`n        $setting")
         }
+        foreach ($key in @('concurrency', 'env')) { $mutations += Move-YamlStepToJobMetadata -JobText $jobText -Name $name -Key $key }
     }
     foreach ($mutation in $mutations) {
         if (Test-FilteredJobCoverage -JobText $mutation -Flag $filtered.Flag -StepNames $filtered.Steps) {
@@ -401,12 +425,13 @@ Write-Host "Filtered job coverage: $filteredMutationCount/$filteredMutationCount
 # uncompiled. The coverage above keeps the step unconditional by its name, and
 # this pins what it runs: its YAML lines, comments and blank lines aside, are
 # exactly its name and this one command, so a step that keeps the name and
-# drops, replaces or wraps the command fails.
+# drops, replaces or wraps the command fails. The step is looked up in the job's
+# steps sequence only, so its lines moved into job metadata fail too.
 function Test-ConptyHostBuildStep {
     param([Parameter(Mandatory)] [string] $JobText)
 
     try {
-        $step = Get-YamlStepBlock -Content $JobText -Name 'Build ConPTY host spike' -Source 'ConPTY host build step'
+        $step = Get-YamlJobStepBlock -JobText $JobText -Name 'Build ConPTY host spike' -Source 'ConPTY host build step'
     }
     catch { return $false }
     $lines = @($step -split '\r?\n' | Where-Object { $_ -notmatch '\A[ \t]*(?:#.*)?\z' } | ForEach-Object { $_.TrimEnd() })
@@ -429,8 +454,11 @@ $conptyHostMutations = @(
     @{ Name = 'a block scalar that runs something else'; To = "        run: |`n          zig version" }
     @{ Name = 'another working directory'; To = "        working-directory: src`n$conptyHostCommand" }
 )
+foreach ($key in @('concurrency', 'env')) {
+    $conptyHostMutations += @{ Name = "the step's lines moved into a job-level ``${key}: |`` block scalar"; Job = (Move-YamlStepToJobMetadata -JobText $conptyHostBuildJob -Name 'Build ConPTY host spike' -Key $key) }
+}
 foreach ($mutation in $conptyHostMutations) {
-    $mutant = $conptyHostBuildJob.Replace($conptyHostCommand, $mutation.To)
+    $mutant = if ($mutation.ContainsKey('Job')) { $mutation.Job } else { $conptyHostBuildJob.Replace($conptyHostCommand, $mutation.To) }
     if ($mutant -ceq $conptyHostBuildJob) { throw "ConPTY host build step mutation '$($mutation.Name)' changed nothing." }
     if (Test-ConptyHostBuildStep -JobText $mutant) { throw "ConPTY host build step accepted $($mutation.Name)." }
 }
