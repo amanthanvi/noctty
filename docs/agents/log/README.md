@@ -296,7 +296,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `PaletteCapacityTest` in `win32/host.zig` and its theme seam
   `palette_controller.test_installed_themes`, and the
   bundled iTerm2 theme pin in `build.zig.zon` that sets their count), the confirm
-  overlay (`win32/overlay_session.zig`: `showConfirm`,
+  overlay (`win32/overlay_session.zig`: `showConfirm`, `beginConfirmOverlay`,
+  `showConfirmOverlay` and prompt replacement,
   `invokeConfirmAccept`/`Cancel` lifetime; what each prompt says and its
   preview pane's text: `win32/confirm_text.zig`, `Words`, `preview`), the
   profile overlay, host banners and the update notice, what the overlay
@@ -467,7 +468,9 @@ Each item names an area file and the paths and symbols its entries cover.
   that a clipboard text paste gets in `Surface.completeClipboardRead`,
   `coreGateVerdict`, and the reason a user's paste prompt gives:
   `Surface.requestPasteConfirm`'s `reason`), drag-and-drop
-  (`win32_surface_drop*.zig`), pending clipboard confirmations.
+  (`win32_surface_drop*.zig`), pending clipboard confirmations
+  (`win32/terminal_window.zig`: `Surface.requestPasteConfirm` and
+  `pending_clipboard_op` when another prompt is open).
 - [settings.md](settings.md): the Settings window
   (`win32_settings.zig`, `win32_settings_fields.zig`): its controls and when
   they are made (`SettingsWindow.open`, `materializeSection`), dialog

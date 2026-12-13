@@ -16787,6 +16787,75 @@ test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
     try fixture.expectSilent();
 }
 
+test "win32 paste-confirm-oom: Allow still answers the original OSC 52 read once" {
+    try checkPasteConfirmOom(.allow);
+}
+
+test "win32 paste-confirm-oom: Cancel still answers the original OSC 52 read once" {
+    try checkPasteConfirmOom(.cancel);
+}
+
+fn checkPasteConfirmOom(answer: enum { allow, cancel }) !void {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    host.overlay_label_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_label_class);
+    defer host.overlay_label_hwnd = null;
+    host.overlay_hint_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_label_class);
+    defer host.overlay_hint_hwnd = null;
+    host.overlay_preview_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_edit_class);
+    defer host.overlay_preview_hwnd = null;
+
+    // Fail the paste copy first, then each allocation through presentation.
+    const alloc = fixture.core_app.alloc;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello", null);
+        const armed = host.confirm_payload.?.armed_at_ms;
+        const hint = try alloc.dupe(u8, host.cached_overlay_hint.?);
+        defer alloc.free(hint);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        fixture.core_app.alloc = failing.allocator();
+        const result = pasteFilePayload(&fixture.surface, "a\u{202E}b");
+        fixture.core_app.alloc = alloc;
+        try fixture.expectSilent();
+        if (result) |_| {
+            try std.testing.expect(fail_index > 0 and !failing.has_induced_failure);
+            try expectControlText(host.overlay_label_hwnd.?, "Allow clipboard paste?");
+            try expectControlText(host.overlay_preview_hwnd.?, "a\u{FFFD}b");
+            host.invokeConfirmCancel();
+            return fixture.expectSilent();
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+        }
+
+        try std.testing.expectEqual(HostOverlayMode.confirm, host.overlay_mode);
+        try std.testing.expect(host.programConfirmOpen());
+        try std.testing.expectEqual(armed, host.confirm_payload.?.armed_at_ms);
+        try expectControlText(host.overlay_label_hwnd.?, "Let a program read your clipboard?");
+        try expectControlText(host.overlay_hint_hwnd.?, hint);
+        try expectControlText(host.overlay_preview_hwnd.?, "hello");
+        switch (answer) {
+            .allow => {
+                host.confirm_payload.?.armed_at_ms = 0;
+                host.invokeConfirmAccept();
+                try fixture.expectReply("\x1b]52;p;aGVsbG8=\x1b\\");
+            },
+            .cancel => {
+                host.invokeConfirmCancel();
+                try fixture.expectReply("\x1b]52;p;\x1b\\");
+            },
+        }
+        try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    }
+}
+
 test "win32 OSC 52 read Allow still replies with the approved contents" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     var fixture: ClipboardReplyFixture = .{};

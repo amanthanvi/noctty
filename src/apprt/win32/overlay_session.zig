@@ -116,16 +116,30 @@ fn beginConfirmOverlay(
     // baseline. Do that before installing the confirm payload so first-use
     // initialization cannot discard the labels, body, and callbacks.
     try ensure_controls(host);
+    var previous = host.confirm_payload;
     host.confirm_payload = payload;
-    // The caller frees the payload on failure. `present` may already have
-    // put the host in `.confirm` mode, and a host left there declines every
-    // program request, so hide what it showed; with the payload taken back
-    // first, hideOverlay neither frees it nor runs its cancel.
+    // The caller frees the new payload on failure. Restore an open prompt
+    // or, on first use, hide any controls that presentation already showed.
     errdefer {
-        host.confirm_payload = null;
-        host.hideOverlay();
+        host.confirm_payload = previous;
+        if (previous == null) {
+            host.hideOverlay();
+        } else {
+            // Layout can already have shown or hidden the preview.
+            host.invalidateOverlayText();
+            runUiActionOrLog("confirm layout restore failed", host.layout());
+        }
     }
     try present(host);
+
+    // As in hideOverlay, dismiss only after the prompt is gone. The
+    // requester installs its new operation when showConfirm returns.
+    if (previous) |*old| {
+        const cancel = old.on_cancel;
+        const userdata = old.userdata;
+        old.deinit(host.app.core_app.alloc);
+        if (cancel) |cb| cb(userdata, .dismissed);
+    }
 }
 
 pub fn overlayEditText(self: *Host) ![]const u8 {
@@ -773,31 +787,33 @@ pub const HostControls = struct {
         // the rebuild mutates the palette state the painted label reads.
         self.invalidateOverlayText();
         try self.layout();
-        if (is_confirm) {
-            // Show body as hint label. Prefer the visible Accept button,
-            // then the visible Cancel button, as the keyboard-focus target.
-            // The destructive action remains one explicit click/Enter away.
-            // A program's prompt prefers Cancel: the key the user was
-            // typing when it opened then declines it.
-            const program = if (self.confirm_payload) |payload| payload.program_request else false;
-            const first = if (program) cancel_hwnd else accept_hwnd;
-            const second = if (program) accept_hwnd else cancel_hwnd;
-            const initial_target = if (sys.IsWindowVisible(first) != 0)
-                first
-            else if (sys.IsWindowVisible(second) != 0)
-                second
-            else {
-                self.announceConfirmPrompt();
-                return;
-            };
-            _ = sys.SetFocus(initial_target);
-            // After the focus move, so a reader queues the prompt text
-            // behind "Allow, button" rather than having it cut off.
+        if (is_confirm) return finishConfirmOverlay(self, accept_hwnd, cancel_hwnd);
+        _ = sys.SetFocus(edit_hwnd);
+        _ = sys.SendMessageW(edit_hwnd, c.EM_SETSEL, 0, -1);
+        self.forceOverlayTransitionPaint();
+    }
+
+    fn finishConfirmOverlay(self: *Host, accept_hwnd: HWND, cancel_hwnd: HWND) void {
+        // Show body as hint label. Prefer the visible Accept button,
+        // then the visible Cancel button, as the keyboard-focus target.
+        // The destructive action remains one explicit click/Enter away.
+        // A program's prompt prefers Cancel: the key the user was
+        // typing when it opened then declines it.
+        const program = if (self.confirm_payload) |payload| payload.program_request else false;
+        const first = if (program) cancel_hwnd else accept_hwnd;
+        const second = if (program) accept_hwnd else cancel_hwnd;
+        const initial_target = if (sys.IsWindowVisible(first) != 0)
+            first
+        else if (sys.IsWindowVisible(second) != 0)
+            second
+        else {
             self.announceConfirmPrompt();
-        } else {
-            _ = sys.SetFocus(edit_hwnd);
-            _ = sys.SendMessageW(edit_hwnd, c.EM_SETSEL, 0, -1);
-        }
+            return;
+        };
+        _ = sys.SetFocus(initial_target);
+        // After the focus move, so a reader queues the prompt text
+        // behind "Allow, button" rather than having it cut off.
+        self.announceConfirmPrompt();
         self.forceOverlayTransitionPaint();
     }
 
@@ -878,10 +894,8 @@ pub const HostControls = struct {
     /// Bring up a non-modal confirmation prompt. Ownership of the
     /// four string slices (`title`, `body`, `accept_label`,
     /// `cancel_label`) transfers to the Host — the Host frees them
-    /// when the overlay closes. Opening a confirm while another
-    /// overlay is active closes the previous one first (policy:
-    /// confirm is mutually exclusive with palette / search /
-    /// profile).
+    /// when the overlay closes. A confirmation replaces another one
+    /// only on success. Other overlays close before it opens.
     pub fn showConfirm(
         self: *Host,
         prompt: confirm_text.Prompt,
@@ -907,13 +921,8 @@ pub const HostControls = struct {
         errdefer if (preview) |*value| value.deinit(alloc);
         if (prompt.contents) |contents| preview = try confirm_text.preview(alloc, contents);
 
-        // Close any previous overlay so we don't stack. `hideOverlay`
-        // frees an existing `confirm_payload` via its own deinit
-        // branch, so we don't leak here, and dismisses it. That
-        // cannot undo the new request when it comes from the same
-        // Surface: a requester commits its pending op only after this
-        // returns.
-        if (self.overlay_mode != .none) self.hideOverlay();
+        // Keep an open confirmation until its replacement is ready.
+        if (self.overlay_mode != .none and self.overlay_mode != .confirm) self.hideOverlay();
 
         try beginConfirmOverlay(self, .{
             .title = title_owned,
@@ -931,7 +940,64 @@ pub const HostControls = struct {
     }
 
     pub fn showConfirmOverlay(self: *Host) !void {
-        try self.showOverlay(.confirm, null);
+        if (self.overlay_mode != .confirm or self.overlay_edit_hwnd == null)
+            return self.showOverlay(.confirm, null);
+
+        // The existing controls are already in confirm mode. Prepare all
+        // their new text before changing any of them: restoring an old
+        // prompt after an allocation failure must not need another allocation.
+        const alloc = self.app.core_app.alloc;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var facts = self.overlayFacts("");
+        facts.banner = null;
+        const text = try overlay_view.compose(scratch, facts);
+        const preview = self.confirm_payload.?.preview;
+        const Change = struct {
+            hwnd: ?HWND,
+            cache: *?[:0]const u8,
+            value: []const u8,
+            owned: ?[:0]u8 = null,
+            wide: [:0]u16 = undefined,
+            previous: [:0]const u16 = undefined,
+        };
+        var changes = [_]Change{
+            .{ .hwnd = self.overlay_label_hwnd, .cache = &self.cached_overlay_label, .value = text.label.? },
+            .{ .hwnd = self.overlay_hint_hwnd, .cache = &self.cached_overlay_hint, .value = text.hint },
+            .{ .hwnd = self.overlay_preview_hwnd, .cache = &self.cached_overlay_preview, .value = if (preview) |p| p.text else "" },
+            .{ .hwnd = self.overlay_accept_hwnd, .cache = &self.cached_overlay_accept, .value = text.buttons.?.accept },
+            .{ .hwnd = self.overlay_cancel_hwnd, .cache = &self.cached_overlay_cancel, .value = text.buttons.?.cancel },
+        };
+        errdefer for (changes) |change| {
+            if (change.owned) |owned| alloc.free(owned);
+        };
+        for (&changes) |*change| {
+            if (change.hwnd == null or paint_text.ownedStringEquals(change.cache.*, change.value)) continue;
+            change.owned = try alloc.dupeSentinel(u8, change.value, 0);
+            change.wide = try std.unicode.utf8ToUtf16LeAllocZ(scratch, change.value);
+            change.previous = try std.unicode.utf8ToUtf16LeAllocZ(scratch, change.cache.* orelse "");
+        }
+
+        try self.layout();
+        try self.setOverlayDefaultBanner(.confirm);
+        for (changes, 0..) |change, i| {
+            if (change.owned == null) continue;
+            if (sys.SetWindowTextW(change.hwnd.?, change.wide.ptr) == 0) {
+                const err = lastError();
+                for (changes[0..i]) |written| {
+                    if (written.owned != null) _ = sys.SetWindowTextW(written.hwnd.?, written.previous.ptr);
+                }
+                return err;
+            }
+        }
+        for (changes) |change| {
+            const owned = change.owned orelse continue;
+            if (change.cache.*) |old| alloc.free(old);
+            change.cache.* = owned;
+        }
+        self.invalidateOverlayText();
+        finishConfirmOverlay(self, self.overlay_accept_hwnd orelse return, self.overlay_cancel_hwnd orelse return);
     }
 
     /// Fire the accept callback and close the overlay. Critical
