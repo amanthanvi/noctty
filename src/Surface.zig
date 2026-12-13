@@ -1183,6 +1183,7 @@ pub fn init(
                 null,
             .env = env,
             .env_override = config.env,
+            .inject_pwd = config.@"inject-pwd",
             .shell_integration = config.@"shell-integration",
             .shell_integration_features = config.@"shell-integration-features",
             .utf8_console = config.@"utf8-console",
