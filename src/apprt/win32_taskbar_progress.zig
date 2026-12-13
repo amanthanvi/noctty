@@ -181,6 +181,81 @@ pub const TaskbarProgress = struct {
     }
 };
 
+/// Test doubles. A test build has no taskbar to tell (`HrInit` fails on a
+/// private desktop), so a test that checks which calls a sync makes hands
+/// the App a `Recorder`'s `progress()`.
+pub const testing = struct {
+    /// Every call succeeds; the progress calls are counted and the last of
+    /// each kind kept.
+    pub const Recorder = struct {
+        iface: ITaskbarList3 = .{ .vtbl = &vtbl },
+        state_calls: usize = 0,
+        value_calls: usize = 0,
+        last_hwnd: ?HWND = null,
+        last_state: ?TBPFLAG = null,
+        last_value: ?ProgressValue = null,
+
+        pub fn progress(self: *Recorder) TaskbarProgress {
+            return .{ .taskbar = &self.iface };
+        }
+
+        fn fromRaw(raw: *anyopaque) *Recorder {
+            return @fieldParentPtr("iface", ITaskbarList3.fromRaw(raw));
+        }
+
+        fn queryInterface(_: *anyopaque, _: *const GUID, out: *?*anyopaque) callconv(.winapi) HRESULT {
+            out.* = null;
+            return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
+        }
+
+        fn count(_: *anyopaque) callconv(.winapi) u32 {
+            return 1;
+        }
+
+        fn ok(_: *anyopaque) callconv(.winapi) HRESULT {
+            return 0;
+        }
+
+        fn tab(_: *anyopaque, _: HWND) callconv(.winapi) HRESULT {
+            return 0;
+        }
+
+        fn markFullscreenWindow(_: *anyopaque, _: HWND, _: BOOL) callconv(.winapi) HRESULT {
+            return 0;
+        }
+
+        fn setProgressValue(raw: *anyopaque, hwnd: HWND, completed: ULONGLONG, total: ULONGLONG) callconv(.winapi) HRESULT {
+            const self = fromRaw(raw);
+            self.value_calls += 1;
+            self.last_hwnd = hwnd;
+            self.last_value = .{ .completed = completed, .total = total };
+            return 0;
+        }
+
+        fn setProgressState(raw: *anyopaque, hwnd: HWND, flags: DWORD) callconv(.winapi) HRESULT {
+            const self = fromRaw(raw);
+            self.state_calls += 1;
+            self.last_hwnd = hwnd;
+            self.last_state = @fromBackingInt(@intCast(flags));
+            return 0;
+        }
+
+        const vtbl: ITaskbarList3Vtbl = .{
+            .QueryInterface = queryInterface,
+            .AddRef = count,
+            .Release = count,
+            .HrInit = ok,
+            .AddTab = tab,
+            .DeleteTab = tab,
+            .ActivateTab = tab,
+            .SetActiveAlt = tab,
+            .MarkFullscreenWindow = markFullscreenWindow,
+            .SetProgressValue = setProgressValue,
+            .SetProgressState = setProgressState,
+        };
+    };
+};
+
 test "ITaskbarList3 IID matches Windows shell interface" {
     const expected = GUID.parse("{EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}");
     try std.testing.expectEqualDeep(expected, IID_ITaskbarList3);

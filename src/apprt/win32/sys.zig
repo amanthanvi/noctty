@@ -342,6 +342,13 @@ pub const JOBOBJECTINFOCLASS = enum(i32) {
 
 pub extern "user32" fn RegisterClipboardFormatW(lpszFormat: [*:0]const u16) callconv(.winapi) UINT;
 
+/// 0 on failure.
+pub extern "user32" fn RegisterWindowMessageW(lpString: [*:0]const u16) callconv(.winapi) UINT;
+
+/// `pChangeFilterStruct` is an optional `CHANGEFILTERSTRUCT`, never passed
+/// here, so it is not mirrored.
+pub extern "user32" fn ChangeWindowMessageFilterEx(hwnd: HWND, message: UINT, action: DWORD, pChangeFilterStruct: ?*anyopaque) callconv(.winapi) BOOL;
+
 pub extern "user32" fn RegisterClassExW(lpWndClass: *const WNDCLASSEXW) callconv(.winapi) ATOM;
 
 pub extern "user32" fn UnregisterClassW(lpClassName: LPCWSTR, hInstance: HINSTANCE) callconv(.winapi) BOOL;

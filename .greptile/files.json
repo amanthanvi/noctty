@@ -464,6 +464,7 @@
         "src/apprt/win32.zig",
         "src/apprt/win32/app.zig",
         "src/apprt/win32/host.zig",
+        "src/apprt/win32/terminal_window.zig",
         "src/apprt/win32/registry.zig",
         "src/apprt/win32_compositor_native.zig",
         "src/apprt/win32/sys.zig",

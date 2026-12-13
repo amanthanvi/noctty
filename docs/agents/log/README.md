@@ -758,9 +758,13 @@ Each item names an area file and the paths and symbols its entries cover.
   (`win32/test_support.zig`, `TestSession`, the private-desktop runners
   `runOnHiddenDesktop` and `host.zig` `runOnPrivateDesktop`, the empty
   keyboard they pin and the window probe that checks their role,
-  `RoleProbeWindow`), process-wide state a test leaves for the later tests
-  in its shard (the OpenGL startup diagnostics `App.createGLContext`
-  starts: `gl_startup.beginOpenGLStartupDiagnostics`,
+  `RoleProbeWindow`), what a window-wide walk of `host.tabs` may read of a
+  pane whose core surface is not initialized, which those fixtures never
+  show (`Surface.taskbarAttention` and `effectiveTaskbarProgress` in
+  `win32/terminal_window.zig`, `Host.taskbarAttention`), process-wide
+  state a test leaves for the later tests in its shard (the OpenGL startup
+  diagnostics `App.createGLContext` starts:
+  `gl_startup.beginOpenGLStartupDiagnostics`,
   `clearOpenGLStartupFailure`) and the process's handle count a test
   compares (`GetProcessHandleCount`, which the IPC handle test in
   `src/apprt/win32/ipc_server.zig`, `testProcessHandleCount`, reads in an

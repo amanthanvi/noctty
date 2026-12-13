@@ -8,6 +8,7 @@ Corrected in other files:
 
 See also:
 - `inheritWindowStateFrom`, which the 2026-10-10 entry lists among the steps under `Surface.init`'s errdefers, is `window_state.advance(host, .after_show)` now, still before `destroy_on_wm_destroy`, and a new window's start is staged by `window_state.begin`/`advance` around core init: the 2026-11-02 WINDOW-STATE-01 entry in window-frame.md.
+- A pane is in its tab's tree, and in every walk of `host.tabs`, before its core surface is initialized (`Surface.init` runs `core_surface.init` after the tab insert; its init actions reach the host chrome), so a walk that reads a pane's core needs a status first or `core_initialized`: the second trap of the 2026-12-11 GUI-HIDDEN-UNDO-DEADLINE-01 entry in test-harnesses.md.
 - Background-tab close prompts and the undo-off banner are in the 2026-10-15 SMALL-04 A entry in accessibility.md.
 - A tab restored from undo history (`Host.restoreClosedTabEntryNative`) and a split's redo (`redoSplitCreateEntry`) restart the window's search timer for a pane waiting out a docked search debounce: the 2026-11-07 background-tab debounce entry in search-scrollbar.md.
 - The terminal snapshot an undo captures (`TerminalFormatter`/`ScreenFormatter`) is in the 2026-10-15 PKG-53 entry in terminal-core.md; how it reads pages without restoring a compressed one (`formatTerminalUndoVt`, `terminalUndoTrailingBlankRows`) is in the 2026-11-27 READ-PRESERVED-02 entry (QR-65) there.
