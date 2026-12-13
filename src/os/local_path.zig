@@ -202,12 +202,39 @@ pub const Pane = struct {
     wsl: bool,
 };
 
-/// The local path to open for link text, owned by `alloc`, or null, which
-/// leaves the text to the opener as written: a URL, an absolute Windows path
-/// with no location, or text that names nothing local.
+/// A compiler's line and column after a file name: `file:12:5`,
+/// `file(12,5)`, or the line alone.
+pub const Location = struct {
+    line: u32,
+    col: ?u32 = null,
+
+    /// The largest line or column a location names: the largest 32-bit
+    /// signed number, which any editor can read.
+    pub const max: u32 = std.math.maxInt(i32);
+};
+
+/// What `linkTarget` found for link text.
+pub const Link = struct {
+    /// The local path, owned by the caller.
+    path: []const u8,
+    /// The line and column the text named after `path`, when `path` was
+    /// found without them and each is from 1 to `Location.max`. Null when
+    /// the whole text named the file (`report(1)`), when it named none, or
+    /// when a number is 0 or past `max`.
+    location: ?Location = null,
+
+    pub fn deinit(self: Link, alloc: Allocator) void {
+        alloc.free(self.path);
+    }
+};
+
+/// The local path to open for link text, or null, which leaves the text to
+/// the opener as written: a URL, an absolute Windows path with no location,
+/// or text that names nothing local.
 ///
 /// - A compiler's `file:12:5` or `file(12,5)` is not part of the name, but a
-///   name can end that way, so the whole text is tried first.
+///   name can end that way, so the whole text is tried first. A file found
+///   without it carries it as `Link.location`.
 /// - Relative text is read against `pane.dir`, and is null without one.
 ///   Absolute text, rooted `\x` included, ignores `pane.dir`.
 /// - Outside WSL an MSYS2 or Cygwin drive path is a Windows path:
@@ -221,7 +248,7 @@ pub const Pane = struct {
 /// Whether a file is there is asked through `open`, which never contacts a
 /// share; call it without the renderer mutex held. No text or directory
 /// makes it panic or abort.
-pub fn linkTarget(alloc: Allocator, text: []const u8, pane: Pane) Allocator.Error!?[]const u8 {
+pub fn linkTarget(alloc: Allocator, text: []const u8, pane: Pane) Allocator.Error!?Link {
     const dir: ?[]const u8 = if (std.fs.path.isAbsolute(text)) null else pane.dir orelse return null;
     if (pane.wsl) return resolveOpenPath(alloc, dir, text);
     return resolveMsysOpenPath(alloc, dir, text);
@@ -235,7 +262,7 @@ pub fn linkTarget(alloc: Allocator, text: []const u8, pane: Pane) Allocator.Erro
 /// other rooted `/x` are not local shapes, and neither is anything that is
 /// not only a path, such as a URL.
 pub fn isLocalShape(text: []const u8, wsl: bool) bool {
-    const path = splitLocation(text) orelse text;
+    const path = if (splitLocation(text)) |split| split.path else text;
     if (path.len == 0) return false;
     if (!wsl and msysDriveRoot(path, 1) != null)
         return std.mem.indexOfScalar(u8, path, ':') == null;
@@ -249,13 +276,13 @@ pub fn isLocalShape(text: []const u8, wsl: bool) bool {
 
 /// `resolveOpenPath` for a pane that is not WSL, reading an MSYS2 or Cygwin
 /// drive path as the Windows path it names (`linkTarget`).
-fn resolveMsysOpenPath(alloc: Allocator, dir: ?[]const u8, text: []const u8) Allocator.Error!?[]const u8 {
+fn resolveMsysOpenPath(alloc: Allocator, dir: ?[]const u8, text: []const u8) Allocator.Error!?Link {
     if (try msysToWindows(alloc, text, 1)) |path| {
         const found = resolveOpenPath(alloc, null, path) catch |err| {
             alloc.free(path);
             return err;
         };
-        if (found == null) return path;
+        if (found == null) return .{ .path = path };
         alloc.free(path);
         return found;
     }
@@ -265,22 +292,24 @@ fn resolveMsysOpenPath(alloc: Allocator, dir: ?[]const u8, text: []const u8) All
     return resolveOpenPath(alloc, windows_base orelse base, text);
 }
 
-/// What link text names on disk, as an owned path, or null (`linkTarget`).
-/// `dir` is null for an absolute path and the pane's directory for a
-/// relative one.
-fn resolveOpenPath(alloc: Allocator, dir: ?[]const u8, text: []const u8) Allocator.Error!?[]const u8 {
-    const bare = splitLocation(text);
+/// What link text names on disk, or null (`linkTarget`). `dir` is null for
+/// an absolute path and the pane's directory for a relative one.
+fn resolveOpenPath(alloc: Allocator, dir: ?[]const u8, text: []const u8) Allocator.Error!?Link {
+    const split = splitLocation(text);
     if (dir == null) {
         // The opener checks an absolute path itself; only a location needs us.
-        const stripped = bare orelse return null;
+        const stripped = split orelse return null;
         if (try existingPath(alloc, null, text)) |whole| {
             alloc.free(whole);
             return null;
         }
-        return existingPath(alloc, null, stripped);
+        const path = try existingPath(alloc, null, stripped.path) orelse return null;
+        return .{ .path = path, .location = stripped.location };
     }
-    if (try existingPath(alloc, dir, text)) |whole| return whole;
-    return existingPath(alloc, dir, bare orelse return null);
+    if (try existingPath(alloc, dir, text)) |whole| return .{ .path = whole };
+    const stripped = split orelse return null;
+    const path = try existingPath(alloc, dir, stripped.path) orelse return null;
+    return .{ .path = path, .location = stripped.location };
 }
 
 /// `path` as an absolute path, if it exists. Relative to `dir` when that is
@@ -465,30 +494,65 @@ fn msysDriveRoot(path: []const u8, min_depth: usize) ?[]const u8 {
     return if (depth >= min_depth) rooted else null;
 }
 
-/// The path in `text` without the location a compiler or test runner appends:
-/// `:line`, `:line:col`, `(line)` or `(line,col)`. Null when there is none.
+/// Link text split at the location a compiler or test runner appends.
+const Split = struct {
+    /// The text before the location.
+    path: []const u8,
+    /// The location's numbers, or null when one is 0 or past
+    /// `Location.max`: the location still comes off the path.
+    location: ?Location,
+};
+
+/// `text` without the location a compiler or test runner appends: `:line`,
+/// `:line:col`, `(line)` or `(line,col)`. Null when there is none.
 ///
 /// Nothing here says the rest is a path. A name can end in `(1)`, so a caller
 /// that opens something tries the whole text first.
-fn splitLocation(text: []const u8) ?[]const u8 {
+fn splitLocation(text: []const u8) ?Split {
     var end = text.len;
+    // The digit groups, line first.
+    var numbers: [2][]const u8 = undefined;
+    var count: usize = 0;
     if (end > 0 and text[end - 1] == ')') {
         const paren = std.mem.lastIndexOfScalar(u8, text, '(') orelse return null;
         const inner = text[paren + 1 .. end - 1];
         const comma = std.mem.indexOfScalar(u8, inner, ',');
         if (!allDigits(inner[0 .. comma orelse inner.len])) return null;
         if (comma) |i| if (!allDigits(inner[i + 1 ..])) return null;
+        numbers[0] = inner[0 .. comma orelse inner.len];
+        count = 1;
+        if (comma) |i| {
+            numbers[1] = inner[i + 1 ..];
+            count = 2;
+        }
         end = paren;
     } else {
+        // Read from the end: the last group is the column when there are two.
+        var groups: [2][]const u8 = undefined;
         for (0..2) |_| {
             const colon = std.mem.lastIndexOfScalar(u8, text[0..end], ':') orelse break;
             if (!allDigits(text[colon + 1 .. end])) break;
+            groups[count] = text[colon + 1 .. end];
+            count += 1;
             end = colon;
         }
+        for (0..count) |i| numbers[i] = groups[count - 1 - i];
     }
     // A drive letter alone is not a path.
     if (end == text.len or end < 2) return null;
-    return text[0..end];
+    return .{ .path = text[0..end], .location = location: {
+        const line = locationNumber(numbers[0]) orelse break :location null;
+        if (count == 1) break :location .{ .line = line };
+        break :location .{ .line = line, .col = locationNumber(numbers[1]) orelse break :location null };
+    } };
+}
+
+/// `digits` as a line or column: from 1 to `Location.max`, leading zeros
+/// allowed.
+fn locationNumber(digits: []const u8) ?u32 {
+    const value = std.fmt.parseUnsigned(u32, digits, 10) catch return null;
+    if (value == 0 or value > Location.max) return null;
+    return value;
 }
 
 fn allDigits(text: []const u8) bool {
@@ -1507,8 +1571,8 @@ test "pwd leaves every OSC 9;9 value but a plain path to the URL parse" {
 fn expectLinkTarget(want: ?[]const u8, text: []const u8, pane: Pane) !void {
     const alloc = std.testing.allocator;
     const got = try linkTarget(alloc, text, pane);
-    defer if (got) |p| alloc.free(p);
-    std.testing.expectEqualStrings(want orelse "(null)", got orelse "(null)") catch |err| {
+    defer if (got) |link| link.deinit(alloc);
+    std.testing.expectEqualStrings(want orelse "(null)", if (got) |link| link.path else "(null)") catch |err| {
         std.debug.print("link target of {s} (dir {s}, wsl {})\n", .{ text, pane.dir orelse "(none)", pane.wsl });
         return err;
     };
@@ -1730,8 +1794,8 @@ test "link target: link text resolves to the file it names, without its line and
         // folder it names, which exists. Nothing may abort or leak.
         for ([_][]const u8{ "C:\\.:12", "C:/.:12", "C:\\\\.:12", "C:\\..:12" }) |text| {
             const got = try linkTarget(alloc, text, .{ .wsl = wsl });
-            defer if (got) |p| alloc.free(p);
-            if (got) |p| try std.testing.expectEqualStrings("C:\\", p);
+            defer if (got) |link| link.deinit(alloc);
+            if (got) |link| try std.testing.expectEqualStrings("C:\\", link.path);
         }
         // A drive-relative name has no sensible meaning against the pane's
         // directory, and `resolve` panics on one.
@@ -1750,7 +1814,7 @@ test "link target: link text resolves to the file it names, without its line and
         }) |text| try expectLinkTarget(null, text, .{ .dir = dir, .wsl = wsl });
         for ([_][]const u8{ "./.:12", ".\\.:12", "..\\.:12", ".\\..:12" }) |text| {
             const got = try linkTarget(alloc, text, .{ .dir = dir, .wsl = wsl });
-            if (got) |p| alloc.free(p);
+            if (got) |link| link.deinit(alloc);
         }
         // A share or device path is never looked at, with or without a location.
         for ([_][]const u8{
@@ -1760,6 +1824,75 @@ test "link target: link text resolves to the file it names, without its line and
             "\\\\.\\pipe\\x:3",
         }) |text| try expectLinkTarget(null, text, .{ .wsl = wsl });
     }
+}
+
+/// `linkTarget(text, pane)` found a file whose location is `want`.
+fn expectLinkLocation(want: ?Location, text: []const u8, pane: Pane) !void {
+    const alloc = std.testing.allocator;
+    const got = try linkTarget(alloc, text, pane) orelse {
+        std.debug.print("no link target for {s}\n", .{text});
+        return error.TestExpectedLink;
+    };
+    defer got.deinit(alloc);
+    std.testing.expectEqualDeep(want, got.location) catch |err| {
+        std.debug.print("location of {s}\n", .{text});
+        return err;
+    };
+}
+
+test "link target: a file found without its location carries the line and column" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "twice", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "twice(3)", .data = "" });
+    try tmp.dir.createDirPath(io, "sub dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub dir/b.zig", .data = "" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir);
+    if (!os_path.isDriveAbsolutePath(dir)) return error.SkipZigTest;
+
+    for ([_]bool{ false, true }) |wsl| {
+        const pane: Pane = .{ .dir = dir, .wsl = wsl };
+        for ([_]struct { []const u8, ?Location }{
+            .{ "a.txt:12:5", .{ .line = 12, .col = 5 } },
+            .{ "a.txt:12", .{ .line = 12 } },
+            .{ "sub dir\\b.zig(3,4)", .{ .line = 3, .col = 4 } },
+            .{ "sub dir/b.zig(12)", .{ .line = 12 } },
+            .{ "a.txt:007:01", .{ .line = 7, .col = 1 } },
+            .{ "a.txt:2147483647:2147483647", .{ .line = Location.max, .col = Location.max } },
+            // No location, or the whole text names the file.
+            .{ "a.txt", null },
+            .{ "twice(3)", null },
+            // The location still comes off a number out of range, but it
+            // names no line.
+            .{ "a.txt:0", null },
+            .{ "a.txt:12:0", null },
+            .{ "sub dir\\b.zig(0,4)", null },
+            .{ "a.txt:2147483648", null },
+            .{ "a.txt:1:2147483648", null },
+            .{ "a.txt:99999999999999999999", null },
+        }) |case| try expectLinkLocation(case[1], case[0], pane);
+
+        // Absolute text too, and the whole name still comes first.
+        const located = try std.fmt.allocPrint(alloc, "{s}\\sub dir\\b.zig:142:9", .{dir});
+        defer alloc.free(located);
+        try expectLinkLocation(.{ .line = 142, .col = 9 }, located, .{ .wsl = wsl });
+        const whole = try std.fmt.allocPrint(alloc, "{s}\\twice(3)", .{dir});
+        defer alloc.free(whole);
+        try expectLinkTarget(null, whole, .{ .wsl = wsl });
+        // A missing file carries nothing.
+        try expectLinkTarget(null, "missing.txt:12:5", pane);
+    }
+
+    // Outside WSL an MSYS2 drive path keeps its location as well.
+    const windows_text = try std.fmt.allocPrint(alloc, "{s}\\a.txt:12:5", .{dir});
+    defer alloc.free(windows_text);
+    const msys_text = try testMsysPath(alloc, "", windows_text);
+    defer alloc.free(msys_text);
+    try expectLinkLocation(.{ .line = 12, .col = 5 }, msys_text, .{ .wsl = false });
 }
 
 test "link target: rooted text ignores the pane's directory" {
@@ -1867,8 +2000,8 @@ test "link target: an MSYS2 or Cygwin drive path is the Windows path it names (#
             const root = try std.mem.replaceOwned(u8, alloc, form, "{c}", &.{letter});
             defer alloc.free(root);
             const got = try linkTarget(alloc, below_root, .{ .dir = root, .wsl = false });
-            defer if (got) |p| alloc.free(p);
-            const found: []const u8 = got orelse "C:\\(null)";
+            defer if (got) |link| link.deinit(alloc);
+            const found: []const u8 = if (got) |link| link.path else "C:\\(null)";
             std.testing.expect(std.ascii.eqlIgnoreCase(found[3..], below_root)) catch |err| {
                 std.debug.print("pane directory {s}\n", .{root});
                 return err;
@@ -2107,7 +2240,7 @@ fn sweepOne(dirs: []const ?[]const u8, text: []const u8) !void {
             const each = if (std.fs.path.isAbsolute(full)) dirs[0..1] else dirs;
             for (each) |base| {
                 const got = try linkTarget(alloc, full, .{ .dir = base, .wsl = wsl });
-                if (got) |p| alloc.free(p);
+                if (got) |link| link.deinit(alloc);
             }
         }
     }
@@ -2253,7 +2386,7 @@ test "link target: no short pane directory aborts or leaks" {
             for ([_][]const u8{ "a.txt", "a.txt:12", "..\\a(3,4)" }) |text| {
                 for ([_]bool{ false, true }) |wsl| {
                     const got = try linkTarget(alloc, text, .{ .dir = base, .wsl = wsl });
-                    if (got) |p| alloc.free(p);
+                    if (got) |link| link.deinit(alloc);
                 }
             }
         }

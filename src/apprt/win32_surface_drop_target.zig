@@ -117,6 +117,7 @@ fn ensureCustomFormats() void {
 // ── DropTarget (public API) ────────────────────────────────────────────
 
 pub const PayloadFn = *const fn (surface_ctx: *anyopaque, payload: []const u8) void;
+pub const FilePathStyleFn = *const fn (surface_ctx: *anyopaque) drop.FilePathStyle;
 
 pub const RegError = error{ RegisterFailed, OleNotInitialized };
 
@@ -127,6 +128,7 @@ pub const DropTarget = struct {
     alloc: Allocator,
     surface_ctx: ?*anyopaque,
     on_payload: PayloadFn,
+    get_file_path_style: ?FilePathStyleFn,
     /// Cached from DragEnter: at least one accepted format was offered.
     has_accepted_format: bool,
 
@@ -141,7 +143,12 @@ pub const DropTarget = struct {
         .Drop = DropTarget.handleDrop,
     };
 
-    fn init(alloc: Allocator, surface_ctx: *anyopaque, on_payload: PayloadFn) DropTarget {
+    fn init(
+        alloc: Allocator,
+        surface_ctx: *anyopaque,
+        on_payload: PayloadFn,
+        get_file_path_style: ?FilePathStyleFn,
+    ) DropTarget {
         ensureCustomFormats();
         return .{
             .obj = .{ .vtbl = &vtbl },
@@ -149,13 +156,19 @@ pub const DropTarget = struct {
             .alloc = alloc,
             .surface_ctx = surface_ctx,
             .on_payload = on_payload,
+            .get_file_path_style = get_file_path_style,
             .has_accepted_format = false,
         };
     }
 
-    pub fn create(alloc: Allocator, surface_ctx: *anyopaque, on_payload: PayloadFn) Allocator.Error!*DropTarget {
+    pub fn create(
+        alloc: Allocator,
+        surface_ctx: *anyopaque,
+        on_payload: PayloadFn,
+        get_file_path_style: ?FilePathStyleFn,
+    ) Allocator.Error!*DropTarget {
         const self = try alloc.create(DropTarget);
-        self.* = init(alloc, surface_ctx, on_payload);
+        self.* = init(alloc, surface_ctx, on_payload, get_file_path_style);
         return self;
     }
 
@@ -305,8 +318,15 @@ pub const DropTarget = struct {
         if (data_object.vtbl.GetData(data_object, &fmt, &stg) != S_OK) return null;
         defer sys.ReleaseStgMedium(&stg);
 
+        // `GetData` can reenter surface destruction and detach this target.
+        const ctx = self.surface_ctx orelse return null;
+        const style: drop.FilePathStyle = if (self.get_file_path_style) |get_style|
+            get_style(ctx)
+        else
+            .windows;
+
         const hDrop = stg.u.hGlobal orelse return null;
-        const payload = ole_types.extractHdrop(self.alloc, hDrop, mods) catch return null;
+        const payload = ole_types.extractHdrop(self.alloc, hDrop, mods, style) catch return null;
         if (payload.len == 0) {
             self.alloc.free(payload);
             return null;
@@ -476,7 +496,7 @@ test "DropTarget QueryInterface returns IDropTarget on the known IID" {
     const noop = struct {
         fn cb(_: *anyopaque, _: []const u8) void {}
     }.cb;
-    const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(0x1), noop);
+    const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(0x1), noop, null);
     defer dt.deinit();
 
     var out: ?*anyopaque = null;
@@ -505,7 +525,7 @@ test "DropTarget AddRef/Release refcount is atomic" {
     const noop = struct {
         fn cb(_: *anyopaque, _: []const u8) void {}
     }.cb;
-    const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(0x1), noop);
+    const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(0x1), noop, null);
     defer dt.deinit();
 
     // init sets refcount to 1.
@@ -521,7 +541,7 @@ test "retained DropTarget final Release frees its allocation" {
         fn cb(_: *anyopaque, _: []const u8) void {}
     }.cb;
     const dt = try std.testing.allocator.create(DropTarget);
-    dt.* = DropTarget.init(std.testing.allocator, @ptrFromInt(0x1), noop);
+    dt.* = DropTarget.init(std.testing.allocator, @ptrFromInt(0x1), noop, null);
     try std.testing.expectEqual(@as(u32, 2), DropTarget.AddRef(&dt.obj));
     // The surface drops its reference while an OLE client still owns one.
     try std.testing.expectEqual(@as(u32, 1), DropTarget.Release(&dt.obj));
@@ -536,7 +556,7 @@ test "retained detached DropTarget rejects every drag callback" {
             @panic("detached target delivered a payload");
         }
     }.cb;
-    const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(1), noop);
+    const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(1), noop, null);
     _ = DropTarget.AddRef(&dt.obj);
     dt.deinit(); // The surface is gone; the retained client is still alive.
     defer _ = DropTarget.Release(&dt.obj);
@@ -592,7 +612,7 @@ test "DropTarget GetData reentry can destroy the surface before payload delivery
             @panic("GetData delivered to a destroyed surface");
         }
     };
-    const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(1), Source.payload);
+    const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(1), Source.payload, null);
     var source: Source = .{ .obj = .{ .vtbl = &Source.source_vtbl }, .target = dt };
     var effect: DWORD = DROPEFFECT_COPY;
     try std.testing.expectEqual(S_OK, DropTarget.handleDrop(&dt.obj, &source.obj, 0, .{ .x = 0, .y = 0 }, &effect));
@@ -613,12 +633,12 @@ test "OLE STA initialization allows DropTarget registration on an unshown window
             defer sys.OleUninitialize();
             const hwnd = sys.CreateWindowExW(0, std.unicode.utf8ToUtf16LeStringLiteral("STATIC"), std.unicode.utf8ToUtf16LeStringLiteral(""), 0, 0, 0, 1, 1, null, null, null, null) orelse return error.WindowCreationFailed;
             defer _ = sys.DestroyWindow(hwnd);
-            const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(1), payload);
+            const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(1), payload, null);
             defer dt.deinit();
             try dt.register(hwnd);
             defer dt.revoke(hwnd);
             // A failed second registration must not acquire ownership of the HWND.
-            const other = try DropTarget.create(std.testing.allocator, @ptrFromInt(1), payload);
+            const other = try DropTarget.create(std.testing.allocator, @ptrFromInt(1), payload, null);
             defer other.deinit();
             try std.testing.expectError(error.RegisterFailed, other.register(hwnd));
         }
@@ -665,10 +685,116 @@ test "DragLeave resets has_accepted_format" {
     const noop = struct {
         fn cb(_: *anyopaque, _: []const u8) void {}
     }.cb;
-    const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(0x1), noop);
+    const dt = try DropTarget.create(std.testing.allocator, @ptrFromInt(0x1), noop, null);
     defer dt.deinit();
     dt.has_accepted_format = true;
 
     _ = DropTarget.DragLeave(&dt.obj);
     try std.testing.expect(!dt.has_accepted_format);
+}
+
+test "wsl-drop-paste: DropTarget formats dropped CF_HDROP using target file path style" {
+    const Header = extern struct {
+        pFiles: u32 = @sizeOf(@This()),
+        point: win32_types.POINT = .{ .x = 0, .y = 0 },
+        fNC: i32 = 0,
+        fWide: i32 = 1,
+    };
+    const Context = struct {
+        style: drop.FilePathStyle,
+        alloc: Allocator,
+        received: ?[]u8 = null,
+
+        fn getStyle(ctx: *anyopaque) drop.FilePathStyle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.style;
+        }
+
+        fn onPayload(ctx: *anyopaque, payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.received) |old| self.alloc.free(old);
+            self.received = self.alloc.dupe(u8, payload) catch @panic("oom");
+        }
+    };
+    const Source = struct {
+        obj: IDataObject,
+        detach_target: ?*DropTarget = null,
+
+        const source_vtbl: ole_types.IDataObjectVtbl = .{
+            .QueryInterface = undefined,
+            .AddRef = undefined,
+            .Release = undefined,
+            .GetData = getData,
+            .GetDataHere = undefined,
+            .QueryGetData = undefined,
+            .GetCanonicalFormatEtc = undefined,
+            .SetData = undefined,
+            .EnumFormatEtc = undefined,
+            .DAdvise = undefined,
+            .DUnadvise = undefined,
+            .EnumDAdvise = undefined,
+        };
+
+        fn getData(obj: *IDataObject, fmt: *const FORMATETC, medium: *STGMEDIUM) callconv(.winapi) HRESULT {
+            if (fmt.cfFormat != CF_HDROP) return E_FAIL;
+            const self: *@This() = @fieldParentPtr("obj", obj);
+            const names = std.unicode.utf8ToUtf16LeStringLiteral("C:\\a b\\x.txt\x00\\\\wsl.localhost\\Ubuntu\\home\\me\\y.txt\x00");
+            const name_bytes = std.mem.sliceAsBytes(names[0 .. names.len + 1]);
+            const header: Header = .{};
+            const handle = sys.GlobalAlloc(2, @sizeOf(Header) + name_bytes.len) orelse return E_FAIL;
+            const locked: [*]u8 = @ptrCast(sys.GlobalLock(handle) orelse {
+                _ = sys.GlobalFree(handle);
+                return E_FAIL;
+            });
+            @memcpy(locked[0..@sizeOf(Header)], std.mem.asBytes(&header));
+            @memcpy(locked[@sizeOf(Header)..][0..name_bytes.len], name_bytes);
+            _ = sys.GlobalUnlock(handle);
+            medium.* = .{ .tymed = TYMED_HGLOBAL, .u = .{ .hGlobal = handle }, .pUnkForRelease = null };
+            if (self.detach_target) |dt| dt.deinit();
+            return S_OK;
+        }
+    };
+
+    var ctx: Context = .{
+        .style = .{ .wsl = .{ .distro = "Ubuntu" } },
+        .alloc = std.testing.allocator,
+    };
+    defer if (ctx.received) |buf| std.testing.allocator.free(buf);
+
+    const dt = try DropTarget.create(std.testing.allocator, @ptrCast(&ctx), Context.onPayload, Context.getStyle);
+    defer dt.deinit();
+
+    var source: Source = .{ .obj = .{ .vtbl = &Source.source_vtbl } };
+    var effect: DWORD = DROPEFFECT_NONE;
+    try std.testing.expectEqual(S_OK, DropTarget.handleDrop(&dt.obj, &source.obj, 0, .{ .x = 0, .y = 0 }, &effect));
+    try std.testing.expectEqual(DROPEFFECT_COPY, effect);
+    try std.testing.expectEqualStrings(
+        "'/mnt/c/a b/x.txt' '/home/me/y.txt'",
+        ctx.received orelse return error.TestUnexpectedResult,
+    );
+
+    // Non-WSL target keeps exact Windows formatting.
+    ctx.style = .windows;
+    effect = DROPEFFECT_NONE;
+    try std.testing.expectEqual(S_OK, DropTarget.handleDrop(&dt.obj, &source.obj, 0, .{ .x = 0, .y = 0 }, &effect));
+    try std.testing.expectEqual(DROPEFFECT_COPY, effect);
+    try std.testing.expectEqualStrings(
+        "\"C:\\a b\\x.txt\" \\\\wsl.localhost\\Ubuntu\\home\\me\\y.txt",
+        ctx.received orelse return error.TestUnexpectedResult,
+    );
+
+    // Reentrant GetData destruction detaches before style query or delivery.
+    const Detached = struct {
+        fn style(_: *anyopaque) drop.FilePathStyle {
+            @panic("detached target queried file path style");
+        }
+        fn payload(_: *anyopaque, _: []const u8) void {
+            @panic("detached target delivered HDROP payload");
+        }
+    };
+    const dt2 = try DropTarget.create(std.testing.allocator, @ptrFromInt(1), Detached.payload, Detached.style);
+    var detaching: Source = .{ .obj = .{ .vtbl = &Source.source_vtbl }, .detach_target = dt2 };
+    effect = DROPEFFECT_COPY;
+    try std.testing.expectEqual(S_OK, DropTarget.handleDrop(&dt2.obj, &detaching.obj, 0, .{ .x = 0, .y = 0 }, &effect));
+    try std.testing.expectEqual(DROPEFFECT_NONE, effect);
 }

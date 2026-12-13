@@ -299,7 +299,8 @@
         "src/cli/list_profiles.zig",
         "src/config/command.zig",
         "src/apprt/win32/confirm_text.zig",
-        "src/apprt/win32/profile_pick.zig"
+        "src/apprt/win32/profile_pick.zig",
+        "src/config/editor_command.zig"
       ]
     },
     {
