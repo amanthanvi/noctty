@@ -8616,6 +8616,42 @@ fn settingsTestProfileSave(alloc: Allocator, raw: []const u8, ordinary: bool, ed
     return loaded;
 }
 
+test "win32 settings a profile-list save keeps a skipped line and replaces the lines the loader read" {
+    const alloc = std.testing.allocator;
+    const order = "profile-order = cmd.exe";
+    const padded = order ++ comptime win32_repeat.repeat(" ", cli_args.LineIterator.max_line_len - order.len);
+    // The loader takes the padded line with one CR, but skips it with two.
+    // The skipped line must not take the first readable assignment's place.
+    const skipped = padded ++ "\r\r\n";
+    const raw = skipped ++ "profile-order = pwsh.exe\r\n" ++ padded ++ "\r\n";
+    var original = try configpkg.Config.default(alloc);
+    defer original.deinit();
+    try settingsTestLoadTextSkipping(&original, raw, 1);
+    const before = original.@"profile-order".list.items;
+    try std.testing.expectEqual(@as(usize, 2), before.len);
+    try std.testing.expect(std.mem.eql(u8, "pwsh.exe", before[0]));
+    try std.testing.expect(std.mem.eql(u8, "cmd.exe", before[1]));
+
+    var scratch = try save_target.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = raw });
+    const path = try scratch.path("config.ghostty");
+    defer alloc.free(path);
+    try persistSettings(alloc, path, &original, .empty, &.{
+        .{ .field = .order, .id = "", .op = .{ .list = &.{"cmd.exe"} } },
+    }, null, null);
+    const saved = try scratch.tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 20));
+    defer alloc.free(saved);
+    try std.testing.expect(std.mem.eql(u8, skipped ++ "profile-order =\r\nprofile-order = cmd.exe\r\n", saved));
+
+    var reloaded = try configpkg.Config.default(alloc);
+    defer reloaded.deinit();
+    try settingsTestLoadTextSkipping(&reloaded, saved, 1);
+    const after = reloaded.@"profile-order".list.items;
+    try std.testing.expectEqual(@as(usize, 1), after.len);
+    try std.testing.expect(std.mem.eql(u8, "cmd.exe", after[0]));
+}
+
 test "win32 settings save of a profile edit beside a setting keeps a profile line at the reader's limit that ends in a bare CR" {
     const alloc = std.testing.allocator;
     const Edit = @import("win32/settings_patch.zig").Edit;

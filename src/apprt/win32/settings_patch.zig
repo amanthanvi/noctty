@@ -149,6 +149,9 @@ const Line = struct {
     text: []const u8,
     ending: Ending,
     info: ?Info,
+    // The loader counts the CR of a CRLF, which is absent from `text`.
+    // Keep its decision on the original segment. New list lines already fit.
+    skipped: bool = false,
     deleted: bool = false,
 };
 
@@ -216,11 +219,10 @@ fn deletes(edit: Edit, info: Info) bool {
     return exact(edit, info);
 }
 
-/// Whether `text` (one line, without its line ending) is a line the loader
-/// reads as setting `name`: a value for it, or `name =`, which clears it.
-fn setsKey(text: []const u8, name: []const u8) bool {
-    if (!LineIterator.takes(text)) return false;
-    const trimmed = std.mem.trim(u8, text, whitespace ++ "\r");
+/// Whether the loader reads a value or a clear for `name` on this line.
+fn setsKey(line: *const Line, name: []const u8) bool {
+    if (line.skipped) return false;
+    const trimmed = std.mem.trim(u8, line.text, whitespace ++ "\r");
     if (trimmed.len == 0 or trimmed[0] == '#') return false;
     const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse return false;
     return std.mem.eql(u8, std.mem.trim(u8, trimmed[0..eq], whitespace), name);
@@ -730,6 +732,7 @@ pub fn patchProfileEdits(alloc: Allocator, raw: []const u8, edits: []const Edit,
             // Read as the loader reads it: all of `segment`, the CRLF line's
             // CR too (`LineIterator.takes`).
             .info = readLine(segment),
+            .skipped = !LineIterator.takes(segment),
         });
     }
     const dominant: Ending = if (crlf_count > lf_count) .crlf else .lf;
@@ -744,7 +747,7 @@ pub fn patchProfileEdits(alloc: Allocator, raw: []const u8, edits: []const Edit,
             // of the first.
             var first: ?usize = null;
             for (lines.items, 0..) |*line, index| {
-                if (line.deleted or !setsKey(line.text, name)) continue;
+                if (line.deleted or !setsKey(line, name)) continue;
                 if (first == null) first = index;
                 line.deleted = true;
             }
@@ -1551,6 +1554,25 @@ test "settings patch: a list is written whole, in place of the file's own lines 
         try testing.expectError(error.UnwritableListValue, patchProfileEdits(testing.allocator, "x = 1\n", &.{.{ .field = .order, .id = "", .op = .{ .list = &.{bad} } }}, &out));
         try testing.expectEqual(@as(usize, 0), out.items.len);
     }
+}
+
+test "settings patch: a profile-list edit appends a block when the loader skipped every line for the key" {
+    const clear = "profile-hidden =";
+    const padded = clear ++ comptime win32_repeat.repeat(" ", LineIterator.max_line_len - clear.len);
+    // One line exceeds the ordinary LF limit, the other the CRLF limit.
+    const raw = padded ++ " \n" ++ padded ++ "\r\r\n";
+    var reader: std.Io.Reader = .fixed(raw);
+    var lines: LineIterator = .init(&reader);
+    for (0..2) |_| {
+        const entry = lines.next() orelse return error.TestExpectedEqual;
+        try testing.expect(entry.ptr == LineIterator.skipped_line.ptr);
+    }
+    try testing.expect(lines.next() == null);
+    try testPatch(
+        raw,
+        &.{.{ .field = .hidden, .id = "", .op = .{ .list = &.{"cmd.exe"} } }},
+        raw ++ "\nprofile-hidden =\nprofile-hidden = cmd.exe\n",
+    );
 }
 
 test "settings patch: a save that changed either list writes both, whole, and one that changed neither writes none" {

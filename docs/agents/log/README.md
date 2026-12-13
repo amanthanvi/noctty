@@ -490,7 +490,8 @@ Each item names an area file and the paths and symbols its entries cover.
   up-downs, the Profiles page (`ReferenceList`, `ListKind.profiles`,
   `win32_settings_profiles.zig`, and the `Lists` its model's moves and
   hides give) and the identity patcher that saves it
-  (`win32/settings_patch.zig`, `FileEnd`), the config line reader it shares
+  (`win32/settings_patch.zig`, `FileEnd`, `patchProfileEdits`, `readLine`,
+  `Line.skipped` and `setsKey`), the config line reader it shares
   with the loader (`cli/args.zig` `LineIterator.takes`, `read_failed`,
   `Config.loadReader`), the keyboard pin in Settings dialog tests
   (`TestingKeyboard.pinNone`), and the save path (`settingsSaveAndReload`,
