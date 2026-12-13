@@ -376,6 +376,12 @@ else, define it as a [user profile](#user-profiles) with
 `profile-working-directory`. A restored pane goes back to the last folder its
 shell reported.
 
+By default, noctty sets `PWD` in the child environment when it knows the
+starting directory. If a program such as Yazi or herdr should manage that
+variable itself, set `inject-pwd = false` and open a new pane. This keeps the
+same starting directory. A `PWD` inherited from Windows or set through
+`env` or `profile-env` still reaches the child.
+
 Shell integration is automatic for PowerShell and for directly launched
 Unix-like shells such as Git Bash. WSL sessions manage their own
 integration inside the distribution. PowerShell integration emits OSC 7

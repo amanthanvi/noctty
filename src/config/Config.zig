@@ -1404,6 +1404,14 @@ command: ?Command = null,
 /// Available since: 1.2.0
 env: RepeatableStringMap = .{},
 
+/// Set the child process's `PWD` environment variable to the starting
+/// directory when available. This preserves logical paths through symlinks.
+///
+/// Set `inject-pwd = false` for programs that expect to manage `PWD`
+/// themselves. This leaves inherited and explicitly configured values alone.
+/// It does not change the starting directory or shell integration.
+@"inject-pwd": bool = true,
+
 /// Data to send as input to the command on startup.
 ///
 /// The configured `command` will be launched using the typical rules,

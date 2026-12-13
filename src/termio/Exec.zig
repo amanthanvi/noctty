@@ -852,6 +852,7 @@ pub const Config = struct {
     /// calling init.
     env: EnvMap,
     env_override: configpkg.RepeatableStringMap = .{},
+    inject_pwd: bool = true,
     shell_integration: configpkg.Config.ShellIntegration = .detect,
     shell_integration_features: configpkg.Config.ShellIntegrationFeatures = .{},
     utf8_console: configpkg.Utf8Console = .auto,
@@ -1224,6 +1225,7 @@ const Subprocess = struct {
         // via `wsl.exe --cd ...`, while CreateProcess still needs a valid
         // Windows-local working directory.
         const shell_pwd: ?[:0]u8 = if (builtin.os.tag == .windows) pwd: {
+            if (!cfg.inject_pwd) break :pwd null;
             const resolved = try windows_shell.shellPwd(
                 alloc,
                 cfg.working_directory,
@@ -3329,6 +3331,53 @@ test "putWindowsTerm falls back without a usable HOME and leaves other TERMs alo
     try env.put("TERM", "xterm-kitty");
     try putWindowsTerm(testing.allocator, &env, "xterm-kitty");
     try testing.expectEqualStrings("xterm-kitty", env.get("TERM").?);
+}
+
+test "inject-pwd controls only the automatic PWD in the child environment" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(cwd);
+
+    const Case = struct {
+        text: []const u8,
+        inherited: ?[]const u8 = null,
+        expected: ?[]const u8,
+    };
+    for ([_]Case{
+        .{ .text = "", .expected = cwd },
+        .{ .text = "inject-pwd = false", .expected = null },
+        .{ .text = "inject-pwd = false", .inherited = "parent", .expected = "parent" },
+        .{ .text = "inject-pwd = false\nenv = PWD=custom", .expected = "custom" },
+    }) |case| {
+        var config = try configpkg.Config.default(testing.allocator);
+        defer config.deinit();
+        var reader = std.Io.Reader.fixed(case.text);
+        try config.loadReader(testing.allocator, &reader, "C:\\test\\config");
+        try testing.expect(config._diagnostics.empty());
+
+        var env = EnvMap.init(testing.allocator);
+        if (case.inherited) |value| try env.put("PWD", value);
+        var subprocess = try Subprocess.init(testing.allocator, .{
+            .command = .{ .direct = &.{ "cmd.exe", "/D" } },
+            .env = env,
+            .env_override = config.env,
+            .inject_pwd = config.@"inject-pwd",
+            .working_directory = cwd,
+            .resources_dir = null,
+            .term = "xterm-256color",
+            .rt_pre_exec_info = undefined,
+            .rt_post_fork_info = undefined,
+        });
+        defer subprocess.deinit();
+        try testing.expect(std.mem.eql(u8, cwd, subprocess.cwd orelse return error.MissingCwd));
+        const actual = subprocess.env.?.get("PWD");
+        if (case.expected) |expected| {
+            try testing.expect(std.mem.eql(u8, expected, actual orelse return error.MissingPwd));
+        } else try testing.expect(actual == null);
+    }
 }
 
 test "PKG48 final launch form scopes the cwd search guard after environment overrides" {
