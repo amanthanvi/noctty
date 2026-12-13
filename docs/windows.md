@@ -1657,6 +1657,14 @@ the HKCU and HKLM Windows font registrations, including registered fonts
 outside those directories. Config reload checks both registry keys for
 changes before deciding whether to rescan.
 
+The first launch or `+list-fonts` run after an upgrade reads the installed
+fonts with FreeType. Later scans still enumerate all four sources, but
+reuse [cached face information](../PRIVACY.md#data-stored-on-your-pc)
+when the path, file ID, size, last write time and change time match.
+Replacing a font in place may leave the directory and registry timestamps
+unchanged. Restart Noctty to pick up that change. If the cache is missing
+or unreadable, discovery reads the fonts directly.
+
 For a variable font with a `wght` axis reaching at least 600, a bold request
 uses `wght=700` (limited to the font's supported range by FreeType). For
 example, `font-family = Cascadia Code` can use the font's variable weight

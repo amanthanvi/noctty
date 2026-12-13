@@ -11,6 +11,7 @@ const coverageContains = @import("DeferredFace_windows.zig").coverageContains;
 pub const Descriptor = @import("descriptor.zig").Descriptor;
 const Variation = @import("variation.zig").Variation;
 const dwrite = @import("discovery_windows_dwrite.zig");
+const Cache = @import("discovery_windows_cache.zig");
 
 const log = std.log.scoped(.discovery);
 
@@ -27,7 +28,8 @@ pub const Discover = Windows;
 ///   4. The corresponding machine-wide font registry key (HKLM), including
 ///      fonts registered outside the system font directory
 ///
-/// Each font file is inspected with FreeType for its family/style names.
+/// FreeType inspects each new or changed file for its family/style names.
+/// A disposable disk cache remembers those results between processes.
 /// A face's codepoint coverage is read the first time a query has to know
 /// it, never during the scan itself, and kept for as long as the record set
 /// is: each face is opened for coverage at most once per scan, so a
@@ -64,6 +66,9 @@ pub const Windows = struct {
     /// Tests can replace registry reads without writing installed font keys.
     test_registry: if (builtin.is_test) ?TestRegistry else void = if (builtin.is_test) null else {},
 
+    /// A test only reads or writes a cache if it supplies its own directory.
+    test_cache_dir: if (builtin.is_test) ?std.Io.Dir else void = if (builtin.is_test) null else {},
+
     /// Snapshot of the font sources at the time of the last successful
     /// scan; used by `refresh` to skip rescanning when nothing changed.
     /// Null means we have never scanned.
@@ -93,7 +98,7 @@ pub const Windows = struct {
         last_write: *const fn (*anyopaque, winreg.HKEY) ?u64,
     };
 
-    const Record = struct {
+    pub const Record = struct {
         path: [:0]const u8,
         face_index: i32,
         family_name: [:0]const u8,
@@ -424,13 +429,24 @@ pub const Windows = struct {
         }
 
         pub fn next(self: *DiscoverIterator) !?DeferredFace {
+            return self.nextFace(true);
+        }
+
+        /// +list-fonts only prints names. Leave coverage empty on these
+        /// faces instead of opening every matching file to read its cmap.
+        pub fn nextForListing(self: *DiscoverIterator) !?DeferredFace {
+            std.debug.assert(self.codepoint == 0);
+            return self.nextFace(false);
+        }
+
+        fn nextFace(self: *DiscoverIterator, comptime read_coverage: bool) !?DeferredFace {
             while (self.i < self.records.len) {
                 const record = &self.records[self.i];
 
                 // The fallible steps happen before any ownership moves, so
                 // a failure here leaks nothing and leaves the record
                 // available for a retry.
-                const coverage = try self.disco.candidateCoverage(
+                const coverage: []const CodepointRange = if (!read_coverage) &.{} else try self.disco.candidateCoverage(
                     self.alloc,
                     &self.lib,
                     self.generation,
@@ -561,13 +577,40 @@ pub const Windows = struct {
             records.deinit(alloc);
         }
 
+        if (self.scanStopped()) return error.ScanStopped;
+        const dir = if (builtin.is_test) self.test_cache_dir else Cache.openDir(alloc) catch null;
+        defer if (!builtin.is_test) if (dir) |d| d.close(global.io());
+        var cache = Cache.init(alloc, dir);
+        defer cache.deinit();
+
         for (paths.items) |path| {
             if (self.scanStopped()) return error.ScanStopped;
+            // Always use today's paths in today's scan order. In particular
+            // the cache cannot introduce a path or position a face ahead
+            // of an equally ranked face from a different source.
+            const probe = if (dir != null) Cache.probe(path) else null;
+            defer if (probe) |p| p.file.close(global.io());
+            const first = records.items.len;
+            if (probe) |p| if (cache.entries.get(p.key)) |faces| {
+                try records.ensureUnusedCapacity(alloc, faces.len);
+                for (faces) |face| {
+                    var record = face;
+                    record.path = path;
+                    records.appendAssumeCapacity(try copyRecord(alloc, record));
+                }
+                cache.note(p.key, first, faces.len);
+                continue;
+            };
+
             if (comptime builtin.is_test) if (self.test_scan_hook) |hook| hook.call(hook.ctx, self, path);
-            try scanPath(alloc, lib, path, &records);
+            const complete = try scanPath(alloc, lib, path, &records);
+            if (probe) |p| if (complete) cache.note(p.key, first, records.items.len - first);
         }
 
-        return try records.toOwnedSlice(alloc);
+        if (self.scanStopped()) return error.ScanStopped;
+        const result = try records.toOwnedSlice(alloc);
+        if (dir) |d| cache.save(d, result) catch {};
+        return result;
     }
 
     /// Collect supported font file paths from a directory. Filesystem
@@ -580,7 +623,7 @@ pub const Windows = struct {
     ) error{OutOfMemory}!void {
         const io = global.io();
         var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |err| {
-            log.warn("windows font discovery cannot open dir={s} err={}", .{ dir_path, err });
+            log.warn("windows font discovery cannot open directory err={}", .{err});
             return;
         };
         defer dir.close(io);
@@ -588,7 +631,7 @@ pub const Windows = struct {
         var iter = dir.iterate();
         while (true) {
             const entry = iter.next(io) catch |err| {
-                log.warn("windows font discovery dir iteration failed dir={s} err={}", .{ dir_path, err });
+                log.warn("windows font discovery dir iteration failed err={}", .{err});
                 break;
             } orelse break;
             if (entry.kind != .file) continue;
@@ -713,24 +756,26 @@ pub const Windows = struct {
     }
 
     /// Inspect every face of a font file. Per-file and per-face failures
-    /// are logged and skipped; only allocation failure propagates.
+    /// are logged and skipped. A partial collection is usable for this
+    /// scan, but must be retried next time, never cached as complete.
     fn scanPath(
         alloc: Allocator,
         lib: freetype.Library,
         path: [:0]const u8,
         records: *std.ArrayListUnmanaged(Record),
-    ) error{OutOfMemory}!void {
+    ) error{OutOfMemory}!bool {
         var face0 = lib.initFace(path, 0) catch |err| {
-            log.debug("windows font discovery skipped path={s} err={}", .{ path, err });
-            return;
+            log.debug("windows font discovery skipped file err={}", .{err});
+            return false;
         };
         defer face0.deinit();
 
         const num_faces: usize = @intCast(@max(face0.handle.*.num_faces, 1));
+        const first = records.items.len;
         for (0..num_faces) |i| {
             const face_index: i32 = @intCast(i);
             const face = if (i == 0) face0 else lib.initFace(path, face_index) catch |err| {
-                log.debug("windows font discovery face skipped path={s} index={} err={}", .{ path, face_index, err });
+                log.debug("windows font discovery face skipped index={} err={}", .{ face_index, err });
                 continue;
             };
             defer if (i != 0) face.deinit();
@@ -739,6 +784,7 @@ pub const Windows = struct {
             errdefer record.deinit(alloc);
             try records.append(alloc, record);
         }
+        return records.items.len - first == num_faces;
     }
 
     fn inspectFace(
@@ -1033,8 +1079,8 @@ pub const Windows = struct {
         const face = l.initFace(path, face_index) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                log.debug("windows font discovery cannot read face path={s} index={} err={}", .{
-                    path, face_index, err,
+                log.debug("windows font discovery cannot read face index={} err={}", .{
+                    face_index, err,
                 });
                 return try alloc.alloc(CodepointRange, 0);
             },
@@ -2037,7 +2083,7 @@ fn fixtureDiscovery(dir: std.Io.Dir, fixtures: []const Fixture) !Windows {
         defer testing.allocator.free(path);
         const path_z = try testing.allocator.dupeSentinel(u8, path, 0);
         defer testing.allocator.free(path_z);
-        try Windows.scanPath(disco.alloc, lib, path_z, &records);
+        _ = try Windows.scanPath(disco.alloc, lib, path_z, &records);
     }
 
     disco.alloc.free(disco.records);
@@ -2126,6 +2172,161 @@ test "FONTVF HKLM paths and last-write changes reach the scan" {
     try testing.expectEqual(@as(usize, 2), registry.scanned);
     disco.refresh();
     try testing.expectEqual(@as(u64, 2), disco.generation);
+}
+
+const CacheFixture = struct {
+    dir: std.Io.Dir,
+    user: ?[]const u8 = null,
+    machine: ?[]const u8 = null,
+    stamp: u64 = 1,
+    inspections: usize = 0,
+
+    fn collect(ctx: *anyopaque, alloc: Allocator, root: Windows.winreg.HKEY, paths: *std.ArrayListUnmanaged([:0]const u8), seen: *std.StringHashMapUnmanaged(void)) error{OutOfMemory}!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const path = if (root == Windows.winreg.HKEY_CURRENT_USER) self.user else self.machine;
+        if (path) |p| try Windows.addUniquePath(alloc, paths, seen, p);
+    }
+
+    fn lastWrite(ctx: *anyopaque, _: Windows.winreg.HKEY) ?u64 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.stamp;
+    }
+
+    fn inspected(ctx: *anyopaque, _: *Windows, _: [:0]const u8) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.inspections += 1;
+    }
+
+    fn fresh(self: *CacheFixture, system_dir: ?[]const u8) !Windows {
+        self.inspections = 0;
+        const alloc = testing.allocator;
+        return .{
+            .alloc = alloc,
+            .system_dir = if (system_dir) |dir| try alloc.dupeSentinel(u8, dir, 0) else null,
+            .user_dir = null,
+            .records = &.{},
+            .mutex = .init,
+            .state = null,
+            .test_registry = .{ .ctx = self, .collect = collect, .last_write = lastWrite },
+            .test_scan_hook = .{ .ctx = self, .call = inspected },
+            .test_cache_dir = self.dir,
+        };
+    }
+};
+
+test "windows font cache reuses inspections across launches and listing reads no cmaps" {
+    const alloc = testing.allocator;
+    const embedded = @import("embedded.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", alloc);
+    defer alloc.free(dir);
+    for ([_]Fixture{
+        .{ .name = "variable.ttf", .data = embedded.variable },
+        .{ .name = "regular.ttf", .data = embedded.test_nerd_font },
+        .{ .name = "bold.ttf", .data = embedded.test_nerd_font_bold },
+    }) |fixture| try tmp.dir.writeFile(testing.io, .{ .sub_path = fixture.name, .data = fixture.data });
+
+    var fixture: CacheFixture = .{ .dir = tmp.dir };
+    var cold = try fixture.fresh(dir);
+    defer cold.deinit();
+    cold.refresh();
+    try testing.expectEqual(3, fixture.inspections);
+    try testing.expectEqual(3, cold.records.len);
+
+    // Even a +list-fonts style query on a new discovery should need no
+    // font contents. Compare all fields, including typographic names and
+    // variable weight bounds, against the uncached FreeType result.
+    var warm = try fixture.fresh(dir);
+    defer warm.deinit();
+    var listing = try warm.discover(alloc, .{});
+    defer listing.deinit();
+    try testing.expectEqual(0, fixture.inspections);
+    try testing.expectEqualDeep(cold.records, warm.records);
+    var count: usize = 0;
+    while (try listing.nextForListing()) |face| {
+        var item = face;
+        defer item.deinit();
+        count += 1;
+    }
+    try testing.expectEqual(3, count);
+    try testing.expectEqual(0, warm.coverage_reads);
+
+    // A normal discovery must still load coverage for the winning face.
+    var it = try warm.discover(alloc, .{ .family = "JetBrainsMono Nerd Font", .bold = true });
+    defer it.deinit();
+    var bold = (try it.next()) orelse return error.TestUnexpectedResult;
+    defer bold.deinit();
+    try testing.expectEqualStrings("Bold", bold.win.style_name);
+    try testing.expect(bold.hasCodepoint('A', null));
+    try testing.expectEqual(1, warm.coverage_reads);
+
+    // Overwriting a file need not change the directory or registry stamps.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bold.ttf", .data = embedded.geist_mono });
+    var replaced = try fixture.fresh(dir);
+    defer replaced.deinit();
+    replaced.refresh();
+    try testing.expectEqual(1, fixture.inspections);
+    try testing.expectEqual(3, replaced.records.len);
+    try testing.expect(bestRecord(replaced.records, .{ .family = "Geist Mono" }) != null);
+    try testing.expect(bestRecord(replaced.records, .{ .family = "JetBrainsMono Nerd Font", .bold = true }) == null);
+}
+
+test "windows font cache follows live registry paths and order, repairs corrupt data" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "one.ttf", "two.ttf" }) |name|
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = @import("embedded.zig").regular });
+    const one = try tmp.dir.realPathFileAlloc(io, "one.ttf", alloc);
+    defer alloc.free(one);
+    const two = try tmp.dir.realPathFileAlloc(io, "two.ttf", alloc);
+    defer alloc.free(two);
+    var fixture: CacheFixture = .{ .dir = tmp.dir, .user = one, .machine = two };
+    var disco = try fixture.fresh(null);
+    defer disco.deinit();
+    disco.refresh();
+    try testing.expectEqual(2, fixture.inspections);
+    try testing.expectEqual(2, disco.records.len);
+    try testing.expectEqualStrings(one, disco.records[0].path);
+
+    // Both paths remain valid. Ties follow the current order, and removing
+    // a registration must drop its file even while that file still exists.
+    fixture.inspections = 0;
+    std.mem.swap(?[]const u8, &fixture.user, &fixture.machine);
+    fixture.stamp += 1;
+    disco.refresh();
+    try testing.expectEqual(0, fixture.inspections);
+    try testing.expectEqual(2, disco.records.len);
+    try testing.expectEqualStrings(two, disco.records[0].path);
+    fixture.machine = null;
+    fixture.stamp += 1;
+    disco.refresh();
+    try testing.expectEqual(0, fixture.inspections);
+    try testing.expectEqual(1, disco.records.len);
+    try testing.expectEqualStrings(two, disco.records[0].path);
+
+    const data = try tmp.dir.readFileAlloc(io, Cache.filename, alloc, .limited(1024 * 1024));
+    defer alloc.free(data);
+    try testing.expect(std.mem.indexOf(u8, data, two) == null);
+    try testing.expect(data.len > 32);
+    data[data.len - 1] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = Cache.filename, .data = data });
+    for ([_]usize{ 1, 0 }) |expected| {
+        var fresh = try fixture.fresh(null);
+        defer fresh.deinit();
+        fresh.refresh();
+        try testing.expectEqual(expected, fixture.inspections);
+        try testing.expectEqualDeep(disco.records, fresh.records);
+    }
+
+    // The filename is still registered but now inaccessible.
+    try tmp.dir.deleteFile(io, "two.ttf");
+    var gone = try fixture.fresh(null);
+    defer gone.deinit();
+    gone.refresh();
+    try testing.expectEqual(0, gone.records.len);
 }
 
 test "FONTVF Lilex bold discovery applies weight without overriding explicit axes" {

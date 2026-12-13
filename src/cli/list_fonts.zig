@@ -122,7 +122,9 @@ fn runArgs(alloc_gpa: Allocator, argsIter: anytype) !u8 {
         .monospace = config.family == null,
     });
     defer disco_it.deinit();
-    while (try disco_it.next()) |face| {
+    const Iterator = @TypeOf(disco_it);
+    const next = if (font.options.backend == .windows_freetype) Iterator.nextForListing else Iterator.next;
+    while (try next(&disco_it)) |face| {
         var buf: [1024]u8 = undefined;
 
         const family_buf = face.familyName(&buf) catch |err| {
