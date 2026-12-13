@@ -10325,11 +10325,28 @@ pub const App = struct {
         defer alloc.free(missing);
         if (!windows_shell.isDriveAbsolutePath(file)) return error.SkipZigTest;
 
-        var editor: configpkg.editor_command.EditorCommand = undefined;
-        const template = try std.fmt.allocPrint(alloc, "\"{s}\" -g {{path}}:{{line}}:{{col}} -n{{line}} {{path}}", .{exe});
+        const template = try std.fmt.allocPrint(alloc, "editor-command = \"{s}\" -g {{path}}:{{line}}:{{col}} -n{{line}} {{path}}\n", .{exe});
         defer alloc.free(template);
-        try editor.parseCLI(app.config._arena.?.allocator(), template);
-        app.config.@"editor-command" = editor;
+        var reader: std.Io.Reader = .fixed(template);
+        try app.config.loadReader(alloc, &reader, "C:\\noctty-test\\config.ghostty");
+        try app.config.finalize();
+        try std.testing.expect(app.config.@"editor-command" != null);
+
+        // A theme switch while the editor is away still queues it. Dispatch
+        // must refuse it, without falling back to the system opener.
+        try tmp.dir.rename("editor.exe", tmp.dir, "away.exe", std.testing.io);
+        app.config._conditional_set.insert(.theme);
+        const dark = (try app.config.changeConditionalState(.{ .theme = .dark })) orelse return error.TestExpectedSwitch;
+        app.config.deinit();
+        app.config = dark;
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, file, .{ .line = 142, .col = 9 }));
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(@as(usize, 0), Hook.opens);
+        try std.testing.expectEqual(@as(usize, 0), Hook.starts.items.len);
+        try std.testing.expectEqualStrings(open_refused_banner, host.banner_text orelse return error.TestExpectedBanner);
+        try host.setBanner(.none, null);
+        // The next click can use the editor again without a reload.
+        try tmp.dir.rename("away.exe", tmp.dir, "editor.exe", std.testing.io);
 
         // The click queues the editor, as it queues any local file, with no
         // prompt; the message loop starts it once, with the exact argv: the

@@ -518,8 +518,9 @@ Each item names an area file and the paths and symbols its entries cover.
   (`src/config/editor_command.zig` `EditorCommand.formatEntry`),
   `--config-file` and
   `startup_cwd` on reload, diagnostics shown in the GUI, conditional replay
-  (`Replay.Iterator`, `Config.finalize`, `loadTheme`,
-  `changeConditionalState`), command-line values put
+  (`Replay.Iterator`, `Config.finalize`, `loadTheme`, `changeConditionalState`,
+  the `editor-command` decision `Config.parsedFieldHook` records on
+  `Replay.Step.arg`), command-line values put
   back over `config-file` includes (`Config.parseManuallyHook`, and `note`
   and `finalizeCliLaunch` in `src/config/pane_launch.zig`), `newConfig` shallow
   clones, what `Surface.DerivedConfig` must own, `RepeatableCommand.clone`
