@@ -665,9 +665,9 @@ pub const Host = struct {
     /// new button too, since whether Explorer keeps old progress is not
     /// observable.
     taskbar_button_shows: bool = false,
-    /// The last button was showing progress when it disappeared. A clear
-    /// accepted after re-show may have targeted a button that no longer
-    /// exists, so repeat it on subsequent announcements of this show.
+    /// A button disappeared with progress showing. A successful clear
+    /// only posts a message and can miss the replacement button. Replay
+    /// it on announcements even across further hides.
     taskbar_replay_clear: bool = false,
     /// A failed delivery gets one request to replace the shared interface
     /// and at most three local retries, all on this window's UI thread.
@@ -5697,7 +5697,7 @@ pub const Host = struct {
     }
 
     pub fn taskbarButtonLost(self: *Host) void {
-        if (self.taskbar_button_ready) self.taskbar_replay_clear = self.taskbar_button_shows;
+        if (self.taskbar_button_ready and self.taskbar_button_shows) self.taskbar_replay_clear = true;
         self.taskbar_button_ready = false;
         self.stopTaskbarRetry();
     }

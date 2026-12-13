@@ -28552,6 +28552,47 @@ test "win32 a taskbar button is told nothing until Explorer says it exists, then
     }.body);
 }
 
+test "win32 taskbar keeps a clear across a second hide after an early success" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 30 };
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_button_shows);
+
+            // A queued announcement after re-show accepts the clear before
+            // the replacement button exists. Hide again before it arrives.
+            TaskbarFixture.show(&w.host, false);
+            w.front.taskbar_progress = null;
+            TaskbarFixture.show(&w.host, true);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+            TaskbarFixture.show(&w.host, false);
+            TaskbarFixture.show(&w.host, true);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+
+            // New progress supersedes the old clear. After clearing that
+            // progress normally, a duplicate announcement has no work.
+            w.front.taskbar_progress = .{ .state = .set, .progress = 60 };
+            w.host.syncTaskbarAttention();
+            w.front.taskbar_progress = null;
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(5, f.recorder.state_calls);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(5, f.recorder.state_calls);
+        }
+    }.body);
+}
+
 test "win32 taskbar waits through a missing shell and replays only to replacement buttons" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {
