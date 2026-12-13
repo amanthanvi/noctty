@@ -40,7 +40,7 @@ See also:
 - 2026-12-13: NIX-ZON-017 (1B.8's Nix port, follow-up U6). After the Zig 0.17.1 port, `build.zig.zon.txt` and
   `build.zig.zon.json` matched the fork's dependencies, but `build.zig.zon.nix` was still zon2nix's Zig 0.15 output
   (`zig_0_15`, `linkFarm`, the 0.15 pins). Its caller, `nix/libghostty-vt.nix` (`deps`, the package directory
-  `zig build --system` reads), runs only under Nix, and no CI job runs Nix, so nothing noticed. Three traps.
+  `zig build --system` reads), runs only under Nix, and no CI job runs Nix, so nothing noticed. Four traps.
   (1) There is no Nix on the Windows machines, but the three files can still be regenerated exactly while the fork's
   dependency closure stays inside upstream's: every zon2nix entry is independent of the others, and the template around
   them is static (`src/header_0_17.nix` in zon2nix). Take upstream's `--17` output for the merged tag (`git show
@@ -60,6 +60,12 @@ See also:
   only up to 0.15.2, so the same call fails for a missing argument. `nix/libghostty-vt.nix` passes the flake's own
   zig-overlay 0.17.1 (`inherit zig_0_17;`), which also keeps the packages' `zig fetch` on the build's compiler; keep
   passing it when the nixpkgs lock moves.
+  (4) `flake.nix` takes `zig.packages.${system}."0.17.1"`, but the zig-overlay lock carried over from v1.4.0
+  (`dcffc7a2`) lists 0.16.0 and 0.17.0 in its `sources.json`, not 0.17.1, so the flake could not evaluate at all. The
+  lock now names `4772ea4a`, whose `sources.json` has 0.17.1 for all six platforms, and whose `flake.nix`, `flake.lock`
+  and `default.nix` equal the old rev's. Its `narHash` and `lastModified` were computed without Nix (the NAR hash of
+  the commit's tree from git objects; the committer time). The same computation reproduced the old node's values
+  exactly. When `minimum_zig_version` moves, check the overlay's `sources.json` at the locked rev for that version.
   Rule: when the fork's closure is inside upstream's, regenerate by filtering upstream's output, after checking the walk
   against upstream's own entries. When the fork adds or re-pins a package upstream lacks, run
   `nix/build-support/check-zig-cache.sh --update` on a machine with Nix (zon2nix calls `nix-prefetch-git` and
