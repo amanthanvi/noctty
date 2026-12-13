@@ -4098,7 +4098,7 @@ pub fn loadIter(
 }
 
 /// `loadIter` over a replay, failing when the replay could not copy a
-/// recorded problem (`Replay.Iterator.failed`): the config being rebuilt is
+/// recorded step (`Replay.Iterator.failed`): the config being rebuilt is
 /// then not whole, and its caller drops it (a failed switch keeps the
 /// config it had).
 fn loadReplay(self: *Config, alloc: Allocator, it: *Replay.Iterator) !void {
@@ -6525,6 +6525,65 @@ test "editor-command: a refused line is a config problem that quotes nothing, an
     try testing.expect(cleared.@"editor-command" == null);
 }
 
+test "editor-command: a theme switch keeps the load's decision when the program disappears or returns" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = try @import("editor_command.zig").testProgram(alloc, tmp.dir, "editor.exe");
+    defer alloc.free(exe);
+    // Real themes exercise both the switch's replay and loadTheme's.
+    const home = try tmp.dir.realPathFileAlloc(testing.io, ".", alloc);
+    defer alloc.free(home);
+    file_load.test_config_root = home;
+    defer file_load.test_config_root = null;
+    try tmp.dir.createDirPath(testing.io, "noctty/themes");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "noctty/themes/light", .data = "background = #ffffff\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "noctty/themes/dark", .data = "background = #000000\n" });
+    const text = try std.fmt.allocPrint(alloc, "theme = light:light,dark:dark\n" ++
+        "editor-command = \"{s}\" -g {{path}}:{{line}}:{{col}}\n", .{exe});
+    defer alloc.free(text);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "noctty/config.ghostty", .data = text });
+
+    // The app installs a clone and frees the config that was loaded.
+    var installed = installed: {
+        var loaded = try Config.load(alloc);
+        defer loaded.deinit();
+        try testing.expectEqual(0xff, loaded.background.r);
+        try testing.expect(loaded.@"editor-command" != null);
+        break :installed try loaded.clone(alloc);
+    };
+    defer installed.deinit();
+    try tmp.dir.rename("editor.exe", tmp.dir, "away.exe", testing.io);
+
+    // A fresh load of the same input still checks the program on disk.
+    var fresh = try Config.load(alloc);
+    defer fresh.deinit();
+    try testing.expect(fresh.@"editor-command" == null);
+    try testing.expectEqual(1, fresh._diagnostics.list.items.len);
+    try testing.expectEqualStrings("editor-command", fresh._diagnostics.list.items[0].key);
+    try testing.expect(std.mem.startsWith(u8, fresh._diagnostics.list.items[0].message, "the program was not found"));
+
+    var switched = (try installed.changeConditionalState(.{ .theme = .dark })) orelse return error.TestExpectedSwitch;
+    defer switched.deinit();
+    try testing.expectEqual(0, switched.background.r);
+    const editor = switched.@"editor-command" orelse return error.TestExpectedEditor;
+    try testing.expectEqual(3, editor.argv.len);
+    try testing.expectEqualStrings(exe, editor.argv[0]);
+    try testing.expectEqualStrings("{path}:{line}:{col}", editor.argv[2]);
+    try testing.expect(switched._diagnostics.empty());
+
+    // Nor should the refused line take effect just because the file is back.
+    try tmp.dir.rename("away.exe", tmp.dir, "editor.exe", testing.io);
+    var refused = (try fresh.changeConditionalState(.{ .theme = .dark })) orelse return error.TestExpectedSwitch;
+    defer refused.deinit();
+    try testing.expect(refused.@"editor-command" == null);
+    try testing.expectEqual(1, refused._diagnostics.list.items.len);
+    try testing.expectEqualStrings(fresh._diagnostics.list.items[0].message, refused._diagnostics.list.items[0].message);
+    try testing.expectEqual(2, refused._diagnostics.list.items[0].location.file.line);
+}
+
 test "editor-command: the documented lines load through the config file reader, and one that lost its outer quotes says why" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -6860,6 +6919,24 @@ pub fn consumeManuallyHook(
     iter: anytype,
 ) !bool {
     return pane_launch.consume(self, alloc, arg, iter);
+}
+
+/// Record the result of the field parse on the argument parseManuallyHook
+/// just saved. The editor's program is checked on disk, so parsing the same
+/// text again on a theme switch could lose a good editor or accept a bad line.
+pub fn parsedFieldHook(self: *Config, alloc: Allocator, key: []const u8, problem: ?cli.Diagnostic) Allocator.Error!void {
+    if (!std.mem.eql(u8, key, "editor-command")) return;
+    const arg = &self._replay_steps.items[self._replay_steps.items.len - 1].arg;
+    if (problem) |diag| {
+        // Keep the argument for origin.fileSteps and replay only the problem.
+        arg.editor = .refused;
+        try self._replay_steps.append(alloc, .{ .diagnostic = diag });
+    } else if (self.@"editor-command") |editor| {
+        const saved = try alloc.create(EditorCommand);
+        saved.* = editor;
+        arg.editor = .{ .accepted = saved };
+    }
+    // An empty value needs no record. Replaying it always resets the field.
 }
 
 /// Callback for src/cli/args.zig to allow us to handle special cases
@@ -7350,6 +7427,13 @@ const Replay = struct {
         arg: struct {
             value: [:0]const u8,
             location: cli.Location = .none,
+            /// Only for the original inputs. A theme's own arguments become
+            /// conditional_arg and the selected theme is read afresh.
+            editor: union(enum) {
+                none,
+                accepted: *const EditorCommand,
+                refused,
+            } = .none,
         },
 
         /// A base path to expand relative paths against.
@@ -7404,6 +7488,14 @@ const Replay = struct {
                 .arg => |v| .{ .arg = .{
                     .value = try alloc.dupeSentinel(u8, v.value, 0),
                     .location = try v.location.clone(alloc),
+                    .editor = switch (v.editor) {
+                        .accepted => |editor| saved: {
+                            const copy = try alloc.create(EditorCommand);
+                            copy.* = try editor.clone(alloc);
+                            break :saved .{ .accepted = copy };
+                        },
+                        else => v.editor,
+                    },
                 } },
                 .expand => |v| .{ .expand = try alloc.dupe(u8, v) },
                 .conditional_arg => |v| conditional: {
@@ -7430,11 +7522,9 @@ const Replay = struct {
         /// those, from the theme file's lines, so they are a theme read by
         /// an earlier `loadTheme`; set when the theme has just been read.
         skip_theme_lines: bool = false,
-        /// A problem the replay could not copy into the config it rebuilds,
-        /// for want of memory. The replay stops there, and `loadReplay`
-        /// fails: a rebuilt config without a problem the load recorded would
-        /// look whole (Settings' save checks read those problems), so it is
-        /// not made at all (CONFIG-REPLAY-DIAG-FAIL-CLOSED).
+        /// A step the replay could not copy for want of memory. Stop and fail
+        /// `loadReplay` rather than lose an editor or a recorded problem that
+        /// Settings' save checks read (CONFIG-REPLAY-DIAG-FAIL-CLOSED).
         failed: ?Allocator.Error = null,
 
         pub fn location(self: *const Self, alloc: Allocator) Allocator.Error!?cli.Location {
@@ -7444,7 +7534,7 @@ const Replay = struct {
 
         /// End the replay here, recording why (`failed`).
         fn stop(self: *Self, err: Allocator.Error) ?[]const u8 {
-            log.warn("replay stopped: a recorded problem could not be copied err={}", .{err});
+            log.warn("replay stopped: a recorded step could not be copied err={}", .{err});
             self.failed = err;
             self.idx = self.slice.len;
             return null;
@@ -7489,6 +7579,16 @@ const Replay = struct {
                     },
 
                     .arg => |arg| {
+                        // Apply the original decision in order, over the new
+                        // theme. A refused line sets nothing and its recorded
+                        // diagnostic follows. Keep the step for the next switch.
+                        if (arg.editor != .none) {
+                            const alloc = self.config._arena.?.allocator();
+                            const step = self.slice[self.idx].clone(alloc) catch |err| return self.stop(err);
+                            self.config._replay_steps.append(alloc, step) catch |err| return self.stop(err);
+                            if (step.arg.editor == .accepted) self.config.@"editor-command" = step.arg.editor.accepted.*;
+                            continue;
+                        }
                         self.current_location = arg.location;
                         return arg.value;
                     },

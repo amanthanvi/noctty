@@ -178,6 +178,7 @@ pub fn parse(
             break :value null;
         };
 
+        var problem: ?Diagnostic = null;
         parseIntoField(T, arena_alloc, dst, key, value) catch |err| err: {
             // If we get an error parsing a field, then we try to fall
             // back to compatibility handlers if able.
@@ -231,12 +232,15 @@ pub fn parse(
             };
 
             // Add our diagnostic
-            try dst._diagnostics.append(arena_alloc, .{
+            const diag: Diagnostic = .{
                 .key = try arena_alloc.dupeSentinel(u8, key, 0),
                 .message = message,
                 .location = try diags.Location.fromIter(iter, arena_alloc),
-            });
+            };
+            try dst._diagnostics.append(arena_alloc, diag);
+            problem = diag;
         };
+        if (@hasDecl(T, "parsedFieldHook")) try dst.parsedFieldHook(arena_alloc, key, problem);
     }
 }
 
