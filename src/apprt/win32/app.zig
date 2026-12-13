@@ -7769,11 +7769,20 @@ pub const App = struct {
             other.taskbar_reconnect = false;
         }
         if (reconnect and self.initTaskbarProgress()) {
-            for (self.registry.hosts.items) |ready| {
+            // Read the live list each time. `apply` can wait on Explorer,
+            // and a message sent to this thread meanwhile can close a
+            // window and free its host (`App.removeHost`), which a slice
+            // captured here would still hold. A removal moves the last
+            // host into the removed slot, so a slot whose host changed is
+            // visited again.
+            var index: usize = 0;
+            while (index < self.registry.hosts.items.len) {
+                const ready = self.registry.hosts.items[index];
                 if (ready.taskbar_button_ready) self.syncTaskbarButton(ready, .{
                     .created = ready == host,
                     .reconnecting = true,
                 });
+                if (index < self.registry.hosts.items.len and self.registry.hosts.items[index] == ready) index += 1;
             }
             return;
         }
@@ -7831,26 +7840,32 @@ pub const App = struct {
         const taskbar = &self.taskbar_progress.?;
         const state_name = if (report) |value| @tagName(value.state) else "remove";
         std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host.id, state_name, @tagName(attention) });
-        if (taskbar.apply(hwnd, report)) {
-            host.taskbar_button_shows = report != null;
+        const host_id = host.id;
+        const applied = taskbar.apply(hwnd, report);
+        // `apply` can wait on Explorer, and a message sent to this thread
+        // meanwhile can close this window and free its host
+        // (`App.removeHost`). Find it again before recording the result.
+        const live = self.registry.findHostById(host_id) orelse return;
+        if (applied) {
+            live.taskbar_button_shows = report != null;
             // A successful post does not settle an owed clear
             // (`taskbar_replay_clear`): after a re-show it can come from a
             // stale announcement and miss the replacement button. The clear
             // stays owed to later announcements, where an extra one is
             // harmless and a skipped one leaves old progress showing.
-            host.stopTaskbarRetry();
+            live.stopTaskbarRetry();
         } else |err| {
             // Keep a failed clear pending even when a previous post seemed
             // to clear the old button. A value failure came after setting a
             // visible state, so record the result of apply's rollback.
-            host.taskbar_button_shows = switch (err) {
-                error.SetProgressStateFailed => host.taskbar_button_shows or report == null,
+            live.taskbar_button_shows = switch (err) {
+                error.SetProgressStateFailed => live.taskbar_button_shows or report == null,
                 error.SetProgressValueFailed => false,
                 error.ResetProgressStateFailed => true,
             };
             // A failed replay belongs to this host. It cannot request a
             // second replacement of the interface we just tried to renew.
-            host.scheduleTaskbarRetry(!options.reconnecting);
+            live.scheduleTaskbarRetry(!options.reconnecting);
             log.warn("taskbar progress sync failed err={}", .{err});
         }
     }

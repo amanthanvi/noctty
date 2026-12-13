@@ -29024,6 +29024,88 @@ test "win32 taskbar retries an unavailable interface on its own timer" {
     }.body);
 }
 
+test "win32 taskbar peer replay skips a window closed during an earlier post" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        var closing_app: ?*App = null;
+        var closing_host: ?*Host = null;
+
+        // A real ITaskbarList3 can wait on Explorer and let a sent message
+        // close a window. `App.removeHost` swap-removes its host from the
+        // registry before freeing it; the test host is only detached.
+        fn close() void {
+            const closing = closing_host orelse return;
+            closing_host = null;
+            _ = closing_app.?.registry.detachHost(closing);
+        }
+
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            defer if (std.mem.indexOfScalar(*Host, w.app.registry.hosts.items, &w.other_host) == null)
+                w.app.registry.addHost(std.testing.allocator, &w.other_host) catch {};
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 60 };
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(&w.host, w.app.registry.hosts.items[0]);
+            try std.testing.expectEqual(&w.other_host, w.app.registry.hosts.items[1]);
+
+            // A released interface: the next announcement reconnects and
+            // replays every ready window in registry order. The last one
+            // closes during the first one's post, so a slice captured
+            // before the loop would still visit it (Greptile on #801).
+            w.app.taskbar_progress = null;
+            closing_app = &w.app;
+            closing_host = &w.other_host;
+            f.recorder.on_state = &close;
+            defer f.recorder.on_state = null;
+            const before = f.recorder.state_calls;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(closing_host == null);
+            try std.testing.expectEqual(before + 1, f.recorder.state_calls);
+            try std.testing.expectEqual(40, f.recorder.last_value.?.completed);
+            try std.testing.expectEqual(w.host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
+test "win32 taskbar post records nothing for a window closed during it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        var closing_app: ?*App = null;
+        var closing_host: ?*Host = null;
+
+        fn close() void {
+            const closing = closing_host orelse return;
+            closing_host = null;
+            _ = closing_app.?.registry.detachHost(closing);
+        }
+
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            defer if (std.mem.indexOfScalar(*Host, w.app.registry.hosts.items, &w.host) == null)
+                w.app.registry.addHost(std.testing.allocator, &w.host) catch {};
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+
+            // The window closes while its own post runs. A freed host must
+            // not get the result (Greptile on #801).
+            closing_app = &w.app;
+            closing_host = &w.host;
+            f.recorder.on_state = &close;
+            defer f.recorder.on_state = null;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(closing_host == null);
+            try std.testing.expectEqual(1, f.recorder.state_calls);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+        }
+    }.body);
+}
+
 test "win32 taskbar missing registered message keeps a visible window on title only" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {

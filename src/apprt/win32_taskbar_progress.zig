@@ -229,6 +229,9 @@ pub const testing = struct {
         last_hwnd: ?HWND = null,
         last_state: ?TBPFLAG = null,
         last_value: ?ProgressValue = null,
+        /// Runs inside each SetProgressState call, where a real
+        /// ITaskbarList3 can wait on Explorer and let a sent message run.
+        on_state: ?*const fn () void = null,
 
         pub fn progress(self: *Recorder) TaskbarProgress {
             return .{ .taskbar = &self.iface };
@@ -277,6 +280,7 @@ pub const testing = struct {
             self.state_calls += 1;
             self.last_hwnd = hwnd;
             self.last_state = @fromBackingInt(@intCast(flags));
+            if (self.on_state) |hook| hook();
             const fail = if (self.last_state == .no_progress) self.fail_clear else self.fail_state;
             return if (fail) -1 else 0;
         }
