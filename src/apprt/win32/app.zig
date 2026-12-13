@@ -7823,9 +7823,11 @@ pub const App = struct {
         std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host.id, state_name, @tagName(attention) });
         if (taskbar.apply(hwnd, report)) {
             host.taskbar_button_shows = report != null;
-            // New progress supersedes the old clear. If this button is
-            // lost, its own progress will require a fresh clear.
-            if (report != null) host.taskbar_replay_clear = false;
+            // A successful post does not settle an owed clear
+            // (`taskbar_replay_clear`): after a re-show it can come from a
+            // stale announcement and miss the replacement button. The clear
+            // stays owed to later announcements, where an extra one is
+            // harmless and a skipped one leaves old progress showing.
             host.stopTaskbarRetry();
         } else |err| {
             // Keep a failed clear pending even when a previous post seemed

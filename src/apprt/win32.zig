@@ -28580,15 +28580,19 @@ test "win32 taskbar keeps a clear across a second hide after an early success" {
             try std.testing.expectEqual(3, f.recorder.state_calls);
             try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
 
-            // New progress supersedes the old clear. After clearing that
-            // progress normally, a duplicate announcement has no work.
+            // Progress posted and cleared after a stale announcement may
+            // both have missed the replacement button, so neither settles
+            // the owed clear: the real announcement still sends it
+            // (Greptile on #801).
             w.front.taskbar_progress = .{ .state = .set, .progress = 60 };
             w.host.syncTaskbarAttention();
             w.front.taskbar_progress = null;
             w.host.syncTaskbarAttention();
             try std.testing.expectEqual(5, f.recorder.state_calls);
+            try std.testing.expect(!w.host.taskbar_button_shows);
             TaskbarFixture.created(&w.host);
-            try std.testing.expectEqual(5, f.recorder.state_calls);
+            try std.testing.expectEqual(6, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
         }
     }.body);
 }
