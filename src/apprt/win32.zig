@@ -27935,39 +27935,57 @@ pub const ToastTestWindow = struct {
     app: App = undefined,
     host: Host = undefined,
     other_host: Host = undefined,
+    /// Only with `initWindows(3)`.
+    third_host: Host = undefined,
     front: Surface = undefined,
     p: Surface = undefined,
     /// In no tab until a test splits the tab of `p` with it.
     q: Surface = undefined,
     other: Surface = undefined,
+    /// Only with `initWindows(3)`.
+    third: Surface = undefined,
     session: TestSession = .{},
     recorder: notifications.testing.Recorder = .{},
 
     pub fn init(self: *ToastTestWindow, two_windows: bool) !void {
+        return self.initWindows(if (two_windows) 2 else 1);
+    }
+
+    /// `host` (id 7, tabs `front` and `p`), then `other_host` (8, `other`)
+    /// from two windows, then `third_host` (9, `third`) from three.
+    pub fn initWindows(self: *ToastTestWindow, window_count: u8) !void {
         self.* = .{};
+        const three = window_count >= 3;
+        const hosts = [_]TestSession.HostOptions{
+            .{ .storage = &self.host, .id = 7, .register = true },
+            .{ .storage = &self.other_host, .id = 8, .register = window_count >= 2 },
+            .{ .storage = &self.third_host, .id = 9, .register = true },
+        };
+        const surfaces = [_]TestSession.SurfaceOptions{
+            .{ .storage = &self.front, .host = &self.host, .register = true },
+            .{ .storage = &self.p, .host = &self.host, .register = true },
+            .{ .storage = &self.q, .host = &self.host, .register = true },
+            .{ .storage = &self.other, .host = &self.other_host, .register = window_count >= 2 },
+            .{ .storage = &self.third, .host = &self.third_host, .register = true },
+        };
+        const tabs = [_]TestSession.TabOptions{
+            .{ .host = &self.host, .surface = &self.front, .id = 1 },
+            .{ .host = &self.host, .surface = &self.p, .id = 2 },
+            .{ .host = &self.other_host, .surface = &self.other, .id = 1 },
+            .{ .host = &self.third_host, .surface = &self.third, .id = 1 },
+        };
         try self.session.init(.{
             .core_app = &self.core_app,
             .app = &self.app,
-            .hosts = &.{
-                .{ .storage = &self.host, .id = 7, .register = true },
-                .{ .storage = &self.other_host, .id = 8, .register = two_windows },
-            },
-            .surfaces = &.{
-                .{ .storage = &self.front, .host = &self.host, .register = true },
-                .{ .storage = &self.p, .host = &self.host, .register = true },
-                .{ .storage = &self.q, .host = &self.host, .register = true },
-                .{ .storage = &self.other, .host = &self.other_host, .register = two_windows },
-            },
-            .tabs = &.{
-                .{ .host = &self.host, .surface = &self.front, .id = 1 },
-                .{ .host = &self.host, .surface = &self.p, .id = 2 },
-                .{ .host = &self.other_host, .surface = &self.other, .id = 1 },
-            },
+            .hosts = hosts[0..if (three) 3 else 2],
+            .surfaces = surfaces[0..if (three) 5 else 4],
+            .tabs = tabs[0..if (three) 4 else 3],
         });
         self.front.core_surface.id = 0x1001;
         self.p.core_surface.id = 0x2002;
         self.q.core_surface.id = 0x2003;
         self.other.core_surface.id = 0x3003;
+        if (three) self.third.core_surface.id = 0x4004;
         self.front.title = "pwsh";
         self.p.title = "cargo build";
         self.app.notifications = .init(std.testing.allocator, self.recorder.sink(), self.app.notificationPanes());
@@ -28403,8 +28421,12 @@ const TaskbarFixture = struct {
     recorder: win32_taskbar_progress.testing.Recorder = .{},
 
     fn init(self: *TaskbarFixture, two_windows: bool) !void {
+        return self.initWindows(if (two_windows) 2 else 1);
+    }
+
+    fn initWindows(self: *TaskbarFixture, window_count: u8) !void {
         const w = &self.w;
-        try w.init(two_windows);
+        try w.initWindows(window_count);
         errdefer self.deinit();
         w.app.taskbar_button_created_msg = sys.RegisterWindowMessageW(std.unicode.utf8ToUtf16LeStringLiteral("TaskbarButtonCreated"));
         try std.testing.expect(w.app.taskbar_button_created_msg != 0);
@@ -29097,6 +29119,55 @@ test "win32 taskbar peer replay skips a window closed during an earlier post" {
             try std.testing.expectEqual(before + 1, f.recorder.state_calls);
             try std.testing.expectEqual(40, f.recorder.last_value.?.completed);
             try std.testing.expectEqual(w.host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
+test "win32 taskbar replay reaches a window an earlier close moved back" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        var closing_app: ?*App = null;
+        var closing_host: ?*Host = null;
+        var closing_during: ?HWND = null;
+
+        // Close `closing_host` during the post to the window `closing_during`.
+        fn close() void {
+            const recorder = win32_taskbar_progress.testing.current orelse return;
+            if (recorder.last_hwnd != closing_during) return;
+            const closing = closing_host orelse return;
+            closing_host = null;
+            _ = closing_app.?.registry.detachHost(closing);
+        }
+
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.initWindows(3);
+            defer f.deinit();
+            const w = &f.w;
+            defer if (std.mem.indexOfScalar(*Host, w.app.registry.hosts.items, &w.host) == null)
+                w.app.registry.addHost(std.testing.allocator, &w.host) catch {};
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 60 };
+            w.third.taskbar_progress = .{ .state = .set, .progress = 80 };
+            TaskbarFixture.created(&w.other_host);
+            TaskbarFixture.created(&w.third_host);
+            try std.testing.expect(std.mem.eql(*Host, &.{ &w.host, &w.other_host, &w.third_host }, w.app.registry.hosts.items));
+
+            // [A, B, C]: the reconnect replays A, then A closes during B's
+            // post, which swaps C into A's slot. C is still replayed
+            // (Greptile and CodeRabbit on #801).
+            w.app.taskbar_progress = null;
+            closing_app = &w.app;
+            closing_host = &w.host;
+            closing_during = w.other_host.hwnd;
+            f.recorder.on_state = &close;
+            defer f.recorder.on_state = null;
+            const before = f.recorder.state_calls;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(closing_host == null);
+            try std.testing.expectEqual(before + 3, f.recorder.state_calls);
+            try std.testing.expectEqual(80, f.recorder.last_value.?.completed);
+            try std.testing.expectEqual(w.third_host.hwnd, f.recorder.last_hwnd);
         }
     }.body);
 }
