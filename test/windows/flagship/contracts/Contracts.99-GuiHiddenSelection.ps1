@@ -508,6 +508,16 @@ if (-not $ok) { throw 'SendInput failed for the fixture' }
             if ($leaf.expectedShells -isnot [long] -and $leaf.expectedShells -isnot [int] -or $leaf.expectedShells -lt 0) { $found.Add("leaf $($leaf.id): expectedShells is a whole number") }
             if ($leaf.timeoutSeconds -isnot [long] -and $leaf.timeoutSeconds -isnot [int] -or $leaf.timeoutSeconds -le 0) { $found.Add("leaf $($leaf.id): timeoutSeconds is positive") }
             if (@($leaf.arguments | Where-Object { $_ -isnot [string] }).Count -ne 0) { $found.Add("leaf $($leaf.id): arguments are strings") }
+            if ($leaf.id -ceq 'undo') {
+                # GUI-HIDDEN-UNDO-DEADLINE-01 sizes the hosted leaf's own deadline.
+                $arguments = @($leaf.arguments)
+                $deadlineIndex = [array]::IndexOf($arguments, '-TimeoutSeconds')
+                if (@($arguments -ieq '-TimeoutSeconds').Count -ne 1 -or $deadlineIndex -lt 0 -or
+                    $deadlineIndex + 1 -ge $arguments.Count -or $arguments[$deadlineIndex + 1] -cne '30') {
+                    $found.Add('undo explicitly sets -TimeoutSeconds 30 for the hosted run')
+                }
+                if ($leaf.timeoutSeconds -le 30) { $found.Add('undo outer timeoutSeconds exceeds its 30-second internal deadline') }
+            }
         }
         return , $found.ToArray()
     }
@@ -521,6 +531,9 @@ if (-not $ok) { throw 'SendInput failed for the fixture' }
         @{ Name = 'a missing leaf script'; Change = { param($p) $p.leaves[0].script = 'test/windows/no-such-leaf.ps1' } }
         @{ Name = 'role-pairs without a dump'; Change = { param($p) ($p.leaves | Where-Object id -CEQ 'role-pairs').roleDump = $false } }
         @{ Name = 'a dump on another leaf'; Change = { param($p) $p.leaves[0] | Add-Member -NotePropertyName roleDump -NotePropertyValue $true } }
+        @{ Name = 'undo falling back to its standalone deadline'; Change = { param($p) ($p.leaves | Where-Object id -CEQ 'undo').arguments = @('-ResetState') } }
+        @{ Name = 'undo with a shortened internal deadline'; Change = { param($p) ($p.leaves | Where-Object id -CEQ 'undo').arguments = @('-TimeoutSeconds', '15', '-ResetState') } }
+        @{ Name = 'undo with an outer deadline equal to the inner deadline'; Change = { param($p) ($p.leaves | Where-Object id -CEQ 'undo').timeoutSeconds = 30 } }
         @{ Name = 'role-pairs without an expected shell'; Change = { param($p) ($p.leaves | Where-Object id -CEQ 'role-pairs').expectedShells = 0 } }
         @{ Name = 'a build input spelled with ./'; Change = { param($p) $p.buildInputs = @($p.buildInputs) + @('./scripts/dev-windows.cmd') } }
         @{ Name = 'a build input spelled with a backslash'; Change = { param($p) $p.buildInputs = @($p.buildInputs) + @('scripts\dev-windows.cmd') } }
