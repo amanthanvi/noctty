@@ -29024,6 +29024,36 @@ test "win32 taskbar retries an unavailable interface on its own timer" {
     }.body);
 }
 
+test "win32 taskbar interface started by a sync replays every ready window" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 60 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(&w.other_host, w.app.registry.hosts.items[1]);
+
+            // The interface is gone and no retry is left (a replacement
+            // whose successor failed to start). A report change in one
+            // window starts a new one, and the other window, whose report
+            // has not changed, is replayed to it too (CodeRabbit on #801).
+            w.app.taskbar_progress = null;
+            const before = f.recorder.state_calls;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 45 };
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(before + 2, f.recorder.state_calls);
+            try std.testing.expectEqual(60, f.recorder.last_value.?.completed);
+            try std.testing.expectEqual(w.other_host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
 test "win32 taskbar peer replay skips a window closed during an earlier post" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {

@@ -7769,24 +7769,30 @@ pub const App = struct {
             other.taskbar_reconnect = false;
         }
         if (reconnect and self.initTaskbarProgress()) {
-            // Read the live list each time. `apply` can wait on Explorer,
-            // and a message sent to this thread meanwhile can close a
-            // window and free its host (`App.removeHost`), which a slice
-            // captured here would still hold. A removal moves the last
-            // host into the removed slot, so a slot whose host changed is
-            // visited again.
-            var index: usize = 0;
-            while (index < self.registry.hosts.items.len) {
-                const ready = self.registry.hosts.items[index];
-                if (ready.taskbar_button_ready) self.syncTaskbarButton(ready, .{
-                    .created = ready == host,
-                    .reconnecting = true,
-                });
-                if (index < self.registry.hosts.items.len and self.registry.hosts.items[index] == ready) index += 1;
-            }
+            self.replayTaskbarButtons(host);
             return;
         }
         self.syncTaskbarButton(host, .{ .created = true, .reconnecting = reconnect });
+    }
+
+    /// Apply every ready window's report to a new interface. A failure
+    /// stays with its window (`reconnecting`), so one bad replay cannot
+    /// replace the interface again under its peers.
+    fn replayTaskbarButtons(self: *App, announcing: ?*Host) void {
+        // Read the live list each time. `apply` can wait on Explorer, and a
+        // message sent to this thread meanwhile can close a window and free
+        // its host (`App.removeHost`), which a captured slice would still
+        // hold. A removal moves the last host into the removed slot, so a
+        // slot whose host changed is visited again.
+        var index: usize = 0;
+        while (index < self.registry.hosts.items.len) {
+            const ready = self.registry.hosts.items[index];
+            if (ready.taskbar_button_ready) self.syncTaskbarButton(ready, .{
+                .created = ready == announcing,
+                .reconnecting = true,
+            });
+            if (index < self.registry.hosts.items.len and self.registry.hosts.items[index] == ready) index += 1;
+        }
     }
 
     pub fn syncTaskbarProgressForHost(self: *App, host_id: u32) void {
@@ -7833,8 +7839,15 @@ pub const App = struct {
         // wait for another button message, which may never come while
         // every window stays open. A reconnecting sync has just tried, so
         // it only arms the retry.
-        if (self.taskbar_progress == null and (options.reconnecting or !self.initTaskbarProgress())) {
-            host.scheduleTaskbarRetry(false);
+        if (self.taskbar_progress == null) {
+            if (options.reconnecting or !self.initTaskbarProgress()) {
+                host.scheduleTaskbarRetry(false);
+                return;
+            }
+            // Every ready window needs the new interface, as after an
+            // announcement's reconnect: a peer whose report has not
+            // changed is not synced again, and its retries may be spent.
+            self.replayTaskbarButtons(null);
             return;
         }
         const taskbar = &self.taskbar_progress.?;
