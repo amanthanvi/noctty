@@ -7779,19 +7779,19 @@ pub const App = struct {
     /// stays with its window (`reconnecting`), so one bad replay cannot
     /// replace the interface again under its peers.
     fn replayTaskbarButtons(self: *App, announcing: ?*Host) void {
-        // Read the live list each time. `apply` can wait on Explorer, and a
-        // message sent to this thread meanwhile can close a window and free
-        // its host (`App.removeHost`), which a captured slice would still
-        // hold. A removal moves the last host into the removed slot, so a
-        // slot whose host changed is visited again.
-        var index: usize = 0;
-        while (index < self.registry.hosts.items.len) {
-            const ready = self.registry.hosts.items[index];
+        // Walk by id, looking each window up in the live registry. `apply`
+        // can wait on Explorer, and a message sent to this thread meanwhile
+        // can close a window and free its host (`App.removeHost`), which
+        // also reorders the list: neither a captured slice nor an index
+        // survives that.
+        const announcing_id: ?u32 = if (announcing) |value| value.id else null;
+        var after: ?u32 = null;
+        while (self.registry.nextHostAfter(after)) |ready| {
+            after = ready.id;
             if (ready.taskbar_button_ready) self.syncTaskbarButton(ready, .{
-                .created = ready == announcing,
+                .created = announcing_id != null and ready.id == announcing_id.?,
                 .reconnecting = true,
             });
-            if (index < self.registry.hosts.items.len and self.registry.hosts.items[index] == ready) index += 1;
         }
     }
 
