@@ -718,6 +718,8 @@ pub const Host = struct {
     /// desktop, where `GetCursorPos` fails.
     test_pane_divider_no_cursor_pos: bool = false,
     overlay_mode: HostOverlayMode = .none,
+    test_layout_alloc: if (builtin.is_test) ?Allocator else void = if (builtin.is_test) null else {},
+    test_confirm_write: if (builtin.is_test) ?*const fn (*Host, HWND, [:0]const u16) anyerror!void else void = if (builtin.is_test) null else {},
     /// Surface a title prompt's text was last filled from, while
     /// `overlay_view.shape(overlay_mode).follows_active_surface`, so the
     /// text refills when the active surface changes (a tab switch or focus
@@ -6503,20 +6505,7 @@ pub const Host = struct {
 
         self.banner_kind = next_kind;
         try appendOwnedString(self.app.core_app.alloc, &self.banner_text, next_text);
-        // This announces the banner itself, below.
-        self.banner_announce_pending = false;
-        // A message raised behind a prompt that keeps its body (a program's,
-        // or a user's paste) is not shown there (`overlay_view.confirmBody`):
-        // it is kept, and announced at its first paint instead of now.
-        self.banner_kept_from_prompt = next_text != null and self.confirmKeepsBody();
-        // A new message gets a full countdown of its own, from its first
-        // paint (`bannerPainted`).
-        self.banner_painted = false;
-        self.stopBannerExpiry();
-        self.placeBanner(true);
-        if (!self.banner_kept_from_prompt) {
-            if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
-        }
+        self.finishBannerChange();
         // While an overlay is open, banner text is rendered inside the
         // overlay feedback lane rather than the ordinary host banner lane.
         if (self.overlay_mode != .none) self.invalidateOverlayText();
@@ -6542,6 +6531,38 @@ pub const Host = struct {
             if (self.confirmBodyTextPlaced()) {
                 if (self.overlay_body_uia_provider) |provider| provider.raiseLiveRegionChanged();
             }
+        }
+    }
+
+    /// Closing a prompt clears its message, revealing a covered config
+    /// warning. Opening the next prompt clears that warning too. A kept
+    /// message survives both clears. Commit their combined effect without
+    /// allocating the intermediate text or rewriting the staged hint.
+    pub fn commitConfirmBanners(self: *Host) void {
+        if (self.banner_kept_from_prompt) return;
+        if (self.banner_text == null and self.config_problems_text == null) return;
+        const alloc = self.app.core_app.alloc;
+        if (self.config_problems_text) |value| alloc.free(value);
+        self.config_problems_text = null;
+        if (self.banner_text) |value| alloc.free(value);
+        self.banner_text = null;
+        self.banner_kind = .none;
+        self.finishBannerChange();
+    }
+
+    fn finishBannerChange(self: *Host) void {
+        self.banner_announce_pending = false;
+        // A message raised behind a prompt that keeps its body (a program's,
+        // or a user's paste) is not shown there (`overlay_view.confirmBody`):
+        // it is kept, and announced at its first paint instead of now.
+        self.banner_kept_from_prompt = self.banner_text != null and self.confirmKeepsBody();
+        // A new message gets a full countdown of its own, from its first
+        // paint (`bannerPainted`).
+        self.banner_painted = false;
+        self.stopBannerExpiry();
+        self.placeBanner(true);
+        if (!self.banner_kept_from_prompt) {
+            if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
         }
     }
 
@@ -12405,8 +12426,9 @@ pub const Host = struct {
                 entry.view.syncContentScaleToHostDpi();
             }
         } else {
-            var spatial = try active_tab.tree.spatial(self.app.core_app.alloc);
-            defer spatial.deinit(self.app.core_app.alloc);
+            const alloc = if (builtin.is_test) self.test_layout_alloc orelse self.app.core_app.alloc else self.app.core_app.alloc;
+            var spatial = try active_tab.tree.spatial(alloc);
+            defer spatial.deinit(alloc);
             const has_multi_panes = active_tab.leafCount() > 1;
             // Panes already on screen are placed before the hidden ones are
             // shown: leaving a zoom, the zoomed pane shrinks to its slot first,

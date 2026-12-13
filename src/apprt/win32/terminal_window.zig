@@ -5227,17 +5227,8 @@ pub const Surface = struct {
         const program_request = request == .osc_52_read;
         if (program_request) try self.declineProgramRequest();
 
-        // Defensive: clear any leftover op before queuing a new one so
-        // the destructor can't see a mixed state.
-        if (self.pending_clipboard_op) |*old| old.deinit(alloc);
-        self.pending_clipboard_op = null;
-
+        // An open prompt still needs its pending op if any of this fails.
         const data_copy = try alloc.dupeSentinel(u8, data, 0);
-        // Single errdefer — if showConfirm fails we free the buffer
-        // and leave `pending_clipboard_op` untouched (still null from
-        // the defensive clear above). Committing the op BEFORE
-        // showConfirm would produce a double-free if the operation
-        // committed successfully and a later setup step failed.
         errdefer alloc.free(data_copy);
 
         var words: confirm_text.Words = .{};
@@ -5252,10 +5243,10 @@ pub const Surface = struct {
         const prompt = try words.clipboard(alloc, asked);
         try host.showConfirm(prompt, surfaceConfirmPasteAccept, surfaceConfirmPasteCancel, self);
 
-        // showConfirm succeeded — the callback is registered and
-        // fires async on user action (Enter / Esc / click), never
-        // synchronously inside this call. Commit the pending op now
-        // so the callback can pick it up.
+        // showConfirm dismisses the previous prompt synchronously. Its
+        // cancel callback normally cleared the old op. Drain any leftover
+        // only now, before installing the op the new prompt will answer.
+        if (self.pending_clipboard_op) |*old| old.deinit(alloc);
         self.pending_clipboard_op = .{ .paste = .{
             .request = request,
             .data = data_copy,
