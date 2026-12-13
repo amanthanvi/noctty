@@ -899,7 +899,7 @@ try {
     if ($lostAll.afterFailure.status.backend -ne 'opengl') { throw 'Device recovery failure did not select OpenGL.' }
     $multiPane = Invoke-Case 'multi-pane-power-saver' 'd3d11' @{} @('power-saver-rendering=on', 'unfocused-render-fps=10') -MultiPane; $result.runs += $multiPane
     $stream = Invoke-Case 'stream-power-saver' 'd3d11' @{} @('power-saver-rendering=on', 'unfocused-render-fps=10') -Streaming; $result.runs += $stream
-    $shaderPath = Join-Path $OutputDirectory 'passthrough.glsl'
+    $shaderPath = Join-Path $OutputDirectory 'renderer-parity-shader.glsl'
     Set-Content -LiteralPath $shaderPath -Value 'void mainImage(out vec4 fragColor, in vec2 fragCoord) { fragColor = texture(iChannel0, fragCoord / iResolution.xy); }'
     $shader = Invoke-Case 'shader-fallback' 'd3d11' @{} @('custom-shader=' + $shaderPath, 'custom-shader-animation=false'); $result.runs += $shader
     if ($shader.initial.status.backend -ne 'opengl') { throw 'Custom shader did not select OpenGL.' }
