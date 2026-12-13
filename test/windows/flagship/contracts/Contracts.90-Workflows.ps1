@@ -151,16 +151,39 @@ foreach ($mutation in $selftestSplitControls) {
 }
 Write-Host "Thread gate workflow split: $($selftestSplitControls.Count)/$($selftestSplitControls.Count) mutations rejected"
 
+# A mutation for the step checks below: the named step's lines moved out of
+# the job's steps sequence into a job-level block scalar (`<Key>: |`), where no
+# step runs. A scan of the whole job text would still find its `- name:` line,
+# so each check looks a step up in the steps sequence only
+# (Get-YamlJobStepBlock).
+function Move-YamlStepToJobMetadata {
+    param(
+        [Parameter(Mandatory)] [string] $JobText,
+        [Parameter(Mandatory)] [string] $Name,
+        [Parameter(Mandatory)] [string] $Key
+    )
+
+    $step = Get-YamlJobStepBlock -JobText $JobText -Name $Name -Source "moving '$Name' into job metadata"
+    $body = $step.TrimEnd([char[]]"`r`n")
+    $moved = $JobText.Replace($step, '').Replace("`n    steps:", "`n    ${Key}: |`n$body`n    steps:")
+    if ($moved -ceq $JobText -or $moved -notmatch ("(?m)^    $([regex]::Escape($Key)): \|")) { throw "Moving '$Name' into job metadata changed nothing." }
+    return $moved
+}
+
 # Pin the interpreter, isolated invocation, event inputs and the Win32 lint's
 # enforce mode, which the Phase 0b switch (#753) set. Compare whole steps so
 # extra arguments cannot override enforcement.
 function Test-MigrationLintSteps {
     param([Parameter(Mandatory)] [string] $JobText)
-    $python = Get-YamlStepBlock -Content $JobText -Name 'Setup Python' -Source 'migration lints'
-    $controls = Get-YamlStepBlock -Content $JobText -Name 'Migration lint controls' -Source 'migration lints'
-    $lints = Get-YamlStepBlock -Content $JobText -Name 'Migration diff lints' -Source 'migration lints'
-    if ($JobText.IndexOf($python) -ge $JobText.IndexOf($controls) -or
-        $JobText.IndexOf($controls) -ge $JobText.IndexOf($lints)) { return $false }
+    try {
+        $steps = Get-YamlJobStepsText -JobText $JobText -Source 'migration lints'
+        $python = Get-YamlStepBlock -Content $steps -Name 'Setup Python' -Source 'migration lints'
+        $controls = Get-YamlStepBlock -Content $steps -Name 'Migration lint controls' -Source 'migration lints'
+        $lints = Get-YamlStepBlock -Content $steps -Name 'Migration diff lints' -Source 'migration lints'
+    }
+    catch { return $false }
+    if ($steps.IndexOf($python, [StringComparison]::Ordinal) -ge $steps.IndexOf($controls, [StringComparison]::Ordinal) -or
+        $steps.IndexOf($controls, [StringComparison]::Ordinal) -ge $steps.IndexOf($lints, [StringComparison]::Ordinal)) { return $false }
     $activeLines = @($python -split '\r?\n' | Where-Object { $_.Trim() -and $_ -notmatch '^\s*#' }) -join "`n"
     $expectedPython = @'
       - name: Setup Python
@@ -195,8 +218,8 @@ if (-not (Test-MigrationLintSteps -JobText $checksJob)) {
 }
 function Assert-MigrationLintMutations {
     param([Parameter(Mandatory)] [string] $JobText)
-    $pythonStep = Get-YamlStepBlock -Content $JobText -Name 'Setup Python' -Source 'migration lint controls'
-    $lintStep = Get-YamlStepBlock -Content $JobText -Name 'Migration diff lints' -Source 'migration lint controls'
+    $pythonStep = Get-YamlJobStepBlock -JobText $JobText -Name 'Setup Python' -Source 'migration lint controls'
+    $lintStep = Get-YamlJobStepBlock -JobText $JobText -Name 'Migration diff lints' -Source 'migration lint controls'
     $mutations = @(
         $JobText.Replace('python -I ci/test_lints.py', 'python ci/test_lints.py'),
         $JobText.Replace('python -I ci/run_lints.py', 'python ci/run_lints.py'),
@@ -209,6 +232,9 @@ function Assert-MigrationLintMutations {
         $JobText.Replace('--win32-mode enforce', '--win32-mode report'),
         $JobText.Replace($pythonStep, '').Replace($lintStep, $lintStep + $pythonStep)
     )
+    foreach ($key in @('concurrency', 'env')) {
+        $mutations += Move-YamlStepToJobMetadata -JobText $JobText -Name 'Setup Python' -Key $key
+    }
     foreach ($mutation in $mutations) {
         if ($mutation -ceq $JobText -or (Test-MigrationLintSteps -JobText $mutation)) {
             throw 'Migration lint workflow accepted a weakening mutation.'
@@ -267,25 +293,6 @@ $examplesStep = Get-YamlStepBlock -Content $examplesJob -Name 'Build the libghos
 if ($examplesStep -notmatch '(?m)^        run: \./scripts/build-examples-windows\.ps1\s*$') {
     throw 'CI must build the libghostty-vt examples on Windows.'
 }
-# A mutation for the coverage checks below: the named step's lines moved out of
-# the job's steps sequence into a job-level block scalar (`<Key>: |`), where no
-# step runs. A scan of the whole job text would still find its `- name:` line,
-# so each check looks a step up in the steps sequence only
-# (Get-YamlJobStepBlock).
-function Move-YamlStepToJobMetadata {
-    param(
-        [Parameter(Mandatory)] [string] $JobText,
-        [Parameter(Mandatory)] [string] $Name,
-        [Parameter(Mandatory)] [string] $Key
-    )
-
-    $step = Get-YamlJobStepBlock -JobText $JobText -Name $Name -Source "moving '$Name' into job metadata"
-    $body = $step.TrimEnd([char[]]"`r`n")
-    $moved = $JobText.Replace($step, '').Replace("`n    steps:", "`n    ${Key}: |`n$body`n    steps:")
-    if ($moved -ceq $JobText -or $moved -notmatch ("(?m)^    $([regex]::Escape($Key)): \|")) { throw "Moving '$Name' into job metadata changed nothing." }
-    return $moved
-}
-
 # Required coverage must execute and propagate failures at both YAML levels.
 # The experimental ConPTY job is intentionally excluded from this contract.
 function Test-MandatoryWorkflowCoverage {
@@ -347,18 +354,34 @@ foreach ($coverage in @(
     }
 }
 Write-Host "Required workflow coverage: $coverageMutationCount/$coverageMutationCount disabling mutations rejected"
-$conptyJob = Get-YamlJobText -Content $testWorkflowText -Name 'windows-conpty-probes' -Source $testWorkflow
-$conptyStep = Get-YamlStepBlock -Content $conptyJob -Name 'Run opt-in ConPTY transport and key input probes' -Source $testWorkflow
-if ($conptyJob -notmatch '(?m)^    continue-on-error: true\s*$' -or
-    $conptyJob -notmatch '(?m)^    timeout-minutes: 20\s*$' -or
-    $conptyStep -notmatch '(?m)^        timeout-minutes: 15\s*$' -or
-    $conptyStep -notmatch '-Dtest-filter=ConPTY --summary all') {
-    throw 'Experimental ConPTY coverage must be optional, bounded, and retain the child dispatch test.'
+$conptyProbeStepName = 'Run opt-in ConPTY transport and key input probes'
+$conptyProbeVariables = @('NOCTTY_RUN_CONPTY_TRANSPORT_TEST', 'NOCTTY_CONPTY_TRANSPORT_PROBE', 'NOCTTY_CONPTY_KEY_INPUT_PROBE')
+function Test-ConptyProbeJob {
+    param([Parameter(Mandatory)] [string] $JobText)
+
+    try { $step = Get-YamlJobStepBlock -JobText $JobText -Name $conptyProbeStepName -Source 'opt-in ConPTY probes' }
+    catch { return $false }
+    if ($JobText -notmatch '(?m)^    continue-on-error: true\s*$' -or
+        $JobText -notmatch '(?m)^    timeout-minutes: 20\s*$' -or
+        $step -notmatch '(?m)^        timeout-minutes: 15\s*$' -or
+        $step -notmatch '-Dtest-filter=ConPTY --summary all') { return $false }
+    foreach ($probeVariable in $conptyProbeVariables) {
+        if ($step -notmatch ($probeVariable + ': (?<quote>[''"])1\k<quote>')) { return $false }
+    }
+    return $true
 }
-foreach ($probeVariable in @('NOCTTY_RUN_CONPTY_TRANSPORT_TEST', 'NOCTTY_CONPTY_TRANSPORT_PROBE', 'NOCTTY_CONPTY_KEY_INPUT_PROBE')) {
-    if ($conptyStep -notmatch ($probeVariable + ': (?<quote>[''"])1\k<quote>')) { throw "Missing scoped probe variable: $probeVariable" }
+$conptyJob = Get-YamlJobText -Content $testWorkflowText -Name 'windows-conpty-probes' -Source $testWorkflow
+if (-not (Test-ConptyProbeJob -JobText $conptyJob)) {
+    throw 'Experimental ConPTY coverage must be optional, bounded, and run the child dispatch test with its scoped probe variables.'
+}
+foreach ($probeVariable in $conptyProbeVariables) {
     if ($testWorkflowText.Replace($conptyJob, '') -match $probeVariable) { throw 'ConPTY probe variables must stay out of the required Windows jobs.' }
 }
+foreach ($key in @('concurrency', 'env')) {
+    $moved = Move-YamlStepToJobMetadata -JobText $conptyJob -Name $conptyProbeStepName -Key $key
+    if (Test-ConptyProbeJob -JobText $moved) { throw "Experimental ConPTY coverage accepted a probe step moved into job-level '$key'." }
+}
+Write-Host 'Experimental ConPTY probes: 2/2 misplaced-step mutations rejected'
 
 # The compiled jobs are filtered by path. A filter may skip a job, never weaken
 # it: the only job-level condition is the changes flag, nothing may ignore a
@@ -483,14 +506,19 @@ foreach ($zigJob in @(
     }
 }
 
+$gateStepName = 'Every needed job succeeded and every skipped job was not needed'
 # The gate's own steps decide whether a skipped or failed job fails the run, so
 # neither may be conditional or ignore failure, and the validating step must
 # read the needs context it was given.
 function Test-GateJobShape {
     param([Parameter(Mandatory)] [string] $JobText)
 
-    if ($JobText -match '(?m)^        [''"]?(?:if|continue-on-error)[''"]?[ \t]*:') { return $false }
-    $step = Get-YamlStepBlock -Content $JobText -Name 'Every needed job succeeded and every skipped job was not needed' -Source 'gate job'
+    try {
+        $steps = Get-YamlJobStepsText -JobText $JobText -Source 'gate job'
+        $step = Get-YamlStepBlock -Content $steps -Name $gateStepName -Source 'gate job'
+    }
+    catch { return $false }
+    if ($steps -match '(?m)^        [''"]?(?:if|continue-on-error)[''"]?[ \t]*:') { return $false }
     return ($step -match '(?m)^          NEEDS_JSON: \$\{\{ toJSON\(needs\) \}\}\s*$') -and
         ($step -match '(?m)^        run: \./scripts/ci-gate\.ps1 -NeedsJson \$env:NEEDS_JSON -Expect \S+\s*$') -and
         ($step -match '(?m)^        shell: pwsh\s*$')
@@ -544,10 +572,16 @@ foreach ($gated in @(
         $gateJob.Replace('-NeedsJson $env:NEEDS_JSON', '-NeedsJson ''{}''')
         $gateJob.Replace('./scripts/ci-gate.ps1', './scripts/ci-gate-disabled.ps1')
     )
-    foreach ($gateMutation in $gateMutations) {
-        if (Test-GateJobShape -JobText $gateMutation) { throw "$($gated.Workflow): the gate job accepted a weakened mutation." }
+    foreach ($key in @('concurrency', 'env')) {
+        $gateMutations += Move-YamlStepToJobMetadata -JobText $gateJob -Name $gateStepName -Key $key
     }
-    $expectMatch = [regex]::Match($gateJob, '(?m)-Expect (?<list>\S+)\s*$')
+    foreach ($gateMutation in $gateMutations) {
+        if ($gateMutation -ceq $gateJob -or (Test-GateJobShape -JobText $gateMutation)) {
+            throw "$($gated.Workflow): the gate job accepted a weakened mutation."
+        }
+    }
+    $gateStep = Get-YamlJobStepBlock -JobText $gateJob -Name $gateStepName -Source $gated.Workflow
+    $expectMatch = [regex]::Match($gateStep, '(?m)-Expect (?<list>\S+)\s*$')
     if (-not $expectMatch.Success) { throw "$($gated.Workflow): the gate job has no -Expect list." }
     $expected = @{}
     foreach ($entry in ($expectMatch.Groups['list'].Value -split ',')) {
