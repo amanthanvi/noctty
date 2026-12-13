@@ -49,7 +49,8 @@ fast, ReleaseSmall = small: 0.17.1 renamed the optimize modes), and every other
 key stays as strict as without it (`source` by class, the rest exactly), options
 included. Zig 0.17.1's spelling for a ReleaseSafe build is
 `-Dtest-optimize=safe`. When capturing a list to compare across that crossing
-with an older baseline, reuse the baseline's exact option string. Zig 0.17.1
+with an older baseline, pass the capture's -BuildOptions the baseline's recorded
+option string exactly, or `none` where the baseline records `(none)`. Zig 0.17.1
 accepts the legacy `-Dtest-optimize=ReleaseSafe` spelling and builds mode
 `safe`.
 The verdict names each crossing it used.
