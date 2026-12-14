@@ -1650,6 +1650,18 @@ render trace when the first traced surface is destroyed. Presented fps is
 `(swap_buffers_count - 1) * 1000 / (last_swap_at_ms - first_swap_at_ms)`
 when at least two swaps are present and the time difference is positive.
 
+## Font zoom
+
+Changing the font size with a key binding keeps the window at its current
+size. If you set both `window-width` and `window-height`, the
+`reset_window_size` action still restores that grid at the current font size.
+
+A zoom step or font reset that would grow the pane past 1,048,576 cells
+is ignored. At very small font sizes, a large window can otherwise spend
+minutes processing a console resize. Shrink the window or split the pane
+to zoom out further. You can still zoom in to reduce the grid. The limit
+leaves startup font settings and window resizing unchanged.
+
 ## Installed variable fonts
 
 Font discovery includes the system and per-user font directories and both

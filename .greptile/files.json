@@ -144,6 +144,8 @@
       "path": "docs/agents/log/window-frame.md",
       "description": "Self-Correction Log: window frame, non-client area, DPI, placement, opacity and the quick terminal.",
       "scope": [
+        "src/Surface.zig",
+        "src/apprt/action.zig",
         "src/apprt/win32.zig",
         "src/apprt/win32/app.zig",
         "src/apprt/win32/registry.zig",

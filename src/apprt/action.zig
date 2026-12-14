@@ -822,6 +822,8 @@ pub const SizeLimit = extern struct {
 pub const InitialSize = extern struct {
     width: u32,
     height: u32,
+    /// False when only the reset_window_size target changes.
+    resize_window: bool = true,
 
     pub const getGObjectType = void;
 };

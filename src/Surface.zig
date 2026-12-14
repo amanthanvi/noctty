@@ -1288,7 +1288,7 @@ pub fn init(
     // This must happen before the IO thread starts. The exec backend opens the
     // PTY at thread startup, and TUI applications can query the size
     // immediately after launch.
-    self.recomputeInitialSize(.skip) catch |err| {
+    self.recomputeInitialSize(.skip, true) catch |err| {
         // We don't treat this as a fatal error because not setting
         // an initial size shouldn't stop our terminal from working.
         log.warn("unable to set initial window size: {}", .{err});
@@ -3148,7 +3148,7 @@ pub fn updateConfig(
         var size = self.font_size;
         size.points = std.math.clamp(config.@"font-size", 1.0, 255.0);
         break :font_size size;
-    });
+    }, .automatic);
 
     {
         // We need to store our configs in a heap-allocated pointer so that
@@ -3242,7 +3242,7 @@ const InitialSizeError = error{
 /// Recalculate the initial size of the window based on the
 /// configuration and invoke the apprt `initial_size` action if
 /// necessary.
-fn recomputeInitialSize(self: *Surface, io_mode: ResizeIoMode) InitialSizeError!void {
+fn recomputeInitialSize(self: *Surface, io_mode: ResizeIoMode, resize_window: bool) InitialSizeError!void {
     // Both width and height must be set for this to work, as
     // documented on the config options.
     if (self.config.window_height <= 0 or
@@ -3275,8 +3275,9 @@ fn recomputeInitialSize(self: *Surface, io_mode: ResizeIoMode) InitialSizeError!
     _ = self.rt_app.performAction(
         .{ .surface = self },
         .initial_size,
-        .{ .width = final_width, .height = final_height },
+        .{ .width = final_width, .height = final_height, .resize_window = resize_window },
     ) catch return error.AppActionFailed;
+    if (!resize_window) return;
 
     const surface_size = self.rt_surface.getSize() catch
         return error.SurfaceSizeUnavailable;
@@ -4284,17 +4285,15 @@ fn queueResize(self: *Surface) void {
 
 /// Change the cell size for the terminal grid. This can happen as
 /// a result of changing the font size at runtime.
-fn setCellSize(self: *Surface, size: rendererpkg.CellSize) void {
-    // Update our cell size within our size struct
-    self.size.cell = size;
-    self.balancePaddingIfNeeded();
+fn setCellSize(self: *Surface, next: rendererpkg.Size, resize_window: bool) void {
+    self.size = next;
     self.syncBenchmarkMemoryGeometry();
 
     // Notify the terminal
     self.queueResize();
 
     // Update our terminal default size if necessary.
-    self.recomputeInitialSize(.queue) catch |err| {
+    self.recomputeInitialSize(.queue, resize_window) catch |err| {
         // We don't treat this as a fatal error because not setting
         // an initial size shouldn't stop our terminal from working.
         log.warn("unable to recompute initial window size: {}", .{err});
@@ -4305,16 +4304,24 @@ fn setCellSize(self: *Surface, size: rendererpkg.CellSize) void {
     _ = self.rt_app.performAction(
         .{ .surface = self },
         .cell_size,
-        .{ .width = size.width, .height = size.height },
+        .{ .width = next.cell.width, .height = next.cell.height },
     ) catch |err| {
         log.warn("unable to notify the window of the new cell size: {}", .{err});
     };
 }
 
-/// Change the font size.
-///
+const FontChange = enum { automatic, zoom, reset };
+
+/// At 2556 x 1348 cells the bundled console host took minutes to drain
+/// input after a zoom. Limit growth from interactive zoom, allowing a
+/// smaller pane to reach 1 pt and an already oversized grid to shrink.
+fn exceedsZoomLimit(current: rendererpkg.GridSize, next: rendererpkg.GridSize) bool {
+    const cells = @as(u64, next.columns) * next.rows;
+    return cells > 1024 * 1024 and cells > @as(u64, current.columns) * current.rows;
+}
+
 /// This can only be called from the main thread.
-pub fn setFontSize(self: *Surface, size: font.face.DesiredSize) !void {
+fn setFontSize(self: *Surface, size: font.face.DesiredSize, change: FontChange) !void {
     log.debug("set font size size={}", .{size.points});
 
     // We need to build up a new font stack for this font size.
@@ -4324,11 +4331,21 @@ pub fn setFontSize(self: *Surface, size: font.face.DesiredSize) !void {
     );
     errdefer self.app.font_grid_set.deref(font_grid_key);
 
-    // Set our cell size
-    self.setCellSize(.{
+    var next = self.size;
+    next.cell = .{
         .width = font_grid.metrics.cell_width,
         .height = font_grid.metrics.cell_height,
-    });
+    };
+    self.balancePaddingIfNeeded(&next);
+    if (change != .automatic and exceedsZoomLimit(self.size.grid(), next.grid())) {
+        self.app.font_grid_set.deref(font_grid_key);
+        return;
+    }
+
+    // Manual changes update the reset target without reapplying startup
+    // dimensions to a window the user may have resized.
+    self.setCellSize(next, change == .automatic);
+    if (change != .automatic) self.font_size_adjusted = change == .zoom;
 
     // Only record the new DPI once the fallible font update succeeds.
     // Otherwise contentScaleCallback would skip a retry after a failure.
@@ -4418,7 +4435,7 @@ const ResizeIoMode = enum {
 fn resizeWithIoMode(self: *Surface, size: rendererpkg.ScreenSize, io_mode: ResizeIoMode) !void {
     // Save our screen size
     self.size.screen = size;
-    self.balancePaddingIfNeeded();
+    self.balancePaddingIfNeeded(&self.size);
     self.syncBenchmarkMemoryGeometry();
 
     // Recalculate our grid size. Because Ghostty supports fluid resizing,
@@ -4441,12 +4458,12 @@ fn resizeWithIoMode(self: *Surface, size: rendererpkg.ScreenSize, io_mode: Resiz
 }
 
 /// Recalculate the balanced padding if needed.
-fn balancePaddingIfNeeded(self: *Surface) void {
+fn balancePaddingIfNeeded(self: *Surface, size: *rendererpkg.Size) void {
     if (self.config.window_padding_balance == .false) return;
     const content_scale = try self.rt_surface.getContentScale();
     const x_dpi = content_scale.x * font.face.default_dpi;
     const y_dpi = content_scale.y * font.face.default_dpi;
-    self.size.balancePadding(self.config.scaledPadding(x_dpi, y_dpi), self.config.window_padding_balance);
+    size.balancePadding(self.config.scaledPadding(x_dpi, y_dpi), self.config.window_padding_balance);
 }
 
 /// Called to set the preedit state for character input. Preedit is used
@@ -6169,7 +6186,7 @@ pub fn contentScaleCallback(self: *Surface, content_scale: apprt.ContentScale) !
         self.size.padding = self.config.scaledPadding(x_dpi, y_dpi);
     }
 
-    self.setFontSize(size) catch |err| {
+    self.setFontSize(size, .automatic) catch |err| {
         self.size.padding = previous_padding;
         return err;
     };
@@ -8582,10 +8599,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             // Max point size is somewhat arbitrary.
             var size = self.font_size;
             size.points = @min(size.points + clamped_delta, 255);
-            try self.setFontSize(size);
-
-            // Mark that we manually adjusted the font size
-            self.font_size_adjusted = true;
+            try self.setFontSize(size, .zoom);
         },
 
         .decrease_font_size => |delta| {
@@ -8596,10 +8610,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             var size = self.font_size;
             size.points = @max(1, size.points - clamped_delta);
-            try self.setFontSize(size);
-
-            // Mark that we manually adjusted the font size
-            self.font_size_adjusted = true;
+            try self.setFontSize(size, .zoom);
         },
 
         .reset_font_size => {
@@ -8607,10 +8618,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             var size = self.font_size;
             size.points = self.config.original_font_size;
-            try self.setFontSize(size);
-
-            // Reset font size also resets the manual adjustment state
-            self.font_size_adjusted = false;
+            try self.setFontSize(size, .reset);
         },
 
         .set_font_size => |points| {
@@ -8618,10 +8626,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             var size = self.font_size;
             size.points = std.math.clamp(points, 1.0, 255.0);
-            try self.setFontSize(size);
-
-            // Mark that we manually adjusted the font size
-            self.font_size_adjusted = true;
+            try self.setFontSize(size, .zoom);
         },
 
         .prompt_surface_title => return try self.rt_app.performAction(
@@ -11691,6 +11696,51 @@ test "Surface: rectangle selection logic" {
     );
 }
 
+test "Surface: interactive zoom limits growth without blocking recovery" {
+    const small: rendererpkg.GridSize = .{ .columns = 160, .rows = 45 };
+    const limit: rendererpkg.GridSize = .{ .columns = 1024, .rows = 1024 };
+    const large: rendererpkg.GridSize = .{ .columns = 2556, .rows = 1348 };
+    try std.testing.expect(!exceedsZoomLimit(small, limit));
+    try std.testing.expect(exceedsZoomLimit(limit, .{ .columns = 1025, .rows = 1024 }));
+    try std.testing.expect(exceedsZoomLimit(small, large));
+    try std.testing.expect(!exceedsZoomLimit(large, large));
+    try std.testing.expect(!exceedsZoomLimit(large, .{ .columns = 2556, .rows = 1200 }));
+}
+
+test "Surface: rejected zoom leaves the installed font and grid intact" {
+    const alloc = std.testing.allocator;
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    var font_config = try font.SharedGridSet.DerivedConfig.init(alloc, &config);
+    defer font_config.deinit();
+    var app: App = undefined;
+    app.font_grid_set = try font.SharedGridSet.init(alloc);
+    defer app.font_grid_set.deinit();
+
+    var surface: Surface = undefined;
+    surface.app = &app;
+    surface.config.font = font_config;
+    surface.config.window_padding_balance = .false;
+    surface.font_size = .{ .points = 12, .xdpi = 96, .ydpi = 96 };
+    surface.size = .{
+        .screen = .{ .width = 3840, .height = 2088 },
+        .cell = .{ .width = 10, .height = 21 },
+        .padding = .{},
+    };
+    const original = surface.size;
+    // No renderer or IO thread is installed. The rejected candidate must
+    // release its font reference before trying to notify either thread.
+    for ([_]FontChange{ .zoom, .reset }) |change| {
+        const adjusted = change == .reset;
+        surface.font_size_adjusted = adjusted;
+        try surface.setFontSize(.{ .points = 1, .xdpi = 96, .ydpi = 96 }, change);
+        try std.testing.expectEqual(original, surface.size);
+        try std.testing.expectEqual(@as(f32, 12), surface.font_size.points);
+        try std.testing.expectEqual(adjusted, surface.font_size_adjusted);
+        try std.testing.expectEqual(@as(usize, 0), app.font_grid_set.map.count());
+    }
+}
+
 test "Surface: font size preserves DPI after failed grid allocation" {
     const alloc = std.testing.allocator;
     var config = try configpkg.Config.default(alloc);
@@ -11711,9 +11761,9 @@ test "Surface: font size preserves DPI after failed grid allocation" {
 
     // Keeping the installed DPI lets contentScaleCallback try again rather
     // than returning early as though the new grid had already been installed.
-    try std.testing.expectError(error.OutOfMemory, surface.setFontSize(next));
+    try std.testing.expectError(error.OutOfMemory, surface.setFontSize(next, .automatic));
     try std.testing.expectEqual(original, surface.font_size);
-    try std.testing.expectError(error.OutOfMemory, surface.setFontSize(next));
+    try std.testing.expectError(error.OutOfMemory, surface.setFontSize(next, .automatic));
     try std.testing.expectEqual(original, surface.font_size);
     try std.testing.expectEqual(@as(usize, 0), app.font_grid_set.map.count());
 }

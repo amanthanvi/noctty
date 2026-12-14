@@ -705,7 +705,7 @@ fn setInitialSize(host: *Host, pane: *Surface, size: apprt.action.InitialSize) !
         .height = @intCast(size.height),
     };
     const hwnd = host.hwnd orelse return;
-    if (host.hold_initial_size) return;
+    if (!size.resize_window or host.hold_initial_size) return;
     if (host.top_level.isFullscreen() or sys.IsZoomed(hwnd) != 0 or paneCount(host) != 1) return;
     const client_size = scaleInitialClientSize(pane.metrics.default_client_size.?, pane.content_scale);
     try resizeClientArea(host, client_size.width, client_size.height);
@@ -4448,6 +4448,7 @@ test "win32 an initial size resizes a window of one pane that is neither zoomed 
             const Case = struct { size: apprt.action.InitialSize, zoomed: bool = false, fullscreen: bool = false, panes: usize = 1 };
             for ([_]Case{
                 .{ .size = .{ .width = 500, .height = 300 } },
+                .{ .size = .{ .width = 510, .height = 310, .resize_window = false } },
                 .{ .size = .{ .width = 520, .height = 320 }, .zoomed = true },
                 .{ .size = .{ .width = 540, .height = 340 }, .fullscreen = true },
                 .{ .size = .{ .width = 560, .height = 360 }, .panes = 2 },
@@ -4458,7 +4459,7 @@ test "win32 an initial size resizes a window of one pane that is neither zoomed 
                 const before = try ForwardedKeysTest.clientSize(hwnd);
                 try std.testing.expect(try perform(host, pane, .initial_size, case.size));
                 try std.testing.expectEqual(@as(?apprt.SurfaceSize, .{ .width = case.size.width, .height = case.size.height }), pane.metrics.default_client_size);
-                const resizes = !case.zoomed and !case.fullscreen and case.panes == 1;
+                const resizes = case.size.resize_window and !case.zoomed and !case.fullscreen and case.panes == 1;
                 const expected = if (resizes) scaleInitialClientSize(pane.metrics.default_client_size.?, pane.content_scale) else before;
                 try std.testing.expectEqual(expected, try ForwardedKeysTest.clientSize(hwnd));
                 if (case.zoomed) _ = sys.ShowWindow(hwnd, c.SW_RESTORE);
