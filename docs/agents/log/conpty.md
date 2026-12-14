@@ -11,6 +11,7 @@ Corrected in other files:
 - 2026-09-15 "Triaging a scrambled TUI report" (#243), trap (2), "every portable release ZIP already ships one for its own version": Setup no longer installs `ghostty-vt.dll`, and from 1.3.137 the portable ZIP's `ghostty-vt.dll` is a placeholder that exports nothing and fails to load, not the library; build the library with `zig build -Demit-lib-vt=true`. From v1.4.100 (`8294af519`, on the 1B branch) the ZIP carries no `ghostty-vt.dll` at all. See the 2026-11-08 GHOSTTY-VT-RETIRE and GHOSTTY-VT-STUB entries in build-release-ci.md.
 
 See also:
+- Manual zoom, the ConPTY input delay at extreme grid sizes and the reset target: the 2026-12-13 #674 entry in window-frame.md.
 - The global `Io`'s `Io.Threaded` workers (`global.io_pool`: decision 19's limits, std's 16 MiB stack, which 0.17.1's `std.Thread.spawn` commits whole, as the older compiler committed a surface thread's 1 MiB): trap (4) of the 2026-11-26 STATE-MUTEX-017-01 entry in renderer.md.
 - A test that stages a stand-in `conpty.dll` or `OpenConsole.exe` builds it in a temp dir of its own and calls `loadBundledFrom`, never beside the test executable, which every `-Dtest-shards` process runs from: item (4) of the 2026-11-11 TEST-SHARDS-01 entry in test-harnesses.md.
 - 2026-09-15 "Triaging a scrambled TUI report": its "2026-09-14 PowerShell entry below" is the 2026-09-14 "OSC 133 D in `integration.ps1`" entry in shell-integration.md.
