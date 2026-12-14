@@ -33,6 +33,54 @@ from `VERSION` or `build.zig.zon` for the numeric fields and retains the
 `-dev` suffix and build metadata in its version strings. Packaging requires
 the staged executable's version string and numeric fields to match `-Version`.
 
+## Use Mesa when the system OpenGL driver hangs
+
+If a vendor driver hangs or shows a black window, you can try Mesa's
+OpenGL implementation. This also covers panes that start on D3D11 and
+later need OpenGL to display an image.
+
+1. Close all noctty processes. Create a `mesa` folder next to `noctty.exe`
+   in a directory you trust. Only trusted users should be able to change
+   its contents. These libraries run with the same privileges as noctty.
+2. Install a trusted Windows Mesa build matching the architecture of
+   `noctty.exe` in that folder. For example, a Mesa D3D12 build can include
+   `mesa\opengl32.dll`, `mesa\libgallium_wgl.dll` and `mesa\dxil.dll`.
+   Keep its required companion DLLs together. Noctty does not bundle,
+   download or update Mesa.
+3. Add this line to `config.ghostty` and start noctty again.
+
+   ```ini
+   windows-opengl-driver = mesa
+   ```
+
+The setting takes effect at process startup. Reloading the config or
+opening a tab in an existing process won't switch drivers. If the Mesa
+DLL is missing or unusable, [the usual D3D11 fallback](#starting-without-opengl)
+applies. Noctty won't retry the system OpenGL driver in that process.
+If another OpenGL DLL is already loaded, Noctty declines to start Mesa
+to avoid mixing drivers (Win32 error 183). Close graphics overlays and
+restart noctty to try again.
+
+Mesa must provide OpenGL 4.3 or newer. The version depends on the GPU
+and driver. For example, Mesa 26.3.1 on one Intel Iris Xe system reported
+OpenGL 4.1 with D3D12. If your Mesa build includes the llvmpipe software
+renderer, close all noctty processes and try launching from Command Prompt
+with the following commands in the installation directory.
+
+```bat
+set "GALLIUM_DRIVER=llvmpipe"
+noctty.exe
+```
+
+This uses the CPU and can be slower. The variable applies to that Command
+Prompt and its child processes. Close the prompt and restart noctty from
+your usual shortcut to return to Mesa's default driver.
+
+To undo the change, remove the line or set `windows-opengl-driver = system`
+and restart noctty. The default and safe mode use Windows' System32
+OpenGL library. Noctty never looks in the shell's working directory or
+on `PATH` for the selected OpenGL library.
+
 ## D3D11 renderer beta
 
 OpenGL remains the default, and noctty switches to this renderer on its own

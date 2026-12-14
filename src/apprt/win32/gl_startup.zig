@@ -299,7 +299,7 @@ fn formatStartupFailureMessage(buf: []u8, err: anyerror) []const u8 {
             err,
             failure,
             windows_ext.detectProcessArchitecture(),
-            .{ .d3d11 = build_config.d3d11 },
+            .{ .d3d11 = build_config.d3d11, .mesa = @import("wgl.zig").usingMesa() },
         ) catch
             "noctty could not initialize the Windows OpenGL renderer.";
     }
@@ -316,6 +316,7 @@ const RendererChoice = struct {
     /// This build includes the beta Direct3D 11 renderer (`build_config.d3d11`),
     /// which every surface tries when OpenGL cannot start.
     d3d11: bool,
+    mesa: bool = false,
 };
 
 /// The paragraph on renderers: the only one there is, or the Direct3D 11
@@ -438,6 +439,10 @@ fn formatOpenGLStartupFailureMessage(
     arch: ?windows_ext.ProcessArchitecture,
     renderer_choice: RendererChoice,
 ) ![]const u8 {
+    const mesa_advice = if (failure.step == .load_opengl32 and failure.win32_error == 183)
+        "Another OpenGL DLL is already loaded. Restart noctty without graphics overlays before using Mesa."
+    else
+        "Check mesa\\opengl32.dll and its companion DLLs beside noctty.exe. Use a trusted Mesa build matching noctty's architecture, or set windows-opengl-driver = system and restart.";
     const zig_error_name = failure.zig_error_name orelse @errorName(err);
     const remediation: Remediation = .forNativeMachine(nativeMachineOrBuild(arch));
 
@@ -479,7 +484,7 @@ fn formatOpenGLStartupFailureMessage(
             if (detected.renderer.len > 0) detected.renderer.value() else "not reported",
             if (detected.vendor.len > 0) detected.vendor.value() else "not reported",
             formatRendererParagraph(&renderer_buf, renderer_choice, true, failure.d3d11_error_name),
-            detectedRemediationAdvice(remediation),
+            if (renderer_choice.mesa) mesa_advice else detectedRemediationAdvice(remediation),
         });
     }
 
@@ -504,8 +509,8 @@ fn formatOpenGLStartupFailureMessage(
             win32ErrorSuffix(win32_error),
             architecture_text,
             formatRendererParagraph(&renderer_buf, renderer_choice, false, failure.d3d11_error_name),
-            openglStartupFailureHint(failure, remediation),
-            stepRemediationAdvice(remediation),
+            if (renderer_choice.mesa) "The selected Mesa driver could not provide OpenGL 4.3." else openglStartupFailureHint(failure, remediation),
+            if (renderer_choice.mesa) mesa_advice else stepRemediationAdvice(remediation),
         });
     }
 
@@ -527,8 +532,8 @@ fn formatOpenGLStartupFailureMessage(
         zig_error_name,
         architecture_text,
         formatRendererParagraph(&renderer_buf, renderer_choice, false, failure.d3d11_error_name),
-        openglStartupFailureHint(failure, remediation),
-        stepRemediationAdvice(remediation),
+        if (renderer_choice.mesa) "The selected Mesa driver could not provide OpenGL 4.3." else openglStartupFailureHint(failure, remediation),
+        if (renderer_choice.mesa) mesa_advice else stepRemediationAdvice(remediation),
     });
 }
 
@@ -828,6 +833,17 @@ test "win32-opengl-startup-x64-message-keeps-the-gpu-vendor-advice" {
 
     try std.testing.expect(std.mem.indexOf(u8, win32_message, "OEM AMD graphics driver, then the NVIDIA driver") != null);
     try std.testing.expect(std.mem.indexOf(u8, win32_message, "Compatibility Pack") == null);
+}
+
+test "Mesa startup error points to the selected DLL and preserves the load error" {
+    var buf: [4096]u8 = undefined;
+    const message = try formatOpenGLStartupFailureMessage(&buf, error.Unexpected, .{
+        .step = .load_opengl32,
+        .win32_error = c.ERROR_MOD_NOT_FOUND,
+    }, test_x64, .{ .d3d11 = true, .mesa = true });
+    try std.testing.expect(std.mem.indexOf(u8, message, "mesa\\opengl32.dll") != null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "Win32 error: 126") != null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "NVIDIA") == null);
 }
 
 test "win32-opengl-startup-message-says-direct3d11-failed-too-in-builds-that-have-it" {

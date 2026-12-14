@@ -110,6 +110,7 @@
         "src/font/**",
         "src/apprt/win32/pixel_format.zig",
         "src/apprt/win32/wgl.zig",
+        "src/config/Config.zig",
         "src/apprt/win32/gl_startup.zig",
         "src/apprt/win32_compositor*.zig",
         "src/apprt/win32.zig",

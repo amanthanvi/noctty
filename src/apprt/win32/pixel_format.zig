@@ -12,6 +12,7 @@ const windows = std.os.windows;
 const c = @import("consts.zig");
 const gl_startup = @import("gl_startup.zig");
 const sys = @import("sys.zig");
+const wgl = @import("wgl.zig");
 const thread_role = @import("../../sync/thread_role.zig");
 const win32_types = @import("../win32_types.zig");
 
@@ -32,16 +33,16 @@ const PIXELFORMATDESCRIPTOR = sys.PIXELFORMATDESCRIPTOR;
 const RECT = sys.RECT;
 const WNDCLASSEXW = sys.WNDCLASSEXW;
 
-const ChoosePixelFormat = sys.ChoosePixelFormat;
+const ChoosePixelFormat = wgl.choosePixelFormat;
 const CreateWindowExW = sys.CreateWindowExW;
 const DefWindowProcW = sys.DefWindowProcW;
-const DescribePixelFormat = sys.DescribePixelFormat;
+const DescribePixelFormat = wgl.describePixelFormat;
 const DestroyWindow = sys.DestroyWindow;
 const GetDC = sys.GetDC;
 const GetWindowRect = sys.GetWindowRect;
 const RegisterClassExW = sys.RegisterClassExW;
 const ReleaseDC = sys.ReleaseDC;
-const SetPixelFormat = sys.SetPixelFormat;
+const SetPixelFormat = wgl.setPixelFormat;
 const UnregisterClassW = sys.UnregisterClassW;
 const wglCreateContext = sys.wglCreateContext;
 const wglDeleteContext = sys.wglDeleteContext;
