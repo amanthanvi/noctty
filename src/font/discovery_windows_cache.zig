@@ -12,6 +12,7 @@ const isDriveAbsolutePath = @import("../os/path.zig").isDriveAbsolutePath;
 const sys = @import("../apprt/win32/sys.zig");
 const win = @import("../apprt/win32_types.zig");
 const windows_ext = @import("../os/windows_ext.zig");
+const local_path = @import("../os/local_path.zig");
 const Record = @import("discovery_windows.zig").Windows.Record;
 const Hash = std.crypto.hash.Blake3;
 const Key = [Hash.digest_length]u8;
@@ -52,7 +53,7 @@ fn openCacheDir(root: []const u8) !std.Io.Dir {
     // Even a local drive can redirect an ancestor to a share. Create only
     // the cache leaf under an existing root, with the same guard as an open.
     var handle: std.os.windows.HANDLE = undefined;
-    const status = sys.ntCreateDontReparse(
+    const status = local_path.ntCreateDontReparse(
         root,
         win.FILE_READ_ATTRIBUTES | win.SYNCHRONIZE,
         .OPEN_IF,
@@ -350,7 +351,7 @@ test "font cache opens and creates locally but refuses linked ancestors" {
     defer alloc.free(link);
     const target = try std.fmt.allocPrint(alloc, "\\??\\{s}\\real", .{base});
     defer alloc.free(target);
-    try @import("../os/local_path.zig").test_links.junction(alloc, link, target);
+    try local_path.test_links.junction(alloc, link, target);
     defer tmp.dir.deleteDir(io, "link") catch {};
     for ([_][]const u8{ "noctty", "missing" }) |leaf| {
         const redirected = try std.fs.path.join(alloc, &.{ base, "link", leaf });

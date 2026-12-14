@@ -2447,7 +2447,7 @@ pub fn ntOpenDontReparse(
     options: windows.ULONG,
     handle: *windows.HANDLE,
 ) ?windows.NTSTATUS {
-    return win32_sys.ntCreateDontReparse(path, access, .OPEN, options, handle);
+    return internal_os.local_path.ntCreateDontReparse(path, access, .OPEN, options, handle);
 }
 
 /// Attributes of the final object, with no ancestor or final link followed.

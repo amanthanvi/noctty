@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const windows = std.os.windows;
-const windows_ext = @import("../../os/windows_ext.zig");
 const win32_types = @import("../win32_types.zig");
 const prefixed_path = @import("../win32_prefixed_path.zig");
 const c = @import("consts.zig");
@@ -1401,54 +1400,6 @@ pub extern "ntdll" fn NtCreateFile(
     EaBuffer: ?*const anyopaque,
     EaLength: u32,
 ) callconv(.winapi) windows.NTSTATUS;
-
-/// Open or create on a screened local drive without traversing any
-/// reparse point. Null means the path could not be named safely.
-pub fn ntCreateDontReparse(
-    path: []const u8,
-    access: u32,
-    disposition: windows.FILE.CREATE_DISPOSITION,
-    options: windows.ULONG,
-    handle: *HANDLE,
-) ?windows.NTSTATUS {
-    // Zig's `sliceToPrefixedFileW` (0.17's, in `std.Io.Threaded`) writes past
-    // its fixed buffer for a longer path; a WTF-8 byte is at most
-    // one unit, so this always fits.
-    if (path.len > windows.PATH_MAX_WIDE) return null;
-    var wide = std.Io.Threaded.sliceToPrefixedFileW(null, path, .{}) catch return null;
-    // Older Windows also treats the DOS drive-letter mapping as a reparse.
-    // Resolve just that mapping without opening a filesystem target, and accept
-    // only a direct local volume device. The rest keeps the kernel guard.
-    if (!windows_ext.directVolumePath(&wide)) return null;
-    const span = wide.span();
-    var name: windows.UNICODE_STRING = .{
-        .Length = @intCast(span.len * 2),
-        .MaximumLength = @intCast(span.len * 2),
-        .Buffer = @constCast(span.ptr),
-    };
-    var attrs: win32_types.OBJECT_ATTRIBUTES = .{
-        .Length = @sizeOf(win32_types.OBJECT_ATTRIBUTES),
-        .RootDirectory = null,
-        .ObjectName = &name,
-        .Attributes = 0x1000, // OBJ_DONT_REPARSE
-        .SecurityDescriptor = null,
-        .SecurityQualityOfService = null,
-    };
-    var io: windows.IO_STATUS_BLOCK = undefined;
-    return NtCreateFile(
-        handle,
-        access,
-        &attrs,
-        &io,
-        null,
-        win32_types.FILE_ATTRIBUTE_NORMAL,
-        win32_types.FILE_SHARE_READ | win32_types.FILE_SHARE_WRITE | win32_types.FILE_SHARE_DELETE,
-        @backingInt(disposition),
-        options,
-        null,
-        0,
-    );
-}
 
 pub const OpenError = error{
     IsDir,
