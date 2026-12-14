@@ -1975,7 +1975,7 @@ const Kitty = struct {
         /// these change, `roots` is built again and every run is looked
         /// up again. Together the pixel and grid sizes give the cell
         /// size.
-        generation: u64 = 0,
+        generation: ?u64 = 0,
         width_px: u32 = 0,
         height_px: u32 = 0,
         rows: size.CellCountInt = 0,
@@ -2167,6 +2167,13 @@ const Kitty = struct {
         t: *const Terminal,
         roots_stale: bool,
     ) Allocator.Error!void {
+        // Both root rebuilding and placement can leave partial lists on
+        // allocation failure. Retry from storage even if the last frame
+        // of a quiet animation has no more ticks.
+        errdefer {
+            state.kitty.generation = null;
+            state.kitty.stale = true;
+        }
         const storage = &t.screens.active.kitty_images;
         if (roots_stale) {
             state.kitty.generation = storage.generation;
@@ -5868,6 +5875,24 @@ test "placements_generation: stable on a quiet update" {
 
     try state.update(alloc, &t);
     try testing.expectEqual(generation, state.imagePlacementsGeneration());
+}
+
+test "placements_generation: retry a failed fixed placement without another tick" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try Terminal.init(testing.io, alloc, .{ .rows = 5, .cols = 10 });
+    defer t.deinit(alloc);
+    t.width_px = 100;
+    t.height_px = 50;
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+    try testFixedImage(&t, 1);
+    try testFixedPlacement(&t, 1, 0, 1, 1, 1);
+    try testing.expectError(error.OutOfMemory, Kitty.update(&state, testing.failing_allocator, &t, false, false));
+    try state.update(alloc, &t);
+    try testing.expectEqual(1, (try testOnlyPlacement(&state)).image_id);
 }
 
 test "placements_generation: stable across a dirty row with only fixed placements" {

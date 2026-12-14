@@ -1769,6 +1769,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 kitty_due_ms: ?u64,
             };
 
+            var kitty_error: ?Allocator.Error = null;
             // Update all our data as tightly as possible within the mutex.
             var critical: Critical = critical: {
                 // const start = try std.time.Instant.now();
@@ -1890,7 +1891,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         self.alloc,
                         state.terminal,
                         &self.terminal_state,
-                    );
+                    ) catch |err| {
+                        kitty_error = err;
+                    };
                     self.images_rebuilt = true;
                 }
 
@@ -1924,7 +1927,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Acknowledge the generation only after its placements
                 // have been captured for this frame.
-                state.drawn_undirtied = .init(state.terminal);
+                if (kitty_error == null) state.drawn_undirtied = .init(state.terminal);
                 break :critical .{
                     .links = links,
                     .mouse = state.mouse,
@@ -1941,6 +1944,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // within it. This must be done before anything reads the
             // render state (e.g. rebuildCells).
             self.terminal_state.endUpdate();
+            if (kitty_error) |err| {
+                // The grid snapshot consumed dirty rows before the image
+                // copy failed. Rebuild them on the pacer's retry.
+                self.markDirty();
+                return err;
+            }
 
             // Outside the critical area we can update our links to contain
             // our regex results.

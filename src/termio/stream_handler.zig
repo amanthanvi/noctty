@@ -3678,7 +3678,7 @@ fn expectKittyImageDrawn(h: *TestStream, id: u32) !void {
     try render_state.update(alloc, &h.term);
     var images: KittyTestImages.State = .empty;
     defer images.deinit(alloc);
-    images.kittyUpdate(alloc, &h.term, &render_state);
+    try images.kittyUpdate(alloc, &h.term, &render_state);
     for (images.kitty_placements.items) |p| switch (p.image_id) {
         .kitty => |drawn| if (drawn == id) return,
         else => {},
@@ -3720,7 +3720,7 @@ test "KITTYANIM: PNG banner plays and repaints without output, then exhausts its
     var images: KittyTestImages.State = .empty;
     defer images.deinit(alloc);
     try render_state.update(alloc, &h.term);
-    images.kittyUpdate(alloc, &h.term, &render_state);
+    try images.kittyUpdate(alloc, &h.term, &render_state);
     const first = images.images.get(.{ .kitty = 1 }) orelse return error.KittyImageNotDrawn;
     try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, first.image.pending.dataSlice());
 
@@ -3746,7 +3746,7 @@ test "KITTYANIM: PNG banner plays and repaints without output, then exhausts its
     try testing.expect(repaint.update);
     try render_state.update(alloc, &h.term);
     try testing.expect(images.kittyRequiresUpdate(&h.term, &render_state));
-    images.kittyUpdate(alloc, &h.term, &render_state);
+    try images.kittyUpdate(alloc, &h.term, &render_state);
     const next = images.images.get(.{ .kitty = 1 }) orelse return error.KittyImageNotDrawn;
     try testing.expect(next.generation > first.generation);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, next.image.pending.dataSlice());
