@@ -109,6 +109,10 @@ other channels after a release.
 
 ### Direct download
 
+If a link below is unavailable during a release, the
+[latest published release](https://github.com/amanthanvi/noctty/releases/latest)
+has installers and portable ZIPs for both x64 and ARM64.
+
 The installer adds a Start menu entry, an "Open noctty here" item to
 Explorer's right-click menu, and an uninstaller. The portable ZIP runs from
 any folder without installing.
