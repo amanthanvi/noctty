@@ -106,32 +106,30 @@ fn Loader(comptime Backend: type) type {
                 null,
                 system32,
             )) orelse return self.loadFailed(self.backend.getLastError());
-            var api: Api = undefined;
-            inline for (@typeInfo(Api).@"struct".field_names) |field_name| {
-                const ptr = self.backend.getProcAddress(module, field_name) orelse {
-                    const err = self.backend.getLastError();
-                    self.backend.freeLibrary(module);
-                    return self.loadFailed(err);
-                };
-                @field(api, field_name) = @ptrCast(@alignCast(ptr));
-            }
+            const api = self.resolveTable(module, Api, "") orelse return self.missingExport(module);
             if (self.use_mesa) {
-                var mesa: PixelApi = undefined;
-                inline for (@typeInfo(PixelApi).@"struct".field_names) |name| {
-                    const ptr = self.backend.getProcAddress(module, "wgl" ++ name) orelse {
-                        const err = self.backend.getLastError();
-                        self.backend.freeLibrary(module);
-                        return self.loadFailed(err);
-                    };
-                    @field(mesa, name) = @ptrCast(@alignCast(ptr));
-                }
-                self.pixel_api = mesa;
+                self.pixel_api = self.resolveTable(module, PixelApi, "wgl") orelse return self.missingExport(module);
             }
             self.module = module;
             self.api = api;
             self.load_error.store(0, .monotonic);
             self.initialized.store(true, .release);
             return &self.api.?;
+        }
+
+        fn resolveTable(self: *Self, module: types.HMODULE, comptime T: type, comptime prefix: []const u8) ?T {
+            var table: T = undefined;
+            inline for (@typeInfo(T).@"struct".field_names) |name| {
+                const ptr = self.backend.getProcAddress(module, prefix ++ name) orelse return null;
+                @field(table, name) = @ptrCast(@alignCast(ptr));
+            }
+            return table;
+        }
+
+        fn missingExport(self: *Self, module: types.HMODULE) ?*const Api {
+            const err = self.backend.getLastError();
+            self.backend.freeLibrary(module);
+            return self.loadFailed(err);
         }
 
         /// Record `err` for `lastLoadError` and leave it as the thread's last
