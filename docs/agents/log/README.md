@@ -131,8 +131,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `readFile`, and tmux control mode in `tmux/`: `control.Parser`,
   `Layout.max_depth`, the `Viewer`), `os/file.zig` `allocTmpDir` and
   `os/TempDir.zig`, Kitty animation (`animationTick`, `discarding_frame`,
-  `convertImageToRgba`, `completeAnimationFrame`, `FrameContext.image_transmission`
-  and `ScreenPlan.init` in `snapshot/kitty.zig`), termio's default-off gate
+  `prepareAnimationChange`, `completeAnimationFrame`,
+  `FrameContext.image_transmission`, `ScreenPlan.init` and `decodeLoading`
+  in `snapshot/kitty.zig`), termio's default-off gate
   (mode 2033 and `CSI ? 998 n`:
   `report_visibility_available`, with the occlusion seam
   `Termio.occlusionReport` and `visibilityReportBytes`), OSC 7 and OSC 9;9

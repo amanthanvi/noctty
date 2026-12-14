@@ -3763,6 +3763,51 @@ fn kittyTestLoop(h: *TestStream) !void {
     try expectNoTermioMessage(h);
 }
 
+test "KITTYANIM: a failed snapshot after a tick retries at the pane cadence without output" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    const anim = h.term.screens.active.kitty_images.imageById(1).?.animation.?;
+    var sim: @import("../renderer/pacer_sim.zig") = .{ .kitty_terminal = &h.term, .saver = true };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 0);
+    try testing.expectEqual(1, sim.presents().len);
+    try testing.expect(!sim.pending(.followup));
+    sim.fail_update = true;
+    sim.advanceTo(sim.runsAtNs(.animation) orelse return error.MissingAnimation);
+    try sim.run(&pacer, 0);
+    try testing.expectEqual(1, anim.current_index);
+    try testing.expect(pacer.update_owed);
+    try testing.expect(!sim.reserved);
+    try testing.expect(!sim.pending(.animation));
+    // A persistent failure retries once per saver interval, with no
+    // new output, paint completion, shader or blink to drive it.
+    for (0..3) |i| {
+        const due = sim.dueNs(.followup) orelse return error.MissingRetry;
+        try testing.expectEqual(sim.now_ns / std.time.ns_per_ms + 34, due / std.time.ns_per_ms);
+        sim.advanceTo(sim.runsAtNs(.followup).?);
+        try sim.run(&pacer, 0);
+        try testing.expectEqual(i + 1, sim.followup_updates);
+        try testing.expectEqual(1, sim.presents().len);
+    }
+    sim.fail_update = false;
+    sim.advanceTo(sim.runsAtNs(.followup) orelse return error.MissingRetry);
+    try sim.run(&pacer, 0);
+    try testing.expect(!pacer.update_owed);
+    try testing.expect(!sim.pending(.followup));
+    try testing.expectEqual(2, sim.presents().len);
+    try testing.expectEqual(renderer.Pacer.Trigger{ .due = .followup }, sim.presents()[1].trigger);
+    const current = anim.current_index;
+    sim.advanceTo(sim.runsAtNs(.animation) orelse return error.MissingAnimation);
+    try sim.run(&pacer, 0);
+    try testing.expect(anim.current_index != current);
+    try testing.expectEqual(3, sim.presents().len);
+}
+
 test "KITTYANIM: changing a gap can shorten a deadline without drawing at a stale one" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -3954,6 +3999,84 @@ test "KITTYANIM: rejected frame consumes its tail without starting a stray image
     try expectNoTermioMessage(&h);
     try std.testing.expectEqual(@as(usize, 0), storage.images.count());
     try expectKittyStaticLoad(&h);
+}
+
+test "KITTYANIM: an impossible append preserves the animation and every other image" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    storage.total_limit = 20;
+    const append = "\x1b_Ga=f,i=1,f=24,s=1,v=1;AP8A\x1b\\";
+    h.stream.nextSlice("\x1b_Ga=t,f=32,s=2,v=1,i=1,q=2;//////////8=\x1b\\" ++ append ++
+        "\x1b_Ga=T,f=32,s=1,v=1,i=2,q=2;/wAA/w==\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=2;OK\x1b\\");
+    try testing.expectEqual(20, storage.total_bytes);
+    const generation = storage.generation;
+    const pins = h.term.screens.active.pages.countTrackedPins();
+    h.stream.nextSlice(append);
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=3;ENOSPC: animation frame storage full\x1b\\");
+    try testing.expect(storage.imageById(2) != null);
+    try testing.expectEqual(pins, h.term.screens.active.pages.countTrackedPins());
+    try testing.expectEqual(1, storage.placements.count());
+    try testing.expectEqual(generation, storage.generation);
+    try testing.expectEqual(20, storage.total_bytes);
+    try testing.expectEqual(2, storage.imageById(1).?.animation.?.frameCount());
+}
+
+test "KITTYANIM: rejected RGB append leaves the root untouched" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    storage.total_limit = 23;
+    try kittyTestImage(&h, 1);
+    const generation = storage.generation;
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=1,v=1;AP8A\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=2;ENOSPC: animation frame storage full\x1b\\");
+    try expectKittyTestImageKept(&h, 1);
+    try testing.expectEqual(generation, storage.generation);
+    try testing.expectEqual(9, storage.total_bytes);
+}
+
+test "KITTYANIM: RGB growth evicts only what the final append, edit or composition needs" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    for ([_]struct { cmd: []const u8, reply: []const u8, size: usize }{
+        .{ .cmd = "a=f,i=1,f=24,s=1,v=1,c=1;AP8A", .reply = "i=1,r=2;OK", .size = 24 },
+        .{ .cmd = "a=f,i=1,f=24,s=1,v=1,r=1;AP8A", .reply = "i=1,r=1;OK", .size = 12 },
+        .{ .cmd = "a=c,i=1,r=1,c=1,x=2,w=1,h=1", .reply = "i=1;OK", .size = 12 },
+    }) |case| {
+        var h: TestStream = undefined;
+        try initKittyTestStream(&h, alloc);
+        defer h.deinit(alloc);
+        const storage = &h.term.screens.active.kitty_images;
+        storage.total_limit = case.size + 3;
+        // Fill the quota exactly. Evicting image 2 alone makes room.
+        try kittyTestImage(&h, 1);
+        if (case.size == 24) {
+            h.stream.nextSlice("\x1b_Ga=t,f=24,s=5,v=1,i=2,q=2;////////////////////\x1b\\");
+        } else {
+            h.stream.nextSlice("\x1b_Ga=t,f=24,s=1,v=1,i=2,q=2;////\x1b\\");
+        }
+        h.stream.nextSlice("\x1b_Ga=t,f=24,s=1,v=1,i=3,q=2;////\x1b\\");
+        try testing.expectEqual(storage.total_limit, storage.total_bytes);
+        h.stream.nextSlice("\x1b_G");
+        h.stream.nextSlice(case.cmd);
+        h.stream.nextSlice("\x1b\\");
+        var buf: [48]u8 = undefined;
+        try expectIssue149Write(&h.termio_mailbox, try std.fmt.bufPrint(&buf, "\x1b_G{s}\x1b\\", .{case.reply}));
+        try testing.expect(storage.imageById(2) == null);
+        try testing.expect(storage.imageById(3) != null);
+        try testing.expectEqual(case.size, storage.imageById(1).?.storageSize());
+        try testing.expectEqual(storage.total_limit, storage.total_bytes);
+        h.stream.nextSlice("\x1b_Ga=d,d=I,i=1\x1b\\");
+        try testing.expectEqual(3, storage.total_bytes);
+    }
 }
 
 test "KITTYANIM: RGBA expansion and each full canvas respect image-storage-limit" {

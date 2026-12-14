@@ -1770,12 +1770,13 @@ fn decodeLoading(
     };
     errdefer loading.deinit(alloc);
 
-    // A frame load completes only against the image it started on, which
-    // is identified by its transmission. Stamps are process-local, so use
-    // the restored image's fresh one.
+    // Stamps are process-local. Rebind only to the resolved ID saved
+    // with the first chunk. If restore dropped it, keep consuming the
+    // load with an invalid stamp so its final chunk reports ENOENT.
+    // Looking up I= again could silently select an older survivor.
     if (frame) |f| loading.frame = .{
         .cmd = f,
-        .image_transmission = if (storage.imagePtrByIdOrNumber(id, number)) |img|
+        .image_transmission = if (storage.images.getPtr(response.id)) |img|
             img.transmission
         else
             0,
@@ -2931,6 +2932,61 @@ test "history placements restore onto compressed history pages" {
     defer restored.deinit(testing.allocator);
     try expectStorageEqual(&t, &restored, .primary);
     try testing.expectEqual(4, restored.screens.active.kitty_images.placements.count());
+}
+
+test "KITTYANIM: a restored frame chunk stays bound to its resolved image ID" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var t = try testTerminal(4, 2);
+    defer t.deinit(alloc);
+    const original = testPixels(4, .{ 255, 0, 0, 255 });
+    const images = &t.screens.active.kitty_images;
+    try testCommand(&t, "a=t,f=32,s=1,v=1,I=7,q=2", &original);
+    const older = images.imageByNumber(7).?.id;
+    try testCommand(&t, "a=t,f=32,s=2,v=1,I=7,q=2", &testPixels(8, .{ 255, 0, 0, 255 }));
+    const target = images.imageByNumber(7).?.id;
+    try testing.expect(older != target);
+    try testCommand(&t, "a=f,f=32,s=1,v=1,I=7,r=1,m=1", &.{ 0, 0, 255 });
+    try testing.expectEqual(target, images.loading.?.response.id);
+    const bytes = try testEncode(&t);
+    defer alloc.free(bytes);
+
+    // At four bytes only the older, smaller image fits. At twelve
+    // both survive. Also test another image taking over I= after
+    // restore but before the continuation reaches the decoder.
+    for ([_]usize{ 4, 12, 16 }) |limit| {
+        var restored = try testDecode(bytes, .{
+            .max_continuation_bytes = 0,
+            .kitty_image_storage_limit = limit,
+        });
+        defer restored.deinit(alloc);
+        const storage = &restored.screens.active.kitty_images;
+        try testing.expectEqual(limit >= 12, storage.imageById(target) != null);
+        if (limit == 16) {
+            _ = try storage.addPendingImage(testing.io, alloc, restored.screens.active, .{
+                .id = storage.nextImageId(.explicit),
+                .number = 7,
+                .width = 1,
+                .height = 1,
+                .format = .rgba,
+                .data = .{ .pending = 4 },
+            });
+            try testing.expect(storage.imageByNumber(7).?.id != target);
+        }
+        var final = try graphics_command.Parser.parseString(alloc, "m=0;/w==");
+        defer final.deinit(alloc);
+        const reply = restored.kittyGraphics(testing.io, alloc, &final) orelse return error.MissingReply;
+        try testing.expect(storage.loading == null);
+        try testing.expectEqual(target, reply.id);
+        try testing.expectEqual(7, reply.image_number);
+        if (limit == 4) {
+            try testing.expectEqualStrings("ENOENT: image not found", reply.message);
+        } else {
+            try testing.expect(reply.ok());
+            try testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, storage.imageById(target).?.data.bytes().?[0..4]);
+        }
+        try testing.expectEqualSlices(u8, &original, storage.imageById(older).?.data.bytes().?);
+    }
 }
 
 test "a restored in-progress load continues the chunked transmission" {

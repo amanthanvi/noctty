@@ -127,6 +127,8 @@ pub const Update = struct { blink_visible: bool, present_held: bool };
 pub const UpdateResult = union(enum) {
     /// A queued paint still holds the repaint reservation. Nothing ran.
     coalesced,
+    /// The snapshot failed. No paint owns the retry.
+    failed,
     /// `cursor_blinking` is the mode in the snapshot the update drew.
     updated: struct { cursor_blinking: bool, held: bool, presented: bool, kitty_due_ms: ?u64 = null },
 };
@@ -137,8 +139,8 @@ clock: Clock,
 /// not wait.
 slot_ms: u64 = 0,
 
-/// An update pacing put off, or one synchronized output held, is still
-/// owed.
+/// An update deferred by pacing, synchronized output or a failed
+/// snapshot is still owed.
 update_owed: bool = false,
 
 /// The apprt is owed pixels (a `wakeNeedsPixels` wake, a `.repaint` change)
@@ -286,6 +288,14 @@ fn pass(self: *Pacer, t: *Turn, kind: Pass, frame: anytype) bool {
         // The queued paint owns the retry wake. Don't keep polling a
         // missed Kitty deadline while the UI thread is still painting.
         .coalesced => self.kitty_due_ms = null,
+        .failed => {
+            // A tick may already have advanced playback, even on a clean
+            // grid. Replace the stale deadline with a paced update. A
+            // shader or presentation timer carries it when active (#297).
+            self.kitty_due_ms = null;
+            self.update_owed = true;
+            return self.owesUpdate();
+        },
         .updated => |updated| {
             self.kitty_due_ms = updated.kitty_due_ms;
             // A new or shortened gap can bring the timer forward. A

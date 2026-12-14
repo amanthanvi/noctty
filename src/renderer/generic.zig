@@ -1821,6 +1821,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const pre_update_rows = self.terminal_state.rows;
                 const pre_update_cols = self.terminal_state.cols;
 
+                // Clone before advancing playback or beginning the snapshot.
+                // A failed clone must leave the frame pending and every
+                // successful beginUpdate must reach endUpdate.
+                const preedit = if (state.preedit) |p| try p.clone(arena_alloc) else null;
+
                 // Advance before both the placement snapshot and the dirty
                 // stamp. A tick changes the displayed image's generation.
                 const kitty_due_ms = if (state.terminal.screens.active.kitty_images.images.count() != 0)
@@ -1840,7 +1845,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.alloc,
                     state.terminal,
                 );
-                state.drawn_undirtied = .init(state.terminal);
 
                 // Cached search pins target row geometry. If the grid
                 // changed, drop them so highlights are recomputed
@@ -1869,12 +1873,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // can be expensive) and also makes it so we don't need another
                 // cross-thread mailbox message within the IO path.
                 const scrollbar = state.terminal.screens.active.pages.scrollbar();
-
-                // Get our preedit state
-                const preedit: ?renderer.State.Preedit = preedit: {
-                    const p = state.preedit orelse break :preedit null;
-                    break :preedit try p.clone(arena_alloc);
-                };
 
                 // Rebuild our Kitty image placements when the placements
                 // or the images changed. The render state update above
@@ -1924,6 +1922,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     ) catch &.{};
                 };
 
+                // Acknowledge the generation only after its placements
+                // have been captured for this frame.
+                state.drawn_undirtied = .init(state.terminal);
                 break :critical .{
                     .links = links,
                     .mouse = state.mouse,

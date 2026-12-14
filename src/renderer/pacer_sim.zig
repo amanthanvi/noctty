@@ -52,6 +52,8 @@ fail_drain: bool = false,
 work: bool = false,
 /// Optional real image storage, driven by this simulation's clock.
 kitty_terminal: ?*@import("../terminal/main.zig").Terminal = null,
+/// Fail the snapshot after a Kitty tick, before handing it to a paint.
+fail_update: bool = false,
 /// Synchronized output (mode 2026) holds the frame.
 sync: bool = false,
 /// The cursor's blinking mode.
@@ -406,6 +408,10 @@ pub fn update(sim: *Sim, request: Pacer.Update) Pacer.UpdateResult {
         @import("image.zig").kittyAnimationDeadline(sim.kitty_terminal.?, sim.now_ns / ns_per_ms)
     else
         null;
+    if (sim.fail_update) {
+        sim.reserved = false;
+        return .failed;
+    }
     sim.present(true);
     return .{ .updated = .{
         .cursor_blinking = sim.blinking,

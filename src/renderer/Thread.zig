@@ -670,24 +670,20 @@ const Frame = struct {
 
         // updateFrame returns the cursor mode from the same locked terminal
         // snapshot used to rebuild this frame.
-        const frame_update: ?rendererpkg.Renderer.FrameUpdate = t.renderer.updateFrame(
+        const frame_update = t.renderer.updateFrame(
             t.state,
             request.blink_visible,
-        ) catch |err| frame_update: {
+        ) catch |err| {
+            if (repaint_reserved) t.cancelRepaintReservation();
             log.warn("error rendering err={}", .{err});
-            break :frame_update null;
+            return .failed;
         };
-        const cursor_blinking = if (frame_update) |done|
-            done.cursor_blinking
-        else
-            f.screen().cursor_blinking;
-        if (frame_update) |done| {
-            if (comptime @hasDecl(apprt.Surface, "noteRendererUpdateFrame")) {
-                t.surface.noteRendererUpdateFrame(done.output_progress, cursor_blinking);
-            }
+        const cursor_blinking = frame_update.cursor_blinking;
+        if (comptime @hasDecl(apprt.Surface, "noteRendererUpdateFrame")) {
+            t.surface.noteRendererUpdateFrame(frame_update.output_progress, cursor_blinking);
         }
 
-        const held = if (frame_update) |done| done.synchronized_output else false;
+        const held = frame_update.synchronized_output;
         if (held and !request.present_held) {
             if (repaint_reserved) t.cancelRepaintReservation();
             return .{ .updated = .{
@@ -702,7 +698,7 @@ const Frame = struct {
         return .{ .updated = .{
             .cursor_blinking = cursor_blinking,
             .held = held,
-            .kitty_due_ms = if (frame_update) |done| done.kitty_due_ms else null,
+            .kitty_due_ms = frame_update.kitty_due_ms,
             .presented = t.drawFrameWithReservation(false, repaint_reserved),
         } };
     }
