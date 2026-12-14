@@ -228,6 +228,7 @@ fn fallBack(self: *Windows) !void {
     self.active = .{ .opengl = replacement };
     self.pending_fallback = false;
     self.setPresentationPending(false);
+    var retry_snapshot = false;
     if (self.state) |state| {
         if (comptime terminal_options.kitty_graphics) {
             state.mutex.lockUncancelable();
@@ -238,12 +239,16 @@ fn fallBack(self: *Windows) !void {
             state.mutex.unlock();
         }
         _ = replacement.updateFrame(state, self.cursor_blink_visible) catch |err| {
+            retry_snapshot = true;
             log.warn("OpenGL frame preparation after fallback failed err={}", .{err});
         };
     }
     self.setNotice("OpenGL: switched from D3D11 beta ({s}).", .{if (self.fallback_blocked) "repeated draw failure" else "unsupported feature or device recovery"});
     self.showNotice();
     self.opengl.store(replacement, .release);
+    // This first snapshot runs in the UI paint, outside the pacer. A
+    // stopped animation may have no future tick to retry a failed copy.
+    if (retry_snapshot) self.rt_surface.requestRendererFrameNow(.apprt_repaint_retry);
     // Its window can show its opacity per pixel now.
     self.rt_surface.rendererSwitchedToOpenGL();
 }
