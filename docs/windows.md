@@ -1654,7 +1654,8 @@ when at least two swaps are present and the time difference is positive.
 
 Changing the font size with a key binding keeps the window at its current
 size. If you set both `window-width` and `window-height`, the
-`reset_window_size` action still restores that grid at the current font size.
+`reset_window_size` action sizes the window from those dimensions and the
+current font. Tabs and splits can leave less space for an individual pane.
 
 A zoom step or font reset that would grow the pane past 1,048,576 cells
 is ignored. At very small font sizes, a large window can otherwise spend

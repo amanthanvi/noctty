@@ -11730,10 +11730,11 @@ test "Surface: rejected zoom leaves the installed font and grid intact" {
     const original = surface.size;
     // No renderer or IO thread is installed. The rejected candidate must
     // release its font reference before trying to notify either thread.
-    for ([_]FontChange{ .zoom, .reset }) |change| {
-        const adjusted = change == .reset;
+    surface.config.original_font_size = 1;
+    for ([_]input.Binding.Action{ .{ .decrease_font_size = 11 }, .{ .set_font_size = 1 }, .reset_font_size }) |action| {
+        const adjusted = action == .reset_font_size;
         surface.font_size_adjusted = adjusted;
-        try surface.setFontSize(.{ .points = 1, .xdpi = 96, .ydpi = 96 }, change);
+        try std.testing.expect(try surface.performBindingAction(action));
         try std.testing.expectEqual(original, surface.size);
         try std.testing.expectEqual(@as(f32, 12), surface.font_size.points);
         try std.testing.expectEqual(adjusted, surface.font_size_adjusted);
