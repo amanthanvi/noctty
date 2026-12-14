@@ -186,7 +186,9 @@ Each item names an area file and the paths and symbols its entries cover.
   and its scope `renderer_start` in `src/renderer/Windows.zig`; a new line in
   the `renderer_windows` scope changes the count #738's hosted probe takes),
   which DLLs a CLI action or the D3D11
-  backend loads (the OpenGL32 static import), and the renderer-state mutex
+  backend loads (the OpenGL32 static import), `win32/wgl.zig` and
+  `win32/gl_startup.zig` (the `windows-opengl-driver` selection and
+  diagnostics), and the renderer-state mutex
   with its runtime thread-role layer (`src/sync/state_mutex.zig`:
   `StateMutex`, the types of its carriers, `assertHeld`, the demand acquire
   `State.lockDemand` forwards to, the panics PN1 to PN7, the call sites'

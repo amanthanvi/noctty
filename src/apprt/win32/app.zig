@@ -222,6 +222,7 @@ const surfaceFocusStateChanged = win32.surfaceFocusStateChanged;
 const surfaceFocusedActivationNeedsHostSync = win32.surfaceFocusedActivationNeedsHostSync;
 const surface_presentation = @import("surface_presentation.zig");
 const sys = @import("sys.zig");
+const wgl = @import("wgl.zig");
 const tabBarVisibleForConfig = win32.tabBarVisibleForConfig;
 const tabSeenByUser = win32.tabSeenByUser;
 const tabSeenWithForeground = win32.tabSeenWithForeground;
@@ -1263,6 +1264,10 @@ pub const App = struct {
             .startup_profile_picker = detectStartupProfilePicker(core_app.alloc),
             .explicit_startup_working_directory = detectExplicitStartupWorkingDirectory(core_app.alloc),
         };
+        // Choose once, before any window or renderer thread can use WGL.
+        // A D3D11 process may first need it long after a config reload.
+        if (!builtin.is_test) wgl.configureAtStartup(self.config.@"windows-opengl-driver" == .mesa);
+
         // Install before any host window exists, so the very first
         // SetWinEventHook registration already has somewhere to deliver.
         win32.cloak_event_app = self;
@@ -9693,7 +9698,7 @@ pub const App = struct {
         if (self.core_app.first) beginOpenGLStartupDiagnostics();
 
         // GDI can load OPENGL32 by basename during pixel-format selection.
-        // Pin our System32 module first, under the startup dialog suppression.
+        // Pin our selected module first, under the startup dialog suppression.
         {
             var suppression = suppressStartupLoaderErrorDialogs();
             defer suppression.restore();
@@ -9718,7 +9723,7 @@ pub const App = struct {
                         ) != null;
                     }
                 }
-                break :loaded @import("wgl.zig").ensureLoaded();
+                break :loaded wgl.ensureLoaded();
             };
             if (!loaded) return windows.unexpectedError(recordOpenGLStartupLastError(.load_opengl32));
         }
@@ -9729,7 +9734,7 @@ pub const App = struct {
         };
         errdefer _ = sys.ReleaseDC(hwnd, hdc);
 
-        const format_before = sys.GetPixelFormat(hdc);
+        const format_before = wgl.getPixelFormat(hdc);
         const plan = pixel_format.planPixelFormat(
             format_before,
             if (owned_format.*) |owned| owned.index else null,
@@ -9752,12 +9757,12 @@ pub const App = struct {
                     },
                 );
 
-                if (sys.SetPixelFormat(hdc, selection.pixel_format, &selection.descriptor) == 0)
+                if (wgl.setPixelFormat(hdc, selection.pixel_format, &selection.descriptor) == 0)
                     return windows.unexpectedError(recordOpenGLStartupLastError(.set_pixel_format));
                 pixel_format.validatePixelFormatSetTransition(
                     format_before,
                     selection.pixel_format,
-                    sys.GetPixelFormat(hdc),
+                    wgl.getPixelFormat(hdc),
                 ) catch |err| {
                     recordOpenGLStartupError(.set_pixel_format, err);
                     return err;

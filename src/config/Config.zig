@@ -209,6 +209,15 @@ language: ?[:0]const u8 = null,
 /// Available since 1.3.132.
 renderer: RendererBackend = .opengl,
 
+/// OpenGL implementation for the entire Windows process, including switches
+/// from D3D11 to OpenGL for images. The default "system" uses System32.
+/// "mesa" loads mesa\opengl32.dll relative to noctty.exe instead. Install
+/// a trusted matching-architecture Mesa distribution there yourself. Its
+/// DLLs execute with your account's privileges. Missing Mesa is treated as
+/// unavailable OpenGL without trying the system driver.
+/// Restart all noctty processes to change this. Safe mode uses "system".
+@"windows-opengl-driver": enum { system, mesa } = .system,
+
 /// The font families to use.
 ///
 /// You can generate the list of valid values using the CLI:
@@ -6117,6 +6126,28 @@ fn testFormatChanged(alloc: Allocator, cfg: *const Config) ![]u8 {
     const FileFormatter = @import("formatter_file.zig").FileFormatter;
     try buf.writer.print("{f}", .{FileFormatter{ .alloc = alloc, .config = cfg, .changed = true }});
     return try buf.toOwnedSlice();
+}
+
+test "windows-opengl-driver defaults to system and accepts only explicit provider names" {
+    const alloc = std.testing.allocator;
+    var defaults = try Config.default(alloc);
+    defer defaults.deinit();
+    try std.testing.expect(defaults.@"windows-opengl-driver" == .system);
+
+    var mesa = try testLoadProfileText(alloc, "windows-opengl-driver = mesa\n");
+    defer mesa.deinit();
+    try std.testing.expect(mesa.@"windows-opengl-driver" == .mesa);
+    const text = try testFormatChanged(alloc, &mesa);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "windows-opengl-driver = mesa") != null);
+
+    var invalid = try testLoadProfileText(alloc, "windows-opengl-driver = .\\opengl32.dll\n");
+    defer invalid.deinit();
+    try std.testing.expect(invalid.@"windows-opengl-driver" == .system);
+    for (invalid._diagnostics.list.items) |diag| {
+        if (std.mem.eql(u8, diag.key, "windows-opengl-driver")) return;
+    }
+    return error.MissingDriverDiagnostic;
 }
 
 /// The user profile example of the design (discussion #529, VS 18), plus

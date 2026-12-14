@@ -141,6 +141,7 @@ const surfaceDropPayloadCallback = win32.surfaceDropPayloadCallback;
 const surfaceWindowStyle = win32.surfaceWindowStyle;
 const surface_presentation = @import("surface_presentation.zig");
 const sys = @import("sys.zig");
+const wgl = @import("wgl.zig");
 const terminal = @import("../../terminal/main.zig");
 const terminalAccessibilityCapture = win32.terminalAccessibilityCapture;
 const terminalAccessibilityDeferProviderRelease = win32.terminalAccessibilityDeferProviderRelease;
@@ -2377,7 +2378,7 @@ pub const Surface = struct {
                     is_window,
                     is_window and sys.IsWindowVisible(hwnd.?) != 0,
                     is_window and sys.GetParent(hwnd.?) != null,
-                    if (self.hdc) |hdc| sys.GetPixelFormat(hdc) else 0,
+                    if (self.hdc) |hdc| wgl.getPixelFormat(hdc) else 0,
                     if (self.gl_pixel_format) |format| format.index else 0,
                 },
             );
@@ -2425,7 +2426,7 @@ pub const Surface = struct {
         const hdc = self.hdc orelse return error.NoDeviceContext;
         _ = self.hglrc orelse return error.NoOpenGLContext;
 
-        if (sys.SwapBuffers(hdc) == 0) {
+        if (wgl.swapBuffers(hdc) == 0) {
             const err = std.os.windows.GetLastError();
             return windows.unexpectedError(err);
         }

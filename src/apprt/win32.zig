@@ -545,6 +545,7 @@ pub const recordOpenGLStartupWin32Failure = gl_startup.recordOpenGLStartupWin32F
 pub const recordOpenGLStartupError = gl_startup.recordOpenGLStartupError;
 pub const recordOpenGLStartupVersionError = gl_startup.recordOpenGLStartupVersionError;
 pub const recordDirect3D11StartupError = gl_startup.recordDirect3D11StartupError;
+pub const mesaLoadError = @import("win32/wgl.zig").mesaLoadError;
 pub const markOpenGLUnavailable = gl_startup.markOpenGLUnavailable;
 pub const openGLUnavailable = gl_startup.openGLUnavailable;
 pub const OpenGLStartupString = gl_startup.OpenGLStartupString;

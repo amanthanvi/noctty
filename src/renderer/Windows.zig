@@ -148,7 +148,8 @@ pub fn init(alloc: std.mem.Allocator, options: renderer.Options) !Windows {
             apprt.win32.markOpenGLUnavailable();
             // Later surfaces in this process come straight here
             // without a banner.
-            result.setNotice("{s}", .{selection.openGLFallbackNotice(result.last_warp)});
+            if (!result.noticeMesaLoadFailure())
+                result.setNotice("{s}", .{selection.openGLFallbackNotice(result.last_warp)});
         } else if (opengl_error) |err| {
             // OpenGL started, but its renderer could not be built.
             result.setNotice("OpenGL failed ({s}); D3D11 will draw text without unsupported features.", .{@errorName(err)});
@@ -192,6 +193,12 @@ fn setNotice(self: *Windows, comptime fmt: []const u8, args: anytype) void {
     const message = std.fmt.bufPrint(&self.notice, fmt, args) catch return;
     self.notice_len = message.len;
     log.warn("{s}", .{message});
+}
+
+fn noticeMesaLoadFailure(self: *Windows) bool {
+    const code = apprt.win32.mesaLoadError() orelse return false;
+    self.setNotice("Mesa OpenGL load failed (Win32 error {d}). Check mesa\\opengl32.dll and its dependencies beside noctty.exe. D3D11 will draw text without images or custom shaders.", .{code});
+    return true;
 }
 
 fn showNotice(self: *Windows) void {
@@ -264,7 +271,8 @@ fn tryFallback(self: *Windows) bool {
         self.pending_fallback = false;
         self.fallback_blocked = true;
         self.fallback_retry_ms = now + 5000;
-        self.setNotice("D3D11: OpenGL fallback failed ({s}); unsupported images/effects are ignored. Retrying unavailable devices in 5 seconds.", .{@errorName(err)});
+        if (!self.noticeMesaLoadFailure())
+            self.setNotice("D3D11: OpenGL fallback failed ({s}); unsupported images/effects are ignored. Retrying unavailable devices in 5 seconds.", .{@errorName(err)});
         self.showNotice();
         old.cells_rebuilt = true;
         return false;
