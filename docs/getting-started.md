@@ -31,7 +31,7 @@ Then skip to [First launch](#first-launch).
 
 ## Install by hand
 
-The current stable release is `1.4.101`. Every release ships these files for
+The current stable release is `1.4.102`. Every release ships these files for
 `<arch>` = `x64` and `arm64`:
 
 | File                                                    | What it is                        |
@@ -218,6 +218,10 @@ WSL shows up in the picker but is never the default unless you set
 `command = wsl.exe`. More on shells in [windows.md](windows.md#shells).
 
 ## Updates
+
+Before a signing certificate change, install the update that introduces
+the new publisher identity. If you skip that update, you may need to
+install a later version manually. See [the signing policy](code-signing-policy.md).
 
 noctty checks GitHub Releases on launch, and about every six hours while a
 window stays open, unless a check succeeded in the last 24 hours, and never
