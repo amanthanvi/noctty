@@ -61,6 +61,21 @@ If another OpenGL DLL is already loaded, Noctty declines to start Mesa
 to avoid mixing drivers (Win32 error 183). Close graphics overlays and
 restart noctty to try again.
 
+Mesa must provide OpenGL 4.3 or newer. The version depends on the GPU
+and driver. For example, Mesa 26.3.1 on one Intel Iris Xe system reported
+OpenGL 4.1 with D3D12. If your Mesa build includes the llvmpipe software
+renderer, close all noctty processes and try launching from Command Prompt
+with the following commands in the installation directory.
+
+```bat
+set "GALLIUM_DRIVER=llvmpipe"
+noctty.exe
+```
+
+This uses the CPU and can be slower. The variable applies to that Command
+Prompt and its child processes. Close the prompt and restart noctty from
+your usual shortcut to return to Mesa's default driver.
+
 To undo the change, remove the line or set `windows-opengl-driver = system`
 and restart noctty. The default and safe mode use Windows' System32
 OpenGL library. Noctty never looks in the shell's working directory or

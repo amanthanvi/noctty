@@ -148,7 +148,7 @@ pub fn init(alloc: std.mem.Allocator, options: renderer.Options) !Windows {
             apprt.win32.markOpenGLUnavailable();
             // Later surfaces in this process come straight here
             // without a banner.
-            if (!result.noticeMesaLoadFailure(false))
+            if (!result.noticeMesaFailure(opengl_error.?, false))
                 result.setNotice("{s}", .{selection.openGLFallbackNotice(result.last_warp)});
         } else if (opengl_error) |err| {
             // OpenGL started, but its renderer could not be built.
@@ -195,33 +195,46 @@ fn setNotice(self: *Windows, comptime fmt: []const u8, args: anytype) void {
     log.warn("{s}", .{message});
 }
 
-fn noticeMesaLoadFailure(self: *Windows, d3d11_unavailable: bool) bool {
-    const code = @import("../apprt/win32/wgl.zig").mesaLoadError() orelse return false;
-    self.setMesaLoadNotice(code, d3d11_unavailable);
+fn noticeMesaFailure(self: *Windows, err: anyerror, d3d11_unavailable: bool) bool {
+    const wgl = @import("../apprt/win32/wgl.zig");
+    if (!wgl.usingMesa()) return false;
+    const failure: MesaFailure = if (err == error.OpenGLOutdated)
+        .outdated
+    else
+        .{ .load = wgl.mesaLoadError() orelse return false };
+    self.setMesaNotice(failure, d3d11_unavailable);
     return true;
 }
 
-fn setMesaLoadNotice(self: *Windows, code: u32, d3d11_unavailable: bool) void {
+const MesaFailure = union(enum) { load: u32, outdated };
+
+fn setMesaNotice(self: *Windows, failure: MesaFailure, d3d11_unavailable: bool) void {
     const status = if (d3d11_unavailable)
         "D3D11 is unavailable. Retrying in 5 seconds."
     else
         "D3D11 will draw text without images or custom shaders.";
-    if (code == 183) {
-        self.setNotice("Mesa cannot start because another OpenGL DLL is loaded (Win32 error 183). Restart noctty without graphics overlays. {s}", .{status});
-    } else {
-        self.setNotice("Mesa OpenGL load failed (Win32 error {d}). Check mesa\\opengl32.dll and its dependencies beside noctty.exe. {s}", .{ code, status });
+    switch (failure) {
+        .outdated => self.setNotice("Mesa does not provide the required OpenGL 4.3. Try starting noctty with GALLIUM_DRIVER=llvmpipe for software rendering. {s}", .{status}),
+        .load => |code| if (code == 183)
+            self.setNotice("Mesa cannot start because another OpenGL DLL is loaded (Win32 error 183). Restart noctty without graphics overlays. {s}", .{status})
+        else
+            self.setNotice("Mesa OpenGL load failed (Win32 error {d}). Check mesa\\opengl32.dll and its dependencies beside noctty.exe. {s}", .{ code, status }),
     }
 }
 
-test "Mesa load notices promise text only when D3D11 can draw" {
+test "Mesa notices promise text only when D3D11 can draw" {
     var value: Windows = undefined;
-    for ([_]u32{ 126, 183 }) |code| {
+    const cases = [_]struct { failure: MesaFailure, reason: []const u8 }{
+        .{ .failure = .{ .load = 126 }, .reason = "Win32 error 126). Check mesa\\opengl32.dll" },
+        .{ .failure = .{ .load = 183 }, .reason = "Win32 error 183). Restart" },
+        .{ .failure = .outdated, .reason = "OpenGL 4.3. Try starting noctty with GALLIUM_DRIVER=llvmpipe" },
+    };
+    for (cases) |case| {
         for ([_]bool{ false, true }) |unavailable| {
             value.notice_len = 0;
-            value.setMesaLoadNotice(code, unavailable);
+            value.setMesaNotice(case.failure, unavailable);
             const notice = value.notice[0..value.notice_len];
-            const reason = if (code == 183) "Win32 error 183). Restart" else "Win32 error 126). Check mesa\\opengl32.dll";
-            try std.testing.expect(std.mem.indexOf(u8, notice, reason) != null);
+            try std.testing.expect(std.mem.indexOf(u8, notice, case.reason) != null);
             try std.testing.expectEqual(!unavailable, std.mem.indexOf(u8, notice, "will draw text") != null);
             try std.testing.expectEqual(unavailable, std.mem.indexOf(u8, notice, "unavailable. Retrying in 5 seconds.") != null);
         }
@@ -298,7 +311,7 @@ fn tryFallback(self: *Windows) bool {
         self.pending_fallback = false;
         self.fallback_blocked = true;
         self.fallback_retry_ms = now + 5000;
-        if (!self.noticeMesaLoadFailure(old.api.isUnavailable()))
+        if (!self.noticeMesaFailure(err, old.api.isUnavailable()))
             self.setNotice("D3D11: OpenGL fallback failed ({s}); unsupported images/effects are ignored. Retrying unavailable devices in 5 seconds.", .{@errorName(err)});
         self.showNotice();
         old.cells_rebuilt = true;
