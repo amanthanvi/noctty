@@ -25,10 +25,16 @@ const PixelApi = struct {
     SwapBuffers: *const @TypeOf(win32_sys.SwapBuffers) = &win32_sys.SwapBuffers,
 };
 
+const opengl_name = std.unicode.utf8ToUtf16LeStringLiteral("opengl32.dll");
+const already_exists = 183; // ERROR_ALREADY_EXISTS
 const system32 = 0x00000800; // LOAD_LIBRARY_SEARCH_SYSTEM32
 const dll_load_dir = 0x00000100; // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
 
 const NativeBackend = struct {
+    fn currentOpenGL(_: *@This()) types.HMODULE {
+        return @ptrCast(win32_sys.GetModuleHandleW(opengl_name));
+    }
+
     fn exePath(_: *@This(), buf: []u16) u32 {
         return win32_sys.GetModuleFileNameW(null, buf.ptr, @intCast(buf.len));
     }
@@ -85,7 +91,20 @@ fn Loader(comptime Backend: type) type {
                 return null;
             }
             @memcpy(buf[at..][0 .. suffix.len + 1], suffix[0 .. suffix.len + 1]);
-            return self.backend.loadLibraryExW(buf[0 .. at + suffix.len :0].ptr, null, dll_load_dir | system32);
+            // Mesa can itself call GDI during pixel-format setup. A full
+            // path cannot override a previous basename binding there.
+            // Refuse that case before entering either implementation.
+            if (self.backend.currentOpenGL() != null) {
+                self.backend.setLastError(already_exists);
+                return null;
+            }
+            const module = self.backend.loadLibraryExW(buf[0 .. at + suffix.len :0].ptr, null, dll_load_dir | system32) orelse return null;
+            if (self.backend.currentOpenGL() != module) {
+                self.backend.freeLibrary(module);
+                self.backend.setLastError(already_exists);
+                return null;
+            }
+            return module;
         }
 
         fn getApi(self: *Self) ?*const Api {
@@ -102,7 +121,7 @@ fn Loader(comptime Backend: type) type {
             // static import did. Never retry Mesa failures on the system
             // driver: avoiding a driver hang may be the reason for opting in.
             const module = (if (self.use_mesa) self.loadMesa() else self.backend.loadLibraryExW(
-                std.unicode.utf8ToUtf16LeStringLiteral("opengl32.dll"),
+                opengl_name,
                 null,
                 system32,
             )) orelse return self.loadFailed(self.backend.getLastError());
@@ -276,7 +295,9 @@ const FakeBackend = struct {
     path_calls: usize = 0,
     path_error: bool = false,
     truncated: bool = false,
-
+    resident: bool = false,
+    preloaded: bool = false,
+    conflicting_load: bool = false,
     reserved_ok: bool = false,
     module_ok: bool = true,
     missing_dll: bool = false,
@@ -288,6 +309,12 @@ const FakeBackend = struct {
     const module: *anyopaque = @ptrFromInt(0x1000);
     const context: *anyopaque = @ptrFromInt(0x2000);
     const dc: *anyopaque = @ptrFromInt(0x3000);
+
+    fn currentOpenGL(self: *@This()) types.HMODULE {
+        if (self.preloaded or (self.conflicting_load and self.resident))
+            return @ptrFromInt(0x4000);
+        return if (self.resident) module else null;
+    }
 
     fn exePath(self: *@This(), buf: []u16) u32 {
         self.path_calls += 1;
@@ -312,6 +339,7 @@ const FakeBackend = struct {
             self.last_error = 126; // ERROR_MOD_NOT_FOUND
             return null;
         }
+        self.resident = true;
         return module;
     }
 
@@ -344,6 +372,7 @@ const FakeBackend = struct {
     fn freeLibrary(self: *@This(), handle: types.HMODULE) void {
         self.module_ok = self.module_ok and handle == module;
         self.frees += 1;
+        self.resident = false;
         self.last_error = 0; // prove the resolver error survives cleanup
     }
 
@@ -431,6 +460,19 @@ test "WGL Mesa uses only the fixed exe-relative DLL and its directory plus Syste
     try std.testing.expectEqual(FakeBackend.context, fixture.getCurrentContext().?);
     try std.testing.expectEqual(8, fixture.backend.loads);
     try std.testing.expect(fixture.backend.module_ok and fixture.backend.mesa_filename_ok);
+}
+
+test "WGL Mesa rejects an earlier or conflicting OpenGL module before any dispatch" {
+    var fixture: Loader(FakeBackend) = .{ .use_mesa = true, .backend = .{ .preloaded = true } };
+    try expectUnavailable(&fixture, already_exists);
+    try std.testing.expect(fixture.pixels() == null);
+    try std.testing.expectEqual(0, fixture.backend.loads);
+    try std.testing.expectEqual(0, fixture.backend.resolutions);
+    fixture.backend = .{ .conflicting_load = true };
+    try std.testing.expect(fixture.pixels() == null);
+    try std.testing.expectEqual(already_exists, fixture.lastLoadError());
+    try std.testing.expectEqual(1, fixture.backend.frees);
+    try std.testing.expectEqual(0, fixture.backend.resolutions);
 }
 
 test "WGL Mesa dispatches every pixel operation without GDI and rejects partial tables" {

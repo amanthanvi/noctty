@@ -439,7 +439,10 @@ fn formatOpenGLStartupFailureMessage(
     arch: ?windows_ext.ProcessArchitecture,
     renderer_choice: RendererChoice,
 ) ![]const u8 {
-    const mesa_advice = "Check mesa\\opengl32.dll and its companion DLLs beside noctty.exe. Use a trusted Mesa build matching noctty’s architecture, or set windows-opengl-driver = system and restart.";
+    const mesa_advice = if (failure.step == .load_opengl32 and failure.win32_error == 183)
+        "Another OpenGL DLL is already loaded. Restart noctty without graphics overlays before using Mesa."
+    else
+        "Check mesa\\opengl32.dll and its companion DLLs beside noctty.exe. Use a trusted Mesa build matching noctty's architecture, or set windows-opengl-driver = system and restart.";
     const zig_error_name = failure.zig_error_name orelse @errorName(err);
     const remediation: Remediation = .forNativeMachine(nativeMachineOrBuild(arch));
 

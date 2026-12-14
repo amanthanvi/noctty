@@ -57,6 +57,9 @@ The setting takes effect at process startup. Reloading the config or
 opening a tab in an existing process won't switch drivers. If the Mesa
 DLL is missing or unusable, [the usual D3D11 fallback](#starting-without-opengl)
 applies. Noctty won't retry the system OpenGL driver in that process.
+If another OpenGL DLL is already loaded, Noctty declines to start Mesa
+to avoid mixing drivers (Win32 error 183). Close graphics overlays and
+restart noctty to try again.
 
 To undo the change, remove the line or set `windows-opengl-driver = system`
 and restart noctty. The default and safe mode use Windows' System32
