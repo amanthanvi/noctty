@@ -740,6 +740,15 @@ metadata, and, where the harness asks, the clipboard sequence number), the
 small helpers those harnesses had copied, and, from `hidden-win11-embedding-guard.ps1`,
 the `-Embedding` delegation guard.
 
+## Hidden font zoom check
+
+Run `hidden-win11-font-zoom.ps1 -Bin <bin directory> -Run <new directory>`
+with PowerShell 7. The driver resizes an isolated window, posts font and
+window reset bindings, and checks the client dimensions against the column
+count reported by the console child. A zoom must grow the grid in place.
+Only the window reset should reapply the configured width at the new font.
+The driver writes measurements to `zoom.json`.
+
 ## Hidden CLI and UIA checks
 
 Use a clean measurement-build checkout as `-MeasureRepo` and a fresh evidence
