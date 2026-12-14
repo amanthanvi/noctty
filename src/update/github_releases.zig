@@ -3509,8 +3509,8 @@ fn verifyPinnedPublisherChain(
     const spki_hash = try certificateSpkiSha256(leaf);
     if (spkiHashInPinSet(pins.spki_sha256, &spki_hash)) return;
 
-    // The PCA can sit above an end-entity issuing CA. Search only intermediate
-    // certificates in this same trusted chain, excluding the leaf and root.
+    // The PCA can sit above the issuing CA, so check every intermediate
+    // certificate in this trusted chain, excluding the leaf and root.
     if (trust_status != 0 or chain.len < 3) return error.UntrustedUpdatePublisher;
     if (chain[0].cbStruct != @sizeOf(CryptProviderCert)) return error.UpdatePublisherIdentityUnavailable;
     const eku = try certificateSubscriberEku(leaf) orelse return error.UntrustedUpdatePublisher;
