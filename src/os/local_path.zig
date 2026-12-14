@@ -3,8 +3,9 @@
 //! report names (`pwd`), the file link or quick-select text names
 //! (`linkTarget`, `isLocalShape`), and a bounded open on a local drive for
 //! the link opener, the editor and the Settings config read (`open`).
-//! Only `open` touches the filesystem (`linkTarget` and `Found.storedName`
-//! through it). No unchecked reparse target is opened, including targets
+//! Shell probes and the font cache use `ntCreateDontReparse` on screened
+//! local drives. Link resolution uses `open` (including `linkTarget` and
+//! `Found.storedName`). No unchecked reparse target is opened, including targets
 //! reached through another local symlink, so nothing it opens contacts a
 //! share.
 const std = @import("std");
@@ -638,6 +639,49 @@ const CreateOptions = struct {
     read_data: bool = false,
     pin_reparse: bool = false,
 };
+
+/// Open or create on a screened local drive without traversing any
+/// reparse point. Null means the path could not be named safely.
+pub fn ntCreateDontReparse(
+    path: []const u8,
+    access: u32,
+    disposition: windows.FILE.CREATE_DISPOSITION,
+    options: windows.ULONG,
+    handle: *windows.HANDLE,
+) ?windows.NTSTATUS {
+    // Zig's `sliceToPrefixedFileW` (0.17's, in `std.Io.Threaded`) writes past
+    // its fixed buffer for a longer path; a WTF-8 byte is at most
+    // one unit, so this always fits.
+    if (path.len > windows.PATH_MAX_WIDE) return null;
+    var wide = std.Io.Threaded.sliceToPrefixedFileW(null, path, .{}) catch return null;
+    // Older Windows also treats the DOS drive-letter mapping as a reparse.
+    // Resolve just that mapping without opening a filesystem target, and accept
+    // only a direct local volume device. The rest keeps the kernel guard.
+    if (!os_windows.directVolumePath(&wide)) return null;
+    var name = unicodeString(wide.span());
+    var attrs: win32_types.OBJECT_ATTRIBUTES = .{
+        .Length = @sizeOf(win32_types.OBJECT_ATTRIBUTES),
+        .RootDirectory = null,
+        .ObjectName = &name,
+        .Attributes = OBJ_DONT_REPARSE,
+        .SecurityDescriptor = null,
+        .SecurityQualityOfService = null,
+    };
+    var io: windows.IO_STATUS_BLOCK = undefined;
+    return win32_sys.NtCreateFile(
+        handle,
+        access,
+        &attrs,
+        &io,
+        null,
+        win32_types.FILE_ATTRIBUTE_NORMAL,
+        win32_types.FILE_SHARE_READ | win32_types.FILE_SHARE_WRITE | win32_types.FILE_SHARE_DELETE,
+        @backingInt(disposition),
+        options,
+        null,
+        0,
+    );
+}
 
 fn unicodeString(wide: []const u16) windows.UNICODE_STRING {
     return .{

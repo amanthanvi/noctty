@@ -123,6 +123,11 @@ dumps, and SSH host cache go there.
   have no Noctty config file, the Settings window saves to one of the older
   files Noctty does read, `ghostty\config` or `winghostty\config.ghostty`, if
   one exists, rather than creating a new Noctty config.
+- **Installed fonts.** Noctty and `+list-fonts` save font names, style and
+  weight information, and a fingerprint of each file's path and metadata
+  in `font-discovery.bin`. The cache contains no font files or file paths.
+  If you set `XDG_CACHE_HOME`, the cache lives in its `noctty` folder.
+  Portable copies keep it beside `noctty.exe`. You can delete it at any time.
 - **Session restore:** `session-state.json`, saved when Noctty closes, when
   you sign out or shut down, when the display configuration changes, and
   one second after a burst of window, tab or pane structural changes settles, by
@@ -252,7 +257,8 @@ installer created. It does not remove your data. To remove everything:
    next to `noctty.exe`), and the `noctty` folders in `XDG_CONFIG_HOME` and
    `XDG_STATE_HOME` if you set them. Delete the `ghostty` and `winghostty`
    folders in the same places too if Noctty is the only program that used
-   them.
+   them. If you set `XDG_CACHE_HOME`, remove `noctty\font-discovery.bin`
+   there too.
 3. Delete the registry key
    `HKCU\Software\Classes\AppUserModelId\io.github.amanthanvi.noctty`, and
    any `io.github.amanthanvi.noctty.pending-<hex>` key beside it.

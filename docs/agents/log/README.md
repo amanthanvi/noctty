@@ -171,7 +171,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `addPreeditCell` pass), the unfocused-split dim
   (`split_dim`, `Host.syncSplitDim`), `win32/pixel_format.zig`, Windows font
   discovery (`src/font/discovery_windows.zig`: the registry scan, variable
-  `wght` bounds, bold matching), font fallback and `font-thicken`, renderer
+  `wght` bounds, bold matching, `DiscoverIterator.nextForListing` and the
+  face cache in `src/font/discovery_windows_cache.zig`), font fallback
+  and `font-thicken`, renderer
   wakeups from `termio` and typing latency, the libxev IOCP timers the
   renderer arms (`Thread.timerCallback`, a `Canceled` run, the libxev pin in
   `build.zig.zon`), repaint during live resize
@@ -560,7 +562,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `taskbarRetryTick`, `TASKBAR_RETRY_TIMER_ID` in `win32/consts.zig` and the
   `TaskbarFixture` tests in `win32.zig`), crash minidumps and
   Sentry, the COM apartment, default-terminal handoff, the CLI (the flush
-  of an action's buffered stdout: `src/cli/list_colors.zig`) and the
+  of an action's buffered stdout: `src/cli/list_colors.zig`, listing font
+  names in `src/cli/list_fonts.zig`) and the
   `noctty.com` wrapper.
 - [build-release-ci.md](build-release-ci.md): `build.zig`
   (including the `bench:*` steps' `addBenchCoreImport`, and the test
