@@ -39,18 +39,28 @@ pub fn openDir(alloc: Allocator) !std.Io.Dir {
     const path = try xdg.cache(io, alloc, &env, .{ .subdir = build_config.data_dir_name ++ "/" ++ filename });
     defer alloc.free(path);
     const root = std.fs.path.dirname(path) orelse return error.InvalidCacheRoot;
+    return openCacheDir(root);
+}
+
+fn openCacheDir(root: []const u8) !std.Io.Dir {
     if (!isDriveAbsolutePath(root) or root.len > std.os.windows.PATH_MAX_WIDE)
         return error.InvalidCacheRoot;
     switch (windows_ext.driveTypeForLetter(root[0])) {
         windows_ext.DRIVE_FIXED, windows_ext.DRIVE_REMOVABLE, windows_ext.DRIVE_RAMDISK => {},
         else => return error.InvalidCacheRoot,
     }
-    const dir = try std.Io.Dir.cwd().createDirPathOpen(io, root, .{
-        .open_options = .{ .follow_symlinks = false },
-    });
-    errdefer dir.close(io);
-    if ((try dir.stat(io)).kind != .directory) return error.InvalidCacheRoot;
-    return dir;
+    // Even a local drive can redirect an ancestor to a share. Create only
+    // the cache leaf under an existing root, with the same guard as an open.
+    var handle: std.os.windows.HANDLE = undefined;
+    const status = sys.ntCreateDontReparse(
+        root,
+        win.FILE_READ_ATTRIBUTES | win.SYNCHRONIZE,
+        .OPEN_IF,
+        win.FILE_DIRECTORY_FILE | win.FILE_SYNCHRONOUS_IO_NONALERT,
+        &handle,
+    ) orelse return error.InvalidCacheRoot;
+    if (status != .SUCCESS) return error.InvalidCacheRoot;
+    return .{ .handle = handle };
 }
 
 pub fn init(alloc: Allocator, dir: ?std.Io.Dir) Cache {
@@ -311,6 +321,46 @@ fn writeFace(w: *std.Io.Writer, face: Record) !void {
         try w.writeInt(i32, @intFromFloat(axis.minimum * 65536), .little);
         try w.writeInt(i32, @intFromFloat(axis.maximum * 65536), .little);
     }
+}
+
+test "font cache opens and creates locally but refuses linked ancestors" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "real", .default_dir);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(base);
+    const local = try std.fs.path.join(alloc, &.{ base, "real", "noctty" });
+    defer alloc.free(local);
+    {
+        const dir = try openCacheDir(local);
+        defer dir.close(io);
+        try replaceOnce(dir, "first");
+    }
+    {
+        const dir = try openCacheDir(local);
+        defer dir.close(io);
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqualStrings("first", try dir.readFile(io, filename, &buf));
+    }
+    // A junction exercises the ancestor guard without symlink privileges.
+    try tmp.dir.createDir(io, "link", .default_dir);
+    const link = try std.fs.path.join(alloc, &.{ base, "link" });
+    defer alloc.free(link);
+    const target = try std.fmt.allocPrint(alloc, "\\??\\{s}\\real", .{base});
+    defer alloc.free(target);
+    try @import("../os/local_path.zig").test_links.junction(alloc, link, target);
+    defer tmp.dir.deleteDir(io, "link") catch {};
+    for ([_][]const u8{ "noctty", "missing" }) |leaf| {
+        const redirected = try std.fs.path.join(alloc, &.{ base, "link", leaf });
+        defer alloc.free(redirected);
+        if (openCacheDir(redirected)) |dir| {
+            dir.close(io);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidCacheRoot, err);
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "real/missing", .{}));
 }
 
 test "font cache detects a same-size rewrite with the old last-write time" {

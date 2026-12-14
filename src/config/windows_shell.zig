@@ -2447,43 +2447,7 @@ pub fn ntOpenDontReparse(
     options: windows.ULONG,
     handle: *windows.HANDLE,
 ) ?windows.NTSTATUS {
-    // Zig's `sliceToPrefixedFileW` (0.17's, in `std.Io.Threaded`) writes past
-    // its fixed buffer for a longer path; a WTF-8 byte is at most
-    // one unit, so this always fits.
-    if (path.len > windows.PATH_MAX_WIDE) return null;
-    var wide = std.Io.Threaded.sliceToPrefixedFileW(null, path, .{}) catch return null;
-    // Older Windows also treats the DOS drive-letter mapping as a reparse.
-    // Resolve just that mapping without opening a filesystem target, and accept
-    // only a direct local volume device. The rest keeps the kernel guard.
-    if (!internal_os.windows_ext.directVolumePath(&wide)) return null;
-    const span = wide.span();
-    var name: windows.UNICODE_STRING = .{
-        .Length = @intCast(span.len * 2),
-        .MaximumLength = @intCast(span.len * 2),
-        .Buffer = @constCast(span.ptr),
-    };
-    var attrs: win32_types.OBJECT_ATTRIBUTES = .{
-        .Length = @sizeOf(win32_types.OBJECT_ATTRIBUTES),
-        .RootDirectory = null,
-        .ObjectName = &name,
-        .Attributes = 0x1000, // OBJ_DONT_REPARSE
-        .SecurityDescriptor = null,
-        .SecurityQualityOfService = null,
-    };
-    var io: windows.IO_STATUS_BLOCK = undefined;
-    return win32_sys.NtCreateFile(
-        handle,
-        access,
-        &attrs,
-        &io,
-        null,
-        win32_types.FILE_ATTRIBUTE_NORMAL,
-        win32_types.FILE_SHARE_READ | win32_types.FILE_SHARE_WRITE | win32_types.FILE_SHARE_DELETE,
-        win32_types.FILE_OPEN,
-        options,
-        null,
-        0,
-    );
+    return win32_sys.ntCreateDontReparse(path, access, .OPEN, options, handle);
 }
 
 /// Attributes of the final object, with no ancestor or final link followed.
