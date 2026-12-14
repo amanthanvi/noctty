@@ -48,8 +48,8 @@ comptime {
 /// What Windows does with a config key that it accepts but does not honour
 /// in full. The keys are the ones `docs/windows-capability-matrix.md` lists
 /// under "Settings accepted without effect" (a contract test keeps the two
-/// the same), which include the two whose Settings controls are disabled as
-/// "not supported on Windows" (`field_model.Support`).
+/// the same), which include background blur, whose Settings control is
+/// disabled as "not supported on Windows" (`field_model.Support`).
 pub const WindowsNote = struct {
     /// A `Config` field name: `_xdg-terminal-exec` is internal and has no row.
     key: []const u8,
@@ -61,7 +61,6 @@ const gtk_only = "Has no effect on Windows: it belongs to the Linux GTK runtime,
 
 pub const windows_notes = [_]WindowsNote{
     .{ .key = "background-blur", .note = "Has no effect on Windows: no window here can show a blur behind it. Setting it logs a warning." },
-    .{ .key = "link-previews", .note = "On Windows, links open, but no preview pops up." },
     .{ .key = "bell-features", .note = "On Windows, the border feature has no effect; the others work." },
     .{ .key = "focus-follows-mouse", .note = no_effect },
     .{ .key = "window-inherit-font-size", .note = no_effect ++ " A new window or tab starts with the configured font size." },

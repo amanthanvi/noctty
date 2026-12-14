@@ -3722,6 +3722,15 @@ pub const Surface = struct {
     }
 
     fn handleScrollbarMouseMoveLocal(self: *Surface, tracking_hwnd: HWND, x: f32, y: f32) void {
+        // Both the proxy band and the scrollbar child consume movement.
+        // Leave the bar's own hover and drag tracking intact.
+        if (self.core_initialized) {
+            if (self.host) |host| host.clearLinkHover(self);
+            self.cursor_pos = .{ .x = -1, .y = -1 };
+            self.core_surface.cancelLinkHover() catch |err| {
+                log.warn("win32 scrollbar link clear failed err={}", .{err});
+            };
+        }
         const now_ms = sys.GetTickCount64();
         _ = self.updateScrollbarFromLocalCursor(tracking_hwnd, x, y, now_ms);
         self.syncScrollbarWindowNow(now_ms) catch |err| {
@@ -4632,6 +4641,12 @@ pub const Surface = struct {
 
     pub fn handleMouseMove(self: *Surface, lParam: LPARAM, mods: input.Mods) void {
         if (!self.core_initialized) return;
+        // WM_MOUSELEAVE from another pane may arrive after this move.
+        if (self.host) |host| {
+            host.link_hover_surface = self;
+            if (host.link_preview_surface != null and host.link_preview_surface != self)
+                host.hideLinkPreview();
+        }
         self.cursor_pos = cursorPosFromLParam(lParam);
         self.core_surface.cursorPosCallback(self.cursor_pos, mods) catch |err| {
             log.err("win32 cursor pos callback failed err={}", .{err});
@@ -4644,10 +4659,205 @@ pub const Surface = struct {
         // Captured drags keep reporting their real out-of-pane coordinates
         // for selection auto-scroll. The scrollbar child shares tracking.
         if (self.hwnd != null and sys.GetCapture() == self.hwnd) return;
+        if (self.host) |host| host.clearLinkHover(self);
         self.cursor_pos = .{ .x = -1, .y = -1 };
         self.core_surface.cursorPosCallback(self.cursor_pos, null) catch |err| {
             log.err("win32 cursor leave callback failed err={}", .{err});
         };
+    }
+
+    test "win32 link preview follows Ctrl and reporting Shift across splits, search edits and windows" {
+        const role = thread_role.fixture(.ui);
+        defer role.exit();
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var host: Host = undefined;
+        var other_host: Host = undefined;
+        var focused: Surface = undefined;
+        var hovered: Surface = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .hosts = &.{
+                .{ .storage = &other_host, .id = 2, .register = true },
+                .{ .storage = &host, .register = true },
+            },
+            .surfaces = &.{
+                .{ .storage = &focused, .host = &host, .window_focused = true },
+                .{ .storage = &hovered, .host = &host, .register = true },
+            },
+        });
+        defer session.deinit();
+        const parent = try createTestHostWindow();
+        defer _ = sys.DestroyWindow(parent);
+        host.hwnd = parent;
+        defer host.hwnd = null;
+        const other_parent = try createTestHostWindow();
+        defer _ = sys.DestroyWindow(other_parent);
+        other_host.hwnd = other_parent;
+        defer other_host.hwnd = null;
+        const other_edit = try createTestChromeChild(other_parent, std.unicode.utf8ToUtf16LeStringLiteral("EDIT"));
+        const edit = try createTestChromeChild(parent, std.unicode.utf8ToUtf16LeStringLiteral("EDIT"));
+        focused.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer focused.hwnd = null;
+        const keyboard = win32_input.TestingKeyboard.pinNone();
+        defer keyboard.release();
+        hovered.core_initialized = true;
+        defer hovered.core_initialized = false;
+        host.link_hover_surface = &hovered;
+        hovered.cursor_pos = .{ .x = 5, .y = 5 };
+        const hover_core = &hovered.core_surface;
+        @memset(std.mem.asBytes(hover_core), 0);
+        hover_core.alloc = std.testing.allocator;
+        hover_core.rt_app = &app;
+        hover_core.rt_surface = &hovered;
+        hover_core.config.key_remaps = .empty;
+        hover_core.config.mouse_shift_capture = .never;
+        hover_core.config.links = &.{};
+        hover_core.config.link_osc8 = true;
+        hover_core.config.link_previews = .true;
+        hover_core.size = .{
+            .screen = .{ .width = 100, .height = 100 },
+            .cell = .{ .width = 10, .height = 10 },
+            .padding = .{},
+        };
+        var mutex: rendererpkg.StateMutex = .{};
+        hover_core.io.terminal = try terminal.Terminal.init(std.testing.io, hover_core.alloc, .{ .cols = 10, .rows = 10 });
+        defer hover_core.io.terminal.deinit(hover_core.alloc);
+        {
+            var stream = hover_core.io.terminal.vtStream();
+            defer stream.deinit();
+            stream.nextSlice("\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\");
+        }
+        hover_core.renderer_state.mutex = &mutex;
+        hover_core.renderer_state.terminal = &hover_core.io.terminal;
+        hover_core.renderer_thread.wakeup = try @TypeOf(hover_core.renderer_thread.wakeup).init();
+        defer hover_core.renderer_thread.wakeup.deinit();
+
+        for ([_]HWND{ focused.hwnd.?, edit, other_edit }) |recipient| {
+            for ([_]bool{ false, true }) |reporting| {
+                const vk: WPARAM = if (reporting) c.VK_SHIFT else c.VK_CONTROL;
+                var state: [256]u8 = @splat(0);
+                if (reporting) state[c.VK_CONTROL] = 0x80;
+                keyboard.set(&state);
+                host.link_preview_surface = &hovered;
+                hover_core.io.terminal.flags.mouse_event = if (reporting) .normal else .none;
+                hover_core.mouse = .{ .over_link = true, .mods = .{ .ctrl = true, .shift = reporting } };
+                hover_core.renderer_state.mouse.point = .{ .x = 0, .y = 0 };
+                app.refreshHoveredLink(recipient, c.WM_KEYUP, vk);
+                try std.testing.expect(host.link_preview_surface == null);
+                try std.testing.expect(!hover_core.mouse.over_link);
+                try std.testing.expect(hover_core.renderer_state.mouse.point == null);
+
+                // This hidden fixture has no visible preview HWND. The core
+                // must still find the OSC 8 link without another mouse move.
+                state[vk] = 0x80;
+                keyboard.set(&state);
+                app.refreshHoveredLink(recipient, c.WM_KEYDOWN, vk);
+                try std.testing.expect(hover_core.mouse.over_link);
+                try std.testing.expect(hover_core.renderer_state.mouse.point != null);
+            }
+        }
+
+        // Activation must restore a hidden preview even if Ctrl stayed down.
+        hover_core.io.terminal.flags.mouse_event = .none;
+        hover_core.mouse = .{ .mods = .{ .ctrl = true } };
+        hover_core.refreshLinkModifiers(.{ .ctrl = true }, .activation);
+        try std.testing.expect(hover_core.mouse.over_link);
+        hover_core.size.cell.width = 20;
+        try hover_core.handleMessage(.viewport_changed);
+        try std.testing.expect(!hover_core.mouse.over_link);
+        hover_core.size.cell.width = 10;
+        try hover_core.handleMessage(.viewport_changed);
+        try std.testing.expect(hover_core.mouse.over_link);
+
+        // A delivered viewport notification can still fail to copy the URI.
+        host.link_preview_surface = &hovered;
+        {
+            const alloc = hover_core.alloc;
+            defer hover_core.alloc = alloc;
+            hover_core.alloc = std.testing.failing_allocator;
+            try hover_core.handleMessage(.viewport_changed);
+        }
+        try std.testing.expect(host.link_preview_surface == null);
+        try std.testing.expect(!hover_core.mouse.over_link);
+        try std.testing.expect(hover_core.mouse.link_point == null);
+        try std.testing.expect(hover_core.renderer_state.mouse.point == null);
+        hover_core.refreshLinkModifiers(.{ .ctrl = true }, .activation);
+        try std.testing.expect(hover_core.mouse.over_link);
+
+        // Move the link into history, then wheel it under the fixed pointer.
+        {
+            var stream = hover_core.io.terminal.vtStream();
+            defer stream.deinit();
+            stream.nextSlice("\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n");
+        }
+        try hover_core.handleMessage(.viewport_changed);
+        try std.testing.expect(!hover_core.mouse.over_link);
+        hover_core.config.mouse_scroll_multiplier.discrete = 1;
+        try hover_core.scrollCallback(0, 1, .{});
+        try std.testing.expect(hover_core.mouse.over_link);
+        try hover_core.scrollCallback(0, -1, .{});
+        try std.testing.expect(!hover_core.mouse.over_link);
+
+        // Adjusting the selection into history also scrolls without motion.
+        const screen = hover_core.io.terminal.screens.active;
+        const start = screen.pages.pin(.{ .viewport = .{} }).?;
+        try screen.select(terminal.Selection.init(start, start, false));
+        try std.testing.expect(try hover_core.performBindingAction(.{ .adjust_selection = .up }));
+        try std.testing.expect(hover_core.mouse.over_link);
+        screen.clearSelection();
+
+        // A consumed text binding jumps to the bottom. Suppress the PTY
+        // write in this fixture while exercising the real binding path.
+        hover_core.readonly = true;
+        try std.testing.expect(try hover_core.performBindingAction(.{ .text = "x" }));
+        hover_core.readonly = false;
+        try std.testing.expect(screen.viewportIsBottom());
+        try std.testing.expect(!hover_core.mouse.over_link);
+
+        // KAM consumes a key delivered to the hovered pane itself before
+        // keyCallback reaches its usual hover update.
+        hovered.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer hovered.hwnd = null;
+        hover_core.config.vt_kam_allowed = true;
+        hover_core.io.terminal.modes.set(.disable_keyboard, true);
+        hover_core.io.terminal.flags.mouse_event = .none;
+        host.link_preview_surface = &hovered;
+        hover_core.mouse = .{ .over_link = true, .mods = .{ .ctrl = true } };
+        keyboard.set(&@as([256]u8, @splat(0)));
+        app.refreshHoveredLink(hovered.hwnd, c.WM_KEYUP, c.VK_CONTROL);
+        try std.testing.expect(!hover_core.mouse.over_link);
+        try std.testing.expect(host.link_preview_surface == null);
+        hover_core.io.terminal.modes.set(.disable_keyboard, false);
+
+        // The program can start reporting with no motion or key event.
+        hover_core.io.terminal.flags.mouse_event = .normal;
+        host.link_preview_surface = &hovered;
+        hover_core.mouse = .{ .over_link = true, .mods = .{ .ctrl = true } };
+        try hover_core.handleMessage(.{ .set_mouse_shape = .default });
+        try std.testing.expect(host.link_preview_surface == null);
+        try std.testing.expect(!hover_core.mouse.over_link);
+
+        // Right-edge movement belongs to the scrollbar even with reporting
+        // active. The next modifier must not rediscover the previous link.
+        hovered.window_visible = true;
+        hovered.placement = .{ .rect_known = true, .rect = .{ .left = 0, .top = 0, .right = 100, .bottom = 100 } };
+        hovered.scrollbar = .{ .total = 100, .offset = 80, .len = 20 };
+        host.link_preview_surface = &hovered;
+        hover_core.mouse = .{ .over_link = true, .link_point = .{ .x = 0, .y = 0 } };
+        hover_core.renderer_state.mouse.point = .{ .x = 0, .y = 0 };
+        try std.testing.expect(hovered.handleScrollbarProxyMouseMove(hovered.hwnd.?, (5 << 16) | 99));
+        try std.testing.expect(host.link_hover_surface == null);
+        try std.testing.expect(host.link_preview_surface == null);
+        try std.testing.expect(hovered.cursor_pos.x < 0);
+        try std.testing.expect(!hover_core.mouse.over_link);
+        try std.testing.expect(hover_core.mouse.link_point == null);
+        try std.testing.expect(hover_core.renderer_state.mouse.point == null);
+        const generation = hover_core.renderer_state.handoff_gen.load(.monotonic);
+        try std.testing.expect(hovered.handleScrollbarProxyMouseMove(hovered.hwnd.?, (6 << 16) | 99));
+        try std.testing.expectEqual(generation, hover_core.renderer_state.handoff_gen.load(.monotonic));
     }
 
     test "win32 pointer leave clears core link and renderer positions" {
@@ -4817,6 +5027,7 @@ pub const Surface = struct {
     }
 
     pub fn destroy(self: *Surface) void {
+        if (self.host) |host| host.clearLinkHover(self);
         const alloc = self.app.core_app.alloc;
         const own_hwnd = self.hwnd;
         self.noteBenchmarkMemoryStage(.destroy_begin, null);
@@ -4970,6 +5181,7 @@ pub const Surface = struct {
         const visibility_changed = self.window_visible != visible;
         self.window_visible = visible;
         if (!visible) {
+            if (self.hwnd != null) if (self.host) |host| host.clearLinkHover(self);
             self.deferred_char.clear();
             // A quick-select child cannot exist before the surface HWND.
             // Some structural tests deliberately use partial, HWND-less
@@ -5999,6 +6211,35 @@ test "win32 rollbackFailedSurfaceAttach restores split tree after failed attach"
     try std.testing.expect(split_rollback == null);
     try std.testing.expectEqual(@as(?*Surface, &surface_a), tabs.items[0].focusedSurface());
     try std.testing.expectEqual(@as(?SplitTreeSurface.Node.Handle, null), tabs.items[0].findHandle(&surface_b));
+}
+
+test "win32 link preview rechecks placement on font recreation without a layout" {
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var session: TestSession = .{};
+    try session.init(.{ .core_app = &core_app, .app = &app, .hosts = &.{.{ .storage = &host }} });
+    defer session.deinit();
+    defer {
+        inline for (.{ "chrome_font", "preview_font", "titlebar_caption_icon_font", "titlebar_action_icon_font" }) |name| {
+            if (@field(host, name)) |font| _ = sys.DeleteObject(font);
+        }
+    }
+    const parent = try createTestHostWindow();
+    defer _ = sys.DestroyWindow(parent);
+    host.hwnd = parent;
+    defer host.hwnd = null;
+    var pane: Surface = .{ .app = &app, .host = &host };
+    pane.hwnd = try createTestChromeChild(parent, prompt_label_class);
+    host.link_preview_hwnd = try createTestChromeChild(parent, prompt_label_class);
+    host.link_preview_surface = &pane;
+    defer host.hideLinkPreview();
+    try appendOwnedString(app.core_app.alloc, &host.link_preview_text, "https://example.com");
+    // A placement pass must discard the stale preview for a hidden host.
+    host.recreateChromeFont();
+    try std.testing.expect(host.link_preview_text == null);
 }
 
 test "win32 output starts the scrollbar's heartbeat, and a hidden bar hides its window" {

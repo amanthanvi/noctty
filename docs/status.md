@@ -387,11 +387,12 @@ proves, and per-reader results are in
 
 ### Link previews
 
-`link-previews` is parsed and the shared core emits link-hover preview
-actions, but the Win32 runtime does not render the preview tooltip. The
-Settings control is disabled and says "not supported on Windows"; the config
-key and tested hover tracker remain for compatibility and future wiring.
-Link matching, hover highlighting, and opening work.
+Ctrl+hovering a link (or Ctrl+Shift+hovering while the program is
+receiving mouse reports) shows its URL at the bottom-left of that pane,
+moving to the bottom-right while the pointer covers that left-hand
+footprint. It leaves as soon as the pointer leaves the link or Ctrl is
+released. `link-previews` chooses whether the preview happens for every
+matched URL, only OSC 8 hyperlinks, or never.
 
 ### Status bar
 

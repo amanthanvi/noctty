@@ -6231,7 +6231,7 @@ try {
                 @{ Name = 'OSC 52 clipboard read requests'; Type = [System.Windows.Automation.ControlType]::ComboBox },
                 @{ Name = 'OSC 52 clipboard write requests'; Type = [System.Windows.Automation.ControlType]::ComboBox },
                 @{ Name = 'Clickable URL opening'; Type = [System.Windows.Automation.ControlType]::ComboBox },
-                @{ Name = 'Link preview popups (not supported on Windows)'; Type = [System.Windows.Automation.ControlType]::ComboBox },
+                @{ Name = 'Link preview popups'; Type = [System.Windows.Automation.ControlType]::ComboBox },
                 @{ Name = 'Terminal notifications'; Type = [System.Windows.Automation.ControlType]::CheckBox },
                 @{ Name = 'Clipboard-copy notification'; Type = [System.Windows.Automation.ControlType]::CheckBox },
                 @{ Name = 'Config-reload notification'; Type = [System.Windows.Automation.ControlType]::CheckBox },

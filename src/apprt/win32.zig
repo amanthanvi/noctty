@@ -12998,7 +12998,19 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
         },
         c.WM_ACTIVATEAPP => {
             // Keys a divider drag held may have gone up in the other app.
-            if (host) |v| if (wParam != 0) v.app.reconcilePaneDividerHeldKeys(&App.asyncKeyDown);
+            if (host) |v| {
+                v.link_preview_suspended = wParam == 0;
+                if (wParam != 0) {
+                    v.app.reconcilePaneDividerHeldKeys(&App.asyncKeyDown);
+                    if (v.link_hover_surface) |pane| {
+                        if (pane.core_initialized) pane.core_surface.refreshLinkModifiers(currentMods(), .activation);
+                    }
+                } else {
+                    // A modifier released in another app sends us no key-up.
+                    // Keep the hovered pane for the next modifier event.
+                    v.hideLinkPreview();
+                }
+            }
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
         // Per-host tween heartbeat. Runs at ~16 ms while any chrome
@@ -20940,7 +20952,11 @@ test "win32 pane divider reconciles held keys through the host's WM_ACTIVATEAPP"
     try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
     try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, f24, paneDividerKeyLParam(0x76, false, .press)));
     host.finishPaneDividerDrag(pane_divider_test_content);
+    host.link_hover_surface = &surface_a;
+    host.link_preview_surface = &surface_a;
     _ = hostWindowProc(window, c.WM_ACTIVATEAPP, 0, 0);
+    try std.testing.expect(host.link_preview_surface == null);
+    try std.testing.expect(host.link_hover_surface == &surface_a);
     try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, f24, paneDividerKeyLParam(0x76, false, .repeat)));
     _ = hostWindowProc(window, c.WM_ACTIVATEAPP, 1, 0);
     try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, f24, paneDividerKeyLParam(0x76, false, .repeat)));
