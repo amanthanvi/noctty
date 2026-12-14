@@ -7,10 +7,10 @@ signing path, but it is dormant: it does nothing until the `release`
 environment defines the variables in step 9, and until then every release is
 signed exactly as before, with the self-signed PFX.
 
-The steps are in the order they must happen. Steps 1 to 7 and 9 to 11 are
-yours, in the Azure portal and with `gh`. Step 8 is a pull request. Nothing
-here creates or stores a secret: the release job signs as its own GitHub OIDC
-identity, and every value you put in GitHub is an ordinary variable.
+Steps 1 to 7 establish the signing identity. Step 8 ships support for it
+under the existing key. Complete that rollout before changing the `release`
+environment in step 9. The new backend uses GitHub OIDC and needs no
+long-lived Azure secret.
 
 What it costs: the Basic plan is $9.99 a month for 5,000 signatures. A release
 signs about 20 files, so the plan covers far more releases than this project
@@ -92,10 +92,14 @@ credential**:
 - entity type **Environment**, environment name `release`;
 - name `noctty-release`.
 
-The subject must read `repo:amanthanvi/noctty:environment:release` and the
-audience `api://AzureADTokenExchange`. Do not create a client secret: the
-federated credential is the only way in, and only a job running in the
-`release` environment of this repository can use it.
+Use the exact subject GitHub issues for this repository and its `release`
+environment. A repository with immutable subjects includes the numeric owner
+and repository IDs, for example
+`repo:amanthanvi@<owner-id>/noctty@<repo-id>:environment:release`.
+Older repositories can use `repo:amanthanvi/noctty:environment:release`.
+Check the repository's OIDC subject policy before configuring Entra. Require
+the issuer `https://token.actions.githubusercontent.com` and the audience
+`api://AzureADTokenExchange`. Do not add a wildcard or a client secret.
 
 On the certificate profile from step 5, **Access control (IAM)**, **Add role
 assignment**, role **Artifact Signing Certificate Profile Signer**, member the
@@ -106,7 +110,7 @@ assignment**, role **Artifact Signing Certificate Profile Signer**, member the
 Installed copies of noctty have to learn the EKU before any release is signed
 with it (step 8), so read it once from a signature. On your own machine, give
 yourself the **Artifact Signing Certificate Profile Signer** role on the
-profile as well, then in PowerShell 7:
+profile as well. Run the following commands in PowerShell 7.5 or newer.
 
 This needs the Azure CLI (`az`), the Windows SDK's `signtool.exe`
 (10.0.22621.755 or newer) and the .NET 8 runtime or newer. It uses the same
@@ -138,37 +142,61 @@ EKU is not a secret.
 
 ## 8. Ship the trust rule in a release signed by the current key
 
-This is a pull request, not configuration. The in-app updater and
-`Assert-ReleaseSignature` trust only the pinned leaf key today, and an
-Artifact Signing leaf changes every day, so they have to learn ADR 0006's rule:
-the issuing PCA plus the profile EKU from step 7, declared in
-`src/update/github_releases.zig` as `pinned_publisher_artifact_signing_ekus`.
-Release preflight refuses Artifact Signing until that declaration exists.
+The updater and release scripts read two allowlists from
+`src/update/github_releases.zig`. They check the same signature for both
+properties.
 
-The same change has to cover every other check that assumes one leaf
-certificate:
+- `pinned_publisher_artifact_signing_ekus` identifies the Noctty profile
+  through the subscriber EKU on the code-signing leaf. The general Microsoft
+  EKU alone does not identify the publisher.
+- `pinned_publisher_artifact_signing_pca_tbs_sha256` identifies the policy
+  CA by SHA-256 of its complete DER-encoded TBSCertificate, including its
+  tag and length. Use the PCA in the verified chain. The immediate issuer
+  can be an end-entity issuing CA below it.
 
-- `Assert-ReleaseSignature` in `scripts/signing-trust.ps1`, which
-  `scripts/release-verify-artifacts.ps1` runs before publishing and
-  `scripts/verify-published-release.ps1` runs after;
-- `scripts/verify-published-release.ps1` itself, which requires every file of
-  a release to share one thumbprint and one public key. A release whose
-  signing crosses Artifact Signing's daily renewal carries two leaves from the
-  same profile, and that check would fail after the release is already on
-  GitHub, before Scoop and WinGet. For Artifact Signing it has to require one
-  PCA and one profile EKU instead, and keep the one-leaf rule for PFX
-  releases;
-- the contracts in `test/windows/flagship/contracts` that pin those checks,
-  with a case for two leaves from one profile (accepted) and one for a
-  different profile (rejected).
+A Windows-trusted signature is mandatory for this path. Packaging also
+requires a timestamp. The verifier accepts different leaf certificates
+within a release only when they all match one PCA and one subscriber EKU.
+The legacy PFX path still requires the same pinned key and certificate
+throughout the release.
 
-Release that change with the `release` environment untouched, so the self-signed
-key signs it and every installed copy accepts it. Give it time to reach
-installs before step 9: the updater checks at most once a day, and copies that
-never update in place have to reinstall by hand. This is the overlap step of
-[the rotation runbook](signing-rotation-runbook.md).
+Before the first switch or a profile rotation, validate a timestamped probe
+from step 7 with PowerShell 7.5 or newer from the repository root.
+
+```powershell
+. ./scripts/signing-trust.ps1
+$pins = Get-UpdaterArtifactSigningPins -SourcePath ./src/update/github_releases.zig -Required
+Assert-ReleaseSignature -Path (Join-Path $work 'probe.ps1') -Label 'Profile probe' -AllowedPins @() -ArtifactSigningPins $pins -TrustSelfSigned $false
+```
+
+If the check fails, verify the intended profile and certificate chain
+independently before adding any pins. For a new profile or PCA, keep the
+current pins and add the incoming pins through review. **Rerun the entire
+block above against the updated source.** Confirm that the returned
+`ArtifactSigningIdentity` matches the incoming subscriber EKU and PCA
+digest. Stop before publishing if the probe fails or identifies a different
+signer.
+
+Sign the overlap release with the identity installed copies already trust.
+
+- For the first transition to Azure, use the existing PFX. Keep it available
+  offline for rollback.
+- For a later Azure profile rotation, use the current Azure profile and
+  retain its pins throughout the overlap. Keep that profile available for
+  rollback.
+
+Confirm both installer and portable updates. Allow installed copies time
+to update. Noctty checks at most once per day.
+Copies that skip the overlap release may need a manual reinstall once the
+new identity starts signing releases. A successful preflight checks the
+source pins, but cannot tell which release users have installed.
 
 ## 9. Switch the `release` environment
+
+Wait for the update window in step 8 to close. The commands below are for
+the first transition from the PFX. For a later Azure rotation, update only
+the Azure variables that changed, then continue with step 10. Keep the
+timestamp setting and leave the retired PFX credentials out of the workflow.
 
 ```powershell
 $repo = "amanthanvi/noctty"
@@ -217,7 +245,12 @@ the signer.
 
 ## Rolling back
 
-Set `WINDOWS_CODESIGN_PFX_BASE64`, `WINDOWS_CODESIGN_PFX_PASSWORD` and
-`WINDOWS_CODESIGN_TRUST_SELF_SIGNED` again as they were, delete the five
-`ARTIFACT_SIGNING_*` variables, and release. That works for as long as the
-self-signed pin is still in the updater's allowlist.
+For an Azure profile rotation, restore the previous profile's settings
+while its pins are still trusted. Run release readiness again before
+publishing.
+
+For the first transition, rollback works only while the updater still
+accepts the self-signed pin. Restore `WINDOWS_CODESIGN_PFX_BASE64`,
+`WINDOWS_CODESIGN_PFX_PASSWORD` and `WINDOWS_CODESIGN_TRUST_SELF_SIGNED`,
+remove the five `ARTIFACT_SIGNING_*` variables and run release readiness
+before publishing.

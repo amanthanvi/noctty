@@ -57,6 +57,16 @@ const pinned_publisher_spki_sha256 = [_][Sha256.digest_length]u8{
     },
 };
 
+// ADR 0006. Release verification reads these literal allowlists too. The
+// subscriber EKU survives daily leaf rotation. The PCA pin covers the full
+// TBSCertificate DER (including its tag and length), not the wrapper.
+const pinned_publisher_artifact_signing_ekus = [_][]const u8{
+    "1.3.6.1.4.1.311.97.628917589.770699602.341301057.223061844",
+};
+const pinned_publisher_artifact_signing_pca_tbs_sha256 = [_][]const u8{
+    "33100df4cadaab7a1d369e1fef6c97d865bfb5039387c6bc886e7245bafc5bb8",
+};
+
 pub const State = struct {
     last_checked_at: i64 = 0,
     last_seen_version: ?[]u8 = null,
@@ -3055,7 +3065,7 @@ fn installedPortablePayloadMatches(
 
 /// How a PE inside the portable payload earns trust.
 const PortableBinaryTrust = union(enum) {
-    /// Signed by noctty: the Authenticode signer key must be a pinned one.
+    /// Signed by noctty under one of the updater's publisher policies.
     pinned_publisher,
     /// Microsoft's bundled ConPTY pair, which noctty never re-signs and which
     /// therefore can never satisfy the publisher pin. Bound by the exact bytes
@@ -3370,8 +3380,8 @@ fn readWindowsFileVersion(alloc: Allocator, path: []const u8) !WindowsFileVersio
 
 /// What an Authenticode verdict has to prove about the signer.
 const AuthenticodeTrust = enum {
-    /// The signer key must be one of `pinned_publisher_spki_sha256`. The pin
-    /// is the trust anchor, so an untrusted root is tolerated.
+    /// A pinned leaf key or a trusted Artifact Signing chain and profile.
+    /// Only the leaf key can anchor a signature with an untrusted root.
     pinned_publisher,
     /// The signature must be valid against this machine's trust stores. Used
     /// only where a pinned SHA-256 already fixes the exact bytes, so there is
@@ -3449,6 +3459,7 @@ fn verifyAuthenticodeSignatureFor(
                 return error.InvalidAuthenticodeSignature;
             }
             try verifyPinnedPublisherIdentityFromState(
+                trust_status,
                 data.hWVTStateData orelse return error.UpdatePublisherIdentityUnavailable,
                 wtHelperProvDataFromStateData,
                 wtHelperGetProvSignerFromChain,
@@ -3459,6 +3470,7 @@ fn verifyAuthenticodeSignatureFor(
 }
 
 fn verifyPinnedPublisherIdentityFromState(
+    trust_status: i32,
     state: std.os.windows.HANDLE,
     wtHelperProvDataFromStateData: *const fn (std.os.windows.HANDLE) callconv(.winapi) ?*CryptProviderData,
     wtHelperGetProvSignerFromChain: *const fn (
@@ -3468,20 +3480,56 @@ fn verifyPinnedPublisherIdentityFromState(
         u32,
     ) callconv(.winapi) ?*CryptProviderSgnr,
 ) !void {
-    if (pinned_publisher_spki_sha256.len == 0) return error.UpdatePublisherPinUnavailable;
-
     const provider = wtHelperProvDataFromStateData(state) orelse return error.UpdatePublisherIdentityUnavailable;
+    // The primary signer from this WinVerifyTrust state, never a timestamp
+    // countersigner or a certificate from the message's unverified bag.
     const signer = wtHelperGetProvSignerFromChain(provider, 0, 0, 0) orelse return error.UpdatePublisherIdentityUnavailable;
-    if (signer.csCertChain == 0 or signer.pasCertChain == null) return error.UpdatePublisherIdentityUnavailable;
-
-    const signer_cert = signer.pasCertChain.?[0].pCert orelse return error.UpdatePublisherIdentityUnavailable;
-    const der = signer_cert.pbCertEncoded[0..signer_cert.cbCertEncoded];
-    const spki_hash = try certificateSpkiSha256(der);
-    if (!publisherSpkiHashAllowed(&spki_hash)) return error.UntrustedUpdatePublisher;
+    const chain = signer.pasCertChain orelse return error.UpdatePublisherIdentityUnavailable;
+    return verifyPinnedPublisherChain(trust_status, chain[0..signer.csCertChain], .{
+        .spki_sha256 = &pinned_publisher_spki_sha256,
+        .ekus = &pinned_publisher_artifact_signing_ekus,
+        .pca_tbs_sha256 = &pinned_publisher_artifact_signing_pca_tbs_sha256,
+    });
 }
 
-fn publisherSpkiHashAllowed(spki_hash: *const [Sha256.digest_length]u8) bool {
-    return spkiHashInPinSet(&pinned_publisher_spki_sha256, spki_hash);
+const PublisherPins = struct {
+    spki_sha256: []const [Sha256.digest_length]u8,
+    ekus: []const []const u8,
+    pca_tbs_sha256: []const []const u8,
+};
+
+fn verifyPinnedPublisherChain(
+    trust_status: i32,
+    chain: []const CryptProviderCert,
+    comptime pins: PublisherPins,
+) !void {
+    if (!authenticodeStatusAllowsPinnedPublisherCheck(trust_status)) return error.InvalidAuthenticodeSignature;
+    if (chain.len == 0) return error.UpdatePublisherIdentityUnavailable;
+    const leaf = try chain[0].der();
+    const spki_hash = try certificateSpkiSha256(leaf);
+    if (spkiHashInPinSet(pins.spki_sha256, &spki_hash)) return;
+
+    // The PCA can sit above the issuing CA, so check every intermediate
+    // certificate in this trusted chain, excluding the leaf and root.
+    if (trust_status != 0 or chain.len < 3) return error.UntrustedUpdatePublisher;
+    if (chain[0].cbStruct != @sizeOf(CryptProviderCert)) return error.UpdatePublisherIdentityUnavailable;
+    const eku = try certificateSubscriberEku(leaf) orelse return error.UntrustedUpdatePublisher;
+    if (!subscriberEkuAllowed(eku, pins.ekus)) return error.UntrustedUpdatePublisher;
+    var found_pca = false;
+    for (chain[1 .. chain.len - 1]) |*intermediate| {
+        if (intermediate.cbStruct != @sizeOf(CryptProviderCert)) return error.UpdatePublisherIdentityUnavailable;
+        const tbs = try certificateTbs(try intermediate.der());
+        var digest: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(tbs, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        for (pins.pca_tbs_sha256) |pin| {
+            if (!std.mem.eql(u8, &hex, pin)) continue;
+            if (found_pca) return error.UntrustedUpdatePublisher;
+            found_pca = true;
+            break;
+        }
+    }
+    if (!found_pca) return error.UntrustedUpdatePublisher;
 }
 
 /// Membership test over an arbitrary pin set so rotation-sized allowlists
@@ -3498,6 +3546,117 @@ fn spkiHashInPinSet(
 
 fn authenticodeStatusAllowsPinnedPublisherCheck(status: i32) bool {
     return status == 0 or status == cert_e_untrusted_root;
+}
+
+const Oid = std.crypto.codecs.asn1.Oid;
+
+fn subscriberEkuAllowed(eku: []const u8, comptime pins: []const []const u8) bool {
+    inline for (pins) |pin| {
+        // Encoding the four large decimal arcs exceeds the default comptime
+        // branch limit. Compare DER bytes directly, without decoding untrusted
+        // arcs into fixed-width integers or looking up OID display names.
+        const encoded = comptime blk: {
+            @setEvalBranchQuota(50_000);
+            break :blk Oid.fromDotComptime(pin).encoded;
+        };
+        if (std.mem.eql(u8, eku, encoded)) return true;
+    }
+    return false;
+}
+
+/// Read only the signed v3 Extended Key Usage extension (2.5.29.37).
+/// Certificate properties, unauthenticated attributes and unrelated
+/// extensions containing the same bytes cannot supply a subscriber EKU.
+fn certificateSubscriberEku(leaf: []const u8) !?[]const u8 {
+    var fields = try singleDer(try certificateTbs(leaf), der_tag_sequence);
+    const version = try takeDer(&fields, der_tag_context_0);
+    if (!std.mem.eql(u8, version, "\x02\x01\x02")) return error.InvalidCertificate;
+    _ = try takeDer(&fields, 0x02); // serialNumber
+    // signature, issuer, validity, subject, subjectPublicKeyInfo
+    for (0..5) |_| _ = try takeDer(&fields, der_tag_sequence);
+    for ([_]u8{ 0x81, 0x82 }) |tag| { // optional issuer/subject unique IDs
+        if (fields.len != 0 and fields[0] == tag) _ = try takeDer(&fields, tag);
+    }
+    if (fields.len == 0) return null;
+    var extensions = try singleDer(try singleDer(fields, 0xa3), der_tag_sequence);
+    var eku: ?[]const u8 = null;
+    while (extensions.len != 0) {
+        var extension = try takeDer(&extensions, der_tag_sequence);
+        const id = try takeDerOid(&extension);
+        if (extension.len != 0 and extension[0] == 0x01) {
+            // critical BOOLEAN DEFAULT FALSE: DER omits the default.
+            if (!std.mem.eql(u8, try takeDer(&extension, 0x01), "\xff")) return error.InvalidDer;
+        }
+        const value = try singleDer(extension, 0x04); // extnValue OCTET STRING
+        if (!std.mem.eql(u8, id, Oid.fromDotComptime("2.5.29.37").encoded)) continue;
+        if (eku != null) return error.InvalidCertificate;
+        eku = value;
+    }
+
+    const prefix = Oid.fromDotComptime("1.3.6.1.4.1.311.97").encoded;
+    const signing = Oid.fromDotComptime("1.3.6.1.5.5.7.3.3").encoded;
+    var usages = try singleDer(eku orelse return null, der_tag_sequence);
+    var code_signing = false;
+    var subscriber: ?[]const u8 = null;
+    while (usages.len != 0) {
+        const usage = try takeDerOid(&usages);
+        if (std.mem.eql(u8, usage, signing)) code_signing = true;
+        if (!std.mem.startsWith(u8, usage, prefix)) continue;
+        // The shared .1.0 usage accompanies the unique four-arc profile.
+        const suffix = usage[prefix.len..];
+        if (std.mem.eql(u8, suffix, "\x01\x00")) continue;
+        var arcs: usize = 0;
+        for (suffix) |byte| {
+            if (byte & 0x80 == 0) arcs += 1;
+        }
+        if (arcs != 4 or subscriber != null or std.mem.eql(u8, suffix, "\x00\x00\x00\x00"))
+            return error.InvalidCertificate;
+        subscriber = usage;
+    }
+    return if (code_signing) subscriber else null;
+}
+
+/// Preserve the exact TBSCertificate TLV, including the SEQUENCE header.
+fn certificateTbs(cert_der: []const u8) ![]const u8 {
+    var cert = try singleDer(cert_der, der_tag_sequence);
+    const body = cert;
+    _ = try takeDer(&cert, der_tag_sequence);
+    const tbs = body[0 .. body.len - cert.len];
+    _ = try takeDer(&cert, der_tag_sequence); // signatureAlgorithm
+    const signature = try singleDer(cert, 0x03); // signatureValue BIT STRING
+    if (signature.len < 2 or signature[0] != 0) return error.InvalidCertificate;
+    return tbs;
+}
+
+/// Consume exactly one child within its parent's bounds. Require minimal
+/// lengths for the Artifact Signing policy without changing legacy SPKI reads.
+fn takeDer(bytes: *[]const u8, tag: u8) ![]const u8 {
+    const input = bytes.*;
+    const elem = try readDerElement(input, 0);
+    if (elem.tag != tag) return error.InvalidDer;
+    const value = input[elem.content_start..elem.end];
+    if (elem.content_start > 2 and (value.len < 128 or input[2] == 0)) return error.InvalidDer;
+    bytes.* = input[elem.end..];
+    return value;
+}
+
+fn singleDer(bytes: []const u8, tag: u8) ![]const u8 {
+    var remaining = bytes;
+    const value = try takeDer(&remaining, tag);
+    if (remaining.len != 0) return error.InvalidDer;
+    return value;
+}
+
+fn takeDerOid(bytes: *[]const u8) ![]const u8 {
+    const encoded = try takeDer(bytes, 0x06);
+    if (encoded.len == 0) return error.InvalidDer;
+    var first = true;
+    for (encoded) |byte| {
+        if (first and byte == 0x80) return error.InvalidDer;
+        first = byte & 0x80 == 0;
+    }
+    if (!first) return error.InvalidDer;
+    return encoded;
 }
 
 fn certificateSpkiSha256(cert_der: []const u8) ![Sha256.digest_length]u8 {
@@ -3624,7 +3783,7 @@ const WinTrustData = extern struct {
 
 const CertContext = extern struct {
     dwCertEncodingType: u32,
-    pbCertEncoded: [*]const u8,
+    pbCertEncoded: ?[*]const u8,
     cbCertEncoded: u32,
     pCertInfo: ?*anyopaque,
     hCertStore: ?*anyopaque,
@@ -3666,6 +3825,12 @@ const CryptProviderCert = extern struct {
     dwCtlError: u32,
     fIsCyclic: i32,
     pChainElement: ?*const anyopaque,
+
+    fn der(self: *const CryptProviderCert) ![]const u8 {
+        const cert = self.pCert orelse return error.UpdatePublisherIdentityUnavailable;
+        const bytes = cert.pbCertEncoded orelse return error.UpdatePublisherIdentityUnavailable;
+        return bytes[0..cert.cbCertEncoded];
+    }
 };
 
 fn shouldCheckNetwork(state: *const State, release_feed_url: []const u8, now: i64) bool {
@@ -6963,11 +7128,11 @@ test "locked staged installer rejects replacement until launch handoff" {
 
 test "windows updater publisher SPKI pin allowlist is fail closed" {
     var allowed = pinned_publisher_spki_sha256[0];
-    try std.testing.expect(publisherSpkiHashAllowed(&allowed));
+    try std.testing.expect(spkiHashInPinSet(&pinned_publisher_spki_sha256, &allowed));
 
     var rejected = allowed;
     rejected[0] ^= 0xff;
-    try std.testing.expect(!publisherSpkiHashAllowed(&rejected));
+    try std.testing.expect(!spkiHashInPinSet(&pinned_publisher_spki_sha256, &rejected));
 }
 
 test "windows updater publisher SPKI pin allowlist accepts every rotation pin" {
@@ -7004,6 +7169,146 @@ test "WinTrust certificate chain entry matches SDK ABI" {
     try std.testing.expectEqual(expected_size, @sizeOf(CryptProviderCert));
     try std.testing.expectEqual(expected_cert_offset, @offsetOf(CryptProviderCert, "pCert"));
     try std.testing.expectEqual(expected_chain_offset, @offsetOf(CryptProviderCert, "pChainElement"));
+    // wintrust.h uses pshpack8. Both x64 and arm64 index this array at
+    // 88-byte intervals, with pasCertChain at offset 16 of the signer.
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(CryptProviderSgnr, "pasCertChain"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(CryptProviderSgnr, "csCertChain"));
+    try std.testing.expectEqual(@as(usize, if (@sizeOf(usize) == 8) 64 else 44), @sizeOf(CryptProviderSgnr));
+    try std.testing.expectEqual(@as(usize, if (@sizeOf(usize) == 8) 40 else 20), @sizeOf(CertContext));
+    try std.testing.expectEqual(@sizeOf(usize), @offsetOf(CertContext, "pbCertEncoded"));
+    try std.testing.expectEqual(2 * @sizeOf(usize), @offsetOf(CertContext, "cbCertEncoded"));
+}
+
+/// Minimal DER envelopes for the identity check after WinVerifyTrust. No
+/// private keys, certificate store access or dependency on today's validity.
+const PublisherFixture = struct {
+    const signing = "\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x03";
+    const generic = &[_]u8{ 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x61, 0x01, 0x00 };
+    const profile = &[_]u8{ 0x06, 0x0e, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x61, 0x81, 0x00, 0x81, 0x01, 0x03, 0x04 };
+    const other = profile[0 .. profile.len - 1] ++ "\x05";
+    const eku_id = &[_]u8{ 0x06, 0x03, 0x55, 0x1d, 0x25 };
+    const usages = signing ++ generic ++ profile;
+    const pins = PublisherPins{
+        // SHA-256 of the fixture's key 5 SPKI and key 3 TBSCertificate,
+        // calculated independently of the updater's DER reader.
+        .spki_sha256 = &.{parseSha256Hex("8004968cce0a6192d87a93466904512c380d534926f97d434351952e5c7846d8") catch unreachable},
+        .ekus = &.{ "1.3.6.1.4.1.311.97.8.7.6.5", "1.3.6.1.4.1.311.97.128.129.3.4" },
+        .pca_tbs_sha256 = &.{"fb1e14d50b2eeee764ac954111afa4be1c89c195f427fc5401853fff5e599fb7"},
+    };
+
+    fn tlv(comptime tag: u8, comptime value: []const u8) []const u8 {
+        const header = if (value.len < 128)
+            [_]u8{ tag, value.len }
+        else
+            [_]u8{ tag, 0x81, value.len };
+        return header ++ value;
+    }
+
+    fn extension(comptime id: []const u8, comptime oids: []const u8) []const u8 {
+        return tlv(0x30, id ++ tlv(0x04, tlv(0x30, oids)));
+    }
+
+    fn cert(comptime key: u8, comptime extensions: []const u8) CertContext {
+        const fields = &[_]u8{ 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00 } ++
+            &[_]u8{ 0x30, 0x08, 0x30, 0x00, 0x03, 0x04, 0x00, 0xaa, 0xbb } ++ [_]u8{key};
+        const ext = if (extensions.len == 0) "" else tlv(0xa3, tlv(0x30, extensions));
+        const bytes = tlv(0x30, tlv(0x30, fields ++ ext) ++ &[_]u8{ 0x30, 0x00, 0x03, 0x02, 0x00, 0x01 });
+        return .{
+            .dwCertEncodingType = 1,
+            .pbCertEncoded = bytes.ptr,
+            .cbCertEncoded = bytes.len,
+            .pCertInfo = null,
+            .hCertStore = null,
+        };
+    }
+
+    fn entry(ctx: *const CertContext) CryptProviderCert {
+        var result = std.mem.zeroes(CryptProviderCert);
+        result.cbStruct = @sizeOf(CryptProviderCert);
+        result.pCert = ctx;
+        return result;
+    }
+};
+
+test "windows updater binds the signer profile to a trusted intermediate PCA across leaf rotation" {
+    const F = PublisherFixture;
+    const expectError = std.testing.expectError;
+    const leaf = comptime F.cert(1, F.extension(F.eku_id, F.usages));
+    const renewed = comptime F.cert(2, F.extension(F.eku_id ++ "\x01\x01\xff", F.usages));
+    const pca = comptime F.cert(3, "");
+    const other = comptime F.cert(4, "");
+    const wrong_profile = comptime F.cert(1, F.extension(F.eku_id, F.signing ++ F.generic ++ F.other));
+    var chain = [_]CryptProviderCert{ F.entry(&leaf), F.entry(&other), F.entry(&pca), F.entry(&other) };
+    try verifyPinnedPublisherChain(0, &chain, F.pins);
+    chain[0] = F.entry(&renewed);
+    try verifyPinnedPublisherChain(0, &chain, F.pins);
+    const bad_digest: i32 = @bitCast(@as(u32, 0x80096010));
+    try expectError(error.InvalidAuthenticodeSignature, verifyPinnedPublisherChain(bad_digest, &chain, F.pins));
+    try expectError(error.UntrustedUpdatePublisher, verifyPinnedPublisherChain(cert_e_untrusted_root, &chain, F.pins));
+    try expectError(error.UntrustedUpdatePublisher, verifyPinnedPublisherChain(0, chain[0..3], F.pins)); // PCA as root
+    try expectError(error.UntrustedUpdatePublisher, verifyPinnedPublisherChain(0, chain[0..2], F.pins));
+    chain[0] = F.entry(&wrong_profile);
+    try expectError(error.UntrustedUpdatePublisher, verifyPinnedPublisherChain(0, &chain, F.pins));
+    chain[0] = F.entry(&leaf);
+    chain[2] = F.entry(&other);
+    try expectError(error.UntrustedUpdatePublisher, verifyPinnedPublisherChain(0, &chain, F.pins));
+    chain[1] = F.entry(&pca);
+    try verifyPinnedPublisherChain(0, &chain, F.pins);
+    chain[2] = F.entry(&pca);
+    try expectError(error.UntrustedUpdatePublisher, verifyPinnedPublisherChain(0, &chain, F.pins));
+    chain[1].cbStruct -= 1;
+    try expectError(error.UpdatePublisherIdentityUnavailable, verifyPinnedPublisherChain(0, &chain, F.pins));
+}
+
+test "windows updater requires explicit signed code signing and one subscriber EKU" {
+    const F = PublisherFixture;
+    const valid = comptime F.extension(F.eku_id, F.usages);
+    const bad = comptime [_][]const u8{
+        "",
+        F.extension(F.eku_id, F.signing ++ F.generic),
+        F.extension(F.eku_id, F.profile),
+        F.extension("\x06\x03\x55\x1d\x24", F.usages),
+        F.extension(F.eku_id ++ "\x01\x01\x00", F.usages),
+        F.extension(F.eku_id, F.signing ++ "\x06\x0c\x2b\x06\x01\x04\x01\x82\x37\x61\x00\x00\x00\x00"),
+        F.extension(F.eku_id, F.usages ++ F.other),
+        valid ++ valid,
+        valid ++ "\x30\x02\x06",
+        F.extension(F.eku_id, F.usages ++ "\x06\x01\x81"),
+        F.extension(F.eku_id, F.usages ++ "\x06\x02\x80\x01"),
+        F.extension(F.eku_id, F.usages ++ "\x06\x81\x01\x01"),
+        F.extension(F.eku_id, F.usages ++ "\x05\x00"),
+        F.tlv(0x30, F.eku_id ++ F.tlv(0x04, F.tlv(0x30, F.usages) ++ "\x00")),
+    };
+    inline for (bad) |extensions| {
+        const leaf = comptime F.cert(1, extensions);
+        const der = try F.entry(&leaf).der();
+        try std.testing.expect((certificateSubscriberEku(der) catch null) == null);
+    }
+}
+
+test "windows updater rejects truncated and trailing issuer certificate data" {
+    const F = PublisherFixture;
+    const pca = comptime F.cert(3, "");
+    const der = try F.entry(&pca).der();
+    for (0..der.len) |len| {
+        try std.testing.expectError(error.InvalidDer, certificateTbs(der[0..len]));
+    }
+    var trailing: [pca.cbCertEncoded + 1]u8 = undefined;
+    @memcpy(trailing[0..der.len], der);
+    trailing[der.len] = 0;
+    try std.testing.expectError(error.InvalidDer, certificateTbs(&trailing));
+}
+
+test "windows updater still allows only the pinned legacy key to anchor an untrusted root" {
+    const F = PublisherFixture;
+    const legacy = comptime F.cert(5, "");
+    const other = comptime F.cert(4, "");
+    const chain = [_]CryptProviderCert{F.entry(&legacy)};
+    try verifyPinnedPublisherChain(0, &chain, F.pins);
+    try verifyPinnedPublisherChain(cert_e_untrusted_root, &chain, F.pins);
+    try std.testing.expectError(error.InvalidAuthenticodeSignature, verifyPinnedPublisherChain(-1, &chain, F.pins));
+    try std.testing.expectError(error.UntrustedUpdatePublisher, verifyPinnedPublisherChain(cert_e_untrusted_root, &.{F.entry(&other)}, F.pins));
+    try std.testing.expectError(error.UpdatePublisherIdentityUnavailable, verifyPinnedPublisherChain(0, &.{}, F.pins));
 }
 
 test "windows updater publisher pin only overrides untrusted root" {

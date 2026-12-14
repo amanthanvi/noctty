@@ -1,42 +1,19 @@
 # Rotate the release signing key
 
-The in-app updater refuses any installer whose Authenticode signer public key
-is not in the allowlist compiled into `src/update/github_releases.zig`
-(`pinned_publisher_spki_sha256`). Changing the signing key therefore changes
-what already-installed copies will accept, so the new key has to reach users
-_before_ it starts signing releases. That is the overlap procedure in
-[ADR 0005](adr/0005-pin-updater-publisher-public-keys.md), written out here as
-steps. Every step is an owner action in the `release` environment or an
-ordinary pull request; none of it is automated.
-
-Run every command in PowerShell 7.5 or newer. `Import-CodeSigningCertificate`
-requires `X509CertificateLoader` (.NET 9) and refuses to run without it. Never
-paste a PFX, a PFX password, or a signing account credential into a file, a
-log, or a commit.
+For a PFX-backed release, the updater pins the signer's public key in
+`pinned_publisher_spki_sha256` in `src/update/github_releases.zig`.
+Installed copies must learn the next identity before it starts signing
+releases. This runbook describes the PFX rotation from
+[ADR 0005](adr/0005-pin-updater-publisher-public-keys.md). Use PowerShell 7.5
+or newer. Never paste a PFX, password or credential into a log or commit.
 
 ## Scope
 
-This is the procedure for the signing backend the repository has today: a
-PFX loaded from `WINDOWS_CODESIGN_PFX_BASE64`, a leaf-SPKI pin, and the
-`signtool /f /p` path in `scripts/package-windows.ps1`. It carries a rotation
-to any replacement key that is also delivered as a PFX — which, since
-2023-06-01, means a self-signed key or an existing certificate, not a newly
-issued OV one.
-
-It is **not**, on its own, the migration to
-[ADR 0006](adr/0006-code-signing-certificate-decision.md)'s recommendation.
-Azure Artifact Signing has no PFX to load, no stable leaf public key to pin,
-and no `/f` argument. Steps 1, 2, and the `release`-secret commands in step 5
-do not apply to it. Migrating there needs three repository changes. Two have
-landed and are dormant: the `/dlib` + `/dmdf` signing mode in
-`scripts/package-windows.ps1`, and GitHub OIDC in place of the PFX secrets,
-both selected only by the `ARTIFACT_SIGNING_*` variables. The third has not:
-the pin rule rewritten to require the issuing PCA plus the certificate
-profile's custom EKU, which release preflight waits for before it lets
-Artifact Signing sign. Steps 3, 4, 6, and 7 then carry the rollout, with "the
-new pin" meaning that PCA-plus-EKU rule rather than an SPKI hash.
-[The Artifact Signing runbook](artifact-signing-runbook.md) has the whole
-sequence.
+The commands below apply to a PFX with a stable signing key. For Azure
+Artifact Signing, follow [the Artifact Signing runbook](artifact-signing-runbook.md).
+That path uses GitHub OIDC and checks the policy CA and subscriber EKU
+together because the leaf certificate rotates daily. Both paths require
+an overlap release signed by the previous identity.
 
 ## 0. Before you start
 
