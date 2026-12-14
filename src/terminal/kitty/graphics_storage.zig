@@ -445,6 +445,17 @@ pub const ImageStorage = struct {
 
         const gop = self.images.getOrPutAssumeCapacity(img.id);
 
+        // A host can replace a frame's target directly, bypassing the
+        // stream. Cancel before a snapshot can rebind the pending edit
+        // to the new transmission, even if the old image was evicted.
+        if (self.loading) |loading| {
+            if (loading.frame != null and loading.response.id == img.id) {
+                loading.destroy(alloc);
+                self.loading = null;
+                self.discarding_frame = true;
+            }
+        }
+
         log.debug("addImage image={}", .{img.withoutData()});
 
         if (gop.found_existing) {

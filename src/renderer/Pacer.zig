@@ -254,6 +254,9 @@ pub fn turn(self: *Pacer, trigger: Trigger, frame: anytype) void {
                     self.draw(frame);
                 }
                 if (!t.animation) self.reconcileAnimation(&t, frame, frame.inputs());
+                // The UI can drop the last shader pipeline between ticks.
+                // Hand any update that relied on that timer to the follow-up.
+                if (self.owesUpdate()) t.followup = true;
             },
             .blink => self.blinkDue(&t, frame),
         },

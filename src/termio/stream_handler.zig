@@ -3808,6 +3808,37 @@ test "KITTYANIM: a failed snapshot after a tick retries at the pane cadence with
     try testing.expectEqual(3, sim.presents().len);
 }
 
+test "KITTYANIM: an update failure on the last shader tick still gets a retry" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    var sim: @import("../renderer/pacer_sim.zig") = .{
+        .kitty_terminal = &h.term,
+        .shader = .always,
+        .saver = true,
+    };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 49);
+    // The UI found no shader pipelines. The next tick is also due
+    // to advance Kitty, and discovers the change after the update.
+    sim.shader = null;
+    sim.fail_update = true;
+    sim.advanceTo(sim.runsAtNs(.animation).?);
+    try sim.run(&pacer, 0);
+    try testing.expect(pacer.update_owed);
+    try testing.expect(!sim.pending(.animation));
+    sim.fail_update = false;
+    sim.advanceTo(sim.runsAtNs(.followup) orelse return error.MissingRetry);
+    try sim.run(&pacer, 0);
+    try testing.expect(!pacer.update_owed);
+    try testing.expectEqual(3, sim.presents().len);
+    try testing.expect(sim.pending(.animation));
+}
+
 test "KITTYANIM: changing a gap can shorten a deadline without drawing at a stale one" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -3948,6 +3979,21 @@ test "KITTYANIM: control and compose use frame numbers, report errors and respec
     try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=9;ENOENT: image not found\x1b\\");
 }
 
+test "KITTYANIM: decode errors identify the requested frame even across chunks" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestImage(&h, 1);
+    const reply = "\x1b_Gi=1,r=1;ENODATA: insufficient data\x1b\\";
+    h.stream.nextSlice("\x1b_Ga=f,i=1,r=1,f=24,s=3,v=1;/wAA\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, reply);
+    h.stream.nextSlice("\x1b_Ga=f,i=1,r=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    h.stream.nextSlice("\x1b_Gm=0;////\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, reply);
+}
+
 test "KITTYANIM: frame continuations inherit quiet and survive a playback tick" {
     const alloc = std.testing.allocator;
     var h: TestStream = undefined;
@@ -3999,6 +4045,54 @@ test "KITTYANIM: rejected frame consumes its tail without starting a stray image
     try expectNoTermioMessage(&h);
     try std.testing.expectEqual(@as(usize, 0), storage.images.count());
     try expectKittyStaticLoad(&h);
+}
+
+test "KITTYANIM: a rejected frame's tail can finish on the other screen" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const primary = &h.term.screens.active.kitty_images;
+    h.stream.nextSlice("\x1b_Ga=f,i=9,f=24,s=3,v=1,m=1,q=2;/wAA\x1b\\");
+    h.stream.nextSlice("\x1b[?1049h\x1b_Gm=1;////\x1b\\");
+    try testing.expectEqual(.alternate, h.term.screens.active_key);
+    try testing.expect(h.term.screens.active.kitty_images.loading == null);
+    h.stream.nextSlice("\x1b_Gm=0;AAD/\x1b\\\x1b[?1049l");
+    try testing.expectEqual(.primary, h.term.screens.active_key);
+    try testing.expect(!primary.discarding_frame);
+    try expectKittyStaticLoad(&h);
+
+    // A delete on the other screen also cancels the rejected upload.
+    h.stream.nextSlice("\x1b[?1049h\x1b_Ga=f,i=9,m=1,q=2;/wAA\x1b\\");
+    const alternate = &h.term.screens.active.kitty_images;
+    try testing.expect(alternate.discarding_frame);
+    h.stream.nextSlice("\x1b[?1049l\x1b_Ga=d,d=I,i=2\x1b\\");
+    try testing.expect(!alternate.discarding_frame);
+    try expectKittyStaticLoad(&h);
+}
+
+test "KITTYANIM: fully clipped frame edits keep RGB storage and still change the gap" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    storage.total_limit = 6;
+    h.stream.nextSlice("\x1b_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\x1b\\" ++
+        "\x1b_Ga=t,f=24,s=1,v=1,i=2,q=2;////\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=f,i=1,r=1,f=24,s=1,v=1,x=1;AP8A\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=1;OK\x1b\\");
+    try testing.expect(storage.imageById(2) != null);
+    try testing.expect(storage.imageById(1).?.animation == null);
+    h.stream.nextSlice("\x1b_Ga=f,i=1,r=1,f=24,s=1,v=1,y=1,z=67;AP8A\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=1;OK\x1b\\");
+    const img = storage.imageById(1).?;
+    try testing.expectEqual(67, img.animation.?.gapAt(0));
+    try testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, img.data.bytes().?);
+    try testing.expectEqual(6, storage.total_bytes);
+    try testing.expect(storage.imageById(2) != null);
 }
 
 test "KITTYANIM: an impossible append preserves the animation and every other image" {

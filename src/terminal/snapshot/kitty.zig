@@ -2995,6 +2995,42 @@ test "KITTYANIM: a restored frame chunk stays bound to its resolved image ID" {
     }
 }
 
+test "KITTYANIM: replacing the target cancels a pending edit before snapshot" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var t = try testTerminal(4, 2);
+    defer t.deinit(alloc);
+    const images = &t.screens.active.kitty_images;
+    try testCommand(&t, "a=t,f=32,s=1,v=1,i=1,q=2", &.{ 255, 0, 0, 255 });
+    try testCommand(&t, "a=f,f=32,s=1,v=1,i=1,r=1,m=1", &.{ 0, 0, 255 });
+    try testing.expect(images.loading.?.frame != null);
+    const replacement = [_]u8{ 0, 255, 0, 255 };
+    {
+        const data = try alloc.dupe(u8, &replacement);
+        errdefer alloc.free(data);
+        try images.addImage(testing.io, alloc, t.screens.active, .{
+            .id = 1,
+            .width = 1,
+            .height = 1,
+            .format = .rgba,
+            .data = .{ .complete = data },
+        });
+    }
+    const bytes = try testEncode(&t);
+    defer alloc.free(bytes);
+    var restored = try testDecode(bytes, test_decode_options);
+    defer restored.deinit(alloc);
+    for ([_]*Terminal{ &restored, &t }) |target| {
+        var final = try graphics_command.Parser.parseString(alloc, "m=0;/w==");
+        defer final.deinit(alloc);
+        const reply = target.kittyGraphics(testing.io, alloc, &final);
+        const storage = &target.screens.active.kitty_images;
+        try testing.expectEqualSlices(u8, &replacement, storage.imageById(1).?.data.bytes().?);
+        try testing.expect(reply == null);
+        try testing.expect(storage.loading == null and !storage.discarding_frame);
+    }
+}
+
 test "KITTYANIM: restored rejection discards bare chunks even without an image" {
     if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
     const alloc = testing.allocator;

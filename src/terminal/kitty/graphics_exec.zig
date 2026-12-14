@@ -50,14 +50,21 @@ pub fn execute(
     // ENOENT or conflicting identifiers). Reply once, then discard its
     // remaining chunks, including bare m=... commands parsed as a=t.
     const images = &terminal.screens.active.kitty_images;
-    if (images.discarding_frame) switch (cmd.control) {
+    switch (cmd.control) {
         .transmit, .transmit_and_display, .transmit_animation_frame => {
+            // A screen switch doesn't end the byte stream. The rejection
+            // stays on its original screen until the tail or a new medium.
             const tx = cmd.transmission().?;
-            images.discarding_frame = tx.medium == .direct and tx.more_chunks;
-            if (tx.medium == .direct) return null;
+            var it = terminal.screens.all.iterator();
+            while (it.next()) |entry| {
+                const storage = &entry.value.*.kitty_images;
+                if (!storage.discarding_frame) continue;
+                storage.discarding_frame = tx.medium == .direct and tx.more_chunks;
+                if (tx.medium == .direct) return null;
+            }
         },
         else => {},
-    };
+    }
     defer if (cmd.control == .transmit_animation_frame and images.loading == null) {
         const tx = cmd.control.transmit_animation_frame.transmission;
         images.discarding_frame = tx.medium == .direct and tx.more_chunks;
@@ -564,7 +571,7 @@ fn transmitAnimationFrame(
         .cmd = f,
         .image_transmission = img.transmission,
     };
-    loading.response.id = img.id;
+    loading.response = result;
 
     // Chunked: store the loading state and wait for the rest. The
     // frame parameters above are saved with it; continuation chunks
@@ -633,21 +640,6 @@ fn completeAnimationFrame(
         return result;
     }
 
-    // All composition happens in RGBA; convert both sides as needed.
-    if (frame_img.format != .rgba) {
-        const rgba = pixel.rgbaFromFormat(
-            alloc,
-            frame_img.format,
-            frame_img.data.bytes().?,
-        ) catch |err| {
-            encodeError(&result, err);
-            return result;
-        };
-        frame_img.data.deinit(alloc);
-        frame_img.data = .{ .complete = rgba };
-        frame_img.format = .rgba;
-    }
-
     // Resolve and validate the operation before reserving the root's
     // RGBA expansion and any new frame together.
     const count: u32 = if (img.animation) |anim| anim.frameCount() else 1;
@@ -663,6 +655,33 @@ fn completeAnimationFrame(
         // A restored frame may still be waiting for its payload.
         result.message = "EINVAL: frame data incomplete";
         return result;
+    } else if (f.x >= img.width or f.y >= img.height) {
+        // No pixels overlap. A gap edit needs only animation metadata,
+        // never RGB expansion or eviction of another image.
+        if (f.gap_ms != 0) {
+            const anim = ensureAnimation(alloc, img) catch |err| {
+                encodeError(&result, err);
+                return result;
+            };
+            anim.setGapAt(number - 1, if (f.gap_ms > 0) @intCast(f.gap_ms) else 0);
+            storage.markMutated(io);
+        }
+        return result;
+    }
+
+    // All composition happens in RGBA; convert both sides as needed.
+    if (frame_img.format != .rgba) {
+        const rgba = pixel.rgbaFromFormat(
+            alloc,
+            frame_img.format,
+            frame_img.data.bytes().?,
+        ) catch |err| {
+            encodeError(&result, err);
+            return result;
+        };
+        frame_img.data.deinit(alloc);
+        frame_img.data = .{ .complete = rgba };
+        frame_img.format = .rgba;
     }
 
     const prepared = storage.prepareAnimationChange(
@@ -972,7 +991,8 @@ fn delete(
     const storage = &terminal.screens.active.kitty_images;
 
     // Every delete command aborts an incomplete chunked upload.
-    storage.discarding_frame = false;
+    var it = terminal.screens.all.iterator();
+    while (it.next()) |entry| entry.value.*.kitty_images.discarding_frame = false;
     if (storage.loading) |loading| {
         loading.destroy(alloc);
         storage.loading = null;
