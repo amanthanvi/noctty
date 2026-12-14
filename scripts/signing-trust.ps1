@@ -77,8 +77,10 @@ function Get-UpdaterArtifactSigningPins {
     $pins = @{}
     foreach ($key in $declarations.Keys) {
         $name = $declarations[$key]
+        # Only a closing line ends the array. A rotation comment can contain
+        # braces, and the literal parser below still checks every entry.
         $matchesFound = [regex]::Matches($source,
-            "(?m)^const[ \t]+$name[ \t]*=[ \t]*\[_\]\[\]const[ \t]+u8[ \t]*\{[ \t]*\r?\n(?<body>[^}]*)^\};[ \t]*\r?$")
+            "(?ms)^const[ \t]+$name[ \t]*=[ \t]*\[_\]\[\]const[ \t]+u8[ \t]*\{[ \t]*\r?\n(?<body>.*?)^\};[ \t]*\r?$")
         if ($matchesFound.Count -ne 1) {
             throw "Expected exactly one literal $name declaration in the updater."
         }

@@ -26,7 +26,7 @@ function Test-ArtifactSigningPins {
 
     $ekus = @"
 const pinned_publisher_artifact_signing_ekus = [_][]const u8{
-    // During rotation both subscriber pins may be present.
+    // The old declaration ended with }; keep both pins during rotation.
     "$Profile",
     "$OtherProfile",
 };
@@ -34,7 +34,7 @@ const pinned_publisher_artifact_signing_ekus = [_][]const u8{
     $pcas = @"
 const pinned_publisher_artifact_signing_pca_tbs_sha256 = [_][]const u8{
     "$Pca",
-    "$OtherPca",
+    "$OtherPca", // closing brace } inside a comment
 };
 "@
     $source = "$ekus`n$pcas"
@@ -234,11 +234,11 @@ function Test-ArtifactSigningPolicy {
 function Test-TrustedSignerChain {
     param([Parameter(Mandatory)] [string] $Path)
 
-    # Exercise the real WinTrust success path before replacing the PowerShell
-    # host's embedded signature. No fixture CA goes into a Windows trust store.
+    # Exercise the real WinTrust success path without adding a fixture CA
+    # to any Windows trust store.
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode') {
-        throw 'The PowerShell host fixture needs a trusted embedded signature.'
+        throw 'The WinTrust fixture needs a trusted embedded signature.'
     }
     $chain = Get-VerifiedSignerChain -Path $Path
     $leaf = $signature.SignerCertificate
@@ -439,9 +439,29 @@ const pinned_publisher_spki_sha256 = [_][Sha256.digest_length]u8{
 
     Test-ArtifactSigningPolicy -Directory $tempRoot -LegacySource $updaterSource -LegacyCertificate $certificate
 
+    # Local builds of pwsh may be unsigned. Select an independently signed
+    # fixture before calling the native helper. Never skip a helper failure.
+    $trustedFixture = foreach ($name in 'System.Management.Automation.dll', 'Microsoft.PowerShell.ConsoleHost.dll', 'pwsh.exe') {
+        $candidate = Join-Path $PSHOME $name
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $candidateSignature = Get-AuthenticodeSignature -LiteralPath $candidate
+        if ($candidateSignature.Status -eq 'Valid' -and $candidateSignature.SignatureType -eq 'Authenticode') {
+            $candidate
+            break
+        }
+    }
+    if ($trustedFixture) {
+        Test-TrustedSignerChain -Path $trustedFixture
+    }
+    elseif ($env:GITHUB_ACTIONS -eq 'true' -or $env:CI -eq 'true') {
+        throw 'CI requires a trusted embedded signature for the WinTrust success test.'
+    }
+    else {
+        Write-Warning 'SKIP: WinTrust success test found no trusted signed PowerShell fixture.'
+    }
+
     $signedPath = Join-Path $tempRoot 'signed-host.exe'
     Copy-Item -LiteralPath (Get-Process -Id $PID).Path -Destination $signedPath
-    Test-TrustedSignerChain -Path $signedPath
     $signedResult = Set-AuthenticodeSignature `
         -LiteralPath $signedPath `
         -Certificate $certificate `

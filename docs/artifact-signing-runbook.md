@@ -110,7 +110,7 @@ assignment**, role **Artifact Signing Certificate Profile Signer**, member the
 Installed copies of noctty have to learn the EKU before any release is signed
 with it (step 8), so read it once from a signature. On your own machine, give
 yourself the **Artifact Signing Certificate Profile Signer** role on the
-profile as well, then in PowerShell 7:
+profile as well. Run the following commands in PowerShell 7.5 or newer.
 
 This needs the Azure CLI (`az`), the Windows SDK's `signtool.exe`
 (10.0.22621.755 or newer) and the .NET 8 runtime or newer. It uses the same
@@ -161,7 +161,7 @@ The legacy PFX path still requires the same pinned key and certificate
 throughout the release.
 
 Before the first switch or a profile rotation, validate a timestamped probe
-from step 7 with PowerShell 7 from the repository root.
+from step 7 with PowerShell 7.5 or newer from the repository root.
 
 ```powershell
 . ./scripts/signing-trust.ps1
@@ -169,17 +169,34 @@ $pins = Get-UpdaterArtifactSigningPins -SourcePath ./src/update/github_releases.
 Assert-ReleaseSignature -Path (Join-Path $work 'probe.ps1') -Label 'Profile probe' -AllowedPins @() -ArtifactSigningPins $pins -TrustSelfSigned $false
 ```
 
-If that check fails, verify the profile and certificate chain before adding
-any pins. A new profile or PCA requires a reviewed change to the allowlists.
+If the check fails, verify the intended profile and certificate chain
+independently before adding any pins. For a new profile or PCA, keep the
+current pins and add the incoming pins through review. **Rerun the entire
+block above against the updated source.** Confirm that the returned
+`ArtifactSigningIdentity` matches the incoming subscriber EKU and PCA
+digest. Stop before publishing if the probe fails or identifies a different
+signer.
 
-Publish the overlap release with the existing PFX and confirm both the
-installer and portable update paths. Keep the old key available offline.
-Allow installed copies time to update. Noctty checks at most once per day.
+Sign the overlap release with the identity installed copies already trust.
+
+- For the first transition to Azure, use the existing PFX. Keep it available
+  offline for rollback.
+- For a later Azure profile rotation, use the current Azure profile and
+  retain its pins throughout the overlap. Keep that profile available for
+  rollback.
+
+Confirm both installer and portable updates. Allow installed copies time
+to update. Noctty checks at most once per day.
 Copies that skip the overlap release may need a manual reinstall once the
 new identity starts signing releases. A successful preflight checks the
 source pins, but cannot tell which release users have installed.
 
 ## 9. Switch the `release` environment
+
+Wait for the update window in step 8 to close. The commands below are for
+the first transition from the PFX. For a later Azure rotation, update only
+the Azure variables that changed, then continue with step 10. Keep the
+timestamp setting and leave the retired PFX credentials out of the workflow.
 
 ```powershell
 $repo = "amanthanvi/noctty"
@@ -228,7 +245,12 @@ the signer.
 
 ## Rolling back
 
-Set `WINDOWS_CODESIGN_PFX_BASE64`, `WINDOWS_CODESIGN_PFX_PASSWORD` and
-`WINDOWS_CODESIGN_TRUST_SELF_SIGNED` again as they were, delete the five
-`ARTIFACT_SIGNING_*` variables, and release. That works for as long as the
-self-signed pin is still in the updater's allowlist.
+For an Azure profile rotation, restore the previous profile's settings
+while its pins are still trusted. Run release readiness again before
+publishing.
+
+For the first transition, rollback works only while the updater still
+accepts the self-signed pin. Restore `WINDOWS_CODESIGN_PFX_BASE64`,
+`WINDOWS_CODESIGN_PFX_PASSWORD` and `WINDOWS_CODESIGN_TRUST_SELF_SIGNED`,
+remove the five `ARTIFACT_SIGNING_*` variables and run release readiness
+before publishing.

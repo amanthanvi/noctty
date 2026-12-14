@@ -209,6 +209,54 @@ finally {
     }
 }
 
+# A commented call, a default signer label or a call in a nested branch
+# must not satisfy the release-wide identity check.
+function Test-ReleaseSignerOrder {
+    param([System.Management.Automation.Language.ScriptBlockAst] $Ast)
+
+    $calls = @($Ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -ceq 'Assert-ConsistentReleaseSigner'
+    }, $true))
+    if ($calls.Count -ne 1 -or
+        $calls[0].Extent.Text -cnotmatch '^Assert-ConsistentReleaseSigner\s+-Evidence\s+\$signatureEvidence$') {
+        return $false
+    }
+    $assignment = $calls[0].Parent.Parent
+    if ($assignment -isnot [System.Management.Automation.Language.AssignmentStatementAst] -or
+        $assignment.Left.Extent.Text -cne '$signer' -or $assignment.Right.PipelineElements.Count -ne 1) {
+        return $false
+    }
+    # The artifact verifier runs at script scope. The published verifier
+    # wraps verification in a top-level try/finally for download cleanup.
+    $block = $assignment.Parent
+    if ($block -ne $Ast.EndBlock -and
+        ($block.Parent -isnot [System.Management.Automation.Language.TryStatementAst] -or
+         $block.Parent.Body -ne $block -or $block.Parent.Parent -ne $Ast.EndBlock)) {
+        return $false
+    }
+    $statements = $block.Statements
+    $index = $statements.IndexOf($assignment)
+    if ($index -lt 1) { return $false }
+    $guard = $statements[$index - 1]
+    if ($guard -isnot [System.Management.Automation.Language.IfStatementAst] -or
+        $guard.Clauses[0].Item1.Extent.Text -cnotmatch '^\$signatureEvidence\.Count\s+-ne\s+\$expectedSignatureCount$' -or
+        $guard.Clauses[0].Item2.Statements[0] -isnot [System.Management.Automation.Language.ThrowStatementAst]) {
+        return $false
+    }
+
+    $outputs = @($Ast.FindAll({
+        param($node)
+        ($node -is [System.Management.Automation.Language.IfStatementAst] -and
+            $node.Clauses[0].Item1.Extent.Text -ceq '$PassThru') -or
+        ($node -is [System.Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -ceq 'Write-Host' -and
+            $node.Extent.Text -match 'verification: PASS')
+    }, $true))
+    return $outputs.Count -gt 0 -and $outputs[0].Extent.StartOffset -gt $assignment.Extent.EndOffset
+}
+
 $signingTrustConsumers = @(
     [pscustomobject]@{
         Context = $publishedReleaseVerifier
@@ -227,6 +275,17 @@ foreach ($consumer in $signingTrustConsumers) {
     $ast = Get-ContractPowerShellAst `
         -Content $consumer.Content `
         -Context $consumer.Context
+    if (-not (Test-ReleaseSignerOrder -Ast $ast)) {
+        throw "Check the complete signer evidence before reporting success: $($consumer.Context)"
+    }
+    $commented = $consumer.Content.Replace(
+        '$signer = Assert-ConsistentReleaseSigner -Evidence $signatureEvidence',
+        '$signer = "unchecked" # Assert-ConsistentReleaseSigner -Evidence $signatureEvidence'
+    )
+    $mutant = Get-ContractPowerShellAst -Content $commented -Context 'commented signer check'
+    if (Test-ReleaseSignerOrder -Ast $mutant) {
+        throw "Commented signer check passed the release contract: $($consumer.Context)"
+    }
     foreach ($ownedName in @(
         'Test-SelfSignedTrustStatus',
         'Assert-ReleaseSignature',
@@ -263,7 +322,7 @@ foreach ($consumer in $signingTrustConsumers) {
     if ($imports.Count -ne 1 -or
         $signatureCalls.Count -ne $consumer.ExpectedReleaseSignatureCalls -or
         @($signatureCalls | Where-Object { $_.Extent.Text -notmatch '-ArtifactSigningPins \$artifactSigningPins\b' }).Count -ne 0 -or
-        $consumer.Content -notmatch '(?s)\$artifactSigningPins = Get-UpdaterArtifactSigningPins -SourcePath \$updaterSource.*?\$signatureEvidence = .*?foreach \(\$architecture in .*?\$signatureEvidence\.Count -ne \$expectedSignatureCount.*?Assert-ConsistentReleaseSigner -Evidence \$signatureEvidence' -or
+        $consumer.Content -notmatch '(?s)\$artifactSigningPins = Get-UpdaterArtifactSigningPins -SourcePath \$updaterSource.*?\$signatureEvidence = .*?foreach \(\$architecture in .*?\$signatureEvidence\.Count -ne \$expectedSignatureCount' -or
         $checksumCalls.Count -ne $consumer.ExpectedChecksumCalls -or
         $directTrustCalls.Count -ne 0) {
         throw "Release verification must consume the one shared signing/checksum implementation: $($consumer.Context)"
@@ -784,6 +843,9 @@ $signingBehaviorOutputs = @(
     & pwsh -NoProfile -File $signingTrustTest 2>&1
 )
 $signingBehaviorExitCode = $LASTEXITCODE
+foreach ($line in $signingBehaviorOutputs) {
+    if ([string]$line -match 'SKIP: WinTrust success test') { Write-Warning ([string]$line) }
+}
 $signingBehaviorPassOutputs = @(
     $signingBehaviorOutputs |
         Where-Object { [string]$_ -eq 'signing trust policy tests: PASS' }
@@ -794,7 +856,7 @@ if ($signingBehaviorExitCode -ne 0 -or
 }
 $requiredSigningPolicyTestPins = @(
     'Test-ArtifactSigningPolicy',
-    'Test-TrustedSignerChain -Path $signedPath',
+    'Test-TrustedSignerChain -Path $trustedFixture',
     'Assert-ConsistentReleaseSigner',
     'Set-AuthenticodeSignature',
     'Direct Authenticode verifier accepted a PE with a modified signed body.',
