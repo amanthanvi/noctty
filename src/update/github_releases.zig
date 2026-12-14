@@ -7183,10 +7183,10 @@ test "WinTrust certificate chain entry matches SDK ABI" {
 /// private keys, certificate store access or dependency on today's validity.
 const PublisherFixture = struct {
     const signing = "\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x03";
-    const generic = "\x06\x0a\x2b\x06\x01\x04\x01\x82\x37\x61\x01\x00";
-    const profile = "\x06\x0e\x2b\x06\x01\x04\x01\x82\x37\x61\x81\x00\x81\x01\x03\x04";
+    const generic = &[_]u8{ 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x61, 0x01, 0x00 };
+    const profile = &[_]u8{ 0x06, 0x0e, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x61, 0x81, 0x00, 0x81, 0x01, 0x03, 0x04 };
     const other = profile[0 .. profile.len - 1] ++ "\x05";
-    const eku_id = "\x06\x03\x55\x1d\x25";
+    const eku_id = &[_]u8{ 0x06, 0x03, 0x55, 0x1d, 0x25 };
     const usages = signing ++ generic ++ profile;
     const pins = PublisherPins{
         // SHA-256 of the fixture's key 5 SPKI and key 3 TBSCertificate,
@@ -7209,10 +7209,10 @@ const PublisherFixture = struct {
     }
 
     fn cert(comptime key: u8, comptime extensions: []const u8) CertContext {
-        const fields = "\xa0\x03\x02\x01\x02\x02\x01\x01\x30\x00\x30\x00\x30\x00\x30\x00" ++
-            "\x30\x08\x30\x00\x03\x04\x00\xaa\xbb" ++ [_]u8{key};
+        const fields = &[_]u8{ 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00 } ++
+            &[_]u8{ 0x30, 0x08, 0x30, 0x00, 0x03, 0x04, 0x00, 0xaa, 0xbb } ++ [_]u8{key};
         const ext = if (extensions.len == 0) "" else tlv(0xa3, tlv(0x30, extensions));
-        const bytes = tlv(0x30, tlv(0x30, fields ++ ext) ++ "\x30\x00\x03\x02\x00\x01");
+        const bytes = tlv(0x30, tlv(0x30, fields ++ ext) ++ &[_]u8{ 0x30, 0x00, 0x03, 0x02, 0x00, 0x01 });
         return .{
             .dwCertEncodingType = 1,
             .pbCertEncoded = bytes.ptr,
