@@ -1264,10 +1264,6 @@ pub const App = struct {
             .startup_profile_picker = detectStartupProfilePicker(core_app.alloc),
             .explicit_startup_working_directory = detectExplicitStartupWorkingDirectory(core_app.alloc),
         };
-        // Choose once, before any window or renderer thread can use WGL.
-        // A D3D11 process may first need it long after a config reload.
-        if (!builtin.is_test) wgl.configureAtStartup(self.config.@"windows-opengl-driver" == .mesa);
-
         // Install before any host window exists, so the very first
         // SetWinEventHook registration already has somewhere to deliver.
         win32.cloak_event_app = self;
@@ -1464,7 +1460,10 @@ pub const App = struct {
         self.shell_runtime = win32_shell.runtime.Runtime.init(core_app.alloc);
         self.shell_runtime_initialized = true;
 
-        self.syncStartupConfig();
+        // Commit the process-wide choice before any window can use WGL,
+        // even if the first image only arrives after a later config reload.
+        const startup = self.syncStartupConfig();
+        if (!builtin.is_test) wgl.configureAtStartup(startup.use_mesa);
         self.settings_open_trace = bench_trace.SettingsOpenTrace.init(core_app.alloc);
     }
 
@@ -1476,12 +1475,14 @@ pub const App = struct {
     /// its topology loops are empty. The command line's `launch-layout` is
     /// claimed first, because on a dark system that change drops it from the
     /// app config (`claimStartupLaunchLayout`). Nothing earlier in `init`
-    /// installs an app config.
-    fn syncStartupConfig(self: *App) void {
+    /// installs an app config. Take the driver from the installed config
+    /// after the sync, since the selected theme can supply it.
+    fn syncStartupConfig(self: *App) struct { use_mesa: bool } {
         self.claimStartupLaunchLayout();
         self.syncSystemColorScheme() catch |err| {
             log.warn("initial win32 color scheme sync failed err={}", .{err});
         };
+        return .{ .use_mesa = self.config.@"windows-opengl-driver" == .mesa };
     }
 
     /// Bring OLE and its STA apartment online for in-process COM consumers
@@ -15135,6 +15136,45 @@ test "win32 runtime can initialize config" {
     try std.testing.expect(app.winrt_toast == null);
 }
 
+test "win32 startup selects the OpenGL driver from the synchronized theme" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mesa", .data = "windows-opengl-driver = mesa\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "system", .data = "windows-opengl-driver = system\n" });
+    const mesa = try tmp.dir.realPathFileAlloc(std.testing.io, "mesa", alloc);
+    defer alloc.free(mesa);
+    const system = try tmp.dir.realPathFileAlloc(std.testing.io, "system", alloc);
+    defer alloc.free(system);
+
+    // Begin on the other branch, regardless of the machine's theme. Swap
+    // the two files so the sync must both enable and disable Mesa.
+    const dark = isSystemDarkMode();
+    for ([_]bool{ true, false }) |want_mesa| {
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var session: TestSession = .{};
+        try session.init(.{ .core_app = &core_app, .app = &app });
+        defer session.deinit();
+        defer testFreeConfigProblems(&app, alloc);
+        defer app.releaseStartupLaunchLayout();
+        core_app.config_conditional_state.theme = if (dark) .light else .dark;
+        app.config._conditional_state.theme = core_app.config_conditional_state.theme;
+        const dark_mesa = dark == want_mesa;
+        const arg = try std.fmt.allocPrint(alloc, "--theme=light:{s},dark:{s}", .{
+            if (dark_mesa) system else mesa,
+            if (dark_mesa) mesa else system,
+        });
+        defer alloc.free(arg);
+        try testLoadStartupArgv(&app, &.{arg});
+        try std.testing.expectEqual(!want_mesa, app.config.@"windows-opengl-driver" == .mesa);
+        const startup = app.syncStartupConfig();
+        try std.testing.expectEqual(want_mesa, startup.use_mesa);
+        try std.testing.expectEqual(want_mesa, app.config.@"windows-opengl-driver" == .mesa);
+    }
+}
+
 test "win32 a command-line launch-layout outlasts the color-scheme sync that ends init" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -15169,7 +15209,7 @@ test "win32 a command-line launch-layout outlasts the color-scheme sync that end
         app.config._conditional_state.theme = start;
         const revision = app.config_revision;
         // What `init` ends with.
-        app.syncStartupConfig();
+        _ = app.syncStartupConfig();
         // When it changed, it reloaded, and the `.app` config change installed
         // a new config: the replay's, which carries the new state, when it
         // was conditional.
