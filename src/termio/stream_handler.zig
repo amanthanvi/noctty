@@ -3763,6 +3763,71 @@ fn kittyTestLoop(h: *TestStream) !void {
     try expectNoTermioMessage(h);
 }
 
+test "KITTYANIM: a banner in history stops scheduling until it scrolls back" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    var sim: @import("../renderer/pacer_sim.zig") = .{ .kitty_terminal = &h.term };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 0);
+    try testing.expect(sim.pending(.animation));
+    for (0..30) |_| h.stream.nextSlice("\r\n");
+    try testing.expectEqual(1, h.term.screens.active.kitty_images.imageById(1).?.metadata.placement_count);
+    sim.output(.{});
+    try sim.run(&pacer, 300);
+    try testing.expect(!sim.pending(.animation));
+    const idle = sim.presents().len;
+    try sim.run(&pacer, 300);
+    try testing.expectEqual(idle, sim.presents().len);
+
+    // A slower visible image must not inherit the hidden banner's gap.
+    h.stream.nextSlice("\x1b_Ga=T,i=2,f=24,s=1,v=1,q=2;/wAA\x1b\\" ++
+        "\x1b_Ga=f,i=2,f=24,s=1,v=1,z=500,q=2;AAD/\x1b\\" ++
+        "\x1b_Ga=a,i=2,r=1,z=500,s=3,v=1\x1b\\");
+    sim.output(.{});
+    try sim.run(&pacer, 0);
+    try testing.expectEqual(sim.now_ns / std.time.ns_per_ms + 500, pacer.kitty_due_ms orelse return error.MissingAnimation);
+    h.term.scrollViewport(.top);
+    sim.expose();
+    try sim.run(&pacer, 0);
+    const resumed = sim.presents().len;
+    try sim.run(&pacer, 150);
+    try testing.expect(sim.presents().len > resumed);
+    try testing.expect(sim.pending(.animation));
+}
+
+test "KITTYANIM: a full app mailbox cannot lose the last quiet frame" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    h.stream.nextSlice("\x1b_Ga=a,i=1,s=3,v=2\x1b\\");
+    const anim = h.term.screens.active.kitty_images.imageById(1).?.animation.?;
+    var sim: @import("../renderer/pacer_sim.zig") = .{ .kitty_terminal = &h.term, .saver = true };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 0);
+    sim.fail_present = true;
+    try sim.run(&pacer, 250);
+    try testing.expectEqual(1, anim.current_index);
+    try testing.expectEqual(1, anim.current_loop);
+    try testing.expectEqual(1, sim.presents().len);
+    try testing.expect(!sim.pending(.animation));
+    try testing.expect(sim.pending(.followup));
+    try testing.expect(!sim.reserved);
+    sim.fail_present = false;
+    try sim.run(&pacer, 250);
+    try testing.expectEqual(2, sim.presents().len);
+    try testing.expect(!pacer.repaint_owed and !pacer.update_owed);
+    try testing.expect(!sim.pending(.followup) and !sim.pending(.animation));
+}
+
 test "KITTYANIM: a failed snapshot after a tick retries at the pane cadence without output" {
     const testing = std.testing;
     const alloc = testing.allocator;

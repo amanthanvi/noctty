@@ -139,8 +139,8 @@ clock: Clock,
 /// not wait.
 slot_ms: u64 = 0,
 
-/// An update deferred by pacing, synchronized output or a failed
-/// snapshot is still owed.
+/// An update deferred by pacing, synchronized output, a failed snapshot
+/// or a rejected redraw request is still owed.
 update_owed: bool = false,
 
 /// The apprt is owed pixels (a `wakeNeedsPixels` wake, a `.repaint` change)
@@ -311,11 +311,14 @@ fn pass(self: *Pacer, t: *Turn, kind: Pass, frame: anytype) bool {
             // polls for a clean ESU.
             self.update_owed = updated.held;
             if (updated.held and !present_held) return true;
-            // An owed repaint stays owed when no paint could be queued (a
-            // full app mailbox), so a later pass presents the held frame.
+            // A full app mailbox cancelled the reservation. No paint owns
+            // the retry, even if this was the animation's last deadline.
             if (updated.presented) {
                 self.repaint_owed = false;
                 self.takeSlot(interval_ms);
+            } else {
+                self.repaint_owed = true;
+                self.update_owed = true;
             }
         },
     }

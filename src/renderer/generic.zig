@@ -1827,24 +1827,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // successful beginUpdate must reach endUpdate.
                 const preedit = if (state.preedit) |p| try p.clone(arena_alloc) else null;
 
-                // Advance before both the placement snapshot and the dirty
-                // stamp. A tick changes the displayed image's generation.
-                const kitty_due_ms = if (state.terminal.screens.active.kitty_images.images.count() != 0)
-                    @import("image.zig").kittyAnimationDeadline(
-                        state.terminal,
-                        @import("../os/monotonic.zig").nowNs() / std.time.ns_per_ms,
-                    )
-                else
-                    null;
-
                 // Begin the update of our terminal state. Work that
                 // doesn't require terminal access (e.g. style
                 // denormalization) is deferred to the endUpdate call
                 // outside of this critical section, keeping our lock
                 // hold time as short as possible.
-                try self.terminal_state.beginUpdate(
+                const kitty_due_ms = try @import("image.zig").beginFrameUpdate(
                     self.alloc,
                     state.terminal,
+                    &self.terminal_state,
+                    null,
                 );
 
                 // Cached search pins target row geometry. If the grid

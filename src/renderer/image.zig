@@ -9,13 +9,39 @@ const Overlay = @import("Overlay.zig");
 
 const log = std.log.scoped(.renderer_image);
 
-/// Tick under the same lock as the render snapshot, before it reads the
-/// image generations. The pacer and the snapshot use the same monotonic
-/// clock, so time spent building the frame counts toward its gap.
-pub fn kittyAnimationDeadline(t: *terminal.Terminal, now_ms: u64) ?u64 {
+/// Advance before capturing image generations. Only the newly captured
+/// placements can tell us which deadlines need a renderer wake. The
+/// caller holds the terminal lock and must finish with endUpdate.
+pub fn beginFrameUpdate(
+    alloc: Allocator,
+    t: *terminal.Terminal,
+    state: *terminal.RenderState,
+    test_now_ms: ?u64,
+) Allocator.Error!?u64 {
     const storage = &t.screens.active.kitty_images;
-    const delay = storage.animationTick(global.io(), now_ms) orelse return null;
-    return now_ms +| delay;
+    if (storage.images.count() == 0) {
+        try state.beginUpdate(alloc, t);
+        return null;
+    }
+    const now_ms = test_now_ms orelse @import("../os/monotonic.zig").nowNs() / std.time.ns_per_ms;
+    const delay = storage.animationTick(global.io(), now_ms);
+    try state.beginUpdate(alloc, t);
+    const earliest = now_ms +| (delay orelse return null);
+
+    // Fixed, relative and placeholder placements use the same visibility
+    // rules as kittyUpdate. A faster banner in history must not set the
+    // cadence of a slower image on screen.
+    var due: ?u64 = null;
+    var it = state.imagePlacementIterator();
+    while (it.next()) |p| {
+        const img = storage.images.getPtr(p.image_id) orelse continue;
+        const anim = img.animation orelse continue;
+        const at = anim.next_frame_at_ms;
+        if (at == 0) continue;
+        if (at == earliest) return at;
+        due = @min(due orelse at, at);
+    }
+    return due;
 }
 
 /// Pending image data that needs to be uploaded to the GPU. It is CPU data,

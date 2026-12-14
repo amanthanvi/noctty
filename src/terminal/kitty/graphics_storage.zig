@@ -1385,6 +1385,7 @@ pub const ImageStorage = struct {
 
             // No animation state was ever attached (plain image).
             const anim = img.animation orelse continue;
+            anim.next_frame_at_ms = 0;
 
             // Stopped is the initial state of every animation: frames
             // then only change client-driven (a=a c=N), never by time.
@@ -1479,6 +1480,7 @@ pub const ImageStorage = struct {
             // its trigger instead (a new frame arriving, or an a=a
             // command changing the state).
             if (next_at > now_ms) {
+                anim.next_frame_at_ms = next_at;
                 const delay = next_at - now_ms;
                 min_delay = if (min_delay) |m| @min(m, delay) else delay;
             }

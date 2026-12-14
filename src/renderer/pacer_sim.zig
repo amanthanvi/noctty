@@ -54,6 +54,8 @@ work: bool = false,
 kitty_terminal: ?*@import("../terminal/main.zig").Terminal = null,
 /// Fail the snapshot after a Kitty tick, before handing it to a paint.
 fail_update: bool = false,
+/// The app mailbox rejects the redraw after a successful snapshot.
+fail_present: bool = false,
 /// Synchronized output (mode 2026) holds the frame.
 sync: bool = false,
 /// The cursor's blinking mode.
@@ -404,19 +406,35 @@ pub fn update(sim: *Sim, request: Pacer.Update) Pacer.UpdateResult {
         sim.reserved = false;
         return .{ .updated = .{ .cursor_blinking = sim.blinking, .held = true, .presented = false } };
     }
-    const kitty_due_ms = if (!sim.sync and sim.kitty_terminal != null)
-        @import("image.zig").kittyAnimationDeadline(sim.kitty_terminal.?, sim.now_ns / ns_per_ms)
-    else
-        null;
+    const kitty_due_ms = if (!sim.sync and sim.kitty_terminal != null) due: {
+        var state: @import("../terminal/main.zig").RenderState = .empty;
+        defer state.deinit(std.testing.allocator);
+        const at = @import("image.zig").beginFrameUpdate(
+            std.testing.allocator,
+            sim.kitty_terminal.?,
+            &state,
+            sim.now_ns / ns_per_ms,
+        ) catch {
+            sim.fail("render state allocation failed");
+            sim.reserved = false;
+            return .failed;
+        };
+        state.endUpdate();
+        break :due at;
+    } else null;
     if (sim.fail_update) {
         sim.reserved = false;
         return .failed;
     }
-    sim.present(true);
+    if (sim.fail_present) {
+        sim.reserved = false;
+    } else {
+        sim.present(true);
+    }
     return .{ .updated = .{
         .cursor_blinking = sim.blinking,
         .held = sim.sync,
-        .presented = true,
+        .presented = !sim.fail_present,
         .kitty_due_ms = kitty_due_ms,
     } };
 }
