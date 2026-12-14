@@ -299,6 +299,166 @@ test "a renderer held by synchronized output shows its old opacity whole until a
     try std.testing.expect(r.terminal_state.dirty == .false);
 }
 
+/// SGR colors before selection, search or cursor overrides. A reverse cell
+/// needs an opaque fill, so apply faint to the original foreground in RGB
+/// before swapping.
+const CellColors = struct {
+    fg: terminal.color.RGB,
+    bg: terminal.color.RGB,
+    explicit_bg: bool,
+
+    fn init(
+        style: terminal.Style,
+        cell: *const terminal.page.Cell,
+        colors: *const terminal.RenderState.Colors,
+        config: *const CommonDerivedConfig,
+    ) CellColors {
+        const bg_style = style.bg(cell, &colors.palette);
+        const bg = bg_style orelse colors.background;
+        const fg = style.fg(.{
+            .default = colors.foreground,
+            .palette = &colors.palette,
+            .bold = config.bold_color,
+        });
+        if (style.flags.inverse) return .{
+            .fg = bg,
+            .bg = if (style.flags.faint) .{
+                .r = faintChannel(fg.r, bg.r, config.faint_opacity),
+                .g = faintChannel(fg.g, bg.g, config.faint_opacity),
+                .b = faintChannel(fg.b, bg.b, config.faint_opacity),
+            } else fg,
+            .explicit_bg = true,
+        };
+        return .{
+            .fg = fg,
+            .bg = bg,
+            .explicit_bg = bg_style != null,
+        };
+    }
+
+    // Interpolate the sRGB bytes, rounding to the nearest channel value.
+    fn faintChannel(fg: u8, bg: u8, opacity: u8) u8 {
+        const alpha: u16 = opacity;
+        return @intCast((fg * alpha + bg * (255 - alpha) + 127) / 255);
+    }
+
+    fn resolve(self: CellColors, color: configpkg.Config.TerminalColor) terminal.color.RGB {
+        return switch (color) {
+            .color => |v| v.toTerminalRGB(),
+            .@"cell-foreground" => self.fg,
+            .@"cell-background" => self.bg,
+        };
+    }
+};
+
+test "OpenGL faint reverse cell colors in both SGR orders and selections" {
+    try testFaintReverse(renderer.OpenGL);
+}
+
+test "D3D11 faint reverse cell colors in both SGR orders and selections" {
+    if (build_config.d3d11) try testFaintReverse(renderer.Direct3D11);
+}
+
+fn testFaintReverse(comptime API: type) !void {
+    const alloc = std.testing.allocator;
+    const expectEqual = std.testing.expectEqual;
+    var t = try Terminal.init(std.testing.io, alloc, .{ .cols = 8, .rows = 1 });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b[2;7mA\x1b[0m\x1b[7;2mB\x1b[0m\x1b[2mC\x1b[0m\x1b[7mD");
+    stream.nextSlice("\x1b[2;38;2;240;0;60;48;2;40;80;20mEF█\x1b[4;58;2;7;8;9mH\r");
+
+    // Build the actual row buffers for each backend without starting a GPU.
+    var lib = try font.Library.init(alloc);
+    defer lib.deinit();
+    var grid = grid: {
+        var collection = font.Collection.init();
+        errdefer collection.deinit(alloc);
+        collection.load_options = .{ .library = lib };
+        _ = try collection.add(alloc, try .init(lib, font.embedded.regular, .{
+            .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 },
+        }), .{ .style = .regular, .fallback = false, .size_adjustment = .none });
+        break :grid try font.SharedGrid.init(alloc, .{ .collection = collection });
+    };
+    defer grid.deinit(alloc);
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    config.@"background-opacity" = 0.3;
+    config.@"background-opacity-cells" = true;
+    config.@"selection-foreground" = .@"cell-background";
+    config.@"selection-background" = .@"cell-foreground";
+    config.@"cursor-color" = .@"cell-foreground";
+    config.@"cursor-text" = .@"cell-background";
+
+    const r = try alloc.create(Renderer(API));
+    defer alloc.destroy(r);
+    r.alloc = alloc;
+    r.config = try CommonDerivedConfig.init(alloc, &config);
+    defer r.config.deinit();
+    r.uniforms = std.mem.zeroes(@TypeOf(r.uniforms));
+    r.focused = true;
+    r.background_opacity_override = null;
+    r.font_grid = &grid;
+    r.grid_metrics = grid.metrics;
+    r.font_shaper = try font.Shaper.init(alloc, .{});
+    defer r.font_shaper.deinit();
+    r.font_shaper_cache = font.ShaperCache.init();
+    defer r.font_shaper_cache.deinit(alloc);
+    r.cells = .{};
+    defer r.cells.deinit(alloc);
+    r.bg_cells_dirty = .none;
+    r.fg_cells_dirty_from = null;
+    r.terminal_state = .empty;
+    defer r.terminal_state.deinit(alloc);
+    try r.terminal_state.update(alloc, &t);
+    r.terminal_state.colors.foreground = .{ .r = 169, .g = 177, .b = 220 };
+    r.terminal_state.colors.background = .{ .r = 26, .g = 27, .b = 44 };
+    r.terminal_state.row_data.items(.selection)[0] = .{ 5, 5 };
+    const links: terminal.RenderState.CellSet = .empty;
+    try r.rebuildCells(null, .block, &links);
+
+    const glyphs = r.cells.fg_rows[1].items;
+    try expectEqual(9, glyphs.len);
+    for (0..2) |x| {
+        try expectEqual([4]u8{ 98, 102, 132, 255 }, r.cells.bgCell(0, x).*);
+        try expectEqual([4]u8{ 26, 27, 44, 255 }, glyphs[x].color);
+    }
+    // Faint alone still uses glyph alpha. Reverse alone swaps at full strength.
+    try expectEqual([4]u8{ 26, 27, 44, 0 }, r.cells.bgCell(0, 2).*);
+    try expectEqual([4]u8{ 169, 177, 220, 128 }, glyphs[2].color);
+    try expectEqual([4]u8{ 169, 177, 220, 255 }, r.cells.bgCell(0, 3).*);
+    try expectEqual([4]u8{ 26, 27, 44, 255 }, glyphs[3].color);
+    // E and F use explicit cell colors. Selecting F swaps the resolved pair.
+    try expectEqual([4]u8{ 140, 40, 40, 255 }, r.cells.bgCell(0, 4).*);
+    try expectEqual([4]u8{ 40, 80, 20, 255 }, glyphs[4].color);
+    try expectEqual([4]u8{ 40, 80, 20, 255 }, r.cells.bgCell(0, 5).*);
+    try expectEqual([4]u8{ 140, 40, 40, 255 }, glyphs[5].color);
+    // A full block extends the visible glyph color into the padding.
+    try expectEqual([4]u8{ 40, 80, 20, 255 }, r.cells.bgCell(0, 6).*);
+    // SGR 58 sets a separate underline color which never participates in reverse.
+    try expectEqual([4]u8{ 7, 8, 9, 128 }, glyphs[7].color);
+    try expectEqual([4]u8{ 40, 80, 20, 255 }, glyphs[8].color);
+    // Cursor references on A see the same resolved pair.
+    const cursor = r.cells.getCursorGlyph() orelse return error.TestExpectedEqual;
+    try expectEqual(glyphs[0].color, cursor.color);
+    try expectEqual(r.cells.bgCell(0, 0).*, r.uniforms.cursor_color);
+
+    // A fixed selection foreground retains its own faint alpha.
+    r.config.selection_foreground = .{ .color = .{ .r = 9, .g = 8, .b = 7 } };
+    r.config.selection_background = .{ .color = .{ .r = 6, .g = 5, .b = 4 } };
+    for ([_]u8{ 0, 255 }) |opacity| {
+        r.config.faint_opacity = opacity;
+        r.terminal_state.dirty = .full;
+        try r.rebuildCells(null, null, &links);
+        const expected = if (opacity == 0) [4]u8{ 40, 80, 20, 255 } else [4]u8{ 240, 0, 60, 255 };
+        try expectEqual(expected, r.cells.bgCell(0, 4).*);
+        try expectEqual([4]u8{ 6, 5, 4, 255 }, r.cells.bgCell(0, 5).*);
+        try expectEqual([4]u8{ 9, 8, 7, opacity }, r.cells.fg_rows[1].items[5].color);
+        try expectEqual([4]u8{ 7, 8, 9, opacity }, r.cells.fg_rows[1].items[7].color);
+    }
+}
+
 test "an unfocused split is dimmed after the conversion of a composed frame, and in any other frame" {
     // Only the fields `splitDimPass` reads are set: a renderer needs a GPU
     // to build, and nothing else is read.
@@ -3223,44 +3383,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // we don't render a cursor.
                 const style = cursor_style_ orelse break :cursor;
 
-                // Determine the cursor color.
-                const cursor_color = cursor_color: {
-                    // If an explicit cursor color was set by OSC 12, use that.
-                    if (state.colors.cursor) |v| break :cursor_color v;
-
-                    // Use our configured color if specified
-                    if (self.config.cursor_color) |v| switch (v) {
-                        .color => |color| break :cursor_color color.toTerminalRGB(),
-
-                        inline .@"cell-foreground",
-                        .@"cell-background",
-                        => |_, tag| {
-                            const fg_style = cursor_style.fg(.{
-                                .default = state.colors.foreground,
-                                .palette = &state.colors.palette,
-                                .bold = self.config.bold_color,
-                            });
-                            const bg_style = cursor_style.bg(
-                                &state.cursor.cell,
-                                &state.colors.palette,
-                            ) orelse state.colors.background;
-
-                            break :cursor_color switch (tag) {
-                                .color => unreachable,
-                                .@"cell-foreground" => if (cursor_style.flags.inverse)
-                                    bg_style
-                                else
-                                    fg_style,
-                                .@"cell-background" => if (cursor_style.flags.inverse)
-                                    fg_style
-                                else
-                                    bg_style,
-                            };
-                        },
-                    };
-
-                    break :cursor_color state.colors.foreground;
-                };
+                const cursor_colors = CellColors.init(cursor_style, &state.cursor.cell, &state.colors, &self.config);
+                // OSC 12 takes priority over the configured cursor color.
+                const cursor_color = state.colors.cursor orelse if (self.config.cursor_color) |v|
+                    cursor_colors.resolve(v)
+                else
+                    state.colors.foreground;
 
                 self.addCursor(
                     &state.cursor,
@@ -3288,37 +3416,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         .wide, .spacer_tail => true,
                     };
 
-                    const uniform_color = if (self.config.cursor_text) |txt| blk: {
-                        // If cursor-text is set, then compute the correct color.
-                        // Otherwise, use the background color.
-                        if (txt == .color) {
-                            // Use the color set by cursor-text, if any.
-                            break :blk txt.color.toTerminalRGB();
-                        }
-
-                        const fg_style = cursor_style.fg(.{
-                            .default = state.colors.foreground,
-                            .palette = &state.colors.palette,
-                            .bold = self.config.bold_color,
-                        });
-                        const bg_style = cursor_style.bg(
-                            &state.cursor.cell,
-                            &state.colors.palette,
-                        ) orelse state.colors.background;
-
-                        break :blk switch (txt) {
-                            // If the cell is reversed, use the opposite cell color instead.
-                            .@"cell-foreground" => if (cursor_style.flags.inverse)
-                                bg_style
-                            else
-                                fg_style,
-                            .@"cell-background" => if (cursor_style.flags.inverse)
-                                fg_style
-                            else
-                                bg_style,
-                            else => unreachable,
-                        };
-                    } else state.colors.background;
+                    const uniform_color = if (self.config.cursor_text) |txt|
+                        cursor_colors.resolve(txt)
+                    else
+                        state.colors.background;
 
                     self.uniforms.cursor_color = .{
                         uniform_color.r,
@@ -3577,101 +3678,33 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :selected .false;
                 };
 
-                // The `_style` suffixed values are the colors based on
-                // the cell style (SGR), before applying any additional
-                // configuration, inversions, selections, etc.
-                const bg_style = style.bg(
-                    cell,
-                    &state.colors.palette,
-                );
-                const fg_style = style.fg(.{
-                    .default = state.colors.foreground,
-                    .palette = &state.colors.palette,
-                    .bold = self.config.bold_color,
-                });
-
-                // The final background color for the cell.
-                const bg = switch (selected) {
-                    // If we have an explicit selection background color
-                    // specified in the config, use that.
-                    //
-                    // If no configuration, then our selection background
-                    // is our foreground color.
-                    .selection => if (self.config.selection_background) |v| switch (v) {
-                        .color => |color| color.toTerminalRGB(),
-                        .@"cell-foreground" => if (style.flags.inverse) bg_style else fg_style,
-                        .@"cell-background" => if (style.flags.inverse) fg_style else bg_style,
-                    } else state.colors.foreground,
-
-                    .search => switch (self.config.search_background) {
-                        .color => |color| color.toTerminalRGB(),
-                        .@"cell-foreground" => if (style.flags.inverse) bg_style else fg_style,
-                        .@"cell-background" => if (style.flags.inverse) fg_style else bg_style,
-                    },
-
-                    .search_selected => switch (self.config.search_selected_background) {
-                        .color => |color| color.toTerminalRGB(),
-                        .@"cell-foreground" => if (style.flags.inverse) bg_style else fg_style,
-                        .@"cell-background" => if (style.flags.inverse) fg_style else bg_style,
-                    },
-
-                    // Not selected
-                    .false => if (style.flags.inverse != isCovering(cell.codepoint()))
-                        // Two cases cause us to invert (use the fg color as the bg)
-                        // - The "inverse" style flag.
-                        // - A "covering" glyph; we use fg for bg in that
-                        //   case to help make sure that padding extension
-                        //   works correctly.
-                        //
-                        // If one of these is true (but not the other)
-                        // then we use the fg style color for the bg.
-                        fg_style
-                    else
-                        // Otherwise they cancel out.
-                        bg_style,
+                const colors = CellColors.init(style, cell, &state.colors, &self.config);
+                const source: ?configpkg.Config.TerminalColor = switch (selected) {
+                    .selection => self.config.selection_foreground,
+                    .search => self.config.search_foreground,
+                    .search_selected => self.config.search_selected_foreground,
+                    .false => .@"cell-foreground",
                 };
-
-                const fg = fg: {
-                    // Our happy-path non-selection background color
-                    // is our style or our configured defaults.
-                    const final_bg = bg_style orelse state.colors.background;
-
-                    // Whether we need to use the bg color as our fg color:
-                    // - Cell is selected, inverted, and set to cell-foreground
-                    // - Cell is selected, not inverted, and set to cell-background
-                    // - Cell is inverted and not selected
-                    break :fg switch (selected) {
-                        .selection => if (self.config.selection_foreground) |v| switch (v) {
-                            .color => |color| color.toTerminalRGB(),
-                            .@"cell-foreground" => if (style.flags.inverse) final_bg else fg_style,
-                            .@"cell-background" => if (style.flags.inverse) fg_style else final_bg,
-                        } else state.colors.background,
-
-                        .search => switch (self.config.search_foreground) {
-                            .color => |color| color.toTerminalRGB(),
-                            .@"cell-foreground" => if (style.flags.inverse) final_bg else fg_style,
-                            .@"cell-background" => if (style.flags.inverse) fg_style else final_bg,
-                        },
-
-                        .search_selected => switch (self.config.search_selected_foreground) {
-                            .color => |color| color.toTerminalRGB(),
-                            .@"cell-foreground" => if (style.flags.inverse) final_bg else fg_style,
-                            .@"cell-background" => if (style.flags.inverse) fg_style else final_bg,
-                        },
-
-                        .false => if (style.flags.inverse)
-                            final_bg
-                        else
-                            fg_style,
-                    };
-                };
-
-                // Foreground alpha for this cell.
-                const alpha: u8 = if (style.flags.faint) self.config.faint_opacity else 255;
+                const fg = if (source) |v| colors.resolve(v) else state.colors.background;
+                // Only cell-relative colors already account for faint on reverse.
+                const faint_alpha: u8 = if (style.flags.faint) self.config.faint_opacity else 255;
+                const alpha: u8 = if (style.flags.inverse and source != null and source.? != .color)
+                    255
+                else
+                    faint_alpha;
 
                 // Set the cell's background color.
                 {
-                    const rgb = bg orelse state.colors.background;
+                    const rgb = switch (selected) {
+                        .selection => if (self.config.selection_background) |v|
+                            colors.resolve(v)
+                        else
+                            state.colors.foreground,
+                        .search => colors.resolve(self.config.search_background),
+                        .search_selected => colors.resolve(self.config.search_selected_background),
+                        // Extend a covering glyph's visible color into the padding.
+                        .false => if (isCovering(cell.codepoint())) colors.fg else colors.bg,
+                    };
 
                     // Determine our background alpha. If we have transparency configured
                     // then this is dynamic depending on some situations. This is all
@@ -3683,18 +3716,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         // Cells that are selected should be fully opaque.
                         if (selected != .false) break :bg_alpha default;
 
-                        // Cells that are reversed should be fully opaque.
+                        // Reverse fills stay opaque even with background-opacity-cells.
                         if (style.flags.inverse) break :bg_alpha default;
 
                         // If the user requested to have opacity on all cells, apply it.
-                        if (self.config.background_opacity_cells and bg_style != null) {
+                        if (self.config.background_opacity_cells and colors.explicit_bg) {
                             var opacity: f64 = @floatFromInt(default);
                             opacity *= self.backgroundOpacity();
                             break :bg_alpha @intFromFloat(opacity);
                         }
 
                         // Cells that have an explicit bg color should be fully opaque.
-                        if (bg_style != null) break :bg_alpha default;
+                        if (colors.explicit_bg) break :bg_alpha default;
 
                         // Otherwise, we won't draw the bg for this cell,
                         // we'll let the already-drawn background color
@@ -3738,18 +3771,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // We draw underlines first so that they layer underneath text.
                 // This improves readability when a colored underline is used
                 // which intersects parts of the text (descenders).
-                if (underline != .none) self.addUnderline(
-                    @intCast(x),
-                    @intCast(y),
-                    underline,
-                    style.underlineColor(&state.colors.palette) orelse fg,
-                    alpha,
-                ) catch |err| {
-                    log.warn(
-                        "error adding underline to cell, will be invalid x={} y={}, err={}",
-                        .{ x, y, err },
-                    );
-                };
+                if (underline != .none) {
+                    const underline_color = style.underlineColor(&state.colors.palette);
+                    self.addUnderline(
+                        @intCast(x),
+                        @intCast(y),
+                        underline,
+                        underline_color orelse fg,
+                        if (underline_color != null) faint_alpha else alpha,
+                    ) catch |err| {
+                        log.warn(
+                            "error adding underline to cell, will be invalid x={} y={}, err={}",
+                            .{ x, y, err },
+                        );
+                    };
+                }
 
                 if (style.flags.overline) self.addOverline(@intCast(x), @intCast(y), fg, alpha) catch |err| {
                     log.warn(
