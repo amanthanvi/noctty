@@ -1657,7 +1657,7 @@ size. If you set both `window-width` and `window-height`, the
 `reset_window_size` action sizes the window from those dimensions and the
 current font. Tabs and splits can leave less space for an individual pane.
 
-A zoom step or font reset that would grow the pane past 1,048,576 cells
+A zoom step or font reset that would grow the pane past 262,144 cells
 is ignored. At very small font sizes, a large window can otherwise spend
 minutes processing a console resize. Shrink the window or split the pane
 to zoom out further. You can still zoom in to reduce the grid. The limit

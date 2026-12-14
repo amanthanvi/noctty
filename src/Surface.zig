@@ -4312,12 +4312,12 @@ fn setCellSize(self: *Surface, next: rendererpkg.Size, resize_window: bool) void
 
 const FontChange = enum { automatic, zoom, reset };
 
-/// At 2556 x 1348 cells the bundled console host took minutes to drain
-/// input after a zoom. Limit growth from interactive zoom, allowing a
-/// smaller pane to reach 1 pt and an already oversized grid to shrink.
+/// After a resize at 430,686 cells, input to a WSL pane took up to
+/// 47 seconds. Budget 256K cells for interactive zoom. Smaller panes
+/// can still reach 1 pt and an already oversized grid can shrink.
 fn exceedsZoomLimit(current: rendererpkg.GridSize, next: rendererpkg.GridSize) bool {
     const cells = @as(u64, next.columns) * next.rows;
-    return cells > 1024 * 1024 and cells > @as(u64, current.columns) * current.rows;
+    return cells > 256 * 1024 and cells > @as(u64, current.columns) * current.rows;
 }
 
 /// This can only be called from the main thread.
@@ -11698,10 +11698,12 @@ test "Surface: rectangle selection logic" {
 
 test "Surface: interactive zoom limits growth without blocking recovery" {
     const small: rendererpkg.GridSize = .{ .columns = 160, .rows = 45 };
-    const limit: rendererpkg.GridSize = .{ .columns = 1024, .rows = 1024 };
+    const limit: rendererpkg.GridSize = .{ .columns = 1024, .rows = 256 };
     const large: rendererpkg.GridSize = .{ .columns = 2556, .rows = 1348 };
     try std.testing.expect(!exceedsZoomLimit(small, limit));
-    try std.testing.expect(exceedsZoomLimit(limit, .{ .columns = 1025, .rows = 1024 }));
+    try std.testing.expect(exceedsZoomLimit(limit, .{ .columns = 1025, .rows = 256 }));
+    try std.testing.expect(!exceedsZoomLimit(small, .{ .columns = 790, .rows = 237 }));
+    try std.testing.expect(exceedsZoomLimit(small, .{ .columns = 1278, .rows = 337 }));
     try std.testing.expect(exceedsZoomLimit(small, large));
     try std.testing.expect(!exceedsZoomLimit(large, large));
     try std.testing.expect(!exceedsZoomLimit(large, .{ .columns = 2556, .rows = 1200 }));
