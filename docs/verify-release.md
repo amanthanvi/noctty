@@ -53,8 +53,9 @@ The repository verifier runs every check above for a whole release: it
 downloads each asset, compares GitHub digests and checksum entries, verifies
 the provenance attestations, validates the signed portable manifest and its
 payload hashes, checks the symbols against the binaries (v1.3.133 and later),
-and requires that every embedded Authenticode signature come from one signer
-whose public key matches the pin compiled into the updater.
+and checks that all Noctty signatures match one pinned publisher identity.
+For a self-signed release, every signature must use the same certificate
+and its public key must match the updater's pin.
 
 It accepts v1.3.124 and later and needs GitHub CLI 2.93.0 or later, which
 provides `gh attestation verify`. The command below runs the verifier from the
@@ -97,12 +98,12 @@ fade with time.
 | Certificate subject | `CN=winghostty Local Dev Signing`                                  |
 | SPKI SHA-256        | `671ec822c41f39b1d79c31d27169b37486333c008c7a038261b4fae53818ce2a` |
 
-The subject name predates the Noctty rename and proves nothing by itself. The
-pinned public key is the constraint that matters: the in-app updater and the
-verifier both refuse an installer signed by any other key. Its rotation rules
-are in [ADR 0005](adr/0005-pin-updater-publisher-public-keys.md), and the
-operator steps that carry a rotation out are in
-[the rotation runbook](signing-rotation-runbook.md).
+The subject name predates the Noctty rename and proves nothing by itself.
+The updater checks the public key above for self-signed releases. To prepare
+for certificate rotation, it also recognizes a Windows-trusted signature
+with both the pinned Azure policy CA and Noctty's subscriber EKU. Daily leaf
+renewals must retain that identity. See [the rotation runbook](signing-rotation-runbook.md)
+and [the Artifact Signing runbook](artifact-signing-runbook.md).
 
 Who may sign, where the key is held, what is signed, and what would happen if
 the key were compromised are in

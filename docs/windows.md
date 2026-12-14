@@ -2400,7 +2400,7 @@ copy that stays open re-runs the same check every six hours while a window is
 open and no staged update is waiting; the 24 hour limit and a dismissed version
 still apply, so most of those ticks make no request. The feed defaults to noctty's GitHub
 Releases API and can be changed with `auto-update-feed-url`; checksum,
-Authenticode, and pinned-publisher-key verification stay mandatory whatever
+Authenticode, and publisher identity verification stay mandatory whatever
 the feed host. For tests and diagnostics, `NOCTTY_UPDATE_FEED_URL` overrides
 the compiled-in default when no explicit `auto-update-feed-url` is set. The
 precedence is explicit config, then the environment variable, then the
@@ -2432,18 +2432,19 @@ portable ZIP against that manifest, and requires a valid Windows Authenticode
 signature before staging it under the local noctty state directory. Portable
 updates additionally require a signed payload-manifest asset whose SHA-256
 entries cover every extracted file, and every extracted `.exe`, `.com`, and
-`.dll` must pass its own Authenticode check. The signature check is not
-generic: the signer's public key must match a SHA-256 SPKI pin compiled into
-the app, so a binary signed by any other key is rejected even when its
-signature is otherwise valid. Unsigned binaries fail that verification too.
-The bundled Microsoft `conpty.dll` and `OpenConsole.exe` are the two
-exceptions, because noctty never re-signs them: each must match the SHA-256
-pinned in `dist/windows/conpty-redist.json` and carry a signature that chains
-to a trusted root, which is stricter about the chain than the pinned-publisher
-path. Every other PE keeps the publisher pin.
-See
-[ADR 0005](adr/0005-pin-updater-publisher-public-keys.md) for the pinning
-and key-rotation rules.
+`.dll` must pass its own Authenticode check.
+
+Noctty accepts its current signing key by its SHA-256 SPKI pin.
+It also recognizes the project's Azure Artifact Signing identity
+when Windows trusts the signature and both the policy CA and the subscriber
+EKU match the updater's pins. An unrelated trusted signer cannot authorize
+an update.
+
+Microsoft's bundled `conpty.dll` and `OpenConsole.exe` each need a trusted
+signature and an exact match for the SHA-256 in `dist/windows/conpty-redist.json`.
+See [ADR 0005](adr/0005-pin-updater-publisher-public-keys.md) and
+[ADR 0006](adr/0006-code-signing-certificate-decision.md) for the two
+publisher policies.
 
 Only a setup-managed copy or one with the `noctty.portable` marker stages
 anything. A copy installed another way (Scoop, a ZIP extracted without the

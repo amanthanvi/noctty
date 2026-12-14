@@ -348,6 +348,7 @@ function Get-ArtifactSigningConfig {
         [Parameter(Mandatory)] [hashtable]$Resources
     )
 
+    $pins = Get-UpdaterArtifactSigningPins -SourcePath (Join-Path $repoRoot 'src/update/github_releases.zig') -Required
     $signToolPath = Find-SignTool -PreferredPath $preferredSignToolPath
     if (-not $signToolPath) {
         throw "signtool.exe was not found. Install the Windows SDK or set WINDOWS_CODESIGN_SIGNTOOL_PATH."
@@ -409,6 +410,7 @@ function Get-ArtifactSigningConfig {
     return @{
         SignToolPath = $signToolPath
         DlibPath = $dlibPath
+        ArtifactSigningPins = $pins
         MetadataPath = $metadataPath
         FederatedTokenPath = Join-Path $temporaryRoot "github-oidc.jwt"
         TenantId = $Configuration.TenantId
@@ -565,6 +567,13 @@ function Assert-ValidSignature {
         [hashtable]$SigningConfig
     )
 
+    if ($SigningConfig -and $SigningConfig.DlibPath) {
+        # A valid public signature alone could belong to another profile.
+        # Require the updater's PCA and subscriber pins and a timestamp.
+        [void](Assert-ReleaseSignature -Path $PathToCheck -Label 'Packaged file' -AllowedPins @() -TrustSelfSigned $false -ArtifactSigningPins $SigningConfig.ArtifactSigningPins)
+        return
+    }
+
     $signature = Get-AuthenticodeSignature -LiteralPath $PathToCheck
     if ($SigningConfig -and $SigningConfig.TrustSelfSigned) {
         if (-not $signature.SignerCertificate) {
@@ -584,9 +593,6 @@ function Assert-ValidSignature {
 
     if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
         throw "Expected a valid Authenticode signature on $PathToCheck, but got $($signature.Status): $($signature.StatusMessage)"
-    }
-    if ($SigningConfig -and $SigningConfig.DlibPath -and $null -eq $signature.TimeStamperCertificate) {
-        throw "Expected an RFC 3161 timestamp on $PathToCheck; an Artifact Signing certificate expires three days after it is issued."
     }
 }
 

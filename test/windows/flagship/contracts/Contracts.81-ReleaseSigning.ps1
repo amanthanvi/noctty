@@ -1,7 +1,7 @@
 $releaseArtifactVerifier = Join-Path $repoRoot 'scripts\release-verify-artifacts.ps1'
 $releaseArtifactVerifierText = Get-Content -LiteralPath $releaseArtifactVerifier -Raw
 $releaseArtifactVerifierSha256 =
-    'f501d55433b2b3e9425ff62134f49828c873e3c9d289233a30f9d1a258f1b7ac'
+    '81ef211101de879ce31f96999c18268f515c938625ad9cee9f86f45678d80bd2'
 $canonicalReleaseArtifactVerifier = ConvertTo-CanonicalText `
     -Text $releaseArtifactVerifierText
 if ((Get-CanonicalTextSha256 -Text $canonicalReleaseArtifactVerifier) -cne
@@ -149,11 +149,12 @@ if ($releaseSignatureAuthenticodeCalls.Count -ne 1 -or
 }
 $releaseSignatureText = $releaseSignatureDefinitions[0].Extent.Text
 if ($releaseSignatureText -notmatch '\bGet-CertificateSpkiSha256\b' -or
-    $releaseSignatureText -notmatch
-        '\$AllowedPins\s+-notcontains\s+\$pin' -or
+    $releaseSignatureText -notmatch '\[Array\]::IndexOf\(\$AllowedPins, \$pin\) -ge 0' -or
+    $releaseSignatureText -notmatch '(?s)SignatureStatus\]::Valid.*?\$null -eq \$signature\.TimeStamperCertificate\) \{\s*throw .*?Get-ArtifactSigningIdentity -Certificate \$certificate -Pins \$ArtifactSigningPins -Path \$Path' -or
+    $releaseSignatureText -notmatch '\bArtifactSigningIdentity\s*=' -or
     $releaseSignatureText -notmatch '\bThumbprint\s*=' -or
     $releaseSignatureText -notmatch '\bSpkiSha256\s*=') {
-    throw 'Release signature acceptance must bind the signer SPKI to AllowedPins and return Thumbprint plus SpkiSha256 evidence.'
+    throw 'Release signature acceptance must bind the SPKI or verify timestamped Artifact Signing and return the signer evidence.'
 }
 
 # Trust path binding, cryptographic verification, updater pins, and signer
@@ -229,6 +230,8 @@ foreach ($consumer in $signingTrustConsumers) {
     foreach ($ownedName in @(
         'Test-SelfSignedTrustStatus',
         'Assert-ReleaseSignature',
+        'Assert-ConsistentReleaseSigner',
+        'Get-UpdaterArtifactSigningPins',
         'Get-ChecksumEntries'
     )) {
         if (@(Get-TopLevelContractFunctions -Ast $ast -Name $ownedName).Count -ne 0) {
@@ -259,6 +262,8 @@ foreach ($consumer in $signingTrustConsumers) {
     }, $true))
     if ($imports.Count -ne 1 -or
         $signatureCalls.Count -ne $consumer.ExpectedReleaseSignatureCalls -or
+        @($signatureCalls | Where-Object { $_.Extent.Text -notmatch '-ArtifactSigningPins \$artifactSigningPins\b' }).Count -ne 0 -or
+        $consumer.Content -notmatch '(?s)\$artifactSigningPins = Get-UpdaterArtifactSigningPins -SourcePath \$updaterSource.*?\$signatureEvidence = .*?foreach \(\$architecture in .*?\$signatureEvidence\.Count -ne \$expectedSignatureCount.*?Assert-ConsistentReleaseSigner -Evidence \$signatureEvidence' -or
         $checksumCalls.Count -ne $consumer.ExpectedChecksumCalls -or
         $directTrustCalls.Count -ne 0) {
         throw "Release verification must consume the one shared signing/checksum implementation: $($consumer.Context)"
@@ -453,10 +458,8 @@ $preflightTimestampProbes = [ordered] @{
         MustMatch = 'Required code-signing certificate was not configured'
         MustNotMatch = 'WINDOWS_CODESIGN_TIMESTAMP_URL must'
     }
-    # Azure Artifact Signing (ADR 0006) stays dormant: a partial configuration,
-    # one next to the PFX, or a complete one before the updater accepts its
-    # rotating leaf certificates all stop preflight, and none of them falls
-    # back to the PFX checks above.
+    # Only a complete, exclusive configuration with the updater's PCA and
+    # subscriber pins can reach the Artifact Signing branch.
     'Artifact Signing partly configured' = [pscustomobject]@{
         Environment = @{
             WINDOWS_CODESIGN_TIMESTAMP_URL = 'http://timestamp.acs.microsoft.com'
@@ -493,7 +496,7 @@ $preflightTimestampProbes = [ordered] @{
         MustMatch = 'ARTIFACT_SIGNING_ENDPOINT must be a regional endpoint'
         MustNotMatch = 'Required code-signing certificate was not configured'
     }
-    'Artifact Signing before the updater accepts it' = [pscustomobject]@{
+    'Artifact Signing with the updater overlap rule' = [pscustomobject]@{
         Environment = @{
             WINDOWS_CODESIGN_TIMESTAMP_URL = 'http://timestamp.acs.microsoft.com'
             ARTIFACT_SIGNING_ENDPOINT = 'https://eus.codesigning.azure.net'
@@ -502,9 +505,9 @@ $preflightTimestampProbes = [ordered] @{
             ARTIFACT_SIGNING_TENANT_ID = '00000000-0000-0000-0000-000000000001'
             ARTIFACT_SIGNING_CLIENT_ID = '00000000-0000-0000-0000-000000000002'
         }
-        ExpectedExitCode = 1
-        MustMatch = 'The updater does not accept Azure Artifact Signing yet'
-        MustNotMatch = 'Required code-signing certificate was not configured|Release preflight passed'
+        ExpectedExitCode = 0
+        MustMatch = '(?s)Signing source:\s+Azure Artifact Signing.*?Release preflight passed'
+        MustNotMatch = 'Required code-signing certificate was not configured|Signer SPKI SHA-256'
     }
 }
 $signingProbeEnvironmentBefore = Get-SigningProbeEnvironment
@@ -759,9 +762,9 @@ Invoke-ContractTable -Contracts @(
     @{
         File = $windowsPackager
         Content = { $windowsPackagerText }
-        Pattern = '(?ms)function Assert-ValidSignature.*?SignatureStatus\]::Valid\) \{\s*throw .*?\}\s*if \(\$SigningConfig -and \$SigningConfig\.DlibPath -and \$null -eq \$signature\.TimeStamperCertificate\) \{\s*throw '
+        Pattern = '(?ms)function Get-ArtifactSigningConfig\b.*?Get-UpdaterArtifactSigningPins .*?-Required.*?ArtifactSigningPins = \$pins.*?function Assert-ValidSignature.*?if \(\$SigningConfig -and \$SigningConfig\.DlibPath\) \{.*?Assert-ReleaseSignature .*?-Path \$PathToCheck .*?-AllowedPins @\(\).*?-TrustSelfSigned \$false.*?-ArtifactSigningPins \$SigningConfig\.ArtifactSigningPins\)\s*return'
         Kind = 'Text'
-        Description = 'an Artifact Signing signature without an RFC 3161 timestamp fails packaging'
+        Description = 'packaging requires the shared, timestamped Artifact Signing identity with no PFX fallback for dlib signatures'
     }
 )
 
@@ -790,6 +793,8 @@ if ($signingBehaviorExitCode -ne 0 -or
     throw "Signing policy behavior failed (exit $signingBehaviorExitCode): $($signingBehaviorOutputs -join [Environment]::NewLine)"
 }
 $requiredSigningPolicyTestPins = @(
+    'Test-ArtifactSigningPolicy',
+    'Assert-ConsistentReleaseSigner',
     'Set-AuthenticodeSignature',
     'Direct Authenticode verifier accepted a PE with a modified signed body.',
     'Direct Authenticode verifier accepted a PE with a modified PKCS#7 signature.'
@@ -825,7 +830,7 @@ foreach ($contract in @(
     @{ Pattern = '(?s)function Test-GhAttestationAvailable \{.*?& gh attestation verify --help \*> \$null\s*if \(\$LASTEXITCODE -ne 0\) \{\s*throw ''Cannot verify build provenance attestations: [^'']*''\s*\}\s*return \$true\s*\}'; Description = 'published verifier fails, in every environment, when gh cannot verify provenance' },
     @{ Pattern = '(?s)\$expectedAttestationNames = @\(\$expectedNames \| Where-Object \{ \$_ -ne ''noctty-icon\.svg'' \}\).*?foreach \(\$asset in \$assets\).*?\$expectedAttestationNames -contains \[string\]\$asset\.name.*?\$expectedAttestationNames\.Count -ne \$expectedAttestationCount.*?\$attestationEvidenceCount -ne \$expectedAttestationNames\.Count'; Description = 'published verifier binds the exact non-icon asset names (nine, eleven with symbols) to attestation evidence' },
     @{ Pattern = '\$expectedAttestationCount = \$expectedAssetCount - 1'; Description = 'published verifier attests every asset but the static icon' },
-    @{ Pattern = '(?s)\$thumbprints\.Count -ne 1 -or \$pins\.Count -ne 1.*?one consistent certificate'; Description = 'published verifier requires one consistent signer after shared updater-pin verification' },
+    @{ Pattern = '(?s)\$updaterSource = Join-Path \$candidateDataRoot ''src/update/github_releases.zig''.*?Get-UpdaterPublisherSpkiPins -SourcePath \$updaterSource.*?Get-UpdaterArtifactSigningPins -SourcePath \$updaterSource'; Description = 'published verifier reads both signing policies from the candidate, including SPKI-only history' },
     @{ Pattern = "Get-WindowsSignedRuntimePayloads"; Description = 'published verifier checks every packaged runtime PE for both architectures' },
     @{ Pattern = '(?s)finally \{.*?\$createdTempDirectory.*?\$DownloadDirectory\.StartsWith\(\$tempRoot.*?for \(\$attempt = 1; \$attempt -le 3; \$attempt\+\+\).*?Remove-Item .*?-ErrorAction Stop.*?Write-Warning'; Description = 'published verifier guards, retries, and reports temporary cleanup' }
 )) {
@@ -918,6 +923,11 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts') -Destination $signingEnvRepo -Recurse
     Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts') -Destination $signingEnvWrapperRepo -Recurse
+    # The dlib cleanup probe must pass the real pin parser before the
+    # stand-in download fails. Only the updater source is needed as data.
+    $probeUpdater = Join-Path $signingEnvRepo 'src/update'
+    [void][IO.Directory]::CreateDirectory($probeUpdater)
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'src/update/github_releases.zig') -Destination $probeUpdater
     $signingEnvPackager = Join-Path $signingEnvRepo 'scripts\package-windows.ps1'
     $signingEnvPackagerText = [IO.File]::ReadAllText($signingEnvPackager)
 

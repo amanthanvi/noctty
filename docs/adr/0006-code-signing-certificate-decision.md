@@ -272,13 +272,11 @@ the token cannot expire during a packaging step that runs for half an hour.
 The values the plan put in `AZURE_*` variables are the `ARTIFACT_SIGNING_*`
 variables of the `release` environment instead, and none of them is a secret.
 
-That signing path is now in the repository and dormant: release preflight and
-packaging take it only when all five `ARTIFACT_SIGNING_*` variables are set,
-and preflight still refuses it while `src/update/github_releases.zig` declares
-no `pinned_publisher_artifact_signing_ekus`. Teaching the updater,
-`Assert-ReleaseSignature` and `scripts/verify-published-release.ps1` (which
-also requires one thumbprint across a whole release, and a release can cross a
-daily renewal) the PCA-plus-EKU rule is the remaining repository work, and it cannot be finished before the maintainer's certificate profile
-exists, because the EKU is unique to that profile.
-[The Artifact Signing runbook](../artifact-signing-runbook.md) lists every
-step in order.
+## Implementation update, 2026-12-14
+
+The updater and release verifiers now recognize the policy CA and subscriber
+EKU together. The release verifiers allow daily leaf renewal within one
+verified identity. The PFX signing path remains active for the overlap
+release so installed copies can learn the new identity. Switching the
+release environment to Artifact Signing is a separate step after the
+update window. See [the Artifact Signing runbook](../artifact-signing-runbook.md).

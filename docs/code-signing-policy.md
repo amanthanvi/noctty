@@ -33,36 +33,32 @@ environment, `WINDOWS_CODESIGN_PFX_BASE64` and
 `WINDOWS_CODESIGN_PFX_PASSWORD`. It is not in the repository, not in any
 container image, and not on any always-on machine.
 
-Because the certificate is self-signed, Windows shows no publisher identity
-and SmartScreen warns on first run. That warning does not fade over time.
-Noctty compensates with a key pin rather than pretending otherwise: the SPKI
-SHA-256 of the signing key is compiled into the application
-(`pinned_publisher_spki_sha256` in `src/update/github_releases.zig`), and both
-the in-app updater and the release verifier refuse an artifact signed by any
-other key.
+Windows can warn about the publisher of a self-signed installer.
+Noctty pins the signing key's SPKI SHA-256 in `pinned_publisher_spki_sha256`
+in `src/update/github_releases.zig`. Only this legacy identity can qualify
+for the updater's untrusted-root exception.
 
 | Field               | Value                                                              |
 | ------------------- | ------------------------------------------------------------------ |
 | Certificate subject | `CN=winghostty Local Dev Signing`                                  |
 | SPKI SHA-256        | `671ec822c41f39b1d79c31d27169b37486333c008c7a038261b4fae53818ce2a` |
 
-**Prepared, not yet switched on.** The project is moving to Azure Artifact
-Signing, a publicly trusted service that puts the maintainer's verified name on
-the signature; the options and the reasons are in
-[ADR 0006](adr/0006-code-signing-certificate-decision.md). The release workflow
-already contains that signing path, and it is dormant: it runs only once the
-`release` environment defines its five `ARTIFACT_SIGNING_*` variables, and
-release preflight refuses it until the in-app updater has learned to trust
-Artifact Signing's daily-rotating certificates. Under it, the private key is
-generated and kept inside Microsoft's FIPS 140 Level 3 hardware and cannot be
-exported, so there is no PFX and no signing secret anywhere. The release job
-signs as its own GitHub OIDC identity, which Microsoft Entra accepts only
-through a federated credential bound to this repository's `release`
-environment, and only that identity holds the signer role on the certificate
-profile. Until the switch, everything above describes the live state.
-[The Artifact Signing runbook](artifact-signing-runbook.md) lists the steps,
-and [the rotation runbook](signing-rotation-runbook.md) covers the overlap
-release that has to come first.
+**Transition to Azure Artifact Signing.** The updater can also verify a
+Windows-trusted signature from the project's Azure profile. The code-signing
+certificate must have the allowed subscriber EKU and its chain must include
+a pinned Microsoft policy CA. This allows the leaf key to rotate daily.
+The release verifier requires a timestamp and a consistent identity across
+the whole release. The release job signs with the PFX until the maintainer
+switches the `release` environment after the overlap release.
+
+With Azure enabled, the private key stays in Microsoft's hardware. The release
+job authenticates through a GitHub OIDC identity scoped to this repository's
+`release` environment. A public signature can establish the publisher's
+identity. Windows SmartScreen evaluates reputation separately.
+
+See [ADR 0006](adr/0006-code-signing-certificate-decision.md),
+[the Artifact Signing runbook](artifact-signing-runbook.md) and
+[the rotation runbook](signing-rotation-runbook.md).
 
 ## What is signed
 

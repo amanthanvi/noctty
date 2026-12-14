@@ -614,6 +614,9 @@ Each item names an area file and the paths and symbols its entries cover.
   runtime staging contract and its controls,
   `Get-RuntimeStagingProblems` and `Assert-StagingControlFails` in
   `Contracts.93-ConPty.ps1`), signing,
+  the publisher identity checks in `src/update/github_releases.zig`
+  (`verifyPinnedPublisherChain`) and `scripts/signing-trust.ps1`
+  (`Assert-ReleaseSignature`, `Get-UpdaterArtifactSigningPins`),
   the updater (including `RegisterApplicationRestart` while an installer
   closes noctty, with `stagedInstallerRunning`; the staging lock's and the
   staged-Setup check's path compares, `lockedHandleMatchesPath` and
