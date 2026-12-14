@@ -1,28 +1,29 @@
-//! READY and FINISH snapshot marker records.
+//! Empty snapshot marker records.
 //!
 //! READY separates the renderable terminal state from the history sequences.
 //! FINISH terminates one snapshot; bytes after it belong to the containing
-//! transport. Both markers have empty payloads, independently framed and
-//! protected by the same CRC32C as every other record.
+//! transport. KITTY_FRAME_DISCARD marks a rejected frame on one screen.
+//! All markers are independently framed and protected by CRC32C.
 //!
 //! ## Binary Format
 //!
-//! READY and FINISH contain only their record headers. Their declared payload
-//! length must be zero.
+//! Markers contain only their record headers. Their payload length must be zero.
 
 const std = @import("std");
 const test_fixture = @import("fixture.zig");
 const record = @import("record.zig");
 
-/// Selects one of the two marker positions in a snapshot.
+/// Selects a marker in a snapshot.
 pub const Kind = enum {
     ready,
     finish,
+    kitty_frame_discard,
 
     fn tag(self: Kind) record.Tag {
         return switch (self) {
             .ready => .ready,
             .finish => .finish,
+            .kitty_frame_discard => .kitty_frame_discard,
         };
     }
 };
@@ -46,7 +47,7 @@ pub const DecodeError = record.Reader.FinishError ||
 /// be empty.
 ///
 /// `record_header` is the record's header, already read from `source`. A
-/// header for any other kind of record, including the other marker, returns
+/// header for any other kind of record, including another marker, returns
 /// `error.UnexpectedRecordTag`. See "Decoding Records" in `record.zig`.
 ///
 /// ```zig

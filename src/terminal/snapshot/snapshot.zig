@@ -59,8 +59,8 @@ pub fn encode(
     var stream: record.Writer = .init(stack_alloc.allocator(), destination);
     defer stream.deinit();
 
-    // Plan each screen's Kitty graphics records up front. A screen without
-    // images has no plan and gets no Kitty graphics records at all.
+    // Only images and active loads need a storage plan. A rejected frame
+    // can leave an empty screen waiting for the rest of the transmission.
     var kitty_plans: std.EnumArray(TerminalScreenKey, ?kitty.Plan) = .initFill(null);
     defer if (comptime build_options.kitty_graphics) {
         for (&kitty_plans.values) |*plan| {
@@ -94,6 +94,8 @@ pub fn encode(
             if (kitty_plans.getPtr(key).*) |*plan| {
                 try plan.encodeStorage(&stream);
             }
+            if (s.kitty_images.discarding_frame)
+                try checkpoint.encode(.kitty_frame_discard, &stream);
         }
     }
 
@@ -477,9 +479,8 @@ pub const Decoder = struct {
             screen_options.kitty_image_storage_limit = limit;
         }
 
-        // Each SCREEN sequence may be followed by that screen's optional
-        // KITTY_IMAGE_STORAGE record. The header after it is read ahead to find
-        // out, so each loop starts with the next record's header in hand.
+        // Read ahead past each screen's optional Kitty records so every
+        // iteration starts with the next record's header in hand.
         // The header left over at the end belongs to CONTINUATION.
         var routed: std.EnumSet(TerminalScreenKey) = .empty;
         var history_rows: std.EnumMap(TerminalScreenKey, u64) = .init(.{});
@@ -521,6 +522,13 @@ pub const Decoder = struct {
                         key,
                         result.screens.get(key).?,
                     );
+                    header = try record.nextHeader(reader);
+                }
+                if (header.tag == .kitty_frame_discard) {
+                    const storage = &result.screens.get(key).?.kitty_images;
+                    if (storage.loading != null) return error.UnexpectedRecordTag;
+                    try checkpoint.decode(.kitty_frame_discard, reader, header);
+                    storage.discarding_frame = storage.enabled();
                     header = try record.nextHeader(reader);
                 }
             }

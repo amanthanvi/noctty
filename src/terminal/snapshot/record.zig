@@ -128,6 +128,10 @@ pub const Tag = enum(u16) {
     /// before this record. Optional. See `kitty.zig`.
     kitty_image_page_placements = 10,
 
+    /// Noctty extension. The preceding screen is discarding the rest
+    /// of a rejected frame. Keep this out of the sequential upstream tags.
+    kitty_frame_discard = 0x8001,
+
     _,
 
     /// Returns true if this build decodes records with this tag, and false
@@ -156,6 +160,7 @@ pub const Tag = enum(u16) {
             .kitty_image_storage,
             .kitty_image_payload,
             .kitty_image_page_placements,
+            .kitty_frame_discard,
             => build_options.kitty_graphics,
 
             _ => false,

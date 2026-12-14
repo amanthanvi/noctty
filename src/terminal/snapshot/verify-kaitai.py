@@ -200,11 +200,13 @@ TAG_CONTINUATION = 7
 TAG_KITTY_IMAGE_STORAGE = 8
 TAG_KITTY_IMAGE_PAYLOAD = 9
 TAG_KITTY_IMAGE_PAGE_PLACEMENTS = 10
+TAG_KITTY_FRAME_DISCARD = 0x8001
 KNOWN_TAGS = {
     *range(TAG_TERMINAL, TAG_CONTINUATION + 1),
     TAG_KITTY_IMAGE_STORAGE,
     TAG_KITTY_IMAGE_PAYLOAD,
     TAG_KITTY_IMAGE_PAGE_PLACEMENTS,
+    TAG_KITTY_FRAME_DISCARD,
 }
 KITTY_BPP = {"rgb": 3, "rgba": 4, "gray_alpha": 2, "gray": 1}
 
@@ -306,6 +308,13 @@ class KnownRecords:
             if tag == TAG_SCREEN
             else None
         )
+        if tag == TAG_SCREEN:
+            marker = self.take_optional(TAG_KITTY_FRAME_DISCARD)
+            if marker is not None:
+                if marker.header.payload_length:
+                    raise ValueError("KITTY_FRAME_DISCARD must be empty")
+                if kitty_image_storage and kitty_image_storage.payload.loading_present:
+                    raise ValueError("KITTY_FRAME_DISCARD conflicts with an active load")
         return Sequence(record, pages, kitty_image_storage, page_placements)
 
 

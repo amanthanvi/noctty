@@ -91,6 +91,8 @@ extern "C" {
  * | active screen rows                       |
  * +---------- KITTY_IMAGE_STORAGE -----------+  optional, per screen
  * | images, placements, in-progress load     |
+ * +---------- KITTY_FRAME_DISCARD -----------+  optional, per screen
+ * | discard remaining rejected frame chunks  |  empty marker
  * +------------- CONTINUATION ---------------+
  * | unfinished VT/UTF-8 input, or ground     |
  * +------------------ READY -----------------+

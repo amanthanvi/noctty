@@ -7,6 +7,9 @@
 //!
 //! - KITTY_IMAGE_STORAGE holds one screen's images, its placements on the
 //!   pages of its SCREEN sequence, and its in-progress chunked load, if any.
+//! - KITTY_FRAME_DISCARD is an empty marker for a screen that rejected a
+//!   frame and must ignore its remaining chunks. It can appear without
+//!   KITTY_IMAGE_STORAGE, but never alongside an active load.
 //! - KITTY_IMAGE_PAYLOAD holds the pixels of one image or one animation frame.
 //! - KITTY_IMAGE_PAGE_PLACEMENTS holds the placements pinned to one history
 //!   page.
@@ -15,8 +18,8 @@
 //! including any build without Kitty graphics, skips them (see "Unknown
 //! Records" in `record.zig`) and restores the same terminal without its
 //! images. They are only written when there is something in them, so a
-//! terminal without images encodes exactly as it did before these records
-//! existed.
+//! terminal without images or pending transmissions encodes exactly as it
+//! did before these records existed.
 //!
 //! ## Restoring a Terminal with Images
 //!
@@ -60,6 +63,7 @@
 //! +--------------------------------+
 //! | SCREEN + PAGE records          |
 //! | KITTY_IMAGE_STORAGE (optional) |  after each screen's records
+//! | KITTY_FRAME_DISCARD (optional) |  even on a screen without images
 //! +--------------------------------+
 //! | CONTINUATION, READY            |
 //! +--------------------------------+
@@ -2188,6 +2192,7 @@ fn expectStorageEqual(
     }
 
     try testing.expectEqual(expected.loading == null, actual.loading == null);
+    try testing.expectEqual(expected.discarding_frame, actual.discarding_frame);
     if (expected.loading) |e| {
         const a = actual.loading.?;
         try testing.expectEqual(e.image.id, a.image.id);
@@ -2497,6 +2502,7 @@ fn testIsKittyTag(tag: record.Tag) bool {
         .kitty_image_storage,
         .kitty_image_payload,
         .kitty_image_page_placements,
+        .kitty_frame_discard,
         => true,
         else => false,
     };
@@ -2986,6 +2992,37 @@ test "KITTYANIM: a restored frame chunk stays bound to its resolved image ID" {
             try testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, storage.imageById(target).?.data.bytes().?[0..4]);
         }
         try testing.expectEqualSlices(u8, &original, storage.imageById(older).?.data.bytes().?);
+    }
+}
+
+test "KITTYANIM: restored rejection discards bare chunks even without an image" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const pixel = [_]u8{ 1, 2, 3, 255 };
+    for ([_]bool{ false, true }) |with_image| {
+        var t = try testTerminal(4, 2);
+        defer t.deinit(alloc);
+        if (with_image) {
+            _ = try t.switchScreen(.alternate);
+            try testCommand(&t, "a=t,f=32,s=1,v=1,i=1,q=2", &pixel);
+        }
+        try testCommand(&t, "a=f,i=9,f=32,s=1,v=1,m=1,q=2", &.{1});
+        try testing.expect(t.screens.active.kitty_images.discarding_frame);
+        const bytes = try testEncode(&t);
+        defer alloc.free(bytes);
+        var restored = try testDecode(bytes, test_decode_options);
+        defer restored.deinit(alloc);
+        const storage = &restored.screens.active.kitty_images;
+        if (with_image) try testing.expect(!restored.screens.get(.primary).?.kitty_images.discarding_frame);
+
+        try testCommand(&restored, "m=1", &.{2});
+        try testing.expect(storage.loading == null);
+        try testing.expect(storage.discarding_frame);
+        try testCommand(&restored, "m=0", &.{ 3, 255 });
+        try testing.expect(!storage.discarding_frame);
+        try testing.expectEqual(@as(usize, @intFromBool(with_image)), storage.images.count());
+        try testCommand(&restored, "a=t,f=32,s=1,v=1,i=2,q=2", &pixel);
+        try testing.expectEqualSlices(u8, &pixel, storage.imageById(2).?.data.bytes().?);
     }
 }
 
