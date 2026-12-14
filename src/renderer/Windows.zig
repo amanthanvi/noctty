@@ -228,6 +228,7 @@ fn fallBack(self: *Windows) !void {
     self.active = .{ .opengl = replacement };
     self.pending_fallback = false;
     self.setPresentationPending(false);
+    var retry_snapshot = false;
     if (self.state) |state| {
         if (comptime terminal_options.kitty_graphics) {
             state.mutex.lockUncancelable();
@@ -238,12 +239,16 @@ fn fallBack(self: *Windows) !void {
             state.mutex.unlock();
         }
         _ = replacement.updateFrame(state, self.cursor_blink_visible) catch |err| {
+            retry_snapshot = true;
             log.warn("OpenGL frame preparation after fallback failed err={}", .{err});
         };
     }
     self.setNotice("OpenGL: switched from D3D11 beta ({s}).", .{if (self.fallback_blocked) "repeated draw failure" else "unsupported feature or device recovery"});
     self.showNotice();
     self.opengl.store(replacement, .release);
+    // This first snapshot runs in the UI paint, outside the pacer. A
+    // stopped animation may have no future tick to retry a failed copy.
+    if (retry_snapshot) self.rt_surface.requestRendererFrameNow(.apprt_repaint_retry);
     // Its window can show its opacity per pixel now.
     self.rt_surface.rendererSwitchedToOpenGL();
 }
@@ -331,12 +336,15 @@ pub fn updateFrame(self: *Windows, state: *renderer.State, cursor_blink_visible:
     switch (self.active) {
         .opengl => |v| return v.updateFrame(state, cursor_blink_visible),
         .d3d11 => |v| {
-            const result = try v.updateFrame(state, cursor_blink_visible);
+            var result = try v.updateFrame(state, cursor_blink_visible);
             // Images include Kitty graphics and the generated hint overlay.
             if (v.images.hasLiveImages() and !self.fallback_blocked) {
                 if (!self.pending_fallback) log.warn("D3D11 does not support terminal images; using OpenGL", .{});
                 self.pending_fallback = true;
             }
+            // Only OpenGL draws images. Keep the first deadline for the
+            // switch, but don't keep waking D3D11 if OpenGL was rejected.
+            if (!self.pending_fallback) result.kitty_due_ms = null;
             return result;
         },
     }

@@ -46,6 +46,30 @@ pub fn execute(
     // this can change.
     var quiet = cmd.quiet;
 
+    // A direct frame may fail even before a LoadingImage exists (e.g.
+    // ENOENT or conflicting identifiers). Reply once, then discard its
+    // remaining chunks, including bare m=... commands parsed as a=t.
+    const images = &terminal.screens.active.kitty_images;
+    switch (cmd.control) {
+        .transmit, .transmit_and_display, .transmit_animation_frame => {
+            // A screen switch doesn't end the byte stream. The rejection
+            // stays on its original screen until the tail or a new medium.
+            const tx = cmd.transmission().?;
+            var it = terminal.screens.all.iterator();
+            while (it.next()) |entry| {
+                const storage = &entry.value.*.kitty_images;
+                if (!storage.discarding_frame) continue;
+                storage.discarding_frame = tx.medium == .direct and tx.more_chunks;
+                if (tx.medium == .direct) return null;
+            }
+        },
+        else => {},
+    }
+    defer if (cmd.control == .transmit_animation_frame and images.loading == null) {
+        const tx = cmd.control.transmit_animation_frame.transmission;
+        images.discarding_frame = tx.medium == .direct and tx.more_chunks;
+    };
+
     // The protocol makes i and I mutually exclusive for every action, so this
     // must happen before dispatch and before an action can mutate storage.
     // https://sw.kovidgoyal.net/kitty/graphics-protocol/#requesting-image-ids-from-the-terminal
@@ -484,6 +508,9 @@ fn transmitAnimationFrame(
         var result = loading.response;
         loading.addData(alloc, cmd.data) catch |err| {
             encodeError(&result, err);
+            loading.destroy(alloc);
+            storage.loading = null;
+            storage.discarding_frame = cmd.transmission().?.more_chunks;
             return result;
         };
 
@@ -542,9 +569,9 @@ fn transmitAnimationFrame(
     };
     loading.frame = .{
         .cmd = f,
-        .image_generation = img.generation,
+        .image_transmission = img.transmission,
     };
-    loading.response.id = img.id;
+    loading.response = result;
 
     // Chunked: store the loading state and wait for the rest. The
     // frame parameters above are saved with it; continuation chunks
@@ -581,17 +608,14 @@ fn completeAnimationFrame(
     var result = loading.response;
     const f = loading.frame.?.cmd;
 
-    // Re-resolve the image: it may have been deleted, evicted, or
-    // replaced while the frame data was being transmitted. The saved
-    // generation pins the exact image the load started against.
-    var img = storage.imagePtrByIdOrNumber(
-        loading.image.id,
-        loading.image.number,
-    ) orelse {
+    // Resolve I= only on the first chunk. Even after a snapshot the
+    // response carries the original target ID. The transmission also
+    // rejects a replacement under that ID, but survives playback ticks.
+    var img = storage.images.getPtr(loading.response.id) orelse {
         result.message = "ENOENT: image not found";
         return result;
     };
-    if (img.generation != loading.frame.?.image_generation) {
+    if (img.transmission != loading.frame.?.image_transmission) {
         result.message = "ENOENT: image not found";
         return result;
     }
@@ -616,6 +640,35 @@ fn completeAnimationFrame(
         return result;
     }
 
+    // Resolve and validate the operation before reserving the root's
+    // RGBA expansion and any new frame together.
+    const count: u32 = if (img.animation) |anim| anim.frameCount() else 1;
+    const append = f.edit_frame == 0 or f.edit_frame > count;
+    const number = if (append) count + 1 else f.edit_frame;
+    result.frame = number;
+    if (append) {
+        if (f.create_frame > 0 and img.frameData(f.create_frame) == null) {
+            result.message = "EINVAL: base frame not found";
+            return result;
+        }
+    } else if (img.frameData(number) == null) {
+        // A restored frame may still be waiting for its payload.
+        result.message = "EINVAL: frame data incomplete";
+        return result;
+    } else if (f.x >= img.width or f.y >= img.height) {
+        // No pixels overlap. A gap edit needs only animation metadata,
+        // never RGB expansion or eviction of another image.
+        if (f.gap_ms != 0) {
+            const anim = ensureAnimation(alloc, img) catch |err| {
+                encodeError(&result, err);
+                return result;
+            };
+            anim.setGapAt(number - 1, if (f.gap_ms > 0) @intCast(f.gap_ms) else 0);
+            storage.markMutated(io);
+        }
+        return result;
+    }
+
     // All composition happens in RGBA; convert both sides as needed.
     if (frame_img.format != .rgba) {
         const rgba = pixel.rgbaFromFormat(
@@ -630,30 +683,21 @@ fn completeAnimationFrame(
         frame_img.data = .{ .complete = rgba };
         frame_img.format = .rgba;
     }
-    storage.convertImageToRgba(io, alloc, img) catch |err| {
+
+    const prepared = storage.prepareAnimationChange(
+        io,
+        alloc,
+        terminal.screens.active,
+        img,
+        if (append) .append else .edit,
+    ) catch |err| {
         encodeError(&result, err);
         return result;
     };
-
-    const anim = ensureAnimation(alloc, img) catch |err| {
-        encodeError(&result, err);
-        return result;
-    };
-
-    // Resolve the frame number: r in 1..count edits that existing
-    // frame, anything else (including omitted) creates a new frame
-    // appended at count+1. The resolved number is echoed in the
-    // response so clients can learn assigned frame numbers.
-    const count: u32 = anim.frameCount();
-    const number: u32 = number: {
-        const r = f.edit_frame;
-        if (r == 0 or r > count + 1) break :number count + 1;
-        break :number r;
-    };
-    result.frame = number;
-
+    img = prepared.image;
+    const anim = img.animation.?;
     const src = frame_img.data.bytes().?;
-    if (number == count + 1) {
+    if (prepared.canvas) |canvas| {
         // Creating a new frame. The gap defaults to 40ms when omitted
         // and a negative gap creates a gapless (never shown) frame.
         const gap: u32 = if (f.gap_ms > 0)
@@ -663,34 +707,6 @@ fn completeAnimationFrame(
         else
             animation.default_gap_ms;
 
-        // The base canvas frame must exist before we reserve space.
-        if (f.create_frame > 0 and img.frameData(f.create_frame) == null) {
-            result.message = "EINVAL: base frame not found";
-            return result;
-        }
-
-        // Reserve room for the new frame, evicting other images if
-        // needed. Eviction can remove images (never this one), so we
-        // re-resolve our pointer afterwards to be safe.
-        const frame_len: usize = @as(usize, img.width) * img.height * 4;
-        const image_id = img.id;
-        storage.reserveAnimationBytes(
-            io,
-            alloc,
-            terminal.screens.active,
-            image_id,
-            frame_len,
-        ) catch {
-            result.message = "ENOSPC: animation frame storage full";
-            return result;
-        };
-        img = storage.imagePtrByIdOrNumber(image_id, 0).?;
-
-        const canvas = alloc.alloc(u8, frame_len) catch {
-            storage.releaseAnimationBytes(frame_len);
-            result.message = "ENOMEM: out of memory";
-            return result;
-        };
         if (f.create_frame > 0) {
             @memcpy(canvas, img.frameData(f.create_frame).?);
         } else {
@@ -708,15 +724,7 @@ fn completeAnimationFrame(
             f.composition_mode,
         );
 
-        anim.frames.append(alloc, .{
-            .data = canvas,
-            .gap_ms = gap,
-        }) catch {
-            alloc.free(canvas);
-            storage.releaseAnimationBytes(frame_len);
-            result.message = "ENOMEM: out of memory";
-            return result;
-        };
+        anim.frames.appendAssumeCapacity(.{ .data = canvas, .gap_ms = gap });
 
         // A new frame never changes the displayed frame (playback
         // reaches it later), but the storage content changed.
@@ -725,22 +733,8 @@ fn completeAnimationFrame(
         // Editing an existing frame. A nonzero gap also updates the
         // frame's gap; the 40ms default doesn't apply to edits.
         //
-        // Unlike frame creation there is no byte reservation here:
-        // frames are always stored at full image size, so the edit
-        // composes into the existing buffer in place and storage
-        // usage cannot change. Kitty likewise exempts frame edits
-        // from its quota check.
-        //
-        // A frame whose pixels have not arrived yet, such as one
-        // restored from a snapshot, has no buffer to draw into. The
-        // edit is refused before anything about the frame changes.
-        //
-        // The frame data is owned by this storage, so the const cast
-        // is safe (same reasoning as the renderer's image uploads).
-        const dst = @constCast(img.frameData(number) orelse {
-            result.message = "EINVAL: frame data incomplete";
-            return result;
-        });
+        // The storage owns the validated frame's pixel buffer.
+        const dst = @constCast(img.frameData(number).?);
         if (f.gap_ms != 0) anim.setGapAt(
             number - 1,
             if (f.gap_ms > 0) @intCast(f.gap_ms) else 0,
@@ -878,7 +872,7 @@ fn composeAnimation(
         result.message = "EINVAL: image ID or number required";
         return result;
     }
-    const img = storage.imagePtrByIdOrNumber(
+    var img = storage.imagePtrByIdOrNumber(
         c.image_id,
         c.image_number,
     ) orelse {
@@ -933,14 +927,17 @@ fn composeAnimation(
     }
 
     // All composition happens in RGBA.
-    storage.convertImageToRgba(
+    const prepared = storage.prepareAnimationChange(
         io,
         alloc,
+        terminal.screens.active,
         img,
+        .compose,
     ) catch |err| {
         encodeError(&result, err);
         return result;
     };
+    img = prepared.image;
 
     // The frame data is owned by this storage, so the const cast is
     // safe. The rectangles were validated disjoint above, so in-place
@@ -994,6 +991,8 @@ fn delete(
     const storage = &terminal.screens.active.kitty_images;
 
     // Every delete command aborts an incomplete chunked upload.
+    var it = terminal.screens.all.iterator();
+    while (it.next()) |entry| entry.value.*.kitty_images.discarding_frame = false;
     if (storage.loading) |loading| {
         loading.destroy(alloc);
         storage.loading = null;
@@ -1100,12 +1099,13 @@ fn loadAndAddImage(
     return .{ .image = img, .display = display_ };
 }
 
-const EncodeableError = Image.Error || Allocator.Error;
+const EncodeableError = Image.Error || Allocator.Error || error{StorageFull};
 
 /// Encode an error code into a message for a response.
 fn encodeError(r: *Response, err: EncodeableError) void {
     switch (err) {
         error.OutOfMemory => r.message = "ENOMEM: out of memory",
+        error.StorageFull => r.message = "ENOSPC: animation frame storage full",
         error.InsufficientData => r.message = "ENODATA: insufficient data",
         error.InvalidData => r.message = "EINVAL: invalid data",
         error.DecompressionFailed => r.message = "EINVAL: decompression failed",

@@ -570,6 +570,8 @@ test "split dim uniforms blend in gamma space" {
 pub const CommonFrameUpdate = struct {
     cursor_blinking: bool,
     output_progress: ?renderer.State.OutputProgress = null,
+    /// Absolute on the renderer pacer's monotonic clock.
+    kitty_due_ms: ?u64 = null,
     /// Synchronized output (mode 2026) held the frame, so nothing
     /// was rebuilt and the previous frame is still current.
     synchronized_output: bool = false,
@@ -1764,8 +1766,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 overlay_features: []const Overlay.Feature,
                 cursor_blinking: bool,
                 output_progress: renderer.State.OutputProgress,
+                kitty_due_ms: ?u64,
             };
 
+            var kitty_error: ?Allocator.Error = null;
             // Update all our data as tightly as possible within the mutex.
             var critical: Critical = critical: {
                 // const start = try std.time.Instant.now();
@@ -1818,16 +1822,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const pre_update_rows = self.terminal_state.rows;
                 const pre_update_cols = self.terminal_state.cols;
 
+                // Clone before advancing playback or beginning the snapshot.
+                // A failed clone must leave the frame pending and every
+                // successful beginUpdate must reach endUpdate.
+                const preedit = if (state.preedit) |p| try p.clone(arena_alloc) else null;
+
                 // Begin the update of our terminal state. Work that
                 // doesn't require terminal access (e.g. style
                 // denormalization) is deferred to the endUpdate call
                 // outside of this critical section, keeping our lock
                 // hold time as short as possible.
-                try self.terminal_state.beginUpdate(
+                const kitty_due_ms = try @import("image.zig").beginFrameUpdate(
                     self.alloc,
                     state.terminal,
+                    &self.terminal_state,
+                    null,
                 );
-                state.drawn_undirtied = .init(state.terminal);
 
                 // Cached search pins target row geometry. If the grid
                 // changed, drop them so highlights are recomputed
@@ -1857,12 +1867,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // cross-thread mailbox message within the IO path.
                 const scrollbar = state.terminal.screens.active.pages.scrollbar();
 
-                // Get our preedit state
-                const preedit: ?renderer.State.Preedit = preedit: {
-                    const p = state.preedit orelse break :preedit null;
-                    break :preedit try p.clone(arena_alloc);
-                };
-
                 // Rebuild our Kitty image placements when the placements
                 // or the images changed. The render state update above
                 // has already positioned every placement, so this is
@@ -1879,7 +1883,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         self.alloc,
                         state.terminal,
                         &self.terminal_state,
-                    );
+                    ) catch |err| {
+                        kitty_error = err;
+                    };
                     self.images_rebuilt = true;
                 }
 
@@ -1911,6 +1917,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     ) catch &.{};
                 };
 
+                // Acknowledge the generation only after its placements
+                // have been captured for this frame.
+                if (kitty_error == null) state.drawn_undirtied = .init(state.terminal);
                 break :critical .{
                     .links = links,
                     .mouse = state.mouse,
@@ -1919,6 +1928,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .overlay_features = overlay_features,
                     .cursor_blinking = cursor_blinking,
                     .output_progress = state.outputProgress(),
+                    .kitty_due_ms = kitty_due_ms,
                 };
             };
 
@@ -1926,6 +1936,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // within it. This must be done before anything reads the
             // render state (e.g. rebuildCells).
             self.terminal_state.endUpdate();
+            if (kitty_error) |err| {
+                // The grid snapshot consumed dirty rows before the image
+                // copy failed. Rebuild them on the pacer's retry.
+                self.markDirty();
+                return err;
+            }
 
             // Outside the critical area we can update our links to contain
             // our regex results.
@@ -2071,6 +2087,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return .{
                 .cursor_blinking = critical.cursor_blinking,
                 .output_progress = output_progress,
+                .kitty_due_ms = critical.kitty_due_ms,
             };
         }
 

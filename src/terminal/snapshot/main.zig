@@ -52,6 +52,8 @@
 //! | PAGE * each screen.page_count          |
 //! | KITTY_IMAGE_STORAGE (optional, per     |
 //! |   screen)                              |
+//! | KITTY_FRAME_DISCARD (optional, per     |
+//! |   screen)                              |
 //! +----------------------------------------+
 //! | CONTINUATION                           |
 //! +----------------------------------------+
@@ -71,7 +73,8 @@
 //! ```
 //!
 //! The optional Kitty graphics records carry each screen's images, pixels
-//! and placements. They are only written for screens that have images.
+//! and placements. A rejected frame can also leave an empty marker on a
+//! screen with no images, so its next chunk is discarded after restore.
 //! The pixels of the images on screen come right after READY, the pixels
 //! of images in scrollback come right after their history page, and the
 //! rest come after all history. See `kitty.zig`.

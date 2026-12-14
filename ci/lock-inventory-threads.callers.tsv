@@ -1,5 +1,5 @@
 # file	function	scope	fingerprint@signature	sorted callers (the review diff for a changed fingerprint)
-src/renderer/Thread.zig	screen	fork	d749552a3c@demand.lockDemand:1	src/renderer/Pacer.zig:followupDue|src/renderer/Pacer.zig:keepFollowup|src/renderer/Thread.zig:update
+src/renderer/Thread.zig	screen	fork	61ec72337e@demand.lockDemand:1	src/renderer/Pacer.zig:followupDue|src/renderer/Pacer.zig:keepFollowup
 src/renderer/Thread.zig	cursorBlinking	fork	42c28ed62a@demand.lockDemand:1	src/renderer/Pacer.zig:blinkDue|src/renderer/Pacer.zig:reconcile|src/renderer/Pacer.zig:turn
 src/renderer/generic.zig	updateFrame	fork	c6161383cc@demand.lockDemand:1	src/renderer/Thread.zig:update|src/renderer/Windows.zig:fallBack|src/renderer/Windows.zig:updateFrame
 src/renderer/Windows.zig	fallBack	fork	a42bd41818@renderer-state.lock:1	src/renderer/Windows.zig:tryFallback

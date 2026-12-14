@@ -9,6 +9,41 @@ const Overlay = @import("Overlay.zig");
 
 const log = std.log.scoped(.renderer_image);
 
+/// Advance before capturing image generations. Only the newly captured
+/// placements can tell us which deadlines need a renderer wake. The
+/// caller holds the terminal lock and must finish with endUpdate.
+pub fn beginFrameUpdate(
+    alloc: Allocator,
+    t: *terminal.Terminal,
+    state: *terminal.RenderState,
+    test_now_ms: ?u64,
+) Allocator.Error!?u64 {
+    const storage = &t.screens.active.kitty_images;
+    if (storage.images.count() == 0) {
+        try state.beginUpdate(alloc, t);
+        return null;
+    }
+    const now_ms = test_now_ms orelse @import("../os/monotonic.zig").nowNs() / std.time.ns_per_ms;
+    const delay = storage.animationTick(global.io(), now_ms);
+    try state.beginUpdate(alloc, t);
+    const earliest = now_ms +| (delay orelse return null);
+
+    // Fixed, relative and placeholder placements use the same visibility
+    // rules as kittyUpdate. A faster banner in history must not set the
+    // cadence of a slower image on screen.
+    var due: ?u64 = null;
+    var it = state.imagePlacementIterator();
+    while (it.next()) |p| {
+        const img = storage.images.getPtr(p.image_id) orelse continue;
+        const anim = img.animation orelse continue;
+        const at = anim.next_frame_at_ms;
+        if (at == 0) continue;
+        if (at == earliest) return at;
+        due = @min(due orelse at, at);
+    }
+    return due;
+}
+
 /// Pending image data that needs to be uploaded to the GPU. It is CPU data,
 /// shared by the images of both graphics APIs (`ForAPI`), so a renderer that
 /// falls back from D3D11 to OpenGL keeps it.
@@ -417,13 +452,9 @@ pub fn ForAPI(comptime GraphicsAPI: type) type {
                 alloc: Allocator,
                 t: *const terminal.Terminal,
                 render_state: *const terminal.RenderState,
-            ) void {
+            ) Allocator.Error!void {
                 const storage = &t.screens.active.kitty_images;
-
-                // Remember what we are building from, so that kittyRequiresUpdate
-                // can tell when it changes.
-                self.kitty_placements_generation = render_state.imagePlacementsGeneration();
-                self.kitty_storage_generation = storage.generation;
+                var incomplete = false;
 
                 // We always clear our previous placements no matter what because
                 // we rebuild them from scratch.
@@ -465,10 +496,13 @@ pub fn ForAPI(comptime GraphicsAPI: type) type {
                         .kitty => storage.imageById(p.image_id) orelse continue,
                     };
 
-                    // For errors we log and continue. We try to place other
-                    // placements even if one fails.
+                    // Keep the drawable layers consistent on a partial update.
+                    // A missing allocation can be retried on the same frame.
                     self.prepKittyImage(alloc, &image) catch |err| {
-                        log.warn("error preparing kitty placement err={}", .{err});
+                        switch (err) {
+                            error.OutOfMemory => incomplete = true,
+                            error.ImageConversionError => log.warn("error converting kitty image", .{}),
+                        }
                         continue;
                     };
                     self.kitty_placements.append(alloc, .{
@@ -485,8 +519,8 @@ pub fn ForAPI(comptime GraphicsAPI: type) type {
                         .source_y = p.source_y,
                         .source_width = p.source_width,
                         .source_height = p.source_height,
-                    }) catch |err| {
-                        log.warn("error preparing kitty placement err={}", .{err});
+                    }) catch {
+                        incomplete = true;
                     };
                 }
 
@@ -515,6 +549,11 @@ pub fn ForAPI(comptime GraphicsAPI: type) type {
 
                 self.kitty_bg_end = layerEnd(self.kitty_placements.items, .below_background);
                 self.kitty_text_end = layerEnd(self.kitty_placements.items, .below_text);
+
+                // A finite animation may never advance past this generation.
+                if (incomplete) return error.OutOfMemory;
+                self.kitty_placements_generation = render_state.imagePlacementsGeneration();
+                self.kitty_storage_generation = storage.generation;
             }
 
             /// Returns the index of the first placement drawn above `layer`, or
@@ -954,7 +993,7 @@ test "kitty renderer ignores pending payloads and removes replaced placements" {
     });
 
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(@as(usize, 1), storage.placements.count());
     try testing.expectEqual(@as(usize, 0), state.kitty_placements.items.len);
     try testing.expect(state.images.get(.{ .kitty = 1 }) == null);
@@ -962,7 +1001,7 @@ test "kitty renderer ignores pending payloads and removes replaced placements" {
     const pixels = try alloc.dupe(u8, "rgba");
     try testing.expect(pending.complete(storage, io, pixels));
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(@as(usize, 1), state.kitty_placements.items.len);
     try testing.expectEqual(
         storage.imageById(1).?.generation,
@@ -979,7 +1018,7 @@ test "kitty renderer ignores pending payloads and removes replaced placements" {
         .data = .{ .pending = 4 },
     });
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(@as(usize, 0), storage.placements.count());
     try testing.expectEqual(tracked, t.screens.active.pages.countTrackedPins());
     try testing.expectEqual(@as(usize, 0), state.kitty_placements.items.len);
@@ -1021,7 +1060,7 @@ test "kitty renderer uses the intersected source rectangle" {
     });
 
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(@as(usize, 1), state.kitty_placements.items.len);
 
     const placement = state.kitty_placements.items[0];
@@ -1085,7 +1124,7 @@ test "kitty renderer positions relative placements from the parent pin" {
     });
 
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(@as(usize, 2), state.kitty_placements.items.len);
 
     // Sorted by z: parent (z=0) first, child (z=1) second.
@@ -1169,7 +1208,7 @@ test "kitty renderer relative placement with negative offsets" {
     });
 
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(@as(usize, 2), state.kitty_placements.items.len);
     const child = state.kitty_placements.items[1];
     try testing.expectEqual(@as(i32, -1), child.x);
@@ -1232,7 +1271,7 @@ test "kitty renderer positions relative placements from virtual parent placehold
     });
 
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(render_state.imagePlacementsGeneration(), state.kitty_placements_generation);
     try testing.expectEqual(storage.generation, state.kitty_storage_generation);
 
@@ -1281,7 +1320,7 @@ test "kitty renderer skips updates for rows without placeholder cells" {
 
     try render_state.update(alloc, &t);
     try testing.expect(state.kittyRequiresUpdate(&t, &render_state));
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(render_state.imagePlacementsGeneration(), state.kitty_placements_generation);
     try testing.expectEqual(storage.generation, state.kitty_storage_generation);
     try testing.expectEqual(@as(usize, 1), state.kitty_placements.items.len);
@@ -1298,7 +1337,7 @@ test "kitty renderer skips updates for rows without placeholder cells" {
     try t.printString("x");
     try render_state.update(alloc, &t);
     try testing.expect(state.kittyRequiresUpdate(&t, &render_state));
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(@as(usize, 0), state.kitty_placements.items.len);
 }
 
@@ -1350,7 +1389,7 @@ test "kitty renderer skips updates for rows without placeholder cells with fixed
 
     try render_state.update(alloc, &t);
     try testing.expect(state.kittyRequiresUpdate(&t, &render_state));
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(@as(usize, 2), state.kitty_placements.items.len);
 
     // A row without placeholder cells changes. The render state is
@@ -1395,7 +1434,7 @@ test "kitty renderer unloads the texture of a deleted image without placements" 
         .rows = 1,
     });
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(@as(usize, 1), state.kitty_placements.items.len);
 
     // Delete the placement but keep the image. The texture stays.
@@ -1403,7 +1442,7 @@ test "kitty renderer unloads the texture of a deleted image without placements" 
     try testing.expect(storage.imageById(1) != null);
     try render_state.update(alloc, &t);
     try testing.expect(state.kittyRequiresUpdate(&t, &render_state));
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expectEqual(@as(usize, 0), state.kitty_placements.items.len);
     try testing.expect(!state.images.get(.{ .kitty = 1 }).?.image.isUnloading());
 
@@ -1415,7 +1454,7 @@ test "kitty renderer unloads the texture of a deleted image without placements" 
     try render_state.update(alloc, &t);
     try testing.expectEqual(placements_generation, render_state.imagePlacementsGeneration());
     try testing.expect(state.kittyRequiresUpdate(&t, &render_state));
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     try testing.expect(state.images.get(.{ .kitty = 1 }).?.image.isUnloading());
     try testing.expect(!state.kittyRequiresUpdate(&t, &render_state));
 }
@@ -1453,7 +1492,7 @@ test "kitty renderer uploads the current animation frame" {
     });
 
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    try state.kittyUpdate(alloc, &t, &render_state);
     const gen1 = state.images.get(.{ .kitty = 1 }).?.generation;
     try testing.expectEqualSlices(
         u8,
@@ -1477,7 +1516,16 @@ test "kitty renderer uploads the current animation frame" {
     // The renderer must pick up the frame's pixels under a fresh
     // generation.
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    // Fail the pixel copy once, then retry the exact same final frame.
+    try testing.expectError(error.OutOfMemory, state.kittyUpdate(
+        testing.failing_allocator,
+        &t,
+        &render_state,
+    ));
+    try testing.expect(state.kittyRequiresUpdate(&t, &render_state));
+    try state.kittyUpdate(alloc, &t, &render_state);
+    try testing.expect(!state.kittyRequiresUpdate(&t, &render_state));
+    try testing.expectEqual(1, state.kitty_placements.items.len);
     const entry = state.images.get(.{ .kitty = 1 }).?;
     try testing.expect(entry.generation > gen1);
     try testing.expectEqualSlices(

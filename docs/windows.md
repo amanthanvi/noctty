@@ -3262,11 +3262,22 @@ that from a PowerShell or Command Prompt pane instead.
 
 ### Inline graphics: replies, Sixel and memory
 
+- **Kitty animations use the same OpenGL path as still images.** Transmit
+  the root image with `a=t`, add frames with `a=f`, place it with `a=p` and
+  start playback with `a=a,s=3`. Give the root frame a gap with `r=1,z=100`
+  on the control command to show it for 100 ms. Without a gap, playback
+  skips it. Use `v=1` to loop indefinitely or `v=2` to play once. A program
+  can also select a frame with `a=a,c=N`, stop playback with `a=a,s=1` or
+  compose a rectangle from one frame into another with `a=c`. Hidden panes
+  suspend repainting. Power saver and unfocused frame limits can slow
+  playback. The bundled ConPTY carries Kitty commands, while the tested
+  in-box conhost strips them.
 - **Kitty graphics replies reach the child as input.** A command that carries
   an image id or number (`i=` or `I=`) is answered on the child's input with
   `ESC _ G ... ESC \`, an `OK` or an error, unless `q=1` (suppress success
-  replies) or `q=2` (suppress all replies) is set. A successful delete never
-  replies (`graphics_exec.zig`, `StreamHandler.apcEnd`).
+  replies) or `q=2` (suppress all replies) is set. Successful deletes and
+  animation controls (`a=a`) send no reply. A successful `a=f` reply
+  includes the assigned frame number (`r=`).
   noctty has no ConPTY-specific suppression. Measured through the bundled
   ConPTY with Win32 input mode on (REPLY-PATH-01 in
   `docs/agents/log/conpty.md`): a console program that reads with
@@ -3292,7 +3303,9 @@ that from a PowerShell or Command Prompt pane instead.
 - **`image-storage-limit` bounds the terminal's decoded copy only.** The limit
   (320 MB per screen by default; the primary and alternate screens each have
   one) is checked against the image bytes the terminal stores
-  (`kitty/graphics_storage.zig`). The renderer's own copies, pending upload
+  (`kitty/graphics_storage.zig`). Each extra animation frame costs the full
+  image width × height × 4 bytes, even for a small patch. The root also
+  converts to RGBA for composition. The renderer's own copies, pending upload
   data and GPU textures, are not counted against it (`src/renderer` never
   reads it), so the process can hold a multiple of the limit while images are
   on screen. The audit measured about 750 MB of growth from 12 zlib-compressed

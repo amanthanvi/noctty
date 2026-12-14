@@ -162,6 +162,10 @@ pub const ImageStorage = struct {
     /// by a delete command or by a transmission that uses another medium.
     loading: ?*LoadingImage = null,
 
+    /// A rejected direct frame still owns its continuation chunks. They
+    /// carry no frame identifiers and would otherwise start a new image.
+    discarding_frame: bool = false,
+
     /// The limits of what medium types are allowed for image loading.
     image_limits: LoadingImage.Limits = .direct,
 
@@ -440,6 +444,17 @@ pub const ImageStorage = struct {
         }
 
         const gop = self.images.getOrPutAssumeCapacity(img.id);
+
+        // A host can replace a frame's target directly, bypassing the
+        // stream. Cancel before a snapshot can rebind the pending edit
+        // to the new transmission, even if the old image was evicted.
+        if (self.loading) |loading| {
+            if (loading.frame != null and loading.response.id == img.id) {
+                loading.destroy(alloc);
+                self.loading = null;
+                self.discarding_frame = true;
+            }
+        }
 
         log.debug("addImage image={}", .{img.withoutData()});
 
@@ -1238,37 +1253,91 @@ pub const ImageStorage = struct {
         img.generation = self.generation;
     }
 
-    /// Convert a stored image's base data to RGBA in place, adjusting
-    /// byte accounting. All animation composition happens in RGBA;
-    /// this is called before the first composition into an image.
-    ///
-    /// The pixels are unchanged visually but the stored representation
-    /// changed, so the image is stamped with a fresh generation.
-    pub fn convertImageToRgba(
+    /// Prepare all storage for a validated change. An edit or composition
+    /// can expand the root, and an append needs a full canvas as well.
+    /// Allocate everything before evicting or publishing any changes.
+    /// The caller initializes and attaches the canvas with appendAssumeCapacity.
+    pub fn prepareAnimationChange(
         self: *ImageStorage,
         io: std.Io,
         alloc: Allocator,
+        s: *terminal.Screen,
         img: *Image,
-    ) Allocator.Error!void {
-        if (img.format == .rgba) return;
-        const old = img.data.bytes() orelse return;
+        change: enum { append, edit, compose },
+    ) (Allocator.Error || error{StorageFull})!struct { image: *Image, canvas: ?[]u8 } {
+        const id = img.id;
+        const old = img.data.bytes().?;
+        const frame_len = std.math.mul(usize, @as(usize, img.width) * img.height, 4) catch
+            return error.StorageFull;
+        const growth = std.math.add(usize, frame_len - old.len, if (change == .append) frame_len else 0) catch
+            return error.StorageFull;
+        const reservation = try self.planAnimationGrowth(img, growth);
 
-        const rgba = try pixel.rgbaFromFormat(alloc, img.format, old);
-        self.total_bytes -= old.len;
-        self.total_bytes += rgba.len;
-        img.data.deinit(alloc);
-        img.data = .{ .complete = rgba };
-        img.format = .rgba;
-        self.markImageContentChanged(io, img);
+        const rgba = if (img.format != .rgba)
+            try pixel.rgbaFromFormat(alloc, img.format, old)
+        else
+            null;
+        errdefer if (rgba) |bytes| alloc.free(bytes);
+        const canvas = if (change == .append) try alloc.alloc(u8, frame_len) else null;
+        errdefer if (canvas) |bytes| alloc.free(bytes);
+
+        var anim = img.animation;
+        if (change != .compose) {
+            if (anim == null) {
+                anim = try alloc.create(animation.Animation);
+                anim.?.* = .{};
+            }
+            errdefer if (img.animation == null) alloc.destroy(anim.?);
+            if (canvas != null) try anim.?.frames.ensureUnusedCapacity(alloc, 1);
+        }
+
+        reservation.commit(self, io, alloc, s);
+        // Eviction invalidates map pointers, but never removes our ID.
+        const target = self.images.getPtr(id).?;
+        target.animation = anim;
+        if (rgba) |bytes| {
+            target.data.deinit(alloc);
+            target.data = .{ .complete = bytes };
+            target.format = .rgba;
+            self.markImageContentChanged(io, target);
+        }
+        return .{ .image = target, .canvas = canvas };
     }
 
-    /// Reserve `bytes` of storage for animation frame data belonging
-    /// to `image_id`, evicting other images if needed, mirroring how
-    /// image transmission reserves space.
-    ///
-    /// Errors if the space cannot be made available. On success the caller
-    /// owns the reservation and must either attach the frame data to the
-    /// image or call releaseAnimationBytes.
+    const AnimationReservation = struct {
+        image_id: u32,
+        growth: usize,
+        evict: usize,
+
+        fn commit(
+            plan: AnimationReservation,
+            storage: *ImageStorage,
+            io: std.Io,
+            alloc: Allocator,
+            s: *terminal.Screen,
+        ) void {
+            if (plan.evict > 0) {
+                // The plan proved that the other images cover this amount.
+                if (!storage.evictImageExcept(io, alloc, s, plan.evict, plan.image_id)) unreachable;
+            }
+            storage.total_bytes += plan.growth;
+        }
+    };
+
+    fn planAnimationGrowth(
+        self: *const ImageStorage,
+        img: *const Image,
+        growth: usize,
+    ) error{StorageFull}!AnimationReservation {
+        const available = self.total_limit -| self.total_bytes;
+        // Only walk the target's frames if eviction would be needed.
+        // They count even when their snapshot payloads are still pending.
+        if (growth > available and growth > self.total_limit -| img.storageSize())
+            return error.StorageFull;
+        return .{ .image_id = img.id, .growth = growth, .evict = growth -| available };
+    }
+
+    /// Reserve bytes for already allocated animation metadata on restore.
     pub fn reserveAnimationBytes(
         self: *ImageStorage,
         io: std.Io,
@@ -1276,33 +1345,12 @@ pub const ImageStorage = struct {
         s: *terminal.Screen,
         image_id: u32,
         bytes: usize,
-    ) Allocator.Error!void {
-        if (bytes > self.total_limit) return error.OutOfMemory;
-
-        const total_bytes = self.total_bytes + bytes;
-        if (total_bytes > self.total_limit) {
-            const req_bytes = total_bytes - self.total_limit;
-            // Excess this large cannot be recovered by evicting other
-            // images (evictImageExcept also requires it).
-            if (req_bytes > self.total_limit) return error.OutOfMemory;
-            log.info("evicting images for animation frame, evicting={}", .{req_bytes});
-            if (!self.evictImageExcept(
-                io,
-                alloc,
-                s,
-                req_bytes,
-                image_id,
-            )) {
-                log.warn("failed to evict enough images for animation frame", .{});
-                return error.OutOfMemory;
-            }
-        }
-
-        self.total_bytes += bytes;
+    ) error{StorageFull}!void {
+        const plan = try self.planAnimationGrowth(self.images.getPtr(image_id).?, bytes);
+        plan.commit(self, io, alloc, s);
     }
 
-    /// Release a reservation made by reserveAnimationBytes, or credit
-    /// bytes freed by deleting animation frame data.
+    /// Credit bytes freed by deleting animation frame data.
     pub fn releaseAnimationBytes(self: *ImageStorage, bytes: usize) void {
         assert(bytes <= self.total_bytes);
         self.total_bytes -= bytes;
@@ -1337,6 +1385,7 @@ pub const ImageStorage = struct {
 
             // No animation state was ever attached (plain image).
             const anim = img.animation orelse continue;
+            anim.next_frame_at_ms = 0;
 
             // Stopped is the initial state of every animation: frames
             // then only change client-driven (a=a c=N), never by time.
@@ -1431,6 +1480,7 @@ pub const ImageStorage = struct {
             // its trigger instead (a new frame arriving, or an a=a
             // command changing the state).
             if (next_at > now_ms) {
+                anim.next_frame_at_ms = next_at;
                 const delay = next_at - now_ms;
                 min_delay = if (min_delay) |m| @min(m, delay) else delay;
             }
@@ -1836,8 +1886,9 @@ pub const ImageStorage = struct {
             alloc.free(removed.data);
         }
 
-        // Fix up the current frame.
-        const removed_idx: u32 = if (number == 1) 0 else number - 2;
+        // current_index includes the root, unlike frames.items. Removing
+        // the displayed middle frame changes the pixels at that index.
+        const removed_idx = number - 1;
         const remaining: u32 = @intCast(anim.frames.items.len);
         if (anim.current_index > remaining) {
             anim.current_index = remaining;
@@ -4174,6 +4225,52 @@ test "storage: pending completion survives a change of displayed frame" {
 
     const pixels = try alloc.dupe(u8, "rgba");
     try testing.expect(pending.complete(&s, io, pixels));
+}
+
+test "KITTYANIM: allocation failure during RGB append keeps both stored images" {
+    const testing = std.testing;
+    var t = try terminal.Terminal.init(testing.io, testing.allocator, .{ .rows = 3, .cols = 3 });
+    defer t.deinit(testing.allocator);
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: Allocator, screen: *Screen) !void {
+            var storage: ImageStorage = .{ .total_limit = 8 };
+            defer storage.deinit(alloc, screen);
+            for (1..3) |id| {
+                const rgb = try alloc.dupe(u8, &.{ 255, 0, 0 });
+                errdefer alloc.free(rgb);
+                try storage.addImage(testing.io, alloc, screen, .{
+                    .id = @intCast(id),
+                    .width = 1,
+                    .height = 1,
+                    .format = .rgb,
+                    .data = .{ .complete = rgb },
+                });
+            }
+
+            const generation = storage.generation;
+            const prepared = storage.prepareAnimationChange(
+                testing.io,
+                alloc,
+                screen,
+                storage.images.getPtr(1).?,
+                .append,
+            ) catch |err| {
+                try testing.expectEqual(generation, storage.generation);
+                try testing.expectEqual(6, storage.total_bytes);
+                try testing.expect(storage.images.contains(2));
+                const img = storage.imageById(1).?;
+                try testing.expect(img.animation == null);
+                try testing.expectEqual(.rgb, img.format);
+                try testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, img.data.bytes().?);
+                return err;
+            };
+            const canvas = prepared.canvas.?;
+            @memcpy(canvas, prepared.image.data.bytes().?);
+            prepared.image.animation.?.frames.appendAssumeCapacity(.{ .data = canvas, .gap_ms = 40 });
+            try testing.expectEqual(8, storage.total_bytes);
+            try testing.expect(!storage.images.contains(2));
+        }
+    }.run, .{t.screens.active});
 }
 
 test "storage: pending animation frames" {

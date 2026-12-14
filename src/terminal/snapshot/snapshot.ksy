@@ -20,6 +20,8 @@ doc: |
   records, KITTY_IMAGE_PAGE_PLACEMENTS right after a history PAGE that has
   placements on it, and KITTY_IMAGE_PAYLOAD records anywhere between READY
   and FINISH, except between a PAGE and its KITTY_IMAGE_PAGE_PLACEMENTS.
+  An empty KITTY_FRAME_DISCARD marker can follow the screen's optional
+  KITTY_IMAGE_STORAGE even when there are no images or active load.
 
   A decoder skips every record whose tag it does not know, wherever it
   appears, after checking its length and CRC32C. This lets newer encoders
@@ -50,6 +52,7 @@ enums:
     8: kitty_image_storage
     9: kitty_image_payload
     10: kitty_image_page_placements
+    0x8001: kitty_frame_discard
   kitty_format:
     0: rgb
     1: rgba
@@ -200,9 +203,9 @@ types:
 
   record:
     doc: |
-      Any record. The payload type follows the tag. READY, FINISH and
-      CONTINUATION payloads are raw bytes, and so is the payload of any
-      record with an unknown tag. Decoders skip those unknown records.
+      Any record. The payload type follows the tag. READY, FINISH,
+      KITTY_FRAME_DISCARD and CONTINUATION payloads are raw bytes, as is
+      the payload of any unknown record. Decoders skip unknown records.
     seq:
       - id: header
         type: record_header_any

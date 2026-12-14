@@ -61,6 +61,10 @@ pub const Animation = struct {
     /// Null means "not yet shown"; the next tick stamps it.
     frame_shown_at_ms: ?u64 = null,
 
+    /// Absolute deadline from the most recent animationTick, or zero
+    /// when parked. Derived on each tick, never part of a snapshot.
+    next_frame_at_ms: u64 = 0,
+
     pub const State = enum {
         /// Not advancing; frames change only via a=a c=N (client-driven).
         stopped,

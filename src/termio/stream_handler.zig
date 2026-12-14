@@ -93,10 +93,6 @@ pub const StreamHandler = struct {
     /// transaction, if any.
     kitty_clipboard_write: ?*terminal.kitty.clipboard.WriteState = null,
 
-    /// The refusal of the Kitty graphics animation commands, and its latch
-    /// on a refused chunked `a=f` (`kitty_animation_available`).
-    kitty_animation_refusal: KittyAnimationRefusal = .{},
-
     /// This is set to true when a message was written to the termio
     /// mailbox. This can be used by callers to determine if they need
     /// to wake up the termio thread.
@@ -132,15 +128,6 @@ pub const StreamHandler = struct {
     /// set would send the next shell one on every tab switch or minimize.
     /// G3-5's Phase 3 PR flips it, with those resets (PLAN.md §9.1, §9.7).
     pub const report_visibility_available = false;
-
-    /// Whether the Kitty graphics animation commands (`a=f` transmit frame,
-    /// `a=a` control, `a=c` compose) run. They do not until Phase 3 (PLAN.md
-    /// §3.6, decision 33): the fork's renderer pacer does not drive Kitty
-    /// animation yet, so this handler refuses them before the terminal sees
-    /// them (`KittyAnimationRefusal`), and libghostty-vt keeps upstream's
-    /// animation code and tests. The Phase 3 PR `feat/kitty-animation`
-    /// removes the refusal.
-    pub const kitty_animation_available = false;
 
     pub fn deinit(self: *StreamHandler) void {
         self.apc.deinit();
@@ -613,7 +600,7 @@ pub const StreamHandler = struct {
         switch (cmd) {
             .unknown => return,
             .kitty => |*kitty_cmd| {
-                if (self.kittyGraphics(kitty_cmd)) |resp| {
+                if (self.terminal.kittyGraphics(global.io(), self.alloc, kitty_cmd)) |resp| {
                     var buf: [1024]u8 = undefined;
                     var writer: std.Io.Writer = .fixed(&buf);
                     try resp.encode(&writer);
@@ -629,42 +616,6 @@ pub const StreamHandler = struct {
             // command without executing it or sending a reply.
             .glyph => {},
         }
-    }
-
-    /// Run a Kitty graphics command and return its reply, unless it is an
-    /// animation command, which this handler refuses until Phase 3
-    /// (`kitty_animation_available`, `KittyAnimationRefusal`).
-    fn kittyGraphics(
-        self: *StreamHandler,
-        cmd: *terminal.kitty.graphics.Command,
-    ) ?terminal.kitty.graphics.Response {
-        if (comptime !kitty_animation_available) {
-            const storage = &self.terminal.screens.active.kitty_images;
-            // A chunked load in progress that is a static image's, which every
-            // load is while the refusal stores no frame load.
-            const static_load = if (storage.loading) |loading| loading.frame == null else false;
-            switch (self.kitty_animation_refusal.check(cmd, static_load)) {
-                .pass => {},
-                .refused => |reply| {
-                    // Upstream's `execute` abandons a chunked load for a
-                    // transmit with another medium before it dispatches the
-                    // command, so a refused one abandons it too.
-                    if (cmd.transmission()) |t| {
-                        if (t.medium != .direct) {
-                            if (storage.loading) |loading| {
-                                loading.destroy(self.alloc);
-                                storage.loading = null;
-                            }
-                        }
-                    }
-
-                    // With Kitty graphics off the terminal answers nothing,
-                    // as upstream's `kitty.graphics.execute` does.
-                    return if (storage.enabled()) reply else null;
-                },
-            }
-        }
-        return self.terminal.kittyGraphics(global.io(), self.alloc, cmd);
     }
 
     inline fn bell(self: *StreamHandler) void {
@@ -1134,10 +1085,6 @@ pub const StreamHandler = struct {
         self.terminal.fullReset();
         try self.setMouseShape(.text);
 
-        // RIS abandons a chunked Kitty graphics load (`Screen.reset` rebuilds
-        // the image storage), so it ends the animation refusal's latch too.
-        self.kitty_animation_refusal = .{};
-
         // Full reset clears Kitty clipboard session grants.
         self.kitty_clipboard_grants.deinit(self.alloc);
         self.kitty_clipboard_grants = .{};
@@ -1168,10 +1115,6 @@ pub const StreamHandler = struct {
         const win32_input = self.terminal.modes.get(.win32_input);
         self.terminal.fullReset();
         self.terminal.modes.set(.win32_input, win32_input);
-
-        // The reset abandons a chunked Kitty graphics load, as RIS does
-        // (`fullReset` above), so it ends the animation refusal's latch too.
-        self.kitty_animation_refusal = .{};
     }
 
     /// Record a Kitty clipboard protocol session grant so future
@@ -2332,120 +2275,6 @@ test "osc7Host requires a host" {
     var buf: [std.Io.net.HostName.max_len]u8 = undefined;
     try testing.expectError(error.UriMissingHost, osc7Host(uri, &buf));
 }
-
-/// The refusal of the Kitty graphics animation commands until Phase 3
-/// (`StreamHandler.kitty_animation_available`; PLAN.md §3.6, decision 33).
-/// A refused command gets the protocol's error reply when it asks for one
-/// (`q=` respected) and leaves the terminal as it was: no animation state, no
-/// chunked load, nothing for the renderer to animate. Every other command
-/// passes through to the terminal, as upstream's.
-///
-/// Upstream joins a continuation chunk to an in-progress frame load even when
-/// the chunk does not repeat `a=f` (`transmit` in graphics_exec.zig), so a
-/// refusal that left no load behind would let the next chunks start a new
-/// image from partial frame data. So a refused direct-medium `a=f` with `m=1`
-/// latches: every following direct-medium transmit chunk (`a=t`, `a=T`, `a=f`
-/// or no `a=`) is swallowed until the one with `m=0`, which ends the latch and
-/// gets the one reply, carrying the first chunk's identifiers as upstream's
-/// reply to a chunked load does. The reply follows upstream's effective quiet
-/// for a chunked load (`execute` in graphics_exec.zig): it starts as the first
-/// chunk's `q=`, a later chunk with `q=0` or none inherits it, and one with
-/// `q>=1` replaces it. A transmit chunk with another medium abandons the latch,
-/// as upstream abandons a load, and is handled as a new command. Other actions
-/// (queries, placements, deletes, `a=a`, `a=c`) are handled as usual while it
-/// is latched, and leave the latch on. RIS ends it, as RIS abandons upstream's
-/// load (`StreamHandler.fullReset`).
-///
-/// Static images behave as upstream's: a direct-medium `a=f` chunk that
-/// arrives during a static image's chunked load joins that load, as upstream's
-/// does, so it passes through; a refused `a=f` with another medium abandons
-/// the load, as upstream's `execute` does before it dispatches the command
-/// (`StreamHandler.kittyGraphics`).
-const KittyAnimationRefusal = struct {
-    latch: ?Latch = null,
-
-    const graphics = terminal.kitty.graphics;
-
-    /// What a refused command is answered with.
-    const message = "EINVAL: unsupported action";
-
-    const Latch = struct {
-        /// The reply the last chunk gets.
-        response: graphics.Response,
-        /// The effective quiet.
-        quiet: graphics.Command.Quiet,
-    };
-
-    const Outcome = union(enum) {
-        /// Not refused: the terminal runs the command.
-        pass,
-        /// Refused or swallowed, with the reply to send, if any.
-        refused: ?graphics.Response,
-    };
-
-    /// `static_load`: the terminal has a static image's chunked load in
-    /// progress.
-    fn check(self: *KittyAnimationRefusal, cmd: *const graphics.Command, static_load: bool) Outcome {
-        if (self.latch) |*latch| latched: {
-            const t = switch (cmd.control) {
-                .transmit,
-                .transmit_and_display,
-                .transmit_animation_frame,
-                => cmd.transmission().?,
-                else => break :latched,
-            };
-
-            // Only direct data is sent in chunks.
-            if (t.medium != .direct) {
-                self.latch = null;
-                break :latched;
-            }
-
-            if (cmd.quiet != .no) latch.quiet = cmd.quiet;
-            if (t.more_chunks) return .{ .refused = null };
-            const done = latch.*;
-            self.latch = null;
-            return .{ .refused = reply(done.response, done.quiet) };
-        }
-
-        const ids = cmd.control.identifiers();
-        var response: graphics.Response = .{
-            .id = ids.image_id,
-            .image_number = ids.image_number,
-            .placement_id = ids.placement_id,
-            .message = message,
-        };
-        switch (cmd.control) {
-            .transmit_animation_frame => |f| {
-                const t = f.transmission;
-                // Upstream joins a direct `a=f` chunk to a static image's
-                // load in progress (`transmitAnimationFrame` hands it to
-                // `transmit`), which makes no frame, so it passes through.
-                if (static_load and t.medium == .direct) return .pass;
-
-                // As upstream's errors for `a=f` do, the reply echoes the
-                // client's frame number.
-                response.frame = f.edit_frame;
-                if (t.medium == .direct and t.more_chunks) {
-                    self.latch = .{ .response = response, .quiet = cmd.quiet };
-                    return .{ .refused = null };
-                }
-            },
-            .control_animation, .compose_animation => {},
-            else => return .pass,
-        }
-        return .{ .refused = reply(response, cmd.quiet) };
-    }
-
-    /// Upstream's quiet rule, for an error: `q=1` suppresses only success.
-    fn reply(response: graphics.Response, quiet: graphics.Command.Quiet) ?graphics.Response {
-        if (response.empty()) return null;
-        return switch (quiet) {
-            .no, .ok => response,
-            .failures => null,
-        };
-    }
-};
 
 test "semantic output capture follows real stream handler parser" {
     // The pty reader feeds the stream (PLAN.md §2.7 RQ8).
@@ -3809,9 +3638,6 @@ test "VISGATE: CSI ? 998 n is dropped" {
     try expectIssue149Write(&h.termio_mailbox, "\x1b[?1;1;1R");
 }
 
-// The KITTYANIM tests are §3.6's animation row and its chunked `a=f` latch
-// while `StreamHandler.kitty_animation_available` is off.
-
 /// The pixels of `kittyTestImage`: red, white and blue, RGB.
 const kitty_test_pixels = [_]u8{ 255, 0, 0, 255, 255, 255, 0, 0, 255 };
 
@@ -3834,35 +3660,6 @@ fn expectKittyTestImageKept(h: *TestStream, id: u32) !void {
     try std.testing.expect(storage.loading == null);
 }
 
-/// Expects that the pacer's animation query (`renderer.Thread.Frame.animation`)
-/// wants no wake, for a renderer of `h`'s terminal with no custom shader and
-/// no presentation pending. In 1B that query reads no Kitty state (decision
-/// 33); Phase 3 wires Kitty animation into it. The positive control at the
-/// end shows the same query reporting a wake.
-fn expectNoAnimationWake(h: *TestStream) !void {
-    const GL = renderer.GenericRenderer(renderer.OpenGL);
-    var gl: GL = undefined;
-    gl.has_custom_shaders = false;
-    var r: renderer.Renderer = undefined;
-    if (comptime renderer.Renderer == GL) {
-        r.has_custom_shaders = false;
-    } else {
-        r.mutex = .init;
-        r.opengl = .init(&gl);
-        r.presentation_pending = .init(false);
-    }
-    var thread: renderer.Thread = undefined;
-    thread.renderer = &r;
-    thread.state = &h.renderer_state;
-    thread.config.custom_shader_animation = .always;
-    thread.flags.focused = true;
-    const frame: renderer.Thread.Frame = .{ .t = &thread };
-    try std.testing.expect(frame.animation() == null);
-
-    if (comptime renderer.Renderer == GL) r.has_custom_shaders = true else gl.has_custom_shaders = true;
-    try std.testing.expect(frame.animation() != null);
-}
-
 /// A graphics API whose textures need no cleanup, for the renderer's image
 /// state in a test.
 const KittyTestImages = @import("../renderer/image.zig").ForAPI(struct {
@@ -3881,19 +3678,12 @@ fn expectKittyImageDrawn(h: *TestStream, id: u32) !void {
     try render_state.update(alloc, &h.term);
     var images: KittyTestImages.State = .empty;
     defer images.deinit(alloc);
-    images.kittyUpdate(alloc, &h.term, &render_state);
+    try images.kittyUpdate(alloc, &h.term, &render_state);
     for (images.kitty_placements.items) |p| switch (p.image_id) {
         .kitty => |drawn| if (drawn == id) return,
         else => {},
     };
     return error.KittyImageNotDrawn;
-}
-
-/// Places image `id` at the cursor, quietly, and expects it drawn.
-fn expectKittyPlacementDraws(h: *TestStream, id: u32) !void {
-    var buf: [64]u8 = undefined;
-    h.stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b_Ga=p,i={},p=7,q=2\x1b\\", .{id}));
-    try expectKittyImageDrawn(h, id);
 }
 
 /// Opens a TestStream whose terminal has pixel metrics, as the renderer's
@@ -3904,131 +3694,575 @@ fn initKittyTestStream(h: *TestStream, alloc: Allocator) !void {
     h.term.height_px = 480;
 }
 
-test "KITTYANIM: a=f is refused with the protocol's error reply and stores no frame" {
+test "KITTYANIM: PNG banner plays and repaints without output, then exhausts its loop budget" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    // One opaque red pixel, then one opaque blue pixel, as PNGs. As in
+    // an animated MOTD, transmit first, place once and start quietly.
+    h.stream.nextSlice("\x1b_Ga=t,i=1,f=100,q=2;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==\x1b\\" ++
+        "\x1b_Ga=f,i=1,f=100,z=40,q=2;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==\x1b\\" ++
+        "\x1b_Ga=p,i=1,p=7,q=2\x1b\\");
+    try expectNoTermioMessage(&h);
+    try testing.expectEqual(@as(usize, 8), storage.total_bytes);
+
+    var sim: @import("../renderer/pacer_sim.zig") = .{ .kitty_terminal = &h.term };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 250);
+    try testing.expect(!sim.pending(.animation));
+
+    var render_state: terminal.RenderState = .empty;
+    defer render_state.deinit(alloc);
+    var images: KittyTestImages.State = .empty;
+    defer images.deinit(alloc);
+    try render_state.update(alloc, &h.term);
+    try images.kittyUpdate(alloc, &h.term, &render_state);
+    const first = images.images.get(.{ .kitty = 1 }) orelse return error.KittyImageNotDrawn;
+    try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, first.image.pending.dataSlice());
+
+    // A control-only read must wake the renderer, even on a clean grid.
+    const dirty = @import("../terminal/render_dirty.zig");
+    const drawn = dirty.Undirtied.init(&h.term);
+    try testing.expect(!dirty.needsFrame(&h.term, drawn));
+    h.stream.nextSlice("\x1b_Ga=a,i=1,r=1,z=200,s=3,v=2,q=2\x1b\\");
+    try expectNoTermioMessage(&h);
+    try testing.expect(dirty.needsFrame(&h.term, drawn));
+    sim.output(.{});
+    try sim.run(&pacer, 0);
+    const start = sim.now_ns;
+    try testing.expectEqual(start + 200 * std.time.ns_per_ms, sim.dueNs(.animation).?);
+    const before = sim.presents().len;
+    try sim.run(&pacer, 199);
+    try testing.expectEqual(before, sim.presents().len);
+    try testing.expect(!sim.pending(.followup));
+    try sim.run(&pacer, 20);
+    try testing.expectEqual(before + 1, sim.presents().len);
+    const repaint = sim.presents()[before];
+    try testing.expectEqual(renderer.Pacer.Trigger{ .due = .animation }, repaint.trigger);
+    try testing.expect(repaint.update);
+    try render_state.update(alloc, &h.term);
+    try testing.expect(images.kittyRequiresUpdate(&h.term, &render_state));
+    try images.kittyUpdate(alloc, &h.term, &render_state);
+    const next = images.images.get(.{ .kitty = 1 }) orelse return error.KittyImageNotDrawn;
+    try testing.expect(next.generation > first.generation);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, next.image.pending.dataSlice());
+    try sim.run(&pacer, 500);
+    try testing.expect(!sim.pending(.animation) and !sim.pending(.followup));
+    try testing.expectEqual(@as(u32, 1), storage.imageById(1).?.animation.?.current_index);
+}
+
+/// Start a looping pair of 1x1 frames with a 50 ms gap each.
+fn kittyTestLoop(h: *TestStream) !void {
+    h.stream.nextSlice("\x1b_Ga=T,i=1,f=24,s=1,v=1,q=2;/wAA\x1b\\" ++
+        "\x1b_Ga=f,i=1,f=24,s=1,v=1,z=50,q=2;AAD/\x1b\\" ++
+        "\x1b_Ga=a,i=1,r=1,z=50,s=3,v=1\x1b\\");
+    try expectNoTermioMessage(h);
+}
+
+test "KITTYANIM: a banner in history stops scheduling until it scrolls back" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    var sim: @import("../renderer/pacer_sim.zig") = .{ .kitty_terminal = &h.term };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 0);
+    try testing.expect(sim.pending(.animation));
+    for (0..30) |_| h.stream.nextSlice("\r\n");
+    try testing.expectEqual(1, h.term.screens.active.kitty_images.imageById(1).?.metadata.placement_count);
+    sim.output(.{});
+    try sim.run(&pacer, 300);
+    try testing.expect(!sim.pending(.animation));
+    const idle = sim.presents().len;
+    try sim.run(&pacer, 300);
+    try testing.expectEqual(idle, sim.presents().len);
+
+    // A slower visible image must not inherit the hidden banner's gap.
+    h.stream.nextSlice("\x1b_Ga=T,i=2,f=24,s=1,v=1,q=2;/wAA\x1b\\" ++
+        "\x1b_Ga=f,i=2,f=24,s=1,v=1,z=500,q=2;AAD/\x1b\\" ++
+        "\x1b_Ga=a,i=2,r=1,z=500,s=3,v=1\x1b\\");
+    sim.output(.{});
+    try sim.run(&pacer, 0);
+    try testing.expectEqual(sim.now_ns / std.time.ns_per_ms + 500, pacer.kitty_due_ms orelse return error.MissingAnimation);
+    h.term.scrollViewport(.top);
+    sim.expose();
+    try sim.run(&pacer, 0);
+    const resumed = sim.presents().len;
+    try sim.run(&pacer, 150);
+    try testing.expect(sim.presents().len > resumed);
+    try testing.expect(sim.pending(.animation));
+}
+
+test "KITTYANIM: a full app mailbox cannot lose the last quiet frame" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    h.stream.nextSlice("\x1b_Ga=a,i=1,s=3,v=2\x1b\\");
+    const anim = h.term.screens.active.kitty_images.imageById(1).?.animation.?;
+    var sim: @import("../renderer/pacer_sim.zig") = .{ .kitty_terminal = &h.term, .saver = true };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 0);
+    sim.fail_present = true;
+    try sim.run(&pacer, 250);
+    try testing.expectEqual(1, anim.current_index);
+    try testing.expectEqual(1, anim.current_loop);
+    try testing.expectEqual(1, sim.presents().len);
+    try testing.expect(!sim.pending(.animation));
+    try testing.expect(sim.pending(.followup));
+    try testing.expect(!sim.reserved);
+    sim.fail_present = false;
+    try sim.run(&pacer, 250);
+    try testing.expectEqual(2, sim.presents().len);
+    try testing.expect(!pacer.repaint_owed and !pacer.update_owed);
+    try testing.expect(!sim.pending(.followup) and !sim.pending(.animation));
+}
+
+test "KITTYANIM: a failed snapshot after a tick retries at the pane cadence without output" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    const anim = h.term.screens.active.kitty_images.imageById(1).?.animation.?;
+    var sim: @import("../renderer/pacer_sim.zig") = .{ .kitty_terminal = &h.term, .saver = true };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 0);
+    try testing.expectEqual(1, sim.presents().len);
+    try testing.expect(!sim.pending(.followup));
+    sim.fail_update = true;
+    sim.advanceTo(sim.runsAtNs(.animation) orelse return error.MissingAnimation);
+    try sim.run(&pacer, 0);
+    try testing.expectEqual(1, anim.current_index);
+    try testing.expect(pacer.update_owed);
+    try testing.expect(!sim.reserved);
+    try testing.expect(!sim.pending(.animation));
+    // A persistent failure retries once per saver interval, with no
+    // new output, paint completion, shader or blink to drive it.
+    for (0..3) |i| {
+        const due = sim.dueNs(.followup) orelse return error.MissingRetry;
+        try testing.expectEqual(sim.now_ns / std.time.ns_per_ms + 34, due / std.time.ns_per_ms);
+        sim.advanceTo(sim.runsAtNs(.followup).?);
+        try sim.run(&pacer, 0);
+        try testing.expectEqual(i + 1, sim.followup_updates);
+        try testing.expectEqual(1, sim.presents().len);
+    }
+    sim.fail_update = false;
+    sim.advanceTo(sim.runsAtNs(.followup) orelse return error.MissingRetry);
+    try sim.run(&pacer, 0);
+    try testing.expect(!pacer.update_owed);
+    try testing.expect(!sim.pending(.followup));
+    try testing.expectEqual(2, sim.presents().len);
+    try testing.expectEqual(renderer.Pacer.Trigger{ .due = .followup }, sim.presents()[1].trigger);
+    const current = anim.current_index;
+    sim.advanceTo(sim.runsAtNs(.animation) orelse return error.MissingAnimation);
+    try sim.run(&pacer, 0);
+    try testing.expect(anim.current_index != current);
+    try testing.expectEqual(3, sim.presents().len);
+}
+
+test "KITTYANIM: an update failure on the last shader tick still gets a retry" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    var sim: @import("../renderer/pacer_sim.zig") = .{
+        .kitty_terminal = &h.term,
+        .shader = .always,
+        .saver = true,
+    };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 49);
+    // The UI found no shader pipelines. The next tick is also due
+    // to advance Kitty, and discovers the change after the update.
+    sim.shader = null;
+    sim.fail_update = true;
+    sim.advanceTo(sim.runsAtNs(.animation).?);
+    try sim.run(&pacer, 0);
+    try testing.expect(pacer.update_owed);
+    try testing.expect(!sim.pending(.animation));
+    sim.fail_update = false;
+    sim.advanceTo(sim.runsAtNs(.followup) orelse return error.MissingRetry);
+    try sim.run(&pacer, 0);
+    try testing.expect(!pacer.update_owed);
+    try testing.expectEqual(3, sim.presents().len);
+    try testing.expect(sim.pending(.animation));
+}
+
+test "KITTYANIM: changing a gap can shorten a deadline without drawing at a stale one" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    h.stream.nextSlice("\x1b_Ga=a,i=1,r=1,z=500\x1b\\");
+    var sim: @import("../renderer/pacer_sim.zig") = .{ .kitty_terminal = &h.term };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    const start = sim.now_ns;
+    sim.start();
+    try sim.run(&pacer, 50);
+    try testing.expectEqual(start + 500 * std.time.ns_per_ms, sim.dueNs(.animation).?);
+
+    // The gap is relative to when the frame was shown, even if changed later.
+    h.stream.nextSlice("\x1b_Ga=a,i=1,r=1,z=200\x1b\\");
+    sim.output(.{});
+    try sim.run(&pacer, 50);
+    try testing.expectEqual(start + 200 * std.time.ns_per_ms, sim.dueNs(.animation).?);
+    h.stream.nextSlice("\x1b_Ga=a,i=1,r=1,z=400\x1b\\");
+    sim.output(.{});
+    try sim.run(&pacer, 0);
+    const before = sim.presents().len;
+    try sim.run(&pacer, 130);
+    try testing.expectEqual(before, sim.presents().len);
+    try testing.expectEqual(start + 400 * std.time.ns_per_ms, sim.dueNs(.animation).?);
+    try sim.run(&pacer, 200);
+    try testing.expectEqual(before + 1, sim.presents().len);
+    try testing.expectEqual(@as(u32, 1), h.term.screens.active.kitty_images.imageById(1).?.animation.?.current_index);
+}
+
+test "KITTYANIM: hidden, held and stopped frames do not repaint, showing and ESU resume playback" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    const img = h.term.screens.active.kitty_images.images.getPtr(1).?;
+    var sim: @import("../renderer/pacer_sim.zig") = .{ .kitty_terminal = &h.term };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 0);
+    try testing.expect(sim.pending(.animation));
+    sim.send(.{ .visible = false });
+    try sim.run(&pacer, 300);
+    try testing.expect(!sim.pending(.animation));
+    try testing.expectEqual(@as(usize, 1), sim.presents().len);
+    try testing.expectEqual(@as(u32, 0), img.animation.?.current_index);
+    sim.send(.{ .visible = true });
+    try sim.run(&pacer, 0);
+    try testing.expectEqual(@as(u32, 1), img.animation.?.current_index);
+
+    // A synchronized-output hold begins without any visible output.
+    sim.output(.{ .bsu = true, .work = false });
+    const held = sim.presents().len;
+    try sim.run(&pacer, 200);
+    try testing.expectEqual(held, sim.presents().len);
+    try testing.expectEqual(@as(u32, 1), img.animation.?.current_index);
+    sim.output(.{ .esu = true, .work = false });
+    try sim.run(&pacer, 30);
+    try testing.expectEqual(@as(u32, 0), img.animation.?.current_index);
+    try testing.expect(sim.pending(.animation));
+
+    h.stream.nextSlice("\x1b_Ga=a,i=1,s=1\x1b\\");
+    sim.output(.{});
+    try sim.run(&pacer, 0);
+    const stopped = sim.presents().len;
+    try sim.run(&pacer, 300);
+    try testing.expectEqual(stopped, sim.presents().len);
+    try testing.expect(!sim.pending(.animation) and !sim.pending(.followup));
+}
+
+test "KITTYANIM: shader ticks share the paced slot, a queued paint owns the retry" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    try kittyTestLoop(&h);
+    const img = h.term.screens.active.kitty_images.images.getPtr(1).?;
+    var sim: @import("../renderer/pacer_sim.zig") = .{
+        .kitty_terminal = &h.term,
+        .shader = .always,
+        .saver = true,
+    };
+    var pacer: renderer.Pacer = .init(sim.clock());
+    sim.start();
+    try sim.run(&pacer, 49);
+    try testing.expectEqual(@as(usize, 2), sim.presents().len);
+    try testing.expect(!sim.presents()[1].update);
+    try sim.run(&pacer, 34);
+    try testing.expectEqual(@as(usize, 3), sim.presents().len);
+    try testing.expect(sim.presents()[2].update);
+    try testing.expectEqual(@as(u32, 1), img.animation.?.current_index);
+
+    sim.saver = false;
+    sim.holdPaint();
+    sim.send(.{ .config = .{ .shader = .false, .pacing = sim.config } });
+    try sim.run(&pacer, 300);
+    try testing.expect(!sim.pending(.animation));
+    try testing.expectEqual(@as(u32, 1), img.animation.?.current_index);
+    sim.releasePaint();
+    try sim.run(&pacer, 0);
+    try testing.expectEqual(@as(u32, 0), img.animation.?.current_index);
+    try testing.expect(sim.pending(.animation));
+    h.stream.nextSlice("\x1b_Ga=d,d=I,i=1\x1b\\");
+    sim.output(.{});
+    try sim.run(&pacer, 250);
+    try testing.expect(!sim.pending(.animation) and !sim.pending(.followup));
+}
+
+test "KITTYANIM: control and compose use frame numbers, report errors and respect quiet" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    try kittyTestImage(&h, 1);
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=1,v=1;AP8A\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=2;OK\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=a,i=1,c=2,s=1\x1b\\");
+    try expectNoTermioMessage(&h);
+    const img = storage.images.getPtr(1).?;
+    try std.testing.expectEqual(@as(u32, 1), img.animation.?.current_index);
+    const generation = img.generation;
+    h.stream.nextSlice("\x1b_Ga=c,i=1,r=1,c=2,x=2,w=1,h=1\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;OK\x1b\\");
+    try std.testing.expect(img.generation > generation);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255 }, img.frameData(2).?);
+    h.stream.nextSlice("\x1b_Ga=c,i=1,r=9,c=1,q=1\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;ENOENT: source frame not found\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=c,i=1,r=9,c=1,q=2\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=a,i=9,q=2\x1b\\");
+    try expectNoTermioMessage(&h);
+    h.stream.nextSlice("\x1b_Ga=a,i=9,q=1\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=9;ENOENT: image not found\x1b\\");
+}
+
+test "KITTYANIM: decode errors identify the requested frame even across chunks" {
     const alloc = std.testing.allocator;
     var h: TestStream = undefined;
     try initKittyTestStream(&h, alloc);
     defer h.deinit(alloc);
     try kittyTestImage(&h, 1);
-
-    // Without q= and with q=1, which suppresses only success, the reply is
-    // the error; it echoes the frame number, as upstream's a=f errors do.
-    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=1,v=1;AAD/\x1b\\");
-    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
-    h.stream.nextSlice("\x1b_Ga=f,i=1,r=1,f=24,s=1,v=1,q=1;AAD/\x1b\\");
-    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=1;EINVAL: unsupported action\x1b\\");
-    // q=2 suppresses it.
-    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=1,v=1,q=2;AAD/\x1b\\");
+    const reply = "\x1b_Gi=1,r=1;ENODATA: insufficient data\x1b\\";
+    h.stream.nextSlice("\x1b_Ga=f,i=1,r=1,f=24,s=3,v=1;/wAA\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, reply);
+    h.stream.nextSlice("\x1b_Ga=f,i=1,r=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
     try expectNoTermioMessage(&h);
-
-    try expectKittyTestImageKept(&h, 1);
-    try expectNoAnimationWake(&h);
-    try expectKittyPlacementDraws(&h, 1);
+    h.stream.nextSlice("\x1b_Gm=0;////\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, reply);
 }
 
-test "KITTYANIM: a=a is refused with the protocol's error reply and stores no animation" {
+test "KITTYANIM: frame continuations inherit quiet and survive a playback tick" {
     const alloc = std.testing.allocator;
     var h: TestStream = undefined;
     try initKittyTestStream(&h, alloc);
     defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
     try kittyTestImage(&h, 1);
-
-    // Upstream answers a successful a=a with nothing at all.
-    h.stream.nextSlice("\x1b_Ga=a,i=1,s=3,v=1\x1b\\");
-    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
-    h.stream.nextSlice("\x1b_Ga=a,i=1,c=1,q=1\x1b\\");
-    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
-    h.stream.nextSlice("\x1b_Ga=a,i=1,s=3,q=2\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,q=2,m=1;/wAA\x1b\\" ++
+        "\x1b_Ga=f,m=1;AAD/\x1b\\\x1b_Gm=0;AP8A\x1b\\" ++
+        "\x1b_Ga=p,i=1,q=2\x1b\\\x1b_Ga=a,i=1,r=1,z=10,s=3\x1b\\");
     try expectNoTermioMessage(&h);
+    try std.testing.expectEqual(@as(?u64, 10), storage.animationTick(std.testing.io, 100));
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
+    try std.testing.expect(storage.loading.?.frame != null);
+    try expectNoTermioMessage(&h);
+    try std.testing.expectEqual(@as(?u64, 40), storage.animationTick(std.testing.io, 110));
+    h.stream.nextSlice("\x1b_Ga=f,m=1;AAD/\x1b\\");
+    try expectNoTermioMessage(&h);
+    h.stream.nextSlice("\x1b_Gm=0;AP8A\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=3;OK\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expect(storage.loading == null);
+    try std.testing.expectEqual(@as(usize, 1), storage.images.count());
+    const img = storage.imageById(1).?;
+    try std.testing.expectEqualSlices(u8, img.frameData(2).?, img.frameData(3).?);
 
-    try expectKittyTestImageKept(&h, 1);
-    try expectNoAnimationWake(&h);
-    try expectKittyPlacementDraws(&h, 1);
+    // Removing the displayed middle frame promotes the following frame
+    // into its slot. Invalidate the texture even if the bytes match.
+    h.stream.nextSlice("\x1b_Ga=d,d=f,i=1,r=2\x1b\\");
+    const after = storage.imageById(1).?;
+    try std.testing.expectEqual(@as(u32, 1), after.animation.?.current_index);
+    try std.testing.expect(after.generation > img.generation);
+    try std.testing.expectEqual(@as(usize, 24), storage.total_bytes);
 }
 
-test "KITTYANIM: a=c is refused with the protocol's error reply and composes nothing" {
+test "KITTYANIM: rejected frame consumes its tail without starting a stray image" {
     const alloc = std.testing.allocator;
     var h: TestStream = undefined;
     try initKittyTestStream(&h, alloc);
     defer h.deinit(alloc);
-    try kittyTestImage(&h, 1);
-
-    // Frame 1's first pixel onto its last, which upstream composes in place.
-    h.stream.nextSlice("\x1b_Ga=c,i=1,r=1,c=1,x=2,w=1,h=1\x1b\\");
-    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
-    h.stream.nextSlice("\x1b_Ga=c,i=1,r=1,c=1,x=2,w=1,h=1,q=1\x1b\\");
-    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
-    h.stream.nextSlice("\x1b_Ga=c,i=1,r=1,c=1,x=2,w=1,h=1,q=2\x1b\\");
+    const storage = &h.term.screens.active.kitty_images;
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;ENOENT: image not found\x1b\\");
+    h.stream.nextSlice("\x1b_Gm=1;////\x1b\\");
+    try std.testing.expect(storage.loading == null);
+    h.stream.nextSlice("\x1b_Gm=0;AAD/\x1b\\");
     try expectNoTermioMessage(&h);
-
-    try expectKittyTestImageKept(&h, 1);
-    try expectNoAnimationWake(&h);
-    try expectKittyPlacementDraws(&h, 1);
+    h.stream.nextSlice("\x1b_Ga=f,i=1,I=2,m=1,q=2;AAAA\x1b\\\x1b_Ga=f,m=1;AAAA\x1b\\\x1b_Gm=0;AAAA\x1b\\");
+    try expectNoTermioMessage(&h);
+    try std.testing.expectEqual(@as(usize, 0), storage.images.count());
+    try expectKittyStaticLoad(&h);
 }
 
-/// Sends a three-chunk direct a=f for image 1 (the second chunk repeats
-/// a=f, the last has no a=), the quiet keys of each chunk given, and checks
-/// after each that no reply was queued before the last chunk and that no
-/// image was created or changed. Returns with the last chunk's reply, if
-/// any, still queued.
-fn sendKittyLatchedFrame(h: *TestStream, quiets: [3][]const u8) !void {
-    const chunks = [3][]const u8{ "a=f,i=1,f=24,s=3,v=1,m=1", "a=f,m=1", "m=0" };
-    const payloads = [3][]const u8{ "/wAA", "AAD/", "AP8A" };
-    for (chunks, quiets, payloads, 0..) |chunk, quiet, payload, i| {
-        var buf: [96]u8 = undefined;
-        h.stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b_G{s}{s};{s}\x1b\\", .{ chunk, quiet, payload }));
-        if (i < 2) try expectNoTermioMessage(h);
-        try expectKittyTestImageKept(h, 1);
-        try std.testing.expectEqual(@as(usize, 1), h.term.screens.active.kitty_images.images.count());
+test "KITTYANIM: a rejected frame's tail can finish on the other screen" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const primary = &h.term.screens.active.kitty_images;
+    h.stream.nextSlice("\x1b_Ga=f,i=9,f=24,s=3,v=1,m=1,q=2;/wAA\x1b\\");
+    h.stream.nextSlice("\x1b[?1049h\x1b_Gm=1;////\x1b\\");
+    try testing.expectEqual(.alternate, h.term.screens.active_key);
+    try testing.expect(h.term.screens.active.kitty_images.loading == null);
+    h.stream.nextSlice("\x1b_Gm=0;AAD/\x1b\\\x1b[?1049l");
+    try testing.expectEqual(.primary, h.term.screens.active_key);
+    try testing.expect(!primary.discarding_frame);
+    try expectKittyStaticLoad(&h);
+
+    // A delete on the other screen also cancels the rejected upload.
+    h.stream.nextSlice("\x1b[?1049h\x1b_Ga=f,i=9,m=1,q=2;/wAA\x1b\\");
+    const alternate = &h.term.screens.active.kitty_images;
+    try testing.expect(alternate.discarding_frame);
+    h.stream.nextSlice("\x1b[?1049l\x1b_Ga=d,d=I,i=2\x1b\\");
+    try testing.expect(!alternate.discarding_frame);
+    try expectKittyStaticLoad(&h);
+}
+
+test "KITTYANIM: fully clipped frame edits keep RGB storage and still change the gap" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    storage.total_limit = 6;
+    h.stream.nextSlice("\x1b_Ga=t,f=24,s=1,v=1,i=1,q=2;/wAA\x1b\\" ++
+        "\x1b_Ga=t,f=24,s=1,v=1,i=2,q=2;////\x1b\\");
+    h.stream.nextSlice("\x1b_Ga=f,i=1,r=1,f=24,s=1,v=1,x=1;AP8A\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=1;OK\x1b\\");
+    try testing.expect(storage.imageById(2) != null);
+    try testing.expect(storage.imageById(1).?.animation == null);
+    h.stream.nextSlice("\x1b_Ga=f,i=1,r=1,f=24,s=1,v=1,y=1,z=67;AP8A\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=1;OK\x1b\\");
+    const img = storage.imageById(1).?;
+    try testing.expectEqual(67, img.animation.?.gapAt(0));
+    try testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, img.data.bytes().?);
+    try testing.expectEqual(6, storage.total_bytes);
+    try testing.expect(storage.imageById(2) != null);
+}
+
+test "KITTYANIM: an impossible append preserves the animation and every other image" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    storage.total_limit = 20;
+    const append = "\x1b_Ga=f,i=1,f=24,s=1,v=1;AP8A\x1b\\";
+    h.stream.nextSlice("\x1b_Ga=t,f=32,s=2,v=1,i=1,q=2;//////////8=\x1b\\" ++ append ++
+        "\x1b_Ga=T,f=32,s=1,v=1,i=2,q=2;/wAA/w==\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=2;OK\x1b\\");
+    try testing.expectEqual(20, storage.total_bytes);
+    const generation = storage.generation;
+    const pins = h.term.screens.active.pages.countTrackedPins();
+    h.stream.nextSlice(append);
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=3;ENOSPC: animation frame storage full\x1b\\");
+    try testing.expect(storage.imageById(2) != null);
+    try testing.expectEqual(pins, h.term.screens.active.pages.countTrackedPins());
+    try testing.expectEqual(1, storage.placements.count());
+    try testing.expectEqual(generation, storage.generation);
+    try testing.expectEqual(20, storage.total_bytes);
+    try testing.expectEqual(2, storage.imageById(1).?.animation.?.frameCount());
+}
+
+test "KITTYANIM: rejected RGB append leaves the root untouched" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var h: TestStream = undefined;
+    try initKittyTestStream(&h, alloc);
+    defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    storage.total_limit = 23;
+    try kittyTestImage(&h, 1);
+    const generation = storage.generation;
+    h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=1,v=1;AP8A\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=2;ENOSPC: animation frame storage full\x1b\\");
+    try expectKittyTestImageKept(&h, 1);
+    try testing.expectEqual(generation, storage.generation);
+    try testing.expectEqual(9, storage.total_bytes);
+}
+
+test "KITTYANIM: RGB growth evicts only what the final append, edit or composition needs" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    for ([_]struct { cmd: []const u8, reply: []const u8, size: usize }{
+        .{ .cmd = "a=f,i=1,f=24,s=1,v=1,c=1;AP8A", .reply = "i=1,r=2;OK", .size = 24 },
+        .{ .cmd = "a=f,i=1,f=24,s=1,v=1,r=1;AP8A", .reply = "i=1,r=1;OK", .size = 12 },
+        .{ .cmd = "a=c,i=1,r=1,c=1,x=2,w=1,h=1", .reply = "i=1;OK", .size = 12 },
+    }) |case| {
+        var h: TestStream = undefined;
+        try initKittyTestStream(&h, alloc);
+        defer h.deinit(alloc);
+        const storage = &h.term.screens.active.kitty_images;
+        storage.total_limit = case.size + 3;
+        // Fill the quota exactly. Evicting image 2 alone makes room.
+        try kittyTestImage(&h, 1);
+        if (case.size == 24) {
+            h.stream.nextSlice("\x1b_Ga=t,f=24,s=5,v=1,i=2,q=2;////////////////////\x1b\\");
+        } else {
+            h.stream.nextSlice("\x1b_Ga=t,f=24,s=1,v=1,i=2,q=2;////\x1b\\");
+        }
+        h.stream.nextSlice("\x1b_Ga=t,f=24,s=1,v=1,i=3,q=2;////\x1b\\");
+        try testing.expectEqual(storage.total_limit, storage.total_bytes);
+        h.stream.nextSlice("\x1b_G");
+        h.stream.nextSlice(case.cmd);
+        h.stream.nextSlice("\x1b\\");
+        var buf: [48]u8 = undefined;
+        try expectIssue149Write(&h.termio_mailbox, try std.fmt.bufPrint(&buf, "\x1b_G{s}\x1b\\", .{case.reply}));
+        try testing.expect(storage.imageById(2) == null);
+        try testing.expect(storage.imageById(3) != null);
+        try testing.expectEqual(case.size, storage.imageById(1).?.storageSize());
+        try testing.expectEqual(storage.total_limit, storage.total_bytes);
+        h.stream.nextSlice("\x1b_Ga=d,d=I,i=1\x1b\\");
+        try testing.expectEqual(3, storage.total_bytes);
     }
 }
 
-test "KITTYANIM: a refused three-chunk a=f with no q= replies once, on its last chunk" {
+test "KITTYANIM: RGBA expansion and each full canvas respect image-storage-limit" {
     const alloc = std.testing.allocator;
     var h: TestStream = undefined;
     try initKittyTestStream(&h, alloc);
     defer h.deinit(alloc);
+    const storage = &h.term.screens.active.kitty_images;
+    storage.total_limit = 9;
     try kittyTestImage(&h, 1);
+    h.stream.nextSlice("\x1b_Ga=c,i=1,r=1,c=1,x=2,w=1,h=1\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;ENOSPC: animation frame storage full\x1b\\");
+    try expectKittyTestImageKept(&h, 1);
+    try std.testing.expectEqual(@as(usize, 9), storage.total_bytes);
 
-    try sendKittyLatchedFrame(&h, .{ "", "", "" });
-    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
-    try expectNoTermioMessage(&h);
-}
-
-test "KITTYANIM: a refused three-chunk a=f with q=2 replies nothing" {
-    const alloc = std.testing.allocator;
-    var h: TestStream = undefined;
-    try initKittyTestStream(&h, alloc);
-    defer h.deinit(alloc);
-    try kittyTestImage(&h, 1);
-
-    try sendKittyLatchedFrame(&h, .{ ",q=2", ",q=2", ",q=2" });
-    try expectNoTermioMessage(&h);
-}
-
-test "KITTYANIM: a refused chunked a=f with q=0, then q=2, then none is suppressed" {
-    const alloc = std.testing.allocator;
-    var h: TestStream = undefined;
-    try initKittyTestStream(&h, alloc);
-    defer h.deinit(alloc);
-    try kittyTestImage(&h, 1);
-
-    // The second chunk's q=2 replaces the quiet, and the last inherits it.
-    try sendKittyLatchedFrame(&h, .{ ",q=0", ",q=2", "" });
-    try expectNoTermioMessage(&h);
-}
-
-test "KITTYANIM: a refused chunked a=f with q=2, then q=1, then none replies the error" {
-    const alloc = std.testing.allocator;
-    var h: TestStream = undefined;
-    try initKittyTestStream(&h, alloc);
-    defer h.deinit(alloc);
-    try kittyTestImage(&h, 1);
-
-    // The second chunk's q=1 replaces the quiet, and q=1 suppresses only
-    // success.
-    try sendKittyLatchedFrame(&h, .{ ",q=2", ",q=1", "" });
-    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    storage.total_limit = 24;
+    const frame = "\x1b_Ga=f,i=1,f=24,s=1,v=1;AP8A\x1b\\";
+    h.stream.nextSlice(frame);
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=2;OK\x1b\\");
+    for (0..3) |_| {
+        h.stream.nextSlice(frame);
+        try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=3;ENOSPC: animation frame storage full\x1b\\");
+        try std.testing.expectEqual(@as(usize, 24), storage.total_bytes);
+        try std.testing.expectEqual(@as(u32, 2), storage.imageById(1).?.animation.?.frameCount());
+    }
+    h.stream.nextSlice("\x1b_Ga=d,d=I,i=1\x1b\\");
+    try std.testing.expectEqual(@as(usize, 0), storage.total_bytes);
     try expectNoTermioMessage(&h);
 }
 
@@ -4039,8 +4273,7 @@ test "KITTYANIM: a static three-chunk a=T loads and displays as upstream's" {
     defer h.deinit(alloc);
     const storage = &h.term.screens.active.kitty_images;
 
-    // After a chunked a=f has ended, quietly (nothing here depends on the
-    // refusal), the next chunks are a load of their own again.
+    // After a chunked a=f ends, the next chunks are a load of their own.
     try kittyTestImage(&h, 1);
     h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1,q=2;/wAA\x1b\\");
     h.stream.nextSlice("\x1b_Gm=1;AAD/\x1b\\");
@@ -4076,7 +4309,7 @@ fn kittyFilePayload(alloc: Allocator, dir: std.Io.Dir, data: []const u8) ![]u8 {
     return result;
 }
 
-test "KITTYANIM: a t=f command abandons a latched a=f load and runs" {
+test "KITTYANIM: a t=f command abandons a chunked a=f load and runs" {
     const alloc = std.testing.allocator;
     var h: TestStream = undefined;
     try initKittyTestStream(&h, alloc);
@@ -4092,9 +4325,9 @@ test "KITTYANIM: a t=f command abandons a latched a=f load and runs" {
 
     h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
     try expectNoTermioMessage(&h);
-    try expectKittyTestImageKept(&h, 1);
+    try std.testing.expect(storage.loading.?.frame != null);
 
-    // A file transmission can't be a chunk: it abandons the latch and runs.
+    // A file transmission can't be a chunk: it abandons the load and runs.
     const file_cmd = try std.fmt.allocPrint(alloc, "\x1b_Ga=t,t=f,f=24,s=1,v=1,i=2;{s}\x1b\\", .{payload});
     defer alloc.free(file_cmd);
     h.stream.nextSlice(file_cmd);
@@ -4102,8 +4335,7 @@ test "KITTYANIM: a t=f command abandons a latched a=f load and runs" {
     const from_file = storage.imageById(2) orelse return error.KittyTestImageMissing;
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, from_file.data.bytes().?);
 
-    // The latch is gone: a direct transmit is a command of its own again,
-    // not the latched load's last chunk.
+    // A direct transmit is a command of its own again.
     h.stream.nextSlice("\x1b_Ga=t,f=24,s=1,v=1,i=3;AAD/\x1b\\");
     try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=3;OK\x1b\\");
     try expectNoTermioMessage(&h);
@@ -4129,7 +4361,7 @@ fn expectKittyStaticLoad(h: *TestStream) !void {
     try expectKittyImageDrawn(h, 2);
 }
 
-test "KITTYANIM: RIS ends a latched a=f load, as it abandons upstream's, and a static a=T loads after it" {
+test "KITTYANIM: RIS ends a chunked a=f load, and a static a=T loads after it" {
     const alloc = std.testing.allocator;
     var h: TestStream = undefined;
     try initKittyTestStream(&h, alloc);
@@ -4138,7 +4370,7 @@ test "KITTYANIM: RIS ends a latched a=f load, as it abandons upstream's, and a s
 
     h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
     try expectNoTermioMessage(&h);
-    try expectKittyTestImageKept(&h, 1);
+    try std.testing.expect(h.term.screens.active.kitty_images.loading.?.frame != null);
 
     // RIS rebuilds the image storage, which abandons upstream's load. What it
     // reports itself (the mode 2031 report) is not this test's.
@@ -4146,11 +4378,10 @@ test "KITTYANIM: RIS ends a latched a=f load, as it abandons upstream's, and a s
     dropTermioMessages(&h);
     try std.testing.expect(h.term.screens.active.kitty_images.imageById(1) == null);
 
-    // The next chunks are a load of their own, not the latch's.
     try expectKittyStaticLoad(&h);
 }
 
-test "KITTYANIM: the reset binding ends a latched a=f load, and a static a=T loads after it" {
+test "KITTYANIM: the reset binding ends a chunked a=f load, and a static a=T loads after it" {
     const alloc = std.testing.allocator;
     var h: TestStream = undefined;
     try initKittyTestStream(&h, alloc);
@@ -4159,7 +4390,7 @@ test "KITTYANIM: the reset binding ends a latched a=f load, and a static a=T loa
 
     h.stream.nextSlice("\x1b_Ga=f,i=1,f=24,s=3,v=1,m=1;/wAA\x1b\\");
     try expectNoTermioMessage(&h);
-    try expectKittyTestImageKept(&h, 1);
+    try std.testing.expect(h.term.screens.active.kitty_images.loading.?.frame != null);
 
     // What Surface's `reset` binding runs under the renderer state mutex. It
     // keeps the Win32 input mode ConPTY asked for.
@@ -4169,7 +4400,6 @@ test "KITTYANIM: the reset binding ends a latched a=f load, and a static a=T loa
     try std.testing.expect(h.term.modes.get(.win32_input));
     try std.testing.expect(h.term.screens.active.kitty_images.imageById(1) == null);
 
-    // The program's next image is a load of its own, not the latch's chunks.
     try expectKittyStaticLoad(&h);
 }
 
@@ -4198,7 +4428,7 @@ test "KITTYANIM: a direct a=f chunk during a static chunked load joins it, as up
     try expectKittyImageDrawn(&h, 2);
 }
 
-test "KITTYANIM: an a=f with another medium abandons a static chunked load, as upstream's, and is refused" {
+test "KITTYANIM: an a=f with another medium abandons a static chunked load and adds a frame" {
     const alloc = std.testing.allocator;
     var h: TestStream = undefined;
     try initKittyTestStream(&h, alloc);
@@ -4217,15 +4447,15 @@ test "KITTYANIM: an a=f with another medium abandons a static chunked load, as u
     try std.testing.expect(storage.loading != null);
 
     // Upstream's execute abandons the load for a file command before it
-    // dispatches the a=f, which the refusal then refuses.
+    // dispatches the a=f.
     const file_cmd = try std.fmt.allocPrint(alloc, "\x1b_Ga=f,t=f,i=1,f=24,s=1,v=1;{s}\x1b\\", .{payload});
     defer alloc.free(file_cmd);
     h.stream.nextSlice(file_cmd);
-    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1;EINVAL: unsupported action\x1b\\");
+    try expectIssue149Write(&h.termio_mailbox, "\x1b_Gi=1,r=2;OK\x1b\\");
     try expectNoTermioMessage(&h);
     try std.testing.expect(storage.loading == null);
     try std.testing.expect(storage.imageById(2) == null);
-    try expectKittyTestImageKept(&h, 1);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 255 }, storage.imageById(1).?.frameData(2).?[0..4]);
 }
 
 test "kitty clipboard read: targets-only never consumes a one-time grant" {
