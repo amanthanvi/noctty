@@ -31,8 +31,20 @@ const system32 = 0x00000800; // LOAD_LIBRARY_SEARCH_SYSTEM32
 const dll_load_dir = 0x00000100; // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
 
 const NativeBackend = struct {
-    fn currentOpenGL(_: *@This()) types.HMODULE {
-        return @ptrCast(win32_sys.GetModuleHandleW(opengl_name));
+    extern "kernel32" fn GetModuleHandleExW(flags: u32, name: ?*const anyopaque, module: *?windows.HMODULE) callconv(.winapi) types.BOOL;
+
+    fn openGLPresent(_: *@This()) bool {
+        var module: ?windows.HMODULE = null;
+        return GetModuleHandleExW(2, opengl_name, &module) != 0; // UNCHANGED_REFCOUNT
+    }
+
+    fn matchesBinding(self: *@This(), selected: types.HMODULE) bool {
+        // GetModuleHandleW is ambiguous for duplicate basenames. Match
+        // GDI's first-loaded basename binding while the absolute load is
+        // held, with search restricted to System32 even on a lookup miss.
+        const module = self.loadLibraryExW(opengl_name, null, system32) orelse return false;
+        defer self.freeLibrary(module);
+        return module == selected;
     }
 
     fn exePath(_: *@This(), buf: []u16) u32 {
@@ -94,12 +106,12 @@ fn Loader(comptime Backend: type) type {
             // Mesa can itself call GDI during pixel-format setup. A full
             // path cannot override a previous basename binding there.
             // Refuse that case before entering either implementation.
-            if (self.backend.currentOpenGL() != null) {
+            if (self.backend.openGLPresent()) {
                 self.backend.setLastError(already_exists);
                 return null;
             }
             const module = self.backend.loadLibraryExW(buf[0 .. at + suffix.len :0].ptr, null, dll_load_dir | system32) orelse return null;
-            if (self.backend.currentOpenGL() != module) {
+            if (!self.backend.matchesBinding(module)) {
                 self.backend.freeLibrary(module);
                 self.backend.setLastError(already_exists);
                 return null;
@@ -310,10 +322,12 @@ const FakeBackend = struct {
     const context: *anyopaque = @ptrFromInt(0x2000);
     const dc: *anyopaque = @ptrFromInt(0x3000);
 
-    fn currentOpenGL(self: *@This()) types.HMODULE {
-        if (self.preloaded or (self.conflicting_load and self.resident))
-            return @ptrFromInt(0x4000);
-        return if (self.resident) module else null;
+    fn openGLPresent(self: *@This()) bool {
+        return self.preloaded or self.resident;
+    }
+
+    fn matchesBinding(self: *@This(), selected: types.HMODULE) bool {
+        return self.resident and !self.conflicting_load and selected == module;
     }
 
     fn exePath(self: *@This(), buf: []u16) u32 {
