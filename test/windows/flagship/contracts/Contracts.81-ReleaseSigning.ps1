@@ -794,6 +794,7 @@ if ($signingBehaviorExitCode -ne 0 -or
 }
 $requiredSigningPolicyTestPins = @(
     'Test-ArtifactSigningPolicy',
+    'Test-TrustedSignerChain -Path $signedPath',
     'Assert-ConsistentReleaseSigner',
     'Set-AuthenticodeSignature',
     'Direct Authenticode verifier accepted a PE with a modified signed body.',

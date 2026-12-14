@@ -231,6 +231,37 @@ function Test-ArtifactSigningPolicy {
     finally { foreach ($cert in $certificates) { $cert.Dispose() } }
 }
 
+function Test-TrustedSignerChain {
+    param([Parameter(Mandatory)] [string] $Path)
+
+    # Exercise the real WinTrust success path before replacing the PowerShell
+    # host's embedded signature. No fixture CA goes into a Windows trust store.
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode') {
+        throw 'The PowerShell host fixture needs a trusted embedded signature.'
+    }
+    $chain = Get-VerifiedSignerChain -Path $Path
+    $leaf = $signature.SignerCertificate
+    if ($chain.Length -lt 3 -or
+        [Convert]::ToBase64String($chain[0]) -cne [Convert]::ToBase64String($leaf.RawData)) {
+        throw 'WinTrust must return the embedded signer followed by intermediates and a root.'
+    }
+
+    # Check every returned entry in order without asking Windows to select
+    # another path or pinning a specific PowerShell release or issuing CA.
+    $issuer = $leaf.IssuerName
+    for ($i = 1; $i -lt $chain.Length; $i++) {
+        $ca = [Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadCertificate($chain[$i])
+        try {
+            if ($ca.SubjectName.Name -cne $issuer.Name -or -not $ca.Extensions['2.5.29.19'].CertificateAuthority) {
+                throw "WinTrust returned an unexpected issuer at chain position $i."
+            }
+            $issuer = $ca.IssuerName
+        }
+        finally { $ca.Dispose() }
+    }
+}
+
 function Set-TestFileByte {
     param(
         [Parameter(Mandatory)] [string] $Path,
@@ -410,6 +441,7 @@ const pinned_publisher_spki_sha256 = [_][Sha256.digest_length]u8{
 
     $signedPath = Join-Path $tempRoot 'signed-host.exe'
     Copy-Item -LiteralPath (Get-Process -Id $PID).Path -Destination $signedPath
+    Test-TrustedSignerChain -Path $signedPath
     $signedResult = Set-AuthenticodeSignature `
         -LiteralPath $signedPath `
         -Certificate $certificate `
