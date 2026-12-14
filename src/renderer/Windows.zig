@@ -196,7 +196,7 @@ fn setNotice(self: *Windows, comptime fmt: []const u8, args: anytype) void {
 }
 
 fn noticeMesaLoadFailure(self: *Windows) bool {
-    const code = apprt.win32.mesaLoadError() orelse return false;
+    const code = @import("../apprt/win32/wgl.zig").mesaLoadError() orelse return false;
     if (code == 183) {
         self.setNotice("Mesa cannot start because another OpenGL DLL is loaded (Win32 error 183). Restart noctty without graphics overlays. D3D11 will draw text without images or custom shaders.", .{});
         return true;
