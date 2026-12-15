@@ -3435,6 +3435,7 @@ pub const App = struct {
         for (config._diagnostics.items()) |diag| {
             if (std.mem.startsWith(u8, diag.key, "auto-update") or
                 std.mem.eql(u8, diag.key, "config-file") or
+                std.mem.eql(u8, diag.key, "theme") or
                 std.mem.startsWith(u8, diag.message, "line is longer than ") or
                 std.mem.startsWith(u8, diag.message, "error opening config-file ") or
                 (std.mem.startsWith(u8, diag.message, "config-file ") and
@@ -3647,6 +3648,7 @@ pub const App = struct {
             .{ .line = "config-file = \"updates-off.conf", .incomplete = true },
             .{ .line = "theme = no-such-theme-update-policy", .incomplete = true },
             .{ .line = "theme = relative/missing", .incomplete = true },
+            .{ .line = "theme = light=Corporate, dark=Corporate", .incomplete = true },
             .{ .absolute_theme = "broken-theme", .incomplete = true },
             .{ .absolute_theme = "missing-theme", .incomplete = true },
         }) |case| {
@@ -4411,6 +4413,52 @@ pub const App = struct {
         };
         if (host) |value| return value.setBanner(kind, message);
         try showInfoMessage(.app, "noctty", message);
+    }
+
+    test "manual update checks answer the invoking pane or empty window before the primary" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var first: Host = undefined;
+        var second: Host = undefined;
+        var empty: Host = undefined;
+        var a: Surface = undefined;
+        var b: Surface = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .hosts = &.{
+                .{ .storage = &first, .id = 1, .register = true },
+                .{ .storage = &second, .id = 2, .register = true },
+                .{ .storage = &empty, .id = 3, .register = true },
+            },
+            .surfaces = &.{
+                .{ .storage = &a, .host = &first, .register = true },
+                .{ .storage = &b, .host = &second, .register = true },
+            },
+            .tabs = &.{
+                .{ .host = &first, .surface = &a, .id = 1 },
+                .{ .host = &second, .surface = &b, .id = 2 },
+            },
+        });
+        defer session.deinit();
+        app.ui_thread_id = 1;
+        defer app.ui_thread_id = 0;
+        app.config.@"auto-update-channel" = .stable;
+        app.update_config_incomplete = true;
+        b.core().rt_app = &app;
+        b.core().app = &core_app;
+        try std.testing.expect(try b.core().performBindingAction(.check_for_updates));
+        try std.testing.expect(second.banner_text != null and first.banner_text == null);
+
+        app.empty_host_key_id = empty.id;
+        try std.testing.expect(try app.performAction(.app, .check_for_updates, {}));
+        try std.testing.expect(empty.banner_text != null and first.banner_text == null);
+        app.config.@"auto-update-channel" = .tip;
+        try std.testing.expect(try app.performAction(.app, .check_for_updates, {}));
+        try std.testing.expect(std.mem.startsWith(u8, empty.banner_text.?, "Choose the stable channel"));
+        try std.testing.expect(first.banner_text == null);
     }
 
     test "showUpdateInfo answers in the window whose banner button was pressed" {
@@ -5554,14 +5602,17 @@ pub const App = struct {
             },
 
             .check_for_updates => {
+                const host_id = switch (target) {
+                    .app => self.empty_host_key_id,
+                    .surface => |core| if (self.registry.findSurfaceByCore(core)) |source| source.host_id else null,
+                };
                 if (self.config.@"auto-update-channel" != .stable) {
-                    _ = try self.showHostBanner(target, .info, "Choose the stable channel in Settings to check for updates.");
+                    try self.showUpdateInfoIn(host_id, .info, "Choose the stable channel in Settings to check for updates.");
                     return true;
                 }
 
-                const surface = self.registry.findSurfaceForTarget(target);
                 try self.scheduleUpdateCheck(.{
-                    .host_id = if (surface) |source| source.host_id else self.empty_host_key_id,
+                    .host_id = host_id,
                     .force = true,
                     .manual = true,
                     .respect_dismissal = false,

@@ -2430,11 +2430,13 @@ auto-update-feed-url = https://updates.example.org:9443/noctty/latest.json
 A nonblank config value takes precedence over `NOCTTY_UPDATE_FEED_URL`.
 When both are blank, noctty uses its latest stable release on GitHub.
 An invalid or unreachable override stops the check without trying GitHub.
-Changing the feed invalidates the previous feed's cached release, dismissal
-and staged update. If another copy is installing an update, wait for Setup
-to finish and restart noctty so it can check the result before switching
-feeds. Saving a different mode, channel or URL cancels pending work and
-removes the old notice.
+Changing the feed clears the old release and dismissal. The new feed
+cannot install a download from the old one. If another copy is launching
+Setup, retry the check after launch. Once Setup starts, other copies can
+check their own feeds while the installed copy keeps its recovery record.
+Restart the installed copy after Setup finishes to check the result.
+Saving a different mode, channel or URL cancels pending work and removes
+the old notice.
 
 Serve a GitHub Releases JSON object encoded as UTF-8 without a byte order
 mark over HTTPS with a Windows-trusted certificate. The feed and `html_url`
