@@ -3721,7 +3721,7 @@ pub const App = struct {
     ) !void {
         if (self.ui_thread_id == 0 or self.update_apply_queued or self.update_apply_in_flight) return;
         if (self.safe_mode or self.update_config_incomplete) {
-            if (opts.manual) try self.showUpdateInfoIn(opts.host_id, .err, if (self.safe_mode)
+            if (opts.manual) try self.showUpdateCheckInfo(opts.host_id, .err, if (self.safe_mode)
                 "Restart outside safe mode to check for updates."
             else
                 "Update settings could not be read reliably. Fix the config problems and reload before checking.");
@@ -3731,7 +3731,7 @@ pub const App = struct {
         const delivery = self.delivery orelse return;
         const current = delivery.update_running.cmpxchgStrong(false, true, .acq_rel, .acquire);
         if (current != null) {
-            if (opts.manual) try self.showUpdateInfoIn(opts.host_id, .info, "Update check already running.");
+            if (opts.manual) try self.showUpdateCheckInfo(opts.host_id, .info, "Update check already running.");
             return;
         }
         errdefer delivery.update_running.store(false, .release);
@@ -3744,7 +3744,7 @@ pub const App = struct {
             std.heap.page_allocator,
             self.config.@"auto-update-feed-url",
         ) catch |err| {
-            if (opts.manual) try self.showUpdateInfoIn(opts.host_id, .err, switch (err) {
+            if (opts.manual) try self.showUpdateCheckInfo(opts.host_id, .err, switch (err) {
                 error.InvalidConfiguredUpdateFeed => "Invalid update feed. Enter an HTTPS URL with a valid host and no credentials, query or fragment in Settings.",
                 error.InvalidEnvironmentUpdateFeed => "Invalid NOCTTY_UPDATE_FEED_URL. Use an HTTPS URL with a valid host and no credentials, query or fragment.",
                 else => "Unable to resolve the update feed.",
@@ -3755,7 +3755,7 @@ pub const App = struct {
         if (opts.requested_version != null and !std.mem.eql(u8, worker_feed, self.update_notice.?.feed_url)) {
             // An environment override can change independently of a reload.
             self.clearUpdateNotice();
-            try self.showUpdateInfoIn(opts.host_id, .err, "The update feed changed. Check for updates again.");
+            try self.showUpdateCheckInfo(opts.host_id, .err, "The update feed changed. Check for updates again.");
             return error.UpdateFeedChanged;
         }
         const requested = if (opts.requested_version) |version| try std.heap.page_allocator.dupe(u8, version) else null;
@@ -4035,17 +4035,26 @@ pub const App = struct {
         // the notice before anything below can raise a replacement.
         if (completion.clear_stale_notice) self.clearUpdateNotice();
 
-        if (completion.release) |release| {
-            self.setUpdateNotice(release.version_text, release.release_url, completion.action, completion.feed_url) catch |err| {
+        if (completion.release) |*release| {
+            self.showCheckedRelease(completion, release) catch |err| {
                 log.warn("failed to surface update notice err={}", .{err});
             };
-        }
-        if (completion.release == null) self.restoreDownloadNotice();
+        } else self.restoreDownloadNotice();
         if (completion.manual_message) |message| {
-            self.showUpdateInfoIn(completion.host_id, completion.manual_kind, message) catch |err| {
+            self.showUpdateCheckInfo(completion.host_id, completion.manual_kind, message) catch |err| {
                 log.warn("failed to show updater status message err={}", .{err});
             };
         }
+    }
+
+    fn showCheckedRelease(self: *App, completion: *const UpdateCheckCompletion, release: *const updatepkg.Release) !void {
+        try self.setUpdateNotice(release.version_text, release.release_url, completion.action, completion.feed_url);
+
+        // A verified retry reports success through Install itself. The
+        // previous check error may cover even an unchanged notice.
+        if (!completion.manual or completion.action != .install or completion.manual_kind == .err) return;
+        const host = self.updateInfoHost(completion.host_id) orelse return;
+        if (host.update_check_error_revision == host.banner_revision) try host.setBanner(.none, null);
     }
 
     fn restoreDownloadNotice(self: *App) void {
@@ -4465,18 +4474,21 @@ pub const App = struct {
     /// Updater feedback in the banner. A failure is `.err`, so it stays
     /// until dismissed instead of counting down like an `.info` message.
     fn showUpdateInfo(self: *App, kind: HostBannerKind, message: []const u8) !void {
-        return self.showUpdateInfoIn(self.update_action_host_id, kind, message);
+        if (self.updateInfoHost(self.update_action_host_id)) |host| return host.setBanner(kind, message);
+        try showInfoMessage(.app, "noctty", message);
     }
 
-    fn showUpdateInfoIn(self: *App, host_id: ?u32, kind: HostBannerKind, message: []const u8) !void {
+    fn showUpdateCheckInfo(self: *App, host_id: ?u32, kind: HostBannerKind, message: []const u8) !void {
+        const host = self.updateInfoHost(host_id) orelse return showInfoMessage(.app, "noctty", message);
+        try host.setBanner(kind, message);
+        if (kind == .err) host.update_check_error_revision = host.banner_revision;
+    }
+
+    fn updateInfoHost(self: *App, host_id: ?u32) ?*Host {
         // A check can finish after the initiating window has closed.
-        const pressed_in = if (host_id) |id| self.registry.findHostById(id) else null;
-        const host: ?*Host = pressed_in orelse blk: {
-            if (self.registry.primarySurface()) |surface| if (surface.host) |value| break :blk value;
-            break :blk if (self.registry.hosts.items.len > 0) self.registry.hosts.items[0] else null;
-        };
-        if (host) |value| return value.setBanner(kind, message);
-        try showInfoMessage(.app, "noctty", message);
+        if (host_id) |id| if (self.registry.findHostById(id)) |host| return host;
+        if (self.registry.primarySurface()) |surface| if (surface.host) |host| return host;
+        return if (self.registry.hosts.items.len > 0) self.registry.hosts.items[0] else null;
     }
 
     test "manual update checks answer the invoking pane or empty window before the primary" {
@@ -5671,7 +5683,7 @@ pub const App = struct {
                     .surface => |core| if (self.registry.findSurfaceByCore(core)) |source| source.host_id else null,
                 };
                 if (self.config.@"auto-update-channel" != .stable) {
-                    try self.showUpdateInfoIn(host_id, .info, "Choose the stable channel in Settings to check for updates.");
+                    try self.showUpdateCheckInfo(host_id, .info, "Choose the stable channel in Settings to check for updates.");
                     return true;
                 }
 

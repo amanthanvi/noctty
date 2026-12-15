@@ -1295,6 +1295,7 @@ pub const UpdateCheckRequest = struct {
 pub const UpdateCheckCompletion = struct {
     alloc: Allocator,
     host_id: ?u32 = null,
+    manual: bool = false,
     release: ?updatepkg.Release = null,
     feed_url: []u8 = &.{},
     manual_message: ?[]u8 = null,
@@ -3123,6 +3124,7 @@ pub fn updateCheckThreadMain(request: *UpdateCheckRequest) void {
 fn runUpdateCheck(request: *const UpdateCheckRequest, completion: *UpdateCheckCompletion) void {
     const alloc = request.alloc;
     completion.host_id = request.host_id;
+    completion.manual = request.manual;
     var outcome = updatepkg.checkLatestStableRelease(alloc, request.state_path, .{
         .current_version = request.current_version,
         .release_feed_url = request.release_feed_url,
@@ -3385,6 +3387,7 @@ test "a manual update check reports a failure as an error and a result as inform
     var found = try testRunUpdateCheck(alloc, state_path, true, false);
     defer found.deinit();
     try std.testing.expect(found.release != null);
+    try std.testing.expect(found.manual);
     try std.testing.expectEqual(UpdateNotice.Action.download, found.action);
     try std.testing.expectEqual(HostBannerKind.info, found.manual_kind);
     try std.testing.expectEqual(@as(?[]u8, null), found.manual_message);
@@ -3410,6 +3413,7 @@ test "a manual update check reports a failure as an error and a result as inform
     try std.testing.expectEqualStrings(updateBusyMessage(error.InstallerApplyPending).?, pending.manual_message.?);
     var background = try testRunUpdateCheck(alloc, state_path, false, false);
     defer background.deinit();
+    try std.testing.expect(!background.manual);
     try std.testing.expect(background.manual_message == null);
 }
 

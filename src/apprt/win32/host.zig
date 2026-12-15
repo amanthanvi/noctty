@@ -953,6 +953,9 @@ pub const Host = struct {
     /// `BannerButton`.
     banner_buttons: [2]?HWND = .{ null, null },
     banner_revision: usize = 0,
+    /// Only the check failure still occupying this window's banner may
+    /// be retired by a successful retry.
+    update_check_error_revision: ?usize = null,
     banner_button_placements: [2]ChildPlacement = .{ .{}, .{} },
     banner_button_uia_providers: [2]?*win32_uia.ChromeControlProvider = .{ null, null },
     /// The content area and top `layout` last gave the banner;
@@ -7500,6 +7503,65 @@ pub const Host = struct {
         bannerTestPress(&host, .dismiss);
         try std.testing.expectEqual(@as(?[:0]const u8, null), host.banner_text);
         try std.testing.expect(!bannerTestVisible(banner));
+    }
+
+    test "a manual update retry reveals Install behind the previous check error" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var host: Host = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .hosts = &.{.{ .storage = &host, .register = true }},
+        });
+        defer session.deinit();
+        const window = try BannerTestWindow.init(&host);
+        defer window.deinit(&host);
+        host.layoutBanner(window.content, window.content.top);
+        const primary = host.banner_buttons[@backingInt(BannerButton.primary)].?;
+        defer if (app.update_notice) |*notice| {
+            notice.deinit(std.testing.allocator);
+            app.update_notice = null;
+        };
+
+        var busy: win32.UpdateCheckCompletion = .{
+            .alloc = std.testing.allocator,
+            .host_id = host.id,
+            .manual = true,
+            .release = .{
+                .version_text = @constCast("2.0.0"),
+                .release_url = @constCast("https://mirror.invalid/release"),
+            },
+            .action = .download,
+            .manual_kind = .err,
+            .manual_message = @constCast("Another update is in progress. Try again when it finishes."),
+        };
+        app.handleUpdateCheckCompletion(&busy);
+        try std.testing.expectEqualStrings(busy.manual_message.?, host.banner_text.?);
+        try std.testing.expect(!bannerTestVisible(primary));
+
+        // Background verification can change the notice under a persistent
+        // error. A manual retry may then replay that exact same notice.
+        var verified = busy;
+        verified.action = .install;
+        verified.manual_kind = .info;
+        verified.manual_message = null;
+        verified.manual = false;
+        app.handleUpdateCheckCompletion(&verified);
+        try std.testing.expectEqualStrings(busy.manual_message.?, host.banner_text.?);
+        verified.manual = true;
+        app.handleUpdateCheckCompletion(&verified);
+        try std.testing.expect(bannerTestVisible(primary));
+        try std.testing.expectEqual(chrome_layout.BannerActions.update_staged, host.bannerActions());
+
+        // A newer error in the same window still takes priority.
+        app.handleUpdateCheckCompletion(&busy);
+        try host.setBanner(.err, "Layout failed.");
+        app.handleUpdateCheckCompletion(&verified);
+        try std.testing.expectEqualStrings("Layout failed.", host.banner_text.?);
+        try std.testing.expect(!bannerTestVisible(primary));
     }
 
     test "the update notice shows in the banner with its two buttons" {
