@@ -100,7 +100,6 @@ jobs:
       - name: Verify the published release and build the package
         env:
           GH_TOKEN: ${{ github.token }}
-          WINDOWS_CODESIGN_TRUST_SELF_SIGNED: ${{ vars.WINDOWS_CODESIGN_TRUST_SELF_SIGNED }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           PACKAGE_SOURCE_REF: ${{ github.sha }}
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}

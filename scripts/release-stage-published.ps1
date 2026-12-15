@@ -52,7 +52,7 @@ try {
     if (@($published.assets | Where-Object { $_.name -ceq 'release-manifest.json' }).Count -and -not $ManifestSha256) {
         throw 'ManifestAnchorRequired: Chocolatey staging requires ManifestSha256 from the attempt that published release-manifest.json.'
     }
-    $verifyArguments = @{ Version = $Version; DownloadDirectory = $DownloadDirectory }
+    $verifyArguments = @{ Version = $Version; DownloadDirectory = $DownloadDirectory; AllowLegacySigner = $true }
     if ($CandidateDirectory) { $verifyArguments.CandidateDirectory = $CandidateDirectory }
     if ($ManifestSha256) { $verifyArguments.ManifestSha256 = $ManifestSha256 }
     & (Join-Path $PSScriptRoot 'verify-published-release.ps1') @verifyArguments

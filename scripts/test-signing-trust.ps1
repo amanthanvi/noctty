@@ -73,6 +73,16 @@ function Test-ArtifactSigningPolicy {
     Assert-ThrowsLike -Pattern '*does not accept Azure Artifact Signing*' -Script {
         Assert-UpdaterAcceptsArtifactSigning -UpdaterSourcePath $LegacySource
     }
+    $bridge = Get-ReleaseSigningPolicy -Version 1.4.102 -SourcePath $LegacySource -TrustSelfSigned $true
+    if (-not $bridge.TrustSelfSigned -or !$bridge.AllowedPins.Count -or $bridge.ContainsKey('ArtifactSigningPins')) {
+        throw 'The bridge must verify against the original SPKI pins.'
+    }
+    if ((Get-ReleaseSigningPolicy -Version 1.4.101 -SourcePath $LegacySource).TrustSelfSigned) {
+        throw 'Historical self-signed verification requires explicit opt-in.'
+    }
+    Assert-ThrowsLike -Pattern '*does not accept Azure Artifact Signing*' -Script {
+        Get-ReleaseSigningPolicy -Version 1.4.103 -SourcePath $LegacySource -TrustSelfSigned $true
+    }
 
     # Generate a private chain in memory. No store imports, real credentials
     # or signing service. Keep the EOC CA between the leaf and the pinned PCA.
@@ -125,6 +135,14 @@ function Test-ArtifactSigningPolicy {
         $moved = New-TestSigningCertificate 'Signer' $otherPca ($common + $profile)
         $pcaHash = Get-CertificateTbsSha256 $pca.RawData
         $pins = Test-ArtifactSigningPins (Join-Path $Directory 'azure.zig') $profile $otherProfile $pcaHash (Get-CertificateTbsSha256 $otherPca.RawData)
+        $overlapSource = Join-Path $Directory 'overlap.zig'
+        [IO.File]::WriteAllText($overlapSource, [IO.File]::ReadAllText($LegacySource) + "`n" + [IO.File]::ReadAllText((Join-Path $Directory 'azure.zig')))
+        foreach ($version in '1.4.103', '1.5.0') {
+            $policy = Get-ReleaseSigningPolicy -Version $version -SourcePath $overlapSource -TrustSelfSigned $true
+            if ($policy.TrustSelfSigned -or $policy.AllowedPins.Count -or $policy.ArtifactSigningPins.Ekus -notcontains $profile) {
+                throw 'An old opt-in or overlapping updater pins must never enable PFX verification for new releases.'
+            }
+        }
         $single = [pscustomobject]@{ Ekus = @($profile); PcaTbsSha256 = @($pcaHash) }
 
         # Substitute the file verdicts with an isolated fixture chain.

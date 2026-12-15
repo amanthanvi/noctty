@@ -69,7 +69,7 @@ function Get-UpdaterArtifactSigningPins {
     }
     if ($source -cnotmatch '\bpinned_publisher_artifact_signing_(?:ekus|pca_tbs_sha256)\b') {
         if ($Required) {
-            throw 'The updater does not accept Azure Artifact Signing yet. Ship the PCA and subscriber EKU rule with the current key first (docs/artifact-signing-runbook.md, step 8).'
+            throw 'The updater does not accept Azure Artifact Signing. Check the PCA and subscriber EKU pins in the candidate source.'
         }
         return $null # Historical release, SPKI pins only.
     }
@@ -511,6 +511,30 @@ function Get-ArtifactSigningIdentity {
     return [pscustomobject]@{ PcaTbsSha256 = $pca; SubscriberEku = $subscriber[0] }
 }
 
+# Installed updaters keep both identities for migration. Release verification
+# can be stricter because we know which signer issued each release. The last
+# PFX release shipped the Azure pins but was itself signed with the old key.
+function Get-ReleaseSigningPolicy {
+    param(
+        [Parameter(Mandatory)] [version] $Version,
+        [Parameter(Mandatory)] [string] $SourcePath,
+        [bool] $TrustSelfSigned = $false
+    )
+
+    if ($Version -le [version]'1.4.102') {
+        return @{
+            AllowedPins = @(Get-UpdaterPublisherSpkiPins -SourcePath $SourcePath)
+            TrustSelfSigned = $TrustSelfSigned
+        }
+    }
+
+    return @{
+        AllowedPins = @()
+        ArtifactSigningPins = Get-UpdaterArtifactSigningPins -SourcePath $SourcePath -Required
+        TrustSelfSigned = $false
+    }
+}
+
 function Assert-ReleaseSignature {
     param(
         [Parameter(Mandatory)]
@@ -697,11 +721,8 @@ function Assert-CodeSigningCertificatePolicy {
     }
 }
 
-# Azure Artifact Signing (ADR 0006) is dormant: it is selected only when the
-# release environment defines all of these variables, and otherwise signing
-# stays on the PFX path untouched. A partial set, or one next to a PFX or the
-# self-signed switch, is a configuration error rather than a fallback, so a
-# half-finished migration can never quietly sign with the old key.
+# Hosted releases use all five settings with GitHub OIDC (ADR 0006).
+# Local PFX fixtures must remain separate. Reject mixed configurations.
 $script:ArtifactSigningVariableNames = @(
     'ARTIFACT_SIGNING_ENDPOINT',
     'ARTIFACT_SIGNING_ACCOUNT_NAME',

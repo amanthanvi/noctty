@@ -21,11 +21,14 @@ export const VERIFY_COMMANDS = {
     'Get-FileHash .\\noctty-<version>-windows-<arch>-portable.zip -Algorithm SHA256',
   ].join('\n'),
   'verify-release': [
-    '$version = "<1.3.124-or-later>"',
-    'git clone --branch "v$version" --depth 1 https://github.com/amanthanvi/noctty.git',
-    'Set-Location .\\noctty',
-    '$env:WINDOWS_CODESIGN_TRUST_SELF_SIGNED = "true"',
-    'pwsh .\\scripts\\verify-published-release.ps1 -Version $version',
+    '$version = "<version>"',
+    'git clone --branch "v$version" --depth 1 https://github.com/amanthanvi/noctty.git &&',
+    'Set-Location .\\noctty &&',
+    'pwsh -NoProfile -Command {',
+    '  param($version)',
+    '  $env:WINDOWS_CODESIGN_TRUST_SELF_SIGNED = ([version]$version -le [version]"1.4.102").ToString()',
+    '  .\\scripts\\verify-published-release.ps1 -Version $version',
+    '} -Args $version',
   ].join('\n'),
 };
 

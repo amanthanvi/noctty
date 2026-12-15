@@ -92,7 +92,7 @@ noctty is a Windows terminal emulator that reuses Ghostty's terminal core under 
 
 ### Package Notes
 
-* The installer is signed with a self-signed certificate rather than one from a public certificate authority. This package checks each download against the SHA-256 published with the release.
+* Noctty uses Azure Artifact Signing for releases after v1.4.102. Earlier installers, including v1.4.102, use a self-signed certificate. This package checks each download against the SHA-256 published with the release.
 * The installer does not add noctty to PATH.
 * noctty checks GitHub Releases for updates and never installs one on its own: by default its notice opens the release page. Update with `choco upgrade noctty`, run from a terminal other than noctty, so Chocolatey's version record stays right. Set `auto-update = off` in the config to turn the check off.
 '@.Trim()

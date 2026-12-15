@@ -15,6 +15,9 @@ param(
 
     [switch]$PassThru,
 
+    # Only for re-verifying historical assets during promotion or staging.
+    [switch]$AllowLegacySigner,
+
     # Explicit opt-in for read-only verification of historical prereleases.
     [switch]$AllowPrerelease
 )
@@ -185,9 +188,9 @@ try {
     }
 
     $updaterSource = Join-Path $candidateDataRoot 'src/update/github_releases.zig'
-    $allowedPins = @(Get-UpdaterPublisherSpkiPins -SourcePath $updaterSource)
-    $artifactSigningPins = Get-UpdaterArtifactSigningPins -SourcePath $updaterSource
-    $trustSelfSigned = ([string]$env:WINDOWS_CODESIGN_TRUST_SELF_SIGNED).Trim().ToLowerInvariant() -in @('true', '1', 'yes', 'on')
+    $trustSelfSigned = $AllowLegacySigner -or
+        ([string]$env:WINDOWS_CODESIGN_TRUST_SELF_SIGNED).Trim().ToLowerInvariant() -in @('true', '1', 'yes', 'on')
+    $signingPolicy = Get-ReleaseSigningPolicy -Version $Version -SourcePath $updaterSource -TrustSelfSigned $trustSelfSigned
     $requiresBundledConpty = [version]$Version -ge $firstBundledConptyVersion
     $conptyPin = if ($requiresBundledConpty) {
         Get-Content -LiteralPath (Join-Path $candidateDataRoot 'dist/windows/conpty-redist.json') -Raw | ConvertFrom-Json
@@ -254,16 +257,12 @@ try {
         $signatureEvidence.Add((Assert-ReleaseSignature `
             -Path (Join-Path $DownloadDirectory $setupName) `
             -Label "Setup $architecture" `
-            -AllowedPins $allowedPins `
-            -ArtifactSigningPins $artifactSigningPins `
-            -TrustSelfSigned $trustSelfSigned))
+            @signingPolicy))
         if ($requiresPortableManifests) {
             $signatureEvidence.Add((Assert-ReleaseSignature `
                 -Path (Join-Path $DownloadDirectory $manifestName) `
                 -Label "Portable manifest $architecture" `
-                -AllowedPins $allowedPins `
-                -ArtifactSigningPins $artifactSigningPins `
-                -TrustSelfSigned $trustSelfSigned))
+                @signingPolicy))
         }
 
         $extractDirectory = Join-Path $DownloadDirectory "extract-$architecture"
@@ -313,9 +312,7 @@ try {
                 $signatureEvidence.Add((Assert-ReleaseSignature `
                     -Path $binaryPath `
                     -Label "$relativePath $architecture" `
-                    -AllowedPins $allowedPins `
-                    -ArtifactSigningPins $artifactSigningPins `
-                    -TrustSelfSigned $trustSelfSigned))
+                    @signingPolicy))
                 continue
             }
 

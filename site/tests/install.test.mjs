@@ -20,8 +20,7 @@ const shownText = (html) =>
     .replace(/<[^>]+>/g, "")
     .replace(/&gt;/g, ">")
     .replace(/&lt;/g, "<")
-    .replace(/&amp;/g, "&")
-    .trim();
+    .replace(/&amp;/g, "&");
 
 test("every copy button copies the command shown beside it", () => {
   const pairs = [
@@ -40,7 +39,7 @@ test("every copy button copies the command shown beside it", () => {
       `no install command for data-nc-copy="${key}"`,
     );
     assert.equal(
-      shownText(code),
+      shownText(code).trim(),
       INSTALL_COMMANDS[key],
       `the ${key} button copies something else`,
     );
@@ -90,6 +89,27 @@ test("every About copy button copies the commands shown in its block", () => {
       `the ${key} button copies something else`,
     );
   }
+});
+
+test("the verifier limits self-signed trust to older tags in a child shell", () => {
+  const command = VERIFY_COMMANDS["verify-release"];
+  const guide = readFileSync(join(siteDir, "../docs/verify-release.md"), "utf8");
+  assert.ok(
+    guide.replace(/\r\n/g, "\n").includes(command),
+    "the copied command must match the release verification guide",
+  );
+  assert.match(
+    command,
+    /^\$version = "<version>"\ngit clone --branch "v\$version" --depth 1 .* &&\nSet-Location \.\\noctty &&\n/,
+  );
+  const trust = command.split("\n").filter((line) => line.includes("TRUST_SELF_SIGNED"));
+  assert.deepEqual(trust, [
+    '  $env:WINDOWS_CODESIGN_TRUST_SELF_SIGNED = ([version]$version -le [version]"1.4.102").ToString()',
+  ]);
+  assert.match(
+    command,
+    /pwsh -NoProfile -Command \{\s+param\(\$version\)\s+.*TRUST_SELF_SIGNED.*\s+\.\\scripts\\verify-published-release\.ps1 -Version \$version\s+\} -Args \$version$/,
+  );
 });
 
 test("a page with copy buttons has the status region they announce in", () => {

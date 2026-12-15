@@ -359,7 +359,7 @@ if ($RequireSigning -and $artifactSigning) {
         throw "Set only one of WINDOWS_CODESIGN_PFX_BASE64 or WINDOWS_CODESIGN_PFX_PATH."
     }
     if (-not $hasPfxBase64 -and -not $hasPfxPath) {
-        throw "Required code-signing certificate was not configured: set WINDOWS_CODESIGN_PFX_BASE64 or WINDOWS_CODESIGN_PFX_PATH."
+        throw "Required code-signing certificate was not configured. Check the five ARTIFACT_SIGNING_* settings in the release environment."
     }
     if ($hasPfxPath) {
         $pfxPath = Get-EnvValue -Name "WINDOWS_CODESIGN_PFX_PATH"

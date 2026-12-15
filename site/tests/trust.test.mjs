@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const siteDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repoDir = resolve(siteDir, "..");
+const indexHtml = readFileSync(join(siteDir, "index.html"), "utf8");
 const trustHtml = readFileSync(join(siteDir, "why-noctty.html"), "utf8");
 const publishedVerifier = readFileSync(
   join(repoDir, "scripts/verify-published-release.ps1"),
@@ -390,16 +391,10 @@ test("trust page carries every implemented release verification layer", () => {
   assert.match(trustHtml, /Get-FileHash/);
   assert.match(
     trustHtml,
-    /verifies GitHub build-provenance attestations[\s\S]*?every published[\s\S]*?asset except the static icon/i,
+    /verifies GitHub build-provenance attestations\s+for\s+every payload except the static icon/i,
   );
+  assert.match(trustHtml, /release-manifest\.json[\s\S]*?separate digest/i);
   assert.match(trustHtml, /verify-published-release\.ps1/);
-  // The commands as a reader sees them: the markup keeps flags and file
-  // names whole with spans and breaks lines with <wbr>, neither of which is
-  // part of the command.
-  assert.match(
-    trustHtml.replace(/<\/?(?:span|wbr)\b[^>]*>/g, ""),
-    /\$version = "&lt;1\.3\.124-or-later&gt;".*?git clone --branch "v\$version" --depth 1.*?-Version \$version/s,
-  );
   assert.match(
     trustHtml,
     /v1\.3\.123 uses the legacy\s+<code>winghostty-\*<\/code> asset layout/i,
@@ -460,14 +455,19 @@ test("verification guide carries the manual legacy-release signature check", () 
   );
 });
 
+test("both download pages distinguish the two signers and explain SmartScreen", () => {
+  for (const html of [indexHtml, trustHtml]) {
+    const text = visibleHtmlText(html).replace(/\s+/g, " ");
+    assert.match(text, /Releases through v1\.4\.102 used a self-signed certificate/);
+    assert.match(text, /Azure Artifact Signing/);
+    assert.match(text, /SmartScreen can still warn[^.]*reputation/);
+    assert.doesNotMatch(text, /SmartScreen will warn|run anyway/i);
+  }
+  assert.match(trustText, /updater in v1\.4\.102 and later/);
+  assert.match(trustText, /provenance skipped/);
+});
+
 test("trust page states its limits without hedging", () => {
-  // These are the claims the page exists to make. Softening any of them is a
-  // regression, not an edit.
-  assert.match(
-    trustHtml,
-    /no code-signing certificate from a public certificate\s+authority/i,
-  );
-  assert.match(trustHtml, /SmartScreen will\s+warn/);
   assert.match(trustHtml, /Two results miss a budget stated in PRODUCT\.md/);
   assert.match(
     trustHtml,

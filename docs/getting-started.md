@@ -54,15 +54,13 @@ checks are in [verify-release.md](verify-release.md).
 
 ### Installer
 
-1. Run `noctty-<version>-windows-<arch>-setup.exe`.
-2. If SmartScreen says "Windows protected your PC", click **More info**, then
-   **Run anyway**.
-3. Accept the MIT license and install.
-4. Launch noctty from the Start menu.
+1. Run the verified `noctty-<version>-windows-<arch>-setup.exe`.
+2. Accept the MIT license and install.
+3. Launch noctty from the Start menu.
 
 ### Portable
 
-Extract the ZIP anywhere and run `noctty.exe`. SmartScreen may warn here too.
+Extract the verified ZIP anywhere and run `noctty.exe`.
 Keep the folder together: `noctty.exe` needs the `share` folder next to it for
 themes, terminfo, and shell integration. `.\noctty.com +register-shell-menu`
 adds an "Open noctty here" entry to Explorer's right-click menu.
@@ -79,11 +77,15 @@ you added the install folder to PATH or are running from it.
 
 ### About the SmartScreen warning
 
-The installer, the manifest, and the binaries inside the portable ZIP are
-Authenticode-signed with a self-signed certificate. That certificate has no
-publisher reputation, so SmartScreen warns on first run, and the warning does
-not fade with time. What each check proves, and the publisher key the updater
-pins, are in [verify-release.md](verify-release.md).
+Noctty uses Azure Artifact Signing for new installers, portable manifests
+and Noctty binaries. Windows can verify the publisher of those files.
+[Earlier releases](verify-release.md#self-signed-releases) retain a
+self-signed certificate that Windows does not trust by default.
+
+SmartScreen also considers download reputation, so it can warn even when
+the signature is valid. If you see "Windows protected your PC", stop and
+[verify the download](verify-release.md). Don't run a file that fails
+verification.
 
 ## First launch
 
@@ -219,9 +221,10 @@ WSL shows up in the picker but is never the default unless you set
 
 ## Updates
 
-Before a signing certificate change, install the update that introduces
-the new publisher identity. If you skip that update, you may need to
-install a later version manually. See [the signing policy](code-signing-policy.md).
+The [last self-signed release](verify-release.md#self-signed-releases)
+recognizes the new Azure signing identity. If an older updater rejects a
+new release, [verify the download](verify-release.md) and install it
+manually, or upgrade through your package manager.
 
 noctty checks GitHub Releases on launch, and about every six hours while a
 window stays open, unless a check succeeded in the last 24 hours, and never

@@ -148,7 +148,7 @@ if (-not $resume -and -not $Fixture -and $PSCmdlet.ShouldProcess($Tag, 'promote 
 if (-not $Fixture -and -not $WhatIfPreference -and $resumeFrom -eq 0) {
     & (Join-Path $PSScriptRoot 'check-release-copy.ps1') -ExpectedVersion $version -CheckRemoteLatest
     if ($LASTEXITCODE -ne 0) { throw 'Remote latest copy check failed.' }
-    $verification = & (Join-Path $PSScriptRoot 'verify-published-release.ps1') -Version $version -CandidateDirectory $CandidateDirectory -ManifestSha256 $ManifestSha256 -PassThru
+    $verification = & (Join-Path $PSScriptRoot 'verify-published-release.ps1') -Version $version -CandidateDirectory $CandidateDirectory -ManifestSha256 $ManifestSha256 -AllowLegacySigner -PassThru
     if ($verification.Verified -ne $true) { throw 'Published release verification failed.' }
 }
 if ($Fixture) {

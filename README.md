@@ -123,19 +123,20 @@ any folder without installing.
 | **ARM64** (Windows on Arm PCs) | [`noctty-1.4.102-windows-arm64-setup.exe`](https://github.com/amanthanvi/noctty/releases/download/v1.4.102/noctty-1.4.102-windows-arm64-setup.exe) | [`noctty-1.4.102-windows-arm64-portable.zip`](https://github.com/amanthanvi/noctty/releases/download/v1.4.102/noctty-1.4.102-windows-arm64-portable.zip) |
 
 > [!NOTE]
-> Releases are signed with a self-signed certificate, so Windows SmartScreen
-> shows "Windows protected your PC" when you first run one. Check the download
-> first, then click **More info**, then **Run anyway**. Hash the file and
-> compare the result with its line in `SHA256SUMS-windows-x64.txt` or
-> `SHA256SUMS-windows-arm64.txt` from the same release:
+> The release workflow uses Azure Artifact Signing. Check
+> [which versions use the old self-signed certificate](docs/verify-release.md#self-signed-releases).
+> SmartScreen can warn even when Windows verifies the publisher. Before
+> running a download, compare its SHA-256 hash with the entry in
+> `SHA256SUMS-windows-x64.txt` or
+> `SHA256SUMS-windows-arm64.txt` from the same release.
 >
 > ```powershell
 > Get-FileHash .\noctty-1.4.102-windows-x64-setup.exe -Algorithm SHA256
 > ```
 >
-> A matching checksum shows the file arrived intact, not who published it.
-> [docs/verify-release.md](docs/verify-release.md) covers the stronger
-> provenance and signature checks.
+> A matching checksum shows the file arrived intact. To confirm who
+> published it, [check the provenance and signature](docs/verify-release.md).
+> If a check fails, don't run the file.
 
 Each release also includes signed manifests of the portable ZIP contents
 (`noctty-1.4.102-windows-x64-portable.manifest.ps1` and

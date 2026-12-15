@@ -184,8 +184,11 @@ Chocolatey 2.7.4 in image 20261013.288.2), and builds nothing:
 2. `scripts/release-stage-published.ps1` downloads the published release and
    verifies it with `scripts/verify-published-release.ps1`, the check the
    `Release` workflow ends with: GitHub's digest for every asset, the
-   `SHA256SUMS` files, the build provenance attestation of every asset except
-   the icon, and the Authenticode signer. A draft or prerelease fails there.
+   `SHA256SUMS` files, the build provenance attestation of every payload except
+   the icon, and the Authenticode signer. The workflow enables verification
+   of the old self-signed key only for versions through 1.4.102. New
+   releases use [Azure Artifact Signing](verify-release.md#azure-artifact-signing).
+   A draft or prerelease fails verification.
    It then requires both installers' attestations to name the commit the
    release tag points at now, so an installer re-uploaded from another commit
    is refused while the tag still points where it did.
@@ -223,15 +226,11 @@ there, while `FindPackagesById` leaves them out), so a corrected package for
 such a version needs `-f resubmit=true` as well. Without it the run reports
 `Chocolatey already has noctty <version>; nothing to push.`
 
-The check that the run starts from `main` guards against a mistake, not
-against a person with write access: it is part of the workflow file, and on
-2026-10-17 the `release` environment had no deployment-branch rule and no
-required reviewers, so a copy of the workflow edited on any branch could
-still read the environment's secrets (`CHOCO_API_KEY` and the signing
-certificate alike). The fix is in the environment's settings, which this
-repository's code cannot change: limit deployment branches and tags to `main`
-and the `v*` tags (with a tag ruleset, otherwise a writer can create a
-matching tag on any commit), or require a reviewer for the environment.
+The check that the run starts from `main` guards against a mistake. Anyone
+with write access can edit that check on a branch. Protect `CHOCO_API_KEY`
+in the `release` environment by restricting deployments to `main` and
+protected `v*` tags or requiring a reviewer. Chocolatey Publish verifies
+existing signatures and needs no signing key.
 
 ## What happens after a push
 
@@ -272,9 +271,11 @@ at the original release.
 
 ### Without the workflow
 
-The workflow is these two scripts, so the same steps run from a checkout of
-`main` with `gh` and `choco` installed and the fix merged; use this when
-Actions is unavailable:
+If Actions is unavailable, use PowerShell 7 with `gh` and `choco` installed
+after the fix lands on `main`. The commands below clone the published tag
+into a fresh sibling directory for verification. When prompted for the
+manifest digest, use the SHA-256 from the original publishing attempt.
+Leave it empty only if that release has no `release-manifest.json`.
 
 ```powershell
 $version = "<version>"   # the version the moderator asked about
@@ -283,8 +284,12 @@ function Assert-Exit([string] $What) { if ($LASTEXITCODE -ne 0) { throw "$What f
 git switch main; Assert-Exit "git switch"
 git pull --ff-only; Assert-Exit "git pull"
 $generator = (git rev-parse HEAD).Trim(); Assert-Exit "git rev-parse"
-$env:WINDOWS_CODESIGN_TRUST_SELF_SIGNED = "true"   # the release is signed with a self-signed certificate
-./scripts/release-stage-published.ps1 -Version $version -PackageSourceRef $generator
+$candidate = "../noctty-v$version"
+git clone --branch "v$version" --depth 1 https://github.com/amanthanvi/noctty.git $candidate
+Assert-Exit "git clone"
+$digest = Read-Host "Release manifest SHA-256"
+./scripts/release-stage-published.ps1 -Version $version -PackageSourceRef $generator `
+  -CandidateDirectory $candidate -ManifestSha256 $digest
 ./scripts/release-publish-chocolatey.ps1 -Version $version -PackOnly   # dry run: packs, pushes nothing
 $key = Read-Host -Prompt "Chocolatey API key" -AsSecureString
 $env:CHOCO_API_KEY = [Net.NetworkCredential]::new("", $key).Password

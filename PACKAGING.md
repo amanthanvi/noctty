@@ -103,17 +103,17 @@ Pass `-RequireSymbols` to make a build without symbols fatal; the Release
 workflow always does. Without it, packaging a stripped build warns and omits
 the symbols ZIP.
 
-Local unsigned packaging is allowed for smoke validation, but the GitHub
-Release workflow requires signing and fails closed when signing is absent.
-The release installer, portable payload manifest, and noctty-built Windows PE
-files inside the portable ZIP are Authenticode-signed; the pinned Microsoft
-`conpty.dll` and `OpenConsole.exe` remain byte-for-byte vendor artifacts and
-are not re-signed. Because they cannot satisfy the updater's publisher pin,
-the release verifier and the in-app portable updater both check them against
-their `dist/windows/conpty-redist.json` SHA-256 and Microsoft's own signature
-instead. The ZIP container itself is checksummed and bound to the
-canonical release workflow by a GitHub build provenance attestation. Every
-published asset except the static icon is attested.
+Local smoke builds can be unsigned. The GitHub
+Release workflow requires signing through Azure Artifact Signing.
+It signs the installer, portable payload manifest and noctty-built Windows PE
+files inside the portable ZIP. The pinned Microsoft `conpty.dll` and
+`OpenConsole.exe` retain their vendor signatures. The release verifier and
+the in-app portable updater check those two files against their SHA-256
+values in `dist/windows/conpty-redist.json` and Microsoft's own signature.
+The ZIP container itself is checksummed and bound to the canonical release
+workflow by a GitHub build provenance attestation. The workflow attests
+every payload except the static icon. Verify `release-manifest.json`
+separately against the digest from the original Release run summary.
 
 Before publication, the Release workflow updates Microsoft Defender
 signatures and scans both setup artifacts plus the twelve PE files extracted from
@@ -261,18 +261,8 @@ compiler without its engine is never used. When no compiler is available, packag
 warns and skips Setup unless it was explicitly required. An ISCC compile
 error fails packaging.
 
-To exercise the local signing path, export these environment variables
-first:
-
-```powershell
-$env:WINDOWS_CODESIGN_PFX_PATH = "C:\secure\noctty-signing.pfx"
-$env:WINDOWS_CODESIGN_PFX_PASSWORD = "<pfx-password>"
-$env:WINDOWS_CODESIGN_TRUST_SELF_SIGNED = "true" # only for internal/self-signed PFXs
-powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1 `
-  -Version 1.3.100 `
-  -RequireInstaller `
-  -RequireSigning
-```
+Leave signing settings unset for a local smoke build. For a real signing
+check without publishing, use the [Azure signing probe](docs/artifact-signing-runbook.md#test-github-oidc-without-publishing).
 
 To generate the package-manager metadata from staged release assets:
 
@@ -299,69 +289,32 @@ exist. Release metadata comes from the committed
 package-manager metadata, and GitHub release notes all agree on the current
 upstream base.
 
-Automated releases should use a dedicated GitHub Actions environment named
-`release`. The workflow resolves signing secrets from that environment or
-the repo default secret scope and runs `scripts/release-preflight.ps1`
-before build/test/package work starts.
-
 ### Authenticode signing
 
-Required for the GitHub `Release` workflow:
+**Release** and **Release Readiness** use the GitHub `release` environment.
+Configure these four variables there.
 
-- Secret: `WINDOWS_CODESIGN_PFX_BASE64`
-- Secret: `WINDOWS_CODESIGN_PFX_PASSWORD`
+- `ARTIFACT_SIGNING_ENDPOINT`
+- `ARTIFACT_SIGNING_ACCOUNT_NAME`
+- `ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME`
+- `WINDOWS_CODESIGN_TIMESTAMP_URL` set to `http://timestamp.acs.microsoft.com`
 
-Optional:
+Store `ARTIFACT_SIGNING_TENANT_ID` and `ARTIFACT_SIGNING_CLIENT_ID` as
+environment secrets so GitHub masks these identifiers in public logs.
+Neither identifier grants signing access.
 
-- Environment or repo variable: `WINDOWS_CODESIGN_TIMESTAMP_URL`
-  Default: `http://timestamp.digicert.com` (RFC 3161). Optional only while
-  `WINDOWS_CODESIGN_TRUST_SELF_SIGNED` is `true`; preflight otherwise
-  requires an explicit http(s) URL.
-- Environment or repo variable: `WINDOWS_CODESIGN_TRUST_SELF_SIGNED`
-  Default: unset / false
-- Environment or repo variable: `WINDOWS_CODESIGN_MIN_VALIDITY_DAYS`
-  Default: 180, which is also the minimum. Preflight rejects a value that is
-  not an integer of at least 180, and rejects a signing certificate with
-  fewer than this many days of validity left. Set it only to raise the floor.
+Readiness checks configuration and updater pins without signing. The release
+build authenticates with GitHub OIDC, signs through the Azure profile and
+requires an RFC 3161 timestamp. Across both architectures, all noctty
+signatures must match the same pinned Microsoft policy CA and subscriber
+EKU. Windows SmartScreen can still warn on a trusted signature.
 
-Recommended setup:
-
-1. Export a password-protected `.pfx` that contains the private key and full
-   certificate chain for the Windows code-signing identity.
-2. Base64-encode that file locally.
-3. Store the base64 and password in the `release` environment, not plain
-   repo scope, so release signing stays isolated from unrelated workflows.
-
-Example `gh` commands:
-
-```powershell
-$repo = "amanthanvi/noctty"
-$pfxPath = "C:\secure\noctty-signing.pfx"
-$pfxBase64 = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($pfxPath))
-
-$pfxBase64 | gh secret set WINDOWS_CODESIGN_PFX_BASE64 --repo $repo --env release
-gh secret set WINDOWS_CODESIGN_PFX_PASSWORD --repo $repo --env release --body "<pfx-password>"
-gh variable set WINDOWS_CODESIGN_TIMESTAMP_URL --repo $repo --env release --body "http://timestamp.digicert.com"
-gh variable set WINDOWS_CODESIGN_TRUST_SELF_SIGNED --repo $repo --env release --body "true"
-```
-
-If you prefer a different RFC 3161/Authenticode timestamp service, set
-`WINDOWS_CODESIGN_TIMESTAMP_URL` explicitly. The packaging script defaults
-to DigiCert when the variable is absent.
-
-> **Security note:** set `WINDOWS_CODESIGN_TRUST_SELF_SIGNED` in the
-> `release` environment only while the release identity is intentionally
-> self-signed, and remove it as soon as a publicly trusted certificate is
-> in use. With the variable unset, signature validation fails closed on
-> untrusted roots instead of accepting them.
-
-When `WINDOWS_CODESIGN_TRUST_SELF_SIGNED=true`, signature validation accepts
-the expected self-signed signer thumbprint plus the narrow untrusted-root
-statuses reported by `Get-AuthenticodeSignature`. This keeps
-internal/self-signed release probes green on the current runner, but it
-does not create public publisher trust on other machines. Until noctty
-moves from internal/self-signed signing to a publicly trusted certificate,
-treat SmartScreen and publisher trust as incomplete.
+The self-signed v1.4.102 overlap release introduced both Azure checks in
+the updater. The build and published-release verifiers accept the legacy
+key only through that version. Keep the PFX and password in the `release`
+environment for recovery. Both workflows leave them unused. See the
+[Artifact Signing runbook](docs/artifact-signing-runbook.md) for
+federation, verification and rollback.
 
 ### Release runbook
 
@@ -369,9 +322,10 @@ Recommended order:
 
 1. Update `dist/windows/release-metadata.json` if the upstream compatibility
    line or `firstForkPatch` changed.
-2. Configure or rotate the `release` environment signing secrets.
-3. Run the **Release Readiness** workflow with the target plain semver
-   version, for example `1.3.107`.
+2. Check the `release` environment's Azure signing and timestamp settings.
+3. Run **Release Readiness** on `main` with the exact version in the
+   committed release copy, without the leading `v`. To check signing
+   configuration alone, use the existing version and stop after readiness.
 4. After readiness passes and the **Test** run of that commit's push to
    `main` has succeeded, either:
    - push tag `v<version>`, or
@@ -386,7 +340,8 @@ Recommended order:
    - `SHA256SUMS-windows-<arch>.txt`
    - legacy x64 `SHA256SUMS.txt`
    - GitHub Release notes/assets
-6. Confirm build provenance for the eleven non-icon assets.
+6. Confirm build provenance for the eleven attested payloads and check the
+   release manifest against the digest in the Release run summary.
 7. Confirm follow-on publishes:
    - Scoop manifest update
    - WinGet submission
