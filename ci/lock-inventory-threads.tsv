@@ -65,6 +65,7 @@ src/termio/mailbox.zig	send		ui|reader	upstream	relock from Surface (UI) and the
 #false-edge	src/inspector/widgets/surface.zig:draw	src/inspector/widgets/terminal.zig:draw	entry.value.draw(screen_draw, .{	another inspector widget's draw
 #false-edge	src/inspector/widgets/surface.zig:draw	src/renderer/generic.zig:drawFrame	if (self.overlay != null) self.images.draw(	images.draw is the renderer image pass's
 #false-edge	src/inspector/widgets/surface.zig:draw	src/renderer/generic.zig:drawFrame	self.images.draw(	images.draw is the renderer image pass's
+#false-edge	src/renderer/Thread.zig:Compression.wake	src/apprt/win32.zig:finishUpdateWithoutResult	_ = delivery.wake(c.WM_WINHOSTTY_WAKE);	AppDelivery.wake posts to the app window under the channel mutex (win32/app_delivery.zig), without acquiring renderer state
 #false-edge	src/terminal/search/query_search.zig:select	src/Surface.zig:dragLeftClickDouble	try self.io.terminal.screens.active.select(.init(	screens.active.select / screen.select is terminal.Screen's
 #false-edge	src/terminal/search/query_search.zig:select	src/Surface.zig:dragLeftClickSingle	try self.io.terminal.screens.active.select(mouseSelection(	screens.active.select / screen.select is terminal.Screen's
 #false-edge	src/terminal/search/query_search.zig:select	src/Surface.zig:dragLeftClickTriple	try self.io.terminal.screens.active.select(sel);	screens.active.select / screen.select is terminal.Screen's

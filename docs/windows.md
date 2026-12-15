@@ -2388,49 +2388,114 @@ integration; noctty does not currently add jump-list layout entries.
 
 ## Updates
 
+Open **Settings → Updates** to choose a mode, release channel and feed.
+Save to apply changes. On the stable channel, **Check for Updates** in the
+command palette checks immediately, even with automatic checks off.
+Safe mode blocks all update checks. If noctty cannot read the update
+settings reliably, fix the config problems and reload before checking.
+
+| `auto-update`     | What happens                                                                              |
+| ----------------- | ----------------------------------------------------------------------------------------- |
+| `check` (default) | Check in the background. Choose **Download** to fetch and verify the update.              |
+| `download`        | Check, download and verify in the background.                                             |
+| `off`             | Stop automatic checks and downloads. You can still check and download by hand in the app. |
+
+Choose **Install** and confirm when you are ready to close your windows
+and sessions. No mode installs silently. You can **Cancel** a download
+you started. The notice shows **Cancelling** until you can retry.
+Choose **Dismiss** to skip that version. A manual check can bring it back.
+If a newer version appears between the notice and your click, noctty
+shows the new version and waits for you to choose **Download** again.
+
+Automatic checks run on startup and every six hours while a window is open
+and no staged update is waiting. A successful check is reused for 24 hours.
+The cache remembers which packages the feed offered for your architecture.
+Switching to `download` during that time does not repeat the transfer.
+Choose **Download** or **Check for Updates** to refresh immediately.
+The channel follows this build by default. Prereleases (`tip`) are managed
+manually. See [PRIVACY.md](../PRIVACY.md) for what the updater sends.
+
+### Using an internal mirror
+
+For a segmented network, put the mirror URL in your main config before
+first launch. This takes precedence over themes, which can also supply
+update settings. You can also set **Update feed URL** in Settings.
+
 ```ini
 auto-update = check
+auto-update-channel = stable
+auto-update-feed-url = https://updates.example.org:9443/noctty/latest.json
 ```
 
-The updater checks the configured release feed when the app starts, unless a
-check succeeded in the last 24 hours, and never replaces binaries silently. A
-copy that stays open re-runs the same check every six hours while a window is
-open and no staged update is waiting; the 24 hour limit and a dismissed version
-still apply, so most of those ticks make no request. The feed defaults to noctty's GitHub
-Releases API and can be changed with `auto-update-feed-url`; checksum,
-Authenticode, and publisher identity verification stay mandatory whatever
-the feed host. For tests and diagnostics, `NOCTTY_UPDATE_FEED_URL` overrides
-the compiled-in default when no explicit `auto-update-feed-url` is set. The
-precedence is explicit config, then the environment variable, then the
-compiled-in default; a blank or whitespace-only value at either level falls
-through to the next, and a value that is not a valid HTTPS URL is ignored
-with a warning. Changing the effective feed discards the previous feed's
-cached release, dismissal, and staged installer. When a newer stable version
-exists, `check` mode shows a notice that opens the release page when clicked.
-The updater is the only part of the app that goes online on its own; there is
-no telemetry and no analytics. [PRIVACY.md](../PRIVACY.md) covers what its
-requests send and the connections you start yourself, such as links and SSH
-entries.
+A nonblank config value takes precedence over `NOCTTY_UPDATE_FEED_URL`.
+When both are blank, noctty uses its latest stable release on GitHub.
+An invalid or unreachable override stops the check without trying GitHub.
+Changing the feed clears the old release and dismissal. The new feed
+cannot install a download from the old one. If another copy is launching
+Setup, retry the check after launch. Once Setup starts, other copies can
+check their own feeds while the installed copy keeps its recovery record.
+Restart the installed copy after Setup finishes to check the result.
+Saving a different mode, channel or URL cancels pending work and removes
+the old notice.
+
+Serve a GitHub Releases JSON object encoded as UTF-8 without a byte order
+mark over HTTPS with a Windows-trusted certificate. The feed and `html_url`
+are stored locally, so use plain URLs
+without credentials, query strings or fragments. Use absolute HTTPS URLs
+on the feed's **same host and port** for the release page, checksums and
+assets. Redirects must also stay on that origin. Only the official Noctty
+GitHub API endpoints for the latest release and specific stable tags can
+follow links to GitHub's release and download hosts. The updater connects
+directly without proxy discovery, cookies or automatic authentication.
+
+A minimal setup feed for x64 looks like this. Replace the example version
+and URLs with those for the signed release you mirror.
+
+```json
+{
+  "tag_name": "v1.4.100",
+  "html_url": "https://updates.example.org:9443/noctty/1.4.100",
+  "assets": [
+    {
+      "name": "SHA256SUMS-windows-x64.txt",
+      "browser_download_url": "https://updates.example.org:9443/noctty/1.4.100/SHA256SUMS-windows-x64.txt"
+    },
+    {
+      "name": "noctty-1.4.100-windows-x64-setup.exe",
+      "browser_download_url": "https://updates.example.org:9443/noctty/1.4.100/noctty-1.4.100-windows-x64-setup.exe"
+    }
+  ]
+}
+```
+
+Mirror the original files unchanged. A portable-only mirror can omit the
+setup executable. For portable copies list the checksum file alongside
+`noctty-1.4.100-windows-x64-portable.zip` and
+`noctty-1.4.100-windows-x64-portable.manifest.ps1`. For ARM64 add the
+corresponding files with `arm64` in place of `x64`. Publish the feed after
+the files are available. Use a stable version tag and omit draft and
+prerelease flags or set both to false. Windows may contact certificate
+issuers during signature verification.
+
+### Download and installation safeguards
 
 Update requests allow 30 seconds for connection setup (including DNS and TLS),
 the response headers, and each body read. A stalled request is canceled before
 the worker finishes, so a later check can retry. A download that keeps making
 progress may take longer than 30 seconds. Requests use Windows' certificate
-trust with TLS 1.2 or later; checksum and publisher verification still apply.
+trust with TLS 1.2 or later. Checksum and publisher verification still apply.
 They accept only uncompressed responses, and a response that arrives
 compressed anyway is refused.
 
-Upstream Ghostty is leaving GitHub, so the maintainer periodically checks
-that the `upstream` remote and the release-feed host are still live and
-re-points them if either moves.
-
-`auto-update = download` downloads only stable Windows releases that ship
-architecture-specific SHA256 metadata, verifies the selected installer or
-portable ZIP against that manifest, and requires a valid Windows Authenticode
-signature before staging it under the local noctty state directory. Portable
-updates additionally require a signed payload-manifest asset whose SHA-256
-entries cover every extracted file, and every extracted `.exe`, `.com`, and
-`.dll` must pass its own Authenticode check.
+Both **Download** and automatic downloads verify the selected installer or
+portable ZIP against the architecture-specific SHA-256 file. The installer
+or extracted noctty executable must have a valid Authenticode signature.
+Its major, minor and patch versions must match the release on offer, both
+when it is staged and before installation. Changing the offer invalidates
+any pending installation confirmation. Portable updates additionally
+require a signed payload manifest whose SHA-256 entries cover every
+extracted file. Each extracted `.exe`, `.com`, and `.dll` must pass its own
+Authenticode check.
 
 Starting with v1.4.102, the updater recognizes Noctty's Azure Artifact
 Signing identity. Windows must trust the signature, and both the policy CA
@@ -2456,11 +2521,10 @@ staged update keeps the staged files and records the dismissal.
 For installer-managed installs, the update notice can launch the verified
 staged installer. Applying an update is always user-initiated. The notice says
 that installing closes all windows and running sessions. While the Settings
-window has unsaved changes, **Install** does not start or wait: a banner asks
-you to save or discard them and then press **Install** again. Otherwise it
-asks first, like quitting, whenever `confirm-close-surface` would ask about a
-terminal (by default, one still running a program). Just before it starts, it
-checks Settings again, then re-verifies the staged installer, launches it
+window has unsaved changes, a banner asks you to save or discard them
+and then press **Install** again. Otherwise noctty asks you to confirm,
+even if no terminal would prompt on close. After you confirm, it checks
+Settings again, then re-verifies the staged installer, launches it
 elevated (UAC may prompt), records apply intent, and exits the app. If that
 record cannot be written, noctty logs it and exits anyway, and the check for
 an unfinished update described below has nothing to go on. The silent setup
@@ -2499,7 +2563,7 @@ installed build is inconsistent.
 
 Portable apply fails closed until a release publishes that signed complete-file
 manifest. Releases without it are not downloaded or staged for portable apply;
-the update notice opens the normal GitHub release page for manual updating.
+the notice offers **Open Release** for manual updating.
 
 ### Installing and upgrading while noctty runs
 

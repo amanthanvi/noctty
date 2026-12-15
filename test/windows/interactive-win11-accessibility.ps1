@@ -4176,7 +4176,9 @@ $accessibilityLaunchArguments = @(Get-InteractiveWin11LaunchArguments -Layout $l
 # from its default (D26 9.2, #583), and a command-line value counts. Pinning
 # cmd.exe changes Default command, so its page has one control more. The seeded
 # `window-theme = system` follows Windows like the default, so it adds none.
+# Pin a loopback mirror so a reused sandbox has the same feed Reset button.
 $settingsLaunchChangedFields = @(
+    'Update feed URL'
     if (@($accessibilityLaunchArguments | Where-Object { $_ -like '--command=*' }).Count -gt 0) { 'Default command' }
 )
 $exe = Get-InteractiveWin11ExePath -RepoRoot $repoRoot
@@ -4205,7 +4207,7 @@ $themePreviewConfigText = if (Test-Path -LiteralPath $themePreviewConfigPath) {
 else {
     ''
 }
-foreach ($harnessOwnedConfigKey in @('window-theme', 'window-save-state')) {
+foreach ($harnessOwnedConfigKey in @('window-theme', 'window-save-state', 'auto-update-feed-url')) {
     $themePreviewConfigText = [regex]::Replace(
         $themePreviewConfigText,
         ('(?m)^[ \t]*{0}[ \t]*=.*(?:\r?\n|$)' -f [regex]::Escape($harnessOwnedConfigKey)),
@@ -4221,6 +4223,7 @@ if ($themePreviewConfigText.Length -ne 0 -and -not $themePreviewConfigText.EndsW
 # against a window the harness never built. `never` gates restore as well as
 # save, which is what makes a reused sandbox behave like a fresh one.
 $themePreviewConfigText += "window-theme = system`r`nwindow-save-state = never`r`n"
+$themePreviewConfigText += "auto-update-feed-url = https://127.0.0.1:1/latest`r`n"
 $themePreviewUtf8 = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText($themePreviewConfigPath, $themePreviewConfigText, $themePreviewUtf8)
 [byte[]]$themePreviewConfigBaselineBytes = [System.IO.File]::ReadAllBytes($themePreviewConfigPath)
@@ -6239,6 +6242,7 @@ try {
             Updates = @(
                 @{ Name = 'Auto-update mode'; Type = [System.Windows.Automation.ControlType]::ComboBox },
                 @{ Name = 'Auto-update channel'; Type = [System.Windows.Automation.ControlType]::ComboBox },
+                @{ Name = 'Update feed URL'; Type = [System.Windows.Automation.ControlType]::Edit },
                 @{ Name = 'Search settings'; Type = [System.Windows.Automation.ControlType]::Edit },
                 @{ Name = 'Save'; Type = [System.Windows.Automation.ControlType]::Button },
                 @{ Name = 'Discard changes'; Type = [System.Windows.Automation.ControlType]::Button }

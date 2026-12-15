@@ -21,6 +21,11 @@ pub fn Channel(comptime Payload: type) type {
         hwnd: std.atomic.Value(usize) = .init(0),
         entries: std.ArrayList(Entry) = .empty,
         update_running: std.atomic.Value(bool) = .init(false),
+        /// A detached check ended without a payload for the UI to take.
+        update_completion_lost: std.atomic.Value(bool) = .init(false),
+        /// Only one check can own the channel. The UI resets this when
+        /// starting the next worker, after discarding any cancelled result.
+        update_cancelled: std.atomic.Value(bool) = .init(false),
         /// A startup profile discovery runs or its result is queued.
         profiles_running: std.atomic.Value(bool) = .init(false),
         toast_pending: std.atomic.Value(bool) = .init(false),

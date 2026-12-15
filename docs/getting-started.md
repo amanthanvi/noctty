@@ -226,12 +226,11 @@ recognizes the new Azure signing identity. If an older updater rejects a
 new release, [verify the download](verify-release.md) and install it
 manually, or upgrade through your package manager.
 
-noctty checks GitHub Releases on launch, and about every six hours while a
-window stays open, unless a check succeeded in the last 24 hours, and never
-installs anything until you start it. `auto-update = off` disables the
-check. `auto-update = download` also downloads and verifies the installer
-ahead of time; you still choose when to install. Details are in
-[windows.md](windows.md#updates).
+Open the command palette and choose **Check for Updates**. On a setup or
+portable installation, choose **Download**. Once Noctty verifies the
+download, choose **Install** and confirm to close your sessions.
+**Settings → Updates** lets you turn off automatic checks, download updates
+ahead of time or enter an internal mirror URL. See [Updates](windows.md#updates).
 
 ## If something goes wrong
 

@@ -22,6 +22,7 @@ const win32_repeat = @import("win32_repeat.zig");
 const windows = std.os.windows;
 const Config = @import("../config/Config.zig");
 const config_origin = @import("../config/origin.zig");
+const UpdateFeed = @import("../update/feed.zig");
 const cli_help = @import("../cli/help.zig");
 const win32_types = @import("win32_types.zig");
 const win32_theme = @import("win32_theme.zig");
@@ -478,7 +479,7 @@ pub const Section = enum(u32) {
             .shell => "The program a new tab starts, and how noctty works with your shell.",
             .profiles => "Your own profiles: command lines a new tab can start, each with a name, a starting folder and environment variables. Enter edits the selected field, Insert adds a profile and Delete removes what is selected. Save writes the changes to the config file.",
             .privacy => "What programs may do with your clipboard, links, and notifications.",
-            .updates => "Whether noctty checks for updates, and which releases it follows.",
+            .updates => "Choose how noctty checks for updates and where it gets them. You decide when to install.",
             .keybindings => "Key bindings are set in the config file. Every binding in effect is listed below: Enter opens the config file, and Ctrl+C copies a binding's lines.",
             .advanced => "Open the config file in your text editor for settings that have no control here. The file Settings saves to, the problems found in the config, and changes you have not saved yet are listed below.",
             .reference => "Every setting the config file can hold, with the value in effect and what it does. Enter opens the config file, Ctrl+C copies a setting's name, and F2 edits one that has a control in Settings.",
@@ -519,8 +520,8 @@ fn backgroundBlurFromCheckbox(
     };
 }
 
-/// Ownership-safe native settings tracked by the transaction model. The three
-/// arena-backed edit fields use a parallel tracker below because transaction
+/// Ownership-safe native settings tracked by the transaction model. The
+/// arena-backed fields use a parallel tracker below because transaction
 /// values must not borrow slices from replaceable Config snapshots.
 pub const SettingField = field_model.SettingField;
 
@@ -528,6 +529,7 @@ const OwnedSettingField = enum {
     font_family,
     theme,
     command,
+    auto_update_feed_url,
     /// A dropdown, not a text field: a choice is staged at once and never
     /// waits in `owned_text_changed`.
     default_profile,
@@ -544,6 +546,7 @@ const OwnedSettingField = enum {
             .font_family => .@"font-family",
             .theme => .theme,
             .command => .command,
+            .auto_update_feed_url => .@"auto-update-feed-url",
             .default_profile => .@"default-profile",
         }).?;
     }
@@ -636,6 +639,9 @@ fn display_edit_theme(self: *SettingsWindow) void {
 fn display_edit_command(self: *SettingsWindow) void {
     if (!self.owned_text_changed[@backingInt(OwnedSettingField.command)]) self.displayCommandInEdit();
 }
+fn display_edit_auto_update_feed_url(self: *SettingsWindow) void {
+    if (!self.owned_text_changed[@backingInt(OwnedSettingField.auto_update_feed_url)]) self.displayUpdateFeedInEdit();
+}
 /// A dropdown whose items are the field's curated `Combo` options.
 fn comboAdapter(comptime field: SettingField) FieldAdapter {
     const bound = struct {
@@ -701,6 +707,7 @@ const field_adapters = .{
     .combo_pad_balance = comboAdapter(.padding_balance),
     .combo_auto_update = comboAdapter(.auto_update),
     .combo_auto_update_channel = comboAdapter(.auto_update_channel),
+    .edit_auto_update_feed_url = FieldAdapter{ .display = display_edit_auto_update_feed_url, .changed = ownedEditChanged(.auto_update_feed_url, "edit_auto_update_feed_url"), .left = SettingsWindow.syncUpdateFeedFromEdit },
     .edit_font_family = FieldAdapter{ .display = display_edit_font_family, .changed = ownedEditChanged(.font_family, "edit_font_family"), .left = SettingsWindow.syncFontFamilyFromEdit },
     .edit_theme = FieldAdapter{ .display = display_edit_theme, .changed = ownedEditChanged(.theme, "edit_theme"), .left = SettingsWindow.syncThemeFromEdit },
     .edit_command = FieldAdapter{ .display = display_edit_command, .changed = ownedEditChanged(.command, "edit_command"), .left = SettingsWindow.syncCommandFromEdit },
@@ -758,8 +765,8 @@ pub const editable_keys = .{
     Config.Key.@"link-url",               Config.Key.@"link-previews",     Config.Key.@"window-theme",
     Config.Key.@"shell-integration",      Config.Key.@"cursor-style",      Config.Key.@"background-blur",
     Config.Key.@"window-padding-balance", Config.Key.@"auto-update",       Config.Key.@"auto-update-channel",
-    Config.Key.@"font-family",            Config.Key.theme,                Config.Key.command,
-    Config.Key.@"default-profile",
+    Config.Key.@"auto-update-feed-url",   Config.Key.@"font-family",       Config.Key.theme,
+    Config.Key.command,                   Config.Key.@"default-profile",
 };
 
 /// A control that goes with a number field and writes the field as typing
@@ -4059,7 +4066,7 @@ pub const SettingsWindow = struct {
         if (self.owes_draft) return;
         self.owned_text_changed[@backingInt(field)] = true;
         self.clearValidationError(control);
-        // Font family, theme and default command are only read at save.
+        // Owned text fields take effect on Save.
         self.status_note = .applies_on_save;
         self.updateSaveEnabled();
     }
@@ -4099,7 +4106,7 @@ pub const SettingsWindow = struct {
             self.owned_dirty[index] = true;
             self.owned_conflict[index] = !ownedSettingEql(current, original, field);
         }
-        // Font family, theme and default command are only read at save.
+        // Owned fields take effect on Save.
         self.status_note = .applies_on_save;
         self.surfaceNextValidation(false);
         self.refreshNativeSectionText();
@@ -4111,6 +4118,7 @@ pub const SettingsWindow = struct {
             .font_family => self.displayFontFamilyInEdit(),
             .theme => self.displayThemeInEdit(),
             .command => self.displayCommandInEdit(),
+            .auto_update_feed_url => self.displayUpdateFeedInEdit(),
             .default_profile => self.displayDefaultProfile(),
         }
     }
@@ -4120,6 +4128,7 @@ pub const SettingsWindow = struct {
             .font_family => self.syncFontFamilyFromEdit(),
             .theme => self.syncThemeFromEdit(),
             .command => self.syncCommandFromEdit(),
+            .auto_update_feed_url => self.syncUpdateFeedFromEdit(),
             // A choice is staged when it is made.
             .default_profile => {},
         }
@@ -4179,12 +4188,13 @@ pub const SettingsWindow = struct {
                     !ownedSettingEql(original, &replacement, field) and
                     !ownedSettingEql(pending, &replacement, field);
                 if (ownedSettingEql(pending, &replacement, field)) {
+                    // The staged value can converge while newer text in the
+                    // control is still waiting for a successful parse.
                     copyOwnedSetting(original, &replacement, field) catch |err| {
                         std.log.warn("settings: failed to advance owned baseline field={s} err={}", .{ @tagName(field), err });
                         continue;
                     };
                     self.owned_dirty[index] = false;
-                    self.owned_text_changed[index] = false;
                     self.owned_conflict[index] = false;
                 }
             } else {
@@ -4432,6 +4442,7 @@ pub const SettingsWindow = struct {
                 return;
             };
             self.refreshOwnedControl(field);
+            if (self.ownedEdit(field)) |control| self.clearValidationError(control);
         }
         self.owned_text_changed[index] = false;
         self.owned_dirty[index] = !ownedSettingEql(pending, original, field);
@@ -6324,6 +6335,33 @@ pub const SettingsWindow = struct {
         var writer: std.Io.Writer = .fixed(&buf);
         if (p.command) |command| writeCommandForEdit(&writer, command) catch {};
         setEditText(edit, writer.buffered(), &self.suppress_edit_events);
+    }
+
+    fn syncUpdateFeedFromEdit(self: *SettingsWindow) void {
+        if (self.suppress_edit_events or !self.owned_text_changed[@backingInt(OwnedSettingField.auto_update_feed_url)]) return;
+        const pending = if (self.pending) |*config| config else return;
+        const edit = self.fields.edit_auto_update_feed_url orelse return;
+        var buf: [edit_text_max_utf8]u8 = undefined;
+        const text = readEditUtf8(edit, &buf) orelse
+            return self.setValidationError(edit, "The update feed URL contains invalid text.");
+        const url = std.mem.trim(u8, text, " \t");
+        // The loader skips overlong lines. A skipped override could send
+        // requests to the default feed instead of the selected mirror.
+        if (url.len > LineIterator.max_line_len - "auto-update-feed-url = ".len)
+            return self.setValidationError(edit, "The update feed URL is too long for the config file.");
+        if (url.len != 0 and !UpdateFeed.isValidFeedUrl(url))
+            return self.setValidationError(edit, "Use an HTTPS URL with an ASCII host or IP address, or leave it blank. Omit credentials, queries and fragments.");
+
+        pending.@"auto-update-feed-url" = if (url.len == 0) null else pending._arena.?.allocator().dupeSentinel(u8, url, 0) catch
+            return self.setValidationError(edit, "Could not store the update feed URL.");
+        self.clearValidationError(edit);
+        self.trackOwnedEdit(.auto_update_feed_url);
+    }
+
+    fn displayUpdateFeedInEdit(self: *SettingsWindow) void {
+        const edit = self.fields.edit_auto_update_feed_url orelse return;
+        const pending = self.pending orelse return;
+        setEditText(edit, pending.@"auto-update-feed-url" orelse "", &self.suppress_edit_events);
     }
 
     /// Fill the Default profile dropdown from the app's profiles, the saved
@@ -11044,7 +11082,7 @@ test "settings open and a first visit create each window once in its final form"
             // The frame, its 19 children (one is the viewport, one the search
             // field), and in the viewport the help text, Appearance's 10
             // fields and 9 labels, the opacity's trackbar and the font size's
-            // up-down. The other sections' 31 rows are made when they are
+            // up-down. The other sections' rows are made when they are
             // first shown. The status line also carries the close prompt's
             // question, and one "Discard changes" serves the bar and the
             // prompt.
@@ -11117,7 +11155,7 @@ test "settings open and a first visit create each window once in its final form"
             // Every section shown: the whole form, the All settings list (its
             // page is shown last), and still one font build.
             for (std.enums.values(Section)) |section| settings.setActiveSection(section);
-            try std.testing.expectEqual(@as(usize, 77), Work.Tree.of(fixture.hwnd()).len);
+            try std.testing.expectEqual(@as(usize, 79), Work.Tree.of(fixture.hwnd()).len);
             try std.testing.expectEqual(@as(u32, 1), settings.font_builds);
             try std.testing.expectEqual(@as(u32, 0), settings.theme_applications);
         }
@@ -11185,7 +11223,7 @@ test "settings sections shown in any order leave the window as one made whole at
             // Every window in the same z-order, with the same styles, place,
             // client area, check, dropdown heights, text and font, and every
             // field and text with its UIA provider.
-            try std.testing.expectEqual(@as(usize, 76), states[0].len);
+            try std.testing.expectEqual(@as(usize, 78), states[0].len);
             try State.expectSame(&states[0], &states[1]);
             try std.testing.expectEqual(providers[0], providers[1]);
             for (providers[1]) |provided| try std.testing.expect(provided);
@@ -15446,6 +15484,7 @@ test "settings search finds a row by its label, caption, help and keywords, not 
     // A checkbox by its caption, a projection by the palette's name for it.
     try std.testing.expect(Count.finds("trailing spaces", comptime nativeControlIndex("chk_trim_trail")));
     try std.testing.expect(Count.finds("clipboard copy notification", comptime nativeControlIndex("chk_app_notify_clipboard")));
+    try std.testing.expect(Count.finds("mirror endpoint", comptime nativeControlIndex("edit_auto_update_feed_url")));
     // The display rows by their keywords.
     try std.testing.expect(Count.finds("shortcut", comptime controlIndexOfBinding("btn_keybindings_editor")));
     try std.testing.expect(Count.finds("text editor", comptime controlIndexOfBinding("btn_open_editor")));
@@ -16808,7 +16847,7 @@ test "settings display-only text row needs no persistence adapter" {
             try std.testing.expectEqual(@as(LONG_PTR, 499), sys.GetWindowLongPtrW(control, -12));
             try std.testing.expect(sys.GetWindowLongPtrW(control, GWL_STYLE) & WS_TABSTOP == 0);
             try std.testing.expect(sys.IsWindowEnabled(fixture.settings.btn_save.?) == 0);
-            try std.testing.expectEqual(@as(usize, 25), editable_keys.len);
+            try std.testing.expectEqual(@as(usize, 26), editable_keys.len);
         }
     }.body);
 }
@@ -17794,7 +17833,7 @@ test "settings dropdown text changes while the index and the saved token stay pu
     try expectComboMapping(&cursor_style_labels, cursorStyleFromComboIndex, comboIndexFromCursorStyle, &.{ "bar", "block", "underline", "block_hollow" });
     try expectComboMapping(&padding_balance_labels, paddingBalanceFromComboIndex, comboIndexFromPaddingBalance, &.{ "false", "true", "equal" });
 
-    // link-url is a bool and the two update settings are optional: position 0
+    // link-url is a bool and the two update dropdowns are optional: position 0
     // of the latter is "unset".
     try std.testing.expectEqual(@as(usize, 2), link_url_labels.len);
     try std.testing.expectEqual(true, linkUrlFromComboIndex(0).?);
@@ -17905,9 +17944,146 @@ test "settings descriptor support matches every native editor enabled state" {
                     try std.testing.expectEqual(expected_enabled, sys.IsWindowEnabled(settings.settingDestination(part.field).hwnd.?) != 0);
                 }
             }
-            for ([_]?HWND{ settings.fields.edit_font_family, settings.fields.edit_theme, settings.fields.edit_command }) |control| {
+            for ([_]?HWND{ settings.fields.edit_font_family, settings.fields.edit_theme, settings.fields.edit_command, settings.fields.edit_auto_update_feed_url }) |control| {
                 try std.testing.expect(sys.IsWindowEnabled(control.?) != 0);
             }
+        }
+    }.body);
+}
+
+test "settings Updates saves a mirror, refuses invalid replacements and clears the override" {
+    try dialog_test.onHiddenDesktop(struct {
+        fn body() !void {
+            const alloc = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const original = "# keep this line\nauto-update = off\n";
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "noctty.conf", .data = original });
+            const path = try tmp.dir.realPathFileAlloc(std.testing.io, "noctty.conf", alloc);
+            defer alloc.free(path);
+            const fixture = try dialog_test.Fixture.prepare(true);
+            defer fixture.finish();
+            try fixture.config.loadFile(alloc, path);
+            fixture.save_path = path;
+            fixture.reload_from_disk = true;
+            const settings = &fixture.settings;
+            try settings.open();
+            try std.testing.expect(settings.fields.edit_auto_update_feed_url == null);
+            settings.setActiveSection(.updates);
+            const edit = settings.fields.edit_auto_update_feed_url.?;
+            const index = settings.controlIndex(edit).?;
+            const mirror = "https://updates_local.example.org:9443/releases/latest";
+            var text: [128]u8 = undefined;
+            try expectSameText("", readEditUtf8(edit, &text).?);
+            typeInto(edit, "  " ++ mirror ++ " ");
+            // Save without first leaving the field must still validate it.
+            settings.save();
+            try std.testing.expectEqual(@as(u32, 1), fixture.saved);
+            try expectSameText(mirror, fixture.config.@"auto-update-feed-url".?);
+            try expectSameText(mirror, readEditUtf8(edit, &text).?);
+            try std.testing.expect(settings.differs_from_default[index]);
+            try std.testing.expect(settings.reset_buttons[index] != null);
+
+            for ([_][]const u8{ "http://mirror.example.org/feed", "https://mirror.example.org/feed?key=value", "https://updates_local..example.org/" }) |bad| {
+                typeInto(edit, bad);
+                settings.save();
+                try std.testing.expectEqual(@as(u32, 1), fixture.saved);
+                try std.testing.expectEqual(edit, settings.validation_control.?);
+                try std.testing.expect(sys.IsWindowEnabled(settings.btn_save.?) == 0);
+                try expectSameText(mirror, settings.pending.?.@"auto-update-feed-url".?);
+                try expectSameText(bad, readEditUtf8(edit, &text).?);
+            }
+            // A URL that fits the edit control can exceed the config line limit.
+            var long: [LineIterator.max_line_len:0]u16 = @splat('x');
+            @memcpy(long[0..mirror.len], std.unicode.utf8ToUtf16LeStringLiteral(mirror));
+            _ = sys.SetWindowTextW(edit, &long);
+            settings.save();
+            try std.testing.expectEqual(@as(u32, 1), fixture.saved);
+            try std.testing.expectEqual(edit, settings.validation_control.?);
+            try expectSameText(mirror, settings.pending.?.@"auto-update-feed-url".?);
+
+            typeInto(edit, "  ");
+            settings.save();
+            try std.testing.expectEqual(@as(u32, 2), fixture.saved);
+            try std.testing.expect(fixture.config.@"auto-update-feed-url" == null);
+            try std.testing.expect(!settings.differs_from_default[index]);
+            const saved = try tmp.dir.readFileAlloc(std.testing.io, "noctty.conf", alloc, .limited(4096));
+            defer alloc.free(saved);
+            try expectSameText(original ++ "auto-update-feed-url = \n", saved);
+        }
+    }.body);
+}
+
+test "settings Updates Use disk clears a rejected feed edit and keeps a scalar error" {
+    try dialog_test.onHiddenDesktop(struct {
+        fn body() !void {
+            const fixture = try dialog_test.Fixture.prepare(false);
+            defer fixture.finish();
+            fixture.config.@"auto-update-feed-url" = "https://old.example.org/feed";
+            const settings = &fixture.settings;
+            try settings.open();
+            const size = settings.fields.edit_font_size.?;
+            settings.setActiveSection(.updates);
+            const edit = settings.fields.edit_auto_update_feed_url.?;
+            const disk = "https://disk.example.org/feed";
+            typeInto(edit, "http://mirror.example.org/feed");
+            fixture.config.@"auto-update-feed-url" = disk;
+            settings.externalConfigChanged(&fixture.config, 2);
+            try std.testing.expectEqual(@as(?OwnedSettingField, .auto_update_feed_url), settings.active_owned_conflict_field);
+            try std.testing.expectEqual(@as(?HWND, edit), settings.owned_validation_control);
+
+            typeInto(size, "1");
+            settings.showRawScalarErrors(null);
+            try std.testing.expectEqual(@as(?HWND, size), settings.validation_control);
+            _ = sys.SendMessageW(settings.btn_conflict_use_disk.?, BM_CLICK, 0, 0);
+            var text: [128]u8 = undefined;
+            try expectSameText(disk, readEditUtf8(edit, &text).?);
+            try std.testing.expectEqual(@as(usize, 0), settings.conflictCount());
+            try std.testing.expect(settings.owned_validation_control == null);
+            try std.testing.expectEqual(@as(?HWND, size), settings.validation_control);
+            try std.testing.expect(sys.IsWindowEnabled(settings.btn_save.?) == 0);
+
+            typeInto(size, "16");
+            try std.testing.expect(settings.validation_control == null);
+            try std.testing.expect(sys.IsWindowEnabled(settings.btn_save.?) != 0);
+        }
+    }.body);
+}
+
+test "settings Updates reload retains rejected text when the staged feed converges" {
+    try dialog_test.onHiddenDesktop(struct {
+        fn body() !void {
+            const fixture = try dialog_test.Fixture.prepare(false);
+            defer fixture.finish();
+            fixture.config.@"auto-update-feed-url" = "https://old.example.org/feed";
+            const settings = &fixture.settings;
+            try settings.open();
+            settings.setActiveSection(.updates);
+            const edit = settings.fields.edit_auto_update_feed_url.?;
+            const staged = "https://mirror.example.org/feed";
+            const rejected = "http://mirror.example.org/feed";
+            typeInto(edit, staged);
+            settings.syncOwnedControl(.auto_update_feed_url);
+            try std.testing.expect(settings.hasPendingChanges());
+
+            typeInto(edit, rejected);
+            fixture.config.@"auto-update-feed-url" = staged;
+            settings.externalConfigChanged(&fixture.config, 2);
+            var text: [128]u8 = undefined;
+            try expectSameText(rejected, readEditUtf8(edit, &text).?);
+            try expectSameText(staged, settings.original.?.@"auto-update-feed-url".?);
+            try std.testing.expect(settings.hasPendingChanges());
+            try std.testing.expectEqual(@as(?HWND, edit), settings.validation_control);
+            try std.testing.expect(sys.IsWindowEnabled(settings.btn_save.?) == 0);
+
+            const next = "https://new.example.org/feed";
+            typeInto(edit, next);
+            fixture.config.@"auto-update-feed-url" = next;
+            settings.externalConfigChanged(&fixture.config, 3);
+            try expectSameText(next, readEditUtf8(edit, &text).?);
+            try expectSameText(next, settings.original.?.@"auto-update-feed-url".?);
+            try std.testing.expect(settings.validation_control == null);
+            try std.testing.expect(!settings.hasPendingChanges());
         }
     }.body);
 }
@@ -27702,16 +27878,18 @@ fn ownedSettingEql(a: *const Config, b: *const Config, field: OwnedSettingField)
         .font_family => a.@"font-family".equal(b.@"font-family"),
         .theme => optionalThemeEql(a.theme, b.theme),
         .command => optionalCommandEql(a.command, b.command),
+        .auto_update_feed_url => optionalStringEql(a.@"auto-update-feed-url", b.@"auto-update-feed-url"),
         .default_profile => optionalStringEql(a.@"default-profile", b.@"default-profile"),
     };
 }
 
-/// Whether `field` is unset in `config`: no font, theme, command or profile.
+/// Whether `field` is unset in `config`.
 fn ownedSettingBlank(config: *const Config, field: OwnedSettingField) bool {
     return switch (field) {
         .font_family => config.@"font-family".count() == 0,
         .theme => config.theme == null,
         .command => config.command == null,
+        .auto_update_feed_url => config.@"auto-update-feed-url" == null,
         .default_profile => config.@"default-profile" == null,
     };
 }
@@ -27735,6 +27913,7 @@ const OwnedSettingValue = union(OwnedSettingField) {
     font_family: @FieldType(Config, "font-family"),
     theme: @FieldType(Config, "theme"),
     command: @FieldType(Config, "command"),
+    auto_update_feed_url: @FieldType(Config, "auto-update-feed-url"),
     default_profile: @FieldType(Config, "default-profile"),
 };
 
@@ -27745,6 +27924,7 @@ fn cloneOwnedSetting(target: *Config, source: *const Config, field: OwnedSetting
         .font_family => .{ .font_family = try source.@"font-family".clone(alloc) },
         .theme => .{ .theme = if (source.theme) |*value| try value.clone(alloc) else null },
         .command => .{ .command = if (source.command) |*value| try value.clone(alloc) else null },
+        .auto_update_feed_url => .{ .auto_update_feed_url = if (source.@"auto-update-feed-url") |value| try alloc.dupeSentinel(u8, value, 0) else null },
         .default_profile => .{ .default_profile = if (source.@"default-profile") |value| try alloc.dupeSentinel(u8, value, 0) else null },
     };
 }
@@ -27754,6 +27934,7 @@ fn storeOwnedSetting(target: *Config, value: OwnedSettingValue) void {
         .font_family => |v| target.@"font-family" = v,
         .theme => |v| target.theme = v,
         .command => |v| target.command = v,
+        .auto_update_feed_url => |v| target.@"auto-update-feed-url" = v,
         .default_profile => |v| target.@"default-profile" = v,
     }
 }
@@ -28044,6 +28225,7 @@ test "win32_settings: arena-backed settings copy without borrowing source storag
     var command: Config.Command = undefined;
     try command.parseCLI(source_alloc, "direct:pwsh.exe -NoLogo");
     source.command = command;
+    source.@"auto-update-feed-url" = try source_alloc.dupeSentinel(u8, "https://updates.example.org/latest", 0);
 
     var target = try Config.default(std.testing.allocator);
     defer target.deinit();
@@ -28058,6 +28240,7 @@ test "win32_settings: arena-backed settings copy without borrowing source storag
     try std.testing.expectEqualStrings("Night", target.theme.?.dark);
     try std.testing.expect(target.command.? == .direct);
     try std.testing.expectEqualStrings("pwsh.exe", target.command.?.direct[0]);
+    try expectSameText("https://updates.example.org/latest", target.@"auto-update-feed-url".?);
 }
 
 test "win32_settings: arena-backed equality compares semantic content" {
@@ -28094,6 +28277,7 @@ test "win32_settings: advanced diff includes arena-backed-only edits" {
     var pending_command: Config.Command = undefined;
     try pending_command.parseCLI(pending_alloc, "direct:pwsh.exe -NoLogo");
     pending.command = pending_command;
+    pending.@"auto-update-feed-url" = try pending_alloc.dupeSentinel(u8, "https://updates.example.org/latest", 0);
     pending.@"default-profile" = try pending_alloc.dupeSentinel(u8, "user:py312", 0);
 
     const dirty = @as([owned_setting_field_count]bool, @splat(true));
@@ -28102,12 +28286,13 @@ test "win32_settings: advanced diff includes arena-backed-only edits" {
     var buf: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buf);
     const owned = writeOwnedSettingDiffs(&writer, &original, &pending, dirty, conflict);
-    try std.testing.expectEqual(@as(usize, 4), owned.lines);
+    try std.testing.expectEqual(@as(usize, 5), owned.lines);
     try std.testing.expect(!owned.truncated);
     const text = writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, text, "Font family: Cascadia Mono -> JetBrains Mono, Symbols Nerd Font") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Terminal theme: Old Theme -> light:Day,dark:Night (conflict)") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Default command: cmd.exe -> direct:pwsh.exe -NoLogo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Update feed URL: (default) -> https://updates.example.org/latest") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Default profile: (automatic) -> user:py312") != null);
 }
 

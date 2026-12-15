@@ -20,8 +20,10 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const log = std.log.scoped(.update_github_releases);
 
-pub const latest_stable_api_url = "https://api.github.com/repos/amanthanvi/noctty/releases/latest";
-pub const releases_url = "https://github.com/amanthanvi/noctty/releases";
+pub const Feed = @import("feed.zig");
+pub const latest_stable_api_url = Feed.github;
+const isValidFeedUrl = Feed.isValidFeedUrl;
+const validateHttpsUrl = Feed.validateHttpsUrl;
 pub const windows_checksums_asset_name_legacy = "SHA256SUMS.txt";
 // Microsoft PE/COFF Machine values, mirrored by
 // scripts/windows-architecture.ps1.
@@ -72,6 +74,7 @@ pub const State = struct {
     last_seen_version: ?[]u8 = null,
     release_feed_url: ?[]u8 = null,
     release_url: ?[]u8 = null,
+    downloads: DownloadAvailability = .{},
     dismissed_version: ?[]u8 = null,
     staged_version: ?[]u8 = null,
     staged_kind: ?portable_apply.StagedKind = null,
@@ -91,6 +94,21 @@ pub const State = struct {
 
     pub fn stagedFeedUrl(self: *const State) []const u8 {
         return self.staged_feed_url orelse latest_stable_api_url;
+    }
+
+    fn releaseFeedMatches(self: *const State, url: []const u8) bool {
+        // As with stagedFeedUrl, releases remembered before feed selection
+        // existed can only belong to the built-in feed.
+        return std.mem.eql(u8, self.release_feed_url orelse latest_stable_api_url, url);
+    }
+
+    fn installerApplyPending(self: *const State) bool {
+        return self.staged_kind == .installer and self.apply_requested_at != 0;
+    }
+
+    fn requireIdleStage(self: *const State) !void {
+        if (self.portable_apply_phase != null) return error.PortableUpdateTransactionActive;
+        if (self.installerApplyPending()) return error.InstallerApplyPending;
     }
 
     /// Drop every staged-install field. Returns true when something was
@@ -144,10 +162,29 @@ pub const State = struct {
     }
 };
 
+/// Only remember which packages were offered for this architecture. Asset
+/// links can contain temporary signatures and are fetched anew on Download.
+const DownloadAvailability = struct {
+    installer: bool = false,
+    portable: bool = false,
+};
+
 pub const Release = struct {
     version_text: []u8,
     release_url: []u8,
     windows_install: ?WindowsInstallCandidate = null,
+    cached_downloads: DownloadAvailability = .{},
+
+    pub fn offersDownload(self: Release, kind: portable_apply.StagedKind) bool {
+        const assets = self.windows_install orelse return switch (kind) {
+            .installer => self.cached_downloads.installer,
+            .portable => self.cached_downloads.portable,
+        };
+        return switch (kind) {
+            .installer => assets.installer_url != null,
+            .portable => assets.portable_url != null and assets.portable_manifest_url != null,
+        };
+    }
 
     pub fn deinit(self: *Release, alloc: Allocator) void {
         if (self.windows_install) |*candidate| candidate.deinit(alloc);
@@ -159,7 +196,7 @@ pub const Release = struct {
 
 pub const WindowsInstallCandidate = struct {
     installer_name: []u8,
-    installer_url: []u8,
+    installer_url: ?[]u8,
     portable_name: ?[]u8 = null,
     portable_url: ?[]u8 = null,
     portable_manifest_name: ?[]u8 = null,
@@ -168,7 +205,7 @@ pub const WindowsInstallCandidate = struct {
 
     pub fn deinit(self: *WindowsInstallCandidate, alloc: Allocator) void {
         alloc.free(self.installer_name);
-        alloc.free(self.installer_url);
+        if (self.installer_url) |value| alloc.free(value);
         if (self.portable_name) |value| alloc.free(value);
         if (self.portable_url) |value| alloc.free(value);
         if (self.portable_manifest_name) |value| alloc.free(value);
@@ -234,74 +271,28 @@ pub const CheckOptions = struct {
     force: bool = false,
     respect_dismissal: bool = true,
     now: i64 = 0,
+    cancelled: ?*const std.atomic.Value(bool) = null,
 };
 
-/// Which of the three precedence levels supplied the effective feed URL.
-pub const FeedSource = enum { configured, environment, default };
-
-pub const ResolvedFeed = struct {
-    url: []u8,
-    source: FeedSource,
-    /// Set when a feed URL was supplied but rejected because it is not a
-    /// valid HTTPS URL. `url` is then the compiled-in default and this names
-    /// the level whose value was ignored.
-    ignored_non_https: ?FeedSource = null,
-
-    pub fn deinit(self: *ResolvedFeed, alloc: Allocator) void {
-        alloc.free(self.url);
-        self.* = undefined;
-    }
-};
-
-/// Resolve the effective release feed URL. Precedence is the explicit
-/// `auto-update-feed-url`, then a non-empty `NOCTTY_UPDATE_FEED_URL`, then
-/// the compiled-in default; a blank value at either level falls through to
-/// the next, and a non-HTTPS value falls back to the default.
-pub fn resolveReleaseFeed(alloc: Allocator, configured: ?[]const u8) !ResolvedFeed {
-    const configured_value = if (configured) |value|
-        std.mem.trim(u8, value, &std.ascii.whitespace)
-    else
-        "";
-    const env_value = if (configured_value.len == 0)
-        try internal_os.getEnvVarOwnedTrimmedNotEmpty(
-            alloc,
-            "NOCTTY_UPDATE_FEED_URL",
-        )
-    else
-        null;
-    defer if (env_value) |value| alloc.free(value);
-
-    const source: FeedSource = if (configured_value.len > 0)
-        .configured
-    else if (env_value != null)
-        .environment
-    else
-        .default;
-    const candidate = switch (source) {
-        .configured => configured_value,
-        .environment => env_value.?,
-        .default => "",
-    };
-    if (source == .default) return .{
-        .url = try alloc.dupe(u8, latest_stable_api_url),
-        .source = .default,
-    };
-
-    _ = validateHttpsUrl(candidate) catch {
-        log.warn("ignoring non-HTTPS update feed URL; using the default release feed", .{});
-        return .{
-            .url = try alloc.dupe(u8, latest_stable_api_url),
-            .source = .default,
-            .ignored_non_https = source,
-        };
-    };
-
-    return .{ .url = try alloc.dupe(u8, candidate), .source = source };
-}
-
+/// A nonempty override is an explicit network boundary. An invalid mirror
+/// must never fall through to a different host, even for a manual check.
 pub fn resolveReleaseFeedUrl(alloc: Allocator, configured: ?[]const u8) ![]u8 {
-    const resolved = try resolveReleaseFeed(alloc, configured);
-    return resolved.url;
+    const explicit = std.mem.trim(u8, configured orelse "", &std.ascii.whitespace);
+    if (explicit.len != 0) {
+        if (!isValidFeedUrl(explicit)) return error.InvalidConfiguredUpdateFeed;
+        return alloc.dupe(u8, explicit);
+    }
+    const raw = internal_os.getEnvVarOwned(alloc, "NOCTTY_UPDATE_FEED_URL") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => return alloc.dupe(u8, latest_stable_api_url),
+        else => return err,
+    };
+    defer alloc.free(raw);
+    const env = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    if (env.len != 0) {
+        if (!isValidFeedUrl(env)) return error.InvalidEnvironmentUpdateFeed;
+        return alloc.dupe(u8, env);
+    }
+    return alloc.dupe(u8, latest_stable_api_url);
 }
 
 pub fn defaultStatePath(alloc: Allocator) ![]u8 {
@@ -347,14 +338,16 @@ const StagingWorkLock = struct {
     updates_root: std.Io.File,
     work: std.Io.File,
 
-    fn close(self: *@This()) void {
+    pub fn close(self: *@This()) void {
         self.work.close(updateIo());
         self.updates_root.close(updateIo());
         self.state_root.close(updateIo());
     }
 };
 
-fn openStagingWorkLock(alloc: Allocator, state_path: []const u8) !StagingWorkLock {
+/// Staging can span a network transfer or the elevation prompt in another
+/// process. Neither a worker nor the UI should wait for that process.
+pub fn tryLockStaging(alloc: Allocator, state_path: []const u8) !StagingWorkLock {
     const state_dir = std.fs.path.dirname(state_path) orelse return error.InvalidStatePath;
     var state_root = try openLockedStageDirectory(state_dir);
     errdefer state_root.close(updateIo());
@@ -371,11 +364,15 @@ fn openStagingWorkLock(alloc: Allocator, state_path: []const u8) !StagingWorkLoc
     }
     const lock_path = try std.fs.path.join(alloc, &.{ updates_dir, "staging-work.lock" });
     defer alloc.free(lock_path);
-    const work = try std.Io.Dir.createFileAbsolute(updateIo(), lock_path, .{
+    const work = std.Io.Dir.createFileAbsolute(updateIo(), lock_path, .{
+        .lock_nonblocking = true,
         .read = true,
         .truncate = false,
         .lock = .exclusive,
-    });
+    }) catch |err| switch (err) {
+        error.WouldBlock => return error.UpdateStagingBusy,
+        else => return err,
+    };
     return .{ .state_root = state_root, .updates_root = updates_root, .work = work };
 }
 
@@ -413,6 +410,10 @@ fn pruneObsoleteStageDirectories(
     }
 }
 
+// Two copies of the feed URL, a release page, and the escaped Windows
+// paths must fit together. Never publish a file our own reader will refuse.
+const max_state_bytes = 512 * 1024;
+
 pub fn loadState(alloc: Allocator, path: []const u8) !State {
     // 0.15's `openFileAbsolute` refused a directory (`error.IsDir`); 0.17's
     // opens one unless told not to.
@@ -422,7 +423,7 @@ pub fn loadState(alloc: Allocator, path: []const u8) !State {
     };
     defer file.close(updateIo());
 
-    const contents = try update_util.readToEndAlloc(file, alloc, 16 * 1024);
+    const contents = try update_util.readToEndAlloc(file, alloc, max_state_bytes);
     defer alloc.free(contents);
     if (contents.len == 0) return .{};
 
@@ -460,6 +461,15 @@ pub fn loadState(alloc: Allocator, path: []const u8) !State {
         switch (value) {
             .string => |text| state.release_url = try alloc.dupe(u8, text),
             else => {},
+        }
+    }
+    if (root.get("download_arch")) |arch| {
+        if (arch == .string and std.mem.eql(u8, arch.string, windowsInstallerArch())) {
+            inline for (.{ "installer", "portable" }) |kind| {
+                if (root.get(kind ++ "_available")) |value| {
+                    @field(state.downloads, kind) = value == .bool and value.bool;
+                }
+            }
         }
     }
     if (root.get("dismissed_version")) |value| {
@@ -568,6 +578,9 @@ pub fn saveState(path: []const u8, state: *const State) !void {
         try writeOptionalJsonString(writer, state.release_feed_url);
         try writer.writeAll(",\"release_url\":");
         try writeOptionalJsonString(writer, state.release_url);
+        try writer.print(",\"download_arch\":\"{s}\",\"installer_available\":{},\"portable_available\":{}", .{
+            windowsInstallerArch(), state.downloads.installer, state.downloads.portable,
+        });
         try writer.writeAll(",\"dismissed_version\":");
         try writeOptionalJsonString(writer, state.dismissed_version);
         try writer.writeAll(",\"staged_version\":");
@@ -596,6 +609,7 @@ pub fn saveState(path: []const u8, state: *const State) !void {
         try writeOptionalJsonString(writer, state.portable_confirmation_token);
         try writer.writeAll("}");
         try writer.flush();
+        if (try file.length(updateIo()) > max_state_bytes) return error.FileTooBig;
         try file.sync(updateIo());
     }
     // Dir.rename selects Windows' POSIX rename semantics at our 1809 floor
@@ -604,13 +618,20 @@ pub fn saveState(path: []const u8, state: *const State) !void {
     try std.Io.Dir.cwd().rename(temp_path, std.Io.Dir.cwd(), path, updateIo());
 }
 
-pub fn recordDismissal(alloc: Allocator, path: []const u8, version_text: []const u8) !void {
+pub fn recordDismissal(
+    alloc: Allocator,
+    path: []const u8,
+    version_text: []const u8,
+    release_feed_url: []const u8,
+) !void {
     const state_lock = try openStateLock(path);
     defer state_lock.close(updateIo());
     var state = try loadState(alloc, path);
     defer state.deinit(alloc);
-    if (state.dismissed_version) |value| alloc.free(value);
-    state.dismissed_version = try alloc.dupe(u8, version_text);
+    // Another instance can replace the offer while this banner is open.
+    if (!optionalStringEqual(state.release_feed_url, release_feed_url) or
+        !optionalStringEqual(state.last_seen_version, version_text)) return;
+    replaceOptionalOwned(alloc, &state.dismissed_version, try alloc.dupe(u8, version_text));
     try saveState(path, &state);
 }
 
@@ -631,21 +652,34 @@ pub fn checkLatestStableRelease(
     state_path: []const u8,
     options: CheckOptions,
 ) !CheckOutcome {
+    return checkLatestStableReleaseWithFetch(alloc, state_path, options, fetchLatestStableRelease);
+}
+
+fn checkLatestStableReleaseWithFetch(
+    alloc: Allocator,
+    state_path: []const u8,
+    options: CheckOptions,
+    comptime fetch: anytype,
+) !CheckOutcome {
+    const feed: Feed = .{ .url = options.release_feed_url, .cancelled = options.cancelled };
+    try feed.checkCancelled();
+    if (!isValidFeedUrl(feed.url)) return error.InvalidUpdateUrl;
     var state = try loadState(alloc, state_path);
     defer state.deinit(alloc);
     const now = if (options.now > 0) options.now else std.Io.Timestamp.now(updateIo(), .real).toSeconds();
 
-    // Staged installers, the dismissal, and the cached release all describe
-    // one feed. Once the effective feed URL changes, none of them say
-    // anything about the new feed, and leaving the staged installer around
-    // would keep an Install action from the old feed live. Drop them before
-    // anything else looks at them.
-    const feed_state_invalidated = try invalidateForeignFeedState(
-        alloc,
-        state_path,
-        &state,
-        options.release_feed_url,
-    );
+    // Invalidate the old offer before checking the cache. Recovery can
+    // outlive an offer, so reuse and apply check the staged feed separately.
+    const feed_state_invalidated = invalidated: {
+        if (state.releaseFeedMatches(feed.url)) break :invalidated false;
+        const lock = try openStateLock(state_path);
+        defer lock.close(updateIo());
+        const current = try loadState(alloc, state_path);
+        state.deinit(alloc);
+        state = current;
+        try feed.checkCancelled();
+        break :invalidated try invalidateForeignFeedState(alloc, state_path, &state, feed.url);
+    };
 
     if (!options.force and !shouldCheckNetwork(&state, options.release_feed_url, now)) {
         if (try cachedAvailableRelease(alloc, &state, options.current_version, options.respect_dismissal)) |release| {
@@ -654,7 +688,7 @@ pub fn checkLatestStableRelease(
         return .{ .result = .throttled, .feed_state_invalidated = feed_state_invalidated };
     }
 
-    var release = try fetchLatestStableRelease(alloc, options.release_feed_url);
+    var release = try fetch(alloc, feed);
     errdefer release.deinit(alloc);
 
     {
@@ -662,10 +696,17 @@ pub fn checkLatestStableRelease(
         defer state_lock.close(updateIo());
         var fresh = try loadState(alloc, state_path);
         errdefer fresh.deinit(alloc);
+        try feed.checkCancelled();
+        if (!optionalStringEqual(state.release_feed_url, fresh.release_feed_url) and
+            !optionalStringEqual(fresh.release_feed_url, feed.url)) return error.UpdateStateChangedDuringCheck;
         fresh.last_checked_at = now;
         replaceOptionalOwned(alloc, &fresh.last_seen_version, try alloc.dupe(u8, release.version_text));
         replaceOptionalOwned(alloc, &fresh.release_feed_url, try alloc.dupe(u8, options.release_feed_url));
         replaceOptionalOwned(alloc, &fresh.release_url, try alloc.dupe(u8, release.release_url));
+        fresh.downloads = .{
+            .installer = release.offersDownload(.installer),
+            .portable = release.offersDownload(.portable),
+        };
         try saveState(state_path, &fresh);
         state.deinit(alloc);
         state = fresh;
@@ -690,31 +731,35 @@ pub fn checkLatestStableRelease(
 }
 
 /// Drop state that belongs to a feed other than `release_feed_url` and
-/// persist the result. Returns true when a staged install was discarded.
+/// persist the result. Returns true when an offer or install was discarded.
 fn invalidateForeignFeedState(
     alloc: Allocator,
     state_path: []const u8,
     state: *State,
     release_feed_url: []const u8,
 ) !bool {
-    const cached_feed_url = state.release_feed_url orelse return false;
-    if (std.mem.eql(u8, cached_feed_url, release_feed_url)) return false;
+    if (state.releaseFeedMatches(release_feed_url)) return false;
 
-    var dirty = false;
-    if (state.staged_version != null or
-        state.staged_installer_path != null or
-        state.staged_sha256 != null)
-    {
-        // Best-effort: the download can be re-staged from the new feed, and
-        // a leftover file under the stage directory is never trusted without
-        // the metadata that clearStagedInstall removes.
-        if (state.staged_installer_path) |path| {
-            if (std.fs.path.isAbsolute(path)) {
-                std.Io.Dir.deleteFileAbsolute(updateIo(), path) catch {};
-            }
+    if (state.portable_apply_phase != null) return error.PortableUpdateTransactionActive;
+    // The work lock protects Setup until its launch is recorded. After
+    // that only startup recovery may consume the record. Never wait
+    // while holding the state lock. If the staging path is unusable,
+    // leave the stage untouched and refresh only the release metadata.
+    const foreign_stage = !std.mem.eql(u8, state.stagedFeedUrl(), release_feed_url);
+    var staging_lock = if (foreign_stage and state.staged_kind != null and !state.installerApplyPending())
+        tryLockStaging(alloc, state_path) catch |err| switch (err) {
+            error.UpdateStagingBusy, error.OutOfMemory, error.Canceled => return err,
+            else => null,
         }
-    }
-    if (state.clearStagedInstall(alloc)) dirty = true;
+    else
+        null;
+    defer if (staging_lock) |*lock| lock.close();
+
+    // A state file is not authority to delete a path. Staging prunes old
+    // versions under the locked updates directory on the next download.
+    var dirty = state.downloads.installer or state.downloads.portable;
+    state.downloads = .{};
+    if (foreign_stage and (state.staged_kind == null or staging_lock != null) and state.clearStagedInstall(alloc)) dirty = true;
     if (state.dismissed_version) |value| {
         alloc.free(value);
         state.dismissed_version = null;
@@ -737,14 +782,14 @@ fn invalidateForeignFeedState(
 pub fn stageWindowsInstall(
     alloc: Allocator,
     state_path: []const u8,
-    release_feed_url: []const u8,
+    feed: Feed,
     release: *const Release,
     kind: portable_apply.StagedKind,
 ) !StagedWindowsInstall {
     return stageWindowsInstallReusing(
         alloc,
         state_path,
-        release_feed_url,
+        feed,
         release,
         kind,
         verifyStagedWindowsInstall,
@@ -766,7 +811,7 @@ pub fn stageWindowsInstall(
 fn stageWindowsInstallReusing(
     alloc: Allocator,
     state_path: []const u8,
-    release_feed_url: []const u8,
+    feed: Feed,
     release: *const Release,
     kind: portable_apply.StagedKind,
     comptime verify: anytype,
@@ -774,10 +819,23 @@ fn stageWindowsInstallReusing(
 ) !StagedWindowsInstall {
     if (!std.fs.path.isAbsolute(state_path)) return error.InvalidStatePath;
 
-    if (try reuseStagedWindowsInstall(alloc, state_path, release_feed_url, release.version_text, kind, verify)) |staged| {
+    try feed.checkCancelled();
+    if (try reuseStagedWindowsInstall(alloc, state_path, feed.url, release.version_text, kind, verify)) |staged| {
         return staged;
     }
-    return stageWindowsInstallWithDownloader(alloc, state_path, release_feed_url, release, kind, download);
+    return stageWindowsInstallWithDownloader(alloc, state_path, feed, release, kind, download);
+}
+
+/// Only consult disk in check mode. A cache miss never authorizes a download.
+pub fn verifiedExistingInstall(
+    alloc: Allocator,
+    state_path: []const u8,
+    feed: Feed,
+    version_text: []const u8,
+    kind: portable_apply.StagedKind,
+) !?StagedWindowsInstall {
+    try feed.checkCancelled();
+    return reuseStagedWindowsInstall(alloc, state_path, feed.url, version_text, kind, verifyStagedWindowsInstall);
 }
 
 /// The staged install for `version_text`, if one is recorded for this feed
@@ -801,11 +859,11 @@ fn reuseStagedWindowsInstall(
 
     // Staging holds this lock for its whole run, so what is read below cannot
     // be replaced by another process half way through.
-    var staging_lock = try openStagingWorkLock(alloc, state_path);
+    var staging_lock = try tryLockStaging(alloc, state_path);
     defer staging_lock.close();
     var baseline = try loadState(alloc, state_path);
     defer baseline.deinit(alloc);
-    if (baseline.portable_apply_phase != null) return error.PortableUpdateTransactionActive;
+    try baseline.requireIdleStage();
     if (!stagedInstallMatches(&baseline, release_feed_url, version_text, kind)) return null;
 
     return verify(alloc, state_path, release_feed_url, kind) catch |err| {
@@ -829,16 +887,20 @@ fn stagedInstallMatches(
 fn stageWindowsInstallWithDownloader(
     alloc: Allocator,
     state_path: []const u8,
-    release_feed_url: []const u8,
+    feed: Feed,
     release: *const Release,
     kind: portable_apply.StagedKind,
     comptime download: anytype,
 ) !StagedWindowsInstall {
+    try feed.checkCancelled();
     const candidate = release.windows_install orelse return error.WindowsInstallNotEligible;
     if (!std.fs.path.isAbsolute(state_path)) return error.InvalidStatePath;
 
     const asset_name, const asset_url = switch (kind) {
-        .installer => .{ candidate.installer_name, candidate.installer_url },
+        .installer => .{
+            candidate.installer_name,
+            candidate.installer_url orelse return error.WindowsInstallNotEligible,
+        },
         .portable => .{
             candidate.portable_name orelse return error.PortableInstallNotEligible,
             candidate.portable_url orelse return error.PortableInstallNotEligible,
@@ -850,11 +912,11 @@ fn stageWindowsInstallWithDownloader(
         return error.PortablePayloadManifestUnavailable;
     }
 
-    var staging_lock = try openStagingWorkLock(alloc, state_path);
+    var staging_lock = try tryLockStaging(alloc, state_path);
     defer staging_lock.close();
     var baseline = try loadState(alloc, state_path);
     defer baseline.deinit(alloc);
-    if (baseline.portable_apply_phase != null) return error.PortableUpdateTransactionActive;
+    try baseline.requireIdleStage();
     try pruneObsoleteStageDirectories(alloc, state_path, baseline.staged_version);
 
     const state_dir = std.fs.path.dirname(state_path) orelse return error.InvalidStatePath;
@@ -867,7 +929,7 @@ fn stageWindowsInstallWithDownloader(
         true;
     errdefer if (cleanup_stage_on_error) {
         portable_apply.cleanupUpdatePath(stage_dir) catch |err| {
-            log.warn("failed update stage cleanup failed path={s} err={}", .{ stage_dir, err });
+            log.warn("failed to clean up update stage err={}", .{err});
         };
     };
     var locked_stage_dir = try openLockedStageDirectory(stage_dir);
@@ -886,17 +948,23 @@ fn stageWindowsInstallWithDownloader(
     } else null;
     defer if (manifest_path) |value| alloc.free(value);
 
-    try download(alloc, candidate.checksums_url, checksums_path);
-    if (manifest_path) |path| {
-        try download(alloc, candidate.portable_manifest_url.?, path);
-        try verifyPortablePayloadManifest(path);
-    }
-    try download(alloc, asset_url, artifact_path);
-
-    const checksums = try std.Io.Dir.cwd().readFileAlloc(updateIo(), checksums_path, alloc, .limited(1024 * 1024 + 1));
+    try download(alloc, feed, candidate.checksums_url, checksums_path);
+    // Refuse a missing, duplicate or malformed digest before transferring
+    // the much larger installer or portable payload.
+    const checksums = blk: {
+        const file = try std.Io.Dir.openFileAbsolute(updateIo(), checksums_path, .{ .allow_directory = false });
+        defer file.close(updateIo());
+        break :blk try update_util.readToEndAlloc(file, alloc, max_checksum_bytes);
+    };
     defer alloc.free(checksums);
     const expected_digest = try parseExpectedSha256(checksums, asset_name);
+    if (manifest_path) |path| {
+        try download(alloc, feed, candidate.portable_manifest_url.?, path);
+        try verifyPortablePayloadManifest(path);
+    }
+    try download(alloc, feed, asset_url, artifact_path);
 
+    try feed.checkCancelled();
     const actual_digest = try sha256File(artifact_path);
     if (!std.mem.eql(u8, &expected_digest, &actual_digest)) return error.InstallerChecksumMismatch;
 
@@ -907,22 +975,19 @@ fn stageWindowsInstallWithDownloader(
             } else {
                 return error.AuthenticodeRequiresWindows;
             }
+            try verifyStagedBinaryVersion(alloc, artifact_path, release.version_text);
             break :installer null;
         },
-        .portable => try extractAndVerifyPortableZip(alloc, artifact_path, stage_dir, manifest_path.?),
+        .portable => try extractAndVerifyPortableZip(
+            alloc,
+            artifact_path,
+            stage_dir,
+            manifest_path.?,
+            release.version_text,
+            verifyPortablePayload,
+        ),
     };
     errdefer if (payload_path) |value| alloc.free(value);
-
-    // Downgrade guard: a feed can claim any tag while serving an older but
-    // legitimately signed build, so the binary's own version must be at least
-    // the version the feed claimed. For the portable channel the version-bearing
-    // binary is the extracted noctty.exe.
-    const version_check_path = switch (kind) {
-        .installer => try alloc.dupe(u8, artifact_path),
-        .portable => try std.fs.path.join(alloc, &.{ payload_path.?, "noctty.exe" }),
-    };
-    defer alloc.free(version_check_path);
-    try verifyStagedBinaryVersion(alloc, version_check_path, release.version_text);
 
     const sha256_hex = try alloc.dupe(u8, &std.fmt.bytesToHex(actual_digest, .lower));
     errdefer alloc.free(sha256_hex);
@@ -933,7 +998,10 @@ fn stageWindowsInstallWithDownloader(
         var fresh = try loadState(alloc, state_path);
         defer fresh.deinit(alloc);
         if (fresh.portable_apply_phase != null) return error.PortableUpdateTransactionActive;
-        if (!stagedTransactionEqual(&baseline, &fresh)) {
+        try feed.checkCancelled();
+        if (!stagedTransactionEqual(&baseline, &fresh) or
+            (fresh.release_feed_url != null and !optionalStringEqual(fresh.release_feed_url, feed.url)))
+        {
             return error.UpdateStateChangedDuringStaging;
         }
 
@@ -950,7 +1018,7 @@ fn stageWindowsInstallWithDownloader(
             },
         }
         replaceOptionalOwned(alloc, &fresh.staged_sha256, try alloc.dupe(u8, sha256_hex));
-        replaceOptionalOwned(alloc, &fresh.staged_feed_url, try alloc.dupe(u8, release_feed_url));
+        replaceOptionalOwned(alloc, &fresh.staged_feed_url, try alloc.dupe(u8, feed.url));
         fresh.staged_at = std.Io.Timestamp.now(updateIo(), .real).toSeconds();
         fresh.apply_requested_at = 0;
         fresh.portable_apply_phase = null;
@@ -1010,8 +1078,11 @@ pub fn verifyStagedWindowsInstall(
     }
 
     const version_text = state.staged_version orelse return error.NoStagedWindowsInstall;
+    _ = stableVersion(version_text) catch return error.InvalidStagedVersion;
     const kind = state.staged_kind orelse return error.StagedKindMismatch;
     if (kind != expected_kind) return error.StagedKindMismatch;
+    // A second instance can still have an Install notice for this version.
+    if (kind == .installer) try state.requireIdleStage();
     var portable_layout: ?PortableStageLayout = null;
     defer if (portable_layout) |*layout| layout.deinit(alloc);
     if (kind == .portable) {
@@ -1023,6 +1094,14 @@ pub fn verifyStagedWindowsInstall(
     };
     const sha256_hex = state.staged_sha256 orelse return error.NoStagedWindowsInstall;
     if (!std.fs.path.isAbsolute(artifact_path)) return error.InvalidStagedInstallerPath;
+    if (kind == .installer) {
+        const name = try windowsInstallerNameAlloc(alloc, version_text);
+        defer alloc.free(name);
+        const root = std.fs.path.dirname(state_path) orelse return error.InvalidStatePath;
+        const expected = try std.fs.path.join(alloc, &.{ root, "updates", version_text, name });
+        defer alloc.free(expected);
+        if (!windowsPathEqual(artifact_path, expected)) return error.InvalidStagedInstallerPath;
+    }
 
     const stage_dir = switch (kind) {
         .installer => std.fs.path.dirname(artifact_path) orelse return error.InvalidStagedInstallerPath,
@@ -1051,6 +1130,7 @@ pub fn verifyStagedWindowsInstall(
             } else {
                 return error.AuthenticodeRequiresWindows;
             }
+            try verifyStagedBinaryVersion(alloc, artifact_path, version_text);
             break :installer null;
         },
         .portable => try extractAndVerifyPortableZip(
@@ -1058,14 +1138,20 @@ pub fn verifyStagedWindowsInstall(
             artifact_path,
             stage_dir,
             portable_layout.?.manifest_path,
+            version_text,
+            verifyPortablePayload,
         ),
     };
     errdefer if (payload_path) |value| alloc.free(value);
 
+    const version = try alloc.dupe(u8, version_text);
+    errdefer alloc.free(version);
+    const artifact = try alloc.dupe(u8, artifact_path);
+    errdefer alloc.free(artifact);
     return .{
         .kind = kind,
-        .version_text = try alloc.dupe(u8, version_text),
-        .artifact_path = try alloc.dupe(u8, artifact_path),
+        .version_text = version,
+        .artifact_path = artifact,
         .payload_path = payload_path,
         .sha256_hex = try alloc.dupe(u8, sha256_hex),
         .locked_stage_dir = locked_stage_dir,
@@ -1617,7 +1703,7 @@ fn validatePortableInstallAndStateRoots(
     }
 }
 
-pub fn recordPortableApplyPending(alloc: Allocator, state_path: []const u8, now: i64) !void {
+pub fn recordPortableApplyPending(alloc: Allocator, state_path: []const u8, feed_url: []const u8, verified: *const StagedWindowsInstall) !void {
     const state_lock = try openStateLock(state_path);
     defer state_lock.close(updateIo());
     var state = try loadState(alloc, state_path);
@@ -1631,6 +1717,9 @@ pub fn recordPortableApplyPending(alloc: Allocator, state_path: []const u8, now:
         return error.NoStagedPortableInstall;
     }
     if (state.portable_apply_phase != null) return error.InvalidPortableApplyTransition;
+    if (!stagedInstallMatches(&state, feed_url, verified.version_text, .portable) or
+        !optionalStringEqual(state.staged_sha256, verified.sha256_hex))
+        return error.UpdateStateChangedDuringStaging;
 
     var layout = try portableStageLayout(alloc, state_path, &state);
     defer layout.deinit(alloc);
@@ -1647,7 +1736,7 @@ pub fn recordPortableApplyPending(alloc: Allocator, state_path: []const u8, now:
     replaceOptionalOwned(alloc, &state.portable_confirmation_token, token);
     token_owned = false;
     state.portable_apply_phase = .pending;
-    state.apply_requested_at = if (now > 0) now else std.Io.Timestamp.now(updateIo(), .real).toSeconds();
+    state.apply_requested_at = std.Io.Timestamp.now(updateIo(), .real).toSeconds();
     try saveState(state_path, &state);
 }
 
@@ -2401,6 +2490,7 @@ fn resolveRedirectTarget(
 /// no limit, so an oversized or hostile response would otherwise grow the
 /// caller's buffer (metadata) or the staged file (download) without bound.
 /// Every body read below is bounded by one of these.
+const max_checksum_bytes = 1024 * 1024;
 const max_metadata_response_bytes: u64 = 4 * 1024 * 1024;
 const max_download_response_bytes: u64 = 512 * 1024 * 1024;
 const max_redirect_body_bytes: u64 = 1024 * 1024;
@@ -2412,20 +2502,21 @@ fn clearOptionalOwned(alloc: Allocator, slot: *?[]u8) void {
 
 fn fetchHttps(
     alloc: Allocator,
+    feed: Feed,
     context: []const u8,
     initial_url: []const u8,
     extra_headers: []const std.http.Header,
     response_writer: *std.Io.Writer,
     max_response_bytes: u64,
 ) !void {
-    _ = try validateHttpsUrl(initial_url);
     var current_url = try alloc.dupe(u8, initial_url);
     defer alloc.free(current_url);
 
     var redirect_count: u8 = 0;
     while (true) {
-        const uri = try validateHttpsUrl(current_url);
-        var response = try http_windows.Response.open(alloc, uri, extra_headers);
+        try feed.checkCancelled();
+        const uri = try feed.target(current_url);
+        var response = try http_windows.Response.open(alloc, uri, extra_headers, feed.cancelled);
         defer response.deinit();
 
         if (response.status.class() == .redirect) {
@@ -2447,7 +2538,7 @@ fn fetchHttps(
     }
 }
 
-fn downloadUrlToFile(alloc: Allocator, url: []const u8, dest_path: []const u8) !void {
+fn downloadUrlToFile(alloc: Allocator, feed: Feed, url: []const u8, dest_path: []const u8) !void {
     if (!std.fs.path.isAbsolute(dest_path)) return error.InvalidDownloadPath;
     const dir_path = std.fs.path.dirname(dest_path) orelse return error.InvalidDownloadPath;
     const leaf = std.fs.path.basename(dest_path);
@@ -2489,13 +2580,14 @@ fn downloadUrlToFile(alloc: Allocator, url: []const u8, dest_path: []const u8) !
     var file_writer = file.writer(updateIo(), &file_buf);
     try fetchHttps(
         alloc,
+        feed,
         "download",
         url,
         &.{
             .{ .name = "accept", .value = "application/octet-stream" },
         },
         &file_writer.interface,
-        max_download_response_bytes,
+        if (std.mem.endsWith(u8, leaf, ".txt")) max_checksum_bytes else if (std.mem.endsWith(u8, leaf, ".ps1")) max_portable_manifest_bytes else max_download_response_bytes,
     );
     try file_writer.interface.flush();
     file.close(updateIo());
@@ -2676,6 +2768,8 @@ fn extractAndVerifyPortableZip(
     zip_path: []const u8,
     stage_dir: []const u8,
     manifest_path: []const u8,
+    version_text: []const u8,
+    comptime verify_payload: anytype,
 ) ![]u8 {
     if (builtin.os.tag != .windows) return error.AuthenticodeRequiresWindows;
     try validatePortableZipEntries(alloc, zip_path);
@@ -2685,7 +2779,6 @@ fn extractAndVerifyPortableZip(
     const extracted_root = try std.fs.path.join(alloc, &.{ stage_dir, "payload" });
     defer alloc.free(extracted_root);
     try portable_apply.cleanupUpdatePath(partial_root);
-    try portable_apply.cleanupUpdatePath(extracted_root);
     errdefer portable_apply.cleanupUpdatePath(partial_root) catch {};
     try makeDirPath(partial_root);
 
@@ -2706,9 +2799,17 @@ fn extractAndVerifyPortableZip(
 
     const partial_payload = try std.fs.path.join(alloc, &.{ partial_root, "noctty" });
     defer alloc.free(partial_payload);
-    try verifyPortablePayload(alloc, partial_payload, manifest_path);
+    try verify_payload(alloc, partial_payload, manifest_path);
+    const exe = try std.fs.path.join(alloc, &.{ partial_payload, "noctty.exe" });
+    defer alloc.free(exe);
+    try verifyStagedBinaryVersion(alloc, exe, version_text);
+
+    // Keep the previous payload until the replacement passes every check.
+    const payload_path = try std.fs.path.join(alloc, &.{ extracted_root, "noctty" });
+    errdefer alloc.free(payload_path);
+    try portable_apply.cleanupUpdatePath(extracted_root);
     try std.Io.Dir.renameAbsolute(partial_root, extracted_root, updateIo());
-    return std.fs.path.join(alloc, &.{ extracted_root, "noctty" });
+    return payload_path;
 }
 
 fn validatePortableZipEntries(alloc: Allocator, zip_path: []const u8) !void {
@@ -3272,32 +3373,14 @@ const WindowsFileVersion = struct {
     build: u16,
 };
 
-fn installerVersionAtLeastClaim(
-    installer: WindowsFileVersion,
-    claimed: std.SemanticVersion,
-) bool {
-    const installer_parts = [_]u64{
-        installer.major,
-        installer.minor,
-        installer.patch,
-        installer.build,
-    };
-    const claimed_parts = [_]u64{
-        claimed.major,
-        claimed.minor,
-        claimed.patch,
-        0,
-    };
-    for (installer_parts, claimed_parts) |actual, expected| {
-        if (actual != expected) return actual > expected;
-    }
-    return true;
+fn installerVersionMatches(installer: WindowsFileVersion, claimed: std.SemanticVersion) bool {
+    return installer.major == claimed.major and installer.minor == claimed.minor and installer.patch == claimed.patch;
 }
 
 fn verifyStagedBinaryVersion(alloc: Allocator, path: []const u8, version_text: []const u8) !void {
     const actual = try readWindowsFileVersion(alloc, path);
-    if (!installerVersionAtLeastClaim(actual, try parseVersionText(version_text))) {
-        return error.InstallerVersionOlderThanRelease;
+    if (!installerVersionMatches(actual, try parseVersionText(version_text))) {
+        return error.InstallerVersionMismatch;
     }
 }
 
@@ -3317,7 +3400,7 @@ test "portable staging downgrade guard reads the built exe version" {
     try verifyStagedBinaryVersion(alloc, path, claim);
     const newer = try std.fmt.allocPrint(alloc, "{d}.{d}.{d}", .{ expected.major, expected.minor, expected.patch + 1 });
     defer alloc.free(newer);
-    try std.testing.expectError(error.InstallerVersionOlderThanRelease, verifyStagedBinaryVersion(alloc, path, newer));
+    try std.testing.expectError(error.InstallerVersionMismatch, verifyStagedBinaryVersion(alloc, path, newer));
 }
 
 fn readWindowsFileVersion(alloc: Allocator, path: []const u8) !WindowsFileVersion {
@@ -3838,7 +3921,7 @@ fn shouldCheckNetwork(state: *const State, release_feed_url: []const u8, now: i6
     if (state.release_url == null) return true;
     if (!std.mem.eql(u8, cached_feed_url, release_feed_url)) return true;
     if (state.last_checked_at <= 0) return true;
-    if (now <= state.last_checked_at) return true;
+    if (now < state.last_checked_at) return true;
     return now - state.last_checked_at >= throttle_seconds;
 }
 
@@ -3850,8 +3933,12 @@ fn cachedAvailableRelease(
 ) !?Release {
     const last_seen = state.last_seen_version orelse return null;
     const cached_release_url = state.release_url orelse return null;
-    _ = validateHttpsUrl(cached_release_url) catch return null;
-    const latest_version = parseVersionText(last_seen) catch return null;
+    const feed: Feed = .{ .url = state.release_feed_url orelse return null };
+    feed.checkPage(cached_release_url) catch return null;
+    const latest_version = stableVersion(last_seen) catch return null;
+    if (feed.githubTagVersion()) |tag| {
+        if (!std.mem.eql(u8, tag, last_seen)) return null;
+    }
     if (current_version.order(latest_version) != .lt) return null;
     if (respect_dismissal) {
         if (state.dismissed_version) |dismissed| {
@@ -3863,33 +3950,48 @@ fn cachedAvailableRelease(
     errdefer alloc.free(version_text);
     const release_url = try alloc.dupe(u8, cached_release_url);
 
-    // Cached state does not persist asset-scoped installer metadata.
     return .{
         .version_text = version_text,
         .release_url = release_url,
+        .cached_downloads = state.downloads,
     };
 }
 
-fn fetchLatestStableRelease(alloc: Allocator, release_feed_url: []const u8) !Release {
+fn fetchLatestStableRelease(alloc: Allocator, feed: Feed) !Release {
     var response_buf: std.Io.Writer.Allocating = .init(alloc);
     defer response_buf.deinit();
 
     try fetchHttps(
         alloc,
+        feed,
         "release metadata",
-        release_feed_url,
-        &.{
+        feed.url,
+        if (feed.isProjectGitHub()) &.{
             .{ .name = "accept", .value = "application/vnd.github+json" },
             .{ .name = "x-github-api-version", .value = "2022-11-28" },
-        },
+        } else &.{.{ .name = "accept", .value = "application/json" }},
         &response_buf.writer,
         max_metadata_response_bytes,
     );
 
-    const body = try response_buf.toOwnedSlice();
-    defer alloc.free(body);
+    return parseFeedResponse(alloc, feed, response_buf.written());
+}
 
-    return parseLatestStableReleaseResponse(alloc, body);
+fn parseFeedResponse(alloc: Allocator, feed: Feed, body: []const u8) !Release {
+    var release = try parseLatestStableReleaseResponse(alloc, body);
+    errdefer release.deinit(alloc);
+    _ = try stableVersion(release.version_text);
+    if (feed.githubTagVersion()) |tag| {
+        if (!std.mem.eql(u8, tag, release.version_text)) return error.InvalidReleaseResponse;
+    }
+    try feed.checkPage(release.release_url);
+    if (release.windows_install) |assets| {
+        if (assets.installer_url) |url| _ = try feed.target(url);
+        _ = try feed.target(assets.checksums_url);
+        if (assets.portable_url) |url| _ = try feed.target(url);
+        if (assets.portable_manifest_url) |url| _ = try feed.target(url);
+    }
+    return release;
 }
 
 fn parseLatestStableReleaseResponse(alloc: Allocator, body: []const u8) !Release {
@@ -3901,6 +4003,11 @@ fn parseLatestStableReleaseResponse(alloc: Allocator, body: []const u8) !Release
         else => return error.InvalidReleaseResponse,
     };
 
+    for ([_][]const u8{ "draft", "prerelease" }) |key| {
+        if (root.get(key)) |flag| {
+            if (flag != .bool or flag.bool) return error.InvalidReleaseResponse;
+        }
+    }
     const tag_name = switch (root.get("tag_name") orelse return error.InvalidReleaseResponse) {
         .string => |value| value,
         else => return error.InvalidReleaseResponse,
@@ -3935,11 +4042,7 @@ fn parseWindowsInstallCandidate(
         else => return null,
     };
 
-    const expected_installer_name = try std.fmt.allocPrint(
-        alloc,
-        "noctty-{s}-windows-{s}-setup.exe",
-        .{ version_text, windowsInstallerArch() },
-    );
+    const expected_installer_name = try windowsInstallerNameAlloc(alloc, version_text);
     errdefer alloc.free(expected_installer_name);
     const expected_portable_name = try std.fmt.allocPrint(
         alloc,
@@ -4001,15 +4104,16 @@ fn parseWindowsInstallCandidate(
         }
     }
 
-    if (installer_url == null or checksums_url == null) {
+    // An internal mirror may serve only portable installations.
+    if (checksums_url == null or (installer_url == null and portable_url == null)) {
         alloc.free(expected_installer_name);
         alloc.free(expected_portable_name);
         alloc.free(expected_portable_manifest_name);
         return null;
     }
 
-    const owned_installer_url = try alloc.dupe(u8, installer_url.?);
-    errdefer alloc.free(owned_installer_url);
+    const owned_installer_url = if (installer_url) |url| try alloc.dupe(u8, url) else null;
+    errdefer if (owned_installer_url) |value| alloc.free(value);
     const owned_checksums_url = try alloc.dupe(u8, checksums_url.?);
     errdefer alloc.free(owned_checksums_url);
     const owned_portable_url = if (portable_url) |url|
@@ -4046,6 +4150,10 @@ fn parseWindowsInstallCandidate(
     };
 }
 
+fn windowsInstallerNameAlloc(alloc: Allocator, version: []const u8) ![]u8 {
+    return std.fmt.allocPrint(alloc, "noctty-{s}-windows-{s}-setup.exe", .{ version, windowsInstallerArch() });
+}
+
 fn windowsInstallerArch() []const u8 {
     return windows_asset_metadata.arch;
 }
@@ -4070,16 +4178,14 @@ fn canonicalVersionText(alloc: Allocator, raw_tag: []const u8) ![]u8 {
     return alloc.dupe(u8, without_v);
 }
 
-fn parseVersionText(version_text: []const u8) !std.SemanticVersion {
-    return std.SemanticVersion.parse(version_text);
+fn stableVersion(text: []const u8) !std.SemanticVersion {
+    const version = try parseVersionText(text);
+    if (version.pre != null or version.build != null) return error.InvalidVersion;
+    return version;
 }
 
-fn validateHttpsUrl(url: []const u8) !std.Uri {
-    const uri = std.Uri.parse(url) catch return error.InvalidUpdateUrl;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) return error.InvalidUpdateUrl;
-    const host = uri.host orelse return error.InvalidUpdateUrl;
-    if (host.isEmpty()) return error.InvalidUpdateUrl;
-    return uri;
+fn parseVersionText(version_text: []const u8) !std.SemanticVersion {
+    return std.SemanticVersion.parse(version_text);
 }
 
 test "canonical version strips v prefix" {
@@ -4087,6 +4193,111 @@ test "canonical version strips v prefix" {
     const version_text = try canonicalVersionText(alloc, "v1.2.3");
     defer alloc.free(version_text);
     try std.testing.expectEqualStrings("1.2.3", version_text);
+}
+
+test "the official release tag used for acceptance only serves that version" {
+    const alloc = std.testing.allocator;
+    const feed: Feed = .{ .url = "https://api.github.com/repos/amanthanvi/noctty/releases/tags/v1.3.137" };
+    var release = try parseFeedResponse(alloc, feed,
+        \\{"tag_name":"v1.3.137","html_url":"https://github.com/amanthanvi/noctty/releases/tag/v1.3.137"}
+    );
+    defer release.deinit(alloc);
+    try std.testing.expectError(error.InvalidReleaseResponse, parseFeedResponse(alloc, feed,
+        \\{"tag_name":"v1.3.138","html_url":"https://github.com/amanthanvi/noctty/releases/tag/v1.3.138"}
+    ));
+}
+
+test "a stable mirror binds the release, matching asset, checksum and redirects to one origin" {
+    const alloc = std.testing.allocator;
+    const feed: Feed = .{ .url = "https://mirror.example:9443/latest.json" };
+    const origin = "https://mirror.example:9443";
+    const body = try std.fmt.allocPrint(alloc,
+        \\{{"tag_name":"v3.0.0","html_url":"{s}/notes","assets":[
+        \\{{"name":"noctty-3.0.0-windows-{s}-setup.exe","browser_download_url":"{s}/setup"}},
+        \\{{"name":"{s}","browser_download_url":"{s}/checksums"}}]}}
+    , .{ origin, windowsInstallerArch(), origin, windowsChecksumsAssetName(), origin });
+    defer alloc.free(body);
+    var good = try parseFeedResponse(alloc, feed, body);
+    defer good.deinit(alloc);
+    try std.testing.expect(good.offersDownload(.installer));
+    try std.testing.expect(!good.offersDownload(.portable));
+    for ([_][]const u8{ "/notes", "/setup", "/checksums" }) |path| {
+        const from = try std.mem.concat(alloc, u8, &.{ origin, path });
+        defer alloc.free(from);
+        const changed = try std.mem.replaceOwned(u8, alloc, body, from, "https://github.com/external");
+        defer alloc.free(changed);
+        try std.testing.expectError(error.UpdateOriginMismatch, parseFeedResponse(alloc, feed, changed));
+    }
+    const redirect = try resolveRedirectTarget(alloc, feed.url, "//public.example/asset");
+    defer alloc.free(redirect);
+    try std.testing.expectError(error.UpdateOriginMismatch, feed.target(redirect));
+    const relative = try resolveRedirectTarget(alloc, feed.url, "/current");
+    defer alloc.free(relative);
+    _ = try feed.target(relative);
+}
+
+test "a portable mirror needs a signed manifest and checksum but no setup executable" {
+    const alloc = std.testing.allocator;
+    const feed: Feed = .{ .url = "https://mirror.example/latest" };
+    const body = try std.fmt.allocPrint(alloc,
+        \\{{"tag_name":"v3.0.0","html_url":"https://mirror.example/notes","assets":[
+        \\{{"name":"noctty-3.0.0-windows-{s}-portable.zip","browser_download_url":"https://mirror.example/zip"}},
+        \\{{"name":"noctty-3.0.0-windows-{s}-portable.manifest.ps1","browser_download_url":"https://mirror.example/manifest"}},
+        \\{{"name":"{s}","browser_download_url":"https://mirror.example/checksums"}}]}}
+    , .{ windowsInstallerArch(), windowsInstallerArch(), windowsChecksumsAssetName() });
+    defer alloc.free(body);
+    var release = try parseFeedResponse(alloc, feed, body);
+    defer release.deinit(alloc);
+    try std.testing.expect(!release.offersDownload(.installer));
+    try std.testing.expect(release.offersDownload(.portable));
+    const foreign = try std.mem.replaceOwned(u8, alloc, body, "mirror.example/manifest", "public.invalid/manifest");
+    defer alloc.free(foreign);
+    try std.testing.expectError(error.UpdateOriginMismatch, parseFeedResponse(alloc, feed, foreign));
+}
+
+test "stable mirror refuses draft and prerelease metadata and foreign cached links" {
+    const alloc = std.testing.allocator;
+    const feed: Feed = .{ .url = "https://mirror.example/latest" };
+    for ([_][]const u8{ "\"draft\":true", "\"prerelease\":true", "\"draft\":\"false\"" }) |field| {
+        const body = try std.fmt.allocPrint(alloc,
+            \\{{"tag_name":"v3.0.0","html_url":"https://mirror.example/notes",{s}}}
+        , .{field});
+        defer alloc.free(body);
+        try std.testing.expectError(error.InvalidReleaseResponse, parseFeedResponse(alloc, feed, body));
+    }
+    try std.testing.expectError(error.InvalidVersion, parseFeedResponse(alloc, feed,
+        \\{"tag_name":"v3.0.0-rc.1","html_url":"https://mirror.example/notes"}
+    ));
+    var state: State = .{
+        .release_feed_url = try alloc.dupe(u8, feed.url),
+        .last_seen_version = try alloc.dupe(u8, "3.0.0"),
+        .release_url = try alloc.dupe(u8, "https://github.com/notes"),
+    };
+    defer state.deinit(alloc);
+    try std.testing.expect(try cachedAvailableRelease(alloc, &state, try std.SemanticVersion.parse("2.0.0"), false) == null);
+}
+
+test "cancelled checks and foreign download targets stop before opening a connection" {
+    const alloc = std.testing.allocator;
+    const cancelled: std.atomic.Value(bool) = .init(true);
+    const feed: Feed = .{ .url = "https://mirror.invalid/latest" };
+    try std.testing.expectError(error.UpdateCancelled, checkLatestStableRelease(alloc, "unused", .{
+        .current_version = try std.SemanticVersion.parse("1.0.0"),
+        .release_feed_url = feed.url,
+        .cancelled = &cancelled,
+    }));
+    var writer: std.Io.Writer.Allocating = .init(alloc);
+    defer writer.deinit();
+    try std.testing.expectError(error.UpdateOriginMismatch, fetchHttps(
+        alloc,
+        feed,
+        "download",
+        "https://public.invalid/asset",
+        &.{},
+        &writer.writer,
+        1024,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), writer.written().len);
 }
 
 test "update release feed resolution" {
@@ -4119,9 +4330,6 @@ test "update release feed resolution" {
         .{ .env = "https://env.example/latest", .configured = " \t\r\n ", .expected = "https://env.example/latest" },
         .{ .env = " \t\r\n ", .configured = " \t\r\n ", .expected = latest_stable_api_url },
         .{ .env = "http://env.example/latest", .configured = "https://config.example/latest", .expected = "https://config.example/latest" },
-        .{ .env = "https://env.example/latest", .configured = "file:///tmp/latest", .expected = latest_stable_api_url },
-        .{ .env = "http://env.example/latest", .configured = null, .expected = latest_stable_api_url },
-        .{ .env = null, .configured = "file:///tmp/latest", .expected = latest_stable_api_url },
     };
 
     for (cases) |case| {
@@ -4136,57 +4344,34 @@ test "update release feed resolution" {
         try std.testing.expectEqualStrings(case.expected, resolved);
     }
 
-    // The ignored-feed signal names the level whose value was dropped, not
-    // just the configuration level: an environment feed is also a feed.
-    const signal_cases = [_]struct {
-        env: ?[:0]const u8,
-        configured: ?[]const u8,
-        source: FeedSource,
-        ignored: ?FeedSource,
-    }{
-        .{ .env = null, .configured = null, .source = .default, .ignored = null },
-        .{ .env = null, .configured = "https://config.example/latest", .source = .configured, .ignored = null },
-        .{ .env = "https://env.example/latest", .configured = null, .source = .environment, .ignored = null },
-        .{ .env = null, .configured = "http://config.example/latest", .source = .default, .ignored = .configured },
-        .{ .env = "http://env.example/latest", .configured = null, .source = .default, .ignored = .environment },
-        .{ .env = "not a url", .configured = null, .source = .default, .ignored = .environment },
-    };
-
-    for (signal_cases) |case| {
-        if (case.env) |value| {
-            _ = internal_os.setenv(env_name, value);
-        } else {
-            _ = internal_os.unsetenv(env_name);
-        }
-
-        var resolved = try resolveReleaseFeed(alloc, case.configured);
-        defer resolved.deinit(alloc);
-        try std.testing.expectEqual(case.source, resolved.source);
-        try std.testing.expectEqual(case.ignored, resolved.ignored_non_https);
-    }
+    _ = internal_os.setenv(env_name, "https://env.example/latest");
+    try std.testing.expectError(error.InvalidConfiguredUpdateFeed, resolveReleaseFeedUrl(alloc, "file:///tmp/latest"));
+    _ = internal_os.setenv(env_name, "http://env.example/latest");
+    try std.testing.expectError(error.InvalidEnvironmentUpdateFeed, resolveReleaseFeedUrl(alloc, null));
+    try std.testing.expectError(error.InvalidConfiguredUpdateFeed, resolveReleaseFeedUrl(alloc, "not a url"));
 }
 
 test "update installer version must meet the claimed release version" {
     const claimed = try std.SemanticVersion.parse("1.3.100");
-    try std.testing.expect(installerVersionAtLeastClaim(.{
+    try std.testing.expect(installerVersionMatches(.{
         .major = 1,
         .minor = 3,
         .patch = 100,
         .build = 0,
     }, claimed));
-    try std.testing.expect(installerVersionAtLeastClaim(.{
+    try std.testing.expect(installerVersionMatches(.{
         .major = 1,
         .minor = 3,
         .patch = 100,
         .build = 7,
     }, claimed));
-    try std.testing.expect(installerVersionAtLeastClaim(.{
+    try std.testing.expect(!installerVersionMatches(.{
         .major = 1,
         .minor = 4,
         .patch = 0,
         .build = 0,
     }, claimed));
-    try std.testing.expect(!installerVersionAtLeastClaim(.{
+    try std.testing.expect(!installerVersionMatches(.{
         .major = 1,
         .minor = 3,
         .patch = 99,
@@ -4194,10 +4379,70 @@ test "update installer version must meet the claimed release version" {
     }, claimed));
 }
 
+test "cached update offers only the downloads present for this architecture and keeps asset links transient" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
+    defer alloc.free(path);
+
+    const Fake = struct {
+        var body: []const u8 = undefined;
+        var fetch_count: usize = 0;
+
+        fn fetch(a: Allocator, feed: Feed) !Release {
+            fetch_count += 1;
+            return parseFeedResponse(a, feed, body);
+        }
+    };
+    Fake.fetch_count = 0;
+    var options: CheckOptions = .{
+        .release_feed_url = "https://mirror.example/latest",
+        .current_version = try std.SemanticVersion.parse("1.0.0"),
+    };
+    const cases = [_]struct { installer: bool, zip: bool, manifest: bool }{
+        .{ .installer = true, .zip = false, .manifest = false },
+        .{ .installer = false, .zip = true, .manifest = true },
+        .{ .installer = true, .zip = true, .manifest = true },
+        .{ .installer = false, .zip = true, .manifest = false },
+    };
+    for (cases, 0..) |case, i| {
+        options.now += throttle_seconds;
+        Fake.body = try std.fmt.allocPrint(alloc,
+            \\{{"tag_name":"v2.0.0","html_url":"https://mirror.example/notes","assets":[
+            \\{{"name":"noctty-2.0.0-windows-{s}-setup.exe","browser_download_url":"https://mirror.example/setup?sig=transient"}},
+            \\{{"name":"noctty-2.0.0-windows-{s}-portable.zip","browser_download_url":"https://mirror.example/zip?sig=transient"}},
+            \\{{"name":"noctty-2.0.0-windows-{s}-portable.manifest.ps1","browser_download_url":"https://mirror.example/manifest?sig=transient"}},
+            \\{{"name":"{s}","browser_download_url":"https://mirror.example/hash?sig=transient"}}]}}
+        , .{
+            if (case.installer) windowsInstallerArch() else "other",
+            if (case.zip) windowsInstallerArch() else "other",
+            if (case.manifest) windowsInstallerArch() else "other",
+            windowsChecksumsAssetName(),
+        });
+        defer alloc.free(Fake.body);
+        for ([_]bool{ false, true }) |cached| {
+            var outcome = try checkLatestStableReleaseWithFetch(alloc, path, options, Fake.fetch);
+            defer outcome.deinit(alloc);
+            try std.testing.expectEqual(i + 1, Fake.fetch_count);
+            const release = outcome.result.update_available;
+            try std.testing.expectEqual(cached, release.windows_install == null);
+            try std.testing.expectEqual(case.installer, release.offersDownload(.installer));
+            try std.testing.expectEqual(case.zip and case.manifest, release.offersDownload(.portable));
+        }
+        const json = try tmp.dir.readFileAlloc(std.testing.io, "update-state.json", alloc, .limited(max_state_bytes));
+        defer alloc.free(json);
+        try std.testing.expect(std.mem.indexOf(u8, json, "transient") == null);
+    }
+}
+
 test "cached update respects dismissal" {
     const alloc = std.testing.allocator;
     var state: State = .{
         .last_seen_version = try alloc.dupe(u8, "1.2.3"),
+        .release_feed_url = try alloc.dupe(u8, "https://updates.example/latest"),
         .release_url = try alloc.dupe(u8, "https://updates.example/releases/1.2.3"),
         .dismissed_version = try alloc.dupe(u8, "1.2.3"),
     };
@@ -4207,18 +4452,61 @@ test "cached update respects dismissal" {
     try std.testing.expect((try cachedAvailableRelease(alloc, &state, current, true)) == null);
 }
 
-test "cached update returns persisted release URL" {
+test "cached update without download availability offers only the persisted release page" {
     const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
+    defer alloc.free(path);
+    const current = try std.SemanticVersion.parse("1.2.2");
+    // A legacy cache, a different architecture, and invalid availability flags.
+    const prefix =
+        \\{"last_seen_version":"1.2.3","release_feed_url":"https://updates.example/latest","release_url":"https://updates.example/notes"
+    ;
+    for ([_][]const u8{
+        prefix ++ "}",
+        prefix ++ ",\"download_arch\":\"other\",\"installer_available\":true,\"portable_available\":true}",
+        prefix ++ ",\"download_arch\":\"" ++ windows_asset_metadata.arch ++ "\",\"installer_available\":\"true\",\"portable_available\":1}",
+    }) |data| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "update-state.json", .data = data });
+        var state = try loadState(alloc, path);
+        defer state.deinit(alloc);
+        var release = (try cachedAvailableRelease(alloc, &state, current, true)).?;
+        defer release.deinit(alloc);
+        try std.testing.expectEqualStrings("https://updates.example/notes", release.release_url);
+        try std.testing.expect(!release.offersDownload(.installer));
+        try std.testing.expect(!release.offersDownload(.portable));
+    }
+}
+
+test "dismissal only changes the displayed version on its own feed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
+    defer alloc.free(path);
+    const feed = "https://updates.example/feed-b";
     var state: State = .{
-        .last_seen_version = try alloc.dupe(u8, "1.2.3"),
-        .release_url = try alloc.dupe(u8, "https://updates.example/releases/1.2.3"),
+        .release_feed_url = try alloc.dupe(u8, feed),
+        .last_seen_version = try alloc.dupe(u8, "2.0.0"),
     };
     defer state.deinit(alloc);
+    try saveState(path, &state);
 
-    const current = try std.SemanticVersion.parse("1.2.2");
-    var release = (try cachedAvailableRelease(alloc, &state, current, true)).?;
-    defer release.deinit(alloc);
-    try std.testing.expectEqualStrings(state.release_url.?, release.release_url);
+    try recordDismissal(alloc, path, "2.0.0", "https://updates.example/feed-a");
+    var current = try loadState(alloc, path);
+    defer current.deinit(alloc);
+    try std.testing.expect(current.dismissed_version == null);
+
+    try recordDismissal(alloc, path, "2.0.0", feed);
+    try recordDismissal(alloc, path, "1.9.0", feed);
+    var dismissed = try loadState(alloc, path);
+    defer dismissed.deinit(alloc);
+    try std.testing.expectEqualStrings("2.0.0", dismissed.dismissed_version.?);
 }
 
 test "changed release feed bypasses throttle" {
@@ -4233,6 +4521,11 @@ test "changed release feed bypasses throttle" {
 
     try std.testing.expect(!shouldCheckNetwork(&state, "https://updates.example/feed-a", now));
     try std.testing.expect(shouldCheckNetwork(&state, "https://updates.example/feed-b", now));
+    const feed = state.release_feed_url.?;
+    try std.testing.expect(shouldCheckNetwork(&state, feed, state.last_checked_at - 1));
+    try std.testing.expect(!shouldCheckNetwork(&state, feed, state.last_checked_at));
+    try std.testing.expect(!shouldCheckNetwork(&state, feed, state.last_checked_at + throttle_seconds - 1));
+    try std.testing.expect(shouldCheckNetwork(&state, feed, state.last_checked_at + throttle_seconds));
 
     const legacy_state: State = .{ .last_checked_at = now - 1 };
     try std.testing.expect(shouldCheckNetwork(&legacy_state, "https://updates.example/feed-a", now));
@@ -4334,6 +4627,45 @@ test "staged install without a recorded feed is attributed to the default feed" 
     try std.testing.expectEqualStrings("https://updates.example/feed-b", bound.stagedFeedUrl());
 }
 
+test "legacy dismissal and staged metadata belong only to the default feed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
+    defer alloc.free(path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "update-state.json",
+        .data =
+        \\{"last_seen_version":"2.0.0","dismissed_version":"2.0.0","staged_version":"2.0.0","staged_kind":"installer"}
+        ,
+    });
+    var legacy = try loadState(alloc, path);
+    defer legacy.deinit(alloc);
+    try std.testing.expect(!try invalidateForeignFeedState(alloc, path, &legacy, latest_stable_api_url));
+    try std.testing.expect(legacy.dismissed_version != null and legacy.staged_version != null);
+
+    const Fake = struct {
+        fn fetch(a: Allocator, feed: Feed) !Release {
+            return parseFeedResponse(a, feed,
+                \\{"tag_name":"v2.0.0","html_url":"https://mirror.example/notes"}
+            );
+        }
+    };
+    var outcome = try checkLatestStableReleaseWithFetch(alloc, path, .{
+        .current_version = try std.SemanticVersion.parse("1.0.0"),
+        .release_feed_url = "https://mirror.example/latest",
+    }, Fake.fetch);
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome.feed_state_invalidated);
+    try std.testing.expect(outcome.result == .update_available);
+    var saved = try loadState(alloc, path);
+    defer saved.deinit(alloc);
+    try std.testing.expect(saved.staged_version == null and saved.staged_kind == null);
+    try std.testing.expect(saved.dismissed_version == null);
+}
+
 test "changing the feed discards the previous feed's staged install and notice state" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4352,6 +4684,7 @@ test "changing the feed discards the previous feed's staged install and notice s
         .last_seen_version = try alloc.dupe(u8, "1.3.101"),
         .release_feed_url = try alloc.dupe(u8, "https://updates.example/feed-a"),
         .release_url = try alloc.dupe(u8, "https://updates.example/releases/1.3.101"),
+        .downloads = .{ .installer = true, .portable = true },
         .dismissed_version = try alloc.dupe(u8, "1.3.101"),
         .staged_version = try alloc.dupe(u8, "1.3.101"),
         .staged_installer_path = try alloc.dupe(u8, installer_path),
@@ -4388,16 +4721,15 @@ test "changing the feed discards the previous feed's staged install and notice s
     try std.testing.expect(state.dismissed_version == null);
     try std.testing.expect(state.last_seen_version == null);
     try std.testing.expect(state.release_url == null);
-    try std.testing.expectError(
-        error.FileNotFound,
-        tmp.dir.access(std.testing.io, "staged-installer.exe", .{}),
-    );
+    // Even an absolute path in old state does not authorize deletion.
+    try tmp.dir.access(std.testing.io, "staged-installer.exe", .{});
 
     // It was persisted, not just cleared in memory.
     var loaded = try loadState(alloc, state_path);
     defer loaded.deinit(alloc);
     try std.testing.expect(loaded.staged_version == null);
     try std.testing.expect(loaded.dismissed_version == null);
+    try std.testing.expect(!loaded.downloads.installer and !loaded.downloads.portable);
 
     // Idempotent: a second pass has nothing left to discard.
     try std.testing.expect(!try invalidateForeignFeedState(
@@ -5181,6 +5513,63 @@ test "portable update ZIP extraction checks each entry's CRC-32 and sizes" {
     }
 }
 
+test "portable ZIP extraction preserves the prior payload until the replacement verifies" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "payload/noctty");
+    const prior_exe = "payload/noctty/noctty.exe";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = prior_exe, .data = "prior payload" });
+    const zip_path = try std.fs.path.join(alloc, &.{ root, "case.zip" });
+    defer alloc.free(zip_path);
+
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        @import("windows_version_fixture").exe_path,
+        alloc,
+        .limited(max_portable_entry_bytes),
+    );
+    defer alloc.free(fixture);
+    const actual = @import("build_options").app_version;
+    const claim = try std.fmt.allocPrint(alloc, "{d}.{d}.{d}", .{ actual.major, actual.minor, actual.patch });
+    defer alloc.free(claim);
+    const newer = try std.fmt.allocPrint(alloc, "{d}.{d}.{d}", .{ actual.major, actual.minor, actual.patch + 1 });
+    defer alloc.free(newer);
+
+    const Fake = struct {
+        fn verify(_: Allocator, _: []const u8, manifest: []const u8) !void {
+            if (!std.mem.eql(u8, manifest, "accepted")) return error.InvalidAuthenticodeSignature;
+        }
+    };
+    var entry: TestZipEntry = .{
+        .name = "noctty/noctty.exe",
+        .data = fixture,
+        .contents = fixture,
+        .crc32 = std.hash.Crc32.hash(fixture) ^ 1,
+    };
+    for ([_]struct { manifest: []const u8, version: []const u8, err: anyerror }{
+        .{ .manifest = "accepted", .version = claim, .err = error.PortableArchiveChecksumMismatch },
+        .{ .manifest = "rejected", .version = claim, .err = error.InvalidAuthenticodeSignature },
+        .{ .manifest = "accepted", .version = newer, .err = error.InstallerVersionMismatch },
+    }) |case| {
+        try writeTestPortableZip(alloc, tmp.dir, "case.zip", &.{entry});
+        entry.crc32 = null;
+        try std.testing.expectError(case.err, extractAndVerifyPortableZip(alloc, zip_path, root, case.manifest, case.version, Fake.verify));
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("prior payload", try tmp.dir.readFile(std.testing.io, prior_exe, &buf));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "payload.partial", .{}));
+    }
+
+    const payload = try extractAndVerifyPortableZip(alloc, zip_path, root, "accepted", claim, Fake.verify);
+    defer alloc.free(payload);
+    const installed = try tmp.dir.readFileAlloc(std.testing.io, prior_exe, alloc, .limited(max_portable_entry_bytes));
+    defer alloc.free(installed);
+    try std.testing.expectEqualSlices(u8, fixture, installed);
+}
+
 test "portable update ZIP extraction refuses a local extra field that runs past its area" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5836,13 +6225,13 @@ test "update staging pruning rejects an updates directory reparse point" {
     };
     defer release.deinit(alloc);
     const Fail = struct {
-        fn download(_: Allocator, _: []const u8, _: []const u8) !void {
+        fn download(_: Allocator, _: Feed, _: []const u8, _: []const u8) !void {
             return error.TestDownloadShouldNotRun;
         }
     };
     try std.testing.expectError(
         error.InvalidUpdateStageRoot,
-        stageWindowsInstallWithDownloader(alloc, state_path, latest_stable_api_url, &release, .installer, Fail.download),
+        stageWindowsInstallWithDownloader(alloc, state_path, .{ .url = latest_stable_api_url }, &release, .installer, Fail.download),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "outside/staging-work.lock", .{}));
     try std.testing.expectError(
@@ -5883,14 +6272,14 @@ test "update staging rejects a reparse-point state directory before creating upd
     };
     defer release.deinit(alloc);
     const Fail = struct {
-        fn download(_: Allocator, _: []const u8, _: []const u8) !void {
+        fn download(_: Allocator, _: Feed, _: []const u8, _: []const u8) !void {
             return error.TestDownloadShouldNotRun;
         }
     };
 
     try std.testing.expectError(
         error.InvalidUpdateStageRoot,
-        stageWindowsInstallWithDownloader(alloc, state_path, latest_stable_api_url, &release, .installer, Fail.download),
+        stageWindowsInstallWithDownloader(alloc, state_path, .{ .url = latest_stable_api_url }, &release, .installer, Fail.download),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "outside/updates", .{}));
 }
@@ -5928,6 +6317,13 @@ test "update state saves, locks and loads through a state folder that is a link 
     const saved = try tmp.dir.readFileAlloc(std.testing.io, "moved/update-state.json", alloc, .limited(16 * 1024));
     defer alloc.free(saved);
     try std.testing.expect(std.mem.indexOf(u8, saved, "42") != null);
+
+    state.staged_kind = .installer;
+    state.staged_version = try alloc.dupe(u8, "1.3.200");
+    try saveState(state_path, &state);
+    try std.testing.expectError(error.InvalidUpdateStageRoot, tryLockStaging(alloc, state_path));
+    try expectMirrorCheckPreservesStage(alloc, state_path);
+    try std.testing.expectError(error.InvalidUpdateStageRoot, tryLockStaging(alloc, state_path));
 }
 
 test "stage children are created only where they were named" {
@@ -5999,7 +6395,7 @@ test "download refuses a stage directory that is not the directory it named" {
     // Fails on the directory identity check, before any request is made.
     try std.testing.expectError(
         error.InvalidUpdateStageRoot,
-        downloadUrlToFile(alloc, "https://example.invalid/setup.exe", dest),
+        downloadUrlToFile(alloc, .{ .url = latest_stable_api_url }, "https://example.invalid/setup.exe", dest),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "outside/setup.exe", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "outside/setup.exe.part", .{}));
@@ -6044,14 +6440,14 @@ test "installer staging rejects a reparse-point target before download" {
     };
     defer release.deinit(alloc);
     const Fail = struct {
-        fn download(_: Allocator, _: []const u8, _: []const u8) !void {
+        fn download(_: Allocator, _: Feed, _: []const u8, _: []const u8) !void {
             return error.TestDownloadShouldNotRun;
         }
     };
 
     try std.testing.expectError(
         error.InvalidUpdateStageRoot,
-        stageWindowsInstallWithDownloader(alloc, state_path, latest_stable_api_url, &release, .installer, Fail.download),
+        stageWindowsInstallWithDownloader(alloc, state_path, .{ .url = latest_stable_api_url }, &release, .installer, Fail.download),
     );
     const outside = try tmp.dir.readFileAlloc(std.testing.io, "outside/keep.txt", alloc, .limited(32));
     defer alloc.free(outside);
@@ -6084,7 +6480,7 @@ test "failed update staging removes attempts and preserves the prior staged vers
     try saveState(state_path, &state);
 
     const Fail = struct {
-        fn download(_: Allocator, _: []const u8, _: []const u8) !void {
+        fn download(_: Allocator, _: Feed, _: []const u8, _: []const u8) !void {
             return error.TestDownloadStopped;
         }
     };
@@ -6101,7 +6497,7 @@ test "failed update staging removes attempts and preserves the prior staged vers
         defer release.deinit(alloc);
         try std.testing.expectError(
             error.TestDownloadStopped,
-            stageWindowsInstallWithDownloader(alloc, state_path, latest_stable_api_url, &release, .installer, Fail.download),
+            stageWindowsInstallWithDownloader(alloc, state_path, .{ .url = latest_stable_api_url }, &release, .installer, Fail.download),
         );
         const failed_path = try std.fs.path.join(alloc, &.{ "updates", version });
         defer alloc.free(failed_path);
@@ -6137,7 +6533,7 @@ const StageReuseFake = struct {
         };
     }
 
-    fn download(_: Allocator, _: []const u8, _: []const u8) !void {
+    fn download(_: Allocator, _: Feed, _: []const u8, _: []const u8) !void {
         downloads += 1;
         return error.TestDownloadStopped;
     }
@@ -6175,9 +6571,47 @@ const StageReuseFake = struct {
     }
 
     fn stage(alloc: Allocator, state_path: []const u8, release: *const Release, kind: portable_apply.StagedKind) !StagedWindowsInstall {
-        return stageWindowsInstallReusing(alloc, state_path, latest_stable_api_url, release, kind, verify, download);
+        return stageWindowsInstallReusing(alloc, state_path, .{ .url = latest_stable_api_url }, release, kind, verify, download);
     }
 };
+
+test "staging requires a matching checksum and accepts exactly the transport limit" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const state_path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
+    defer alloc.free(state_path);
+    var release = try StageReuseFake.withInstall(alloc, "1.3.200");
+    defer release.deinit(alloc);
+    const Fake = struct {
+        var size: usize = 0;
+        fn download(a: Allocator, _: Feed, url: []const u8, path: []const u8) !void {
+            if (std.mem.endsWith(u8, url, "/setup.exe")) return error.TestInstallerRequested;
+            try std.testing.expect(std.mem.endsWith(u8, url, "/SHA256SUMS.txt"));
+            const hash = "0000000000000000000000000000000000000000000000000000000000000000";
+            const line = if (size == 0) hash ++ " *other.exe\n" else hash ++ " *setup.exe\n";
+            const data = try a.alloc(u8, @max(line.len, size));
+            defer a.free(data);
+            @memcpy(data[0..line.len], line);
+            @memset(data[line.len..], '\n');
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = data });
+        }
+    };
+    const feed: Feed = .{ .url = "https://example.invalid/latest" };
+    for ([_]usize{ 0, max_checksum_bytes, max_checksum_bytes + 1 }) |size| {
+        Fake.size = size;
+        try std.testing.expectError(
+            switch (size) {
+                0 => error.InstallerChecksumMissing,
+                max_checksum_bytes => error.TestInstallerRequested,
+                else => error.FileTooBig,
+            },
+            stageWindowsInstallWithDownloader(alloc, state_path, feed, &release, .installer, Fake.download),
+        );
+    }
+}
 
 test "a cached release stages as the verified install already on disk, without downloading" {
     const alloc = std.testing.allocator;
@@ -6251,6 +6685,8 @@ test "a cached release with nothing to reuse is not staged and costs no download
 
     var release = try StageReuseFake.cached(alloc);
     defer release.deinit(alloc);
+    release.cached_downloads.installer = true;
+    try std.testing.expect(release.offersDownload(.installer));
     // Nothing staged, and a staged install that fails to verify: either way
     // the cached release has no assets to stage from.
     for ([_]bool{ false, true }) |staged| {
@@ -6335,7 +6771,7 @@ test "update staging refuses a new target when obsolete pruning is blocked" {
     const Guarded = struct {
         var called = false;
 
-        fn download(_: Allocator, _: []const u8, _: []const u8) !void {
+        fn download(_: Allocator, _: Feed, _: []const u8, _: []const u8) !void {
             called = true;
             return error.TestDownloadShouldNotRun;
         }
@@ -6344,7 +6780,7 @@ test "update staging refuses a new target when obsolete pruning is blocked" {
 
     try std.testing.expectError(
         error.FileBusy,
-        stageWindowsInstallWithDownloader(alloc, state_path, latest_stable_api_url, &release, .installer, Guarded.download),
+        stageWindowsInstallWithDownloader(alloc, state_path, .{ .url = latest_stable_api_url }, &release, .installer, Guarded.download),
     );
     try std.testing.expect(!Guarded.called);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "updates/1.3.200", .{}));
@@ -6548,6 +6984,141 @@ test "update redirect target resolution refuses garbage target" {
     );
 }
 
+test "update state stays readable with long mirror URLs and rejects oversized replacements" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(path);
+    const state_path = try std.fs.path.join(alloc, &.{ path, "update-state.json" });
+    defer alloc.free(state_path);
+    const long = try alloc.alloc(u8, max_state_bytes);
+    defer alloc.free(long);
+    @memset(long, 'a');
+    const prefix = "https://mirror.example/";
+    @memcpy(long[0..prefix.len], prefix);
+    var state: State = .{ .release_feed_url = long[0..8192], .staged_feed_url = long[0..8192], .release_url = long[0..8192] };
+    try saveState(state_path, &state);
+    state.release_url = long;
+    try std.testing.expectError(error.FileTooBig, saveState(state_path, &state));
+    var loaded = try loadState(alloc, state_path);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings(long[0..8192], loaded.release_url.?);
+}
+
+const test_mirror_options: CheckOptions = .{
+    .current_version = .{ .major = 1, .minor = 0, .patch = 0 },
+    .release_feed_url = "https://mirror.invalid/latest",
+};
+
+fn expectMirrorCheckPreservesStage(alloc: Allocator, path: []const u8) !void {
+    const Fake = struct {
+        fn fetch(a: Allocator, feed: Feed) !Release {
+            return parseFeedResponse(a, feed,
+                \\{"tag_name":"v2.0.0","html_url":"https://mirror.invalid/notes"}
+            );
+        }
+    };
+    var before = try loadState(alloc, path);
+    defer before.deinit(alloc);
+    var outcome = try checkLatestStableReleaseWithFetch(alloc, path, test_mirror_options, Fake.fetch);
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome.result == .update_available);
+    var after = try loadState(alloc, path);
+    defer after.deinit(alloc);
+    try std.testing.expectEqualStrings(test_mirror_options.release_feed_url, after.release_feed_url.?);
+    try std.testing.expectEqualStrings("2.0.0", after.last_seen_version.?);
+    try std.testing.expect(stagedTransactionEqual(&before, &after));
+    try std.testing.expectError(error.StagedInstallFeedMismatch, verifyStagedWindowsInstall(alloc, path, test_mirror_options.release_feed_url, .installer));
+}
+
+test "a file blocking staging does not prevent checking a new mirror" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "updates", .data = "keep" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
+    defer alloc.free(path);
+    try saveState(path, &.{
+        .staged_kind = .installer,
+        .staged_version = @constCast("1.3.200"),
+        .staged_feed_url = @constCast("https://old.invalid/latest"),
+    });
+    try std.testing.expectError(error.NotDir, tryLockStaging(alloc, path));
+    try expectMirrorCheckPreservesStage(alloc, path);
+    try std.testing.expectError(error.NotDir, tryLockStaging(alloc, path));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("keep", try tmp.dir.readFile(std.testing.io, "updates", &buf));
+}
+
+test "update staging, reuse and a feed switch respect a competing installer handoff" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
+    defer alloc.free(path);
+    const feed: Feed = .{ .url = latest_stable_api_url };
+    var release = try StageReuseFake.withInstall(alloc, "1.3.200");
+    defer release.deinit(alloc);
+    StageReuseFake.reset();
+    const installer_path = try std.fs.path.join(alloc, &.{ root, "setup.exe" });
+    defer alloc.free(installer_path);
+    try saveState(path, &.{
+        .staged_version = release.version_text,
+        .staged_kind = .installer,
+        .staged_installer_path = installer_path,
+        .staged_sha256 = @constCast("00"),
+    });
+    const other = test_mirror_options;
+    {
+        // The first process is inside ShellExecuteW. The second must
+        // return while the lock is still held, including on a cache hit.
+        var first = try tryLockStaging(alloc, path);
+        defer first.close();
+        try std.testing.expectError(error.UpdateStagingBusy, StageReuseFake.stage(alloc, path, &release, .installer));
+        try std.testing.expectError(error.UpdateStagingBusy, stageWindowsInstallWithDownloader(alloc, path, feed, &release, .installer, StageReuseFake.download));
+        try std.testing.expectError(error.UpdateStagingBusy, expectMirrorCheckPreservesStage(alloc, path));
+        try recordStagedApplyRequested(alloc, path, 1234);
+    }
+    // The work lock is now free, but the next startup still needs the
+    // record to decide whether the launched Setup succeeded.
+    try expectMirrorCheckPreservesStage(alloc, path);
+    try std.testing.expectError(error.InstallerApplyPending, StageReuseFake.stage(alloc, path, &release, .installer));
+    try std.testing.expectError(error.InstallerApplyPending, stageWindowsInstallWithDownloader(alloc, path, feed, &release, .installer, StageReuseFake.download));
+    try std.testing.expectError(error.InstallerApplyPending, verifyStagedWindowsInstall(alloc, path, feed.url, .installer));
+    try std.testing.expectEqual(@as(usize, 0), StageReuseFake.downloads);
+    try std.testing.expectEqual(@as(usize, 0), StageReuseFake.verify_calls);
+    const failure = (try takeFailedInstallerApply(alloc, path, other.current_version)).?;
+    defer alloc.free(failure);
+    try std.testing.expect(std.mem.indexOf(u8, failure, release.version_text) != null);
+    var state = try loadState(alloc, path);
+    defer state.deinit(alloc);
+    try state.requireIdleStage();
+    try std.testing.expectEqualStrings(other.release_feed_url, state.release_feed_url.?);
+    try std.testing.expectEqualStrings(feed.url, state.stagedFeedUrl());
+
+    // Switching back after failed Setup recovery keeps A's stage, even
+    // when A is unavailable and B's cached release must be dropped.
+    const Offline = struct {
+        fn fetch(_: Allocator, _: Feed) !Release {
+            return error.TestFeedUnavailable;
+        }
+    };
+    try std.testing.expectError(error.TestFeedUnavailable, checkLatestStableReleaseWithFetch(alloc, path, .{
+        .current_version = other.current_version,
+        .release_feed_url = feed.url,
+    }, Offline.fetch));
+    var returned = try loadState(alloc, path);
+    defer returned.deinit(alloc);
+    try std.testing.expect(stagedTransactionEqual(&state, &returned));
+    try std.testing.expect(returned.release_url == null and returned.last_seen_version == null);
+}
+
 test "update staging leaves state lock available during stalled download" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6567,12 +7138,16 @@ test "update staging leaves state lock available during stalled download" {
         },
     };
     defer release.deinit(alloc);
+    try saveState(state_path, &.{
+        .last_seen_version = release.version_text,
+        .release_feed_url = @constCast(latest_stable_api_url),
+    });
 
     const Stall = struct {
         var entered: std.Io.Event = .unset;
         var continue_event: std.Io.Event = .unset;
 
-        fn download(_: Allocator, _: []const u8, _: []const u8) !void {
+        fn download(_: Allocator, _: Feed, _: []const u8, _: []const u8) !void {
             entered.set(std.testing.io);
             continue_event.waitUncancelable(std.testing.io);
             return error.TestDownloadStopped;
@@ -6589,7 +7164,7 @@ test "update staging leaves state lock available during stalled download" {
             var staged = stageWindowsInstallWithDownloader(
                 std.heap.page_allocator,
                 self.state_path,
-                latest_stable_api_url,
+                .{ .url = latest_stable_api_url },
                 self.release,
                 .installer,
                 Stall.download,
@@ -6626,7 +7201,7 @@ test "update staging leaves state lock available during stalled download" {
     const state_lock_available = competing_lock != null;
     if (competing_lock) |file| {
         file.close(std.testing.io);
-        try recordDismissal(alloc, state_path, "1.3.200");
+        try recordDismissal(alloc, state_path, "1.3.200", latest_stable_api_url);
     }
 
     try std.testing.expect(state_lock_available);
@@ -6650,7 +7225,7 @@ test "windows install staging rejects relative state path before download" {
 
     try std.testing.expectError(
         error.InvalidStatePath,
-        stageWindowsInstall(alloc, "relative-update-state.json", latest_stable_api_url, &release, .installer),
+        stageWindowsInstall(alloc, "relative-update-state.json", .{ .url = latest_stable_api_url }, &release, .installer),
     );
 }
 
@@ -6677,7 +7252,7 @@ test "portable staging fails closed before download without signed manifest asse
 
     try std.testing.expectError(
         error.PortablePayloadManifestUnavailable,
-        stageWindowsInstall(alloc, state_path, latest_stable_api_url, &release, .portable),
+        stageWindowsInstall(alloc, state_path, .{ .url = latest_stable_api_url }, &release, .portable),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "updates", .{}));
 }
@@ -6706,7 +7281,7 @@ test "portable staging refuses every active apply phase" {
         try saveState(state_path, &state);
         try std.testing.expectError(
             error.PortableUpdateTransactionActive,
-            stageWindowsInstall(alloc, state_path, latest_stable_api_url, &release, .installer),
+            stageWindowsInstall(alloc, state_path, .{ .url = latest_stable_api_url }, &release, .installer),
         );
     }
 }
@@ -6870,7 +7445,7 @@ test "release parser selects windows install candidate when checksum metadata is
     try std.testing.expectEqualStrings(installer_name, windows_install.installer_name);
     const installer_url = try std.fmt.allocPrint(alloc, "https://example.invalid/{s}", .{installer_name});
     defer alloc.free(installer_url);
-    try std.testing.expectEqualStrings(installer_url, windows_install.installer_url);
+    try std.testing.expectEqualStrings(installer_url, windows_install.installer_url.?);
     const checksum_url = try std.fmt.allocPrint(alloc, "https://example.invalid/{s}", .{checksum_name});
     defer alloc.free(checksum_url);
     try std.testing.expectEqualStrings(checksum_url, windows_install.checksums_url);
@@ -6921,7 +7496,7 @@ test "release parser ignores the symbols zip among the release assets" {
 
     try std.testing.expect(release.windows_install != null);
     const windows_install = release.windows_install.?;
-    try std.testing.expectEqualStrings("https://example.invalid/setup.exe", windows_install.installer_url);
+    try std.testing.expectEqualStrings("https://example.invalid/setup.exe", windows_install.installer_url.?);
     try std.testing.expectEqualStrings("https://example.invalid/checksums.txt", windows_install.checksums_url);
     try std.testing.expect(windows_install.portable_url == null);
 }

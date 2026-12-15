@@ -1204,42 +1204,61 @@ pub fn getProcAddress(name: [*:0]const u8) callconv(.c) ?*const anyopaque {
 }
 
 pub const UpdateNotice = struct {
+    /// An old window may outlive a check in another process. Its dismissal
+    /// belongs only to the feed that supplied this notice.
+    feed_url: []u8,
     version_text: ?[]u8 = null,
     release_url: ?[]u8 = null,
     message_text: ?[]u8 = null,
-    staged: bool = false,
+    action: Action = .open_release,
 
-    pub fn init(alloc: Allocator, version_text: []const u8, release_url: []const u8, staged: bool) !UpdateNotice {
-        return .{
-            .version_text = try alloc.dupe(u8, version_text),
-            .release_url = try alloc.dupe(u8, release_url),
-            .message_text = if (staged)
-                try std.fmt.allocPrint(
-                    alloc,
-                    "Update downloaded and verified: noctty {s} is ready to install. Installing closes all windows and running sessions.",
-                    .{version_text},
-                )
-            else
-                try std.fmt.allocPrint(
-                    alloc,
-                    "Update available: noctty {s} is ready on GitHub Releases.",
-                    .{version_text},
-                ),
-            .staged = staged,
+    pub const Action = enum {
+        open_release,
+        download,
+        cancel,
+        cancelling,
+        install,
+
+        pub fn label(self: Action) []const u8 {
+            return switch (self) {
+                .open_release => "Open Release",
+                .download => "Download",
+                .cancel => "Cancel",
+                .cancelling => "Cancelling",
+                .install => "Install",
+            };
+        }
+    };
+
+    pub fn init(alloc: Allocator, version_text: []const u8, release_url: []const u8, action: Action, feed_url: []const u8) !UpdateNotice {
+        const feed = try alloc.dupe(u8, feed_url);
+        errdefer alloc.free(feed);
+        const version = try alloc.dupe(u8, version_text);
+        errdefer alloc.free(version);
+        const url = try alloc.dupe(u8, release_url);
+        errdefer alloc.free(url);
+        const message = switch (action) {
+            .install => try std.fmt.allocPrint(alloc, "noctty {s} is verified and ready to install. Installing closes all windows and running sessions.", .{version}),
+            .cancelling => try alloc.dupe(u8, "Cancelling update download..."),
+            .cancel => try std.fmt.allocPrint(alloc, "Downloading and verifying noctty {s}...", .{version}),
+            .download => try std.fmt.allocPrint(alloc, "noctty {s} is available. You choose when to install.", .{version}),
+            .open_release => try std.fmt.allocPrint(alloc, "noctty {s} is available on the release page.", .{version}),
         };
+        return .{ .feed_url = feed, .version_text = version, .release_url = url, .message_text = message, .action = action };
     }
 
     test "a staged notice says that installing closes the sessions" {
         const alloc = std.testing.allocator;
-        var staged = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", true);
+        var staged = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", .install, "https://example.invalid/latest");
         defer staged.deinit(alloc);
         try std.testing.expect(std.mem.indexOf(u8, staged.message_text.?, "Installing closes all windows and running sessions.") != null);
-        var plain = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", false);
+        var plain = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", .open_release, "https://example.invalid/latest");
         defer plain.deinit(alloc);
         try std.testing.expect(std.mem.indexOf(u8, plain.message_text.?, "closes") == null);
     }
 
     pub fn deinit(self: *UpdateNotice, alloc: Allocator) void {
+        alloc.free(self.feed_url);
         if (self.version_text) |value| alloc.free(value);
         if (self.release_url) |value| alloc.free(value);
         if (self.message_text) |value| alloc.free(value);
@@ -1249,6 +1268,7 @@ pub const UpdateNotice = struct {
 
 pub const UpdateCheckRequest = struct {
     alloc: Allocator,
+    host_id: ?u32 = null,
     delivery: *AppDelivery,
     state_path: []u8,
     current_version: std.SemanticVersion,
@@ -1256,35 +1276,40 @@ pub const UpdateCheckRequest = struct {
     release_feed_url: []u8,
     force: bool,
     manual: bool,
-    /// Set when a configured or environment feed URL was dropped because it
-    /// is not a valid HTTPS URL, naming which one was dropped.
-    ignored_feed_source: ?updatepkg.FeedSource,
+    /// A one-off Download authorizes only the version the user saw.
+    requested_version: ?[]u8 = null,
+    cancelled: ?*const std.atomic.Value(bool) = null,
     respect_dismissal: bool,
     download: bool,
-    staged_kind: updatepkg.portable_apply.StagedKind,
+    staged_kind: ?updatepkg.portable_apply.StagedKind,
 
     fn deinit(self: *UpdateCheckRequest) void {
         self.alloc.free(self.state_path);
         self.alloc.free(self.current_version_string);
         self.alloc.free(self.release_feed_url);
+        if (self.requested_version) |version| self.alloc.free(version);
         self.* = undefined;
     }
 };
 
 pub const UpdateCheckCompletion = struct {
     alloc: Allocator,
+    host_id: ?u32 = null,
+    manual: bool = false,
     release: ?updatepkg.Release = null,
+    feed_url: []u8 = &.{},
     manual_message: ?[]u8 = null,
     /// How `manual_message` reads. A check or a staging that failed is `.err`
     /// and stays in the banner until dismissed; a result ("already current",
     /// "staged") is `.info` and counts down.
     manual_kind: HostBannerKind = .info,
-    staged: bool = false,
+    action: UpdateNotice.Action = .open_release,
     /// The check discarded state that belonged to a previously configured
     /// feed, so a notice raised from that feed must not stay actionable.
     clear_stale_notice: bool = false,
 
     fn deinit(self: *UpdateCheckCompletion) void {
+        self.alloc.free(self.feed_url);
         if (self.release) |*value| value.deinit(self.alloc);
         if (self.manual_message) |value| self.alloc.free(value);
         self.* = undefined;
@@ -3081,11 +3106,14 @@ pub fn updateCheckThreadMain(request: *UpdateCheckRequest) void {
 
     defer request.delivery.release();
     const completion = alloc.create(UpdateCheckCompletion) catch {
-        request.delivery.update_running.store(false, .release);
+        finishUpdateWithoutResult(request.delivery);
         return;
     };
     completion.* = .{ .alloc = alloc };
     runUpdateCheck(request, completion);
+    // Move the exact endpoint used by this worker into the delivery.
+    completion.feed_url = request.release_feed_url;
+    request.release_feed_url = &.{};
     postUpdateCheckCompletion(request.delivery, completion);
 }
 
@@ -3095,80 +3123,35 @@ pub fn updateCheckThreadMain(request: *UpdateCheckRequest) void {
 /// like a result does.
 fn runUpdateCheck(request: *const UpdateCheckRequest, completion: *UpdateCheckCompletion) void {
     const alloc = request.alloc;
-    const outcome = updatepkg.checkLatestStableRelease(alloc, request.state_path, .{
+    completion.host_id = request.host_id;
+    completion.manual = request.manual;
+    var outcome = updatepkg.checkLatestStableRelease(alloc, request.state_path, .{
         .current_version = request.current_version,
         .release_feed_url = request.release_feed_url,
         .force = request.force,
         .respect_dismissal = request.respect_dismissal,
+        .cancelled = request.cancelled,
     }) catch |err| {
         if (request.manual) {
             completion.manual_kind = .err;
-            completion.manual_message = std.fmt.allocPrint(
-                alloc,
-                "Unable to check GitHub Releases right now ({s}).",
-                .{@errorName(err)},
-            ) catch null;
+            completion.manual_message = if (updateBusyMessage(err)) |message|
+                alloc.dupe(u8, message) catch null
+            else
+                std.fmt.allocPrint(alloc, "Unable to check the update feed ({s}).", .{@errorName(err)}) catch null;
         }
-        appendConfiguredFeedIgnoredNote(request, completion);
         return;
     };
-    defer {
-        var owned = outcome;
-        owned.deinit(alloc);
-    }
+    defer outcome.deinit(alloc);
     completion.clear_stale_notice = outcome.feed_state_invalidated;
 
     switch (outcome.result) {
         .update_available => |release| {
-            stage_download: {
-                if (request.download) {
-                    var staged = updatepkg.stageWindowsInstall(
-                        alloc,
-                        request.state_path,
-                        request.release_feed_url,
-                        &release,
-                        request.staged_kind,
-                    ) catch |err| {
-                        log.warn("failed to stage verified updater download err={}", .{err});
-                        if (request.manual) {
-                            completion.manual_kind = .err;
-                            completion.manual_message = updateStageFailureMessage(alloc, err) catch null;
-                        }
-                        break :stage_download;
-                    };
-                    staged.deinit(alloc);
-                    completion.staged = true;
-                    if (request.manual) {
-                        completion.manual_message = std.fmt.allocPrint(
-                            alloc,
-                            "noctty {s} is downloaded, verified, and staged.",
-                            .{release.version_text},
-                        ) catch null;
-                    }
-                }
-            }
-
-            const version_text = tryOrNull(alloc, release.version_text);
-            const release_url = tryOrNull(alloc, release.release_url);
-            if (version_text != null and release_url != null) {
-                completion.release = .{
-                    .version_text = version_text.?,
-                    .release_url = release_url.?,
-                };
-            } else {
-                if (version_text) |value| alloc.free(value);
-                if (release_url) |value| alloc.free(value);
-                if (request.manual) {
-                    completion.manual_kind = .err;
-                    completion.manual_message = std.fmt.allocPrint(
-                        alloc,
-                        "Unable to prepare the update notice for noctty {s}.",
-                        .{release.version_text},
-                    ) catch null;
-                }
-            }
+            completion.release = release;
+            outcome.result = .up_to_date; // ownership moved to the delivery payload
+            prepareUpdateNotice(request, completion, updatepkg.stageWindowsInstall);
         },
         .up_to_date, .throttled => {
+            if (request.force) completion.clear_stale_notice = true;
             if (request.manual) {
                 completion.manual_message = std.fmt.allocPrint(
                     alloc,
@@ -3178,8 +3161,106 @@ fn runUpdateCheck(request: *const UpdateCheckRequest, completion: *UpdateCheckCo
             }
         },
     }
+}
 
-    appendConfiguredFeedIgnoredNote(request, completion);
+fn prepareUpdateNotice(request: *const UpdateCheckRequest, completion: *UpdateCheckCompletion, comptime stage: anytype) void {
+    const release = &completion.release.?;
+    const kind = request.staged_kind orelse return;
+    if (release.offersDownload(kind)) completion.action = .download;
+    if (request.requested_version) |expected| {
+        // The user might have clicked a cached notice after the feed advanced.
+        // Show the new version and wait for a fresh click.
+        if (!std.mem.eql(u8, expected, release.version_text)) return;
+    }
+    const feed: updatepkg.Feed = .{ .url = request.release_feed_url, .cancelled = request.cancelled };
+    if (!request.download or release.windows_install == null or !release.offersDownload(kind)) {
+        // A cached result has no asset URLs. Only restore a verified
+        // Install, leaving unavailable downloads on the release page.
+        var existing = (updatepkg.verifiedExistingInstall(request.alloc, request.state_path, feed, release.version_text, kind) catch |err| {
+            if (request.manual) {
+                if (updateBusyMessage(err)) |message| {
+                    completion.manual_kind = .err;
+                    completion.manual_message = request.alloc.dupe(u8, message) catch null;
+                }
+            }
+            return;
+        }) orelse return;
+        existing.deinit(request.alloc);
+        completion.action = .install;
+        return;
+    }
+    var staged = stage(request.alloc, request.state_path, feed, release, kind) catch |err| {
+        if (err == error.UpdateCancelled) return;
+        // Leave Download available for a fresh, verified retry. A failed
+        // check should never steer the user to bypass verification.
+        log.warn("failed to stage verified updater download err={}", .{err});
+        if (request.manual) {
+            completion.manual_kind = .err;
+            completion.manual_message = updateStageFailureMessage(request.alloc, err) catch null;
+        }
+        return;
+    };
+    staged.deinit(request.alloc);
+    completion.action = .install;
+}
+
+test "one-off Download stages only the selected release and keeps Install behind verification" {
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        var calls: usize = 0;
+        fn stage(a: Allocator, _: []const u8, _: updatepkg.Feed, release: *const updatepkg.Release, kind: updatepkg.portable_apply.StagedKind) !updatepkg.StagedWindowsInstall {
+            calls += 1;
+            if (calls == 1) return error.InvalidAuthenticodeSignature;
+            return .{
+                .kind = kind,
+                .version_text = try a.dupe(u8, release.version_text),
+                .artifact_path = try a.dupe(u8, "setup.exe"),
+                .sha256_hex = try a.dupe(u8, "00"),
+            };
+        }
+    };
+    Fake.calls = 0;
+    var request: UpdateCheckRequest = .{
+        .alloc = alloc,
+        .delivery = undefined,
+        .state_path = @constCast("unused"),
+        .current_version = try std.SemanticVersion.parse("1.0.0"),
+        .current_version_string = @constCast("1.0.0"),
+        .release_feed_url = @constCast("https://mirror.invalid/latest"),
+        .force = true,
+        .manual = true,
+        .respect_dismissal = false,
+        .download = true,
+        .staged_kind = null,
+        .requested_version = @constCast("2.0.0"),
+    };
+    var completion: UpdateCheckCompletion = .{
+        .alloc = alloc,
+        .release = .{
+            .version_text = try alloc.dupe(u8, "3.0.0"),
+            .release_url = try alloc.dupe(u8, "https://mirror.invalid/notes"),
+            .windows_install = .{
+                .installer_name = try alloc.dupe(u8, "setup.exe"),
+                .installer_url = try alloc.dupe(u8, "https://mirror.invalid/setup.exe"),
+                .checksums_url = try alloc.dupe(u8, "https://mirror.invalid/checksums"),
+            },
+        },
+    };
+    defer completion.deinit();
+    prepareUpdateNotice(&request, &completion, Fake.stage);
+    try std.testing.expectEqual(UpdateNotice.Action.open_release, completion.action);
+    request.staged_kind = .installer;
+    prepareUpdateNotice(&request, &completion, Fake.stage);
+    try std.testing.expectEqual(UpdateNotice.Action.download, completion.action);
+    try std.testing.expectEqual(@as(usize, 0), Fake.calls);
+    request.requested_version = @constCast("3.0.0");
+    prepareUpdateNotice(&request, &completion, Fake.stage);
+    try std.testing.expectEqual(UpdateNotice.Action.download, completion.action);
+    try std.testing.expectEqual(HostBannerKind.err, completion.manual_kind);
+    try std.testing.expect(std.mem.indexOf(u8, completion.manual_message.?, "InvalidAuthenticodeSignature") != null);
+    prepareUpdateNotice(&request, &completion, Fake.stage);
+    try std.testing.expectEqual(@as(usize, 2), Fake.calls);
+    try std.testing.expectEqual(UpdateNotice.Action.install, completion.action);
 }
 
 test "update worker OOM clears running and releases its detached lifetime" {
@@ -3201,7 +3282,6 @@ test "update worker OOM clears running and releases its detached lifetime" {
         .release_feed_url = try std.testing.allocator.dupe(u8, "https://example.invalid"),
         .force = false,
         .manual = false,
-        .ignored_feed_source = null,
         .respect_dismissal = true,
         .download = false,
         .staged_kind = .portable,
@@ -3209,6 +3289,7 @@ test "update worker OOM clears running and releases its detached lifetime" {
     delivery.retain();
     updateCheckThreadMain(request);
     try std.testing.expect(!delivery.update_running.load(.acquire));
+    try std.testing.expect(delivery.update_completion_lost.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), delivery.refs.load(.acquire));
 }
 
@@ -3220,6 +3301,7 @@ test "update completion post failure clears running and frees its payload" {
     completion.* = .{ .alloc = std.testing.allocator, .manual_message = try std.testing.allocator.dupe(u8, "status") };
     postUpdateCheckCompletion(delivery, completion);
     try std.testing.expect(!delivery.update_running.load(.acquire));
+    try std.testing.expect(delivery.update_completion_lost.load(.acquire));
     try std.testing.expect(delivery.pop() == null);
 }
 
@@ -3243,7 +3325,6 @@ fn testRunUpdateCheck(
         .release_feed_url = @constCast(feed),
         .force = false,
         .manual = manual,
-        .ignored_feed_source = null,
         .respect_dismissal = true,
         .download = download,
         .staged_kind = .installer,
@@ -3267,7 +3348,7 @@ test "a manual update check reports a failure as an error and a result as inform
     var failed = try testRunUpdateCheck(alloc, root, true, false);
     defer failed.deinit();
     try std.testing.expectEqual(HostBannerKind.err, failed.manual_kind);
-    try std.testing.expect(std.mem.startsWith(u8, failed.manual_message.?, "Unable to check GitHub Releases right now ("));
+    try std.testing.expect(std.mem.startsWith(u8, failed.manual_message.?, "Unable to check the update feed ("));
     // An automatic check says nothing, whatever happened.
     var silent = try testRunUpdateCheck(alloc, root, false, false);
     defer silent.deinit();
@@ -3280,7 +3361,7 @@ test "a manual update check reports a failure as an error and a result as inform
     var state: updatepkg.State = .{
         .last_checked_at = std.Io.Timestamp.now(std.testing.io, .real).toSeconds() - 60,
         .release_feed_url = try alloc.dupe(u8, "https://feed.invalid/releases/latest"),
-        .release_url = try alloc.dupe(u8, "https://example.invalid/releases/tag/v99.0.0"),
+        .release_url = try alloc.dupe(u8, "https://feed.invalid/releases/tag/v99.0.0"),
     };
     defer state.deinit(alloc);
     try updatepkg.saveState(state_path, &state);
@@ -3289,21 +3370,51 @@ test "a manual update check reports a failure as an error and a result as inform
     try std.testing.expectEqual(HostBannerKind.info, current.manual_kind);
     try std.testing.expect(std.mem.indexOf(u8, current.manual_message.?, "is already current") != null);
 
-    // A newer release is remembered but cannot be staged (the throttle cache
-    // keeps no assets): the notice is raised, and the failure to stage it is
-    // an error. Without a download there is nothing to report.
+    // Cached availability is specific to this copy. It can offer a fresh
+    // Download without attempting to stage from absent URLs on a timer.
     state.last_seen_version = try alloc.dupe(u8, "99.0.0");
+    try updatepkg.saveState(state_path, &state);
+    var missing = try testRunUpdateCheck(alloc, state_path, false, true);
+    defer missing.deinit();
+    try std.testing.expectEqual(UpdateNotice.Action.open_release, missing.action);
+    try std.testing.expect(missing.manual_message == null);
+    state.downloads.installer = true;
     try updatepkg.saveState(state_path, &state);
     var unstaged = try testRunUpdateCheck(alloc, state_path, true, true);
     defer unstaged.deinit();
-    try std.testing.expect(unstaged.release != null);
-    try std.testing.expectEqual(HostBannerKind.err, unstaged.manual_kind);
-    try std.testing.expect(std.mem.startsWith(u8, unstaged.manual_message.?, "Update found, but it could not be verified or staged"));
+    try std.testing.expectEqual(UpdateNotice.Action.download, unstaged.action);
+    try std.testing.expect(unstaged.manual_message == null);
     var found = try testRunUpdateCheck(alloc, state_path, true, false);
     defer found.deinit();
     try std.testing.expect(found.release != null);
+    try std.testing.expect(found.manual);
+    try std.testing.expectEqual(UpdateNotice.Action.download, found.action);
     try std.testing.expectEqual(HostBannerKind.info, found.manual_kind);
     try std.testing.expectEqual(@as(?[]u8, null), found.manual_message);
+
+    // A check-only request can find an installer in use by another copy.
+    state.staged_kind = .installer;
+    state.staged_version = try alloc.dupe(u8, state.last_seen_version.?);
+    state.staged_feed_url = try alloc.dupe(u8, state.release_feed_url.?);
+    try updatepkg.saveState(state_path, &state);
+    {
+        var lock = try updatepkg.tryLockStaging(alloc, state_path);
+        defer lock.close();
+        var busy = try testRunUpdateCheck(alloc, state_path, true, false);
+        defer busy.deinit();
+        try std.testing.expectEqual(HostBannerKind.err, busy.manual_kind);
+        try std.testing.expectEqualStrings(updateBusyMessage(error.UpdateStagingBusy).?, busy.manual_message.?);
+    }
+    state.apply_requested_at = 123;
+    try updatepkg.saveState(state_path, &state);
+    var pending = try testRunUpdateCheck(alloc, state_path, true, false);
+    defer pending.deinit();
+    try std.testing.expectEqual(HostBannerKind.err, pending.manual_kind);
+    try std.testing.expectEqualStrings(updateBusyMessage(error.InstallerApplyPending).?, pending.manual_message.?);
+    var background = try testRunUpdateCheck(alloc, state_path, false, false);
+    defer background.deinit();
+    try std.testing.expect(!background.manual);
+    try std.testing.expect(background.manual_message == null);
 }
 
 test "the update check's banner keeps a failure up and lets a result count down" {
@@ -3340,33 +3451,22 @@ test "the update check's banner keeps a failure up and lets a result count down"
     try std.testing.expectEqualStrings(result.manual_message.?, host.banner_text.?);
 }
 
-fn tryOrNull(alloc: Allocator, text: []const u8) ?[]u8 {
-    return alloc.dupe(u8, text) catch null;
-}
-
-fn appendConfiguredFeedIgnoredNote(
-    request: *const UpdateCheckRequest,
-    completion: *UpdateCheckCompletion,
-) void {
-    if (!request.manual) return;
-    const ignored = request.ignored_feed_source orelse return;
-
-    const note = switch (ignored) {
-        .configured => "Configured update feed ignored because its URL is not a valid HTTPS URL.",
-        .environment => "NOCTTY_UPDATE_FEED_URL ignored because its URL is not a valid HTTPS URL.",
-        .default => return,
+fn updateBusyMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.UpdateStagingBusy => "Another update is in progress. Try again when it finishes.",
+        error.InstallerApplyPending => "An installation is pending. Restart noctty after Setup finishes.",
+        else => null,
     };
-    const message = if (completion.manual_message) |existing|
-        std.fmt.allocPrint(request.alloc, "{s} {s}", .{ existing, note }) catch return
-    else
-        request.alloc.dupe(u8, note) catch return;
-    if (completion.manual_message) |existing| request.alloc.free(existing);
-    completion.manual_message = message;
 }
 
 fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
+    if (updateBusyMessage(err)) |message| return alloc.dupe(u8, message);
     const detail = switch (err) {
-        error.WindowsInstallNotEligible => "the release is missing a Windows installer or SHA256SUMS.txt",
+        error.WindowsInstallNotEligible => "the release is missing a Windows installer or its checksum file",
+        error.UpdateHttpTimeout => "the update server timed out. Try again later",
+        error.UpdateHttpTransportFailed => "the connection to the update server failed",
+        error.UpdateOriginMismatch => "the server redirected the download outside the allowed update hosts",
+        error.InstallerChecksumDuplicate => "the checksum file lists the same download more than once",
         error.PortableInstallNotEligible => "the release is missing the portable ZIP",
         error.PortablePayloadManifestUnavailable => "the release is missing the signed portable payload manifest; use the release page",
         error.InvalidPortablePayloadManifest => "the signed portable payload manifest is invalid",
@@ -3379,7 +3479,7 @@ fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
         error.InstallerChecksumMissing => "SHA256SUMS.txt does not include the selected Windows asset",
         error.InvalidChecksum => "SHA256SUMS.txt contains an invalid checksum",
         error.InstallerVersionInfoUnavailable => "the installer VersionInfo block was missing or unreadable",
-        error.InstallerVersionOlderThanRelease => "the installer version was older than the release feed version",
+        error.InstallerVersionMismatch => "the signed binary version differs from the release feed",
         error.InstallerChecksumMismatch => "the downloaded Windows asset did not match SHA256SUMS.txt",
         error.InvalidAuthenticodeSignature => "an executable Authenticode signature could not be trusted",
         error.UntrustedConPtyRedistributable => "a bundled ConPTY file did not match its pinned SHA-256",
@@ -3394,11 +3494,11 @@ fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
         error.SignatureVerifierUnavailable => "Windows signature verification is unavailable",
         error.InvalidStatePath => "the updater state directory could not be resolved",
         error.InvalidDownloadPath => "the staging download path was invalid",
-        error.UpdateHttpUnauthorized => "GitHub rejected the download request as unauthorized",
-        error.UpdateHttpForbidden => "GitHub blocked the download request",
+        error.UpdateHttpUnauthorized => "the update server requires authorization",
+        error.UpdateHttpForbidden => "the update server blocked the download",
         error.UpdateHttpNotFound => "a required release asset was not found",
-        error.UpdateHttpRateLimited => "GitHub rate limited the update download",
-        error.UnexpectedHttpStatus => "GitHub returned an unexpected HTTP status",
+        error.UpdateHttpRateLimited => "the update server is rate limiting downloads",
+        error.UnexpectedHttpStatus => "the update server returned an unexpected HTTP status",
         error.UnsupportedContentEncoding => "the download was sent compressed although only identity was accepted",
         else => null,
     };
@@ -3419,7 +3519,9 @@ fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
 }
 
 pub fn updateApplyFailureMessage(err: anyerror) []const u8 {
+    if (updateBusyMessage(err)) |message| return message;
     return switch (err) {
+        error.UpdateStateChangedDuringStaging, error.InstallerVersionMismatch => "The staged version changed. Run Check for Updates again.",
         error.NoStagedWindowsInstall => "No verified staged update is available. Run Check for Updates again.",
         error.StagedInstallFeedMismatch => "The staged update came from a different update feed. Run Check for Updates again.",
         error.NoStagedPortableInstall => "No verified staged portable ZIP is available. Run Check for Updates again.",
@@ -3482,9 +3584,17 @@ fn appendInnoQuotedArg(
     try buf.append(alloc, '"');
 }
 
+fn finishUpdateWithoutResult(delivery: *AppDelivery) void {
+    // Publish before giving up the worker slot. The wake needs no payload
+    // allocation. If the queue is full, the pump already has work to drain.
+    delivery.update_completion_lost.store(true, .release);
+    delivery.update_running.store(false, .release);
+    _ = delivery.wake(c.WM_WINHOSTTY_WAKE);
+}
+
 fn postUpdateCheckCompletion(delivery: *AppDelivery, completion: *UpdateCheckCompletion) void {
     if (delivery.post(c.WM_WINHOSTTY_UPDATE, .{ .update = completion })) return;
-    delivery.update_running.store(false, .release);
+    finishUpdateWithoutResult(delivery);
     var payload: AppDeliveryPayload = .{ .update = completion };
     payload.deinit();
 }
@@ -4902,7 +5012,7 @@ pub fn restoreTerminalUndoState(
 
 pub const HostBannerKind = overlay_view.BannerKind;
 
-/// A button of the host banner: `primary` is Open Release or Install on the
+/// A button of the host banner: `primary` is the current action on the
 /// update notice; `dismiss` is Dismiss there and the close button otherwise.
 pub const BannerButton = enum(u1) { primary, dismiss };
 
@@ -11625,12 +11735,12 @@ const BannerKey = enum { ignore, press, dismiss, other_button };
 /// What a key does on a focused banner button, or null when the button
 /// leaves it to the focus-region keys (F6, and Escape on the update notice,
 /// which goes back to the terminal: Dismiss records that version as
-/// dismissed, so it takes a deliberate press). Space is the BUTTON's own:
-/// it clicks on release. A held Enter or Escape repeats, and a repeat must
-/// not press whatever button the first press left focused.
+/// dismissed, so it takes a deliberate press). Handle Space on keydown
+/// too. By keyup a download may have finished and Cancel become Install.
+/// Repeats must never press whatever the first press left focused.
 pub fn bannerButtonKey(has_message: bool, vk: WPARAM, repeat: bool) ?BannerKey {
     return switch (vk) {
-        c.VK_RETURN => if (repeat) .ignore else .press,
+        c.VK_RETURN, c.VK_SPACE => if (repeat) .ignore else .press,
         c.VK_ESCAPE => if (!has_message) null else if (repeat) .ignore else .dismiss,
         c.VK_TAB, c.VK_LEFT, c.VK_RIGHT => .other_button,
         else => null,
@@ -11647,7 +11757,8 @@ test "bannerButtonKey presses once, closes a message on Escape and leaves the no
     for ([_]WPARAM{ c.VK_TAB, c.VK_LEFT, c.VK_RIGHT }) |vk| {
         try std.testing.expectEqual(@as(?BannerKey, .other_button), bannerButtonKey(false, vk, false));
     }
-    try std.testing.expectEqual(@as(?BannerKey, null), bannerButtonKey(true, c.VK_SPACE, false));
+    try std.testing.expectEqual(@as(?BannerKey, .press), bannerButtonKey(true, c.VK_SPACE, false));
+    try std.testing.expectEqual(@as(?BannerKey, .ignore), bannerButtonKey(false, c.VK_SPACE, true));
     try std.testing.expectEqual(@as(?BannerKey, null), bannerButtonKey(true, c.VK_F6, false));
 }
 
@@ -11731,7 +11842,8 @@ test "infoBannersExpire reads NOCTTY_RENDERER_KEEP_NOTICES only with test tools"
 /// focus on the button. So the press, capture and click are done here.
 fn bannerButtonMouse(host: *Host, hwnd: HWND, button: BannerButton, msg: UINT, lParam: LPARAM) ?LRESULT {
     switch (msg) {
-        c.WM_LBUTTONDOWN, c.WM_LBUTTONDBLCLK => {
+        c.WM_LBUTTONDBLCLK => return 0,
+        c.WM_LBUTTONDOWN => {
             _ = sys.SetCapture(hwnd);
             _ = sys.SendMessageW(hwnd, c.BM_SETSTATE, 1, 0);
             return 0;
@@ -11807,8 +11919,15 @@ pub fn hostBannerProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 return 0;
             },
             // The banner's buttons are its own children, so their owner
-            // draw and their clicks (and UIA Invoke, which posts the same
-            // command) come here.
+            // draw and their clicks come here. A posted UIA Invoke must
+            // still refer to the same message and action.
+            c.WM_WINHOSTTY_BANNER_INVOKE => {
+                if (host.banner_revision == wParam) {
+                    const child: ?HWND = @ptrFromInt(@as(usize, @bitCast(lParam)));
+                    if (host.bannerButtonOf(child)) |button| host.activateBannerButton(button);
+                }
+                return 0;
+            },
             c.WM_DRAWITEM => {
                 const item: *const DRAWITEMSTRUCT = @ptrFromInt(@as(usize, @bitCast(lParam)));
                 var draw = item.*;
@@ -16456,11 +16575,11 @@ test "win32 Install asks about running terminals on the window whose button was 
     surface_b.core_surface.readonly = true;
 
     // The busy terminal is in the other window; the prompt shows where the
-    // banner button was pressed. Never answer it here: Install would apply
-    // whatever update the real state directory has staged.
+    // banner button was pressed. Inspect the queue without ever dispatching
+    // a real installation.
     surface_b.core_initialized = true;
     defer surface_b.core_initialized = false;
-    const ask = app.pendingCloseAsk(&updateApplyConfirmAccept, &host_a).?;
+    const ask = app.pendingCloseAsk(.update, &updateApplyConfirmAccept, &host_a).?;
     try std.testing.expectEqual(&host_a, ask.host);
     try std.testing.expectEqual(@as(usize, 1), ask.count);
     ask.host.askBeforeClosing(.update, ask.count, &updateApplyConfirmAccept, &app);
@@ -16470,26 +16589,32 @@ test "win32 Install asks about running terminals on the window whose button was 
     try std.testing.expectEqualStrings("Install", host_a.confirm_payload.?.accept_label);
     try std.testing.expect(std.mem.indexOf(u8, host_a.confirm_payload.?.body, "terminate it") != null);
     // Pressed again from the other window, the one prompt stays.
-    try std.testing.expectEqual(&host_a, app.pendingCloseAsk(&updateApplyConfirmAccept, &host_b).?.host);
+    try std.testing.expectEqual(&host_a, app.pendingCloseAsk(.update, &updateApplyConfirmAccept, &host_b).?.host);
     host_a.invokeConfirmCancel();
     try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
 
-    // The real entry point asks the same way and applies nothing until the
-    // answer (it would apply whatever the real state directory has staged).
-    // The in-flight flag is set so that, were the prompt ever skipped, the
-    // request it falls through to queues nothing.
-    app.update_action_host = &host_b;
-    defer app.update_action_host = null;
-    app.update_apply_in_flight = true;
-    try app.requestApplyStagedUpdate();
-    app.update_apply_in_flight = false;
+    // The real entry point asks the same way.
+    app.update_action_host_id = host_b.id;
+    defer app.update_action_host_id = null;
+    app.requestApplyStagedUpdate();
     try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
     try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
     host_b.invokeConfirmCancel();
 
-    // Nothing running anywhere: Install goes straight through.
+    // A click queued on Cancel can reach Install before the new label
+    // paints. Even idle sessions need an independent confirmation.
     surface_b.core_initialized = false;
-    try std.testing.expect(app.pendingCloseAsk(&updateApplyConfirmAccept, &host_a) == null);
+    app.requestApplyStagedUpdate();
+    try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
+    try std.testing.expectEqualStrings("Install the update?", host_b.confirm_payload.?.title);
+    try std.testing.expect(std.mem.indexOf(u8, host_b.confirm_payload.?.body, "all windows") != null);
+    try std.testing.expect(!app.update_apply_queued);
+    host_b.invokeConfirmCancel();
+    try std.testing.expect(!app.update_apply_queued);
+    app.requestApplyStagedUpdate();
+    host_b.invokeConfirmAccept();
+    try std.testing.expect(app.update_apply_queued);
+    try std.testing.expectEqual(@as(usize, 1), app.deferred_opens.items.len);
 
     // A press that gets in while one apply is under way (`ShellExecuteW`
     // pumps messages) does nothing, so it cannot raise a second elevation
@@ -16521,7 +16646,7 @@ test "win32 an install waits for unsaved Settings edits, also when the notice ca
     defer app.settings_window.raw_scalar_dirty[0] = false;
 
     // Asking for the install says so and queues nothing.
-    try app.requestApplyStagedUpdate();
+    app.requestApplyStagedUpdate();
     try std.testing.expectEqual(@as(usize, 0), app.deferred_opens.items.len);
     try std.testing.expectEqualStrings(
         "Save or discard your Settings changes first, then press Install again.",

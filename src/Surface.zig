@@ -8204,6 +8204,13 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 profile_key,
             ),
 
+            // Send the result back to the window that ran the command.
+            .check_for_updates => return try self.rt_app.performAction(
+                .{ .surface = self },
+                .check_for_updates,
+                {},
+            ),
+
             // Undo and redo both support both surface and app targeting.
             // If we are triggering on a surface then we perform the
             // action with the surface target.

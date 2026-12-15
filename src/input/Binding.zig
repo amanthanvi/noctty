@@ -971,8 +971,8 @@ pub const Action = union(enum) {
 
     /// Check for updates.
     ///
-    /// On Win32 this checks GitHub Releases for a newer stable build and
-    /// surfaces a notify-only in-app notice.
+    /// Check the configured stable feed on demand, even when automatic
+    /// checks are off. Supported copies offer Download and Install.
     check_for_updates,
 
     /// Undo the last undoable action for the focused surface or terminal,

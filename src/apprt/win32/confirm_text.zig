@@ -216,9 +216,15 @@ pub const Words = struct {
     }
 };
 
-/// The prompt for a close that would end `count` (at least 1) terminals
+/// The prompt for a close that would end `count` terminals
 /// that `confirm-close-surface` asks about. The body may live in `body_buf`.
 fn scopePrompt(scope: CloseScope, count: usize, body_buf: *[256]u8) Prompt {
+    if (scope == .update and count == 0) return .{
+        .title = "Install the update?",
+        .body = "Installing closes all windows and ends all running sessions.",
+        .accept_label = "Install",
+        .keeps_body = true,
+    };
     switch (scope) {
         inline else => |comptime_scope| {
             const text: struct { title: []const u8, accept: []const u8, one: []const u8, many: []const u8 } = comptime switch (comptime_scope) {
@@ -263,6 +269,7 @@ fn scopePrompt(scope: CloseScope, count: usize, body_buf: *[256]u8) Prompt {
                 .title = text.title,
                 .body = if (count <= 1) text.one else std.fmt.bufPrint(body_buf, text.many, .{count}) catch text.one,
                 .accept_label = text.accept,
+                .keeps_body = scope == .update,
             };
         },
     }
