@@ -580,9 +580,8 @@ foreach ($probe in $preflightTimestampProbes.GetEnumerator()) {
 }
 Assert-SigningProbeEnvironmentRestored -Before $signingProbeEnvironmentBefore -Context 'The release preflight probes'
 
-# The Artifact Signing path is configuration only: both workflows that enter
-# the release environment read its five values from environment variables,
-# never from secrets, and it signs through the job's own OIDC identity.
+# Release and readiness read the five settings from variables. The isolated
+# probe has its own masked identifiers and cannot select the release PFX.
 $artifactSigningWorkflowContracts = foreach ($workflowPath in @(
         $releaseWorkflow,
         (Join-Path $repoRoot '.github\workflows\release-readiness.yml')
@@ -1031,13 +1030,15 @@ try {
     function Invoke-PackagerSigningProbe {
         param(
             [Parameter(Mandatory)] [hashtable] $Environment,
-            [switch] $SkipBuild
+            [switch] $SkipBuild,
+            [switch] $ProbeArtifactSigning
         )
 
         $temp = Join-Path $signingEnvProbeRoot ('temp-' + [Guid]::NewGuid().ToString('N'))
         [void][IO.Directory]::CreateDirectory($temp)
         $arguments = @('-File', $signingEnvPackager, '-Version', '9.8.7', '-Architecture', 'x64')
         if ($SkipBuild) { $arguments += '-SkipBuild' }
+        if ($ProbeArtifactSigning) { $arguments += '-ProbeArtifactSigning' }
         $result = Invoke-SigningEnvironmentProbe -Arguments $arguments -Environment (@{
             TEMP = $temp
             TMP = $temp
@@ -1046,6 +1047,17 @@ try {
         $leftPfx = @(Get-ChildItem -LiteralPath $temp -Filter 'noctty-signing-*.pfx' -File -Force)
         $result | Add-Member -NotePropertyName LeftPfx -NotePropertyValue $leftPfx.Count
         return $result
+    }
+
+    # A probe with the legacy signer available must refuse it before loading
+    # the PFX or falling through to the ordinary build.
+    $result = Invoke-PackagerSigningProbe -ProbeArtifactSigning -Environment @{
+        WINDOWS_CODESIGN_PFX_BASE64 = 'cHJvYmU='
+        WINDOWS_CODESIGN_PFX_PASSWORD = 'unused'
+    }
+    if ($result.ExitCode -eq 0 -or $result.Text -notmatch 'probe requires Azure Artifact Signing' -or
+        $result.Text -match 'Signing config: loading' -or $result.LeftPfx -ne 0) {
+        throw 'The OIDC signing probe did not reject a PFX-only environment before packaging.'
     }
 
     # (1) A throw after the PFX is written still deletes it. Both cases throw
@@ -1276,6 +1288,40 @@ foreach ($run in @(1, 2)) {
     $removeRootDefinitions = @(Get-TopLevelContractFunctions -Ast $packagerAst -Name 'Remove-ArtifactSigningTemporaryRoot')
     if ($packagerTry.Count -ne 1 -or $removeRootDefinitions.Count -ne 1) {
         throw 'package-windows.ps1 must have one top-level try/finally and one Remove-ArtifactSigningTemporaryRoot.'
+    }
+    # Exercise the actual branch offline. No token, network or signing key.
+    $probeBranches = @($packagerTry[0].Body.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.IfStatementAst] -and
+            $_.Clauses[0].Item1.Extent.Text -eq '$ProbeArtifactSigning'
+    })
+    if ($probeBranches.Count -ne 1) { throw 'Expected a single signing probe before packaging.' }
+    & {
+        $ProbeArtifactSigning = $true
+        $signingPfxSettingsSet = @()
+        $signingResources = @{ TemporaryRoot = $signingEnvProbeRoot }
+        $target = Join-Path $signingEnvProbeRoot 'probe.ps1'
+        $calls = [Collections.Generic.List[string]]::new()
+        function Get-ArtifactSigningConfiguration { return @{ AccountName = 'offline' } }
+        function Get-ArtifactSigningConfig { return @{ DlibPath = 'offline' } }
+        function Invoke-SignFile($SigningConfig, $PathToSign) {
+            if ($PathToSign -cne $target -or $SigningConfig.DlibPath -ne 'offline' -or
+                [IO.File]::ReadAllText($target) -cne "# noctty GitHub OIDC signing probe`r`n") {
+                throw 'Unexpected probe payload.'
+            }
+            $calls.Add('sign')
+        }
+        function Assert-ValidSignature($PathToCheck, $SigningConfig) {
+            if ($PathToCheck -cne $target -or $SigningConfig.DlibPath -ne 'offline') { throw 'Wrong verification target.' }
+            $calls.Add('verify')
+        }
+        function Get-AuthenticodeSignature($LiteralPath) {
+            if ($LiteralPath -cne $target -or [IO.File]::ReadAllText($target)[2] -ceq 'n') { throw 'Missing tamper control.' }
+            $calls.Add('tamper')
+            return @{ Status = 'HashMismatch' }
+        }
+        $branch = [scriptblock]::Create($probeBranches[0].Extent.Text + "`nthrow 'Fell through to packaging.'")
+        & $branch 6> $null
+        if (($calls -join ',') -cne 'sign,verify,tamper') { throw 'Unexpected signing probe sequence.' }
     }
     $packagerFinallyText = $packagerTry[0].Finally.Extent.Text
     if ($packagerFinallyText -match '\$signingConfig\b') {
