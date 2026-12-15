@@ -742,13 +742,13 @@ fn invalidateForeignFeedState(
 
     if (state.portable_apply_phase != null) return error.PortableUpdateTransactionActive;
     // The work lock protects Setup until its launch is recorded. After
-    // that only startup recovery may consume the record. Other copies
-    // can still check a feed, even through a linked state directory
-    // where staging is forbidden. Never wait while holding the state lock.
+    // that only startup recovery may consume the record. Never wait
+    // while holding the state lock. If the staging path is unusable,
+    // leave the stage untouched and refresh only the release metadata.
     var staging_lock = if (state.staged_kind != null and !state.installerApplyPending())
         tryLockStaging(alloc, state_path) catch |err| switch (err) {
-            error.InvalidUpdateStageRoot => null,
-            else => return err,
+            error.UpdateStagingBusy, error.OutOfMemory, error.Canceled => return err,
+            else => null,
         }
     else
         null;
@@ -6969,6 +6969,28 @@ fn expectMirrorCheckPreservesStage(alloc: Allocator, path: []const u8) !void {
     try std.testing.expectEqualStrings("2.0.0", after.last_seen_version.?);
     try std.testing.expect(stagedTransactionEqual(&before, &after));
     try std.testing.expectError(error.StagedInstallFeedMismatch, verifyStagedWindowsInstall(alloc, path, test_mirror_options.release_feed_url, .installer));
+}
+
+test "a file blocking staging does not prevent checking a new mirror" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "updates", .data = "keep" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
+    defer alloc.free(path);
+    try saveState(path, &.{
+        .staged_kind = .installer,
+        .staged_version = @constCast("1.3.200"),
+        .staged_feed_url = @constCast("https://old.invalid/latest"),
+    });
+    try std.testing.expectError(error.NotDir, tryLockStaging(alloc, path));
+    try expectMirrorCheckPreservesStage(alloc, path);
+    try std.testing.expectError(error.NotDir, tryLockStaging(alloc, path));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("keep", try tmp.dir.readFile(std.testing.io, "updates", &buf));
 }
 
 test "update staging, reuse and a feed switch respect a competing installer handoff" {
