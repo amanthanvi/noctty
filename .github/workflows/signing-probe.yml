@@ -31,7 +31,9 @@ jobs:
           ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME: noctty
           WINDOWS_CODESIGN_TIMESTAMP_URL: http://timestamp.acs.microsoft.com
         run: |
-          # GitHub's expression equality ignores case.
-          if ($env:GITHUB_REF -cne 'refs/heads/main') { throw 'Run this probe on main.' }
+          # GitHub ignores case and PowerShell string operators use culture rules.
+          if (-not [string]::Equals($env:GITHUB_REF, 'refs/heads/main', [StringComparison]::Ordinal)) {
+            throw 'Run this probe on main.'
+          }
           ./scripts/package-windows.ps1 -Version oidc-probe -Architecture x64 -ProbeArtifactSigning
           Write-Host 'OIDC signature, timestamp, publisher pins, tamper rejection and cleanup passed.'

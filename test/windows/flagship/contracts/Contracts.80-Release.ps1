@@ -206,7 +206,7 @@ $protectedWorkflowSpecs = @(
     [pscustomobject]@{
         Context = $signingProbeWorkflow
         Content = Get-Content -LiteralPath $signingProbeWorkflow -Raw
-        ExpectedSha256 = 'b0f06d6a9f1874a23d9ab7555f5bb91de7090e11ac979c12214bf57dee6820c9'
+        ExpectedSha256 = '143d39fbebe489c17e4b8a9c35566660854a4e100d2532e9ad57b8cbc80a8ec0'
         ProtectedSteps = @()
         Mutations = @(
             @{ Label = 'allow publishing'; Target = 'contents: read'; Replacement = 'contents: write' },

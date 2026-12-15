@@ -1300,22 +1300,29 @@ foreach ($run in @(1, 2)) {
         $signingPfxSettingsSet = @()
         $signingResources = @{ TemporaryRoot = $signingEnvProbeRoot }
         $target = Join-Path $signingEnvProbeRoot 'probe.ps1'
+        $expectedPayload = [Text.Encoding]::UTF8.GetBytes("# noctty GitHub OIDC signing probe`r`n")
         $calls = [Collections.Generic.List[string]]::new()
         function Get-ArtifactSigningConfiguration { return @{ AccountName = 'offline' } }
         function Get-ArtifactSigningConfig { return @{ DlibPath = 'offline' } }
         function Invoke-SignFile($SigningConfig, $PathToSign) {
-            if ($PathToSign -cne $target -or $SigningConfig.DlibPath -ne 'offline' -or
-                [IO.File]::ReadAllText($target) -cne "# noctty GitHub OIDC signing probe`r`n") {
+            if (-not [string]::Equals($PathToSign, $target, [StringComparison]::Ordinal) -or
+                $SigningConfig.DlibPath -ne 'offline' -or
+                -not [Linq.Enumerable]::SequenceEqual[byte]([IO.File]::ReadAllBytes($target), $expectedPayload)) {
                 throw 'Unexpected probe payload.'
             }
             $calls.Add('sign')
         }
         function Assert-ValidSignature($PathToCheck, $SigningConfig) {
-            if ($PathToCheck -cne $target -or $SigningConfig.DlibPath -ne 'offline') { throw 'Wrong verification target.' }
+            if (-not [string]::Equals($PathToCheck, $target, [StringComparison]::Ordinal) -or
+                $SigningConfig.DlibPath -ne 'offline') { throw 'Wrong verification target.' }
             $calls.Add('verify')
         }
         function Get-AuthenticodeSignature($LiteralPath) {
-            if ($LiteralPath -cne $target -or [IO.File]::ReadAllText($target)[2] -ceq 'n') { throw 'Missing tamper control.' }
+            $expectedPayload[2] = $expectedPayload[2] -bxor 1
+            if (-not [string]::Equals($LiteralPath, $target, [StringComparison]::Ordinal) -or
+                -not [Linq.Enumerable]::SequenceEqual[byte]([IO.File]::ReadAllBytes($target), $expectedPayload)) {
+                throw 'Missing tamper control.'
+            }
             $calls.Add('tamper')
             return @{ Status = 'HashMismatch' }
         }
