@@ -3157,7 +3157,7 @@ if ($objectRoot.GetType() -ne [System.Management.Automation.PSCustomObject] -or
 $frozenSetSha256 = [ordered]@{
     '.github/workflows/test.yml#windows-interactive' = '58e386fb04f90d48ea19665efda93d22812e977c8c78903555bafb67fe705c37'
     '.github/workflows/test.yml#run_interactive_win11' = '8110a2478d5a88e5efbb6abeb16b4da1a44255ff7489b1f18c2e99ef8820750f'
-    '.github/workflows/release.yml' = 'eed87437261f2ce881064102130b282095c6c764bc6293416941edadb2e54129'
+    '.github/workflows/release.yml' = '7a8baca1e8f6056678afe2f855fb1aa461251ebf24cd36f69f37af4d6937fe98'
     'test/windows/interactive-win11-job.ps1' = '8cf5b41cba40803748b193c09a9e19d42b47e5ece2e0262cd2c9f497a2cb0253'
     'test/windows/interactive-win11-validate.ps1' = 'cf24651acd8cf091201fc2f81ad1286f389543502c76124c8d2d08d97d0d4d66'
     'test/windows/flagship/Invoke-InteractiveWin11.ps1' = '189560bc3bc0f67fd26937fd31084176dafe60352703505e26eea5f39459e7ff'
@@ -3165,7 +3165,7 @@ $frozenSetSha256 = [ordered]@{
     'scripts/release-evidence.ps1' = 'c45bdc54b959084374a47c322307274858c6708adeeabcfdf26ffb362aa1b9e6'
     'scripts/release-manifest.ps1' = 'c28c3af0a2880652ceacccad439e2a989717e6c2ee54327395bf8e231b01e3a7'
     'scripts/release-write-manifest.ps1' = '2871cce6d6a06bcae5f547726738822847a2247abd200225efe8a2c121e91e78'
-    'scripts/release-promote.ps1' = '3eef9bae7c13f4f04221a46639eeb4398e006da15c6a23ef053126a49c881d80'
+    'scripts/release-promote.ps1' = 'b3c794cfde7622e6ea2f3461e74b2b17eebe332d881ac3595fb9edb1f8ffde44'
     'scripts/check-accessibility-evidence.ps1' = '22433132e0cd0052f7ad31ba01079a8ad32dc918aa46d122041109d8f10d32e2'
 }
 # The frozen part of a file: the whole text, or for test.yml one job (Get-YamlJobText) or the one dispatch input the
