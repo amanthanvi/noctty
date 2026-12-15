@@ -2,6 +2,9 @@
 
 Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
+Corrected in other files:
+- The 2026-11-26 ZIG017-OPENFILE-DIR-01 entry, QF3-2, says `loadFile` skips a directory at a default config path. It now returns `NotAFile` to `loadOptionalFile`, which records a diagnostic. See the 2026-12-14 Incomplete updater policy entry in config.md.
+
 See also:
 - A function pointer cast from `GetProcAddress`'s (or `wglGetProcAddress`'s) alignment-1 `*const anyopaque` takes `@ptrCast(@alignCast(...))`: an aarch64 build rejects a bare `@ptrCast` ("increases pointer alignment", a function being aligned 4 there) and an x86_64 build does not check, so only the ARM64 job sees it. The last item of review round 2 in the 2026-11-08 TEAROFF-01 entry in tabs-panes.md; it recurred in `src/sync/symbolise.zig` `loadApi` (1A.2(d), caught by the ARM64 probe run on `stone-1a`).
 - Beyond the control characters of the 2026-11-18 PWSH-CEQ-ICU entry below: `-in`, `-cin` and `-contains` compare the same way, and U+00AD (a soft hyphen) and U+200C, U+200D, U+2060 and U+FEFF are ignored under Windows PowerShell 5.1 too, so 5.1 is no safer for bytes; the accessibility leaf's run-time reading of a saving launch's command line, which `-ceq` misread that way, compares ordinally and refuses any character outside printable ASCII: the 2026-11-18 EVIDENCE-TOAST-FOREGROUND entry in test-harnesses.md.

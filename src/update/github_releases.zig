@@ -745,7 +745,8 @@ fn invalidateForeignFeedState(
     // that only startup recovery may consume the record. Never wait
     // while holding the state lock. If the staging path is unusable,
     // leave the stage untouched and refresh only the release metadata.
-    var staging_lock = if (state.staged_kind != null and !state.installerApplyPending())
+    const foreign_stage = !std.mem.eql(u8, state.stagedFeedUrl(), release_feed_url);
+    var staging_lock = if (foreign_stage and state.staged_kind != null and !state.installerApplyPending())
         tryLockStaging(alloc, state_path) catch |err| switch (err) {
             error.UpdateStagingBusy, error.OutOfMemory, error.Canceled => return err,
             else => null,
@@ -758,7 +759,7 @@ fn invalidateForeignFeedState(
     // versions under the locked updates directory on the next download.
     var dirty = state.downloads.installer or state.downloads.portable;
     state.downloads = .{};
-    if ((state.staged_kind == null or staging_lock != null) and state.clearStagedInstall(alloc)) dirty = true;
+    if (foreign_stage and (state.staged_kind == null or staging_lock != null) and state.clearStagedInstall(alloc)) dirty = true;
     if (state.dismissed_version) |value| {
         alloc.free(value);
         state.dismissed_version = null;
@@ -974,20 +975,19 @@ fn stageWindowsInstallWithDownloader(
             } else {
                 return error.AuthenticodeRequiresWindows;
             }
+            try verifyStagedBinaryVersion(alloc, artifact_path, release.version_text);
             break :installer null;
         },
-        .portable => try extractAndVerifyPortableZip(alloc, artifact_path, stage_dir, manifest_path.?),
+        .portable => try extractAndVerifyPortableZip(
+            alloc,
+            artifact_path,
+            stage_dir,
+            manifest_path.?,
+            release.version_text,
+            verifyPortablePayload,
+        ),
     };
     errdefer if (payload_path) |value| alloc.free(value);
-
-    // A mirror can mislabel a legitimately signed build. Check its version
-    // against what we offered, including the extracted portable executable.
-    const version_check_path = switch (kind) {
-        .installer => try alloc.dupe(u8, artifact_path),
-        .portable => try std.fs.path.join(alloc, &.{ payload_path.?, "noctty.exe" }),
-    };
-    defer alloc.free(version_check_path);
-    try verifyStagedBinaryVersion(alloc, version_check_path, release.version_text);
 
     const sha256_hex = try alloc.dupe(u8, &std.fmt.bytesToHex(actual_digest, .lower));
     errdefer alloc.free(sha256_hex);
@@ -1130,6 +1130,7 @@ pub fn verifyStagedWindowsInstall(
             } else {
                 return error.AuthenticodeRequiresWindows;
             }
+            try verifyStagedBinaryVersion(alloc, artifact_path, version_text);
             break :installer null;
         },
         .portable => try extractAndVerifyPortableZip(
@@ -1137,17 +1138,11 @@ pub fn verifyStagedWindowsInstall(
             artifact_path,
             stage_dir,
             portable_layout.?.manifest_path,
+            version_text,
+            verifyPortablePayload,
         ),
     };
     errdefer if (payload_path) |value| alloc.free(value);
-
-    // Recheck the signed binary, even on reuse. The state file alone
-    // cannot vouch for the release version of a previously signed file.
-    if (payload_path) |root| {
-        const exe = try std.fs.path.join(alloc, &.{ root, "noctty.exe" });
-        defer alloc.free(exe);
-        try verifyStagedBinaryVersion(alloc, exe, version_text);
-    } else try verifyStagedBinaryVersion(alloc, artifact_path, version_text);
 
     const version = try alloc.dupe(u8, version_text);
     errdefer alloc.free(version);
@@ -2773,6 +2768,8 @@ fn extractAndVerifyPortableZip(
     zip_path: []const u8,
     stage_dir: []const u8,
     manifest_path: []const u8,
+    version_text: []const u8,
+    comptime verify_payload: anytype,
 ) ![]u8 {
     if (builtin.os.tag != .windows) return error.AuthenticodeRequiresWindows;
     try validatePortableZipEntries(alloc, zip_path);
@@ -2782,7 +2779,6 @@ fn extractAndVerifyPortableZip(
     const extracted_root = try std.fs.path.join(alloc, &.{ stage_dir, "payload" });
     defer alloc.free(extracted_root);
     try portable_apply.cleanupUpdatePath(partial_root);
-    try portable_apply.cleanupUpdatePath(extracted_root);
     errdefer portable_apply.cleanupUpdatePath(partial_root) catch {};
     try makeDirPath(partial_root);
 
@@ -2803,9 +2799,17 @@ fn extractAndVerifyPortableZip(
 
     const partial_payload = try std.fs.path.join(alloc, &.{ partial_root, "noctty" });
     defer alloc.free(partial_payload);
-    try verifyPortablePayload(alloc, partial_payload, manifest_path);
+    try verify_payload(alloc, partial_payload, manifest_path);
+    const exe = try std.fs.path.join(alloc, &.{ partial_payload, "noctty.exe" });
+    defer alloc.free(exe);
+    try verifyStagedBinaryVersion(alloc, exe, version_text);
+
+    // Keep the previous payload until the replacement passes every check.
+    const payload_path = try std.fs.path.join(alloc, &.{ extracted_root, "noctty" });
+    errdefer alloc.free(payload_path);
+    try portable_apply.cleanupUpdatePath(extracted_root);
     try std.Io.Dir.renameAbsolute(partial_root, extracted_root, updateIo());
-    return std.fs.path.join(alloc, &.{ extracted_root, "noctty" });
+    return payload_path;
 }
 
 fn validatePortableZipEntries(alloc: Allocator, zip_path: []const u8) !void {
@@ -5509,6 +5513,63 @@ test "portable update ZIP extraction checks each entry's CRC-32 and sizes" {
     }
 }
 
+test "portable ZIP extraction preserves the prior payload until the replacement verifies" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "payload/noctty");
+    const prior_exe = "payload/noctty/noctty.exe";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = prior_exe, .data = "prior payload" });
+    const zip_path = try std.fs.path.join(alloc, &.{ root, "case.zip" });
+    defer alloc.free(zip_path);
+
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        @import("windows_version_fixture").exe_path,
+        alloc,
+        .limited(max_portable_entry_bytes),
+    );
+    defer alloc.free(fixture);
+    const actual = @import("build_options").app_version;
+    const claim = try std.fmt.allocPrint(alloc, "{d}.{d}.{d}", .{ actual.major, actual.minor, actual.patch });
+    defer alloc.free(claim);
+    const newer = try std.fmt.allocPrint(alloc, "{d}.{d}.{d}", .{ actual.major, actual.minor, actual.patch + 1 });
+    defer alloc.free(newer);
+
+    const Fake = struct {
+        fn verify(_: Allocator, _: []const u8, manifest: []const u8) !void {
+            if (!std.mem.eql(u8, manifest, "accepted")) return error.InvalidAuthenticodeSignature;
+        }
+    };
+    var entry: TestZipEntry = .{
+        .name = "noctty/noctty.exe",
+        .data = fixture,
+        .contents = fixture,
+        .crc32 = std.hash.Crc32.hash(fixture) ^ 1,
+    };
+    for ([_]struct { manifest: []const u8, version: []const u8, err: anyerror }{
+        .{ .manifest = "accepted", .version = claim, .err = error.PortableArchiveChecksumMismatch },
+        .{ .manifest = "rejected", .version = claim, .err = error.InvalidAuthenticodeSignature },
+        .{ .manifest = "accepted", .version = newer, .err = error.InstallerVersionMismatch },
+    }) |case| {
+        try writeTestPortableZip(alloc, tmp.dir, "case.zip", &.{entry});
+        entry.crc32 = null;
+        try std.testing.expectError(case.err, extractAndVerifyPortableZip(alloc, zip_path, root, case.manifest, case.version, Fake.verify));
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("prior payload", try tmp.dir.readFile(std.testing.io, prior_exe, &buf));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "payload.partial", .{}));
+    }
+
+    const payload = try extractAndVerifyPortableZip(alloc, zip_path, root, "accepted", claim, Fake.verify);
+    defer alloc.free(payload);
+    const installed = try tmp.dir.readFileAlloc(std.testing.io, prior_exe, alloc, .limited(max_portable_entry_bytes));
+    defer alloc.free(installed);
+    try std.testing.expectEqualSlices(u8, fixture, installed);
+}
+
 test "portable update ZIP extraction refuses a local extra field that runs past its area" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7040,6 +7101,22 @@ test "update staging, reuse and a feed switch respect a competing installer hand
     try state.requireIdleStage();
     try std.testing.expectEqualStrings(other.release_feed_url, state.release_feed_url.?);
     try std.testing.expectEqualStrings(feed.url, state.stagedFeedUrl());
+
+    // Switching back after failed Setup recovery keeps A's stage, even
+    // when A is unavailable and B's cached release must be dropped.
+    const Offline = struct {
+        fn fetch(_: Allocator, _: Feed) !Release {
+            return error.TestFeedUnavailable;
+        }
+    };
+    try std.testing.expectError(error.TestFeedUnavailable, checkLatestStableReleaseWithFetch(alloc, path, .{
+        .current_version = other.current_version,
+        .release_feed_url = feed.url,
+    }, Offline.fetch));
+    var returned = try loadState(alloc, path);
+    defer returned.deinit(alloc);
+    try std.testing.expect(stagedTransactionEqual(&state, &returned));
+    try std.testing.expect(returned.release_url == null and returned.last_seen_version == null);
 }
 
 test "update staging leaves state lock available during stalled download" {

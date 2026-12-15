@@ -4188,12 +4188,13 @@ pub const SettingsWindow = struct {
                     !ownedSettingEql(original, &replacement, field) and
                     !ownedSettingEql(pending, &replacement, field);
                 if (ownedSettingEql(pending, &replacement, field)) {
+                    // The staged value can converge while newer text in the
+                    // control is still waiting for a successful parse.
                     copyOwnedSetting(original, &replacement, field) catch |err| {
                         std.log.warn("settings: failed to advance owned baseline field={s} err={}", .{ @tagName(field), err });
                         continue;
                     };
                     self.owned_dirty[index] = false;
-                    self.owned_text_changed[index] = false;
                     self.owned_conflict[index] = false;
                 }
             } else {
@@ -4441,6 +4442,7 @@ pub const SettingsWindow = struct {
                 return;
             };
             self.refreshOwnedControl(field);
+            if (self.ownedEdit(field)) |control| self.clearValidationError(control);
         }
         self.owned_text_changed[index] = false;
         self.owned_dirty[index] = !ownedSettingEql(pending, original, field);
@@ -18008,6 +18010,80 @@ test "settings Updates saves a mirror, refuses invalid replacements and clears t
             const saved = try tmp.dir.readFileAlloc(std.testing.io, "noctty.conf", alloc, .limited(4096));
             defer alloc.free(saved);
             try expectSameText(original ++ "auto-update-feed-url = \n", saved);
+        }
+    }.body);
+}
+
+test "settings Updates Use disk clears a rejected feed edit and keeps a scalar error" {
+    try dialog_test.onHiddenDesktop(struct {
+        fn body() !void {
+            const fixture = try dialog_test.Fixture.prepare(false);
+            defer fixture.finish();
+            fixture.config.@"auto-update-feed-url" = "https://old.example.org/feed";
+            const settings = &fixture.settings;
+            try settings.open();
+            const size = settings.fields.edit_font_size.?;
+            settings.setActiveSection(.updates);
+            const edit = settings.fields.edit_auto_update_feed_url.?;
+            const disk = "https://disk.example.org/feed";
+            typeInto(edit, "http://mirror.example.org/feed");
+            fixture.config.@"auto-update-feed-url" = disk;
+            settings.externalConfigChanged(&fixture.config, 2);
+            try std.testing.expectEqual(@as(?OwnedSettingField, .auto_update_feed_url), settings.active_owned_conflict_field);
+            try std.testing.expectEqual(@as(?HWND, edit), settings.owned_validation_control);
+
+            typeInto(size, "1");
+            settings.showRawScalarErrors(null);
+            try std.testing.expectEqual(@as(?HWND, size), settings.validation_control);
+            _ = sys.SendMessageW(settings.btn_conflict_use_disk.?, BM_CLICK, 0, 0);
+            var text: [128]u8 = undefined;
+            try expectSameText(disk, readEditUtf8(edit, &text).?);
+            try std.testing.expectEqual(@as(usize, 0), settings.conflictCount());
+            try std.testing.expect(settings.owned_validation_control == null);
+            try std.testing.expectEqual(@as(?HWND, size), settings.validation_control);
+            try std.testing.expect(sys.IsWindowEnabled(settings.btn_save.?) == 0);
+
+            typeInto(size, "16");
+            try std.testing.expect(settings.validation_control == null);
+            try std.testing.expect(sys.IsWindowEnabled(settings.btn_save.?) != 0);
+        }
+    }.body);
+}
+
+test "settings Updates reload retains rejected text when the staged feed converges" {
+    try dialog_test.onHiddenDesktop(struct {
+        fn body() !void {
+            const fixture = try dialog_test.Fixture.prepare(false);
+            defer fixture.finish();
+            fixture.config.@"auto-update-feed-url" = "https://old.example.org/feed";
+            const settings = &fixture.settings;
+            try settings.open();
+            settings.setActiveSection(.updates);
+            const edit = settings.fields.edit_auto_update_feed_url.?;
+            const staged = "https://mirror.example.org/feed";
+            const rejected = "http://mirror.example.org/feed";
+            typeInto(edit, staged);
+            settings.syncOwnedControl(.auto_update_feed_url);
+            try std.testing.expect(settings.hasPendingChanges());
+
+            typeInto(edit, rejected);
+            fixture.config.@"auto-update-feed-url" = staged;
+            settings.externalConfigChanged(&fixture.config, 2);
+            var text: [128]u8 = undefined;
+            try expectSameText(rejected, readEditUtf8(edit, &text).?);
+            try expectSameText(staged, settings.original.?.@"auto-update-feed-url".?);
+            try std.testing.expect(settings.hasPendingChanges());
+            try std.testing.expectEqual(@as(?HWND, edit), settings.validation_control);
+            try std.testing.expect(sys.IsWindowEnabled(settings.btn_save.?) == 0);
+
+            const next = "https://new.example.org/feed";
+            typeInto(edit, next);
+            fixture.config.@"auto-update-feed-url" = next;
+            settings.externalConfigChanged(&fixture.config, 3);
+            try expectSameText(next, readEditUtf8(edit, &text).?);
+            try expectSameText(next, settings.original.?.@"auto-update-feed-url".?);
+            try std.testing.expect(settings.validation_control == null);
+            try std.testing.expect(!settings.hasPendingChanges());
         }
     }.body);
 }

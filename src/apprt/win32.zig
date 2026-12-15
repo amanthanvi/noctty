@@ -3105,7 +3105,7 @@ pub fn updateCheckThreadMain(request: *UpdateCheckRequest) void {
 
     defer request.delivery.release();
     const completion = alloc.create(UpdateCheckCompletion) catch {
-        request.delivery.update_running.store(false, .release);
+        finishUpdateWithoutResult(request.delivery);
         return;
     };
     completion.* = .{ .alloc = alloc };
@@ -3174,7 +3174,15 @@ fn prepareUpdateNotice(request: *const UpdateCheckRequest, completion: *UpdateCh
     if (!request.download or release.windows_install == null or !release.offersDownload(kind)) {
         // A cached result has no asset URLs. Only restore a verified
         // Install, leaving unavailable downloads on the release page.
-        var existing = (updatepkg.verifiedExistingInstall(request.alloc, request.state_path, feed, release.version_text, kind) catch return) orelse return;
+        var existing = (updatepkg.verifiedExistingInstall(request.alloc, request.state_path, feed, release.version_text, kind) catch |err| {
+            if (request.manual) {
+                if (updateBusyMessage(err)) |message| {
+                    completion.manual_kind = .err;
+                    completion.manual_message = request.alloc.dupe(u8, message) catch null;
+                }
+            }
+            return;
+        }) orelse return;
         existing.deinit(request.alloc);
         completion.action = .install;
         return;
@@ -3279,6 +3287,7 @@ test "update worker OOM clears running and releases its detached lifetime" {
     delivery.retain();
     updateCheckThreadMain(request);
     try std.testing.expect(!delivery.update_running.load(.acquire));
+    try std.testing.expect(delivery.update_completion_lost.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), delivery.refs.load(.acquire));
 }
 
@@ -3290,6 +3299,7 @@ test "update completion post failure clears running and frees its payload" {
     completion.* = .{ .alloc = std.testing.allocator, .manual_message = try std.testing.allocator.dupe(u8, "status") };
     postUpdateCheckCompletion(delivery, completion);
     try std.testing.expect(!delivery.update_running.load(.acquire));
+    try std.testing.expect(delivery.update_completion_lost.load(.acquire));
     try std.testing.expect(delivery.pop() == null);
 }
 
@@ -3378,6 +3388,29 @@ test "a manual update check reports a failure as an error and a result as inform
     try std.testing.expectEqual(UpdateNotice.Action.download, found.action);
     try std.testing.expectEqual(HostBannerKind.info, found.manual_kind);
     try std.testing.expectEqual(@as(?[]u8, null), found.manual_message);
+
+    // A check-only request can find an installer in use by another copy.
+    state.staged_kind = .installer;
+    state.staged_version = try alloc.dupe(u8, state.last_seen_version.?);
+    state.staged_feed_url = try alloc.dupe(u8, state.release_feed_url.?);
+    try updatepkg.saveState(state_path, &state);
+    {
+        var lock = try updatepkg.tryLockStaging(alloc, state_path);
+        defer lock.close();
+        var busy = try testRunUpdateCheck(alloc, state_path, true, false);
+        defer busy.deinit();
+        try std.testing.expectEqual(HostBannerKind.err, busy.manual_kind);
+        try std.testing.expectEqualStrings(updateBusyMessage(error.UpdateStagingBusy).?, busy.manual_message.?);
+    }
+    state.apply_requested_at = 123;
+    try updatepkg.saveState(state_path, &state);
+    var pending = try testRunUpdateCheck(alloc, state_path, true, false);
+    defer pending.deinit();
+    try std.testing.expectEqual(HostBannerKind.err, pending.manual_kind);
+    try std.testing.expectEqualStrings(updateBusyMessage(error.InstallerApplyPending).?, pending.manual_message.?);
+    var background = try testRunUpdateCheck(alloc, state_path, false, false);
+    defer background.deinit();
+    try std.testing.expect(background.manual_message == null);
 }
 
 test "the update check's banner keeps a failure up and lets a result count down" {
@@ -3547,9 +3580,17 @@ fn appendInnoQuotedArg(
     try buf.append(alloc, '"');
 }
 
+fn finishUpdateWithoutResult(delivery: *AppDelivery) void {
+    // Publish before giving up the worker slot. The wake needs no payload
+    // allocation. If the queue is full, the pump already has work to drain.
+    delivery.update_completion_lost.store(true, .release);
+    delivery.update_running.store(false, .release);
+    _ = delivery.wake(c.WM_WINHOSTTY_WAKE);
+}
+
 fn postUpdateCheckCompletion(delivery: *AppDelivery, completion: *UpdateCheckCompletion) void {
     if (delivery.post(c.WM_WINHOSTTY_UPDATE, .{ .update = completion })) return;
-    delivery.update_running.store(false, .release);
+    finishUpdateWithoutResult(delivery);
     var payload: AppDeliveryPayload = .{ .update = completion };
     payload.deinit();
 }

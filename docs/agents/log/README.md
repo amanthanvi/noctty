@@ -535,7 +535,8 @@ Each item names an area file and the paths and symbols its entries cover.
   value that is a Windows command line and its write-back
   (`src/config/editor_command.zig` `EditorCommand.formatEntry`),
   `--config-file` and
-  `startup_cwd` on reload, diagnostics shown in the GUI, conditional replay
+  `startup_cwd` on reload, diagnostics shown in the GUI, the updater policy
+  gate (`src/apprt/win32/app.zig` `updateConfigIncomplete`), conditional replay
   (`Replay.Iterator`, `Config.finalize`, `loadTheme`, `changeConditionalState`,
   the `editor-command` decision `Config.parsedFieldHook` records on
   `Replay.Step.arg`), command-line values put

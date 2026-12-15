@@ -1800,6 +1800,7 @@ pub const App = struct {
             self.drainPendingTabMoves();
             self.drainPendingHandoffs();
             self.applyPendingProfileDiscovery();
+            self.recoverLostUpdateCompletion();
 
             const result = sys.GetMessageW(&msg, null, 0, 0);
             if (result == -1) return lastError();
@@ -3460,7 +3461,7 @@ pub const App = struct {
         if (self.update_auto_check_started) return;
         if (!self.automaticUpdateChecksEnabled()) return;
         // A settings change may have cancelled the previous worker. Its
-        // completion will restart the check with the new configuration.
+        // completion or the pump's recovery path will retry the new policy.
         if (self.delivery) |delivery| if (delivery.update_running.load(.acquire)) return;
 
         self.update_auto_check_started = true;
@@ -4007,14 +4008,25 @@ pub const App = struct {
         self.clearUpdateNotice();
     }
 
+    fn recoverLostUpdateCompletion(self: *App) void {
+        const delivery = self.delivery orelse return;
+        if (!delivery.update_completion_lost.load(.acquire)) return;
+        // The UI may already have started a new check. Never reset its
+        // progress or start a second worker while its result is pending.
+        if (delivery.update_running.load(.acquire)) return;
+        delivery.update_completion_lost.store(false, .release);
+        self.finishInterruptedUpdate();
+    }
+
+    fn finishInterruptedUpdate(self: *App) void {
+        self.restoreDownloadNotice();
+        if (self.update_startup_ready and self.updateRecheckWanted()) self.maybeScheduleAutomaticUpdateCheck();
+    }
+
     pub fn handleUpdateCheckCompletion(self: *App, completion: *UpdateCheckCompletion) void {
         if (self.delivery) |delivery| {
             delivery.update_running.store(false, .release);
-            if (delivery.update_cancelled.load(.acquire)) {
-                self.restoreDownloadNotice();
-                if (self.update_startup_ready and self.updateRecheckWanted()) self.maybeScheduleAutomaticUpdateCheck();
-                return;
-            }
+            if (delivery.update_cancelled.load(.acquire)) return self.finishInterruptedUpdate();
         }
 
         // The old notice offers Install (staged installer from the old feed)
@@ -4040,6 +4052,58 @@ pub const App = struct {
         const notice = self.update_notice orelse return;
         if (notice.action != .cancel and notice.action != .cancelling) return;
         self.setUpdateNotice(notice.version_text.?, notice.release_url.?, .download, notice.feed_url) catch self.clearUpdateNotice();
+    }
+
+    test "a lost update completion restores retry and rechecks the current policy once idle" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var surface: Surface = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .surfaces = &.{.{ .storage = &surface, .register = true }},
+        });
+        defer session.deinit();
+        const delivery = try AppDelivery.create();
+        defer delivery.release();
+        app.delivery = delivery;
+        defer app.delivery = null;
+        defer app.clearUpdateNotice();
+        defer app.stopUpdateRecheckTimer();
+        app.running = true;
+        app.ui_thread_id = 1;
+        defer app.ui_thread_id = 0;
+        app.update_startup_ready = true;
+        app.config.@"auto-update-channel" = .stable;
+        app.config.@"auto-update" = .off;
+        for ([_]UpdateNotice.Action{ .cancel, .cancelling }) |action| {
+            try app.setUpdateNotice("3.0.0", "https://mirror.invalid/notes", action, "https://mirror.invalid/latest");
+            delivery.update_running.store(true, .release);
+            delivery.update_completion_lost.store(true, .release);
+            app.recoverLostUpdateCompletion();
+            try std.testing.expectEqual(action, app.update_notice.?.action);
+            delivery.update_running.store(false, .release);
+            app.recoverLostUpdateCompletion();
+            try std.testing.expectEqual(UpdateNotice.Action.download, app.update_notice.?.action);
+            try std.testing.expect(!delivery.update_completion_lost.load(.acquire));
+            try std.testing.expect(app.update_recheck_timer_id == null);
+        }
+
+        delivery.update_running.store(true, .release);
+        app.resetUpdateChecks();
+        app.config.@"auto-update" = .check;
+        // Force synchronous feed rejection so this test starts no network worker.
+        app.config.@"auto-update-feed-url" = "http://invalid";
+        app.maybeScheduleAutomaticUpdateCheck();
+        try std.testing.expect(!app.update_auto_check_started);
+        delivery.update_completion_lost.store(true, .release);
+        delivery.update_running.store(false, .release);
+        app.recoverLostUpdateCompletion();
+        try std.testing.expect(app.update_auto_check_started);
+        try std.testing.expect(app.update_recheck_timer_id != null);
+        try std.testing.expect(!delivery.update_running.load(.acquire));
     }
 
     test "Download cannot move an offer to a different feed" {

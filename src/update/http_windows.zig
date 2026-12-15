@@ -51,6 +51,7 @@ const Context = struct {
     read_len: usize = 0,
     limit_ms: i32,
     cancelled: CancelFlag,
+    test_wait_started: if (builtin.is_test) ?*std.Io.Event else void = if (builtin.is_test) null else {},
 
     fn checkCancelled(self: *const Context) !void {
         if (self.cancelled) |flag| if (flag.load(.acquire)) return error.UpdateCancelled;
@@ -73,6 +74,7 @@ const Context = struct {
 
     fn waitForCompletion(self: *Context) !void {
         const io = updateIo();
+        if (builtin.is_test) if (self.test_wait_started) |started| started.set(io);
         const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{
             .raw = .fromMilliseconds(self.limit_ms),
             .clock = .awake,
@@ -406,7 +408,7 @@ const FakePeer = struct {
     stop: std.Io.Event = .unset,
     cancel_on_stall: ?*std.atomic.Value(bool) = null,
     cancel_time: std.Io.Timestamp = undefined,
-    prefix_read: std.Io.Event = .unset,
+    body_wait_started: std.Io.Event = .unset,
     head: [4096]u8 = undefined,
     head_len: usize = 0,
 
@@ -417,12 +419,13 @@ const FakePeer = struct {
 
     fn stall(self: *FakePeer) void {
         if (self.cancel_on_stall) |flag| {
-            // Let the client enter the pending wait. For a stalled body,
-            // synchronize on consumption of the entire initial fragment.
-            if (self.mode == .body) self.prefix_read.waitTimeout(std.testing.io, .{
-                .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
-            }) catch return;
-            self.pause(100);
+            if (self.mode == .body) {
+                self.body_wait_started.waitTimeout(std.testing.io, .{
+                    .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
+                }) catch return;
+            } else {
+                self.pause(100);
+            }
             self.cancel_time = .now(std.testing.io, .awake);
             flag.store(true, .release);
         }
@@ -574,7 +577,9 @@ test "update HTTP cancellation interrupts stalled TLS, headers and body before t
                 n += len;
             }
             try std.testing.expectEqualStrings("abc", &prefix);
-            peer.prefix_read.set(std.testing.io);
+            // Arm the event after reading the prefix so the peer cancels
+            // while discardBody owns a pending operation.
+            response.context.test_wait_started = &peer.body_wait_started;
             try std.testing.expectError(error.UpdateCancelled, response.discardBody(alloc, 3));
             try std.testing.expect(response.context.closed);
         }
