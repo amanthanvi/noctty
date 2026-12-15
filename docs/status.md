@@ -274,14 +274,14 @@ Win32-validated VT protocol coverage is tracked in
   with `auto-update-feed-url`) on launch, unless a check succeeded in the
   last 24 hours, and never replaces binaries silently. A copy left open checks
   again every six hours (the 24 hour limit still applies).
-- `auto-update = download` stages only releases whose checksum metadata and
-  Authenticode signatures both verify. Portable ZIPs additionally require a
-  publisher-signed manifest covering every payload file; releases without it
-  stay on the release-page path. Installer-managed installs launch the verified
-  installer; portable installs apply a verified ZIP on the next launch and roll
-  back an unconfirmed or failed startup. Applying a staged update is always
-  user-initiated, and Install asks first when a terminal still has a running
-  program. The relaunch after an installer-managed Install was checked by
+- Both **Download** and `auto-update = download` verify the release against
+  its checksum metadata and check Authenticode signatures before staging.
+  Portable ZIPs additionally require a publisher-signed manifest covering
+  every payload file. Releases without it stay on the release-page path.
+  Setup-managed installs launch the verified installer. Portable installs
+  apply a verified ZIP on the next launch and roll back an unconfirmed or
+  failed startup. Install always asks for confirmation before closing
+  windows and sessions. The relaunch after an installer-managed Install was checked by
   unit tests and the installer compile, not on a real install. Details in
   [windows.md](windows.md#updates).
 

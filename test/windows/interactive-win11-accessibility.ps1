@@ -6239,6 +6239,7 @@ try {
             Updates = @(
                 @{ Name = 'Auto-update mode'; Type = [System.Windows.Automation.ControlType]::ComboBox },
                 @{ Name = 'Auto-update channel'; Type = [System.Windows.Automation.ControlType]::ComboBox },
+                @{ Name = 'Update feed URL'; Type = [System.Windows.Automation.ControlType]::Edit },
                 @{ Name = 'Search settings'; Type = [System.Windows.Automation.ControlType]::Edit },
                 @{ Name = 'Save'; Type = [System.Windows.Automation.ControlType]::Button },
                 @{ Name = 'Discard changes'; Type = [System.Windows.Automation.ControlType]::Button }

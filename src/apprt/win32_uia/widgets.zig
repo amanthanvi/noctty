@@ -2458,6 +2458,8 @@ pub const ChromeControlState = struct {
     selection_container: ?*const fn (*anyopaque) ?*ChromeControlProvider = null,
     close_bounds: ?*const fn (*anyopaque, usize) ?com.UiaRect = null,
     close_invoke: ?*const fn (*anyopaque, usize) bool = null,
+    /// For buttons whose action can change before a posted click is delivered.
+    button_invoke: ?*const fn (*anyopaque, usize) bool = null,
     toggled: ?*const fn (*anyopaque, usize) bool = null,
     range_value: ?*const fn (*anyopaque) ChromeRangeValue = null,
     /// Overrides the role's default keyboard focusability, for a control
@@ -2959,6 +2961,9 @@ pub const ChromeControlProvider = struct {
         const self = fromInvoke(p);
         if (!self.available()) return com.UIA_E_ELEMENTNOTAVAILABLE;
         if (self.state.role != .button) return com.UIA_E_INVALIDOPERATION;
+        if (self.state.button_invoke) |invoke| {
+            return if (invoke(self.state.ctx, self.state.tag)) com.S_OK else com.UIA_E_ELEMENTNOTAVAILABLE;
+        }
         return postButtonClicked(self.hwnd);
     }
 

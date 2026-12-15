@@ -1,6 +1,6 @@
 # Privacy policy
 
-Last updated: 16 October 2026
+Last updated 14 December 2026
 
 This policy covers Noctty, the Windows terminal published by Aman Thanvi at
 [github.com/amanthanvi/noctty](https://github.com/amanthanvi/noctty): the app
@@ -26,16 +26,17 @@ published release files, such as Scoop or WinGet, install the same app.
   unless a check succeeded in the last 24 hours. While a window stays open it
   tries again about every six hours, and still sends no request if a check
   succeeded in the last 24 hours. A failed check is retried at the next of
-  those attempts or at the next start. Pre-release builds do not check on
-  their own.
-- **Check for Updates** in the command palette asks right away, even with
-  automatic checks off. In a pre-release build it opens the releases page in
-  your browser instead.
+  those attempts or at the next start. The prerelease channel skips
+  automatic checks. Safe mode and problems that prevent Noctty from reading
+  your update settings block both automatic and manual checks.
+- On the stable channel, **Check for Updates** in the command palette asks
+  right away, even with automatic checks off. Choosing **Download** checks
+  the release again and requests its files if the version still matches.
 - The request carries no account, identifier, or information about your PC
   or how you use Noctty. It sends standard HTTP headers, including a single
-  user-agent value, `noctty-updater`. As with any web request, GitHub sees
+  user-agent value, `noctty-updater`. As with any web request, the server sees
   your IP address.
-- With `auto-update = download`, Noctty also downloads the new release's
+- **Download** and `auto-update = download` fetch the new release's
   checksum file and installer (for a portable copy, its ZIP and file
   manifest). The file names show your PC's architecture (x64 or ARM64) and
   whether the copy is portable. While Noctty verifies a download's
@@ -43,8 +44,11 @@ published release files, such as Scoop or WinGet, install the same app.
   check for revoked certificates.
 - `auto-update = off` stops the automatic check. The `auto-update-feed-url`
   setting or the `NOCTTY_UPDATE_FEED_URL` environment variable sends checks
-  to a feed you choose instead of GitHub, and downloads to the addresses that
-  feed lists.
+  to a feed you choose. An internal mirror keeps update requests, including
+  downloads and redirects, on its own HTTPS host and port. Official Noctty
+  releases on GitHub use GitHub’s API and download hosts. An invalid or
+  unreachable override stops the check without contacting GitHub. Clearing
+  both overrides restores GitHub as the default.
 - GitHub handles these requests under the
   [GitHub General Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
   GitHub counts downloads of release files and shows the totals publicly.

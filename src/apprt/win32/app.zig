@@ -339,8 +339,6 @@ test "win32 safe mode reload keeps recovery without loading config" {
     try app.settingsReconcileDisk(&config, &config, true);
 }
 
-const releases_url = updatepkg.releases_url;
-
 const lifecycle_class_name = std.unicode.utf8ToUtf16LeStringLiteral("noctty.win32.lifecycle");
 
 const shell_open: LPCWSTR = std.unicode.utf8ToUtf16LeStringLiteral("open");
@@ -997,11 +995,15 @@ pub const App = struct {
     pane_divider_held_vks: [768]u8 = @splat(0),
     quick_terminal_keyboard_diagnostic_logged: bool = false,
     update_notice: ?UpdateNotice = null,
+    update_notice_revision: usize = 0,
     /// The host whose banner button started the running update action, so
     /// its feedback lands in the window the user is looking at. Set only for
     /// the length of that synchronous call (`Host.activateBannerButton`).
     update_action_host: ?*Host = null,
     update_auto_check_started: bool = false,
+    /// Committed config only. A theme preview loads a different set of
+    /// diagnostics and cannot grant permission to use the default feed.
+    update_config_incomplete: bool = false,
     /// Repeating thread timer that re-runs the automatic check in a process
     /// that stays open for days. See `update_recheck_interval_ms`.
     update_recheck_timer_id: ?UINT_PTR = null,
@@ -1191,7 +1193,7 @@ pub const App = struct {
         /// Install, once it is confirmed: for an installer copy
         /// `applyStagedUpdate` reaches `ShellExecuteW`, so it runs from the
         /// loop like the opens do.
-        apply_staged_update,
+        apply_staged_update: usize,
         elevated_window: struct { parameters: [:0]u8, cwd: ?[]const u8 },
 
         fn deinit(self: DeferredOpen, alloc: Allocator) void {
@@ -1264,6 +1266,7 @@ pub const App = struct {
             .startup_profile_picker = detectStartupProfilePicker(core_app.alloc),
             .explicit_startup_working_directory = detectExplicitStartupWorkingDirectory(core_app.alloc),
         };
+        self.update_config_incomplete = updateConfigIncomplete(&self.config);
         // Install before any host window exists, so the very first
         // SetWinEventHook registration already has somewhere to deliver.
         win32.cloak_event_app = self;
@@ -2895,6 +2898,7 @@ pub const App = struct {
 
     pub fn closeMessageWindow(self: *App) void {
         const delivery = self.delivery orelse return;
+        delivery.update_cancelled.store(true, .release);
         delivery.close();
         while (delivery.pop()) |value| {
             var payload = value;
@@ -3420,8 +3424,30 @@ pub const App = struct {
         _ = delivery.wake(c.WM_WINHOSTTY_WAKE);
     }
 
+    fn updateConfigIncomplete(config: *const configpkg.Config) bool {
+        // A skipped line has no key. It could have disabled updates or
+        // selected a private feed. Ignore unrelated field diagnostics.
+        // Themes can supply update keys too. An include that failed
+        // path expansion is blanked by Path.expand. Empty input itself
+        // clears the list or is omitted by RepeatablePath.parseCLI.
+        if (settings_patch.unreadConfigFile(config) != null) return true;
+        for (config.@"config-file".value.items) |include| if (include.len() == 0) return true;
+        for (config._diagnostics.items()) |diag| {
+            if (std.mem.startsWith(u8, diag.key, "auto-update") or
+                std.mem.eql(u8, diag.key, "config-file") or
+                std.mem.startsWith(u8, diag.message, "line is longer than ") or
+                std.mem.startsWith(u8, diag.message, "error opening config-file ") or
+                (std.mem.startsWith(u8, diag.message, "config-file ") and
+                    std.mem.indexOf(u8, diag.message, ": not reading because file type is ") != null) or
+                std.mem.startsWith(u8, diag.message, "failed to load theme ") or
+                std.mem.startsWith(u8, diag.message, "not reading theme from ")) return true;
+        }
+        return false;
+    }
+
     fn automaticUpdateChecksEnabled(self: *const App) bool {
-        return self.config.@"auto-update" != .off and
+        return !self.safe_mode and !self.update_config_incomplete and
+            self.config.@"auto-update" != .off and
             self.config.@"auto-update-channel" == .stable and
             self.ui_thread_id != 0;
     }
@@ -3429,6 +3455,9 @@ pub const App = struct {
     pub fn maybeScheduleAutomaticUpdateCheck(self: *App) void {
         if (self.update_auto_check_started) return;
         if (!self.automaticUpdateChecksEnabled()) return;
+        // A settings change may have cancelled the previous worker. Its
+        // completion will restart the check with the new configuration.
+        if (self.delivery) |delivery| if (delivery.update_running.load(.acquire)) return;
 
         self.update_auto_check_started = true;
         self.runAutomaticUpdateCheck();
@@ -3470,7 +3499,7 @@ pub const App = struct {
     /// left alone: the check would only re-verify it (and for a portable ZIP
     /// re-extract it) while the user may be about to press Install.
     fn updateRecheckWanted(self: *const App) bool {
-        if (self.update_notice) |notice| if (notice.staged) return false;
+        if (self.update_notice) |notice| if (notice.action == .install or notice.action == .cancel or notice.action == .cancelling) return false;
         return self.running and self.registry.windows.items.len > 0 and self.automaticUpdateChecksEnabled();
     }
 
@@ -3509,9 +3538,9 @@ pub const App = struct {
         try std.testing.expect(app.updateRecheckWanted());
         // A staged notice that is already up is left alone; an unstaged one
         // is not, since a newer release should replace it.
-        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", true);
+        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", .install, "https://example.invalid/latest");
         try std.testing.expect(!app.updateRecheckWanted());
-        app.update_notice.?.staged = false;
+        app.update_notice.?.action = .download;
         try std.testing.expect(app.updateRecheckWanted());
         app.update_notice.?.deinit(std.testing.allocator);
         app.update_notice = null;
@@ -3567,6 +3596,61 @@ pub const App = struct {
         }
     }
 
+    test "update policy rejects skipped config input and invalid modes but allows unrelated problems" {
+        var config = try configpkg.Config.default(std.testing.allocator);
+        defer config.deinit();
+        const arena = config._arena.?.allocator();
+        try config._diagnostics.append(arena, .{ .key = "font-size", .message = "invalid value" });
+        try std.testing.expect(!updateConfigIncomplete(&config));
+        try config._diagnostics.append(arena, .{ .key = "auto-update", .message = "invalid value" });
+        try std.testing.expect(updateConfigIncomplete(&config));
+        var skipped = try configpkg.Config.default(std.testing.allocator);
+        defer skipped.deinit();
+        try skipped._diagnostics.append(skipped._arena.?.allocator(), .{ .message = "line is longer than 4094 bytes and was skipped" });
+        try std.testing.expect(updateConfigIncomplete(&skipped));
+    }
+
+    test "update checks require readable includes and themes" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        const alloc = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "policy");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "policy/updates", .data = "auto-update = off\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "broken-theme", .data = "\xff\xfe\x00\xd8" });
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+        defer alloc.free(root);
+        const path = try std.fs.path.join(alloc, &.{ root, "config.ghostty" });
+        defer alloc.free(path);
+        var directory = try configpkg.Config.default(alloc);
+        defer directory.deinit();
+        try std.testing.expectEqual(.@"error", directory.loadOptionalFile(alloc, root));
+        try std.testing.expect(updateConfigIncomplete(&directory));
+
+        const Case = struct { line: []const u8, incomplete: bool };
+        for ([_]Case{
+            .{ .line = "config-file = policy/updates", .incomplete = false },
+            .{ .line = "config-file = ?missing", .incomplete = false },
+            .{ .line = "config-file = missing", .incomplete = true },
+            .{ .line = "config-file = policy", .incomplete = true },
+            .{ .line = "config-file = \"updates-off.conf", .incomplete = true },
+            .{ .line = "theme = broken-theme", .incomplete = true },
+        }) |case| {
+            const line = if (std.mem.startsWith(u8, case.line, "theme"))
+                try std.fmt.allocPrint(alloc, "theme = {s}\\broken-theme\n", .{root})
+            else
+                try std.fmt.allocPrint(alloc, "{s}\n", .{case.line});
+            defer alloc.free(line);
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = line });
+            var config = try configpkg.Config.default(alloc);
+            defer config.deinit();
+            try config.loadFile(alloc, path);
+            try config.loadRecursiveFiles(alloc);
+            try config.finalize();
+            try std.testing.expectEqual(case.incomplete, updateConfigIncomplete(&config));
+        }
+    }
+
     test "the first automatic check arms the recheck timer once" {
         if (builtin.os.tag != .windows) return error.SkipZigTest;
 
@@ -3582,6 +3666,14 @@ pub const App = struct {
         app.ui_thread_id = 1;
         defer app.ui_thread_id = 0;
         defer app.stopUpdateRecheckTimer();
+        app.safe_mode = true;
+        app.maybeScheduleAutomaticUpdateCheck();
+        try std.testing.expect(!app.update_auto_check_started);
+        app.safe_mode = false;
+        app.update_config_incomplete = true;
+        app.maybeScheduleAutomaticUpdateCheck();
+        try std.testing.expect(!app.update_auto_check_started);
+        app.update_config_incomplete = false;
         app.maybeScheduleAutomaticUpdateCheck();
         try std.testing.expect(app.update_auto_check_started);
         const timer_id = app.update_recheck_timer_id.?;
@@ -3603,9 +3695,17 @@ pub const App = struct {
             force: bool,
             manual: bool,
             respect_dismissal: bool,
+            requested_version: ?[]const u8 = null,
         },
     ) !void {
-        if (self.ui_thread_id == 0) return;
+        if (self.ui_thread_id == 0 or self.update_apply_queued or self.update_apply_in_flight) return;
+        if (self.safe_mode or self.update_config_incomplete) {
+            if (opts.manual) try self.showUpdateInfo(.err, if (self.safe_mode)
+                "Restart outside safe mode to check for updates."
+            else
+                "Update settings could not be read reliably. Fix the config problems and reload before checking.");
+            return;
+        }
 
         const delivery = self.delivery orelse return;
         const current = delivery.update_running.cmpxchgStrong(false, true, .acq_rel, .acquire);
@@ -3618,18 +3718,27 @@ pub const App = struct {
         const request = try std.heap.page_allocator.create(UpdateCheckRequest);
         errdefer std.heap.page_allocator.destroy(request);
 
-        // The ignored-feed note has to come from the resolver, not from the
-        // config value alone: NOCTTY_UPDATE_FEED_URL is also a feed source
-        // and it is also dropped when it is not HTTPS.
-        const resolved_feed = try updatepkg.resolveReleaseFeed(
-            self.core_app.alloc,
+        delivery.update_cancelled.store(false, .release);
+        const worker_feed = updatepkg.resolveReleaseFeedUrl(
+            std.heap.page_allocator,
             self.config.@"auto-update-feed-url",
-        );
-        const release_feed_url = resolved_feed.url;
-        defer self.core_app.alloc.free(release_feed_url);
-        // Only a copy that can apply a staged update gets one downloaded.
-        // The notice for any other falls back to "Open Release".
-        const stage_kind = self.updateStageKind();
+        ) catch |err| {
+            if (opts.manual) try self.showUpdateInfo(.err, switch (err) {
+                error.InvalidConfiguredUpdateFeed => "Invalid update feed. Enter an HTTPS URL with a valid host and no credentials, query or fragment in Settings.",
+                error.InvalidEnvironmentUpdateFeed => "Invalid NOCTTY_UPDATE_FEED_URL. Use an HTTPS URL with a valid host and no credentials, query or fragment.",
+                else => "Unable to resolve the update feed.",
+            });
+            return err;
+        };
+        errdefer std.heap.page_allocator.free(worker_feed);
+        if (opts.requested_version != null and !std.mem.eql(u8, worker_feed, self.update_notice.?.feed_url)) {
+            // An environment override can change independently of a reload.
+            self.clearUpdateNotice();
+            try self.showUpdateInfo(.err, "The update feed changed. Check for updates again.");
+            return error.UpdateFeedChanged;
+        }
+        const requested = if (opts.requested_version) |version| try std.heap.page_allocator.dupe(u8, version) else null;
+        errdefer if (requested) |version| std.heap.page_allocator.free(version);
 
         // The detached worker must not borrow the core allocator's lifetime.
         // Page allocator storage and a retained channel remain valid after UI exit.
@@ -3637,8 +3746,6 @@ pub const App = struct {
         errdefer std.heap.page_allocator.free(state_path);
         const current_version_string = try std.heap.page_allocator.dupe(u8, build_config.version_string);
         errdefer std.heap.page_allocator.free(current_version_string);
-        const worker_feed = try std.heap.page_allocator.dupe(u8, release_feed_url);
-        errdefer std.heap.page_allocator.free(worker_feed);
 
         request.* = .{
             .alloc = std.heap.page_allocator,
@@ -3649,16 +3756,24 @@ pub const App = struct {
             .release_feed_url = worker_feed,
             .force = opts.force,
             .manual = opts.manual,
-            .ignored_feed_source = resolved_feed.ignored_non_https,
+            .requested_version = requested,
+            .cancelled = &delivery.update_cancelled,
             .respect_dismissal = opts.respect_dismissal,
-            .download = stage_kind != null,
-            .staged_kind = stage_kind orelse .installer,
+            .download = requested != null or self.updateStageKind() != null,
+            .staged_kind = self.installKind().stagedKind(),
         };
 
         delivery.retain();
         errdefer delivery.release();
         const thread = try std.Thread.spawn(.{}, updateCheckThreadMain, .{request});
         thread.detach();
+        if (opts.requested_version) |version| {
+            // The worker owns the request now. A failed UI allocation must
+            // not unwind its storage or release its channel.
+            self.setUpdateNotice(version, self.update_notice.?.release_url.?, .cancel, self.update_notice.?.feed_url) catch |err| {
+                log.warn("failed to display update progress err={}", .{err});
+            };
+        }
     }
 
     /// Run the jump list's deferred startup profile discovery off the UI
@@ -3858,8 +3973,28 @@ pub const App = struct {
         self.handleProfileDiscovery(&completion);
     }
 
+    fn cancelUpdateCheck(self: *App) void {
+        if (self.delivery) |delivery| {
+            if (delivery.update_running.load(.acquire)) delivery.update_cancelled.store(true, .release);
+        }
+    }
+
+    fn resetUpdateChecks(self: *App) void {
+        self.cancelUpdateCheck();
+        self.stopUpdateRecheckTimer();
+        self.update_auto_check_started = false;
+        self.clearUpdateNotice();
+    }
+
     pub fn handleUpdateCheckCompletion(self: *App, completion: *UpdateCheckCompletion) void {
-        if (self.delivery) |delivery| delivery.update_running.store(false, .release);
+        if (self.delivery) |delivery| {
+            delivery.update_running.store(false, .release);
+            if (delivery.update_cancelled.load(.acquire)) {
+                self.restoreDownloadNotice();
+                if (self.update_startup_ready and self.updateRecheckWanted()) self.maybeScheduleAutomaticUpdateCheck();
+                return;
+            }
+        }
 
         // The old notice offers Install (staged installer from the old feed)
         // or Open Release (release URL from the old feed). Once the check
@@ -3868,10 +4003,11 @@ pub const App = struct {
         if (completion.clear_stale_notice) self.clearUpdateNotice();
 
         if (completion.release) |release| {
-            self.setUpdateNotice(release.version_text, release.release_url, completion.staged) catch |err| {
+            self.setUpdateNotice(release.version_text, release.release_url, completion.action, completion.feed_url) catch |err| {
                 log.warn("failed to surface update notice err={}", .{err});
             };
         }
+        if (completion.release == null) self.restoreDownloadNotice();
         if (completion.manual_message) |message| {
             self.showUpdateInfo(completion.manual_kind, message) catch |err| {
                 log.warn("failed to show updater status message err={}", .{err});
@@ -3879,19 +4015,90 @@ pub const App = struct {
         }
     }
 
-    fn setUpdateNotice(self: *App, version_text: []const u8, release_url: []const u8, staged: bool) !void {
-        if (self.update_notice) |*notice| {
+    fn restoreDownloadNotice(self: *App) void {
+        const notice = self.update_notice orelse return;
+        if (notice.action != .cancel and notice.action != .cancelling) return;
+        self.setUpdateNotice(notice.version_text.?, notice.release_url.?, .download, notice.feed_url) catch self.clearUpdateNotice();
+    }
+
+    test "Download cannot move an offer to a different feed" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var session: TestSession = .{};
+        try session.init(.{ .core_app = &core_app, .app = &app });
+        defer session.deinit();
+        const delivery = try AppDelivery.create();
+        defer delivery.release();
+        app.delivery = delivery;
+        defer app.delivery = null;
+        app.ui_thread_id = 1;
+        defer app.ui_thread_id = 0;
+        app.config.@"auto-update-channel" = .stable;
+        app.config.@"auto-update-feed-url" = "https://second.invalid/latest";
+        try app.setUpdateNotice("3.0.0", "https://first.invalid/notes", .download, "https://first.invalid/latest");
+        defer app.clearUpdateNotice();
+        try std.testing.expectError(error.UpdateFeedChanged, app.openUpdateNotice());
+        try std.testing.expect(app.update_notice == null);
+        try std.testing.expect(!delivery.update_running.load(.acquire));
+    }
+
+    test "cancelling Download or changing update settings discards the late Install action" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var session: TestSession = .{};
+        try session.init(.{ .core_app = &core_app, .app = &app });
+        defer session.deinit();
+        const delivery = try AppDelivery.create();
+        defer delivery.release();
+        app.delivery = delivery;
+        defer app.delivery = null;
+        defer app.clearUpdateNotice();
+        const version = "3.0.0";
+        const page = "https://mirror.invalid/notes";
+        var late: UpdateCheckCompletion = .{
+            .alloc = std.testing.allocator,
+            .release = .{ .version_text = @constCast(version), .release_url = @constCast(page) },
+            .action = .install,
+        };
+        for ([_]bool{ false, true }) |change_settings| {
+            try app.setUpdateNotice(version, page, .cancel, "https://mirror.invalid/latest");
+            delivery.update_running.store(true, .release);
+            delivery.update_cancelled.store(false, .release);
+            if (change_settings) {
+                app.config.@"auto-update" = .off;
+                app.resetUpdateChecks();
+            } else {
+                try app.openUpdateNotice();
+                try std.testing.expectEqual(UpdateNotice.Action.cancelling, app.update_notice.?.action);
+                try app.openUpdateNotice();
+                try std.testing.expectEqual(UpdateNotice.Action.cancelling, app.update_notice.?.action);
+            }
+            try std.testing.expect(delivery.update_cancelled.load(.acquire));
+            app.handleUpdateCheckCompletion(&late);
+            try std.testing.expect(!delivery.update_running.load(.acquire));
+            if (change_settings) {
+                try std.testing.expect(app.update_notice == null);
+                try std.testing.expect(app.update_recheck_timer_id == null);
+            } else {
+                try std.testing.expectEqual(UpdateNotice.Action.download, app.update_notice.?.action);
+                try std.testing.expectEqualStrings(page, app.update_notice.?.release_url.?);
+            }
+        }
+    }
+
+    fn setUpdateNotice(self: *App, version_text: []const u8, release_url: []const u8, action: UpdateNotice.Action, feed_url: []const u8) !void {
+        if (self.update_notice) |notice| {
             if (ownedBytesEquals(notice.version_text, version_text) and
                 ownedBytesEquals(notice.release_url, release_url) and
-                notice.staged == staged)
-            {
-                return;
-            }
-            notice.deinit(self.core_app.alloc);
-            self.update_notice = null;
+                std.mem.eql(u8, notice.feed_url, feed_url) and notice.action == action) return;
         }
-
-        self.update_notice = try UpdateNotice.init(self.core_app.alloc, version_text, release_url, staged);
+        // A transition can borrow the old notice's version and release URL.
+        const replacement = try UpdateNotice.init(self.core_app.alloc, version_text, release_url, action, feed_url);
+        if (self.update_notice) |*notice| notice.deinit(self.core_app.alloc);
+        self.update_notice = replacement;
+        self.invalidateInstallConsent();
         // Announce it once: in the window the user is in, else the first.
         const foreground = sys.GetForegroundWindow();
         var announcer: ?*Host = if (self.registry.hosts.items.len > 0) self.registry.hosts.items[0] else null;
@@ -3901,31 +4108,51 @@ pub const App = struct {
         for (self.registry.hosts.items) |host| host.updateNoticeChanged(host == announcer);
     }
 
+    // Session-close consent belongs to the notice that prompted it. The
+    // prompt can outlive a config reload or a check in a second window.
+    fn invalidateInstallConsent(self: *App) void {
+        self.update_notice_revision +%= 1;
+        for (self.registry.hosts.items) |host| {
+            if (host.showsConfirm(&updateApplyConfirmAccept, self)) host.cancelConfirmIfOwnedBy(self);
+        }
+    }
+
     fn clearUpdateNotice(self: *App) void {
         if (self.update_notice) |*notice| {
             notice.deinit(self.core_app.alloc);
             self.update_notice = null;
+            self.invalidateInstallConsent();
             for (self.registry.hosts.items) |host| host.updateNoticeChanged(false);
         }
     }
 
     pub fn openUpdateNotice(self: *App) !void {
         const notice = self.update_notice orelse return;
-        if (notice.staged) {
-            if (!self.canApplyStagedUpdate()) {
-                if (isPortableModeActive(self.core_app.alloc)) {
-                    try self.showUpdateInfo(.err, updateApplyFailureMessage(error.NoStagedPortableInstall));
+        switch (notice.action) {
+            .open_release => try self.openUrl(notice.release_url.?),
+            .download => try self.scheduleUpdateCheck(.{
+                .force = true,
+                .manual = true,
+                .respect_dismissal = false,
+                .requested_version = notice.version_text.?,
+            }),
+            .cancel => {
+                self.cancelUpdateCheck();
+                if (self.delivery) |delivery| {
+                    if (delivery.update_running.load(.acquire))
+                        return self.setUpdateNotice(notice.version_text.?, notice.release_url.?, .cancelling, notice.feed_url);
+                }
+                self.restoreDownloadNotice();
+            },
+            .cancelling => {},
+            .install => {
+                if (!self.canApplyStagedUpdate()) {
+                    try self.showUpdateInfo(.err, updateApplyFailureMessage(error.NoStagedWindowsInstall));
                     return;
                 }
-                if (notice.release_url) |url| {
-                    try self.openUrl(url);
-                    return;
-                }
-            }
-            try self.requestApplyStagedUpdate();
-            return;
+                self.requestApplyStagedUpdate();
+            },
         }
-        try self.openUrl(notice.release_url.?);
     }
 
     /// A staged notice is recorded too, or it would come back at every launch.
@@ -3933,6 +4160,7 @@ pub const App = struct {
     /// manual check can offer it again without downloading.
     pub fn dismissUpdateNotice(self: *App) void {
         if (self.update_notice == null) return;
+        self.cancelUpdateCheck();
         const state_path = updatepkg.defaultStatePath(self.core_app.alloc) catch |err| {
             log.warn("failed to resolve updater state path err={}", .{err});
             self.clearUpdateNotice();
@@ -3945,7 +4173,7 @@ pub const App = struct {
     fn dismissUpdateNoticeAt(self: *App, state_path: []const u8) void {
         const notice = self.update_notice orelse return;
         if (notice.version_text) |version_text| {
-            updatepkg.recordDismissal(self.core_app.alloc, state_path, version_text) catch |err| {
+            updatepkg.recordDismissal(self.core_app.alloc, state_path, version_text, notice.feed_url) catch |err| {
                 log.warn("failed to record updater dismissal err={}", .{err});
             };
         }
@@ -3968,7 +4196,10 @@ pub const App = struct {
         defer alloc.free(root);
         const state_path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
         defer alloc.free(state_path);
+        const feed = "https://example.invalid/latest";
         var staged: updatepkg.State = .{
+            .release_feed_url = try alloc.dupe(u8, feed),
+            .last_seen_version = try alloc.dupe(u8, "1.3.200"),
             .staged_version = try alloc.dupe(u8, "1.3.200"),
             .staged_kind = .installer,
             .staged_installer_path = try alloc.dupe(u8, "setup.exe"),
@@ -3978,7 +4209,7 @@ pub const App = struct {
         try updatepkg.saveState(state_path, &staged);
 
         for ([_]bool{ true, false }) |is_staged| {
-            app.update_notice = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", is_staged);
+            app.update_notice = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", if (is_staged) .install else .download, feed);
             app.dismissUpdateNoticeAt(state_path);
             try std.testing.expectEqual(@as(?UpdateNotice, null), app.update_notice);
 
@@ -3992,6 +4223,12 @@ pub const App = struct {
 
     pub fn applyStagedUpdate(self: *App) !void {
         if (self.update_apply_in_flight) return;
+        if (self.delivery) |delivery| {
+            if (delivery.update_running.load(.acquire)) {
+                try self.showUpdateInfo(.info, "Wait for the update check to finish, then press Install again.");
+                return;
+            }
+        }
         self.update_apply_in_flight = true;
         errdefer self.update_apply_in_flight = false;
         const state_path = try updatepkg.defaultStatePath(self.core_app.alloc);
@@ -4009,6 +4246,13 @@ pub const App = struct {
         const expected_kind: updatepkg.portable_apply.StagedKind =
             if (isPortableModeActive(self.core_app.alloc)) .portable else .installer;
 
+        // Other copies share this staging directory. Never wait on the
+        // UI thread for another process to finish its download.
+        var stage_lock = updatepkg.tryLockForApply(self.core_app.alloc, state_path) catch |err| {
+            self.showUpdateApplyFailure(err);
+            return err;
+        };
+        defer stage_lock.close();
         var staged = updatepkg.verifyStagedWindowsInstall(
             self.core_app.alloc,
             state_path,
@@ -4019,6 +4263,15 @@ pub const App = struct {
             return err;
         };
         defer staged.deinit(self.core_app.alloc);
+        // Another process can stage a different version while the session
+        // confirmation is open. Consent belongs to the displayed release.
+        if (self.update_notice == null or self.update_notice.?.action != .install or
+            !std.mem.eql(u8, self.update_notice.?.feed_url, release_feed_url) or
+            !ownedBytesEquals(self.update_notice.?.version_text, staged.version_text))
+        {
+            self.showUpdateApplyFailure(error.UpdateStateChangedDuringStaging);
+            return error.UpdateStateChangedDuringStaging;
+        }
 
         const install_dir = currentInstallDir(self.core_app.alloc) catch |err| {
             self.showUpdateApplyFailure(err);
@@ -4027,7 +4280,7 @@ pub const App = struct {
         defer self.core_app.alloc.free(install_dir);
 
         if (staged.kind == .portable) {
-            updatepkg.recordPortableApplyPending(self.core_app.alloc, state_path, 0) catch |err| {
+            updatepkg.recordPortableApplyPending(self.core_app.alloc, state_path, release_feed_url, &staged) catch |err| {
                 self.showUpdateApplyFailure(err);
                 return err;
             };
@@ -4679,6 +4932,11 @@ pub const App = struct {
                     .app => {
                         if (builtin.is_test and test_app_config_clone_fails) return error.OutOfMemory;
                         var config = try value.config.clone(self.core_app.alloc);
+                        const incomplete = updateConfigIncomplete(&config);
+                        const updates_changed = incomplete != self.update_config_incomplete or
+                            self.config.changed(&config, .@"auto-update") or
+                            self.config.changed(&config, .@"auto-update-channel") or
+                            self.config.changed(&config, .@"auto-update-feed-url");
                         // Profile lists are built from these keys, so a change to
                         // any of them drops every list the hosts and the jump
                         // list hold, as a new `ssh-config-hosts` does.
@@ -4771,8 +5029,10 @@ pub const App = struct {
                                 if (scrollbars) |_| scrollbars = err else |_| {}
                             };
                         }
-                        // A reload that turns automatic checks on in a process
-                        // that started with them off (or on another channel).
+                        // Only a committed change can start or stop network
+                        // work. Drop actions based on the previous feed too.
+                        self.update_config_incomplete = incomplete;
+                        if (updates_changed) self.resetUpdateChecks();
                         if (self.registry.windows.items.len > 0 and self.update_startup_ready) self.maybeScheduleAutomaticUpdateCheck();
                         self.settings_window.externalConfigChanged(&self.config, self.config_revision);
                         self.refreshConfigProblems();
@@ -5265,8 +5525,7 @@ pub const App = struct {
 
             .check_for_updates => {
                 if (self.config.@"auto-update-channel" != .stable) {
-                    _ = try self.showHostBanner(target, .info, "Automatic prerelease update checks are not supported yet. Opening releases.");
-                    try self.openUrl(releases_url);
+                    _ = try self.showHostBanner(target, .info, "Choose the stable channel in Settings to check for updates.");
                     return true;
                 }
 
@@ -9513,14 +9772,14 @@ pub const App = struct {
     /// Install ends every session the way a quit does, for an installed or a
     /// portable copy alike, so it asks the same way, in the same place. The
     /// answer queues `applyStagedUpdate`.
-    pub fn requestApplyStagedUpdate(self: *App) !void {
+    pub fn requestApplyStagedUpdate(self: *App) void {
         // Before the prompt, so nobody is asked to close their sessions for an
         // install that then declines.
         if (self.settingsHoldInstall()) return;
-        if (!self.session_ending) {
-            if (self.askBeforeAppClose(.update, &updateApplyConfirmAccept, self.update_action_host)) return;
-        }
-        try self.queueApplyStagedUpdate();
+        if (self.session_ending) return;
+        // A click aimed at Cancel may still be queued when that button
+        // becomes Install. Only the separate confirmation can queue apply.
+        _ = self.askBeforeAppClose(.update, &updateApplyConfirmAccept, self.update_action_host);
     }
 
     /// Quit asks about unsaved Settings edits and resumes the quit once they
@@ -9545,16 +9804,17 @@ pub const App = struct {
     /// again does nothing.
     pub fn queueApplyStagedUpdate(self: *App) !void {
         if (self.update_apply_queued or self.update_apply_in_flight) return;
-        try self.deferShellRequest(.apply_staged_update);
+        try self.deferShellRequest(.{ .apply_staged_update = self.update_notice_revision });
         self.update_apply_queued = true;
     }
 
     /// Where to ask, and about how many terminals, before an app-wide close
     /// that `on_accept` confirms: null when `confirm-close-surface` asks about
-    /// none. The prompt already open comes first, then `near_host`'s window,
-    /// then a shown window with such a terminal.
+    /// none, except that installs always ask. Prefer an existing prompt,
+    /// then the window the user chose, then a shown window.
     pub fn pendingCloseAsk(
         self: *App,
+        scope: CloseScope,
         on_accept: *const fn (userdata: ?*anyopaque) void,
         near_host: ?*Host,
     ) ?struct { count: usize, host: *Host } {
@@ -9568,7 +9828,11 @@ pub const App = struct {
             count += host_count;
             if (busy == null or (!busy.?.isShown() and host.isShown())) busy = host;
         }
-        if (count == 0) return null;
+        if (count == 0) {
+            if (scope != .update) return null;
+            const host = open orelse near_host orelse self.registry.nextHostAfter(null) orelse return null;
+            return .{ .count = 0, .host = host };
+        }
         var prompt_host = open orelse busy.?;
         if (open == null) if (near_host) |host| {
             if (host.tabs.items.len > 0) prompt_host = host;
@@ -9577,14 +9841,14 @@ pub const App = struct {
     }
 
     /// Raise the prompt `pendingCloseAsk` finds for an app-wide close that
-    /// `on_accept` resumes. False when no terminal needs asking about.
+    /// `on_accept` resumes. False when no prompt can be shown or is needed.
     fn askBeforeAppClose(
         self: *App,
         scope: CloseScope,
         on_accept: *const fn (userdata: ?*anyopaque) void,
         near_host: ?*Host,
     ) bool {
-        const ask = self.pendingCloseAsk(on_accept, near_host) orelse return false;
+        const ask = self.pendingCloseAsk(scope, on_accept, near_host) orelse return false;
         ask.host.askBeforeClosing(scope, ask.count, on_accept, self);
         return true;
     }
@@ -9983,7 +10247,10 @@ pub const App = struct {
             },
             // Off the queue now, so a later answer queues again if this one
             // is held or fails.
-            .apply_staged_update => self.update_apply_queued = false,
+            .apply_staged_update => |revision| {
+                self.update_apply_queued = false;
+                if (revision != self.update_notice_revision) return;
+            },
             else => {},
         }
         if (self.test_shell_request) |hook| return hook(self, request);
@@ -15108,6 +15375,14 @@ test "win32 the confirmed install is queued for the message loop and asked once"
     try std.testing.expectEqual(@as(usize, 1), Hook.applies);
     try std.testing.expect(!app.update_apply_queued);
     try std.testing.expect(!app.runDeferredOpens());
+    try std.testing.expectEqual(@as(usize, 1), Hook.applies);
+
+    // Replacing the notice between consent and dispatch invalidates it.
+    updateApplyConfirmAccept(&app);
+    try app.setUpdateNotice("1.3.201", "https://example.invalid/release", .install, "https://example.invalid/latest");
+    defer app.clearUpdateNotice();
+    try std.testing.expect(app.runDeferredOpens());
+    try std.testing.expect(!app.update_apply_queued);
     try std.testing.expectEqual(@as(usize, 1), Hook.applies);
 
     // One that was dispatched but not completed (held, or failed) can be asked

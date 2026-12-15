@@ -197,11 +197,11 @@ Noctty from scripts and the command line, see
 
 - **No telemetry.** On its own, Noctty goes online only to check for updates,
   from GitHub Releases unless you set another update feed.
-- **Updates** are checked when Noctty starts and about every six hours while a
-  window stays open, but no request is made if a check succeeded in the last
-  24 hours. Nothing is installed until you start the update yourself. Set
-  `auto-update = off` to stop checking, or `auto-update = download` to have
-  Noctty download and verify the update ahead of time.
+- In **Settings → Updates**, turn off automatic checks, choose automatic
+  downloads or point Noctty at an [internal mirror](docs/windows.md#using-an-internal-mirror).
+  By default, Noctty checks for stable releases and asks before downloading.
+  On setup-managed and portable copies, choose **Download**, then **Install**
+  when you are ready to close your sessions. Noctty verifies the update first.
 - **Crash dumps** stay on your PC in `%LOCALAPPDATA%\noctty\crash` and are
   never uploaded.
 

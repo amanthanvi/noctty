@@ -223,6 +223,8 @@ pub const WM_WINHOSTTY_RENDERER_SWITCHED = WM_APP + 17;
 /// the handler that opened that loop, and arms the App's re-wake timer
 /// instead (`App.noteTabMoveWake`).
 pub const WM_WINHOSTTY_TAB_MOVE = WM_APP + 18;
+/// WPARAM identifies the banner revision, LPARAM the invoked child button.
+pub const WM_WINHOSTTY_BANNER_INVOKE = WM_APP + 19;
 
 pub const PM_NOREMOVE: UINT = 0x0000;
 pub const PM_REMOVE: UINT = 0x0001;

@@ -3970,51 +3970,31 @@ term: []const u8 = "xterm-ghostty",
 /// Available since: 1.2.0
 @"async-backend": AsyncBackend = .auto,
 
-/// Control the auto-update functionality of noctty.
+/// Choose how noctty checks for stable releases. Installation always
+/// requires your approval and closes all running sessions.
 ///
-/// The Windows runtime supports stable update checks backed by GitHub
-/// Releases. Downloads are staged only after checksum verification and a
-/// valid Windows Authenticode signature check on the installer.
+/// * `check` (default) checks in the background and offers Download.
+/// * `download` also downloads and verifies the update in the background.
+/// * `off` stops background checks and downloads. Check for Updates in the
+///   command palette still works on demand.
 ///
-/// Valid values are:
-///
-///  * `off` - Disable auto-updates.
-///  * `check` - Check for updates and notify the user if an update is
-///    available, but do not automatically install the update.
-///  * `download` - Check for updates, automatically download the update,
-///    notify the user, but do not automatically apply the update. Windows
-///    stages only signed, checksum-matching installer releases and can launch
-///    the verified staged installer after a user click.
+/// Setup-managed and portable-marker copies can install verified updates.
+/// Other copies offer the release page. Automatic checks reuse a successful
+/// result for 24 hours.
 @"auto-update": ?AutoUpdate = null,
 
-/// The HTTPS release-feed URL used for stable auto-update checks.
+/// HTTPS URL of a stable release in GitHub Releases JSON format. A mirror
+/// must host the release page, downloads and redirects on the same host
+/// and port. Use a URL without credentials, a query string or a fragment.
+/// Invalid overrides stop checks. Checksum, signature and publisher
+/// verification always apply.
 ///
-/// The default is noctty's latest GitHub Release API endpoint. Changing the
-/// feed does not weaken checksum, Authenticode, or pinned-publisher-key
-/// verification of downloaded installers. For tests and diagnostics,
-/// `NOCTTY_UPDATE_FEED_URL` can override the default when this option is not
-/// set. Precedence is explicit config, then the environment variable, then the
-/// compiled-in default.
+/// Leave blank to use NOCTTY_UPDATE_FEED_URL or, if that is also blank,
+/// noctty's latest GitHub release. See Updates in docs/windows.md.
 @"auto-update-feed-url": ?[:0]const u8 = null,
 
-/// The release channel to use for auto-updates.
-///
-/// The default value of this matches the release channel of the currently
-/// running noctty version. If you download a pre-release version of noctty
-/// then this will be set to `tip` and you will receive pre-release updates.
-/// If you download a stable version of noctty then this will be set to
-/// `stable` and you will receive stable updates.
-///
-/// Valid values are:
-///
-///  * `stable` - Stable, tagged releases such as "1.0.0".
-///  * `tip` - Pre-release versions generated from each commit to the
-///    main branch. This is the version that was in use during private
-///    beta testing by thousands of people. It is generally stable but
-///    will likely have more bugs than the stable channel.
-///
-/// The Windows updater only checks the `stable` channel. `tip` remains a
-/// manual prerelease channel.
+/// The default follows this build. The built-in updater checks the
+/// `stable` channel only. Choose `tip` to manage prereleases manually.
 @"auto-update-channel": ?build_config.ReleaseChannel = null,
 
 /// This is set by the CLI parser for deinit.
@@ -4132,17 +4112,9 @@ fn loadReplay(self: *Config, alloc: Allocator, it: *Replay.Iterator) !void {
 /// `path` must be resolved and absolute.
 pub fn loadFile(self: *Config, alloc: Allocator, path: []const u8) !void {
     assert(std.fs.path.isAbsolute(path));
-    var file = file_load.open(global.io(), path) catch |err| switch (err) {
-        error.NotAFile => {
-            log.warn(
-                "config-file {s}: not reading because it is not a file",
-                .{path},
-            );
-            return;
-        },
-
-        else => return err,
-    };
+    // Propagate NotAFile too. A directory at the default path must be
+    // recorded by loadOptionalFile as an unread configuration source.
+    var file = try file_load.open(global.io(), path);
     defer file.close(global.io());
 
     try self.loadFsFile(alloc, &file, path, .config);

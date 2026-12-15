@@ -948,10 +948,11 @@ pub const Host = struct {
     banner_placement: ChildPlacement = .{},
     banner_prev_proc: ?*const anyopaque = null,
     banner_uia_provider: ?*win32_uia.ChromeControlProvider = null,
-    /// Open Release or Install (control 1914) and the close button or
+    /// The current update action (control 1914) and the close button or
     /// Dismiss (1915): BUTTON children of the banner, indexed by
     /// `BannerButton`.
     banner_buttons: [2]?HWND = .{ null, null },
+    banner_revision: usize = 0,
     banner_button_placements: [2]ChildPlacement = .{ .{}, .{} },
     banner_button_uia_providers: [2]?*win32_uia.ChromeControlProvider = .{ null, null },
     /// The content area and top `layout` last gave the banner;
@@ -2709,6 +2710,14 @@ pub const Host = struct {
         try preview.finalize();
         App.forgetLaunchLayout(preview);
         try configpkg.pane_launch.keepSources(preview, running);
+        // This preview skips the normal config-change path. Keep the
+        // committed network policy, including the lifetime of its URL.
+        preview.@"auto-update" = running.@"auto-update";
+        preview.@"auto-update-channel" = running.@"auto-update-channel";
+        preview.@"auto-update-feed-url" = if (running.@"auto-update-feed-url") |url|
+            try preview._arena.?.allocator().dupeSentinel(u8, url, 0)
+        else
+            null;
     }
 
     pub fn swapRuntimeConfigFromPalette(self: *Host, new_config: configpkg.Config) configpkg.Config {
@@ -6587,7 +6596,15 @@ pub const Host = struct {
         self.finishBannerChange();
     }
 
+    // The same HWND can go from Cancel to Install while a press or an
+    // asynchronous UIA invocation is outstanding. Neither transfers.
+    fn invalidateBannerPress(self: *Host) void {
+        self.banner_revision +%= 1;
+        if (self.bannerButtonOf(sys.GetCapture()) != null) _ = sys.ReleaseCapture();
+    }
+
     fn finishBannerChange(self: *Host) void {
+        self.invalidateBannerPress();
         self.banner_announce_pending = false;
         // A message raised behind a prompt that keeps its body (a program's,
         // or a user's paste) is not shown there (`overlay_view.confirmBody`):
@@ -6606,6 +6623,7 @@ pub const Host = struct {
     /// The app's update notice appeared, changed or went away. `announce`
     /// is true on one host only, so a reader hears a new notice once.
     pub fn updateNoticeChanged(self: *Host, announce: bool) void {
+        if (self.banner_text == null) self.invalidateBannerPress();
         // A message set with `setBanner` takes the banner's place, and stays
         // what the banner says and announces. A notice that an overlay keeps
         // off screen is announced when it comes on (`syncBannerChild`).
@@ -6759,7 +6777,7 @@ pub const Host = struct {
         host.active_tab = 0;
         try host.refreshModeIndicatorAt(1600);
         try std.testing.expectEqualStrings("COPY MODE", bannerUiaName(@ptrCast(&host), 0, &name));
-        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", false);
+        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", .open_release, "https://example.invalid/latest");
         defer {
             app.update_notice.?.deinit(std.testing.allocator);
             app.update_notice = null;
@@ -6807,7 +6825,11 @@ pub const Host = struct {
     fn bannerActions(self: *const Host) chrome_layout.BannerActions {
         if (self.banner_text == null) {
             if (self.mode_indicator_text != null) return .mode;
-            if (self.app.update_notice) |notice| return if (notice.staged) .update_staged else .update;
+            if (self.app.update_notice) |notice| return switch (notice.action) {
+                .install => .update_staged,
+                .cancelling => .update_cancelling,
+                else => .update,
+            };
         }
         return .close;
     }
@@ -7200,14 +7222,21 @@ pub const Host = struct {
 
     fn bannerButtonLabel(self: *const Host, button: BannerButton) [:0]const u16 {
         if (self.banner_text != null) return std.unicode.utf8ToUtf16LeStringLiteral("\u{00D7}");
-        const staged = if (self.app.update_notice) |notice| notice.staged else false;
+        const action: UpdateNotice.Action = if (self.app.update_notice) |notice| notice.action else .open_release;
         return switch (button) {
-            .primary => if (staged)
-                std.unicode.utf8ToUtf16LeStringLiteral("Install")
-            else
-                std.unicode.utf8ToUtf16LeStringLiteral("Open Release"),
+            .primary => switch (action) {
+                inline else => |a| std.unicode.utf8ToUtf16LeStringLiteral(comptime a.label()),
+            },
             .dismiss => std.unicode.utf8ToUtf16LeStringLiteral("Dismiss"),
         };
+    }
+
+    fn bannerButtonUiaInvoke(ctx: *anyopaque, tag: usize) bool {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        const banner = self.banner_hwnd orelse return false;
+        if (!self.bannerShown() or !self.banner_button_placements[tag].visible) return false;
+        const child = self.banner_buttons[tag] orelse return false;
+        return sys.PostMessageW(banner, c.WM_WINHOSTTY_BANNER_INVOKE, self.banner_revision, @bitCast(@intFromPtr(child))) != 0;
     }
 
     /// A button's UIA name. F6 lands on a button, not on the banner's text,
@@ -7218,7 +7247,7 @@ pub const Host = struct {
             return std.fmt.bufPrint(buf, "Close: {s}", .{utf8BoundedPrefix(text, buf.len -| 7)}) catch "Close";
         }
         const notice = self.app.update_notice orelse return "";
-        const label = if (notice.staged) "Install" else "Open Release";
+        const label = notice.action.label();
         return switch (@as(BannerButton, @fromBackingInt(@intCast(tag)))) {
             .primary => if (notice.message_text) |text|
                 std.fmt.bufPrint(buf, "{s}: {s}", .{ label, utf8BoundedPrefix(text, buf.len -| label.len -| 2) }) catch label
@@ -7495,7 +7524,7 @@ pub const Host = struct {
 
         // Never press these here: Dismiss writes the real update state and
         // Open Release starts a browser.
-        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", false);
+        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", .open_release, "https://example.invalid/latest");
         defer {
             app.update_notice.?.deinit(std.testing.allocator);
             app.update_notice = null;
@@ -7506,20 +7535,43 @@ pub const Host = struct {
         try std.testing.expect(bannerTestVisible(dismiss));
         var name_buf: [256]u8 = undefined;
         try std.testing.expectEqualStrings(
-            "Update available: noctty 1.3.200 is ready on GitHub Releases.",
+            "noctty 1.3.200 is available on the release page.",
             bannerUiaName(@ptrCast(&host), 0, &name_buf),
         );
         try std.testing.expectEqualStrings(
-            "Open Release: Update available: noctty 1.3.200 is ready on GitHub Releases.",
+            "Open Release: noctty 1.3.200 is available on the release page.",
             bannerButtonUiaName(@ptrCast(&host), @backingInt(BannerButton.primary), &name_buf),
         );
         try std.testing.expectEqualStrings("Dismiss update notice", bannerButtonUiaName(@ptrCast(&host), @backingInt(BannerButton.dismiss), &name_buf));
-        // A staged update offers Install instead, in the label and the name.
-        app.update_notice.?.staged = true;
+        // Each transition changes both the visible label and the UIA name.
+        inline for (.{ UpdateNotice.Action.download, UpdateNotice.Action.cancel }) |action| {
+            app.update_notice.?.action = action;
+            try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral(comptime action.label()), host.bannerButtonLabel(.primary));
+            try std.testing.expect(std.mem.startsWith(u8, bannerButtonUiaName(@ptrCast(&host), @backingInt(BannerButton.primary), &name_buf), action.label()));
+        }
+        app.update_notice.?.action = .cancelling;
+        host.updateNoticeChanged(true);
+        try std.testing.expect(!bannerTestVisible(primary));
+        try std.testing.expect(bannerTestVisible(dismiss));
+        app.update_notice.?.action = .cancel;
+        host.updateNoticeChanged(true);
+        try std.testing.expect(bannerTestVisible(primary));
+        // Start a press on Cancel. Completion must disarm it before
+        // release. Never deliver a click to a live update action here.
+        _ = sys.SendMessageW(primary, c.WM_LBUTTONDOWN, 0, 0);
+        defer if (sys.GetCapture() == primary) {
+            _ = sys.ReleaseCapture();
+        };
+        try std.testing.expect(sys.GetCapture() == primary);
+        app.update_notice.?.action = .install;
+        host.updateNoticeChanged(true);
+        try std.testing.expect(sys.GetCapture() != primary);
+        _ = sys.SendMessageW(primary, c.WM_LBUTTONDBLCLK, 0, 0);
+        try std.testing.expect(sys.GetCapture() != primary);
         try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Install"), host.bannerButtonLabel(.primary));
         try std.testing.expect(std.mem.startsWith(u8, bannerButtonUiaName(@ptrCast(&host), @backingInt(BannerButton.primary), &name_buf), "Install: "));
         try std.testing.expectEqual(chrome_layout.BannerActions.update_staged, host.bannerActions());
-        app.update_notice.?.staged = false;
+        app.update_notice.?.action = .open_release;
         // Updates never count down.
         try std.testing.expectEqual(@as(?u64, null), host.banner_expires_at);
 
@@ -7544,7 +7596,16 @@ pub const Host = struct {
         bannerTestPress(&host, .dismiss);
         try std.testing.expectEqualStrings("Layout saved.", host.banner_text.?);
         host.overlay_mode = .none;
-        bannerTestPress(&host, .dismiss);
+        // An invocation for the previous message cannot dismiss its
+        // replacement. A fresh invocation must still work.
+        for ([_]bool{ true, false }) |replace| {
+            try std.testing.expect(bannerButtonUiaInvoke(@ptrCast(&host), @backingInt(BannerButton.dismiss)));
+            var queued: sys.MSG = undefined;
+            try std.testing.expect(sys.PeekMessageW(&queued, banner, c.WM_WINHOSTTY_BANNER_INVOKE, c.WM_WINHOSTTY_BANNER_INVOKE, c.PM_REMOVE) != 0);
+            if (replace) try host.setBanner(.info, "Saved again.");
+            _ = sys.DispatchMessageW(&queued);
+            if (replace) try std.testing.expectEqualStrings("Saved again.", host.banner_text.?);
+        }
         try std.testing.expectEqual(chrome_layout.BannerActions.update, host.bannerActions());
         try std.testing.expect(bannerTestVisible(banner));
         try std.testing.expect(bannerTestVisible(primary));
@@ -8482,6 +8543,7 @@ pub const Host = struct {
                     .role = .button,
                     .tag = i,
                     .name = &bannerButtonUiaName,
+                    .button_invoke = &bannerButtonUiaInvoke,
                 });
             }
         }
@@ -12843,7 +12905,14 @@ test "win32 a palette theme preview drops the startup launch-layout it parses ag
     try preview.loadIter(alloc, &args);
     var running = try configpkg.Config.default(alloc);
     defer running.deinit();
+    running.@"auto-update" = .off;
+    running.@"auto-update-channel" = .stable;
+    running.@"auto-update-feed-url" = "https://mirror.example/latest";
     try Host.finishPaletteThemeConfig(&preview, &running, theme);
+    try std.testing.expectEqual(configpkg.Config.AutoUpdate.off, preview.@"auto-update".?);
+    try std.testing.expect(preview.@"auto-update-channel" == .stable);
+    try std.testing.expectEqualStrings(running.@"auto-update-feed-url".?, preview.@"auto-update-feed-url".?);
+    try std.testing.expect(running.@"auto-update-feed-url".?.ptr != preview.@"auto-update-feed-url".?.ptr);
     // The theme loaded, so `finalize` replayed the command line over it.
     try std.testing.expectEqual(@as(u8, 0x10), preview.background.r);
     // `swapRuntimeConfigFromPalette` installs this as the app config, which

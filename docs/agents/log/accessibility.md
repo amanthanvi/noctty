@@ -7,6 +7,7 @@ Corrected in other files:
 - 2026-10-15 SMALL-04 A, item (2): its "the plain prompt for the front terminal still says 'A process is still running' in the same read-only case (left)" no longer holds; the terminal in front says its program has exited too. See the 2026-11-03 CONFIRM-EXITED-FRONT entry in chrome-overlays.md.
 
 See also:
+- Update banner consent (2026-12-14 in chrome-overlays.md) covers why a banner button's posted UIA Invoke must carry the displayed revision.
 - Where a GUI check runs (a private desktop by default; real input, the foreground and on-screen pixels only in a visible run), and the hidden-desktop suite's rule for a leaf, a UIA probe included (no real input: `InteractiveWin11RealInput` loads only outside hosted mode): the 2026-11-20 GUI-HIDDEN-DEFAULT-01 entry in test-harnesses.md.
 - A UIA client's "whole document" is the accessible window, `accessibleHistoryRows` (min(40,000 cells / columns, 500) history rows) plus the viewport, which `snapshotDocumentWindow` slides only with a scrolled viewport: 329 lines at 140 columns over a full 10,000,000-byte scrollback, measured: trap (1) of the 2026-11-20 WORKING-SET-01 entry in test-harnesses.md.
 - When the docked search's results chip raises its live region (only while the bar is open: a close announces nothing, and the reopen writes the chip before the layout shows it): trap (a) of the 2026-11-01 "Docked search is one per-pane module" entry in search-scrollbar.md.
