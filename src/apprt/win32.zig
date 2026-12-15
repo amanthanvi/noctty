@@ -1268,6 +1268,7 @@ pub const UpdateNotice = struct {
 
 pub const UpdateCheckRequest = struct {
     alloc: Allocator,
+    host_id: ?u32 = null,
     delivery: *AppDelivery,
     state_path: []u8,
     current_version: std.SemanticVersion,
@@ -1293,6 +1294,7 @@ pub const UpdateCheckRequest = struct {
 
 pub const UpdateCheckCompletion = struct {
     alloc: Allocator,
+    host_id: ?u32 = null,
     release: ?updatepkg.Release = null,
     feed_url: []u8 = &.{},
     manual_message: ?[]u8 = null,
@@ -3120,6 +3122,7 @@ pub fn updateCheckThreadMain(request: *UpdateCheckRequest) void {
 /// like a result does.
 fn runUpdateCheck(request: *const UpdateCheckRequest, completion: *UpdateCheckCompletion) void {
     const alloc = request.alloc;
+    completion.host_id = request.host_id;
     var outcome = updatepkg.checkLatestStableRelease(alloc, request.state_path, .{
         .current_version = request.current_version,
         .release_feed_url = request.release_feed_url,
@@ -3129,11 +3132,10 @@ fn runUpdateCheck(request: *const UpdateCheckRequest, completion: *UpdateCheckCo
     }) catch |err| {
         if (request.manual) {
             completion.manual_kind = .err;
-            completion.manual_message = std.fmt.allocPrint(
-                alloc,
-                "Unable to check the update feed ({s}).",
-                .{@errorName(err)},
-            ) catch null;
+            completion.manual_message = if (updateBusyMessage(err)) |message|
+                alloc.dupe(u8, message) catch null
+            else
+                std.fmt.allocPrint(alloc, "Unable to check the update feed ({s}).", .{@errorName(err)}) catch null;
         }
         return;
     };
@@ -3412,7 +3414,16 @@ test "the update check's banner keeps a failure up and lets a result count down"
     try std.testing.expectEqualStrings(result.manual_message.?, host.banner_text.?);
 }
 
+fn updateBusyMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.UpdateStagingBusy => "Another update is in progress. Try again when it finishes.",
+        error.InstallerApplyPending => "An installation is pending. Restart noctty after Setup finishes.",
+        else => null,
+    };
+}
+
 fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
+    if (updateBusyMessage(err)) |message| return alloc.dupe(u8, message);
     const detail = switch (err) {
         error.WindowsInstallNotEligible => "the release is missing a Windows installer or its checksum file",
         error.UpdateHttpTimeout => "the update server timed out. Try again later",
@@ -3471,8 +3482,8 @@ fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
 }
 
 pub fn updateApplyFailureMessage(err: anyerror) []const u8 {
+    if (updateBusyMessage(err)) |message| return message;
     return switch (err) {
-        error.UpdateStagingBusy => "Another update is in progress. Try Install again when it finishes.",
         error.UpdateStateChangedDuringStaging, error.InstallerVersionMismatch => "The staged version changed. Run Check for Updates again.",
         error.NoStagedWindowsInstall => "No verified staged update is available. Run Check for Updates again.",
         error.StagedInstallFeedMismatch => "The staged update came from a different update feed. Run Check for Updates again.",
@@ -16538,8 +16549,8 @@ test "win32 Install asks about running terminals on the window whose button was 
     try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
 
     // The real entry point asks the same way.
-    app.update_action_host = &host_b;
-    defer app.update_action_host = null;
+    app.update_action_host_id = host_b.id;
+    defer app.update_action_host_id = null;
     app.requestApplyStagedUpdate();
     try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
     try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);

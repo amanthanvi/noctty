@@ -102,6 +102,11 @@ pub const State = struct {
         return std.mem.eql(u8, self.release_feed_url orelse latest_stable_api_url, url);
     }
 
+    fn requireIdleStage(self: *const State) !void {
+        if (self.portable_apply_phase != null) return error.PortableUpdateTransactionActive;
+        if (self.staged_kind == .installer and self.apply_requested_at != 0) return error.InstallerApplyPending;
+    }
+
     /// Drop every staged-install field. Returns true when something was
     /// cleared, so the caller knows the on-disk state must be rewritten and
     /// any live update notice for that staged install is now stale.
@@ -336,14 +341,9 @@ const StagingWorkLock = struct {
     }
 };
 
-pub fn tryLockForApply(alloc: Allocator, state_path: []const u8) !StagingWorkLock {
-    return openStagingWorkLock(alloc, state_path, true) catch |err| switch (err) {
-        error.WouldBlock => error.UpdateStagingBusy,
-        else => err,
-    };
-}
-
-fn openStagingWorkLock(alloc: Allocator, state_path: []const u8, nonblocking: bool) !StagingWorkLock {
+/// Staging can span a network transfer or the elevation prompt in another
+/// process. Neither a worker nor the UI should wait for that process.
+pub fn tryLockStaging(alloc: Allocator, state_path: []const u8) !StagingWorkLock {
     const state_dir = std.fs.path.dirname(state_path) orelse return error.InvalidStatePath;
     var state_root = try openLockedStageDirectory(state_dir);
     errdefer state_root.close(updateIo());
@@ -360,12 +360,15 @@ fn openStagingWorkLock(alloc: Allocator, state_path: []const u8, nonblocking: bo
     }
     const lock_path = try std.fs.path.join(alloc, &.{ updates_dir, "staging-work.lock" });
     defer alloc.free(lock_path);
-    const work = try std.Io.Dir.createFileAbsolute(updateIo(), lock_path, .{
-        .lock_nonblocking = nonblocking,
+    const work = std.Io.Dir.createFileAbsolute(updateIo(), lock_path, .{
+        .lock_nonblocking = true,
         .read = true,
         .truncate = false,
         .lock = .exclusive,
-    });
+    }) catch |err| switch (err) {
+        error.WouldBlock => return error.UpdateStagingBusy,
+        else => return err,
+    };
     return .{ .state_root = state_root, .updates_root = updates_root, .work = work };
 }
 
@@ -736,7 +739,14 @@ fn invalidateForeignFeedState(
 ) !bool {
     if (state.releaseFeedMatches(release_feed_url)) return false;
 
-    if (state.portable_apply_phase != null) return error.PortableUpdateTransactionActive;
+    try state.requireIdleStage();
+    // An install holds the work lock from verification through recording
+    // its launch. We already hold the state lock, so only try the work
+    // lock, never wait for it. A check with no stage needs neither the
+    // work lock nor an updates directory.
+    var staging_lock = if (state.staged_kind != null) try tryLockStaging(alloc, state_path) else null;
+    defer if (staging_lock) |*lock| lock.close();
+
     // A state file is not authority to delete a path. Staging prunes old
     // versions under the locked updates directory on the next download.
     var dirty = state.downloads.installer or state.downloads.portable;
@@ -841,11 +851,11 @@ fn reuseStagedWindowsInstall(
 
     // Staging holds this lock for its whole run, so what is read below cannot
     // be replaced by another process half way through.
-    var staging_lock = try openStagingWorkLock(alloc, state_path, false);
+    var staging_lock = try tryLockStaging(alloc, state_path);
     defer staging_lock.close();
     var baseline = try loadState(alloc, state_path);
     defer baseline.deinit(alloc);
-    if (baseline.portable_apply_phase != null) return error.PortableUpdateTransactionActive;
+    try baseline.requireIdleStage();
     if (!stagedInstallMatches(&baseline, release_feed_url, version_text, kind)) return null;
 
     return verify(alloc, state_path, release_feed_url, kind) catch |err| {
@@ -894,11 +904,11 @@ fn stageWindowsInstallWithDownloader(
         return error.PortablePayloadManifestUnavailable;
     }
 
-    var staging_lock = try openStagingWorkLock(alloc, state_path, false);
+    var staging_lock = try tryLockStaging(alloc, state_path);
     defer staging_lock.close();
     var baseline = try loadState(alloc, state_path);
     defer baseline.deinit(alloc);
-    if (baseline.portable_apply_phase != null) return error.PortableUpdateTransactionActive;
+    try baseline.requireIdleStage();
     try pruneObsoleteStageDirectories(alloc, state_path, baseline.staged_version);
 
     const state_dir = std.fs.path.dirname(state_path) orelse return error.InvalidStatePath;
@@ -1064,6 +1074,8 @@ pub fn verifyStagedWindowsInstall(
     _ = stableVersion(version_text) catch return error.InvalidStagedVersion;
     const kind = state.staged_kind orelse return error.StagedKindMismatch;
     if (kind != expected_kind) return error.StagedKindMismatch;
+    // A second instance can still have an Install notice for this version.
+    if (kind == .installer) try state.requireIdleStage();
     var portable_layout: ?PortableStageLayout = null;
     defer if (portable_layout) |*layout| layout.deinit(alloc);
     if (kind == .portable) {
@@ -6917,9 +6929,62 @@ test "update state stays readable with long mirror URLs and rejects oversized re
     var loaded = try loadState(alloc, state_path);
     defer loaded.deinit(alloc);
     try std.testing.expectEqualStrings(long[0..8192], loaded.release_url.?);
-    var first = try tryLockForApply(alloc, state_path);
-    defer first.close();
-    try std.testing.expectError(error.UpdateStagingBusy, tryLockForApply(alloc, state_path));
+}
+
+test "update staging, reuse and a feed switch respect a competing installer handoff" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
+    defer alloc.free(path);
+    const feed: Feed = .{ .url = latest_stable_api_url };
+    var release = try StageReuseFake.withInstall(alloc, "1.3.200");
+    defer release.deinit(alloc);
+    StageReuseFake.reset();
+    const installer_path = try std.fs.path.join(alloc, &.{ root, "setup.exe" });
+    defer alloc.free(installer_path);
+    try saveState(path, &.{
+        .staged_version = release.version_text,
+        .staged_kind = .installer,
+        .staged_installer_path = installer_path,
+        .staged_sha256 = @constCast("00"),
+    });
+    const other: CheckOptions = .{
+        .current_version = .{ .major = 1, .minor = 0, .patch = 0 },
+        .release_feed_url = "https://mirror.invalid/latest",
+    };
+    const Fake = struct {
+        fn fetch(_: Allocator, _: Feed) !Release {
+            return error.TestReachedFeed;
+        }
+    };
+    {
+        // The first process is inside ShellExecuteW. The second must
+        // return while the lock is still held, including on a cache hit.
+        var first = try tryLockStaging(alloc, path);
+        defer first.close();
+        try std.testing.expectError(error.UpdateStagingBusy, StageReuseFake.stage(alloc, path, &release, .installer));
+        try std.testing.expectError(error.UpdateStagingBusy, stageWindowsInstallWithDownloader(alloc, path, feed, &release, .installer, StageReuseFake.download));
+        try std.testing.expectError(error.UpdateStagingBusy, checkLatestStableReleaseWithFetch(alloc, path, other, Fake.fetch));
+        try recordStagedApplyRequested(alloc, path, 1234);
+    }
+    // The work lock is now free, but the next startup still needs the
+    // record to decide whether the launched Setup succeeded.
+    try std.testing.expectError(error.InstallerApplyPending, checkLatestStableReleaseWithFetch(alloc, path, other, Fake.fetch));
+    try std.testing.expectError(error.InstallerApplyPending, StageReuseFake.stage(alloc, path, &release, .installer));
+    try std.testing.expectError(error.InstallerApplyPending, stageWindowsInstallWithDownloader(alloc, path, feed, &release, .installer, StageReuseFake.download));
+    try std.testing.expectError(error.InstallerApplyPending, verifyStagedWindowsInstall(alloc, path, feed.url, .installer));
+    try std.testing.expectEqual(@as(usize, 0), StageReuseFake.downloads);
+    try std.testing.expectEqual(@as(usize, 0), StageReuseFake.verify_calls);
+    const failure = (try takeFailedInstallerApply(alloc, path, other.current_version)).?;
+    defer alloc.free(failure);
+    try std.testing.expect(std.mem.indexOf(u8, failure, release.version_text) != null);
+    try std.testing.expectError(error.TestReachedFeed, checkLatestStableReleaseWithFetch(alloc, path, other, Fake.fetch));
+    var state = try loadState(alloc, path);
+    defer state.deinit(alloc);
+    try std.testing.expect(state.staged_version == null);
 }
 
 test "update staging leaves state lock available during stalled download" {

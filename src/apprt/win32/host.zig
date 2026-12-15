@@ -7090,8 +7090,8 @@ pub const Host = struct {
             .primary => {
                 // Install can destroy this host; only the app is used after.
                 const app = self.app;
-                app.update_action_host = self;
-                defer app.update_action_host = null;
+                app.update_action_host_id = self.id;
+                defer app.update_action_host_id = null;
                 app.openUpdateNotice() catch |err| {
                     log.warn("failed to open update notice err={}", .{err});
                 };

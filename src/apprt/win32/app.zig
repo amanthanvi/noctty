@@ -999,7 +999,7 @@ pub const App = struct {
     /// The host whose banner button started the running update action, so
     /// its feedback lands in the window the user is looking at. Set only for
     /// the length of that synchronous call (`Host.activateBannerButton`).
-    update_action_host: ?*Host = null,
+    update_action_host_id: ?u32 = null,
     update_auto_check_started: bool = false,
     /// Committed config only. A theme preview loads a different set of
     /// diagnostics and cannot grant permission to use the default feed.
@@ -3439,6 +3439,9 @@ pub const App = struct {
                 std.mem.startsWith(u8, diag.message, "error opening config-file ") or
                 (std.mem.startsWith(u8, diag.message, "config-file ") and
                     std.mem.indexOf(u8, diag.message, ": not reading because file type is ") != null) or
+                // A missing named theme and an invalid relative theme
+                // path use a different diagnostic from an absolute path.
+                std.mem.startsWith(u8, diag.message, "theme \"") or
                 std.mem.startsWith(u8, diag.message, "failed to load theme ") or
                 std.mem.startsWith(u8, diag.message, "not reading theme from ")) return true;
         }
@@ -3627,17 +3630,28 @@ pub const App = struct {
         try std.testing.expectEqual(.@"error", directory.loadOptionalFile(alloc, root));
         try std.testing.expect(updateConfigIncomplete(&directory));
 
-        const Case = struct { line: []const u8, incomplete: bool };
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var session: TestSession = .{};
+        try session.init(.{ .core_app = &core_app, .app = &app });
+        defer session.deinit();
+        app.ui_thread_id = 1;
+        defer app.ui_thread_id = 0;
+        app.config.@"auto-update-channel" = .stable;
+        const Case = struct { line: []const u8 = "", absolute_theme: ?[]const u8 = null, incomplete: bool };
         for ([_]Case{
             .{ .line = "config-file = policy/updates", .incomplete = false },
             .{ .line = "config-file = ?missing", .incomplete = false },
             .{ .line = "config-file = missing", .incomplete = true },
             .{ .line = "config-file = policy", .incomplete = true },
             .{ .line = "config-file = \"updates-off.conf", .incomplete = true },
-            .{ .line = "theme = broken-theme", .incomplete = true },
+            .{ .line = "theme = no-such-theme-update-policy", .incomplete = true },
+            .{ .line = "theme = relative/missing", .incomplete = true },
+            .{ .absolute_theme = "broken-theme", .incomplete = true },
+            .{ .absolute_theme = "missing-theme", .incomplete = true },
         }) |case| {
-            const line = if (std.mem.startsWith(u8, case.line, "theme"))
-                try std.fmt.allocPrint(alloc, "theme = {s}\\broken-theme\n", .{root})
+            const line = if (case.absolute_theme) |name|
+                try std.fmt.allocPrint(alloc, "theme = {s}\\{s}\n", .{ root, name })
             else
                 try std.fmt.allocPrint(alloc, "{s}\n", .{case.line});
             defer alloc.free(line);
@@ -3647,7 +3661,10 @@ pub const App = struct {
             try config.loadFile(alloc, path);
             try config.loadRecursiveFiles(alloc);
             try config.finalize();
-            try std.testing.expectEqual(case.incomplete, updateConfigIncomplete(&config));
+            app.update_config_incomplete = updateConfigIncomplete(&config);
+            app.config.@"auto-update" = config.@"auto-update";
+            try std.testing.expectEqual(case.incomplete, app.update_config_incomplete);
+            try std.testing.expectEqual(!case.incomplete and config.@"auto-update" != .off, app.automaticUpdateChecksEnabled());
         }
     }
 
@@ -3696,11 +3713,12 @@ pub const App = struct {
             manual: bool,
             respect_dismissal: bool,
             requested_version: ?[]const u8 = null,
+            host_id: ?u32 = null,
         },
     ) !void {
         if (self.ui_thread_id == 0 or self.update_apply_queued or self.update_apply_in_flight) return;
         if (self.safe_mode or self.update_config_incomplete) {
-            if (opts.manual) try self.showUpdateInfo(.err, if (self.safe_mode)
+            if (opts.manual) try self.showUpdateInfoIn(opts.host_id, .err, if (self.safe_mode)
                 "Restart outside safe mode to check for updates."
             else
                 "Update settings could not be read reliably. Fix the config problems and reload before checking.");
@@ -3710,7 +3728,7 @@ pub const App = struct {
         const delivery = self.delivery orelse return;
         const current = delivery.update_running.cmpxchgStrong(false, true, .acq_rel, .acquire);
         if (current != null) {
-            if (opts.manual) try self.showUpdateInfo(.info, "Update check already running.");
+            if (opts.manual) try self.showUpdateInfoIn(opts.host_id, .info, "Update check already running.");
             return;
         }
         errdefer delivery.update_running.store(false, .release);
@@ -3723,7 +3741,7 @@ pub const App = struct {
             std.heap.page_allocator,
             self.config.@"auto-update-feed-url",
         ) catch |err| {
-            if (opts.manual) try self.showUpdateInfo(.err, switch (err) {
+            if (opts.manual) try self.showUpdateInfoIn(opts.host_id, .err, switch (err) {
                 error.InvalidConfiguredUpdateFeed => "Invalid update feed. Enter an HTTPS URL with a valid host and no credentials, query or fragment in Settings.",
                 error.InvalidEnvironmentUpdateFeed => "Invalid NOCTTY_UPDATE_FEED_URL. Use an HTTPS URL with a valid host and no credentials, query or fragment.",
                 else => "Unable to resolve the update feed.",
@@ -3734,7 +3752,7 @@ pub const App = struct {
         if (opts.requested_version != null and !std.mem.eql(u8, worker_feed, self.update_notice.?.feed_url)) {
             // An environment override can change independently of a reload.
             self.clearUpdateNotice();
-            try self.showUpdateInfo(.err, "The update feed changed. Check for updates again.");
+            try self.showUpdateInfoIn(opts.host_id, .err, "The update feed changed. Check for updates again.");
             return error.UpdateFeedChanged;
         }
         const requested = if (opts.requested_version) |version| try std.heap.page_allocator.dupe(u8, version) else null;
@@ -3756,6 +3774,7 @@ pub const App = struct {
             .release_feed_url = worker_feed,
             .force = opts.force,
             .manual = opts.manual,
+            .host_id = opts.host_id,
             .requested_version = requested,
             .cancelled = &delivery.update_cancelled,
             .respect_dismissal = opts.respect_dismissal,
@@ -4009,7 +4028,7 @@ pub const App = struct {
         }
         if (completion.release == null) self.restoreDownloadNotice();
         if (completion.manual_message) |message| {
-            self.showUpdateInfo(completion.manual_kind, message) catch |err| {
+            self.showUpdateInfoIn(completion.host_id, completion.manual_kind, message) catch |err| {
                 log.warn("failed to show updater status message err={}", .{err});
             };
         }
@@ -4135,6 +4154,7 @@ pub const App = struct {
                 .manual = true,
                 .respect_dismissal = false,
                 .requested_version = notice.version_text.?,
+                .host_id = self.update_action_host_id,
             }),
             .cancel => {
                 self.cancelUpdateCheck();
@@ -4248,7 +4268,7 @@ pub const App = struct {
 
         // Other copies share this staging directory. Never wait on the
         // UI thread for another process to finish its download.
-        var stage_lock = updatepkg.tryLockForApply(self.core_app.alloc, state_path) catch |err| {
+        var stage_lock = updatepkg.tryLockStaging(self.core_app.alloc, state_path) catch |err| {
             self.showUpdateApplyFailure(err);
             return err;
         };
@@ -4379,13 +4399,12 @@ pub const App = struct {
     /// Updater feedback in the banner. A failure is `.err`, so it stays
     /// until dismissed instead of counting down like an `.info` message.
     fn showUpdateInfo(self: *App, kind: HostBannerKind, message: []const u8) !void {
-        // The window whose button was pressed, else the primary one. A host
-        // with no tab (its last one detached for undo) still shows a banner.
-        // Opening the release can pump messages, so check that the pressing
-        // window is still open before using it.
-        const pressed_in: ?*Host = if (self.update_action_host) |pressed| for (self.registry.hosts.items) |live| {
-            if (live == pressed) break pressed;
-        } else null else null;
+        return self.showUpdateInfoIn(self.update_action_host_id, kind, message);
+    }
+
+    fn showUpdateInfoIn(self: *App, host_id: ?u32, kind: HostBannerKind, message: []const u8) !void {
+        // A check can finish after the initiating window has closed.
+        const pressed_in = if (host_id) |id| self.registry.findHostById(id) else null;
         const host: ?*Host = pressed_in orelse blk: {
             if (self.registry.primarySurface()) |surface| if (surface.host) |value| break :blk value;
             break :blk if (self.registry.hosts.items.len > 0) self.registry.hosts.items[0] else null;
@@ -4412,19 +4431,30 @@ pub const App = struct {
         });
         defer session.deinit();
 
-        app.update_action_host = &second;
+        app.update_action_host_id = second.id;
         try app.showUpdateInfo(.err, "Install failed.");
         try std.testing.expectEqual(@as(?[:0]const u8, null), first.banner_text);
         try std.testing.expectEqualStrings("Install failed.", second.banner_text.?);
 
+        // The synchronous click is over when the worker answers.
+        var completion: UpdateCheckCompletion = .{
+            .alloc = std.testing.allocator,
+            .host_id = app.update_action_host_id,
+            .manual_kind = .err,
+            .manual_message = @constCast("Download failed."),
+        };
+        app.update_action_host_id = null;
+        app.handleUpdateCheckCompletion(&completion);
+        try std.testing.expect(first.banner_text == null);
+        try std.testing.expectEqualStrings("Download failed.", second.banner_text.?);
+
         // A pressing window that has since closed is not used.
         _ = app.registry.hosts.swapRemove(1);
-        try app.showUpdateInfo(.err, "Still failed.");
-        try std.testing.expectEqualStrings("Still failed.", first.banner_text.?);
+        app.handleUpdateCheckCompletion(&completion);
+        try std.testing.expectEqualStrings("Download failed.", first.banner_text.?);
 
         // With no pressed window and no surface to find the primary window
         // by, the first window answers rather than only the log.
-        app.update_action_host = null;
         try app.showUpdateInfo(.info, "Up to date.");
         try std.testing.expectEqualStrings("Up to date.", first.banner_text.?);
     }
@@ -5529,7 +5559,9 @@ pub const App = struct {
                     return true;
                 }
 
+                const surface = self.registry.findSurfaceForTarget(target);
                 try self.scheduleUpdateCheck(.{
+                    .host_id = if (surface) |source| source.host_id else self.empty_host_key_id,
                     .force = true,
                     .manual = true,
                     .respect_dismissal = false,
@@ -9779,7 +9811,8 @@ pub const App = struct {
         if (self.session_ending) return;
         // A click aimed at Cancel may still be queued when that button
         // becomes Install. Only the separate confirmation can queue apply.
-        _ = self.askBeforeAppClose(.update, &updateApplyConfirmAccept, self.update_action_host);
+        const near = if (self.update_action_host_id) |id| self.registry.findHostById(id) else null;
+        _ = self.askBeforeAppClose(.update, &updateApplyConfirmAccept, near);
     }
 
     /// Quit asks about unsaved Settings edits and resumes the quit once they
