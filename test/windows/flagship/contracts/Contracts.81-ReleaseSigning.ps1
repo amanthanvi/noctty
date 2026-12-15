@@ -1,7 +1,7 @@
 $releaseArtifactVerifier = Join-Path $repoRoot 'scripts\release-verify-artifacts.ps1'
 $releaseArtifactVerifierText = Get-Content -LiteralPath $releaseArtifactVerifier -Raw
 $releaseArtifactVerifierSha256 =
-    '81ef211101de879ce31f96999c18268f515c938625ad9cee9f86f45678d80bd2'
+    '11256b7c5b58e8c4b8b7e2f771561ff71b0d0797b5b7502abc8af39520b6c376'
 $canonicalReleaseArtifactVerifier = ConvertTo-CanonicalText `
     -Text $releaseArtifactVerifierText
 if ((Get-CanonicalTextSha256 -Text $canonicalReleaseArtifactVerifier) -cne
@@ -291,6 +291,7 @@ foreach ($consumer in $signingTrustConsumers) {
         'Assert-ReleaseSignature',
         'Assert-ConsistentReleaseSigner',
         'Get-UpdaterArtifactSigningPins',
+        'Get-ReleaseSigningPolicy',
         'Get-ChecksumEntries'
     )) {
         if (@(Get-TopLevelContractFunctions -Ast $ast -Name $ownedName).Count -ne 0) {
@@ -321,8 +322,8 @@ foreach ($consumer in $signingTrustConsumers) {
     }, $true))
     if ($imports.Count -ne 1 -or
         $signatureCalls.Count -ne $consumer.ExpectedReleaseSignatureCalls -or
-        @($signatureCalls | Where-Object { $_.Extent.Text -notmatch '-ArtifactSigningPins \$artifactSigningPins\b' }).Count -ne 0 -or
-        $consumer.Content -notmatch '(?s)\$artifactSigningPins = Get-UpdaterArtifactSigningPins -SourcePath \$updaterSource.*?\$signatureEvidence = .*?foreach \(\$architecture in .*?\$signatureEvidence\.Count -ne \$expectedSignatureCount' -or
+        @($signatureCalls | Where-Object { $_.Extent.Text -notmatch '@signingPolicy\b' }).Count -ne 0 -or
+        $consumer.Content -notmatch '(?s)\$signingPolicy = Get-ReleaseSigningPolicy -Version \$Version -SourcePath \$updaterSource.*?\$signatureEvidence = .*?foreach \(\$architecture in .*?\$signatureEvidence\.Count -ne \$expectedSignatureCount' -or
         $checksumCalls.Count -ne $consumer.ExpectedChecksumCalls -or
         $directTrustCalls.Count -ne 0) {
         throw "Release verification must consume the one shared signing/checksum implementation: $($consumer.Context)"
@@ -580,8 +581,8 @@ foreach ($probe in $preflightTimestampProbes.GetEnumerator()) {
 }
 Assert-SigningProbeEnvironmentRestored -Before $signingProbeEnvironmentBefore -Context 'The release preflight probes'
 
-# Release and readiness read the five settings from variables. The isolated
-# probe has its own masked identifiers and cannot select the release PFX.
+# Only the two identifiers are masked. Neither is a credential. The release
+# job authenticates with OIDC, and readiness cannot even request a token.
 $artifactSigningWorkflowContracts = foreach ($workflowPath in @(
         $releaseWorkflow,
         (Join-Path $repoRoot '.github\workflows\release-readiness.yml')
@@ -591,13 +592,15 @@ $artifactSigningWorkflowContracts = foreach ($workflowPath in @(
             'ARTIFACT_SIGNING_ACCOUNT_NAME',
             'ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME',
             'ARTIFACT_SIGNING_TENANT_ID',
-            'ARTIFACT_SIGNING_CLIENT_ID'
+            'ARTIFACT_SIGNING_CLIENT_ID',
+            'WINDOWS_CODESIGN_TIMESTAMP_URL'
         )) {
+        $context = if ($name -in 'ARTIFACT_SIGNING_TENANT_ID', 'ARTIFACT_SIGNING_CLIENT_ID') { 'secrets' } else { 'vars' }
         @{
             File = $workflowPath
-            Pattern = "(?m)^      ${name}: \`$\{\{ vars\.${name} \}\}\s*$"
+            Pattern = "(?m)^      ${name}: \`$\{\{ ${context}\.${name} \}\}\s*$"
             Kind = 'Workflow'
-            Description = "the release job reads $name from the release environment's variables"
+            Description = "the release job reads $name from $context in the release environment"
         }
     }
 }
@@ -742,8 +745,8 @@ if ($packagerScriptScopeUses.Count -ne 0) {
     throw "package-windows.ps1 must keep its state in the scope it runs in, never in the script scope: $($packagerScriptScopeUses -join '; ')"
 }
 foreach ($workflowPath in @($releaseWorkflow, (Join-Path $repoRoot '.github\workflows\release-readiness.yml'))) {
-    if ((Get-Content -LiteralPath $workflowPath -Raw) -match 'secrets\.(?:ARTIFACT_SIGNING|AZURE)_') {
-        throw "Artifact Signing must not read a secret: $workflowPath"
+    if ((Get-Content -LiteralPath $workflowPath -Raw) -match 'secrets\.(?!ARTIFACT_SIGNING_(?:TENANT|CLIENT)_ID\b)(?:ARTIFACT_SIGNING|AZURE)_') {
+        throw "Artifact Signing must use GitHub OIDC without a client secret: $workflowPath"
     }
 }
 Invoke-ContractTable -Contracts @(
@@ -891,8 +894,8 @@ foreach ($contract in @(
     @{ Pattern = '(?s)gh attestation verify \$Path.*?--repo \$Repository.*?--signer-workflow.*?release\.yml'; Description = 'published verifier binds provenance to the canonical release workflow' },
     @{ Pattern = '(?s)function Test-GhAttestationAvailable \{.*?& gh attestation verify --help \*> \$null\s*if \(\$LASTEXITCODE -ne 0\) \{\s*throw ''Cannot verify build provenance attestations: [^'']*''\s*\}\s*return \$true\s*\}'; Description = 'published verifier fails, in every environment, when gh cannot verify provenance' },
     @{ Pattern = '(?s)\$expectedAttestationNames = @\(\$expectedNames \| Where-Object \{ \$_ -ne ''noctty-icon\.svg'' \}\).*?foreach \(\$asset in \$assets\).*?\$expectedAttestationNames -contains \[string\]\$asset\.name.*?\$expectedAttestationNames\.Count -ne \$expectedAttestationCount.*?\$attestationEvidenceCount -ne \$expectedAttestationNames\.Count'; Description = 'published verifier binds the exact non-icon asset names (nine, eleven with symbols) to attestation evidence' },
-    @{ Pattern = '\$expectedAttestationCount = \$expectedAssetCount - 1'; Description = 'published verifier attests every asset but the static icon' },
-    @{ Pattern = '(?s)\$updaterSource = Join-Path \$candidateDataRoot ''src/update/github_releases.zig''.*?Get-UpdaterPublisherSpkiPins -SourcePath \$updaterSource.*?Get-UpdaterArtifactSigningPins -SourcePath \$updaterSource'; Description = 'published verifier reads both signing policies from the candidate, including SPKI-only history' },
+    @{ Pattern = '\$expectedAttestationCount = \$expectedAssetCount - 1'; Description = 'published verifier checks every payload except the static icon before counting the release manifest' },
+    @{ Pattern = '(?s)\$updaterSource = Join-Path \$candidateDataRoot ''src/update/github_releases.zig''.*?Get-ReleaseSigningPolicy -Version \$Version -SourcePath \$updaterSource'; Description = 'published verifier selects candidate pins for the requested release version' },
     @{ Pattern = "Get-WindowsSignedRuntimePayloads"; Description = 'published verifier checks every packaged runtime PE for both architectures' },
     @{ Pattern = '(?s)finally \{.*?\$createdTempDirectory.*?\$DownloadDirectory\.StartsWith\(\$tempRoot.*?for \(\$attempt = 1; \$attempt -le 3; \$attempt\+\+\).*?Remove-Item .*?-ErrorAction Stop.*?Write-Warning'; Description = 'published verifier guards, retries, and reports temporary cleanup' }
 )) {

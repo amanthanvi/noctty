@@ -40,8 +40,10 @@ from that folder.
 
 For a direct download, run the checksum and signature checks on the
 [Why Noctty and verification page](https://noctty.com/why-noctty.html#verify).
-The release signing certificate is self-signed, so SmartScreen warns even when
-every check passes.
+New releases use Azure Artifact Signing.
+[Earlier downloads](verify-release.md#self-signed-releases) still use the
+original self-signed certificate. SmartScreen can warn even when Windows
+verifies the publisher. If verification fails, don't run the file.
 
 ## 3. Translate the settings
 

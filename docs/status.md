@@ -411,15 +411,12 @@ incrementally.
 
 ## Known caveats
 
-- Installers and the Windows binaries inside the portable ZIP are
-  Authenticode-signed with a self-signed certificate; the ZIP container
-  itself is checksummed, not signed. Windows shows no publisher identity and
-  SmartScreen warns on first run, and that warning does not fade over time;
-  see [getting-started.md](getting-started.md#about-the-smartscreen-warning)
-  and [code-signing-policy.md](code-signing-policy.md). A release path for
-  Azure Artifact Signing is in the workflow but switched off: preflight
-  refuses it until the updater learns to trust its daily-rotating
-  certificates, so no release uses it yet.
+- The release workflow uses Azure Artifact Signing for the installer,
+  portable manifest and Noctty binaries. Downloads through v1.4.102 still
+  use the self-signed certificate. The v1.4.102 updater recognizes both
+  identities. SmartScreen can warn even when Windows verifies the publisher.
+  See [how to verify a release](verify-release.md) and the
+  [code signing policy](code-signing-policy.md).
 - GitHub Issues are for reproducible bugs. For questions, feature
   discussion, and feedback, use
   [Discussions](https://github.com/amanthanvi/noctty/discussions).

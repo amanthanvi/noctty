@@ -9,7 +9,8 @@ foreach ($name in @('release-stage-published.ps1', 'common.ps1', 'windows-archit
     Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/$name") -Destination (Join-Path $scripts $name)
 }
 [IO.File]::WriteAllText((Join-Path $scripts 'verify-published-release.ps1'), @'
-param([string] $Version, [string] $DownloadDirectory, [string] $CandidateDirectory, [string] $ManifestSha256)
+param([string] $Version, [string] $DownloadDirectory, [string] $CandidateDirectory, [string] $ManifestSha256, [switch] $AllowLegacySigner)
+if (-not $AllowLegacySigner) { throw 'Historical staging lost the legacy verification opt-in.' }
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'arguments.json'), ($PSBoundParameters | ConvertTo-Json))
 if ($CandidateDirectory -ceq 'race') {
     [void][IO.Directory]::CreateDirectory($DownloadDirectory)

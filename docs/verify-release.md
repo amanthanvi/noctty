@@ -10,11 +10,10 @@ Every release publishes, for `<arch>` = `x64` and `arm64`:
   debug symbols for the binaries in the portable ZIP
 - `SHA256SUMS-windows-<arch>.txt`, checksums for the assets above
 
-The installer, the manifest, and the binaries inside the ZIP are
-Authenticode-signed. The ZIP containers are not; they are covered by their
-checksums and by GitHub build provenance. The symbols zip is not executable
-code: the verifier below additionally checks that each PDB in it carries the
-GUID and age of the matching signed binary in the portable ZIP.
+The installer, the manifest and the binaries inside the portable ZIP carry
+Authenticode signatures. Checksums and GitHub build provenance cover the
+ZIP containers. The verifier below checks that each PDB in the symbols ZIP
+carries the GUID and age of the matching signed binary in the portable ZIP.
 
 Three checks answer three different questions. None replaces another.
 
@@ -37,9 +36,10 @@ checksum file next to it.
 
 ## 2. Was it built by this repository's release workflow?
 
-For v1.3.124 and later, GitHub attaches build provenance to every release
-asset except the static icon. Bind the check to this repository and its
-release workflow:
+For v1.3.124 and later, GitHub attaches build provenance to each payload
+except the static icon. The Release run summary supplies a separate digest
+for `release-manifest.json` when present. Bind the provenance check to this
+repository and its release workflow.
 
 ```powershell
 gh attestation verify .\noctty-<version>-windows-<arch>-portable.zip `
@@ -47,72 +47,81 @@ gh attestation verify .\noctty-<version>-windows-<arch>-portable.zip `
   --signer-workflow amanthanvi/noctty/.github/workflows/release.yml
 ```
 
-## 3. Was it signed by the pinned publisher key?
+## 3. Did Noctty sign it?
 
-The repository verifier runs every check above for a whole release: it
-downloads each asset, compares GitHub digests and checksum entries, verifies
-the provenance attestations, validates the signed portable manifest and its
-payload hashes, checks the symbols against the binaries (v1.3.133 and later),
-and checks that all Noctty signatures match one pinned publisher identity.
-For a self-signed release, every signature must use the same certificate
-and its public key must match the updater's pin.
+The repository verifier downloads the whole release. It compares GitHub
+digests and checksum entries, verifies the provenance attestations, validates
+the signed portable manifest and its payload hashes, and checks the symbols
+against the binaries (v1.3.133 and later). All Noctty signatures must match
+one pinned publisher identity.
 
-It accepts v1.3.124 and later and needs GitHub CLI 2.93.0 or later, which
-provides `gh attestation verify`. The command below runs the verifier from the
-release's own tag. An older tag's verifier does not fail when that subcommand
-is missing: it warns, skips the provenance check and still prints PASS, with
-`provenance skipped` in the summary line. Treat that summary as a failure,
-upgrade gh and run the verifier again; later verifiers fail on their own. Run
-it in PowerShell 7:
+For v1.3.124 and later, use PowerShell 7 on Windows with Git and GitHub CLI
+2.93.0 or later. Replace `<version>` with the version number without the
+`v`, for example `1.4.102`. This runs the verifier from the release's own
+tag. The child process enables the self-signed exception only for versions
+through 1.4.102. It leaves your environment and the Windows trust store
+unchanged.
 
 ```powershell
-$version = "<1.3.124-or-later>"
-git clone --branch "v$version" --depth 1 https://github.com/amanthanvi/noctty.git
-Set-Location .\noctty
-$env:WINDOWS_CODESIGN_TRUST_SELF_SIGNED = "true"
-pwsh .\scripts\verify-published-release.ps1 -Version $version
+$version = "<version>"
+git clone --branch "v$version" --depth 1 https://github.com/amanthanvi/noctty.git &&
+Set-Location .\noctty &&
+pwsh -NoProfile -Command {
+  param($version)
+  $env:WINDOWS_CODESIGN_TRUST_SELF_SIGNED = ([version]$version -le [version]"1.4.102").ToString()
+  .\scripts\verify-published-release.ps1 -Version $version
+} -Args $version
 ```
+
+Stop if any check fails. Older verifiers can print PASS with
+`provenance skipped` when `gh attestation verify` is missing. Treat that
+summary as a failure, upgrade GitHub CLI and rerun the verifier.
 
 For releases that carry `release-manifest.json`, this public command also
 checks every payload file against the manifest and GitHub's SHA-256 digests.
-Without an independent digest it prints **Manifest is unanchored**: these
-checks establish consistency of the downloaded bytes, not agreement with the
-original build summary. Signature and provenance verification still run.
-For an anchored check, copy `release-manifest.json SHA-256` from the original
-Release run summary and add `-ManifestSha256 <sha256>`. Promotion always
-requires this digest. A supplied digest for an older release without a manifest
-fails with `ManifestMissing`; omit it for those releases.
+Without an independent digest it prints **Manifest is unanchored**.
+Signature and provenance verification still run. To check agreement with
+the original build, copy `release-manifest.json SHA-256` from the original
+Release run summary and add `-ManifestSha256 <sha256>` after
+`-Version $version` inside the command block. Promotion always requires
+this digest. Omit it for older releases without a manifest to avoid
+`ManifestMissing`.
 
-The environment variable is what lets the script accept today's self-signed
-certificate. Without it, the script fails closed.
+## Azure Artifact Signing
 
-## What the signature does and does not prove
+The release workflow uses Azure Artifact Signing for new releases. The
+verifier requires a timestamped Authenticode signature that Windows trusts.
+It also checks two values from the [updater](../src/update/github_releases.zig).
+The signer's certificate must carry Noctty's subscriber extended key usage
+(EKU), and the verified chain must contain the pinned Microsoft policy
+certificate authority (PCA). This lets the signing certificate rotate while
+the publisher identity stays the same.
 
-Releases are signed with a self-signed certificate. There is no code-signing
-certificate from a public certificate authority, so Windows has no publisher
-identity to show and SmartScreen will warn on first run. That warning does not
-fade with time.
+Windows can verify the publisher of these files. SmartScreen also considers
+the download's reputation and can still warn. See the
+[code signing policy](code-signing-policy.md) for who can sign and how
+Noctty handles key compromise.
+
+## Self-signed releases
+
+Downloads through **v1.4.102** still use the original self-signed certificate.
+For each such release, all Noctty files must share one certificate whose
+public key matches the updater's pin.
 
 | Field               | Value                                                              |
 | ------------------- | ------------------------------------------------------------------ |
 | Certificate subject | `CN=winghostty Local Dev Signing`                                  |
 | SPKI SHA-256        | `671ec822c41f39b1d79c31d27169b37486333c008c7a038261b4fae53818ce2a` |
 
-The subject name predates the Noctty rename and proves nothing by itself.
-The updater checks the public key above for self-signed releases. To prepare
-for certificate rotation, it also recognizes a Windows-trusted signature
-with both the pinned Azure policy CA and Noctty's subscriber EKU. Daily leaf
-renewals must retain that identity. See [the rotation runbook](signing-rotation-runbook.md)
-and [the Artifact Signing runbook](artifact-signing-runbook.md).
+The subject predates the Noctty rename. Windows does not trust this root
+by default, so PowerShell can report `UnknownError`. The verifier's legacy
+exception requires a cryptographically valid signature and a matching
+public key. You do not need to install the certificate.
 
-Who may sign, where the key is held, what is signed, and what would happen if
-the key were compromised are in
-[the code signing policy](code-signing-policy.md).
-
-PowerShell may report an otherwise valid signature as `UnknownError` because
-Windows does not trust the self-signed root. The verifier accepts that case
-only when the signature is cryptographically valid and the signer matches the
-pin.
+The v1.4.102 updater recognizes both the legacy key and the Azure identity.
+If an older updater rejects a newer release, verify and install the new
+release manually. See the [rotation runbook](signing-rotation-runbook.md)
+and the [Artifact Signing runbook](artifact-signing-runbook.md).
 
 ## Legacy release v1.3.123
 

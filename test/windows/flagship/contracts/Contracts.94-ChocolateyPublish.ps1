@@ -3,7 +3,7 @@
 # workflow is. The whole file carries a digest (any edit is a review event, which
 # also catches what a pattern cannot, such as a decoy in a comment), and a
 # function states the properties that matter and must reject each mutant.
-$chocolateyPublishWorkflowSha256 = 'c068795f64c9adcbeabc1f22031340afe00c458c7d88168594fb43809a50da16'
+$chocolateyPublishWorkflowSha256 = '62586e182a129519545afdde751fe85045f8ac24ee14ffedb02edbc50726f98b'
 $chocolateyPublishWorkflow = Join-Path $repoRoot '.github\workflows\chocolatey-publish.yml'
 $chocolateyPublisherScript = Join-Path $repoRoot 'scripts\release-publish-chocolatey.ps1'
 $chocolateyStagerScript = Join-Path $repoRoot 'scripts\release-stage-published.ps1'
@@ -149,12 +149,14 @@ function Test-ChocolateyPublishWorkflow {
             '-CandidateDirectory (Join-Path $PWD ''candidate'')',
             '-ManifestSha256 $env:MANIFEST_SHA256',
             'MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}',
-            'GH_TOKEN: ${{ github.token }}',
-            'WINDOWS_CODESIGN_TRUST_SELF_SIGNED: ${{ vars.WINDOWS_CODESIGN_TRUST_SELF_SIGNED }}'
+            'GH_TOKEN: ${{ github.token }}'
         )) {
         if (-not $stageStep.Contains($required, [StringComparison]::Ordinal)) {
             $problems.Add("the verify and build step lost: $required")
         }
+    }
+    if ($stageStep -match 'WINDOWS_CODESIGN_') {
+        $problems.Add('historical verification must not use global signing settings')
     }
     $packStep = $steps['Pack the package (dry run)']
     if ($packStep -notmatch '(?m)^        if: \$\{\{ !inputs\.push \}\}\s*$' -or
@@ -205,6 +207,7 @@ $chocolateyPublishMutants = @(
     @{ Label = 'unconditional push'; Target = 'if: ${{ inputs.push }}'; Replacement = 'if: ${{ true }}' },
     @{ Label = 'dry run that pushes'; Target = '-Version $env:RELEASE_VERSION -PackOnly'; Replacement = '-Version $env:RELEASE_VERSION' },
     @{ Label = 'key readable while building'; Target = '          GH_TOKEN: ${{ github.token }}'; Replacement = "          GH_TOKEN: `${{ github.token }}`n          CHOCO_API_KEY: `${{ secrets.CHOCO_API_KEY }}" },
+    @{ Label = 'global self-signed trust'; Target = '          GH_TOKEN: ${{ github.token }}'; Replacement = "          GH_TOKEN: `${{ github.token }}`n          WINDOWS_CODESIGN_TRUST_SELF_SIGNED: true" },
     @{ Label = 'input spliced into a script'; Target = '-Version $env:RELEASE_VERSION -PackOnly'; Replacement = '-Version ${{ inputs.version }} -PackOnly' },
     @{ Label = 'write token'; Target = '      contents: read'; Replacement = '      contents: write' },
     @{ Label = 'other environment'; Target = '    environment: release'; Replacement = '    environment: forged-release' },
@@ -262,7 +265,7 @@ Invoke-ContractTable -Contracts @(
     @{
         File = $chocolateyStagerScript
         Content = { $chocolateyStagerText }
-        Pattern = '(?ms)\[ValidatePattern\(''\\A\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\\z''\)\].*?\$verifyArguments = @\{ Version = \$Version; DownloadDirectory = \$DownloadDirectory \}.*?verify-published-release\.ps1''\) @verifyArguments.*?Copy-Item.*?package-package-managers\.ps1'
+        Pattern = '(?ms)\[ValidatePattern\(''\\A\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\\z''\)\].*?\$verifyArguments = @\{ Version = \$Version; DownloadDirectory = \$DownloadDirectory; AllowLegacySigner = \$true \}.*?verify-published-release\.ps1''\) @verifyArguments.*?Copy-Item.*?package-package-managers\.ps1'
         Kind = 'Text'
         Description = 'the published release is verified before its installers are copied into a package'
     }

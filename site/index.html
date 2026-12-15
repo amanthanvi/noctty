@@ -493,13 +493,14 @@
       </div>
 
       <div class="nc-install__smartscreen">
-        <h3>SmartScreen will warn you. Here's why.</h3>
+        <h3>Why SmartScreen may warn you</h3>
         <p>
-          Releases are signed, but with a self-signed certificate, so Windows
-          can't name a publisher and SmartScreen never builds a reputation
-          for it. The About page shows how to
-          <a href="/why-noctty.html#verify">check a download's checksum and signature</a>
-          before you run it.
+          Releases through v1.4.102 used a self-signed certificate.
+          New releases use Azure Artifact Signing. SmartScreen can still
+          warn about a download with little reputation, even with a publicly
+          trusted signature.
+          <a href="/why-noctty.html#verify">Check the checksum and signature</a>
+          before you run the installer or portable app.
         </p>
       </div>
 
@@ -545,7 +546,7 @@
 
   <script type="module" src="app.js?v=e2daa0c9103a7c417661e8aaca6bf711edb1fc28a1aba9a5ea1cd9bb6d0b8091"></script>
   <script type="module" src="version.js?v=4d1ef7c90feff79efad2417ede4161fcbcb22d4eda91b16f878169616c1f6176"></script>
-  <script type="module" src="install.js?v=5fe313410842838df5a7bf56b0158b7e7050d884fbce522f28deb5ec2a9ce33e"></script>
+  <script type="module" src="install.js?v=e7c491d64b291e8343ab6649cb934087d5a89a136706a98547486b3055f3140b"></script>
   <script type="module" src="terminal.js?v=824f438c51185af842846cbfdbf0082b888d752fdd56a10513854595c8742402"></script>
 </body>
 </html>

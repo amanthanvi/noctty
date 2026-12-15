@@ -24,7 +24,6 @@ $previous = $Matches.version
 foreach ($relative in @(
     'README.md',
     'docs/getting-started.md',
-    'site/index.html',
     'site/version.js'
 )) {
     $path = Join-Path $repoRoot $relative
@@ -35,13 +34,15 @@ foreach ($relative in @(
     [System.IO.File]::WriteAllText($path, $text, [System.Text.UTF8Encoding]::new($false))
 }
 
-# The trust page also names older versions on purpose (the verifier floor v1.3.124,
-# the legacy v1.3.123 path), so only its two latest-release elements are rewritten.
-$trustPath = Join-Path $repoRoot 'site/why-noctty.html'
-$trust = [System.IO.File]::ReadAllText($trustPath)
-$trust = [regex]::Replace($trust, '(id="nc-version">v)\d+\.\d+\.\d+', "`${1}$Version", 1)
-$trust = [regex]::Replace($trust, '(id="nc-version-summary">Version )\d+\.\d+\.\d+', "`${1}$Version", 1)
-[System.IO.File]::WriteAllText($trustPath, $trust, [System.Text.UTF8Encoding]::new($false))
+# Both pages name historical releases, including the last PFX release.
+# Change only the latest-version elements, even when the two versions coincide.
+foreach ($relative in 'site/index.html', 'site/why-noctty.html') {
+    $path = Join-Path $repoRoot $relative
+    $text = [IO.File]::ReadAllText($path)
+    $text = [regex]::Replace($text, '(id="nc-version">v)\d+\.\d+\.\d+', "`${1}$Version")
+    $text = [regex]::Replace($text, '(id="nc-version-summary">Version )\d+\.\d+\.\d+', "`${1}$Version")
+    [IO.File]::WriteAllText($path, $text, [Text.UTF8Encoding]::new($false))
+}
 
 if (-not $SkipSiteBuild) {
     & node (Join-Path $repoRoot 'scripts/build-site-assets.mjs')

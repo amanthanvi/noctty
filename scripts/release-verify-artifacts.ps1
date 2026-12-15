@@ -44,8 +44,7 @@ if (-not (Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue)) 
 }
 
 $updaterSource = Join-Path $repoRoot 'src/update/github_releases.zig'
-$allowedPins = @(Get-UpdaterPublisherSpkiPins -SourcePath $updaterSource)
-$artifactSigningPins = Get-UpdaterArtifactSigningPins -SourcePath $updaterSource
+$signingPolicy = Get-ReleaseSigningPolicy -Version $Version -SourcePath $updaterSource -TrustSelfSigned $TrustSelfSigned
 $signatureEvidence = [System.Collections.Generic.List[object]]::new()
 
 $conptyPin = Get-Content `
@@ -114,15 +113,11 @@ foreach ($architecture in (Get-WindowsPackageArchitectures)) {
     $signatureEvidence.Add((Assert-ReleaseSignature `
         -Path $setup `
         -Label "Setup $architecture" `
-        -AllowedPins $allowedPins `
-        -ArtifactSigningPins $artifactSigningPins `
-        -TrustSelfSigned $TrustSelfSigned))
+        @signingPolicy))
     $signatureEvidence.Add((Assert-ReleaseSignature `
         -Path $manifest `
         -Label "Portable manifest $architecture" `
-        -AllowedPins $allowedPins `
-        -ArtifactSigningPins $artifactSigningPins `
-        -TrustSelfSigned $TrustSelfSigned))
+        @signingPolicy))
 
     Assert-PortableNoticeArchive `
         -ZipPath $portable `
@@ -155,9 +150,7 @@ foreach ($architecture in (Get-WindowsPackageArchitectures)) {
         $signatureEvidence.Add((Assert-ReleaseSignature `
             -Path (Join-Path $extractDirectory $relativePath) `
             -Label "$relativePath $architecture" `
-            -AllowedPins $allowedPins `
-            -ArtifactSigningPins $artifactSigningPins `
-            -TrustSelfSigned $TrustSelfSigned))
+            @signingPolicy))
     }
 
     # The bundled ConPTY pair is Microsoft's, not ours: it is never re-signed,

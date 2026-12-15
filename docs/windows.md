@@ -238,11 +238,11 @@ Each release publishes signed Windows artifacts for x64 and ARM64:
   dumps. They are not in the installer or the portable ZIP.
 - `SHA256SUMS-windows-<arch>.txt`: architecture-specific checksums.
 
-The installer, portable manifest, and binaries inside the portable ZIP are
-Authenticode-signed with a self-signed certificate. The ZIP container is
-checksummed and bound to the canonical release workflow by GitHub build
-provenance. The legacy `SHA256SUMS.txt` file remains an x64 auto-update
-compatibility alias.
+The release workflow uses Azure Artifact Signing for the installer,
+portable manifest and Noctty binaries inside the portable ZIP. Downloads
+through v1.4.102 still use the self-signed certificate. Checksums and GitHub
+build provenance cover the ZIP container. The legacy `SHA256SUMS.txt` file
+remains an x64 auto-update compatibility alias.
 
 The Chocolatey package (`noctty`) is approved on chocolatey.org:
 `choco install noctty` installs it (1.3.134 was approved on 2026-10-23). The
@@ -1491,9 +1491,7 @@ command. Shipping one requires a sparse MSIX manifest with package identity,
 an `IExplorerCommand` COM server, `windows.comServer` plus
 `Windows.FileExplorerContextMenus` (`windows.fileExplorerContextMenus` in the
 manifest) extension registration, and a signed package whose Publisher
-matches the signing certificate. The current self-signed release certificate
-must be trusted explicitly on each machine before Windows accepts such a
-package.
+matches the signing certificate.
 
 ## Notifications and progress
 
@@ -2434,11 +2432,12 @@ updates additionally require a signed payload-manifest asset whose SHA-256
 entries cover every extracted file, and every extracted `.exe`, `.com`, and
 `.dll` must pass its own Authenticode check.
 
-Noctty accepts its current signing key by its SHA-256 SPKI pin.
-It also recognizes the project's Azure Artifact Signing identity
-when Windows trusts the signature and both the policy CA and the subscriber
-EKU match the updater's pins. An unrelated trusted signer cannot authorize
-an update.
+Starting with v1.4.102, the updater recognizes Noctty's Azure Artifact
+Signing identity. Windows must trust the signature, and both the policy CA
+and the subscriber EKU must match the updater's pins. It still checks
+self-signed releases against the SHA-256 pin for the legacy public key.
+If an older updater rejects an Azure-signed release,
+[verify the download](verify-release.md) and install it manually.
 
 Microsoft's bundled `conpty.dll` and `OpenConsole.exe` each need a trusted
 signature and an exact match for the SHA-256 in `dist/windows/conpty-redist.json`.
@@ -3052,11 +3051,11 @@ the explicit `--include-crash-dumps` flag.
 
 ## Troubleshooting
 
-SmartScreen warns on release downloads because the current signing
-certificate is self-signed and carries no publisher reputation.
-[getting-started.md](getting-started.md#about-the-smartscreen-warning)
-explains the warning and how to verify a download against its checksum file
-first.
+SmartScreen can warn about an unfamiliar download even when Windows
+verifies the publisher. Releases through v1.4.102 also use a self-signed
+certificate that Windows does not trust by default. Follow the
+[verification steps for your version](verify-release.md) before running
+the file. Stop if any check fails.
 
 Desktop notifications missing: check Windows notification settings, Focus
 Assist, and whether you are running an installed build with Start menu
