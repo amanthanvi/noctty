@@ -191,6 +191,24 @@ Copies that skip the overlap release may need a manual reinstall once the
 new identity starts signing releases. A successful preflight checks the
 source pins, but cannot tell which release users have installed.
 
+### Test GitHub OIDC without publishing
+
+Use **Actions → Azure signing probe** to check the release job's identity.
+The probe uses the East US `nocttysigning` account and `noctty` profile.
+Review those targets before testing a rotation.
+
+1. In the `release` environment, temporarily set `SIGNING_PROBE_TENANT_ID`
+   and `SIGNING_PROBE_CLIENT_ID` as masked secrets. These are the two IDs
+   from step 6. No password, client secret or PFX is needed.
+2. Dispatch the workflow once on `main`. Each dispatch requests one real
+   signature on a fixed PowerShell comment. The packager checks Windows
+   trust, the timestamp and both updater pins, changes one byte and requires
+   a digest mismatch. It deletes the temporary files without running the
+   script, uploading artifacts or publishing a release.
+3. Check that the signing step passed. A skipped job provides no evidence.
+   Remove both probe secrets after the run, including on failure. A fresh
+   dispatch is required to test again.
+
 ## 9. Switch the `release` environment
 
 Wait for the update window in step 8 to close. The commands below are for

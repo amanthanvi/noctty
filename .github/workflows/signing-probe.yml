@@ -1,0 +1,39 @@
+name: Azure signing probe
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sign:
+    if: github.repository == 'amanthanvi/noctty' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sign and verify a fixed comment, then check tamper rejection
+        shell: pwsh
+        env:
+          # These two masked identifiers only enable this probe. The job
+          # authenticates with GitHub OIDC and never receives the release PFX.
+          ARTIFACT_SIGNING_TENANT_ID: ${{ secrets.SIGNING_PROBE_TENANT_ID }}
+          ARTIFACT_SIGNING_CLIENT_ID: ${{ secrets.SIGNING_PROBE_CLIENT_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: https://eus.codesigning.azure.net
+          ARTIFACT_SIGNING_ACCOUNT_NAME: nocttysigning
+          ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME: noctty
+          WINDOWS_CODESIGN_TIMESTAMP_URL: http://timestamp.acs.microsoft.com
+        run: |
+          # GitHub ignores case and PowerShell string operators use culture rules.
+          if (-not [string]::Equals($env:GITHUB_REF, 'refs/heads/main', [StringComparison]::Ordinal)) {
+            throw 'Run this probe on main.'
+          }
+          ./scripts/package-windows.ps1 -Version oidc-probe -Architecture x64 -ProbeArtifactSigning
+          Write-Host 'OIDC signature, timestamp, publisher pins, tamper rejection and cleanup passed.'

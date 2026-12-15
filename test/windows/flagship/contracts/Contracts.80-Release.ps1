@@ -201,7 +201,20 @@ $commonWorkflowBoundaryMutations = @(
         Replacement = '    environment: forged-release'
     }
 )
+$signingProbeWorkflow = Join-Path $repoRoot '.github/workflows/signing-probe.yml'
 $protectedWorkflowSpecs = @(
+    [pscustomobject]@{
+        Context = $signingProbeWorkflow
+        Content = Get-Content -LiteralPath $signingProbeWorkflow -Raw
+        ExpectedSha256 = '143d39fbebe489c17e4b8a9c35566660854a4e100d2532e9ad57b8cbc80a8ec0'
+        ProtectedSteps = @()
+        Mutations = @(
+            @{ Label = 'allow publishing'; Target = 'contents: read'; Replacement = 'contents: write' },
+            @{ Label = 'allow any ref'; Target = "github.ref == 'refs/heads/main'"; Replacement = 'true' },
+            @{ Label = 'automatic signing'; Target = 'workflow_dispatch:'; Replacement = 'push:' },
+            @{ Label = 'run packaging'; Target = ' -ProbeArtifactSigning'; Replacement = '' }
+        )
+    },
     [pscustomobject]@{
         Context = $releaseWorkflow
         Content = $releaseWorkflowText

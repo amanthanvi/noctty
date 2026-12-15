@@ -17,6 +17,8 @@ param(
 
     [switch]$RequireSigning,
 
+    [switch]$ProbeArtifactSigning,
+
     [switch]$RequireConPty,
 
     [switch]$RequireSymbols
@@ -676,6 +678,33 @@ try {
         if (Test-Path -LiteralPath "Env:$name") {
             throw "$name is still in the environment; refusing to start a child process with it."
         }
+    }
+    if ($ProbeArtifactSigning) {
+        # Never enter PFX selection, build or staging in this mode. Keep the
+        # only signing target inside the packager's existing cleanup boundary.
+        $azure = Get-ArtifactSigningConfiguration -RemovedSettings $signingPfxSettingsSet
+        if (-not $azure) { throw 'The signing probe requires Azure Artifact Signing.' }
+        $signingConfig = Get-ArtifactSigningConfig -Configuration $azure -Resources $signingResources
+        $probe = Join-Path $signingResources['TemporaryRoot'] 'probe.ps1'
+        [IO.File]::WriteAllText($probe, "# noctty GitHub OIDC signing probe`r`n")
+        Write-Host 'Signing the fixed probe with GitHub OIDC.'
+        # Keep native client diagnostics and token request details out of public logs.
+        try {
+            Invoke-SignFile -SigningConfig $signingConfig -PathToSign $probe *> $null
+        }
+        catch {
+            throw 'GitHub OIDC signing failed. Check the federation, profile permissions and timestamp service.'
+        }
+        Write-Host 'Verifying the timestamp and pinned Azure publisher.'
+        Assert-ValidSignature -PathToCheck $probe -SigningConfig $signingConfig
+        $bytes = [IO.File]::ReadAllBytes($probe)
+        $bytes[2] = $bytes[2] -bxor 1
+        [IO.File]::WriteAllBytes($probe, $bytes)
+        if ((Get-AuthenticodeSignature -LiteralPath $probe).Status -ne 'HashMismatch') {
+            throw 'Windows did not report a digest mismatch for the altered probe.'
+        }
+        $packagingCompleted = $true
+        return
     }
     Write-Host "Signing config: loading"
     $signingConfig = Get-SigningConfig -Resources $signingResources
