@@ -1115,35 +1115,22 @@ palette: Palette = .{},
 /// Available since: 1.2.0
 @"background-opacity-cells": bool = false,
 
-/// Whether to blur the background when `background-opacity` is less than 1.
+/// Blur the desktop behind a translucent terminal on Windows 11 build 22621
+/// or later. Set background-opacity below 1 to see the effect. Windows sets
+/// the blur radius: true and any positive integer request the same Acrylic
+/// material. False and zero turn it off. High Contrast disables blur.
 ///
-/// Valid values are:
-///
-///   * a nonnegative integer specifying the *blur intensity*
-///   * `false`, equivalent to a blur intensity of 0
-///   * `true`, equivalent to the default blur intensity of 20, which is
-///     reasonable for a good looking blur. Higher blur intensities may
-///     cause strange rendering and performance issues.
-///
-/// On Windows 11 build 22621 and later, uses Windows Terminal's AcrylicBrush
-/// with BackgroundSource::Backdrop, so losing focus does not change the material.
-/// The OpenGL driver must support WGL_NV_DX_interop, and the pinned
-/// TerminalThemeHelpers.dll must be staged beside the exe. Finished OpenGL
-/// frames share GPU textures with a XAML SwapChainPanel; text remains opaque.
-/// Preflight failure selects the DWM fallback with Windows' focus policy.
-/// Enabling native composition requires a new window; disabling blur keeps
-/// composition and clears the material. The Windows material has a fixed
-/// blur radius: every positive intensity enables the same blur. Tint and
-/// luminosity have separate settings below. Older Windows builds ignore blur.
+/// Windows controls the appearance of inactive windows. Builds with
+/// -Dxaml-acrylic=true can keep the material active without focus on
+/// compatible OpenGL drivers. Open a new window to use that path.
 @"background-blur": BackgroundBlur = .false,
 
-/// Additional Acrylic tint opacity on Windows, from 0 to 1. The terminal's
-/// background-opacity already supplies its background color over the material.
+/// Additional tint from the configured background color, from 0 to 1.
+/// Only the optional XAML Acrylic brush uses this setting.
 @"background-blur-tint-opacity": f32 = 0,
 
-/// Acrylic luminosity layer opacity on Windows, from 0 to 1. Zero preserves
-/// the brightness of the blurred desktop; higher values add the material's
-/// luminosity layer. This does not change the blur radius.
+/// Luminosity layer opacity for the optional XAML Acrylic brush, from 0 to 1.
+/// This does not change the blur radius.
 @"background-blur-luminosity-opacity": f32 = 0,
 
 /// The opacity level (opposite of transparency) of an unfocused split.

@@ -242,7 +242,7 @@ pub fn build(b: *std.Build) !void {
         }
         if (resources) |r| r.install();
         if (config.target.result.os.tag == .windows) {
-            @import("src/build/AcrylicRuntime.zig").install(b, config.target);
+            if (config.xaml_acrylic) @import("src/build/AcrylicRuntime.zig").install(b, config.target);
             const TerminalHandoffProxy = @import("src/build/TerminalHandoffProxy.zig");
             const handoff_proxy = try TerminalHandoffProxy.init(b, &config);
             handoff_proxy.install();
@@ -253,7 +253,7 @@ pub fn build(b: *std.Build) !void {
         }
     }
 
-    if (config.target.result.os.tag == .windows) {
+    if (config.target.result.os.tag == .windows and config.xaml_acrylic) {
         const acrylic_test = b.addTest(.{ .name = "acrylic-test", .root_module = b.createModule(.{
             .root_source_file = b.path("src/apprt/win32_acrylic.zig"),
             .target = config.target,

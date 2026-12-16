@@ -1848,50 +1848,23 @@ terminal content, after any custom shader, but not the overlay scrollbar or a
 docked search bar; High Contrast turns it off and keeps the system colors for
 the gap.
 
-`background-opacity` below 0.999 makes only the terminal background
-translucent while every pane of the window draws with OpenGL, the default
-renderer. The window is not layered: `DwmEnableBlurBehindWindow` with an empty
-region lets DWM keep the alpha the renderer draws, and the tab strip, the title
-bar, dividers, the search bar, overlays and controls stay solid (the chrome's
-own background in the terminal lane takes the opacity too). What is behind the
-window shows through unblurred by default. On Windows 11 build 22621 or
-later, `background-blur = true` uses the same OS `AcrylicBrush` as Windows
-Terminal, with `BackgroundSource::Backdrop` to retain blur without focus.
-The finished OpenGL frame reaches a XAML `SwapChainPanel` through
-`WGL_NV_DX_interop` and a premultiplied DXGI swap chain. No terminal pixels
-are read back through the CPU. The host is created with `WS_EX_NOREDIRECTIONBITMAP`. A single XAML canvas
-contains each pane's Acrylic brush and swap-chain panel, plus the existing
-GDI chrome as a `WriteableBitmap` image. Pane rectangles are transparent in
-that image, so chrome neither covers terminal pixels nor tints their backdrop.
-Existing native controls retain their own input and accessibility providers. Mesa uses the DWM fallback because the GPU sharing probe loads the system OpenGL driver. The native path requires that driver's GPU sharing extension and the
-pinned `TerminalThemeHelpers.dll` used by Windows Terminal. `zig build` downloads,
-verifies and stages that helper automatically. The scene, WinRT ABI and GPU
-transport are implemented in Zig; no C++/WinRT bridge is compiled.
-`zig build test-acrylic` checks native material and resource handling;
-`zig build test-acrylic-app` also checks the actual executable on a private
-desktop. Composed DWM pixels still require a visible run.
-No Windows App SDK runtime installation is required. Before creating each window, noctty tests the helper, XAML and GPU sharing
-on its destination monitor. A failed preflight logs the HRESULT and selects
-the previous DWM Acrylic fallback, whose inactive appearance Windows controls.
-The native host style cannot be changed after creation: enabling this path
-requires a new window. Turning blur off retains GPU composition with a clear
-background. A later presentation failure retries native composition with a
-bounded delay; it cannot switch that HWND back to ordinary WGL presentation.
+With OpenGL, `background-opacity` below 0.999 makes the terminal background translucent. Text, the title bar and controls stay solid. The D3D11 beta fades the entire window if any pane uses it.
 
-Microsoft does not expose the brush's blur radius: `true` and every positive
-numeric `background-blur` select the same blur. `background-blur-tint-opacity`
-and `background-blur-luminosity-opacity` tune the brush's tint and luminosity
-layers, from 0 to 1. Both default to 0 so `background-opacity` remains the
-terminal background's own color and alpha over the blurred desktop. The tint
-color is the configured `background`. These parameters do not apply to the
-DWM fallback. A window with
-a pane on the D3D11 beta fades as a whole instead, as a layered window, because
-DirectComposition presents that pane with its alpha ignored; once every pane
-runs OpenGL (after a fallback), only the background is translucent again.
-`toggle_background_opacity` and the Settings opacity preview change it live,
-and High Contrast shows every window opaque. The visible result was checked on
-one NVIDIA GPU with OpenGL; other GPUs, drivers and HDR displays have not been
-checked.
+On Windows 11 build 22621 or later, enable **Background blur** in Settings or set `background-blur = true` to blur the desktop behind the terminal. Use a translucent background, for example `background-opacity = 0.8`. Windows sets the blur radius. Any positive integer enables the same effect as `true`; zero and `false` turn it off. High Contrast disables blur. Older Windows builds ignore the request and log a warning.
+
+Standard builds request Desktop Acrylic from DWM. Windows controls how it looks when the window loses focus. This path needs no extra DLL.
+
+For a local build that can keep blur active without focus, run `zig build -Dxaml-acrylic=true -p zig-out-xaml`. This downloads the pinned Microsoft helper, verifies the package and DLL hashes, and places `TerminalThemeHelpers.dll` beside the executable. Standard builds and release packages do not include it. Use a separate output directory so a later standard build does not leave a stale helper beside the executable.
+
+The optional path uses a XAML `AcrylicBrush` with `BackgroundSource::Backdrop`. The system OpenGL driver must support `WGL_NV_DX_interop`. A DXGI swap chain carries each pane into a `SwapChainPanel`. A masked bitmap above the panes holds the GDI chrome. The native controls still handle input and accessibility. Mesa and failed preflight checks use DWM instead.
+
+Open a new window after enabling blur to use XAML. Its host needs `WS_EX_NOREDIRECTIONBITMAP` at creation. Turning blur off clears the brush without replacing that host. If presentation fails later, noctty retries with a bounded delay instead of switching the existing window to WGL.
+
+Only the XAML brush uses `background-blur-tint-opacity` and `background-blur-luminosity-opacity`. Both range from 0 to 1 and default to 0. The tint uses `background`.
+
+Run `zig build test-acrylic -Dxaml-acrylic=true` for material and resource tests. `zig build test-acrylic-app -Dxaml-acrylic=true -p zig-out-xaml` also exercises the executable on a private desktop. These tests do not measure the pixels DWM displays.
+
+`toggle_background_opacity` and the Settings opacity preview change opacity live. High Contrast keeps every window opaque. The visible opacity check covered OpenGL on one NVIDIA GPU, not other GPUs, drivers or HDR displays.
 
 The dark caption is chosen at runtime, not by build number:
 `DWMWA_USE_IMMERSIVE_DARK_MODE` (20) is tried first and the legacy attribute

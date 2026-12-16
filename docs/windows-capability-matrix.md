@@ -325,35 +325,11 @@ D3D11 surface ignores them. See
 
 ### Background blur
 
-`background-blur = true` requests Desktop Acrylic on Windows 11 build 22621
-or later. Mesa uses the DWM fallback. The system OpenGL path uses Windows Terminal's OS `AcrylicBrush` with
-`BackgroundSource::Backdrop`, and shares the completed GPU frame with a XAML
-`SwapChainPanel`. Blur remains active without focus. The driver must support
-`WGL_NV_DX_interop`, and the pinned `TerminalThemeHelpers.dll` must be staged
-beside the exe; see [Windows notes](windows.md). This path does not require
-Windows App SDK Runtime. The host uses `WS_EX_NOREDIRECTIONBITMAP` from creation. One XAML canvas
-contains the pane grids and their swap-chain panels. The original GDI chrome
-paints into a bitmap image above them, with transparent holes for pane pixels.
+On Windows 11 build 22621 or later, `background-blur = true` requests Desktop Acrylic from DWM. Use a translucent OpenGL background for opaque text. Windows controls the inactive appearance and blur radius. Any positive radius enables blur. High Contrast disables it. Older Windows builds ignore the request and log a warning. D3D11 retains its whole-window opacity fallback.
 
-Set `background-opacity` below 1 for a translucent background with opaque text.
-The material's radius is fixed by Microsoft: every positive configured radius
-enables the same blur. `background-blur-tint-opacity` and
-`background-blur-luminosity-opacity` control its additional tint and luminosity
-layers, each clamped to 0..1 and defaulting to 0. The tint uses `background`.
-If the per-window preflight on the destination monitor cannot initialize
-GPU sharing, the helper or XAML, a warning identifies the HRESULT and noctty
-selects `DWMSBT_TRANSIENTWINDOW` before creating the host; that system fallback
-can change appearance without focus and ignores the brush parameters.
-High Contrast disables the backdrop. Older Windows builds ignore the request
-and log a warning. D3D11 retains its whole-window opacity fallback.
+Local builds with `-Dxaml-acrylic=true` can retain blur without focus. The XAML path requires the pinned `TerminalThemeHelpers.dll` and a system OpenGL driver with `WGL_NV_DX_interop`. Only this path uses `background-blur-tint-opacity` and `background-blur-luminosity-opacity`. Both default to 0 and clamp to 0..1. Mesa uses DWM.
 
-The native path needs a new window when enabled, because the host style is
-immutable. Disabling blur retains native composition with a clear brush.
-Presentation failures retry native composition instead of attempting an
-incompatible WGL fallback on that HWND. The GDI chrome uses
-`chrome_scene.AlphaPaint` to preserve its own alpha. Private-desktop checks
-cover material properties, context ownership, chrome and recovery; composed
-pixels require the visible secondary-monitor fixture.
+Before creating a XAML host, noctty checks the helper, XAML and GPU sharing on the target monitor. A failed check logs the HRESULT and selects DWM. Enabling XAML requires a new window. Turning blur off clears the brush. Later presentation failures retry on the existing host. See [Windows notes](windows.md) for build and test commands.
 
 Before #640, when every translucent window was layered, this was measured on
 Windows 11 build 26200 over a finely striped desktop, which a real

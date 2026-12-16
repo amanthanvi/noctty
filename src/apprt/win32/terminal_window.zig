@@ -2426,7 +2426,7 @@ pub const Surface = struct {
         const hdc = self.hdc orelse return error.NoDeviceContext;
         _ = self.hglrc orelse return error.NoOpenGLContext;
 
-        if (!builtin.is_test) {
+        if (build_config.xaml_acrylic and !builtin.is_test) {
             const acrylic_native = @import("../win32_acrylic.zig");
             if (self.hwnd) |hwnd| {
                 const hr = acrylic_native.present(hwnd, vsync);
@@ -5562,7 +5562,7 @@ pub const Surface = struct {
     /// DC was never released. A missing stage fails the run closed, which is
     /// the intended outcome when cleanup did not happen.
     pub fn releaseGL(self: *Surface) void {
-        if (!builtin.is_test) {
+        if (build_config.xaml_acrylic and !builtin.is_test) {
             const acrylic_native = @import("../win32_acrylic.zig");
             if (self.hwnd) |hwnd| {
                 const hr = acrylic_native.releasePane(hwnd);

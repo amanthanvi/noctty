@@ -125,7 +125,37 @@ pub const Pending = struct {
     reached: ?Stage = null,
     /// Where a torn-off tab was dropped (`Origin.tear_off`).
     drop: ?window_start.Drop = null,
+
+    pub fn acrylicTarget(self: *const Pending, works: []const RECT) ?RECT {
+        if (self.drop) |drop| return drop.work;
+        if (self.restore) |restore| if (restore.saved.rect) |rect| {
+            return window_start.restoredRectOnScreen(rect, works, window_start.restore_grab);
+        };
+        if (self.plan.position != null) return null;
+        const source = self.plan.source orelse return null;
+        return source.monitor.info.rcWork;
+    }
 };
+
+test "Acrylic preflight follows the drop and restored window instead of the source" {
+    const source: RECT = .{ .left = 0, .top = 0, .right = 1600, .bottom = 900 };
+    const other: RECT = .{ .left = -1200, .top = 0, .right = 0, .bottom = 900 };
+    const works = [_]RECT{ source, other };
+    const snapshot: window_start.Snapshot = .{
+        .state = .{},
+        .rect = source,
+        .monitor = .{ .id = 1, .dpi = 96, .info = .{ .cbSize = @sizeOf(MONITORINFO), .rcMonitor = source, .rcWork = source, .dwFlags = 0 } },
+    };
+    var pending: Pending = .{ .plan = window_start.plan(.tear_off, .{}, .{}, &snapshot, .activate, 22621) };
+    try std.testing.expectEqualDeep(source, pending.acrylicTarget(&works).?);
+    pending.drop = .{ .at = .{ .x = -500, .y = 100 }, .grab = .{ .x = 20, .y = 10 }, .work = other };
+    try std.testing.expectEqualDeep(other, pending.acrylicTarget(&works).?);
+    pending = .{ .plan = window_start.plan(.restore, .{}, .{}, null, .activate, 22621), .restore = .{ .saved = .{ .rect = other, .maximized = false }, .enter = .{} } };
+    try std.testing.expectEqualDeep(other, pending.acrylicTarget(&works).?);
+    try std.testing.expectEqual(@as(i32, 0), pending.acrylicTarget(works[0..1]).?.left);
+    pending.restore.?.saved.rect = null;
+    try std.testing.expect(pending.acrylicTarget(&works) == null);
+}
 
 /// What `config` asks of how its window starts.
 fn wants(config: *const configpkg.Config) window_start.Wants {
@@ -1297,7 +1327,7 @@ fn beginBackgroundAlpha(hwnd: HWND) bool {
 }
 
 fn acrylicComposesHost(hwnd: HWND) bool {
-    if (builtin.is_test) return false;
+    if (!build_config.xaml_acrylic or builtin.is_test) return false;
     const acrylic_native = @import("../win32_acrylic.zig");
     return acrylic_native.composesHost(hwnd);
 }
@@ -1363,7 +1393,7 @@ fn setLayered(hwnd: HWND, alpha: ?u8) !void {
 /// `chrome_scene.AlphaPaint` gives their `WM_DRAWITEM` its alpha
 /// (`solidifies`).
 fn solidChild(child: HWND, solid: LPARAM) callconv(.winapi) BOOL {
-    if (!builtin.is_test) {
+    if (build_config.xaml_acrylic and !builtin.is_test) {
         const acrylic_native = @import("../win32_acrylic.zig");
         if (acrylic_native.preserveChild(child)) return 1;
     }

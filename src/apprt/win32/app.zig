@@ -2119,7 +2119,7 @@ pub const App = struct {
         self.releaseTabDragPreview();
         self.pending_tab_moves.deinit(self.core_app.alloc);
         killThreadTimer(&self.tab_move_wake_timer);
-        if (!builtin.is_test) {
+        if (build_config.xaml_acrylic and !builtin.is_test) {
             const acrylic_native = @import("../win32_acrylic.zig");
             acrylic_native.shutdown();
         }
@@ -7710,30 +7710,46 @@ pub const App = struct {
 
         var window_x: i32 = if (start.plan.position) |at| at.x else c.CW_USEDEFAULT;
         var window_y: i32 = if (start.plan.position) |at| at.y else c.CW_USEDEFAULT;
+        var window_width: i32 = 1280;
+        var window_height: i32 = 800;
         const ex_style: u32 = acrylic: {
+            if (!build_config.xaml_acrylic or builtin.is_test) break :acrylic 0;
             // The probe loads System32 OpenGL. Never mix it with the startup-selected Mesa provider.
-            if (builtin.is_test or self.safe_mode or wgl.usingMesa() or win32.openGLUnavailable() or
+            if (self.safe_mode or wgl.usingMesa() or win32.openGLUnavailable() or
                 self.os_build < c.OS_BUILD_WIN11_22H2 or
                 config.renderer != .opengl or !config.@"background-blur".win32BlurRequested()) break :acrylic 0;
             const acrylic_native = @import("../win32_acrylic.zig");
             var probe_x = window_x;
             var probe_y = window_y;
-            const source_monitor = start.plan.position == null and start.plan.source != null;
-            if (source_monitor) {
-                const work = start.plan.source.?.monitor.info.rcWork;
-                probe_x = work.left + @divTrunc(work.right - work.left, 2);
-                probe_y = work.top + @divTrunc(work.bottom - work.top, 2);
+            const works = if (start.restore != null) window_state.WorkAreas.collect() else window_state.WorkAreas{};
+            const target = start.acrylicTarget(works.slice());
+            const restoring = target != null and start.restore != null;
+            var probe_width = window_width;
+            var probe_height = window_height;
+            if (target) |rect| {
+                if (restoring) {
+                    probe_x = rect.left;
+                    probe_y = rect.top;
+                    probe_width = rect.right - rect.left;
+                    probe_height = rect.bottom - rect.top;
+                } else {
+                    probe_x = rect.left + @divTrunc(rect.right - rect.left, 2);
+                    probe_y = rect.top + @divTrunc(rect.bottom - rect.top, 2);
+                    probe_width = 16;
+                    probe_height = 16;
+                }
             }
-            const hr = acrylic_native.probe(&probe_x, &probe_y, if (source_monitor) 16 else 1280, if (source_monitor) 16 else 800, if (source_monitor) c.WS_POPUP else start.plan.style);
+            const hr = acrylic_native.probe(&probe_x, &probe_y, probe_width, probe_height, if (target != null and !restoring) c.WS_POPUP else start.plan.style);
             if (hr < 0) {
                 log.warn("Acrylic GPU preflight unavailable hr=0x{x}; using the system backdrop", .{@as(u32, @bitCast(hr))});
                 break :acrylic 0;
             }
-            // CW_USEDEFAULT is resolved by the temporary window: reuse that
-            // exact location so the real context selects the probed adapter.
-            if (start.plan.position == null and !source_monitor) {
+            // Restore normally moves after GL init. Create on the probed adapter instead.
+            if (restoring or (target == null and start.plan.position == null)) {
                 window_x = probe_x;
                 window_y = probe_y;
+                window_width = probe_width;
+                window_height = probe_height;
             }
             break :acrylic c.WS_EX_NOREDIRECTIONBITMAP;
         };
@@ -7744,8 +7760,8 @@ pub const App = struct {
             start.plan.style,
             window_x,
             window_y,
-            1280,
-            800,
+            window_width,
+            window_height,
             null,
             null,
             self.hinstance,

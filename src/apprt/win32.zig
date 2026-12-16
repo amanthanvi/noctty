@@ -5652,7 +5652,7 @@ pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *co
     const supported = supportsDwmSystemBackdropAttribute(os_build);
     const requested = config.@"background-blur".win32BlurRequested() and !high_contrast;
     const acrylic_native = @import("win32_acrylic.zig");
-    const native = supported and !builtin.is_test and acrylic_native.composesHost(hwnd);
+    const native = build_config.xaml_acrylic and !builtin.is_test and supported and acrylic_native.composesHost(hwnd);
     win32_theme.WindowThemeAdapter.applyHost(
         hwnd,
         theme.*,
@@ -5662,15 +5662,14 @@ pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *co
         if (!native and requested) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE,
         supported,
     );
-    if (native) {
-        const hr = acrylic_native.apply(
-            hwnd,
-            requested,
-            theme.is_dark,
-            rgb(config.background.r, config.background.g, config.background.b),
-            config.@"background-blur-tint-opacity",
-            config.@"background-blur-luminosity-opacity",
-        );
+    if (build_config.xaml_acrylic and native) {
+        const hr = acrylic_native.apply(hwnd, .{
+            .enabled = requested,
+            .dark = theme.is_dark,
+            .color = rgb(config.background.r, config.background.g, config.background.b),
+            .tint = config.@"background-blur-tint-opacity",
+            .luminosity = config.@"background-blur-luminosity-opacity",
+        });
         if (hr < 0) log.warn("Acrylic scene configuration failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
     }
 }

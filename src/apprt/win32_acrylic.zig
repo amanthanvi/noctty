@@ -112,9 +112,6 @@ fn children(value: *anyopaque) gpu.Error!*abi.Children {
     try check(panel.vtbl.get_Children(panel, &list));
     return @ptrCast(@alignCast(list orelse return gpu.failed(0x80004003)));
 }
-fn ui(value: *anyopaque) gpu.Error!*abi.IUIElement {
-    return query(abi.IUIElement, value);
-}
 fn dimensions(value: *anyopaque, width: f64, height: f64) gpu.Error!void {
     const element = try query(abi.IFrameworkElement, value);
     defer release(element);
@@ -144,12 +141,15 @@ const Brush = extern struct {
     vtbl: *const abi.UnknownVtbl,
     pub const iid = abi.GUID.parse("{8806a321-1e06-422c-a1cc-01696559e021}");
 };
-const Host = struct {
+pub const Material = struct {
     enabled: bool = false,
     dark: bool = true,
     color: u32 = 0,
     tint: f32 = 0,
     luminosity: f32 = 0,
+};
+const Host = struct {
+    material: Material = .{},
     revision: u64 = 0,
     chrome: ?*Chrome = null,
     failure: i32 = 0,
@@ -365,7 +365,7 @@ const Chrome = struct {
         try setImage(self.image.?, self.raster.?);
         const source = try query(abi.IDesktopWindowXamlSource, self.source.?);
         defer release(source);
-        const content = try ui(self.canvas.?);
+        const content = try query(abi.IUIElement, self.canvas.?);
         defer release(content);
         try check(source.vtbl.put_Content(source, content));
         try check(transparent_background.?(true));
@@ -489,7 +489,7 @@ const Pane = struct {
         if (self.canvas != null and self.root != null) {
             const list = try children(self.canvas.?);
             defer release(list);
-            const element = try ui(self.root.?);
+            const element = try query(abi.IUIElement, self.root.?);
             defer release(element);
             var index: u32 = 0;
             var found = false;
@@ -514,7 +514,7 @@ const Pane = struct {
         const scale = 96.0 / @as(f64, @floatFromInt(if (dpi == 0) 96 else dpi));
         const statics = try factory(abi.ICanvasStatics, "Windows.UI.Xaml.Controls.Canvas");
         defer release(statics);
-        const element = try ui(root);
+        const element = try query(abi.IUIElement, root);
         defer release(element);
         try check(statics.vtbl.SetLeft(statics, element, @as(f64, @floatFromInt(p.x)) * scale));
         try check(statics.vtbl.SetTop(statics, element, @as(f64, @floatFromInt(p.y)) * scale));
@@ -539,7 +539,7 @@ const Pane = struct {
         try check(contents.vtbl.GetAt(contents, 0, &self.panel));
         const list = try children(self.canvas.?);
         defer release(list);
-        const element = try ui(self.root.?);
+        const element = try query(abi.IUIElement, self.root.?);
         defer release(element);
         try check(list.vtbl.Append(list, element));
         try self.update(host);
@@ -552,7 +552,10 @@ const Pane = struct {
         if (self.root == null or self.revision == host.revision) return;
         var storage: [512]u8 = undefined;
         // Values come from validated numeric config fields, never user markup.
-        const markup = if (host.enabled) std.fmt.bufPrint(&storage, "<AcrylicBrush" ++ namespace ++ " BackgroundSource='Backdrop' TintColor='#{x:0>2}{x:0>2}{x:0>2}' FallbackColor='#{x:0>2}{x:0>2}{x:0>2}' TintOpacity='{d}' TintLuminosityOpacity='{d}'/>", .{ host.color & 255, (host.color >> 8) & 255, (host.color >> 16) & 255, host.color & 255, (host.color >> 8) & 255, (host.color >> 16) & 255, host.tint, host.luminosity }) catch return gpu.failed(0x80070057) else "<SolidColorBrush" ++ namespace ++ " Color='Transparent'/>";
+        const m = host.material;
+        const rgb = @byteSwap(@as(u24, @truncate(m.color)));
+        const markup = if (m.enabled) std.fmt.bufPrint(&storage, "<AcrylicBrush" ++ namespace ++
+            " BackgroundSource='Backdrop' TintColor='#{0x:0>6}' FallbackColor='#{0x:0>6}' TintOpacity='{1d}' TintLuminosityOpacity='{2d}'/>", .{ rgb, m.tint, m.luminosity }) catch return gpu.failed(0x80070057) else "<SolidColorBrush" ++ namespace ++ " Color='Transparent'/>";
         const material = try loadXaml(markup);
         defer release(material);
         const brush = try query(Brush, material);
@@ -562,7 +565,7 @@ const Pane = struct {
         try check(panel.vtbl.put_Background(panel, brush));
         const element = try query(abi.IFrameworkElement2, self.root.?);
         defer release(element);
-        try check(element.vtbl.put_RequestedTheme(element, if (host.dark) 2 else 1));
+        try check(element.vtbl.put_RequestedTheme(element, if (m.dark) 2 else 1));
         self.revision = host.revision;
     }
 };
@@ -685,7 +688,7 @@ fn hostProc(raw: c.HWND, msg: u32, wp: usize, lp: isize, _: usize, _: usize) cal
     }
     return c.DefSubclassProc(hwnd, msg, wp, lp);
 }
-pub fn apply(hwnd: HWND, enabled: bool, dark: bool, color: u32, tint: f32, luminosity: f32) i32 {
+pub fn apply(hwnd: HWND, material: Material) i32 {
     if (!composesHost(hwnd)) return @bitCast(@as(u32, 0x800705bb));
     var host = getHost(hwnd) orelse blk: {
         const value = alloc.create(Host) catch return @bitCast(@as(u32, 0x8007000e));
@@ -703,11 +706,7 @@ pub fn apply(hwnd: HWND, enabled: bool, dark: bool, color: u32, tint: f32, lumin
     };
     _ = c.KillTimer(hwnd, subclass_id);
     host.recovering = host.recovering or host.failure < 0;
-    host.enabled = enabled;
-    host.dark = dark;
-    host.color = color;
-    host.tint = tint;
-    host.luminosity = luminosity;
+    host.material = material;
     revision +%= 1;
     host.revision = revision;
     host.failure = 0;
@@ -949,7 +948,7 @@ const NativeTest = struct {
             _ = c.DestroyWindow(hwnd);
             shutdown();
         }
-        try check(apply(hwnd, true, true, 0x221b16, 0.3, 0.7));
+        try check(apply(hwnd, .{ .enabled = true, .color = 0x221b16, .tint = 0.3, .luminosity = 0.7 }));
         drain();
         var host = getHost(hwnd) orelse return error.HostMissing;
         try check(host.failure);
@@ -981,13 +980,13 @@ const NativeTest = struct {
         try material(pane, true, 0.3, 0.7);
         _ = c.SendMessageW(hwnd, c.WM_ACTIVATE, c.WA_INACTIVE, 0);
         try material(pane, true, 0.3, 0.7);
-        try std.testing.expect(host.enabled);
-        try check(apply(hwnd, false, false, 0x221b16, 0, 0));
+        try std.testing.expect(host.material.enabled);
+        try check(apply(hwnd, .{ .dark = false, .color = 0x221b16 }));
         drain();
         host = getHost(hwnd).?;
         try pane.update(host.*);
         try material(pane, false, 0, 0);
-        try check(apply(hwnd, true, true, 0x221b16, 0, 0));
+        try check(apply(hwnd, .{ .enabled = true, .color = 0x221b16 }));
         drain();
         host = getHost(hwnd).?;
         try pane.update(host.*);

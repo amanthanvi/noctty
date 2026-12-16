@@ -17921,7 +17921,14 @@ test "settings background blur can be changed" {
             const len = try std.unicode.utf16LeToUtf8(&utf8, wide[0..@intCast(n)]);
             try std.testing.expectEqualStrings(background_blur_label, utf8[0..len]);
             try std.testing.expectEqualStrings("Background blur", background_blur_label);
-            // The section blurb no longer promises it.
+            try settings.open();
+            try settings.openField(.background_blur);
+            try std.testing.expectEqual(blur, sys.GetFocus().?);
+            const before = settings.pending.?.@"background-blur".enabled();
+            _ = sys.SendMessageW(blur, BM_CLICK, 0, 0);
+            try std.testing.expectEqual(!before, settings.pending.?.@"background-blur".enabled());
+            _ = sys.SendMessageW(blur, BM_CLICK, 0, 0);
+            try std.testing.expectEqual(before, settings.pending.?.@"background-blur".enabled());
             try std.testing.expect(std.mem.indexOf(u8, Section.appearance.placeholderText(), "blur") == null);
         }
     }.body);

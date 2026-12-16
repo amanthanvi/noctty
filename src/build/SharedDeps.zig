@@ -249,7 +249,7 @@ pub fn add(
         .root_source_file = b.path("dist/windows/conpty-redist.json"),
     });
 
-    try addAcrylicImport(b, step.root_module);
+    if (self.config.xaml_acrylic or step.kind == .@"test") try addAcrylicImport(b, step.root_module);
 
     // C imports for locale constants and functions
     try translate_c.addImportToModule(b, "locale-c", step.root_module, .{
