@@ -2422,9 +2422,25 @@ pub const Surface = struct {
         return true;
     }
 
-    pub fn swapGLBuffers(self: *Surface) !void {
+    pub fn swapGLBuffers(self: *Surface, vsync: bool) !void {
         const hdc = self.hdc orelse return error.NoDeviceContext;
         _ = self.hglrc orelse return error.NoOpenGLContext;
+
+        if (build_config.xaml_acrylic and !builtin.is_test) {
+            const acrylic_native = @import("../win32_acrylic.zig");
+            if (self.hwnd) |hwnd| {
+                const hr = acrylic_native.present(hwnd, vsync);
+                if (hr == 0) {
+                    self.noteSuccessfulPresent();
+                    return;
+                }
+                if (hr == acrylic_native.reentrant) self.renderer_repaint_retry_pending.store(true, .release);
+                if (hr < 0) {
+                    log.warn("Acrylic GPU presentation failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
+                }
+                if (acrylic_native.composesHost(hwnd)) return;
+            }
+        }
 
         if (wgl.swapBuffers(hdc) == 0) {
             const err = std.os.windows.GetLastError();
@@ -5546,6 +5562,13 @@ pub const Surface = struct {
     /// DC was never released. A missing stage fails the run closed, which is
     /// the intended outcome when cleanup did not happen.
     pub fn releaseGL(self: *Surface) void {
+        if (build_config.xaml_acrylic and !builtin.is_test) {
+            const acrylic_native = @import("../win32_acrylic.zig");
+            if (self.hwnd) |hwnd| {
+                const hr = acrylic_native.releasePane(hwnd);
+                if (hr < 0) log.warn("Acrylic pane teardown failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
+            }
+        }
         if (self.hglrc) |hglrc| {
             if (self.clearGLContextCurrentChecked()) {
                 self.noteBenchmarkMemoryStage(.wgl_context_unbound, null);

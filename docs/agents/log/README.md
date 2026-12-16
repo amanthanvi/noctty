@@ -203,6 +203,7 @@ Each item names an area file and the paths and symbols its entries cover.
   and a site it keys by build mode, `stream_handler.surfaceMessageWriter`'s
   calling convention).
 - [window-frame.md](window-frame.md): the top-level window:
+  the Acrylic scene and its WinRT and GPU bindings (`win32_acrylic*.zig`),
   `WM_NCCALCSIZE`/`WM_NCHITTEST` (`win32_nc_layout.zig`), integrated titlebar
   and caption buttons, `window-decoration = none`, resize bands, maximize,
   fullscreen and restore placement (one copy per window, `TopLevel` on
@@ -694,6 +695,7 @@ Each item names an area file and the paths and symbols its entries cover.
   what README.md, PRIVACY.md, PACKAGING.md, `docs/*.md` or install copy
   claims about behaviour.
 - [test-harnesses.md](test-harnesses.md): writing or running
+  the Acrylic private-desktop tests (`win32_acrylic.zig`, `AppTest.exercise`),
   `test/windows/` harnesses (hidden desktops, the foreground, sandboxes, the
   interactive composite, the flagship contracts, the renderer parity harness
   `test/windows/renderer/Invoke-RendererParity.ps1`, `bench-windows.ps1`'s
