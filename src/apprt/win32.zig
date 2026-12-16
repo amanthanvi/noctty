@@ -31305,7 +31305,44 @@ test "win32 swap_split moves a live pane across a nested split without moving it
     const left = tab.findHandle(&surface_a).?;
     const top = tab.findHandle(&surface_b).?;
     const bottom = tab.findHandle(&surface_c).?;
-    try std.testing.expect(try app.performAction(target, .swap_split, .right));
+    const sequence = try paneDividerTestRecordNow(&host, &app, &surface_a, &surface_b);
+    {
+        const parent = try createTestHostWindow();
+        defer _ = sys.DestroyWindow(parent);
+        host.hwnd = parent;
+        defer host.hwnd = null;
+        var failing = std.testing.FailingAllocator.init(core_app.alloc, .{ .fail_index = 0 });
+        host.test_layout_alloc = failing.allocator();
+        defer host.test_layout_alloc = null;
+        try std.testing.expectError(error.OutOfMemory, app.performAction(target, .swap_split, .right));
+        try std.testing.expect(failing.has_induced_failure);
+        try Step.expectEqual(&app, &host, &surface_a);
+        try std.testing.expectEqual(left, tab.findHandle(&surface_a).?);
+        try std.testing.expectEqual(sequence, host.structural_undo_entries.items[0].sequence_id);
+        try std.testing.expect(host.history_floor <= sequence);
+        try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.redoDepth());
+        host.test_layout_alloc = null;
+
+        host.tab_buttons_dirty = false;
+        surface_a.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer surface_a.hwnd = null;
+        surface_b.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer surface_b.hwnd = null;
+        surface_c.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer surface_c.hwnd = null;
+        try host.layout();
+        const old_left = surface_a.placement.rect;
+        const old_top = surface_b.placement.rect;
+        try std.testing.expect(old_left.right <= old_top.left);
+        Surface.test_scrollbar_refresh_fails = &surface_a;
+        defer Surface.test_scrollbar_refresh_fails = null;
+        try std.testing.expect(try app.performAction(target, .swap_split, .right));
+        try std.testing.expect(surface_a.window_visible and surface_b.window_visible);
+        try std.testing.expectEqual(old_left, surface_b.placement.rect);
+        try std.testing.expectEqual(old_top, surface_a.placement.rect);
+    }
+    try std.testing.expectEqual(@as(usize, 0), host.structural_undo_entries.items.len);
+    try std.testing.expect(host.history_floor > sequence);
     try Step.expectEqual(&app, &host, &surface_a);
     try std.testing.expectEqual(top, tab.findHandle(&surface_a).?);
     try std.testing.expectEqual(left, tab.findHandle(&surface_b).?);

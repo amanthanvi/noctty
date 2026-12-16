@@ -8644,23 +8644,22 @@ pub const App = struct {
         } }) else null;
         defer if (prepared) |*txn| txn.deinit();
 
-        // Disposing retained panes can run window callbacks and advance the shell revision.
-        const host_id = found.host.id;
-        const tab_id = found.tab.id;
-        const generation = tree.generation;
-        if (!found.host.tryClearStructuralHistory(.normal)) return error.HistoryDisposalDeferred;
-        const host = self.registry.findHostById(host_id) orelse return false;
-        const index = host.findTabIndexById(tab_id) orelse return false;
-        const tab = &host.tabs.items[index];
-        if (tab.tree.generation != generation) return false;
+        const host = found.host;
+        const tab = found.tab;
         const focused = tab.focusedSurface() orelse return false;
-        if (prepared) |*txn| try txn.commitRetryingStale(&self.shell_runtime);
+        // A swap changes the occupants, not the slots. Reserve them before committing.
+        var plan = try host.preparePaneLayout();
+        defer plan.deinit();
+        if (prepared) |*txn| try txn.commit(&self.shell_runtime);
         std.mem.swap(SplitTreeSurface, &tab.tree, &next);
         tab.focused = tab.findHandle(focused).?;
+        host.history_floor = @max(host.history_floor, self.next_undo_sequence);
+        const host_id = host.id;
+        defer if (self.registry.findHostById(host_id)) |live| retireHostHistory(live);
         tab.clearRedoHistory();
         if (prepared) |*txn| self.applyShellEffects(txn.effects(), .{});
         self.auditShellNativeMapping("swap_split");
-        try host.layoutAfterSwap(if (focused == other) surface else other);
+        if (host.activeTab() == tab) host.layoutAfterSwap(plan, if (focused == other) surface else other);
         return true;
     }
 
@@ -9576,7 +9575,7 @@ pub const App = struct {
 
     fn retireHostHistory(host: *Host) void {
         if (host.tryClearStructuralHistory(.normal)) return;
-        log.warn("tab move left undo history it could not dispose; it will not replay", .{});
+        log.warn("layout change left undo history it could not dispose; it will not replay", .{});
     }
 
     /// Before the move, for the `InvalidTransfer` retry only: a failure here
