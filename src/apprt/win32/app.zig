@@ -5320,6 +5320,8 @@ pub const App = struct {
                 return try self.gotoSplitFallback(target, value);
             },
 
+            .swap_split => return try self.swapSplit(target, value),
+
             .resize_split => {
                 return try self.resizeSplitFallback(target, value);
             },
@@ -8621,6 +8623,44 @@ pub const App = struct {
         }
         const next_surface = found.tab.focusedSurface() orelse return false;
         self.activateSurface(next_surface);
+        return true;
+    }
+
+    fn swapSplit(self: *App, target: apprt.Target, direction: apprt.action.SplitDirection) !bool {
+        const surface = self.registry.findSurfaceForTarget(target) orelse return false;
+        const found = Host.findTabForSurface(surface) orelse return false;
+        const tree = &found.tab.tree;
+        if (!tree.isSplit()) return false;
+        const from = found.tab.findHandle(surface) orelse return false;
+        const to = (try tree.goto(self.core_app.alloc, from, .{ .spatial = switch (direction) {
+            inline else => |tag| @field(SplitTreeSurface.Spatial.Direction, @tagName(tag)),
+        } })) orelse return false;
+        const other = tree.nodes[to.idx()].leaf;
+        var next = try tree.swapLeaves(self.core_app.alloc, from, to);
+        defer next.deinit();
+        var prepared = if (self.shell_runtime_initialized) try self.shell_runtime.prepare(.{ .swap_panes = .{
+            .first = surface.shell_id orelse return error.MissingShellPane,
+            .second = other.shell_id orelse return error.MissingShellPane,
+        } }) else null;
+        defer if (prepared) |*txn| txn.deinit();
+
+        // Disposing retained panes can run window callbacks and advance the shell revision.
+        const host_id = found.host.id;
+        const tab_id = found.tab.id;
+        const generation = tree.generation;
+        if (!found.host.tryClearStructuralHistory(.normal)) return error.HistoryDisposalDeferred;
+        const host = self.registry.findHostById(host_id) orelse return false;
+        const index = host.findTabIndexById(tab_id) orelse return false;
+        const tab = &host.tabs.items[index];
+        if (tab.tree.generation != generation) return false;
+        const focused = tab.focusedSurface() orelse return false;
+        if (prepared) |*txn| try txn.commitRetryingStale(&self.shell_runtime);
+        std.mem.swap(SplitTreeSurface, &tab.tree, &next);
+        tab.focused = tab.findHandle(focused).?;
+        tab.clearRedoHistory();
+        if (prepared) |*txn| self.applyShellEffects(txn.effects(), .{});
+        self.auditShellNativeMapping("swap_split");
+        try host.layoutAfterSwap(if (focused == other) surface else other);
         return true;
     }
 

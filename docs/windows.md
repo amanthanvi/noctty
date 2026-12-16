@@ -1839,6 +1839,19 @@ a DWM dark caption; high-contrast palette switching; IME support;
 drag-and-drop of files, plain text, URLs, and HTML into a pane; and native
 right-click context menus.
 
+Use `swap_split` to trade places with another pane in the same tab. It selects the same pane as `goto_split`, including wrapping at the edge. The dividers stay put and both programs keep running. Keyboard focus and zoom follow the terminal you move.
+
+A swap clears the window's undo and redo history for tab and pane changes. With only one pane, the action does nothing and keeps that history.
+
+Search for `Swap Split` in the command palette or add your own shortcuts. No keys are bound by default. For example:
+
+```ini
+keybind = ctrl+alt+shift+left=swap_split:left
+keybind = ctrl+alt+shift+right=swap_split:right
+keybind = ctrl+alt+shift+up=swap_split:up
+keybind = ctrl+alt+shift+down=swap_split:down
+```
+
 In a tab with two or more panes, the renderer dims every pane but the one the
 tab has selected (`unfocused-split-opacity`, toward `unfocused-split-fill`,
 which defaults to the configured `background`), and `split-divider-color`

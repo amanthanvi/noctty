@@ -12519,6 +12519,10 @@ pub const Host = struct {
     }
 
     pub fn layout(self: *Host) !void {
+        return self.layoutAfterSwap(null);
+    }
+
+    pub fn layoutAfterSwap(self: *Host, displaced: ?*Surface) !void {
         // Every structural change ends in a layout, including the ones that
         // fail or return before placing panes.
         defer self.syncSplitDim();
@@ -12591,6 +12595,8 @@ pub const Host = struct {
             var spatial = try active_tab.tree.spatial(alloc);
             defer spatial.deinit(alloc);
             const has_multi_panes = active_tab.leafCount() > 1;
+            // Vacate one slot before moving the other GL child into it.
+            if (displaced) |pane| pane.setVisible(false);
             // Panes already on screen are placed before the hidden ones are
             // shown: leaving a zoom, the zoomed pane shrinks to its slot first,
             // so the others do not come up over it.

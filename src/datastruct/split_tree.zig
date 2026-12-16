@@ -180,6 +180,15 @@ pub fn SplitTree(comptime V: type) type {
             };
         }
 
+        pub fn swapLeaves(self: *const Self, gpa: Allocator, a: Node.Handle, b: Node.Handle) Allocator.Error!Self {
+            var result = try self.clone(gpa);
+            const nodes: []Node = @constCast(result.nodes);
+            std.mem.swap(*View, &nodes[a.idx()].leaf, &nodes[b.idx()].leaf);
+            if (self.zoomed == a) result.zoomed = b;
+            if (self.zoomed == b) result.zoomed = a;
+            return result;
+        }
+
         /// Returns true if this is an empty tree.
         pub fn isEmpty(self: *const Self) bool {
             // An empty tree has no nodes.
