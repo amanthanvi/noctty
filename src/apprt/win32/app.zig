@@ -7712,12 +7712,12 @@ pub const App = struct {
         var window_y: i32 = if (start.plan.position) |at| at.y else c.CW_USEDEFAULT;
         var window_width: i32 = 1280;
         var window_height: i32 = 800;
-        const ex_style: u32 = acrylic: {
-            if (!build_config.xaml_acrylic or builtin.is_test) break :acrylic 0;
+        const hwnd = acrylic: {
+            if (!build_config.xaml_acrylic or builtin.is_test) break :acrylic null;
             // The probe loads System32 OpenGL. Never mix it with the startup-selected Mesa provider.
             if (self.safe_mode or wgl.usingMesa() or win32.openGLUnavailable() or
                 self.os_build < c.OS_BUILD_WIN11_22H2 or
-                config.renderer != .opengl or !config.@"background-blur".win32BlurRequested()) break :acrylic 0;
+                config.renderer != .opengl or !config.@"background-blur".win32BlurRequested()) break :acrylic null;
             const acrylic_native = @import("../win32_acrylic.zig");
             var probe_x = window_x;
             var probe_y = window_y;
@@ -7739,22 +7739,33 @@ pub const App = struct {
                     probe_height = 16;
                 }
             }
-            const hr = acrylic_native.probe(&probe_x, &probe_y, probe_width, probe_height, if (target != null and !restoring) c.WS_POPUP else start.plan.style);
-            if (hr < 0) {
-                log.warn("Acrylic GPU preflight unavailable hr=0x{x}; using the system backdrop", .{@as(u32, @bitCast(hr))});
-                break :acrylic 0;
-            }
-            // Restore normally moves after GL init. Create on the probed adapter instead.
-            if (restoring or (target == null and start.plan.position == null)) {
+            if (restoring) {
                 window_x = probe_x;
                 window_y = probe_y;
                 window_width = probe_width;
                 window_height = probe_height;
             }
-            break :acrylic c.WS_EX_NOREDIRECTIONBITMAP;
-        };
-        const hwnd = sys.CreateWindowExW(
-            ex_style,
+            // Attach before registration. A failed scene needs a fresh, redirected HWND.
+            const candidate = sys.CreateWindowExW(c.WS_EX_NOREDIRECTIONBITMAP, host_class_name, title, start.plan.style, window_x, window_y, window_width, window_height, null, null, self.hinstance, host) orelse break :acrylic null;
+            if (target == null and start.plan.position == null) {
+                var placed: RECT = undefined;
+                if (sys.GetWindowRect(candidate, &placed) != 0) {
+                    probe_x = placed.left;
+                    probe_y = placed.top;
+                }
+            }
+            // WinRT can pump window messages before the Host has its fonts and app registration.
+            setWindowData(candidate, null);
+            const hr = acrylic_native.probe(candidate, probe_x, probe_y, probe_width, probe_height, if (target != null and !restoring) c.WS_POPUP else start.plan.style);
+            if (hr == 0) {
+                setWindowData(candidate, host);
+                break :acrylic @as(?HWND, candidate);
+            }
+            log.warn("Acrylic preflight failed hr=0x{x}; using the system backdrop", .{@as(u32, @bitCast(hr))});
+            if (sys.IsWindow(candidate) != 0 and sys.DestroyWindow(candidate) == 0) return lastError();
+            break :acrylic null;
+        } orelse sys.CreateWindowExW(
+            0,
             host_class_name,
             title,
             start.plan.style,

@@ -8,7 +8,7 @@ Corrected in other files:
 - 2026-11-05 OPACITY-640, trap 7 ("the full suite passes it"): the sharded full suite passes "failed context preparation preserves the previous GL dispatch" only while no test that leaves the OpenGL startup diagnostics on runs before it in its shard; "win32 an OpenGL retry on a window reuses the pixel format it set" did, and one added test put both in shard 2. That test now ends the diagnostics it starts: the 2026-11-23 GL-DIAG-LEAK-01 entry in test-harnesses.md.
 
 See also:
-- Counting XAML scenes in the actual app: the 2026-12-16 Acrylic content bridge entry in test-harnesses.md.
+- Counting XAML scenes and checking presentation after a tab move: the 2026-12-16 Acrylic content bridge and Acrylic tear-off entries in test-harnesses.md.
 - 2026-09-23 "Item (b) of the #262 entry below": the #262 entry is the 2026-09-23 "Input on the wrong row after minimize/restore" entry in conpty.md.
 - Split panes across a 96/144 DPI crossing (pixels, core grid and ConPTY size matched; the unspecified-size path and real-drag message order were not covered): the 2026-10-19 "VIS2's one termio line" entry (DPISPLIT) in test-harnesses.md.
 - Caption-button glyph font chosen by glyph table, falling back to `win32_icons`: the 2026-10-19 titlebar icon font entry in chrome-tabs-paint.md.

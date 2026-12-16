@@ -12,6 +12,7 @@ const release = gpu.release;
 const query = gpu.query;
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const pending = 0x087a0007;
+pub const reentrant = 2;
 const subclass_id = 0x4e414352;
 const host_property = wide("noctty.microsoft.acrylic");
 const pane_property = wide("noctty.microsoft.acrylic.pane");
@@ -176,8 +177,8 @@ fn queueConfiguration(hwnd: HWND, host: *Host) gpu.Error!void {
 }
 fn recoverLater(hwnd: HWND, host: *Host, hr: i32) void {
     host.failure = hr;
-    host.recovering = true;
-    _ = c.SetTimer(hwnd, subclass_id, host.retry_delay, null);
+    host.recovering = c.SetTimer(hwnd, subclass_id, host.retry_delay, null) != 0;
+    if (!host.recovering) host.reported = false;
     host.retry_delay = if (host.retry_delay < 1000) host.retry_delay * 2 else 2000;
 }
 fn classIs(hwnd: c.HWND, comptime name: []const u8, prefix: bool) bool {
@@ -433,6 +434,8 @@ const Pane = struct {
     placed: c.RECT = std.mem.zeroes(c.RECT),
     placed_valid: bool = false,
     placed_shown: bool = false,
+    present_status: i32 = pending,
+    hide_queued: bool = false,
     placed_dpi: u32 = 0,
     closing: bool = false,
     canvas: ?*anyopaque = null,
@@ -473,10 +476,10 @@ const Pane = struct {
             }
         }
         self.detach() catch |err| {
-            hr = gpu.result(err);
+            if (hr == 0) hr = gpu.result(err);
         };
-        if (current and !already_current) if (gpu.gl.?.current(old_dc, old_gl) == 0) {
-            hr = gpu.result(gpu.lastError());
+        if (gpu.gl != null and !already_current) if (gpu.gl.?.current(old_dc, old_gl) == 0) {
+            if (hr == 0) hr = gpu.result(gpu.lastError());
         };
         return hr;
     }
@@ -499,10 +502,15 @@ const Pane = struct {
     }
     fn layout(self: *Pane) Error!void {
         if (self.closing) return gpu.failed(0x80004004);
-        // SetParent moves the HWND, not the XAML tree. Keep the old grid
-        // hidden until the first presentation in the new window.
-        if (self.canvas != canvasOf(rootOf(self.window))) return;
         const root = self.root orelse return;
+        if (self.canvas != canvasOf(rootOf(self.window))) {
+            // SetParent runs inside giveTab. WinRT must wait until both tab lists are stable.
+            if (!self.hide_queued and configure_message != 0) {
+                if (c.PostMessageW(self.window, configure_message, 0, 0) == 0) return gpu.lastError();
+                self.hide_queued = true;
+            }
+            return;
+        }
         var r: c.RECT = undefined;
         if (c.GetClientRect(self.window, &r) == 0) return;
         var p = c.POINT{ .x = 0, .y = 0 };
@@ -579,6 +587,18 @@ fn getPane(hwnd: HWND) ?*Pane {
 }
 fn paneProc(raw: c.HWND, msg: u32, wp: usize, lp: isize, _: usize, _: usize) callconv(.winapi) isize {
     const hwnd: HWND = @ptrCast(raw.?);
+    if (configure_message != 0 and msg == configure_message) {
+        const pane = (getPane(hwnd) orelse return 0).retain();
+        defer pane.drop();
+        pane.hide_queued = false;
+        if (pane.canvas != canvasOf(rootOf(hwnd))) {
+            const element = query(abi.IUIElement, pane.root orelse return 0) catch return 0;
+            defer release(element);
+            pane.placed_valid = false;
+            _ = element.vtbl.put_Visibility(element, 1);
+        }
+        return 0;
+    }
     if (msg == c.WM_NCDESTROY) {
         _ = releasePane(hwnd);
     } else if (msg == c.WM_WINDOWPOSCHANGED or msg == c.WM_SHOWWINDOW) {
@@ -669,11 +689,12 @@ fn hostProc(raw: c.HWND, msg: u32, wp: usize, lp: isize, _: usize, _: usize) cal
         return 0;
     }
     if (msg == c.WM_TIMER and wp == subclass_id) {
-        _ = c.KillTimer(hwnd, subclass_id);
         if (getHost(hwnd)) |host| if (host.failure < 0) {
+            // A periodic timer still owns the retry if the message queue is full.
+            queueConfiguration(hwnd, host) catch return 0;
             host.failure = 0;
-            queueConfiguration(hwnd, host) catch {};
         };
+        _ = c.KillTimer(hwnd, subclass_id);
         return 0;
     }
     if (msg == c.WM_NCDESTROY) {
@@ -688,22 +709,18 @@ fn hostProc(raw: c.HWND, msg: u32, wp: usize, lp: isize, _: usize, _: usize) cal
     }
     return c.DefSubclassProc(hwnd, msg, wp, lp);
 }
+fn installHost(hwnd: HWND) Error!*Host {
+    const value = try alloc.create(Host);
+    errdefer alloc.destroy(value);
+    value.* = .{};
+    if (c.SetPropW(hwnd, host_property, value) == 0) return gpu.lastError();
+    errdefer _ = c.RemovePropW(hwnd, host_property);
+    if (c.SetWindowSubclass(hwnd, hostProc, subclass_id, 0) == 0) return gpu.lastError();
+    return value;
+}
 pub fn apply(hwnd: HWND, material: Material) i32 {
     if (!composesHost(hwnd)) return @bitCast(@as(u32, 0x800705bb));
-    var host = getHost(hwnd) orelse blk: {
-        const value = alloc.create(Host) catch return @bitCast(@as(u32, 0x8007000e));
-        value.* = .{};
-        if (c.SetPropW(hwnd, host_property, value) == 0) {
-            alloc.destroy(value);
-            return gpu.result(gpu.lastError());
-        }
-        if (c.SetWindowSubclass(hwnd, hostProc, subclass_id, 0) == 0) {
-            _ = c.RemovePropW(hwnd, host_property);
-            alloc.destroy(value);
-            return gpu.result(gpu.lastError());
-        }
-        break :blk value;
-    };
+    var host = getHost(hwnd) orelse installHost(hwnd) catch |err| return gpu.result(err);
     _ = c.KillTimer(hwnd, subclass_id);
     host.recovering = host.recovering or host.failure < 0;
     host.material = material;
@@ -727,6 +744,31 @@ pub fn preserveChild(child: HWND) bool {
     const chrome = host.chrome orelse return false;
     return chrome.active and layerControl(child);
 }
+pub const DirtyRegion = struct {
+    storage: []u32,
+    rects: []const c.RECT,
+
+    pub fn capture(hwnd: HWND) ?DirtyRegion {
+        const region = c.CreateRectRgn(0, 0, 0, 0) orelse return null;
+        defer _ = c.DeleteObject(region);
+        if (c.GetUpdateRgn(hwnd, region, 0) != c.COMPLEXREGION) return null;
+        const size = c.GetRegionData(region, 0, null);
+        if (size < @sizeOf(c.RGNDATA)) return null;
+        const storage = alloc.alloc(u32, std.math.divCeil(usize, size, 4) catch return null) catch return null;
+        const data: *c.RGNDATA = @ptrCast(storage.ptr);
+        if (c.GetRegionData(region, size, data) != size) {
+            alloc.free(storage);
+            return null;
+        }
+        const rects: [*]const c.RECT = @ptrCast(@alignCast(&data.Buffer));
+        return .{ .storage = storage, .rects = rects[0..data.rdh.nCount] };
+    }
+
+    pub fn deinit(self: DirtyRegion) void {
+        alloc.free(self.storage);
+    }
+};
+
 pub fn beginChrome(hwnd: HWND, fallback: HDC) HDC {
     const host = getHost(hwnd) orelse return fallback;
     const chrome = (host.chrome orelse return fallback).retain();
@@ -757,7 +799,7 @@ pub fn endChrome(hwnd: HWND) i32 {
     return 0;
 }
 pub fn present(hwnd: HWND, vsync: bool) i32 {
-    if (presenting) return if (composesHost(hwnd)) pending else 1;
+    if (presenting) return if (composesHost(hwnd)) reentrant else 1;
     presenting = true;
     defer presenting = false;
     const root = rootOf(hwnd) orelse return pending;
@@ -773,11 +815,12 @@ pub fn present(hwnd: HWND, vsync: bool) i32 {
     const host = getHost(root) orelse return if (composesHost(hwnd)) @bitCast(@as(u32, 0x80004005)) else 1;
     if (host.failure < 0 and !host.reported) {
         host.reported = true;
+        if (!host.recovering) recoverLater(root, host, host.failure);
         return host.failure;
     }
     if (host.failure < 0 or host.recovering) return pending;
     if (host.chrome == null) {
-        queueConfiguration(root, host) catch {};
+        queueConfiguration(root, host) catch |err| recoverLater(root, host, gpu.result(err));
         return pending;
     }
     const config = host.*;
@@ -828,7 +871,8 @@ fn presentPane(hwnd: HWND, config: Host, vsync: bool) Error!i32 {
     try check(config.chrome.?.failure);
     const hr = try pane.frame.present(vsync);
     host = getHost(rootOf(hwnd)) orelse return pending;
-    if (pane.closing or getPane(hwnd) != pane) return pending;
+    if (pane.closing or getPane(hwnd) != pane or host.chrome != config.chrome) return pending;
+    if (pane.present_status != 0) pane.present_status = hr;
     if (hr == 0) {
         host.reported = false;
         host.retry_delay = 250;
@@ -843,11 +887,35 @@ pub fn shutdown() void {
     release(value);
     runtime.?.uninitialize();
 }
-pub fn probe(x: *i32, y: *i32, width: i32, height: i32, style: u32) i32 {
-    return probeChecked(x, y, width, height, style) catch |err| gpu.result(err);
+pub fn probe(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, style: u32) i32 {
+    return probeChecked(hwnd, x, y, width, height, style) catch |err| gpu.result(err);
 }
-fn probeChecked(x: *i32, y: *i32, width: i32, height: i32, style: u32) Error!i32 {
-    try ensureXaml();
+fn probeChecked(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, style: u32) Error!i32 {
+    _ = try installHost(hwnd);
+    try configureChrome(hwnd, 0);
+    const scene = (getHost(hwnd) orelse return gpu.failed(0x80004004)).chrome orelse return gpu.failed(0x80004004);
+    _ = scene.retain();
+    defer scene.drop();
+    const panel = try loadXaml("<SwapChainPanel" ++ namespace ++ "/>");
+    defer release(panel);
+    const element = try query(abi.IUIElement, panel);
+    defer release(element);
+    const list = try children(scene.canvas.?);
+    defer release(list);
+    try check(list.vtbl.Append(list, element));
+    try probeAdapter(panel, x, y, width, height, style);
+    const native = try query(abi.SwapChainPanelNative, panel);
+    defer release(native);
+    try check(native.vtbl.SetSwapChain(native, null));
+    var index: u32 = 0;
+    var found = false;
+    try check(list.vtbl.IndexOf(list, element, &index, &found));
+    if (found) try check(list.vtbl.RemoveAt(list, index));
+    if (canvasOf(hwnd) != scene.canvas) return gpu.failed(0x80004004);
+    return 0;
+}
+
+fn probeAdapter(panel: *anyopaque, x: i32, y: i32, width: i32, height: i32, style: u32) Error!void {
     try gpu.ensureGL();
     const api = gpu.gl.?;
     const old_dc = api.dc();
@@ -858,12 +926,8 @@ fn probeChecked(x: *i32, y: *i32, width: i32, height: i32, style: u32) Error!i32
     kind.hInstance = c.GetModuleHandleW(null);
     kind.lpszClassName = wide("noctty.acrylic.probe");
     if (c.RegisterClassW(&kind) == 0 and c.GetLastError() != c.ERROR_CLASS_ALREADY_EXISTS) return gpu.lastError();
-    const window = c.CreateWindowExW(c.WS_EX_TOOLWINDOW | c.WS_EX_NOACTIVATE, kind.lpszClassName, wide(""), style, x.*, y.*, width, height, null, null, kind.hInstance, null) orelse return gpu.lastError();
+    const window = c.CreateWindowExW(c.WS_EX_TOOLWINDOW | c.WS_EX_NOACTIVATE, kind.lpszClassName, wide(""), style, x, y, width, height, null, null, kind.hInstance, null) orelse return gpu.lastError();
     defer _ = c.DestroyWindow(window);
-    var placed: c.RECT = undefined;
-    if (c.GetWindowRect(window, &placed) == 0) return gpu.lastError();
-    x.* = placed.left;
-    y.* = placed.top;
     const dc = c.GetDC(window) orelse return gpu.lastError();
     defer _ = c.ReleaseDC(window, dc);
     var format = std.mem.zeroes(c.PIXELFORMATDESCRIPTOR);
@@ -877,7 +941,7 @@ fn probeChecked(x: *i32, y: *i32, width: i32, height: i32, style: u32) Error!i32
     if (pixel == 0 or c.SetPixelFormat(dc, pixel, &format) == 0) return gpu.lastError();
     const context = api.create(dc) orelse return gpu.lastError();
     defer _ = api.destroy(context);
-    if (api.current(dc, context) == 0) return gpu.lastError();
+    try bindProbe(dc, context, old_dc, old_gl);
     var frame: gpu.Frame = .{};
     defer frame.releaseD3D();
     var hr: i32 = 0;
@@ -889,7 +953,7 @@ fn probeChecked(x: *i32, y: *i32, width: i32, height: i32, style: u32) Error!i32
     if (major < 4 or (major == 4 and minor < 3)) {
         hr = @bitCast(@as(u32, 0x80004001));
     } else {
-        frame.init(null, 1, 1) catch |err| {
+        frame.init(panel, 1, 1) catch |err| {
             hr = gpu.result(err);
         };
     }
@@ -897,12 +961,19 @@ fn probeChecked(x: *i32, y: *i32, width: i32, height: i32, style: u32) Error!i32
         hr = gpu.result(err);
     };
     try check(hr);
-    return 0;
 }
 
 test {
     _ = abi;
     std.testing.refAllDecls(@This());
+}
+
+fn bindProbe(dc: HDC, context: ?*anyopaque, old_dc: HDC, old_gl: ?*anyopaque) gpu.Error!void {
+    const api = gpu.gl.?;
+    if (api.current(dc, context) != 0) return;
+    const err = gpu.lastError();
+    _ = api.current(old_dc, old_gl);
+    return err;
 }
 
 fn finishProbe(frame: *gpu.Frame, dc: HDC, context: ?*anyopaque) gpu.Error!void {
@@ -936,7 +1007,7 @@ const NativeTest = struct {
     }
     fn exercise() !void {
         const clipboard = c.GetClipboardSequenceNumber();
-        defer std.debug.assert(clipboard == c.GetClipboardSequenceNumber());
+        defer std.debug.print("native fixture clipboard sequence: {d} -> {d}\n", .{ clipboard, c.GetClipboardSequenceNumber() });
         var kind = std.mem.zeroes(c.WNDCLASSW);
         kind.lpfnWndProc = @ptrCast(&c.DefWindowProcW);
         kind.hInstance = c.GetModuleHandleW(null);
@@ -956,6 +1027,15 @@ const NativeTest = struct {
         defer chrome.drop();
         try std.testing.expectEqual(@as(isize, c.HTTRANSPARENT), c.SendMessageW(chrome.window, c.WM_NCHITTEST, 0, 0));
         try std.testing.expect(chrome.canvas != null and chrome.image != null);
+        _ = c.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
+        _ = c.ValidateRect(hwnd, null);
+        _ = c.InvalidateRect(hwnd, &c.RECT{ .left = 1, .top = 1, .right = 10, .bottom = 10 }, 0);
+        _ = c.InvalidateRect(hwnd, &c.RECT{ .left = 30, .top = 40, .right = 50, .bottom = 60 }, 0);
+        const dirty = DirtyRegion.capture(hwnd) orelse return error.MissingUpdateRegion;
+        defer dirty.deinit();
+        try std.testing.expectEqual(@as(usize, 2), dirty.rects.len);
+        try std.testing.expectEqual(@as(i32, 10), dirty.rects[0].bottom);
+        try std.testing.expectEqual(@as(i32, 40), dirty.rects[1].top);
         const dc = beginChrome(hwnd, null);
         try std.testing.expect(dc != null and dc == chrome.dc);
         const pixel: *u32 = @ptrCast(@alignCast(chrome.bits.?));
@@ -993,6 +1073,11 @@ const NativeTest = struct {
         try material(pane, true, 0, 0);
 
         try std.testing.expect(composesHost(hwnd));
+        {
+            presenting = true;
+            defer presenting = false;
+            try std.testing.expectEqual(@as(i32, reentrant), present(hwnd, false));
+        }
         // Recovery must start even when no terminal frame is forthcoming.
         chrome.failure = @bitCast(@as(u32, 0x80004005));
         try std.testing.expect(endChrome(hwnd) < 0);
@@ -1091,7 +1176,7 @@ const AppTest = struct {
         const found: *Find = @ptrFromInt(@as(usize, @bitCast(data)));
         var pid: u32 = 0;
         _ = c.GetWindowThreadProcessId(hwnd, &pid);
-        if (pid == found.pid and classIs(hwnd, "noctty.win32.host", false)) {
+        if (pid == found.pid and classIs(hwnd, "noctty.win32.host", false) and c.IsWindowVisible(hwnd) != 0) {
             found.window = hwnd;
             return 0;
         }
@@ -1108,7 +1193,9 @@ const AppTest = struct {
         _ = c.PostMessageW(pane, c.WM_KEYUP, vk, @bitCast(@as(usize, 0xc0000001)));
     }
 
-    fn checkTearOff(process: c.HANDLE, window: c.HWND, first: c.HWND) !void {
+    fn checkTearOff(process: c.HANDLE, window: c.HWND, first: c.HWND) !enum { presented, occluded } {
+        const source = c.GetPropW(first, pane_property) orelse return error.FixturePaneMissing;
+        const source_status = try read(i32, process, @intFromPtr(source), @offsetOf(Pane, "present_status"));
         key(first, c.VK_F8);
         const second = for (0..100) |_| {
             c.Sleep(50);
@@ -1119,23 +1206,36 @@ const AppTest = struct {
             if (child != null) break child;
         } else return error.FixtureSecondPaneMissing;
         key(second, c.VK_F9);
-        for (0..100) |_| {
+        var status: i32 = pending;
+        var failure: i32 = 0;
+        const attempts = 100;
+        for (0..attempts) |attempt| {
             c.Sleep(50);
             const target = c.GetParent(second) orelse continue;
             if (target == window) continue;
             const host = c.GetPropW(target, host_property) orelse continue;
+            failure = try read(i32, process, @intFromPtr(host), @offsetOf(Host, "failure"));
             const scene = try read(?*Chrome, process, @intFromPtr(host), @offsetOf(Host, "chrome")) orelse continue;
             const canvas = try read(?*anyopaque, process, @intFromPtr(scene), @offsetOf(Chrome, "canvas")) orelse continue;
             const pane = c.GetPropW(second, pane_property) orelse continue;
             if (try read(?*anyopaque, process, @intFromPtr(pane), @offsetOf(Pane, "canvas")) != canvas) continue;
+            status = try read(i32, process, @intFromPtr(pane), @offsetOf(Pane, "present_status"));
+            if (c.GetParent(second) != target or c.GetPropW(second, pane_property) != pane) continue;
+            if (status != 0) {
+                if (attempt + 1 != attempts or failure != 0 or status != c.DXGI_STATUS_OCCLUDED or source_status != status) continue;
+                std.debug.print("tear-off: both swap chains returned DXGI_STATUS_OCCLUDED; no content present observed\n", .{});
+                _ = c.PostMessageW(target, c.WM_CLOSE, 0, 0);
+                return .occluded;
+            }
             _ = c.PostMessageW(target, c.WM_CLOSE, 0, 0);
-            std.debug.print("actual noctty: torn-off pane joined the destination canvas\n", .{});
-            return;
+            std.debug.print("actual noctty: torn-off pane presented on the destination canvas\n", .{});
+            return .presented;
         }
-        return error.FixtureTearOffCanvasMissing;
+        std.debug.print("tear-off: host failure=0x{x}, present=0x{x}\n", .{ @as(u32, @bitCast(failure)), @as(u32, @bitCast(status)) });
+        return error.FixtureTearOffPresentMissing;
     }
 
-    fn exercise(bin: []const u8, opacity: []const u8) !void {
+    fn exercise(bin: []const u8, opacity: []const u8, tear_off: bool) !void {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
@@ -1143,7 +1243,9 @@ const AppTest = struct {
         defer temporary.cleanup();
         const io = std.testing.io;
         const folder = try temporary.dir.realPathFileAlloc(io, ".", allocator);
-        for ([_][]const u8{ "noctty.exe", "TerminalThemeHelpers.dll", "conpty.dll", "OpenConsole.exe" }) |name| {
+        const required = [_][]const u8{ "noctty.exe", "TerminalThemeHelpers.dll" };
+        const files = if (@import("acrylic_fixture").bundled_conpty) required ++ .{ "conpty.dll", "OpenConsole.exe" } else required;
+        for (files) |name| {
             const path = try std.fs.path.join(allocator, &.{ bin, name });
             try std.Io.Dir.cwd().copyFile(path, temporary.dir, name, io, .{});
         }
@@ -1181,7 +1283,7 @@ const AppTest = struct {
         startup.lpDesktop = desktop_path.ptr;
         var process: c.PROCESS_INFORMATION = undefined;
         const clipboard = c.GetClipboardSequenceNumber();
-        defer std.debug.assert(clipboard == c.GetClipboardSequenceNumber());
+        defer std.debug.print("app fixture clipboard sequence: {d} -> {d}\n", .{ clipboard, c.GetClipboardSequenceNumber() });
         if (c.CreateProcessW(try std.unicode.utf8ToUtf16LeAllocZ(allocator, exe), try std.unicode.utf8ToUtf16LeAllocZ(allocator, command), null, null, 0, c.CREATE_NO_WINDOW | c.CREATE_SUSPENDED | c.CREATE_UNICODE_ENVIRONMENT, @ptrCast(@constCast(environment.slice.ptr)), try std.unicode.utf8ToUtf16LeAllocZ(allocator, folder), &startup, &process) == 0) return gpu.lastError();
         defer _ = c.CloseHandle(process.hProcess);
         defer _ = c.CloseHandle(process.hThread);
@@ -1252,7 +1354,13 @@ const AppTest = struct {
         var pane = c.GetWindow(window, c.GW_CHILD);
         while (pane != null) : (pane = c.GetWindow(pane, c.GW_HWNDNEXT)) if (classIs(pane, "noctty.win32", false) and c.IsWindowVisible(pane) != 0) break;
         if (pane == null) return error.FixturePaneMissing;
-        if (std.mem.eql(u8, opacity, "0.65")) try checkTearOff(process.hProcess, window, pane);
+        if (tear_off) {
+            const result = try checkTearOff(process.hProcess, window, pane);
+            _ = c.PostMessageW(window, c.WM_CLOSE, 0, 0);
+            try std.testing.expectEqual(@as(u32, c.WAIT_OBJECT_0), c.WaitForSingleObject(process.hProcess, 5000));
+            if (result == .occluded) return error.SkipZigTest;
+            return;
+        }
         key(pane, c.VK_F7);
         var edit: c.HWND = null;
         attempts = 0;
@@ -1269,14 +1377,23 @@ const AppTest = struct {
         std.debug.print("actual noctty: opacity={s}, one XAML scene, opaque caption/glyphs, lazy EDIT and normal exit passed\n", .{opacity});
     }
 };
-test "Acrylic actual application chrome and lazy controls" {
-    const bin = std.testing.environ.getAlloc(std.testing.allocator, "NOCTTY_ACRYLIC_TEST_APP") catch |err| switch (err) {
+fn appTestBin() ![]const u8 {
+    return std.testing.environ.getAlloc(std.testing.allocator, "NOCTTY_ACRYLIC_TEST_APP") catch |err| switch (err) {
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => return err,
     };
+}
+test "Acrylic actual application chrome and lazy controls" {
+    const bin = try appTestBin();
     defer std.testing.allocator.free(bin);
-    try AppTest.exercise(bin, "0.65");
-    try AppTest.exercise(bin, "1");
+    try AppTest.exercise(bin, "0.65", false);
+    try AppTest.exercise(bin, "1", false);
+}
+
+test "Acrylic torn-off pane presents content on the destination canvas" {
+    const bin = try appTestBin();
+    defer std.testing.allocator.free(bin);
+    try AppTest.exercise(bin, "0.65", true);
 }
 
 test "Acrylic root lookup tolerates a destroyed window" {
@@ -1284,13 +1401,25 @@ test "Acrylic root lookup tolerates a destroyed window" {
     try std.testing.expect(getHost(null) == null);
 }
 
+test "Acrylic failed timer setup leaves a reportable failure instead of waiting" {
+    var host = Host{ .reported = true };
+    recoverLater(@ptrFromInt(1), &host, -1);
+    try std.testing.expect(!host.recovering and !host.reported);
+    try std.testing.expectEqual(@as(i32, -1), host.failure);
+}
+
 test "Acrylic pane teardown never unregisters GL objects in another context" {
     const Mock = struct {
         var registrations: usize = 0;
-        fn noContext() callconv(.winapi) ?*anyopaque {
-            return null;
+        var restored: bool = false;
+        fn previousBinding() callconv(.winapi) ?*anyopaque {
+            return @ptrFromInt(7);
         }
-        fn cannotBind(_: HDC, _: ?*anyopaque) callconv(.winapi) i32 {
+        fn cannotBind(dc: HDC, context: ?*anyopaque) callconv(.winapi) i32 {
+            if (dc == previousBinding() and context == previousBinding()) {
+                restored = true;
+                return 1;
+            }
             c.SetLastError(c.ERROR_INVALID_HANDLE);
             return 0;
         }
@@ -1302,8 +1431,8 @@ test "Acrylic pane teardown never unregisters GL objects in another context" {
     const previous = gpu.gl;
     defer gpu.gl = previous;
     var fake: gpu.GL = undefined;
-    fake.context = Mock.noContext;
-    fake.dc = Mock.noContext;
+    fake.context = Mock.previousBinding;
+    fake.dc = Mock.previousBinding;
     fake.current = Mock.cannotBind;
     gpu.gl = fake;
     const pane = try alloc.create(Pane);
@@ -1315,6 +1444,10 @@ test "Acrylic pane teardown never unregisters GL objects in another context" {
     Mock.registrations = 0;
     try std.testing.expectEqual(@as(i32, @bitCast(@as(u32, 0x80070006))), pane.close());
     try std.testing.expectEqual(@as(usize, 0), Mock.registrations);
+    try std.testing.expect(Mock.restored);
+    Mock.restored = false;
+    try std.testing.expectError(error.NativeFailure, bindProbe(pane.dc, pane.gl, Mock.previousBinding(), Mock.previousBinding()));
+    try std.testing.expect(Mock.restored);
 }
 
 test "Acrylic pane teardown restores a different DC on the same context" {

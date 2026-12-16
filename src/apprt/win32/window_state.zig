@@ -1282,11 +1282,15 @@ pub const SystemInputs = struct {
 /// change a system input without changing the system.
 var test_system_inputs: ?SystemInputs = null;
 
+fn needsSolidChildren(host: *const Host) bool {
+    if (host.chrome_alpha != null) return true;
+    return acrylicComposesHost(host.hwnd orelse return false);
+}
+
 /// A child control `host`'s window made: made solid while the window's
 /// background alone is translucent (`solidChild`).
 pub fn childCreated(host: *const Host, child: HWND) void {
-    const composed = if (host.hwnd) |hwnd| acrylicComposesHost(hwnd) else false;
-    if (host.chrome_alpha != null or composed) _ = solidChild(child, 1);
+    if (needsSolidChildren(host)) _ = solidChild(child, 1);
 }
 
 /// A child control a tab move brought to `host`'s window: solid while that
@@ -1294,7 +1298,7 @@ pub fn childCreated(host: *const Host, child: HWND) void {
 /// (only what `solidChild` 1 layered; a child layered for its own sake keeps
 /// its layering).
 pub fn childReparented(host: *const Host, child: HWND) void {
-    _ = solidChild(child, if (host.chrome_alpha != null) 1 else 0);
+    _ = solidChild(child, @intFromBool(needsSolidChildren(host)));
 }
 
 /// Whether every pane of `host` whose renderer runs draws with OpenGL

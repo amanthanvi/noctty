@@ -2434,7 +2434,7 @@ pub const Surface = struct {
                     self.noteSuccessfulPresent();
                     return;
                 }
-                if (hr > 1) return; // DXGI occlusion/status is not a successful content present.
+                if (hr == acrylic_native.reentrant) self.renderer_repaint_retry_pending.store(true, .release);
                 if (hr < 0) {
                     log.warn("Acrylic GPU presentation failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
                 }

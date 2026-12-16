@@ -253,6 +253,8 @@ pub fn build(b: *std.Build) !void {
         }
     }
 
+    const acrylic_fixture = b.addOptions();
+    acrylic_fixture.addOption(bool, "bundled_conpty", config.bundled_conpty);
     if (config.target.result.os.tag == .windows and config.xaml_acrylic) {
         const acrylic_test = b.addTest(.{ .name = "acrylic-test", .root_module = b.createModule(.{
             .root_source_file = b.path("src/apprt/win32_acrylic.zig"),
@@ -261,6 +263,7 @@ pub fn build(b: *std.Build) !void {
             .link_libc = true,
         }) });
         inline for (.{ "user32", "gdi32", "comctl32", "uxtheme", "dwmapi" }) |library| acrylic_test.root_module.linkSystemLibrary(library, .{});
+        acrylic_test.root_module.addOptions("acrylic_fixture", acrylic_fixture);
         try SharedDeps.addAcrylicImport(b, acrylic_test.root_module);
         try @import("src/build/GhosttyExe.zig").addWindowsResource(b, &config, acrylic_test);
         const files = b.addWriteFiles();
@@ -378,6 +381,7 @@ pub fn build(b: *std.Build) !void {
         });
         if (config.emit_test_exe) b.installArtifact(test_exe);
         _ = try deps.add(test_exe);
+        test_exe.root_module.addOptions("acrylic_fixture", acrylic_fixture);
         // The installer script, for the test that holds its toast activator
         // CLSID to the runtime's (`@embedFile` cannot leave src/).
         test_exe.root_module.addAnonymousImport("noctty_iss", .{
