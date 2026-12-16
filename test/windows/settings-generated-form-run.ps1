@@ -335,7 +335,7 @@ if (-not $WorkerDesktop) {
     & ([scriptblock]::Create($controller)) | Out-Null
     $summary = Get-Content -LiteralPath (Join-Path $OutputDirectory 'summary.json') -Raw | ConvertFrom-Json
     Assert-Contract $summary.pass 'SETFORM worker or real-profile guard failed; inspect retained artifacts.'
-    'SETFORM PASS: 26 editable projections + 2 editor rows + 2 read-only prose rows; native order and UIA verified.'
+    'SETFORM PASS: 27 editable projections + 2 editor rows + 2 read-only prose rows; native order and UIA verified.'
     return
 }
 
@@ -367,7 +367,7 @@ $cases = @(
     @(201, 415, 'Edit', 'Window padding X', 'Window padding X (left/right or single value)', 'new terminal'),
     @(201, 416, 'Edit', 'Window padding Y', 'Window padding Y (top/bottom or single value)', 'new terminal'),
     @(201, 411, 'ComboBox', 'Window padding balance', 'Window padding balance', 'new terminal'),
-    @(201, 410, 'CheckBox', 'Background blur (not supported on Windows)', $null, 'save'),
+    @(201, 410, 'CheckBox', 'Background blur', $null, 'restart'),
     @(202, 401, 'Edit', 'Scrollback limit', 'Scrollback limit (bytes; 0 = off; new terminals only)', 'new terminal'),
     @(202, 403, 'ComboBox', 'Close confirmation', 'Close confirmation', 'save'),
     @(202, 404, 'ComboBox', 'Copy on select', 'Copy on select', 'save'),
@@ -384,10 +384,11 @@ $cases = @(
     @(206, 419, 'CheckBox', 'Config-reload notification', $null, 'save'),
     @(207, 420, 'ComboBox', 'Auto-update mode', 'Auto-update mode', 'save'),
     @(207, 421, 'ComboBox', 'Auto-update channel', 'Auto-update channel', 'save'),
+    @(207, 428, 'Edit', 'Update feed URL', 'Update feed URL (HTTPS)', 'save'),
     @(204, 302, 'Button', 'Keybind configuration', 'Keybind configuration', $null),
     @(205, 101, 'Button', 'Full config editor', 'Full config editor', $null)
 )
-$ownedCues = @{ 412 = 'Default font'; 413 = 'Default theme'; 414 = 'Default profile or automatic shell'; 401 = '' }
+$ownedCues = @{ 412 = 'Default font'; 413 = 'Default theme'; 414 = 'Default profile or automatic shell'; 428 = 'Environment override or GitHub'; 401 = '' }
 # Check meaning-bearing unit/range promises without freezing the whole sentence.
 $helpPromises = @{
     401 = @('bytes', 'zero|0', 'positive integer')
@@ -398,8 +399,11 @@ $helpPromises = @{
     412 = @('comma', 'default')
     413 = @('absolute path', 'light/dark', 'default')
     414 = @('automatic.*shell|shell.*detect|detect.*shell')
+    420 = @('off', 'download', 'install')
+    421 = @('stable', 'tip', 'automatic')
+    428 = @('HTTPS', 'mirror', 'blank')
 }
-Assert-Contract ($cases.Count -eq 28 -and @($cases | Where-Object { $_[2] -ne 'Button' }).Count -eq 26) `
+Assert-Contract ($cases.Count -eq 29 -and @($cases | Where-Object { $_[2] -ne 'Button' }).Count -eq 27) `
     'Independent projection manifest is incomplete.'
 function Read-Probe([IntPtr] $Handle, [string] $Kind, [string] $Name, [string] $Tag) {
     Assert-ClipboardGuard
@@ -515,7 +519,7 @@ try {
                     $cueChecks++
                     if ($case[1] -eq 401) { $absentCueChecks++ }
                 }
-                $disabled = $case[1] -in 410, 425
+                $disabled = $case[1] -eq 425
                 Assert-Contract ([Set91.Native]::IsWindowEnabled($hwnd) -eq (-not $disabled)) "Wrong native enablement: $($case[1])"
                 [void][Set91.Native]::Send($viewport, 0x115, 6, 0)
                 if ([Set91.Native]::FullyClipped($hwnd, $viewport)) {
@@ -573,15 +577,15 @@ try {
         Assert-ClipboardGuard
     }
     Assert-Contract ($clippedChecks -gt 0) 'No fully clipped control observed; clipping coverage is absent.'
-    Assert-Contract ($visibleChecks -eq 28) 'Incomplete form control coverage.'
-    Assert-Contract ($cueChecks -eq 4 -and $absentCueChecks -eq 1) 'Incomplete positive/absent owned edit cue coverage.'
+    Assert-Contract ($visibleChecks -eq 29) 'Incomplete form control coverage.'
+    Assert-Contract ($cueChecks -eq 5 -and $absentCueChecks -eq 1) 'Incomplete positive/absent owned edit cue coverage.'
 } finally {
     try { Stop-Fixture }
     finally {
         Write-Json (Join-Path $OutputDirectory 'form-coverage.json') ([ordered]@{
-            expectedEditableProjections = 26; expectedEditorRows = 2; expectedReadOnlyProseRows = 2
+            expectedEditableProjections = 27; expectedEditorRows = 2; expectedReadOnlyProseRows = 2
             visibleControlChecks = $visibleChecks; clippedControlChecks = $clippedChecks
-            expectedCueChecks = 4; cueChecks = $cueChecks; absentCueChecks = $absentCueChecks
+            expectedCueChecks = 5; cueChecks = $cueChecks; absentCueChecks = $absentCueChecks
             completedSections = $results.Count; passedSections = @($results | Where-Object { $_.pass }).Count
             separate455OperationHarnessRequired = $true
             runtimeScope = 'read-only patterns, native ordering, native tab/arrow traversal, clipping, prose promises'

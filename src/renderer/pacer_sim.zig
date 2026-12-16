@@ -50,6 +50,12 @@ fail_drain: bool = false,
 // The terminal, which termio and the renderer share under State.mutex.
 /// Something the next frame update draws (`render_dirty.needsFrame`).
 work: bool = false,
+/// Optional real image storage, driven by this simulation's clock.
+kitty_terminal: ?*@import("../terminal/main.zig").Terminal = null,
+/// Fail the snapshot after a Kitty tick, before handing it to a paint.
+fail_update: bool = false,
+/// The app mailbox rejects the redraw after a successful snapshot.
+fail_present: bool = false,
 /// Synchronized output (mode 2026) holds the frame.
 sync: bool = false,
 /// The cursor's blinking mode.
@@ -400,8 +406,37 @@ pub fn update(sim: *Sim, request: Pacer.Update) Pacer.UpdateResult {
         sim.reserved = false;
         return .{ .updated = .{ .cursor_blinking = sim.blinking, .held = true, .presented = false } };
     }
-    sim.present(true);
-    return .{ .updated = .{ .cursor_blinking = sim.blinking, .held = sim.sync, .presented = true } };
+    const kitty_due_ms = if (!sim.sync and sim.kitty_terminal != null) due: {
+        var state: @import("../terminal/main.zig").RenderState = .empty;
+        defer state.deinit(std.testing.allocator);
+        const at = @import("image.zig").beginFrameUpdate(
+            std.testing.allocator,
+            sim.kitty_terminal.?,
+            &state,
+            sim.now_ns / ns_per_ms,
+        ) catch {
+            sim.fail("render state allocation failed");
+            sim.reserved = false;
+            return .failed;
+        };
+        state.endUpdate();
+        break :due at;
+    } else null;
+    if (sim.fail_update) {
+        sim.reserved = false;
+        return .failed;
+    }
+    if (sim.fail_present) {
+        sim.reserved = false;
+    } else {
+        sim.present(true);
+    }
+    return .{ .updated = .{
+        .cursor_blinking = sim.blinking,
+        .held = sim.sync,
+        .presented = !sim.fail_present,
+        .kitty_due_ms = kitty_due_ms,
+    } };
 }
 
 pub fn draw(sim: *Sim) bool {
@@ -505,7 +540,7 @@ test "libxev runs a due timer before an async wake notified in the same pass" {
     var wakeup_c: xev.Completion = .{};
     wakeup.wait(&loop, &wakeup_c, Order, &order, Order.onWake);
     timer.run(&loop, &timer_c, 1, Order, &order, Order.onTimer);
-    std.Thread.sleep(20 * ns_per_ms);
+    try std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake);
     try wakeup.notify();
     try loop.run(.once);
     try std.testing.expectEqualStrings("TW", order.seen[0..order.len]);

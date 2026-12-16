@@ -1,228 +1,102 @@
-# Rotate the release signing key
+# Rotate the release signing identity
 
-The in-app updater refuses any installer whose Authenticode signer public key
-is not in the allowlist compiled into `src/update/github_releases.zig`
-(`pinned_publisher_spki_sha256`). Changing the signing key therefore changes
-what already-installed copies will accept, so the new key has to reach users
-_before_ it starts signing releases. That is the overlap procedure in
-[ADR 0005](adr/0005-pin-updater-publisher-public-keys.md), written out here as
-steps. Every step is an owner action in the `release` environment or an
-ordinary pull request; none of it is automated.
+Azure Artifact Signing renews leaf certificates daily. Routine renewal
+requires no change to the updater or the GitHub `release` environment.
+Use this procedure when replacing the certificate profile or preparing
+for a Microsoft policy CA (PCA) change. If the current signer may be
+compromised, follow the [revocation policy](code-signing-policy.md#revocation)
+instead of using it for an overlap release.
 
-Run every command in PowerShell 7.5 or newer. `Import-CodeSigningCertificate`
-requires `X509CertificateLoader` (.NET 9) and refuses to run without it. Never
-paste a PFX, a PFX password, or a signing account credential into a file, a
-log, or a commit.
+[v1.4.102](https://github.com/amanthanvi/noctty/releases/tag/v1.4.102)
+was the self-signed overlap release for the first switch to Azure. Keep
+its files, tag and legacy verification path intact.
 
-## Scope
+## 1. Identify the new signer
 
-This is the procedure for the signing backend the repository has today: a
-PFX loaded from `WINDOWS_CODESIGN_PFX_BASE64`, a leaf-SPKI pin, and the
-`signtool /f /p` path in `scripts/package-windows.ps1`. It carries a rotation
-to any replacement key that is also delivered as a PFX — which, since
-2023-06-01, means a self-signed key or an existing certificate, not a newly
-issued OV one.
+Keep the existing profile active. A new profile gets a new subscriber
+extended key usage (EKU), even when its name matches the old one. For
+a planned PCA change, check with Microsoft when the new chain will
+appear and whether the old chain remains available to sign an overlap
+release. If the current identity is unavailable, stop and assess the
+need for a verified manual installation.
 
-It is **not**, on its own, the migration to
-[ADR 0006](adr/0006-code-signing-certificate-decision.md)'s recommendation.
-Azure Artifact Signing has no PFX to load, no stable leaf public key to pin,
-and no `/f` argument. Steps 1, 2, and the `release`-secret commands in step 5
-do not apply to it. Migrating there needs three repository changes. Two have
-landed and are dormant: the `/dlib` + `/dmdf` signing mode in
-`scripts/package-windows.ps1`, and GitHub OIDC in place of the PFX secrets,
-both selected only by the `ARTIFACT_SIGNING_*` variables. The third has not:
-the pin rule rewritten to require the issuing PCA plus the certificate
-profile's custom EKU, which release preflight waits for before it lets
-Artifact Signing sign. Steps 3, 4, 6, and 7 then carry the rollout, with "the
-new pin" meaning that PCA-plus-EKU rule rather than an SPKI hash.
-[The Artifact Signing runbook](artifact-signing-runbook.md) has the whole
-sequence.
+Use the [Artifact Signing runbook](artifact-signing-runbook.md#maintaining-the-signing-identity)
+to obtain a timestamped signature on an inert test file with the intended
+profile. Verify the file's Windows signature without executing the file.
+Establish the following two pins independently of the proposed code change.
 
-## 0. Before you start
+- The leaf must carry the code-signing EKU and the subscriber EKU for
+  this profile. The generic Microsoft EKU `1.3.6.1.4.1.311.97.1.0` is
+  shared across profiles.
+- Identify the policy CA among the intermediates of the primary signer's
+  verified WinVerifyTrust chain. An issuing CA can sit between the PCA and
+  the leaf. Use `Get-VerifiedSignerChain` from `scripts/signing-trust.ps1`
+  to inspect the chain and `Get-CertificateTbsSha256` on the PCA's DER
+  bytes to hash its entire TBSCertificate, including its tag and length.
+  Exclude the leaf, root and timestamp chain. Cross-check the PCA against
+  Microsoft's published certificate information.
 
-You need the new certificate, and you need the old one to keep working. Do not
-revoke or delete the old certificate, and do not let it expire, until step 7.
-The old key signs the overlap release; without it, existing installs can never
-be updated in place and every user has to reinstall by hand.
+## 2. Add the incoming pins alongside the existing ones
 
-## 1. Get the new certificate and its public key
+In `src/update/github_releases.zig`, add each new value as a quoted
+literal on its own line in `pinned_publisher_artifact_signing_ekus` or
+`pinned_publisher_artifact_signing_pca_tbs_sha256`. Keep existing entries
+in both lists and preserve `pinned_publisher_spki_sha256` for legacy
+verification. The two Azure allowlists are independent. Review every
+combination they admit during the overlap.
 
-Obtain the certificate per
-[ADR 0006](adr/0006-code-signing-certificate-decision.md). Then export the
-**public** certificate only (`.cer`). You never need the private key on your
-workstation to compute the pin, and with a hardware token or a cloud signing
-service you cannot export it at all.
-
-## 2. Compute the new SPKI SHA-256
-
-From a public certificate file:
+In PowerShell 7.5 or newer, run this check from the proposed checkout.
+Set `$probe` to the path of the signed test file from step 1.
 
 ```powershell
-. .\scripts\signing-trust.ps1
-$certificate = [System.Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadCertificateFromFile('C:\secure\noctty-next.cer')
-try { $pin = Get-CertificateSpkiSha256 -Certificate $certificate; $pin } finally { $certificate.Dispose() }
+. ./scripts/signing-trust.ps1
+$pins = Get-UpdaterArtifactSigningPins -SourcePath ./src/update/github_releases.zig -Required
+$result = Assert-ReleaseSignature -Path $probe -Label 'Profile probe' `
+    -AllowedPins @() -ArtifactSigningPins $pins -TrustSelfSigned $false
+$result.ArtifactSigningIdentity
 ```
 
-From a PFX, if that is all you have (prompted, never echoed):
+Compare the returned `SubscriberEku` and `PcaTbsSha256` with the incoming
+values. Repeat with a file from the current profile and confirm its
+identity is still accepted. Check that a tampered copy fails. Review and
+test the change through the normal pull request gates before releasing.
 
-```powershell
-. .\scripts\signing-trust.ps1
-$secure = Read-Host -Prompt 'PFX password' -AsSecureString
-$certificate = Import-CodeSigningCertificate `
-  -PfxPath 'C:\secure\noctty-next.pfx' `
-  -Password ([System.Net.NetworkCredential]::new('', $secure).Password)
-try { $pin = Get-CertificateSpkiSha256 -Certificate $certificate; $pin } finally { $certificate.Dispose() }
-```
+## 3. Distribute the new pins
 
-The result is 64 lowercase hex characters. It hashes a public key, so it is
-safe to publish; the pin already in `docs/verify-release.md` is the same kind
-of value.
+With the production signing settings unchanged, publish the reviewed build
+under the existing identity using the [release runbook](../PACKAGING.md#release-runbook).
+Follow [Verify a release](verify-release.md) and confirm the reported PCA
+and subscriber EKU are the **existing** ones. A passing verifier alone can
+accept either identity during overlap.
 
-**Verify.** The string is 64 hex characters and differs from the current pin.
-If it matches, you loaded the old certificate.
+Allow time for both installer and portable users to update. Automatic
+checks are throttled to once per 24 hours and can be disabled. Anyone
+who misses the overlap may need a verified manual install. Preflight
+cannot tell which version users have installed.
 
-## 3. Add the new pin as the second element
+## 4. Switch and verify
 
-Render the pin as Zig bytes in the layout `zig fmt` keeps:
+Update only the [release settings](artifact-signing-runbook.md#release-environment)
+that changed. Keep the Microsoft timestamp service configured. Run
+**Release Readiness** and check the selected profile. Before using the
+[OIDC probe](artifact-signing-runbook.md#test-github-oidc-without-publishing),
+confirm its fixed targets match the intended profile. A successful probe
+against the old profile gives no evidence for the new one.
 
-```powershell
-0..3 | ForEach-Object {
-    $row = $_
-    $bytes = 0..7 | ForEach-Object { '0x' + $pin.Substring((($row * 8) + $_) * 2, 2) + ',' }
-    '        ' + ($bytes -join ' ')
-}
-```
+Verify the next authorized release against the **incoming** PCA and
+subscriber EKU. All Noctty signatures across both architectures must
+match one identity. If a problem occurs, stop publication and follow
+[recovery](artifact-signing-runbook.md#recovery).
 
-Paste the four lines as a **second** `.{ ... }` entry in
-`pinned_publisher_spki_sha256`, after the current one, with a comment naming
-the certificate subject and its validity window, as the existing entry does.
-Keep the current entry: this step adds, it does not replace.
+## 5. Retire a superseded Azure identity
 
-**Verify.**
+After allowing time for updates and deciding that rollback is no longer
+needed, retire the old profile and remove obsolete Azure pins in a
+reviewed change. Retain every pin the active signer uses. Check that
+the active signature still passes and the retired identity fails.
 
-```powershell
-. .\scripts\signing-trust.ps1
-Get-UpdaterPublisherSpkiPins -SourcePath .\src\update\github_releases.zig
-pwsh -NoProfile -File scripts\check-zig-format.ps1
-zig build test -Dtest-filter="publisher"
-```
-
-The first command must print exactly two pins, old first. It throws if an
-entry is not 32 bytes or the array is empty.
-
-**Skip this step** and sign a release with the new key anyway, and the
-updater's `verifyPinnedPublisherIdentityFromState` returns
-`UntrustedUpdatePublisher` on every existing install: the download is rejected
-and no staged install runs. Preflight catches it earlier —
-`Assert-CodeSigningCertificatePolicy` in `scripts/signing-trust.ps1` throws
-"Signing certificate SPKI SHA-256 ... is absent from the updater publisher-pin
-allowlist" before packaging starts.
-
-## 4. Ship the overlap release, still signed by the old key
-
-Release the two-pin build with the `release` environment unchanged: old PFX,
-old password, `WINDOWS_CODESIGN_TRUST_SELF_SIGNED` exactly as it is now. This
-release exists only to distribute the new pin.
-
-**Verify.**
-
-```powershell
-pwsh -NoProfile -File scripts\release-preflight.ps1 -Version <version> -RequireSigning
-pwsh -NoProfile -File scripts\verify-published-release.ps1 -Version <version>
-```
-
-Preflight prints `Signer SPKI SHA-256`; it must be the **old** pin. The
-published-release verifier reads the allowlist out of
-`src/update/github_releases.zig`, so it accepts a release signed by either
-pinned key — read the printed SPKI rather than trusting the exit code alone.
-
-**Skip this step** and go straight to the new key, and users on the previous
-release have only the old pin compiled in. They can never accept the new
-installer and must reinstall by hand. Nothing in the application can recover
-from it.
-
-Give this release time to reach installs before step 5. The updater checks at
-most once every 24 hours (`throttle_seconds` in
-`src/update/github_releases.zig`), and users who turned the check off never see
-it at all.
-
-## 5. Switch the `release` environment to the new key
-
-Set the new secrets. What happens to `WINDOWS_CODESIGN_TRUST_SELF_SIGNED`
-depends on which kind of replacement PFX this is:
-
-- **CA-issued replacement:** delete the variable and set the timestamp URL,
-  as the commands below do.
-- **Self-signed replacement** (a renewed local dev key): keep the variable
-  set and skip the `gh variable delete` line. Preflight then keeps reporting
-  `Signer identity: self-signed; updater-pin constrained` and
-  `Timestamp URL: disabled (WINDOWS_CODESIGN_TRUST_SELF_SIGNED is set)`, and
-  the CA-issued expectations in the verify block below do not apply.
-
-These commands are the PFX-backed form, and only that form. A hardware-token or
-cloud-signing backend has no PFX to encode; under Azure Artifact Signing these
-two secrets are deleted rather than replaced, and the endpoint, account name,
-certificate profile name, and OIDC federation described in ADR 0006 are set
-instead.
-
-```powershell
-$repo = "amanthanvi/noctty"
-[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\secure\noctty-next.pfx")) |
-  gh secret set WINDOWS_CODESIGN_PFX_BASE64 --repo $repo --env release
-gh secret set WINDOWS_CODESIGN_PFX_PASSWORD --repo $repo --env release
-gh variable delete WINDOWS_CODESIGN_TRUST_SELF_SIGNED --repo $repo --env release
-gh variable set WINDOWS_CODESIGN_TIMESTAMP_URL --repo $repo --env release --body "http://timestamp.digicert.com"
-```
-
-**Verify (CA-issued replacement).** Rerun preflight. `Signer SPKI SHA-256`
-must now be the new pin, `Signer identity` must read
-`CA-issued; updater-pin constrained`, and
-`Timestamp URL` must print the URL instead of
-`disabled (WINDOWS_CODESIGN_TRUST_SELF_SIGNED is set)`.
-
-**Leave `WINDOWS_CODESIGN_TRUST_SELF_SIGNED` set** and
-`scripts/package-windows.ps1` forces `TimestampUrl` to `$null`, so nothing is
-timestamped; it then throws "WINDOWS_CODESIGN_TRUST_SELF_SIGNED=true is only
-supported for a self-signed PFX" as soon as the certificate's subject and
-issuer differ. An untimestamped CA-issued signature stops verifying the day the
-certificate expires.
-
-**Clear it but leave no timestamp URL** and `Assert-TimestampUrlConfigured` in
-`scripts/release-preflight.ps1` throws before the PFX is loaded at all.
-
-## 6. Release again, signed by the new key
-
-Nothing in the repository changes for this release. It is the first one users
-accept through the _second_ pin.
-
-**Verify.** Run `scripts\verify-published-release.ps1 -Version <version>` with
-`WINDOWS_CODESIGN_TRUST_SELF_SIGNED` absent from the environment. Once the
-certificate is CA-issued the verifier no longer needs that variable, and
-`docs/verify-release.md` should stop telling readers to set it.
-
-## 7. Retire the old pin
-
-In a later release, delete the old `.{ ... }` entry so the allowlist holds only
-the new key.
-
-**Verify.** `Get-UpdaterPublisherSpkiPins` prints one pin and `zig build test
--Dtest-filter="publisher"` passes. Never delete both: an empty array makes
-`verifyPinnedPublisherIdentityFromState` return
-`UpdatePublisherPinUnavailable`, which disables verified download and apply
-entirely.
-
-**Retire the old pin too early** and anyone who never installed the overlap
-release from step 4 is stranded on their current version, because the only
-release the updater offers them is signed by a key they do not trust. Wait
-until step 4's release has been the recommended download long enough that you
-accept stranding whoever is left.
-
-## What rotation does not cover
-
-Revocation. If the private key is compromised, revoking the certificate
-invalidates untimestamped signatures made with it, and the pin does not help:
-the installers on the release page are still signed by the compromised key and
-still match the pin. Handling that means withdrawing the affected releases and
-running steps 1-7 with the compromised pin removed in the same release that
-adds the replacement, which strands anyone on a compromised build on purpose.
-[The signing policy](code-signing-policy.md) states that as policy.
+The legacy public key pin and the PFX recovery secrets have a separate
+lifecycle. Keep both secrets until the maintainer explicitly approves
+retirement. The current verifier
+expects a nonempty legacy pin list. Any future retirement of that trust
+rule must preserve [historical verification](verify-release.md).

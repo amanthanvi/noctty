@@ -12,11 +12,11 @@ const win32 = @import("../win32.zig");
 const budget = .{
     // Entries in each `pub const *_runtime` bag on the facade.
     .bags = .{
-        .chrome_scene_runtime = 53,
+        .chrome_scene_runtime = 51,
         .chrome_scene_test_runtime = 4,
-        .overlay_session_runtime = 26,
+        .overlay_session_runtime = 24,
         .overlay_session_test_runtime = 5,
-        .palette_controller_runtime = 40,
+        .palette_controller_runtime = 39,
         .palette_controller_test_runtime = 7,
         .surface_presentation_runtime = 12,
         .surface_presentation_test_runtime = 3,
@@ -29,7 +29,9 @@ const budget = .{
     // Root declarations of win32.zig whose value is a field access (`a.b`).
     .facade_aliases = 188,
     // Fields of win32.App named `test_*`.
-    .app_test_hooks = 10,
+    // why: 11, `test_clipboard_write`: a confirmed OSC 52 write is tested
+    // through Allow without the real clipboard (`writeTestClipboard`).
+    .app_test_hooks = 11,
 };
 
 /// Leaf modules under win32/, each `.{ .file, .module, .source, .pub_decls }`.
@@ -64,7 +66,16 @@ const leaves = .{
         .file = "overlay_view.zig",
         .module = @import("overlay_view.zig"),
         .source = @embedFile("overlay_view.zig"),
-        .pub_decls = 9,
+        // why: `feedbackRow`, which host.zig asks whether the overlay band
+        // has its second row (`Host.overlayBandHeight`): the rule belongs
+        // with `compose`, whose `feedback` is what that row shows.
+        .pub_decls = 10,
+    },
+    .{
+        .file = "pane_divider.zig",
+        .module = @import("pane_divider.zig"),
+        .source = @embedFile("pane_divider.zig"),
+        .pub_decls = 7,
     },
     .{
         .file = "profile_pick.zig",
@@ -90,7 +101,22 @@ const leaves = .{
         // `composedFullscreenRect`, the rect a fullscreen OpenGL window
         // covers (#598), which window_state.zig asks with the monitors it
         // lists.
-        .pub_decls = 30,
+        // why: `Drop` and `placeTearOff`, where a torn-off tab's window
+        // goes, which window_state.zig asks with the monitor under the drop.
+        .pub_decls = 32,
+    },
+    .{
+        .file = "tab_drag.zig",
+        .module = @import("tab_drag.zig"),
+        .source = @embedFile("tab_drag.zig"),
+        // why: the pure decisions of a tab drag and of the only tab's window
+        // move, each with its inputs, so their tables need no window:
+        // `decide`/`Input`/`Target`/`Over`, `movesWindow`, `leavesStrip`,
+        // `insertIndex`/`InsertScan`/`Button`, `grabOffset`/`Offset`,
+        // `windowMoveMerges`/`WindowMoveEnd`, `moveResized`/`Size`, and
+        // `looksSnapped`/`Edges`/`snapped`/`keptSize` for Windows 10 builds
+        // without `IsWindowArranged`.
+        .pub_decls = 19,
     },
 };
 
@@ -110,24 +136,24 @@ const import_the_owner = "import the name from the module that owns it; do not a
 
 test "win32 facade budget: bags, aliases, pub surface and App test hooks do not grow" {
     @setEvalBranchQuota(100_000);
-    const decls = @typeInfo(win32).@"struct".decls;
-    inline for (decls) |decl| {
-        if (comptime !std.mem.endsWith(u8, decl.name, "_runtime")) continue;
-        if (!@hasField(@TypeOf(budget.bags), decl.name)) {
-            std.debug.print("win32.{s} is a new dependency bag: {s}\n", .{ decl.name, import_the_owner });
+    const decls = @typeInfo(win32).@"struct".decl_names;
+    inline for (decls) |decl_name| {
+        if (comptime !std.mem.endsWith(u8, decl_name, "_runtime")) continue;
+        if (!@hasField(@TypeOf(budget.bags), decl_name)) {
+            std.debug.print("win32.{s} is a new dependency bag: {s}\n", .{ decl_name, import_the_owner });
             return error.NewDependencyBag;
         }
         try ratchet(
-            "win32." ++ decl.name ++ " entries",
-            @typeInfo(@TypeOf(@field(win32, decl.name))).@"struct".fields.len,
-            @field(budget.bags, decl.name),
+            "win32." ++ decl_name ++ " entries",
+            @typeInfo(@TypeOf(@field(win32, decl_name))).@"struct".field_names.len,
+            @field(budget.bags, decl_name),
             error.FacadeBudgetExceeded,
             import_the_owner,
         );
     }
-    inline for (@typeInfo(@TypeOf(budget.bags)).@"struct".fields) |row| {
-        if (!@hasDecl(win32, row.name)) {
-            std.debug.print("win32.{s} is gone: delete its row from the budget\n", .{row.name});
+    inline for (@typeInfo(@TypeOf(budget.bags)).@"struct".field_names) |row_name| {
+        if (!@hasDecl(win32, row_name)) {
+            std.debug.print("win32.{s} is gone: delete its row from the budget\n", .{row_name});
             return error.FacadeBudgetStale;
         }
     }
@@ -162,7 +188,7 @@ test "win32 leaf modules import no facade owner and keep their pub surface" {
         }
         try ratchet(
             leaf.file ++ " pub declarations",
-            @typeInfo(leaf.module).@"struct".decls.len,
+            @typeInfo(leaf.module).@"struct".decl_names.len,
             leaf.pub_decls,
             error.LeafSurfaceGrew,
             "keep the new declaration private to the leaf",
@@ -212,7 +238,7 @@ fn ratchet(what: []const u8, measured: usize, row: usize, over: anyerror, fix: [
 }
 
 fn aliasCount(gpa: std.mem.Allocator, source: [:0]const u8) !usize {
-    var tree = try std.zig.Ast.parse(gpa, source, .zig);
+    var tree = try std.zig.Ast.parse(gpa, source, .{ .mode = .zig });
     defer tree.deinit(gpa);
     var count: usize = 0;
     for (tree.rootDecls()) |node| {
@@ -226,7 +252,7 @@ fn aliasCount(gpa: std.mem.Allocator, source: [:0]const u8) !usize {
 /// `@typeInfo` lists only pub declarations, so a private bag (one a
 /// generic such as Fixtures takes as an argument) is found in the source.
 fn rejectPrivateBags(gpa: std.mem.Allocator, source: [:0]const u8) !void {
-    var tree = try std.zig.Ast.parse(gpa, source, .zig);
+    var tree = try std.zig.Ast.parse(gpa, source, .{ .mode = .zig });
     defer tree.deinit(gpa);
     for (tree.rootDecls()) |node| {
         const decl = tree.fullVarDecl(node) orelse continue;
@@ -240,8 +266,8 @@ fn rejectPrivateBags(gpa: std.mem.Allocator, source: [:0]const u8) !void {
 
 fn testHookCount(comptime T: type) usize {
     var count: usize = 0;
-    for (@typeInfo(T).@"struct".fields) |field| {
-        if (std.mem.startsWith(u8, field.name, "test_")) count += 1;
+    for (@typeInfo(T).@"struct".field_names) |field_name| {
+        if (std.mem.startsWith(u8, field_name, "test_")) count += 1;
     }
     return count;
 }

@@ -24,10 +24,8 @@ const confirm_prompt_text_format = runtime.confirm_prompt_text_format;
 const drawRoundedRect = runtime.drawRoundedRect;
 const drawTextWz = runtime.drawTextWz;
 const fillSolidRect = runtime.fillSolidRect;
-const host_inspector_panel_height = runtime.host_inspector_panel_height;
 const host_overlay_accept_width = runtime.host_overlay_accept_width;
 const host_overlay_cancel_width = runtime.host_overlay_cancel_width;
-const host_overlay_height = runtime.host_overlay_height;
 const host_overlay_label_width = runtime.host_overlay_label_width;
 const host_overlay_padding = runtime.host_overlay_padding;
 const host_overlay_row_height = runtime.host_overlay_row_height;
@@ -592,12 +590,12 @@ pub const HostScene = struct {
                 drawRoundedRect(hdc, edit_frame, theme.edit_frame_bg, overlayEditBorderColor(self.overlay_mode, overlay_edit_focused, theme.is_dark), self.scaled(4));
             }
 
-            _ = sys.SetTextColor(hdc, if (self.overlay_mode == .profile and self.banner_text == null)
+            _ = sys.SetTextColor(hdc, if (self.overlay_mode == .profile and self.overlayBannerText() == null)
                 if (self.selectedProfile()) |profile|
                     profileKindHintColor(profile.kind, theme.is_dark)
                 else
                     theme.text_secondary
-            else switch (if (self.banner_text != null) self.banner_kind else .none) {
+            else switch (if (self.overlayBannerText() != null) self.banner_kind else .none) {
                 .none => theme.text_secondary,
                 .info => theme.info_fg,
                 .err => theme.error_fg,
@@ -908,10 +906,8 @@ pub const HostScene = struct {
         var client_rect: RECT = undefined;
         if (sys.GetClientRect(hwnd, &client_rect) == 0) return;
         const tab_h = self.tabBarHeight();
-        const overlay_offset: i32 = if (self.overlay_mode != .none) self.scaled(host_overlay_height) else 0;
         const inspector_panel_visible = self.inspectorPanelVisible();
-        const inspector_offset: i32 = if (inspector_panel_visible) self.scaled(host_inspector_panel_height) else 0;
-        const bands = self.contentBands(tab_h, overlay_offset, inspector_offset);
+        const bands = self.chromeBands();
         const content_rect = RECT{
             .left = 0,
             .top = bands.content_top,

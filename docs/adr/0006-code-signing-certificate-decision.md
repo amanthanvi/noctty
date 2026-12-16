@@ -1,14 +1,17 @@
 # Code signing certificate decision
 
-Noctty releases are signed with a self-signed certificate
-(`CN=winghostty Local Dev Signing`, valid to 2029-04-30). That gives a valid
-cryptographic signature and, through the SPKI pin described in
-[ADR 0005](0005-pin-updater-publisher-public-keys.md), a real trust anchor for
-the in-app updater. It gives no Windows publisher identity. Closing that gap
-needs a certificate the repository cannot produce, so this record picks which
-one to get. Every fact below was checked on 2026-09-03; each is cited.
+**Accepted and implemented.** Azure Artifact Signing is the official
+Windows release signer. The [signing policy](../code-signing-policy.md)
+describes the active trust rules and legacy verification. The
+[runbook](../artifact-signing-runbook.md) covers operations and recovery.
 
-## The thing none of the options buy
+When this decision was made, Noctty used a self-signed certificate.
+[ADR 0005](0005-pin-updater-publisher-public-keys.md) gave the in-app
+updater a trust anchor for it. Windows lacked an independently verified
+publisher identity. The following comparison records the options and
+prices researched on 2026-09-03, with a subsequent recheck below.
+
+## SmartScreen reputation
 
 No option removes the SmartScreen warning on day one. Microsoft states that
 Azure Artifact Signing "does **not** provide instant SmartScreen trust" and
@@ -18,9 +21,9 @@ behavior no longer exists", a change its comparison table dates to 2024
 (<https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation>,
 <https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options>,
 both checked 2026-09-03). Microsoft's own table rates SmartScreen behaviour
-identically for Azure Artifact Signing and a purchased OV certificate. So this
-decision is about publisher identity, cost, and what it does to the release
-pipeline — not about making the warning go away faster.
+identically for Azure Artifact Signing and a purchased OV certificate.
+The selection criteria were publisher identity, cost and compatibility
+with the release workflow.
 
 ## The options
 
@@ -87,8 +90,8 @@ Microsoft describes it as OV-level. The public "Code signing policy" page it
 requires is worth having regardless, so this branch wrote one anyway:
 [docs/code-signing-policy.md](../code-signing-policy.md).
 
-**A purchased OV certificate** is the only option that leaves the current
-pinning design untouched, and it is the most expensive and the most awkward to
+**A purchased OV certificate** would have preserved the original SPKI
+pinning design. Among the options considered, it was the most expensive to
 automate. Since 2023-06-01, CA/Browser Forum Code Signing Baseline Requirements
 ballots CSC-13 and CSC-17 require private keys to live in FIPS 140-2 Level 2 or
 Common Criteria EAL4+ hardware
@@ -102,9 +105,9 @@ plus eSigner Tier 1 at $180/year ($309 year one, 240 signatures) with a
 first-party GitHub Action; DigiCert OV with KeyLocker is $996/year; Sectigo's
 own list price is $715/year. Certum's Open Source certificate is cheapest at
 EUR 49-69 but has no official unattended-signing path and names the publisher
-"Open Source Developer". Every cloud-signing path except Azure Key Vault stores
-a long-lived credential — and for eSigner a TOTP seed — in GitHub Actions
-secrets, which is strictly weaker than OIDC.
+"Open Source Developer". Among the OV services compared, only Azure Key
+Vault could avoid storing a long-lived credential in GitHub Actions secrets.
+eSigner also needed a TOTP seed.
 
 | Option                        | Year-1 cost | Unattended release | Publisher shown         | Leaf SPKI pin survives |
 | ----------------------------- | ----------- | ------------------ | ----------------------- | ---------------------- |
@@ -115,103 +118,19 @@ secrets, which is strictly weaker than OIDC.
 
 ## Decision
 
-Take **Azure Artifact Signing on the Basic SKU**. It is the only option that
-puts the maintainer's own validated identity on the signature, keeps the release
-workflow unattended, and does so without storing a long-lived signing credential
-anywhere — the GitHub OIDC federation the release workflow already has
-`id-token: write` for is enough. $120/year is the lowest recurring cost of any
-option that satisfies all three.
+We chose **Azure Artifact Signing on the Basic SKU**. It offered the
+maintainer's validated publisher identity, unattended signing with GitHub
+OIDC, and the lowest recurring cost among the qualifying options. The
+release job can sign without storing a long-lived Azure credential.
 
-The price is that it invalidates the pinning design in ADR 0005. Microsoft is
-explicit: because certificates are renewed daily, "pinning trust or validation
-to an end-entity certificate that uses certificate attributes (for example, the
-public key) or a certificate's thumbprint ... isn't durable", and subject DN
-values can change too
-(<https://learn.microsoft.com/en-us/azure/artifact-signing/concept-certificate-management>,
-checked 2026-09-03). Microsoft's prescribed replacement, given for anti-malware
-vendors facing the same problem in its FAQ, is to pin the issuing PCA
-certificate's TBS hash **and** require the subscriber's unique custom EKU, which
-carries the prefix `1.3.6.1.4.1.311.97.` followed by octets unique to the
-identity-validation resource. Microsoft never writes the sentence "a new key
-pair is generated per renewal"; it states the operational conclusion instead.
-Treat the leaf public key as rotating.
-
-## What this implies in the repository
-
-Nothing here is implemented on this branch. It is the work the decision commits
-to, read out of the code as it stands.
-
-`src/update/github_releases.zig` — `verifyPinnedPublisherIdentityFromState`
-hashes the SPKI of `signer.pasCertChain[0].pCert`, the leaf, and compares it
-against `pinned_publisher_spki_sha256`. Under Artifact Signing that comparison
-fails within three days of every release. It must become a conjunction: the
-issuing PCA, identified from further up the same `pasCertChain`, must match a
-pinned hash, **and** the leaf must carry the subscriber's
-`1.3.6.1.4.1.311.97.<octets>` EKU, which means parsing extension `2.5.29.37` on
-the leaf. Both must be allowlists rather than single values, for the same reason
-ADR 0005 made the key pin an allowlist: the PCA will roll over, and the FAQ says
-re-creating an identity validation can change the EKU. `certificateSpkiSha256`
-and the DER reader beside it already do most of the parsing work.
-
-`scripts/signing-trust.ps1` — `Get-UpdaterPublisherSpkiPins` and
-`Assert-ReleaseSignature` mirror the updater's rule and change with it.
-`Assert-CodeSigningCertificatePolicy` cannot survive in its current form at all:
-it loads a PFX, requires a private key, and demands at least 180 days of
-remaining validity, none of which a 72-hour certificate obtained through a dlib
-can satisfy. `Import-CodeSigningCertificate` loses its only caller in the
-release path.
-
-`scripts/release-preflight.ps1` — the signing gate must move from "inspect the
-key before signing" to "inspect the signature after signing", because there is
-no key to inspect. `Assert-ReleaseSignature` already performs exactly that check
-on produced artifacts and is where the guarantee should live.
-`Assert-TimestampUrlConfigured` stays and gets stricter: timestamping becomes
-unconditional at `http://timestamp.acs.microsoft.com`, and
-`WINDOWS_CODESIGN_TRUST_SELF_SIGNED` — along with the whole self-signed branch
-it guards — is deleted. `WINDOWS_CODESIGN_MIN_VALIDITY_DAYS` becomes meaningless.
-
-`scripts/package-windows.ps1` — `Get-SigningConfig` requires a PFX and password
-and constructs an `X509Certificate2`; `Invoke-SignFile` passes `/f <pfx>` and
-`/p <password>`. Both must gain an Artifact Signing mode that passes `/dlib` and
-`/dmdf` and no key material, with `/tr` and `/td SHA256` unconditional rather
-than conditional on `TimestampUrl`. The runner also needs SignTool 10.0.2261.755
-or newer (the 20348 SDK is documented as unsupported with the dlib), the .NET 8
-runtime, and the client tools. Two further points are load-bearing and
-**unverified**: the portable payload manifest is signed at line 595 with
-`Set-AuthenticodeSignature`, which needs a certificate object holding a private
-key that will not exist, so `.ps1` signing must move to `signtool` and be proven
-to work against the PowerShell subject-interface package before this backend is
-committed to; and `Assert-ValidSignature`'s self-signed branch compares a
-thumbprint that now changes daily, so it must compare against the new pin rule
-instead.
-
-`release` environment — delete `WINDOWS_CODESIGN_PFX_BASE64`,
-`WINDOWS_CODESIGN_PFX_PASSWORD`, and `WINDOWS_CODESIGN_TRUST_SELF_SIGNED`. Add
-the Artifact Signing endpoint, signing account name, and certificate profile
-name; these are configuration, not secrets, so they belong in environment
-variables. Add `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_SUBSCRIPTION_ID`
-as variables and configure a federated credential on the Entra application
-scoped to this repository's `release` environment — no client secret.
-`.github/workflows/release.yml` already declares `id-token: write`. The service
-principal needs the Artifact Signing Certificate Profile Signer role.
-`WINDOWS_CODESIGN_TIMESTAMP_URL` stays, repointed and mandatory.
-
-The migration itself follows
-[the rotation runbook](../signing-rotation-runbook.md): the overlap release
-must ship the new pin rule while still signed by the current self-signed key,
-because an install that only knows today's leaf-SPKI pin will reject anything
-signed by Artifact Signing.
-
-## Owner prerequisite
-
-One thing must happen outside the repository before any of the above is worth
-writing: complete Azure Artifact Signing **individual** identity validation on a
-paid Azure subscription whose billing account Account Type is "Individual", in
-the US or Canada. It takes 1 to 20 business days, cannot be expedited, and
-allows three document-upload attempts. Nothing in this repository can substitute
-for it, and no code should be written against this decision until it succeeds —
-if eligibility fails, the fallback is a purchased OV certificate, which is the
-one option that leaves the existing pin design intact.
+Microsoft renews the leaf certificate daily and
+[warns against pinning its attributes](https://learn.microsoft.com/en-us/azure/artifact-signing/concept-certificate-management).
+We therefore require Windows trust and two durable properties of the
+same signature. The leaf must carry the certificate profile's subscriber
+EKU and the verified signer chain must include the pinned Microsoft policy
+CA. Its pin is the SHA-256 of the complete DER TBSCertificate. Both
+allowlists support [rotation](../signing-rotation-runbook.md). The legacy
+SPKI pin remains available for historical signatures.
 
 ## Re-checked on 2026-10-16
 
@@ -241,11 +160,9 @@ cited next to it.
   and pinning "an individual certificate's public key, thumbprint, or other
   certificate attributes isn't durable"
   (<https://learn.microsoft.com/en-us/azure/artifact-signing/concept-certificate-management>).
-  One correction to the decision above: the custom EKU belongs to the
-  certificate profile, not to the identity validation. "The EKU is associated
-  with the certificate profile, not with the subscriber or identity validation
-  resource", it stays the same for the life of the profile, and deleting and
-  recreating the profile assigns a new one (same page, updated 2026-10-01).
+  Microsoft's 2026-10-01 update clarified that the EKU belongs to the
+  certificate profile. It stays the same for the life of the profile.
+  Deleting and recreating the profile assigns a new one.
   The same page notes that Artifact Signing's CAs are scheduled for removal
   from the Common CA Database but stay on the Windows platform trust list, so
   Windows keeps trusting them; nothing in this project validates them any
@@ -263,22 +180,24 @@ cited next to it.
   (<https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation>,
   updated 2026-08-17).
 
-One part of the plan above changed while it was implemented. The release job
-does not use `azure/login` or the Azure CLI. `scripts/package-windows.ps1`
-asks GitHub for a fresh OIDC token before every `signtool` call and hands it
-to the dlib's workload-identity credential, with every other credential type
-excluded in `metadata.json`. No third-party action enters the release job, and
-the token cannot expire during a packaging step that runs for half an hour.
-The values the plan put in `AZURE_*` variables are the `ARTIFACT_SIGNING_*`
-variables of the `release` environment instead, and none of them is a secret.
+## Implementation, 2026-12-14
 
-That signing path is now in the repository and dormant: release preflight and
-packaging take it only when all five `ARTIFACT_SIGNING_*` variables are set,
-and preflight still refuses it while `src/update/github_releases.zig` declares
-no `pinned_publisher_artifact_signing_ekus`. Teaching the updater,
-`Assert-ReleaseSignature` and `scripts/verify-published-release.ps1` (which
-also requires one thumbprint across a whole release, and a release can cross a
-daily renewal) the PCA-plus-EKU rule is the remaining repository work, and it cannot be finished before the maintainer's certificate profile
-exists, because the EKU is unique to that profile.
-[The Artifact Signing runbook](../artifact-signing-runbook.md) lists every
-step in order.
+The self-signed v1.4.102 overlap release shipped the new updater trust
+rule. Its published signatures remain unchanged. The
+[GitHub OIDC probe](https://github.com/amanthanvi/noctty/actions/runs/49456233339)
+at `54f625bd8` signed a fixed PowerShell comment through Azure, verified
+Windows trust, timestamp and publisher pins, and detected a one-byte
+change. It published no release.
+
+The Release workflow uses GitHub OIDC directly. Before each SignTool
+call, `scripts/package-windows.ps1` requests a fresh token for the
+Artifact Signing client's workload identity credential. This also covers
+the signed portable PowerShell manifest. Release Readiness checks the
+five `ARTIFACT_SIGNING_*` variables, timestamp configuration and updater
+pins. The actual signatures must pass Windows verification with a
+timestamp and the same pinned PCA and subscriber EKU across the release.
+
+The legacy PFX and password remain isolated for recovery. The workflows
+leave them unused. Both release verifiers require Azure for versions
+after v1.4.102. Restoring the legacy signer would require a reviewed
+workflow and verification policy change.

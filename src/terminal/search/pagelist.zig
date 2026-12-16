@@ -1,7 +1,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-const point = @import("../point.zig");
+const build_options = @import("terminal_options");
+const terminal = @import("../main.zig");
+const point = terminal.point;
+const size = terminal.size;
 const FlattenedHighlight = @import("../highlight.zig").Flattened;
 const PageList = @import("../PageList.zig");
 const Pin = PageList.Pin;
@@ -154,7 +157,8 @@ pub const PageListSearch = struct {
 
 test "simple search" {
     const alloc = testing.allocator;
-    var t: Terminal = try .init(alloc, .{ .cols = 10, .rows = 10 });
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{ .cols = 10, .rows = 10 });
     defer t.deinit(alloc);
 
     var s = t.vtStream();
@@ -201,7 +205,8 @@ test "simple search" {
 
 test "feed multiple pages with matches" {
     const alloc = testing.allocator;
-    var t: Terminal = try .init(alloc, .{ .cols = 10, .rows = 10 });
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{ .cols = 10, .rows = 10 });
     defer t.deinit(alloc);
 
     var s = t.vtStream();
@@ -245,7 +250,8 @@ test "feed multiple pages with matches" {
 
 test "feed multiple pages no matches" {
     const alloc = testing.allocator;
-    var t: Terminal = try .init(alloc, .{ .cols = 10, .rows = 10 });
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{ .cols = 10, .rows = 10 });
     defer t.deinit(alloc);
 
     var s = t.vtStream();
@@ -284,7 +290,8 @@ test "feed multiple pages no matches" {
 
 test "feed iteratively through multiple matches" {
     const alloc = testing.allocator;
-    var t: Terminal = try .init(alloc, .{ .cols = 80, .rows = 24 });
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{ .cols = 80, .rows = 24 });
     defer t.deinit(alloc);
 
     var s = t.vtStream();
@@ -325,7 +332,8 @@ test "feed iteratively through multiple matches" {
 
 test "feed with match spanning page boundary" {
     const alloc = testing.allocator;
-    var t: Terminal = try .init(alloc, .{ .cols = 80, .rows = 24 });
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{ .cols = 80, .rows = 24 });
     defer t.deinit(alloc);
 
     var s = t.vtStream();
@@ -377,9 +385,81 @@ test "feed with match spanning page boundary" {
     try testing.expect(!try search.feed());
 }
 
+test "compressed history match spanning page boundary remains compressed" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 10 * 1024 * 1024,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+
+    const pages = &t.screens.active.pages;
+    const first = pages.pages.first.?;
+    const first_page_rows = first.capacity().rows;
+
+    // Put half the needle on either side of a soft-wrapped page boundary.
+    for (0..first_page_rows - 1) |_| stream.nextSlice("\r\n");
+    for (0..pages.cols - 2) |_| stream.nextSlice("x");
+    stream.nextSlice("Test");
+    const second = first.next.?;
+    try testing.expectEqual(second, pages.pages.last.?);
+
+    // Move both matching pages completely into history. The third page holds
+    // the active area, making the first two eligible for compression.
+    while (pages.pages.last.? == second) stream.nextSlice("\r\n");
+    for (0..pages.rows) |_| stream.nextSlice("\r\n");
+    try testing.expect(pages.getTopLeft(.active).node != second);
+
+    _ = pages.compress(.full);
+    try testing.expectEqual(PageList.List.Node.Storage.compressed, first.storage());
+    try testing.expectEqual(PageList.List.Node.Storage.compressed, second.storage());
+    const compressed = pages.memoryStats();
+    try testing.expect(compressed.compressed_pages >= 2);
+
+    var search: PageListSearch = try .init(
+        alloc,
+        "Test",
+        pages,
+        pages.pages.last.?,
+    );
+    defer search.deinit();
+
+    // Drain and feed incrementally until the boundary match is available. The
+    // exact number of feeds depends on how much blank-page text the formatter
+    // trims, so bound progress by the number of pages rather than encoding
+    // that implementation detail in the test.
+    var found: ?FlattenedHighlight = null;
+    for (0..pages.totalPages() + 1) |_| {
+        if (search.next()) |match| {
+            found = match;
+            break;
+        }
+        if (!try search.feed()) break;
+    }
+    try testing.expect(found != null);
+
+    const match = found.?.untracked();
+    try testing.expectEqual(first, match.start.node);
+    try testing.expectEqual(second, match.end.node);
+    try testing.expectEqual(@as(size.CellCountInt, pages.cols - 2), match.start.x);
+    try testing.expectEqual(@as(size.CellCountInt, 1), match.end.x);
+
+    // Search owns formatted text and coordinate maps, not page snapshots. The
+    // original raw mappings therefore remain discarded after matching.
+    try testing.expectEqual(compressed, pages.memoryStats());
+    try testing.expectEqual(PageList.List.Node.Storage.compressed, first.storage());
+    try testing.expectEqual(PageList.List.Node.Storage.compressed, second.storage());
+}
+
 test "feed with match spanning page boundary with newline" {
     const alloc = testing.allocator;
-    var t: Terminal = try .init(alloc, .{ .cols = 80, .rows = 24 });
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{ .cols = 80, .rows = 24 });
     defer t.deinit(alloc);
 
     var s = t.vtStream();
@@ -417,7 +497,11 @@ test "feed with pruned page" {
     const alloc = testing.allocator;
 
     // Zero here forces minimum max size to effectively two pages.
-    var p: PageList = try .init(alloc, 80, 24, 0);
+    var p: PageList = try .init(alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_size = 0,
+    });
     defer p.deinit();
 
     // Grow to capacity
@@ -460,7 +544,10 @@ test "feed with pruned page" {
 
 test "feed keeps its tracked pin within a shorter page" {
     const alloc = testing.allocator;
-    var pages: PageList = try .init(alloc, 10, 2, null);
+    var pages: PageList = try .init(alloc, .{
+        .cols = 10,
+        .rows = 2,
+    });
     defer pages.deinit();
 
     const first = pages.pages.first.?;
@@ -483,5 +570,65 @@ test "feed keeps its tracked pin within a shorter page" {
 
     try testing.expect(try search.feed());
     try testing.expectEqual(shorter, search.pin.node);
-    try testing.expect(pages.pinIsValid(search.pin.*));
+    // pinIsValid exists only where slow runtime safety is on (Debug): elsewhere
+    // it fails to compile, so a ReleaseSafe test build checks the pin only in
+    // Debug (QR-57; the ARM64 job builds its tests ReleaseSafe, QR-49).
+    if (comptime build_options.slow_runtime_safety) try testing.expect(pages.pinIsValid(search.pin.*));
+}
+
+test "feed discovers pages prepended after exhaustion" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 10,
+        .rows = 10,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("Fizz");
+
+    // Exhaust the list: one match on the only page and nothing left to feed.
+    const pages = &t.screens.active.pages;
+    var search: PageListSearch = try .init(
+        alloc,
+        "Fizz",
+        pages,
+        pages.pages.last.?,
+    );
+    defer search.deinit();
+    try testing.expect(search.next() != null);
+    try testing.expect(search.next() == null);
+    try testing.expect(!try search.feed());
+
+    // Prepend an older page the way incremental snapshot history restore
+    // does. The frontier pin names the page that used to be first, and
+    // finalize keeps that node's identity, so the pin now has a `prev`.
+    const old_first = pages.pages.first.?;
+    {
+        var allocation = try pages.allocatePage(.{ .cols = 10, .rows = 2 });
+        defer allocation.deinit();
+        const page = allocation.page();
+        page.size.rows = 2;
+        for ("Fizz", 0..) |c, x| page.getRowAndCell(x, 1).cell.* = .init(c);
+        try allocation.finalize(.prepend, .{});
+    }
+    const prepended = pages.pages.first.?;
+    try testing.expect(prepended != old_first);
+    try testing.expectEqual(old_first, search.pin.node);
+
+    // Feeding resumes into the restored history and finds its match.
+    try testing.expect(try search.feed());
+    try testing.expectEqual(prepended, search.pin.node);
+    const h = search.next().?;
+    const sel = h.untracked();
+    try testing.expectEqual(prepended, sel.start.node);
+    try testing.expectEqual(prepended, sel.end.node);
+    try testing.expectEqual(@as(size.CellCountInt, 1), sel.start.y);
+    try testing.expectEqual(@as(size.CellCountInt, 0), sel.start.x);
+    try testing.expectEqual(@as(size.CellCountInt, 3), sel.end.x);
+    try testing.expect(search.next() == null);
+    try testing.expect(!try search.feed());
 }

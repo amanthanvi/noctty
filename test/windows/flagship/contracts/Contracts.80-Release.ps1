@@ -36,7 +36,7 @@ $releasePreflightStep = Get-YamlStepBlock `
     -Content $normalizedReleasePreflightActionText `
     -Name 'Validate release configuration' `
     -Source $releasePreflightAction
-$releaseInteractiveEvidenceStep = Get-YamlStepBlock `
+$releaseTestRunGateStep = Get-YamlStepBlock `
     -Content $releaseWorkflowText `
     -Name 'Require successful Test workflow for release SHA' `
     -Source $releaseWorkflow
@@ -52,18 +52,18 @@ $releasePreflightActionStepSha256 =
     '5b73f14d716a39ebb15737ae9e3ec7e00645ffa1822355e1b50d3f5cd1c6a8ea'
 $releasePreflightActionSha256 =
     'df0d1ff83a0279bdea87435a84a07c5971d66e1cb4240a28081a97af8ae30c3b'
-$releaseInteractiveEvidenceScriptSha256 =
-    '2bc265c1052c000e5f8ea599d2f5e2002dec3d3dc893bff0b8ecd72da739bb92'
-$releaseInteractiveEvidenceStepSha256 =
-    '88a9d8d525eca9bb31327fdad515af39488a63b418222036b82edf94db945b6f'
+$releaseTestRunGateScriptSha256 =
+    '1bb1cea148e2c44fed6ee1b1744c5eb16b18c0f91a429d8ca98f64d2f3c75189'
+$releaseTestRunGateStepSha256 =
+    'b8b815f91cec4fbc0ca015c12c901936541d1e28a11bbbb00364c30241b82e02'
 $releasePreflightStepSha256 =
-    'd3af932ec3bf2369351ac7c9d70eac3f94ee4de13110f8277e0aa8e85e992fec'
+    'df670c151c2bfc75bba3ad85039c5125a2d8a039dcaf2a7456bc18e9ba9f6072'
 $readinessPreflightStepSha256 =
-    '153aa1d2b13ac09f38ba3269bc78840e57a93c98e54b99168a5d937b8dab7989'
+    '3b5844aeba60eab87f3caa862ac7f4d470cd0bbdbefa1e407a7ee5bb9209f814'
 $releaseWorkflowSha256 =
-    'd8f0a643cb61ed5fab5445b71221e5ef495216313c85c099c5bf16fb14633000'
+    '7a8baca1e8f6056678afe2f855fb1aa461251ebf24cd36f69f37af4d6937fe98'
 $readinessWorkflowSha256 =
-    'f27f5559902fdb83ca8f2c7e93e3175c8363dc6094599d760b2d760b1164c9db'
+    'bf1577cdad936c2b73ca7e20e20c07b4e184367dc6ec48afea87b78ee08019ba'
 # Full-file pins deliberately make every workflow edit a semantic-review event,
 # including triggers, permissions, inherited job metadata, and unprotected steps.
 foreach ($workflow in @(
@@ -99,79 +99,16 @@ if (-not $releaseCheckoutWithBlock.Success -or
     )).Count -ne 1) {
     throw "Release checkout must disable persisted GitHub credentials: $releaseWorkflow"
 }
-$signingSecretMappings = [ordered] @{
-    WINDOWS_CODESIGN_PFX_BASE64 =
-        '          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}'
-    WINDOWS_CODESIGN_PFX_PASSWORD =
-        '          WINDOWS_CODESIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PFX_PASSWORD }}'
-}
-$signingSecretConsumerSpecs = @(
-    [pscustomobject] @{
-        Context = "$releaseWorkflow :: Release preflight"
-        StepText = $releasePreflightInvocationStep
-    }
-    [pscustomobject] @{
-        Context = "$readinessWorkflow :: Validate release configuration"
-        StepText = $readinessPreflightInvocationStep
-    }
-    [pscustomobject] @{
-        Context = "$releaseWorkflow :: Build and package x64 release artifacts"
-        StepText = $releaseX64PackageStep
-    }
-    [pscustomobject] @{
-        Context = "$releaseWorkflow :: Build and package ARM64 release artifacts"
-        StepText = $releaseArm64PackageStep
-    }
-)
-foreach ($consumer in $signingSecretConsumerSpecs) {
-    $canonicalStep = ConvertTo-CanonicalText -Text $consumer.StepText
-    $stepEnvironment = [regex]::Match(
-        $canonicalStep,
-        '(?ms)^        env:\s*\n(?<body>(?:^          .*?(?:\n|$))+)'
-    )
-    if (-not $stepEnvironment.Success) {
-        throw "Signing secret env block is missing: $($consumer.Context)"
-    }
-    foreach ($mapping in $signingSecretMappings.Values) {
-        if (@([regex]::Matches(
-            $stepEnvironment.Groups['body'].Value,
-            '(?m)^' + [regex]::Escape($mapping) + '$'
-        )).Count -ne 1) {
-            throw "Signing secret mapping is missing or redirected: $($consumer.Context)"
-        }
+# Recovery copies may exist in GitHub, but no ordinary workflow should
+# receive them or be able to turn on the old trust exception.
+foreach ($workflowFile in Get-ChildItem -LiteralPath (Join-Path $repoRoot '.github/workflows') -File -Filter '*.y*ml') {
+    if ([IO.File]::ReadAllText($workflowFile.FullName) -match 'WINDOWS_CODESIGN_(?:PFX_|TRUST_SELF_SIGNED|MIN_VALIDITY_DAYS)') {
+        throw "Legacy signing settings in a hosted workflow: $($workflowFile.Name)"
     }
 }
-foreach ($workflow in @(
-    [pscustomobject] @{
-        Context = $releaseWorkflow
-        Content = $releaseWorkflowText
-        ExpectedConsumers = 3
-    }
-    [pscustomobject] @{
-        Context = $readinessWorkflow
-        Content = $readinessWorkflowText
-        ExpectedConsumers = 1
-    }
-)) {
-    foreach ($secretName in $signingSecretMappings.Keys) {
-        $mapping = $signingSecretMappings[$secretName]
-        $mappingPattern =
-            '(?m)^' + [regex]::Escape($mapping) + '\r?$'
-        if (@([regex]::Matches(
-            $workflow.Content,
-            $mappingPattern
-        )).Count -ne $workflow.ExpectedConsumers) {
-            throw "Signing secret consumer count changed: $($workflow.Context) :: $secretName"
-        }
-        $contentWithoutExpectedMappings = [regex]::Replace(
-            $workflow.Content,
-            $mappingPattern,
-            ''
-        )
-        if ($contentWithoutExpectedMappings -match
-            [regex]::Escape($secretName)) {
-            throw "Signing secret escaped an approved consumer: $($workflow.Context) :: $secretName"
-        }
+foreach ($step in $releaseX64PackageStep, $releaseArm64PackageStep) {
+    if ($step -notmatch '(?m)^          -RequireSigning\s*$') {
+        throw 'Both release architectures must require signing.'
     }
 }
 $commonWorkflowBoundaryMutations = @(
@@ -201,7 +138,20 @@ $commonWorkflowBoundaryMutations = @(
         Replacement = '    environment: forged-release'
     }
 )
+$signingProbeWorkflow = Join-Path $repoRoot '.github/workflows/signing-probe.yml'
 $protectedWorkflowSpecs = @(
+    [pscustomobject]@{
+        Context = $signingProbeWorkflow
+        Content = Get-Content -LiteralPath $signingProbeWorkflow -Raw
+        ExpectedSha256 = '143d39fbebe489c17e4b8a9c35566660854a4e100d2532e9ad57b8cbc80a8ec0'
+        ProtectedSteps = @()
+        Mutations = @(
+            @{ Label = 'allow publishing'; Target = 'contents: read'; Replacement = 'contents: write' },
+            @{ Label = 'allow any ref'; Target = "github.ref == 'refs/heads/main'"; Replacement = 'true' },
+            @{ Label = 'automatic signing'; Target = 'workflow_dispatch:'; Replacement = 'push:' },
+            @{ Label = 'run packaging'; Target = ' -ProbeArtifactSigning'; Replacement = '' }
+        )
+    },
     [pscustomobject]@{
         Context = $releaseWorkflow
         Content = $releaseWorkflowText
@@ -209,8 +159,8 @@ $protectedWorkflowSpecs = @(
         ProtectedSteps = @(
             @{
                 Name = 'Require successful Test workflow for release SHA'
-                StepSha256 = $releaseInteractiveEvidenceStepSha256
-                BodySha256 = $releaseInteractiveEvidenceScriptSha256
+                StepSha256 = $releaseTestRunGateStepSha256
+                BodySha256 = $releaseTestRunGateScriptSha256
             },
             @{
                 Name = 'Release preflight'
@@ -256,8 +206,8 @@ foreach ($spec in $protectedWorkflowSpecs) {
         if (@([regex]::Matches(
             $canonicalWorkflow,
             [regex]::Escape($mutation.Target)
-        )).Count -ne 1) {
-            throw "Protected workflow mutation target is not unique: $($spec.Context) :: $($mutation.Label)"
+        )).Count -ne $(if ($spec.Context -ceq $releaseWorkflow) { 2 } else { 1 })) {
+            throw "Protected workflow mutation target count changed: $($spec.Context) :: $($mutation.Label)"
         }
         $mutantWorkflow = $canonicalWorkflow.Replace(
             $mutation.Target,
@@ -297,8 +247,8 @@ $protectedStepEnvelopeSpecs = @(
     [pscustomobject]@{
         Name = 'Require successful Test workflow for release SHA'
         Context = "$releaseWorkflow :: Require successful Test workflow for release SHA"
-        StepText = $releaseInteractiveEvidenceStep
-        ExpectedSha256 = $releaseInteractiveEvidenceStepSha256
+        StepText = $releaseTestRunGateStep
+        ExpectedSha256 = $releaseTestRunGateStepSha256
         Mutations = @(
             @{
                 Label = 'GH_REPOSITORY redirect'
@@ -344,14 +294,11 @@ $protectedStepEnvelopeSpecs = @(
                 Replacement = '          wingetcreate-token: ${{ secrets.FORGED_WINGET_TOKEN }}'
             },
             @{
-                Label = 'release PFX payload redirect'
-                Target = '          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}'
-                Replacement = '          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.FORGED_PFX_BASE64 }}'
-            },
-            @{
-                Label = 'release PFX password redirect'
-                Target = '          WINDOWS_CODESIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PFX_PASSWORD }}'
-                Replacement = '          WINDOWS_CODESIGN_PFX_PASSWORD: ${{ secrets.FORGED_PFX_PASSWORD }}'
+                Label = 're-enable the rollback key'
+                Target = '        uses: ./.github/actions/release-preflight'
+                Replacement = '        uses: ./.github/actions/release-preflight' + "`n" +
+                    '        env:' + "`n" +
+                    '          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}'
             }
         )
     },
@@ -387,14 +334,11 @@ $protectedStepEnvelopeSpecs = @(
                 Replacement = '          wingetcreate-token: ${{ secrets.FORGED_WINGET_TOKEN }}'
             },
             @{
-                Label = 'readiness PFX payload redirect'
-                Target = '          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}'
-                Replacement = '          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.FORGED_PFX_BASE64 }}'
-            },
-            @{
-                Label = 'readiness PFX password redirect'
-                Target = '          WINDOWS_CODESIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PFX_PASSWORD }}'
-                Replacement = '          WINDOWS_CODESIGN_PFX_PASSWORD: ${{ secrets.FORGED_PFX_PASSWORD }}'
+                Label = 're-enable the rollback key'
+                Target = '        uses: ./.github/actions/release-preflight'
+                Replacement = '        uses: ./.github/actions/release-preflight' + "`n" +
+                    '        env:' + "`n" +
+                    '          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}'
             }
         )
     }
@@ -734,500 +678,42 @@ foreach ($mutant in $invalidSplatMutants.GetEnumerator()) {
     }
 }
 
-$releaseInteractiveEvidenceScript = Get-YamlLiteralRunScript `
-    -Content $releaseInteractiveEvidenceStep `
+$releaseTestRunGateScript = Get-YamlLiteralRunScript `
+    -Content $releaseTestRunGateStep `
     -Source "$releaseWorkflow :: Require successful Test workflow for release SHA"
-if (-not (Test-ReleaseInteractiveResultSelectionContract `
-    -ScriptText $releaseInteractiveEvidenceScript)) {
-    throw 'Release interactive evidence must select one composite result without arbitrary first-match fallback.'
+# The release gate takes the hosted Test run of the exact SHA. No release requires an interactive run (the maintainer's
+# decision, 2026-11-22). The reviewed body is the invariant (its canonical SHA-256), parsed, with no mutation node and
+# no splat, so a dropped or inverted predicate, a decoy or a forged run fails it.
+if (-not (Test-ReleaseTestRunGateScript `
+    -ScriptText $releaseTestRunGateScript `
+    -ExpectedScriptSha256 $releaseTestRunGateScriptSha256)) {
+    throw 'Release Test-run gate must be the reviewed exact-SHA successful Test run selection.'
 }
-$countGateText = 'if ($resultFiles.Count -ne 1) { continue }'
-$countGateIndex = $releaseInteractiveEvidenceScript.IndexOf(
-    $countGateText,
-    [StringComparison]::Ordinal
-)
-if ($countGateIndex -lt 0) {
-    throw 'Release result-selection count gate mutation target is missing.'
+$testRunSelectionTarget = '$testRun = $run'
+if (-not $releaseTestRunGateScript.Contains($testRunSelectionTarget)) {
+    throw "Release Test-run gate mutation target is missing: $testRunSelectionTarget"
 }
-$countBeforeFilterScript = $releaseInteractiveEvidenceScript.Remove(
-    $countGateIndex,
-    $countGateText.Length
-)
-$resultFilterIndex = $countBeforeFilterScript.IndexOf(
-    '$resultFiles = @(',
-    [StringComparison]::Ordinal
-)
-if ($resultFilterIndex -lt 0) {
-    throw 'Release result-selection filter mutation target is missing.'
+$invalidTestRunGateMutants = [ordered]@{
+    'forged Test run' =
+        $releaseTestRunGateScript.Replace(
+            $testRunSelectionTarget,
+            "$testRunSelectionTarget`nif (`$true) { `$testRun = [pscustomobject]@{ databaseId = 1 } }"
+        )
+    'Add-Type mutation' =
+        $releaseTestRunGateScript +
+            "`nAdd-Type -TypeDefinition 'public static class EvidenceMutator { public static void Set() {} }'`n[EvidenceMutator]::Set()"
+    'member dispatch mutation' =
+        $releaseTestRunGateScript +
+            "`n[PSObject].Assembly | ForEach-Object -MemberName ('Get' + 'Type') -ArgumentList 'System.Management.Automation.ScriptBlock'"
 }
-$countBeforeFilterScript = $countBeforeFilterScript.Insert(
-    $resultFilterIndex,
-    "$countGateText`n"
-)
-$filterAfterCountScript = @'
-$resultFiles = @(
-    Get-ChildItem -LiteralPath $artifactRoot -Filter result.json -File -Recurse
-)
-if ($resultFiles.Count -ne 1) { continue }
-$resultFiles = @(
-    $resultFiles | Where-Object {
-        try {
-            (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).scenario_id -eq 'windows.interactive-win11.composite'
-        }
-        catch { $false }
-    }
-)
-$resultPath = $resultFiles[0].FullName
-$result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
-'@
-$noCatchScript = [regex]::Replace(
-    $releaseInteractiveEvidenceScript,
-    '(?ms)try\s*\{\s*(?<predicate>\(Get-Content -LiteralPath \$_\.FullName -Raw \| ConvertFrom-Json\)\.scenario_id -eq ''windows\.interactive-win11\.composite'')\s*\}\s*catch\s*\{\s*\$false\s*\}',
-    '${predicate}'
-)
-$invalidResultSelectionMutants = @{
-    'zero-only count' = $releaseInteractiveEvidenceScript.Replace(
-        '$resultFiles.Count -ne 1',
-        '$resultFiles.Count -eq 0'
-    )
-    'wrong scenario' = $releaseInteractiveEvidenceScript.Replace(
-        'windows.interactive-win11.composite',
-        'windows.interactive-win11.other'
-    )
-    # A disconnected Select-Object statement has no effect on result selection;
-    # the executed fixture below rejects actual non-unique selection behavior.
-    'count before filter' = $countBeforeFilterScript
-    'filter after count' = $filterAfterCountScript
-    'missing catch' = $noCatchScript
-    'fail-open catch' = $releaseInteractiveEvidenceScript.Replace(
-        'catch { $false }',
-        'catch { $true }'
-    )
-    'nested count gate' = $releaseInteractiveEvidenceScript.Replace(
-        'if ($resultFiles.Count -ne 1) { continue }',
-        'if ($false) { if ($resultFiles.Count -ne 1) { continue } }'
-    )
-    'nested result path' = $releaseInteractiveEvidenceScript.Replace(
-        '$resultPath = $resultFiles[0].FullName',
-        'if ($false) { $resultPath = $resultFiles[0].FullName }'
-    )
-    'nested result parse' = $releaseInteractiveEvidenceScript.Replace(
-        '$result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json',
-        'if ($false) { $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json }'
-    )
-}
-foreach ($mutant in $invalidResultSelectionMutants.GetEnumerator()) {
-    if (Test-ReleaseInteractiveResultSelectionContract -ScriptText $mutant.Value) {
-        throw "Release result-selection contract accepted mutant: $($mutant.Key)"
-    }
-}
-if (-not (Test-ReleaseInteractiveSuccessPredicates `
-    -ScriptText $releaseInteractiveEvidenceScript `
-    -ExpectedScriptSha256 $releaseInteractiveEvidenceScriptSha256)) {
-    throw 'Release interactive evidence must require successful exact-head candidates and a passing result.'
-}
-$runsSourceTarget = '$runs = @($runsJson | ConvertFrom-Json)'
-$otherJsonSourceScript = $releaseInteractiveEvidenceScript.Replace(
-    $runsSourceTarget,
-    '$runs = @($otherJson | ConvertFrom-Json)'
-)
-$matchingSourceTarget = '$matching = @($runs | Where-Object {'
-$otherRunsSourceScript = $releaseInteractiveEvidenceScript.Replace(
-    $matchingSourceTarget,
-    '$matching = @($otherRuns | Where-Object {'
-)
-$matchingCountTarget = 'if ($matching.Count -eq 0) {'
-$shaAssignmentTarget = '$sha = (git rev-parse HEAD).Trim()'
-$resultAssignmentTarget =
-    '$result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json'
-$artifactFloorTarget =
-    'if (@($result.artifacts).Count -eq 0) { continue }'
-$hashAcceptanceTarget = 'if ($result.status -eq ''pass'' -and'
-$evidenceGuardTarget = 'if (-not $evidenceRun) {'
-$resultDirAssignmentTarget =
-    '$resultDir = Split-Path -Parent $resultPath'
-$resultDirJoinTarget =
-    'Join-Path $resultDir ([string]$artifact.path)'
-$evidenceWriteTarget =
-    'Write-Host "Release SHA $sha is covered by interactive Test run $($evidenceRun.databaseId)."'
-$missingMetadataGuardTarget =
-    'if (-not $artifact.sha256 -or -not $artifact.path) {'
-$containmentGuardTarget =
-    'if (-not $artifactPath.StartsWith($artifactRootFull, [StringComparison]::OrdinalIgnoreCase) -or' +
-        "`n" +
-        '        -not (Test-Path -LiteralPath $artifactPath -PathType Leaf)) {'
-$hashMismatchGuardTarget =
-    'if ($actualHash -ne ([string]$artifact.sha256).ToLowerInvariant()) {'
-if ($otherJsonSourceScript -ceq $releaseInteractiveEvidenceScript -or
-    $otherRunsSourceScript -ceq $releaseInteractiveEvidenceScript -or
-    -not $releaseInteractiveEvidenceScript.Contains($matchingCountTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($shaAssignmentTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($resultAssignmentTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($artifactFloorTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($hashAcceptanceTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($evidenceGuardTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($resultDirAssignmentTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($resultDirJoinTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($evidenceWriteTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($missingMetadataGuardTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($containmentGuardTarget) -or
-    -not $releaseInteractiveEvidenceScript.Contains($hashMismatchGuardTarget)) {
-    throw 'Release success-predicate source-binding mutation target is missing.'
-}
-$addTypeEvidenceMutation =
-    "Add-Type -TypeDefinition 'public static class EvidenceMutator { public static void Set() {} }'`n[EvidenceMutator]::Set()"
-$memberDispatchEvidenceMutation =
-    "[PSObject].Assembly | ForEach-Object -MemberName ('Get' + 'Type') -ArgumentList 'System.Management.Automation.ScriptBlock'"
-$invalidSuccessSourceMutants = @{
-    'runs JSON source substitution' = $otherJsonSourceScript
-    'runs JSON source comment decoy' =
-        $otherJsonSourceScript + "`n# $runsSourceTarget"
-    'runs JSON source dead-code decoy' =
-        $otherJsonSourceScript +
-            "`n" +
-            'if ($false) { $runs = @($runsJson | ConvertFrom-Json) }'
-    'matching source substitution' = $otherRunsSourceScript
-    'matching source comment decoy' =
-        $otherRunsSourceScript + "`n# $matchingSourceTarget"
-    'matching source dead-code decoy' =
-        $otherRunsSourceScript +
-            "`n" +
-            'if ($false) { $matching = @($runs | Where-Object { $_.headSha -eq $sha -and $_.status -eq "completed" -and $_.conclusion -eq "success" }) }'
-    'live nested runs JSON reassignment' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $runsSourceTarget,
-            "if (`$true) { `$runsJson = `$otherJson }`n$runsSourceTarget"
-        )
-    'dead nested runs JSON reassignment' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $runsSourceTarget,
-            "if (`$false) { `$runsJson = `$otherJson }`n$runsSourceTarget"
-        )
-    'live nested runs reassignment' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $runsSourceTarget,
-            "$runsSourceTarget`nif (`$true) { `$runs = @(`$otherJson | ConvertFrom-Json) }"
-        )
-    'dead nested runs reassignment' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $runsSourceTarget,
-            "$runsSourceTarget`nif (`$false) { `$runs = @(`$otherJson | ConvertFrom-Json) }"
-        )
-    'live nested matching reassignment' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "if (`$true) { `$matching = @(`$otherRuns) }`n$matchingCountTarget"
-        )
-    'dead nested matching reassignment' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "if (`$false) { `$matching = @(`$otherRuns) }`n$matchingCountTarget"
-        )
-    'indexed runs JSON mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $runsSourceTarget,
-            "`$runsJson[0] = 'x'`n$runsSourceTarget"
-        )
-    'indexed runs mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $runsSourceTarget,
-            "$runsSourceTarget`n`$runs[0] = `$otherRun"
-        )
-    'indexed matching mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$matching[0] = `$otherRun`n$matchingCountTarget"
-        )
-    'runs method mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $runsSourceTarget,
-            "$runsSourceTarget`n`$runs.Clear()"
-        )
-    'matching member decoy' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$null = `$matching.Count`n$matchingCountTarget"
-        )
-    'runs JSON unexpected read' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $runsSourceTarget,
-            "`$null = `$runsJson`n$runsSourceTarget"
-        )
-    'Set-Variable runs mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $runsSourceTarget,
-            "$runsSourceTarget`nSet-Variable -Name runs -Value @(`$otherRun)"
-        )
-    'SessionState PSVariable runs mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $runsSourceTarget,
-            "$runsSourceTarget`n`$ExecutionContext.SessionState.PSVariable.Set('runs', @(`$otherRun))"
-        )
-    'qualified Set-Variable mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`nMicrosoft.PowerShell.Utility\Set-Variable -Name runs -Value @(`$otherRun)"
-    'Set-Variable alias mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`nsv -Name runs -Value @(`$otherRun)"
-    'Set-Variable set alias mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`nset -Name runs -Value @(`$otherRun)"
-    'New-Variable mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`nNew-Variable -Name runs -Value @(`$otherRun)"
-    'New-Variable alias mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`nnv -Name runs -Value @(`$otherRun)"
-    'Remove-Variable mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`nRemove-Variable -Name runs"
-    'Remove-Variable alias mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`nrv -Name runs"
-    'Clear-Variable mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`nClear-Variable -Name runs"
-    'Clear-Variable alias mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`nclv -Name runs"
-    'Invoke-Expression mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`niex '`$runs = @(`$otherRun)'"
-    'ScriptBlock Create mutation' =
-        $releaseInteractiveEvidenceScript +
-            "`n[ScriptBlock]::Create('`$runs = @(`$otherRun)').Invoke()"
-    'dynamic Set-Variable call mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$mutator = 'Set-Variable'`n& `$mutator -Name matching -Value @(`$otherRun)`n$matchingCountTarget"
-        )
-    'Get-Command call mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "& (Get-Command Set-Variable) -Name matching -Value @(`$otherRun)`n$matchingCountTarget"
-        )
-    'module-qualified stored command mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$mutator = 'Microsoft.PowerShell.Utility\Set-Variable'`n& `$mutator -Name matching -Value @(`$otherRun)`n$matchingCountTarget"
-        )
-    'static dot-source mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            ". ./scripts/replace-release-evidence.ps1`n$matchingCountTarget"
-        )
-    'static call-operator mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "& Write-Output harmless`n$matchingCountTarget"
-        )
-    'stored reflection mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$scriptBlockType = {}.GetType()`n`$createMethod = `$scriptBlockType.GetMethod('Create', [type[]]@([string]))`n`$payload = `$createMethod.Invoke(`$null, @('Set-Variable -Scope 1 -Name matching -Value @()'))`n`$payload.Invoke()`n$matchingCountTarget"
-        )
-    'DefaultRunspace state proxy mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "[runspace]::DefaultRunspace.SessionStateProxy.SetVariable('matching', @(`$otherRun))`n$matchingCountTarget"
-        )
-    'Tee-Object variable mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "Write-Output ([pscustomobject]@{ databaseId = 4242 }) | Tee-Object -Variable matching | Out-Null`n$matchingCountTarget"
-        )
-    'OutVariable mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "Write-Output ([pscustomobject]@{ databaseId = 4242 }) -OutVariable matching | Out-Null`n$matchingCountTarget"
-        )
-    'OutVariable prefix mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "Write-Output ([pscustomobject]@{ databaseId = 4242 }) -OutV matching | Out-Null`n$matchingCountTarget"
-        )
-    'PipelineVariable mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "Write-Output ([pscustomobject]@{ databaseId = 4242 }) -PipelineVariable matching | Out-Null`n$matchingCountTarget"
-        )
-    'PipelineVariable prefix mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "Write-Output ([pscustomobject]@{ databaseId = 4242 }) -PipelineV matching | Out-Null`n$matchingCountTarget"
-        )
-    'ErrorVariable mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "Write-Error forged -ErrorVariable matching -ErrorAction SilentlyContinue`n$matchingCountTarget"
-        )
-    'PSObject member dispatch mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$dispatch = [pscustomobject]@{ mutate = { Set-Variable -Scope 1 -Name matching -Value @() } }`n`$dispatch.PSObject.Properties['mutate'].Value.Invoke()`n$matchingCountTarget"
-        )
-    'Add-Type static method mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            $addTypeEvidenceMutation + "`n" + $matchingCountTarget
-        )
-    'Assembly Load mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "[Reflection.Assembly]::Load([Convert]::FromBase64String('AA=='))`n$matchingCountTarget"
-        )
-    'ForEach-Object MemberName dispatch mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            $memberDispatchEvidenceMutation + "`n" + $matchingCountTarget
-        )
-    'PSCmdlet session-state mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "function Invoke-EvidenceMutation {`n    [CmdletBinding()]`n    param()`n    `$PSCmdlet.SessionState.PSVariable.Set('script:matching', @())`n}`nInvoke-EvidenceMutation`n$matchingCountTarget"
-        )
-    'splatted OutVariable mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$writeParams = @{ OutVariable = 'matching' }`nWrite-Output ([pscustomobject]@{ databaseId = 4242 }) @writeParams`n$matchingCountTarget"
-        )
-    'stored provider path Set-Item mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$providerPath = 'variable:matching'`nSet-Item -Path `$providerPath -Value @(`$otherRun)`n$matchingCountTarget"
-        )
-    'stored provider path Get-Item access' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$providerPath = 'variable:matching'`n`$providerItem = Get-Item -Path `$providerPath`n$matchingCountTarget"
-        )
-    'Clear-Item alias mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "cli -Path variable:matching`n$matchingCountTarget"
-        )
-    'Remove-Item alias mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "ri -Path variable:matching`n$matchingCountTarget"
-        )
-    'Copy-Item alias mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "cpi -Path variable:matching -Destination variable:other`n$matchingCountTarget"
-        )
-    'Move-Item alias mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "mv -Path variable:matching -Destination variable:other`n$matchingCountTarget"
-        )
-    'Rename-Item alias mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "rni -Path variable:matching -NewName other`n$matchingCountTarget"
-        )
-    'ItemProperty alias mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "sp -Path variable:matching -Name Value -Value @(`$otherRun)`n$matchingCountTarget"
-        )
-    'Content alias mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "sc -Path variable:matching -Value 'forged'`n$matchingCountTarget"
-        )
-    'extra New-Item alias mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "ni -Path variable:matching -Value @(`$otherRun) -Force`n$matchingCountTarget"
-        )
-    'module-qualified New-Item stored provider path' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$providerPath = 'variable:matching'`nMicrosoft.PowerShell.Management\New-Item -Path `$providerPath -Value @(`$otherRun) -Force`n$matchingCountTarget"
-        )
-    'Get-ChildItem alias stored provider mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$providerPath = 'variable:matching'`n`$providerItem = gci -Path `$providerPath`n`$providerItem.Value = @(`$otherRun)`n$matchingCountTarget"
-        )
-    'Get-Content stored provider mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$providerPath = 'variable:matching'`n`$providerItem = Get-Content -Path `$providerPath`n`$providerItem.Value = @(`$otherRun)`n$matchingCountTarget"
-        )
-    'wrapped ExecutionContext mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $matchingCountTarget,
-            "`$ec = @(`$ExecutionContext)[0]`n`$ec.SessionState.PSVariable.Set('matching', @(`$otherRun))`n$matchingCountTarget"
-        )
-    'count-preserving evidenceRun ref substitution' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $evidenceWriteTarget,
-            "`$evidenceRunRef = [ref]`$evidenceRun`nWrite-Host `"Release SHA `$sha is covered by an interactive Test run.`""
-        )
-    'count-preserving resultDir ref substitution' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $resultDirAssignmentTarget,
-            "$resultDirAssignmentTarget`n`$resultDirRef = [ref]`$resultDir"
-        ).Replace(
-            $resultDirJoinTarget,
-            'Join-Path $artifactRoot ([string]$artifact.path)'
-        )
-    'missing metadata guard neutralized' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $missingMetadataGuardTarget,
-            'if ($false) {'
-        )
-    'containment guard neutralized' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $containmentGuardTarget,
-            'if ($false) {'
-        )
-    'hash mismatch guard neutralized' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $hashMismatchGuardTarget,
-            'if ($false) {'
-        )
-    'forged result assignment' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $resultAssignmentTarget,
-            "$resultAssignmentTarget`nif (`$true) { `$result = [pscustomobject]@{ status = 'pass'; implementation_commit = `$sha; workflow_run_id = `$run.databaseId; artifacts = @() } }"
-        )
-    'forged SHA assignment' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $shaAssignmentTarget,
-            "$shaAssignmentTarget`nif (`$true) { `$sha = 'forged' }"
-        )
-    'forged hashes-bound assignment' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $hashAcceptanceTarget,
-            "if (`$true) { `$hashesBound = `$true }`n$hashAcceptanceTarget"
-        )
-    'forged evidence-run assignment' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $evidenceGuardTarget,
-            "if (`$true) { `$evidenceRun = [pscustomobject]@{ databaseId = 1 } }`n$evidenceGuardTarget"
-        )
-    'result member mutation' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $resultAssignmentTarget,
-            "$resultAssignmentTarget`n`$result.status = 'pass'"
-        )
-    'vacuous artifact floor' =
-        $releaseInteractiveEvidenceScript.Replace(
-            $artifactFloorTarget,
-            'if (@($result.artifacts).Count -lt 0) { continue }'
-        )
-}
-foreach ($mutant in $invalidSuccessSourceMutants.GetEnumerator()) {
-    if (Test-ReleaseInteractiveSuccessPredicates `
+foreach ($mutant in $invalidTestRunGateMutants.GetEnumerator()) {
+    if (Test-ReleaseTestRunGateScript `
         -ScriptText $mutant.Value `
-        -ExpectedScriptSha256 $releaseInteractiveEvidenceScriptSha256) {
-        throw "Release success-predicate contract accepted source mutant: $($mutant.Key)"
+        -ExpectedScriptSha256 $releaseTestRunGateScriptSha256) {
+        throw "Release Test-run gate contract accepted mutant: $($mutant.Key)"
     }
 }
-$successPredicateMutationSpecs = @(
+$testRunPredicateMutationSpecs = @(
     [pscustomobject]@{
         Label = 'GitHub success filter'
         Active = '--status success'
@@ -1257,47 +743,23 @@ $successPredicateMutationSpecs = @(
         Dead = 'if ($false) { $_.conclusion -eq "success" }'
     },
     [pscustomobject]@{
-        Label = 'passing result'
-        Active = '$result.status -eq ''pass'''
+        Label = 'full-matrix event'
+        Active = '$_.event -in @("push", "schedule", "workflow_dispatch")'
         Removed = '$true'
-        Inverted = '$result.status -ne ''pass'''
-        Dead = 'if ($false) { $result.status -eq ''pass'' }'
-    },
-    [pscustomobject]@{
-        Label = 'evidence implementation SHA'
-        Active = '$result.implementation_commit -eq $sha'
-        Removed = '$true'
-        Inverted = '$result.implementation_commit -ne $sha'
-        Dead = 'if ($false) { $result.implementation_commit -eq $sha }'
-    },
-    [pscustomobject]@{
-        Label = 'evidence workflow run'
-        Active =
-            '[string]$result.workflow_run_id -eq [string]$run.databaseId'
-        Removed = '$true'
-        Inverted =
-            '[string]$result.workflow_run_id -ne [string]$run.databaseId'
-        Dead =
-            'if ($false) { [string]$result.workflow_run_id -eq [string]$run.databaseId }'
-    },
-    [pscustomobject]@{
-        Label = 'evidence artifact hashes'
-        Active = '$hashesBound'
-        Removed = '$true'
-        Inverted = '-not $hashesBound'
-        Dead = 'if ($false) { $hashesBound }'
+        Inverted = '$_.event -notin @("push", "schedule", "workflow_dispatch")'
+        Dead = 'if ($false) { $_.event -in @("push", "schedule", "workflow_dispatch") }'
     }
 )
-foreach ($spec in $successPredicateMutationSpecs) {
-    $targetIndex = $releaseInteractiveEvidenceScript.LastIndexOf(
+foreach ($spec in $testRunPredicateMutationSpecs) {
+    $targetIndex = $releaseTestRunGateScript.LastIndexOf(
         $spec.Active,
         [StringComparison]::Ordinal
     )
     if ($targetIndex -lt 0) {
-        throw "Release success-predicate mutation target is missing: $($spec.Label)"
+        throw "Release Test-run predicate mutation target is missing: $($spec.Label)"
     }
-    $prefix = $releaseInteractiveEvidenceScript.Substring(0, $targetIndex)
-    $suffix = $releaseInteractiveEvidenceScript.Substring(
+    $prefix = $releaseTestRunGateScript.Substring(0, $targetIndex)
+    $suffix = $releaseTestRunGateScript.Substring(
         $targetIndex + $spec.Active.Length
     )
     $removedScript = $prefix + $spec.Removed + $suffix
@@ -1317,10 +779,10 @@ foreach ($spec in $successPredicateMutationSpecs) {
         }
     )
     foreach ($mutant in $mutants) {
-        if (Test-ReleaseInteractiveSuccessPredicates `
+        if (Test-ReleaseTestRunGateScript `
             -ScriptText $mutant.Script `
-            -ExpectedScriptSha256 $releaseInteractiveEvidenceScriptSha256) {
-            throw "Release success-predicate contract accepted mutant: $($mutant.Label)"
+            -ExpectedScriptSha256 $releaseTestRunGateScriptSha256) {
+            throw "Release Test-run predicate contract accepted mutant: $($mutant.Label)"
         }
     }
 }
@@ -1328,11 +790,11 @@ Invoke-ContractTable -Contracts @(
     @{
         File = "$releaseWorkflow :: Require successful Test workflow for release SHA"
         Content = {
-            $releaseInteractiveEvidenceStep
+            $releaseTestRunGateStep
         }
-        Pattern = '(?ms)gh run list.*?--workflow Test.*?--commit \$sha.*?\$_\.name -eq ''Windows 11 Interactive Composite''.*?\$_\.conclusion -eq ''success''.*?\$artifact\.sha256.*?\$artifact\.path.*?Get-FileHash.*?\$result\.implementation_commit -eq \$sha.*?\$result\.workflow_run_id.*?\$hashesBound.*?exact-SHA, hash-bound evidence'
+        Pattern = '(?ms)gh run list.*?--workflow Test.*?--commit \$sha.*?--status success.*?--json databaseId,headSha,conclusion,status,event.*?\$_\.headSha -eq \$sha -and \$_\.status -eq "completed" -and \$_\.conclusion -eq "success" -and\s+\$_\.event -in @\("push", "schedule", "workflow_dispatch"\).*?has no completed successful full-matrix Test workflow run.*?foreach \(\$run in \$matching\).*?"flagship-portable-x64-\$\(\$run\.databaseId\)" -and -not \$_\.expired.*?\$testRun = \$run.*?if \(-not \$testRun\).*?Recovery: dispatch Test.*?"test_run_id=\$\(\$testRun\.databaseId\)"'
         Kind = 'Text'
-        Description = 'release remains gated on successful exact-SHA hash-bound interactive evidence'
+        Description = 'release is gated on a completed successful full-matrix Test run of the exact SHA with an unexpired portable smoke artifact, and requires no interactive run'
     }
     @{
         File = "$releaseWorkflow :: Release preflight"
@@ -1366,7 +828,7 @@ Invoke-ContractTable -Contracts @(
         Content = {
             (Get-YamlStepBlock -Content $releaseWorkflowText -Name 'Verify published release copy and assets' -Source $releaseWorkflow)
         }
-        Pattern = '(?ms)env:\s+GH_TOKEN: \$\{\{ github\.token \}\}.*?CheckRemoteLatest.*?if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}.*?verify-published-release\.ps1 -Version \$env:RELEASE_VERSION.*?if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}'
+        Pattern = '(?ms)env:\s+GH_TOKEN: \$\{\{ github\.token \}\}.*?CheckRemoteLatest -PassThru.*?\$copy\.Verified -ne \$true.*?verify-published-release\.ps1 -Version \$env:RELEASE_VERSION.*?-PassThru.*?\$verification\.Verified -ne \$true'
         Kind = 'Text'
         Description = 'post-publish remote verification authenticates gh and fails closed on copy and byte/signature checks'
     }
@@ -1433,7 +895,7 @@ $protectedReleaseScriptSpecs = @(
         Context = $releaseCommon
         Content = $releaseCommonText
         ExpectedSha256 =
-            'c69ba084b4bba0ee397a493e5f12459d988507b4bc756ffb71ffb627f500257b'
+            'ba5a8fd8e7229b004777a280778a63e28d1b3c0867f87366eb6427cc51380973'
         CriticalStatement =
             "    return [System.IO.Path]::GetFullPath((Join-Path `$PSScriptRoot '..'))"
     }
@@ -1448,14 +910,14 @@ $protectedReleaseScriptSpecs = @(
         Context = $releaseGithubPublisher
         Content = $releaseGithubPublisherText
         ExpectedSha256 =
-            'f529c6f226f88dd456f057f8603a24ef731099435da571e710a1e3763f1cf004'
-        CriticalStatement = '& gh release view $Tag --repo $Repository *> $null'
+            '164920dfc7f5bd657c20a8f9c2d6973ec8e496f540b133d917054c3dd465a4a9'
+        CriticalStatement = '$existing = Get-ReleaseByTag -Repository $Repository -Tag $Tag -AllowMissing'
     }
     [pscustomobject] @{
         Context = $releaseScoopPublisher
         Content = $releaseScoopPublisherText
         ExpectedSha256 =
-            'fface463353e30d293c0a77d02a0e2a45b085b29ef08c0077760c86f89320432'
+            '8864180c506a0736cc0da4ec80752a727dc35bb8b89f974db1269c8e3cb46d5c'
         CriticalStatement =
             "        & git @gitNetworkBoundArgs -c 'credential.helper=' -c 'credential.helper=!gh auth git-credential' push origin HEAD"
     }
@@ -1463,7 +925,7 @@ $protectedReleaseScriptSpecs = @(
         Context = $releaseWingetSubmitter
         Content = $releaseWingetSubmitterText
         ExpectedSha256 =
-            'cd0024dd1c5d178d9884c7fcbeaeadc94db03096e64ac7579dffa2fa6a2376f5'
+            '3986606c7db89b03c935a15d5791564a0777d2afd4854345a82ba291c5b7f9cb'
         CriticalStatement =
             '$result = Invoke-WinGetCreateUpdate -InstallerUrlArgs $installerUrlArgs'
     }
@@ -1670,7 +1132,7 @@ $scoopManifestCreateIndex = $releaseScoopPublisherText.IndexOf(
     [StringComparison]::Ordinal
 )
 $scoopManifestCopyIndex = $releaseScoopPublisherText.IndexOf(
-    'Copy-Item -LiteralPath $metadata.scoop.manifestPath',
+    'Copy-Item -LiteralPath $sourceManifest',
     [StringComparison]::Ordinal
 )
 $scoopManifestAddIndex = $releaseScoopPublisherText.IndexOf(
@@ -1775,13 +1237,10 @@ if ($releaseArtifactVerifierText -notmatch
     $checksumHashLoopIndex -le $checksumMembershipIndex) {
     throw 'Local artifact verification must require exactly the setup, portable and symbols checksum entries before comparing hashes.'
 }
-if ($releaseGithubPublisherText -notmatch
-        '(?m)^\s*& gh release edit \$Tag --repo \$Repository --title \$Title "--prerelease=\$Prerelease" @latestArgs\s*$') {
-    throw 'Existing GitHub releases must explicitly reconcile prerelease true and false.'
-}
-if ($releaseGithubPublisherText -notmatch
-        '(?ms)\$latestArgs = @\(\)\s*if \(\$Prerelease -ne ''true''\) \{\s*\$latestArgs \+= ''--latest''\s*\}') {
-    throw 'Promoting an existing release to stable must also mark it as the latest release.'
+if ($releaseGithubPublisherText -match '--clobber' -or
+    $releaseGithubPublisherText -notmatch 'Use mode promote with its recorded manifest' -or
+    $releaseGithubPublisherText -notmatch '(?m)^\s*& gh release create .*?--target \$CandidateSha ') {
+    throw 'Build publication must target the candidate and refuse to replace existing release assets.'
 }
 $wingetTokens = $null
 $wingetParseErrors = $null
@@ -1821,9 +1280,9 @@ foreach ($stablePublisher in @(
     [pscustomobject]@{ Name = 'Scoop'; Step = $releasePublishScoopStep },
     [pscustomobject]@{ Name = 'WinGet'; Step = $releaseSubmitWingetStep }
 )) {
-    if ($stablePublisher.Step -notmatch
-        '(?m)^        if: steps\.meta\.outputs\.prerelease != ''true''\s*$') {
-        throw "$($stablePublisher.Name) publication must be gated to stable releases."
+    $expectedCondition = "        if: steps.meta.outputs.prerelease != 'true' && vars.$($stablePublisher.Name.ToUpperInvariant())_PUBLISH != 'off'"
+    if ($stablePublisher.Step -notmatch ('(?m)^' + [regex]::Escape($expectedCondition) + '\r?$')) {
+        throw "$($stablePublisher.Name) publication must honor stable release and channel-off gates."
     }
 }
 if ($releaseSubmitWingetStep -notmatch
@@ -1842,7 +1301,7 @@ Invoke-ContractTable -Contracts @(
     @{
         File = $releaseGithubPublisher
         Content = { $releaseGithubPublisherText }
-        Pattern = '(?ms)SupportsShouldProcess.*?Get-WindowsPackageArchitectures.*?legacy-checksums.*?noctty-icon\.svg.*?gh release view \$Tag --repo \$Repository.*?gh release create \$Tag --repo \$Repository.*?Failed to create.*?gh release edit \$Tag --repo \$Repository --title \$Title "--prerelease=\$Prerelease".*?Failed to edit.*?gh release upload \$Tag --repo \$Repository.*?Failed to upload'
+        Pattern = '(?ms)SupportsShouldProcess.*?Get-ReleasePayloadPaths.*?Get-ReleaseByTag -Repository \$Repository -Tag \$Tag -AllowMissing.*?Use mode promote with its recorded manifest.*?gh release create \$Tag --repo \$Repository --target \$CandidateSha --draft.*?\$attempt -le 3.*?gh release upload.*?AssetDigestMismatch.*?Assert-ReleaseManifest.*?gh release edit.*?--draft=false.*?Confirm-ReleasePublication'
         Kind = 'Text'
         Description = 'GitHub publisher preserves both-architecture assets, legacy alias, fork pinning, prerelease support, and fail-closed mutation paths'
     }
@@ -1905,3 +1364,5 @@ Invoke-ContractTable -Contracts @(
         Description = 'release provenance is job-scoped, canonical-repository guarded, pinned, and covers the eleven non-icon assets'
     }
 )
+
+. (Join-Path $PSScriptRoot 'ReleasePromotionContracts.ps1')

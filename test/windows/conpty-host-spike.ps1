@@ -3,6 +3,17 @@ param(
     [int] $TimeoutSeconds = 60
 )
 
+# Refuses to start (1B.6, QR-78): see the message. Remove this only once every
+# process the harness starts stays on a private desktop and serve can run.
+throw ('conpty-host-spike.ps1 refuses to run. Its Start-Process launches open a default console window, and one run ' +
+    'from a driver created on a private desktop put a window reporting a job process on the user''s Default desktop ' +
+    '(HARNESS-NEW-CONSOLE-DEFAULT-01, docs/agents/log/test-harnesses.md). On Zig 0.17.1 the spike cannot serve in any ' +
+    'case: known item "the conpty-host spike''s serve path needs global state on 0.17.1" (item (3) of ' +
+    'ZIG017-OPTIN-ARTIFACT-01, docs/agents/log/build-release-ci.md). The fix for whoever works on the spike next: launch ' +
+    'serve and every attach client with CREATE_NO_WINDOW, on an explicit private desktop (lpDesktop named in each ' +
+    'launch), or through an explicit conhost that has no default-terminal handoff; give serve the global state that ' +
+    'Pty.open and Command.start need; then remove this throw.')
+
 . (Join-Path $PSScriptRoot '..\..\scripts\windows-harness-history.ps1')
 $windowsHarnessHistoryGuard = Start-WindowsHarnessHistoryGuard -Harness 'conpty-host-spike.ps1'
 try {

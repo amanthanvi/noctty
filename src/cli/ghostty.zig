@@ -12,6 +12,7 @@ const list_colors = @import("list_colors.zig");
 const list_actions = @import("list_actions.zig");
 const list_profiles = @import("list_profiles.zig");
 const vt_probe = @import("vt_probe.zig");
+const ssh = @import("ssh.zig");
 const ssh_cache = @import("ssh_cache.zig");
 const edit_config = @import("edit_config.zig");
 const show_config = @import("show_config.zig");
@@ -31,6 +32,8 @@ const new_tab = @import("new_tab.zig");
 const new_split = @import("new_split.zig");
 const register_shell_menu = @import("register_shell_menu.zig");
 const unregister_shell_menu = @import("unregister_shell_menu.zig");
+const toggle_quick_terminal = @import("toggle_quick_terminal.zig");
+const global = @import("../global.zig");
 
 pub const Action = @import("ghostty_action.zig").Action;
 
@@ -45,13 +48,13 @@ pub fn run(self: Action, alloc: Allocator) !u8 {
 }
 
 fn printActionHelp(self: Action) !u8 {
-    inline for (@typeInfo(Action).@"enum".fields) |field| {
+    inline for (@typeInfo(Action).@"enum".field_names) |field_name| {
         // All action help text is emitted through this shared path.
-        if (self == @field(Action, field.name)) {
+        if (self == @field(Action, field_name)) {
             var buffer: [1024]u8 = undefined;
-            var stdout_writer = std.fs.File.stdout().writer(&buffer);
+            var stdout_writer = std.Io.File.stdout().writer(global.io(), &buffer);
             const stdout = &stdout_writer.interface;
-            const text = @field(help_strings.Action, field.name) ++ "\n";
+            const text = @field(help_strings.Action, field_name) ++ "\n";
             stdout.writeAll(text) catch return error.ActionHelpOutputUnavailable;
             stdout.flush() catch return error.ActionHelpOutputUnavailable;
             return 0;
@@ -72,6 +75,7 @@ fn runMain(self: Action, alloc: Allocator) !u8 {
         .@"list-actions" => try list_actions.run(alloc),
         .@"list-profiles" => try list_profiles.run(alloc),
         .@"vt-probe" => try vt_probe.run(alloc),
+        .ssh => try ssh.run(alloc),
         .@"ssh-cache" => try ssh_cache.run(alloc),
         .@"edit-config" => try edit_config.run(alloc),
         .@"show-config" => try show_config.run(alloc),
@@ -81,6 +85,7 @@ fn runMain(self: Action, alloc: Allocator) !u8 {
         .@"diagnostic-bundle" => try diagnostic_bundle.run(alloc),
         .@"show-face" => try show_face.run(alloc),
         .@"new-window" => try new_window.run(alloc),
+        .@"toggle-quick-terminal" => try toggle_quick_terminal.run(alloc),
         .@"list-windows" => try list_windows.run(alloc),
         .@"perform-action" => try perform_action.run(alloc),
         .@"register-default-terminal" => try register_default_terminal.run(alloc),
@@ -109,6 +114,7 @@ pub fn options(comptime self: Action) type {
             .@"list-actions" => list_actions.Options,
             .@"list-profiles" => list_profiles.Options,
             .@"vt-probe" => vt_probe.options,
+            .ssh => ssh.Options,
             .@"ssh-cache" => ssh_cache.Options,
             .@"edit-config" => edit_config.Options,
             .@"show-config" => show_config.Options,
@@ -118,6 +124,7 @@ pub fn options(comptime self: Action) type {
             .@"diagnostic-bundle" => diagnostic_bundle.Options,
             .@"show-face" => show_face.Options,
             .@"new-window" => new_window.Options,
+            .@"toggle-quick-terminal" => toggle_quick_terminal.Options,
             .@"list-windows" => list_windows.Options,
             .@"perform-action" => perform_action.Options,
             .@"register-default-terminal" => register_default_terminal.Options,
@@ -136,7 +143,7 @@ test "parse action none" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         alloc,
         "--a=42 --b --b-f=false",
     );
@@ -150,7 +157,7 @@ test "parse action version" {
     const alloc = testing.allocator;
 
     {
-        var iter = try std.process.ArgIteratorGeneral(.{}).init(
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(
             alloc,
             "--a=42 --b --b-f=false --version",
         );
@@ -160,7 +167,7 @@ test "parse action version" {
     }
 
     {
-        var iter = try std.process.ArgIteratorGeneral(.{}).init(
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(
             alloc,
             "--version --a=42 --b --b-f=false",
         );
@@ -170,7 +177,7 @@ test "parse action version" {
     }
 
     {
-        var iter = try std.process.ArgIteratorGeneral(.{}).init(
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(
             alloc,
             "--c=84 --d --version --a=42 --b --b-f=false",
         );
@@ -185,7 +192,7 @@ test "parse action plus" {
     const alloc = testing.allocator;
 
     {
-        var iter = try std.process.ArgIteratorGeneral(.{}).init(
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(
             alloc,
             "--a=42 --b --b-f=false +version",
         );
@@ -195,7 +202,7 @@ test "parse action plus" {
     }
 
     {
-        var iter = try std.process.ArgIteratorGeneral(.{}).init(
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(
             alloc,
             "+version --a=42 --b --b-f=false",
         );
@@ -205,7 +212,7 @@ test "parse action plus" {
     }
 
     {
-        var iter = try std.process.ArgIteratorGeneral(.{}).init(
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(
             alloc,
             "--c=84 --d +version --a=42 --b --b-f=false",
         );
@@ -223,7 +230,7 @@ test "parse send-text action ignores literal action-like payloads" {
         "+send-text --surface-id=42 -- --version",
         "+send-text --surface-id=42 -- +focus",
     }) |args_text| {
-        var iter = try std.process.ArgIteratorGeneral(.{}).init(alloc, args_text);
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(alloc, args_text);
         defer iter.deinit();
         try testing.expectEqual(Action.@"send-text", (try actionpkg.detectIter(Action, &iter)).?);
     }
@@ -234,7 +241,7 @@ test "parse action plus ignores -e" {
     const alloc = testing.allocator;
 
     {
-        var iter = try std.process.ArgIteratorGeneral(.{}).init(
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(
             alloc,
             "--a=42 -e +version",
         );
@@ -244,7 +251,7 @@ test "parse action plus ignores -e" {
     }
 
     {
-        var iter = try std.process.ArgIteratorGeneral(.{}).init(
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(
             alloc,
             "+list-fonts --a=42 -e +version",
         );
@@ -265,7 +272,7 @@ test "vt-probe action is registered" {
     try testing.expect(@hasDecl(help_strings.Action, "vt-probe"));
 
     if (probe) |expected| {
-        var iter = try std.process.ArgIteratorGeneral(.{}).init(
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(
             alloc,
             "+vt-probe",
         );

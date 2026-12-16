@@ -10,6 +10,12 @@ const Result = @import("result.zig").Result;
 /// C: GhosttyCell
 pub const CCell = u64;
 
+/// C: GhosttyCellsView
+pub const CellsView = extern struct {
+    ptr: ?[*]const CCell,
+    len: usize,
+};
+
 /// C: GhosttyCellContentTag
 pub const ContentTag = enum(c_int) {
     codepoint = 0,
@@ -105,7 +111,7 @@ pub fn get(
     out: ?*anyopaque,
 ) callconv(lib.calling_conv) Result {
     if (comptime std.debug.runtime_safety) {
-        _ = std.meta.intToEnum(CellData, @intFromEnum(data)) catch {
+        _ = std.enums.fromInt(CellData, @backingInt(data)) orelse {
             return .invalid_value;
         };
     }
@@ -120,6 +126,27 @@ pub fn get(
     };
 }
 
+pub fn get_multi(
+    cell_: CCell,
+    count: usize,
+    keys: ?[*]const CellData,
+    values: ?[*]?*anyopaque,
+    out_written: ?*usize,
+) callconv(lib.calling_conv) Result {
+    const k = keys orelse return .invalid_value;
+    const v = values orelse return .invalid_value;
+
+    for (0..count) |i| {
+        const result = get(cell_, k[i], v[i]);
+        if (result != .success) {
+            if (out_written) |w| w.* = i;
+            return result;
+        }
+    }
+    if (out_written) |w| w.* = count;
+    return .success;
+}
+
 fn getTyped(
     cell_: CCell,
     comptime data: CellData,
@@ -129,15 +156,15 @@ fn getTyped(
     switch (data) {
         .invalid => return .invalid_value,
         .codepoint => out.* = @intCast(cell.codepoint()),
-        .content_tag => out.* = @enumFromInt(@intFromEnum(cell.content_tag)),
-        .wide => out.* = @enumFromInt(@intFromEnum(cell.wide)),
+        .content_tag => out.* = @fromBackingInt(@backingInt(cell.content_tag)),
+        .wide => out.* = @fromBackingInt(@backingInt(cell.wide)),
         .has_text => out.* = cell.hasText(),
         .has_styling => out.* = cell.hasStyling(),
         .style_id => out.* = cell.style_id,
         .has_hyperlink => out.* = cell.hyperlink,
         .protected => out.* = cell.protected,
-        .semantic_content => out.* = @enumFromInt(@intFromEnum(cell.semantic_content)),
-        .color_palette => out.* = cell.content.color_palette,
+        .semantic_content => out.* = @fromBackingInt(@backingInt(cell.semantic_content)),
+        .color_palette => out.* = cell.content.color_palette.data,
         .color_rgb => {
             const rgb = cell.content.color_rgb;
             out.* = .{ .r = rgb.r, .g = rgb.g, .b = rgb.b };
@@ -175,4 +202,43 @@ test "get wide" {
     var w: Wide = .narrow;
     try testing.expectEqual(Result.success, get(cell, .wide, @ptrCast(&w)));
     try testing.expectEqual(Wide.wide, w);
+}
+
+test "get_multi success" {
+    const cell: CCell = @bitCast(Cell.init('B'));
+    var cp: u32 = 0;
+    var has_text: bool = false;
+    var written: usize = 0;
+
+    const keys = [_]CellData{ .codepoint, .has_text };
+    var values = [_]?*anyopaque{ @ptrCast(&cp), @ptrCast(&has_text) };
+    try testing.expectEqual(Result.success, get_multi(cell, keys.len, &keys, &values, &written));
+    try testing.expectEqual(keys.len, written);
+    try testing.expectEqual(@as(u32, 'B'), cp);
+    try testing.expect(has_text);
+}
+
+test "get_multi error sets out_written" {
+    const cell: CCell = @bitCast(Cell.init('C'));
+    var cp: u32 = 0;
+    var written: usize = 99;
+
+    const keys = [_]CellData{ .codepoint, .invalid };
+    var values = [_]?*anyopaque{ @ptrCast(&cp), @ptrCast(&cp) };
+    try testing.expectEqual(Result.invalid_value, get_multi(cell, keys.len, &keys, &values, &written));
+    try testing.expectEqual(1, written);
+    try testing.expectEqual(@as(u32, 'C'), cp);
+}
+
+test "get_multi null keys returns invalid_value" {
+    const cell: CCell = @bitCast(Cell.init('A'));
+    var cp: u32 = 0;
+    var values = [_]?*anyopaque{@ptrCast(&cp)};
+    try testing.expectEqual(Result.invalid_value, get_multi(cell, 1, null, &values, null));
+}
+
+test "get_multi null values returns invalid_value" {
+    const cell: CCell = @bitCast(Cell.init('A'));
+    const keys = [_]CellData{.codepoint};
+    try testing.expectEqual(Result.invalid_value, get_multi(cell, 1, &keys, null, null));
 }

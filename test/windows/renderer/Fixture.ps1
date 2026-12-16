@@ -24,6 +24,18 @@ foreach($line in $lines) { [Console]::Write($line+"`r`n") }
 # The split-dim cases compare a pane with itself across focus changes, and
 # the cursor's shape follows keyboard focus.
 if ($HideCursor) { [Console]::Write("$e[?25l") }
+if ($env:NOCTTY_RENDERER_TEST_ANIMATION -eq '1') {
+ # Leave the first six rows of the text fixture visible. Blue exists only
+ # if composition worked: the blue source frame is deleted before playback.
+ [Console]::Write("$e[7;1H" +
+  "$e`_Ga=t,i=1,f=24,s=1,v=1,q=2;/wAA$e\" +
+  "$e`_Ga=f,i=1,f=24,s=1,v=1,z=450,q=2;AP8A$e\" +
+  "$e`_Ga=f,i=1,f=24,s=1,v=1,q=2;AAD/$e\" +
+  "$e`_Ga=c,i=1,r=3,c=2,q=2$e\" +
+  "$e`_Ga=d,d=f,i=1,r=3,q=2$e\" +
+  "$e`_Ga=p,i=1,c=92,r=20,C=1,q=2$e\" +
+  "$e`_Ga=a,i=1,r=1,z=450,s=3,v=1,q=2$e\")
+}
 if ($env:NOCTTY_RENDERER_TEST_KITTY -eq '1') { [Console]::Write("$e`_Ga=T,f=24,s=1,v=1,c=1,r=1,i=1; /wAA$e\".Replace('; ', ';')) }; if ($env:NOCTTY_RENDERER_READY_PATH) { [IO.File]::WriteAllText($env:NOCTTY_RENDERER_READY_PATH,'fixture-written') }; if ($Stream) {
  Start-Sleep -Seconds 2
  $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -46,6 +58,15 @@ if ($env:NOCTTY_RENDERER_TEST_KITTY -eq '1') { [Console]::Write("$e`_Ga=T,f=24,s
   }
   Start-Sleep -Milliseconds $IntervalMs
  }
+}
+if ($env:NOCTTY_RENDERER_TEST_ANIMATION -eq '1') {
+ # No output or blinking cursor to wake the renderer during playback.
+ $clock = [Diagnostics.Stopwatch]::StartNew()
+ while (!(Test-Path -LiteralPath ($env:NOCTTY_RENDERER_READY_PATH + '.stop')) -and $clock.Elapsed.TotalSeconds -lt 60) {
+  Start-Sleep -Milliseconds 50
+ }
+ # Stop on the root, then edit it to green to acknowledge the stop.
+ [Console]::Write("$e`_Ga=a,i=1,s=1,c=1,q=2$e\$e`_Ga=f,i=1,r=1,f=24,s=1,v=1,q=2;AP8A$e\")
 }
 # Once the harness creates <ready>.blink, make the block cursor blink (DECSCUSR
 # 1; the harness config sets cursor-style-blink, which makes DEC mode 12 a

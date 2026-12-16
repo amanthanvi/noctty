@@ -19,10 +19,11 @@ runs always run everything. Any failure to read the diff does the same.
 What the compiled jobs read (verified against the sources; the guards in
 test/windows/ci-scripts.ps1 re-check it on every change):
 - Zig tests, bench, exe builds and lib-vt: src/, pkg/, include/, vendor/,
-  build.zig(.zon), dist/windows/*, and the three scripts Zig names itself:
+  build.zig(.zon), dist/windows/*, and the four scripts Zig names itself:
   scripts/stage-conpty-redist.ps1 (build step, with the scripts it dot-sources),
-  scripts/package-windows.ps1 and scripts/portable-manifest-verification.ps1
-  (read by a unit test that compares their managed-file lists).
+  scripts/package-windows.ps1, scripts/build-package-windows.ps1 and
+  scripts/portable-manifest-verification.ps1 (read by unit tests that compare
+  their managed-file and runtime-file lists).
 - Portable package smoke and the ARM64 build job: the packaging scripts, the
   CLI harnesses package-portable-cli.ps1 runs, README.md, LICENSE and the
   icon source in images/.
@@ -71,20 +72,21 @@ $script:CiPathRules = @(
     @{ Needs = 'none'; Pattern = '^scripts/(release-[a-z-]+\.ps1|interactive-win11\.(ps1|cmd)|interactive-win11-window-lib\.ps1)$' }
     # Packaging only: dot-sourced by build-package-windows.ps1, package-windows.ps1
     # and the CLI harnesses package-portable-cli.ps1 runs (interactive-win11-lib),
-    # none of which a Zig source names. (package-windows.ps1 itself is read by a
-    # unit test, so it stays on the default rule.)
-    @{ Needs = 'package'; Pattern = '^scripts/(build-package-windows|symbols-verification|signing-trust|interactive-win11-lib|dev-windows)\.(ps1|cmd)$' }
+    # none of which a Zig source names. (package-windows.ps1 and
+    # build-package-windows.ps1 are read by a unit test that compares their
+    # $runtimeFiles lists, so they stay on the default rule.)
+    @{ Needs = 'package'; Pattern = '^scripts/(symbols-verification|signing-trust|interactive-win11-lib|dev-windows)\.(ps1|cmd)$' }
 
     # Test harnesses the checks job runs, or that only a person or the manual
     # interactive job runs.
     @{ Needs = 'none'; Pattern = '^test/README\.md$' }
-    @{ Needs = 'none'; Pattern = '^test/windows/(README\.md|\.gitignore|PSScriptAnalyzerSettings\.psd1|accessibility-evidence\.schema\.json|bench-thresholds\.json|bench-windows\.ps1|Test-InteractiveWin11HintsContracts\.ps1|assert-interactive-runner\.ps1|bash-shell-integration\.ps1|powershell-shell-integration\.ps1|cmd-clink\.(lua|ps1)|conpty-host-spike\.ps1|console-[a-z-]+\.c|issue149-color-payload\.ps1|link-opener-pathext-probe\.ps1|package-chocolatey\.ps1|package-scoop\.ps1|vt-probe-win32-conformance\.ps1|ci-scripts\.ps1|fixtures/.*)$' }
+    @{ Needs = 'none'; Pattern = '^test/windows/(README\.md|\.gitignore|PSScriptAnalyzerSettings\.psd1|accessibility-evidence\.schema\.json|bench-thresholds\.json|bench-windows\.ps1|Test-InteractiveWin11HintsContracts\.ps1|assert-interactive-runner\.ps1|bash-shell-integration\.ps1|powershell-shell-integration\.ps1|cmd-clink\.(lua|ps1)|conpty-host-spike\.ps1|console-[a-z-]+\.c|test_dll_init\.c|issue149-color-payload\.ps1|link-opener-pathext-probe\.ps1|package-chocolatey\.ps1|package-scoop\.ps1|vt-probe-win32-conformance\.ps1|ci-scripts\.ps1|fixtures/.*)$' }
     @{ Needs = 'none'; Pattern = '^test/windows/(interactive-win11[a-z0-9-]*|hidden-win11-[a-z0-9-]+)\.ps1$' }
     @{ Needs = 'none'; Pattern = '^test/windows/flagship/(?!Invoke-PortableSmoke\.ps1$|scenarios/portable-x64\.json$|result\.schema\.json$)' }
     # What package-portable-cli.ps1 and Invoke-PortableSmoke.ps1 run.
     # The executable build also runs the emitted-image import contract.
     @{ Needs = 'zig'; Pattern = '^test/windows/cli-import-contract\.ps1$' }
-    @{ Needs = 'package'; Pattern = '^test/windows/(package-portable-cli\.ps1|cli-[a-z-]+\.ps1|test_dll_init\.c|flagship/Invoke-PortableSmoke\.ps1|flagship/scenarios/portable-x64\.json|flagship/result\.schema\.json)$' }
+    @{ Needs = 'package'; Pattern = '^test/windows/(package-portable-cli\.ps1|cli-[a-z-]+\.ps1|flagship/Invoke-PortableSmoke\.ps1|flagship/scenarios/portable-x64\.json|flagship/result\.schema\.json)$' }
     @{ Needs = 'renderer'; Pattern = '^test/windows/renderer/' }
 )
 

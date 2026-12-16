@@ -32,7 +32,7 @@ AppUpdatesURL=https://github.com/amanthanvi/noctty/releases
 DefaultDirName={autopf}\noctty
 DefaultGroupName=noctty
 DisableProgramGroupPage=yes
-LicenseFile={#StageDir}\LICENSE
+LicenseFile={#OutputDir}\setup-license.txt
 OutputDir={#OutputDir}
 OutputBaseFilename=noctty-{#MyAppVersion}-windows-{#PackageArch}-setup
 Compression=lzma
@@ -75,13 +75,29 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
 ; The recursive stage rule includes the bundled ConPTY pair and its license.
-Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; ghostty-vt.dll is a retired name (retired_entries in
+; src/update/portable_apply.zig): from v1.4.100 the portable ZIP carries
+; nothing under it, and Setup excludes it should a stage ever hold one.
+Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "\ghostty-vt.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
 ; Always clear a previously bundled ConPTY before staging this package.
 Type: files; Name: "{app}\conpty.dll"
 Type: files; Name: "{app}\OpenConsole.exe"
 Type: files; Name: "{app}\LICENSE-conpty.txt"
+; libghostty-vt files an older Setup installed. noctty never loaded them.
+Type: files; Name: "{app}\ghostty-vt.dll"
+Type: files; Name: "{app}\share\pkgconfig\libghostty-vt.pc"
+Type: dirifempty; Name: "{app}\share\pkgconfig"
+; Remove Monokai Pro themes installed by earlier packages.
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Classic"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Light"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Light Sun"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Machine"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Octagon"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Ristretto"
+Type: files; Name: "{app}\share\ghostty\themes\Monokai Pro Spectrum"
 ; Remove pre-rename WingHostty binaries and shortcuts left behind when an
 ; existing install upgrades in-place (same AppId, new file names).
 Type: files; Name: "{app}\winghostty.exe"

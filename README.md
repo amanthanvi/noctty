@@ -49,7 +49,8 @@ written for this fork.
 - **Know which tab needs you:** tools and coding agents that report their
   status ([OSC 7501](docs/windows.md#program-status-osc-7501)) mark their tab
   as working, blocked on you, done, or failed, and a notification tells you
-  when a background tab needs you.
+  when a background tab needs you. Claude Code and Codex do this
+  [without setup](docs/agent-status.md).
 - **Ghostty config and themes:** most Ghostty options and themes work as they
   are.
 - **Private by default:** no telemetry, and crash dumps never leave your PC.
@@ -81,8 +82,8 @@ supports OpenGL 4.3 or later.
   or use the Direct3D 11 renderer (beta). The ARM64 build includes it.
 
 The latest release is
-[noctty 1.3.136](https://github.com/amanthanvi/noctty/releases/tag/v1.3.136),
-published 2026-11-07.
+[noctty 1.4.102](https://github.com/amanthanvi/noctty/releases/tag/v1.4.102),
+published 2026-12-14.
 
 ### With WinGet
 
@@ -108,33 +109,38 @@ other channels after a release.
 
 ### Direct download
 
+If a link below is unavailable during a release, the
+[latest published release](https://github.com/amanthanvi/noctty/releases/latest)
+has installers and portable ZIPs for both x64 and ARM64.
+
 The installer adds a Start menu entry, an "Open noctty here" item to
 Explorer's right-click menu, and an uninstaller. The portable ZIP runs from
 any folder without installing.
 
 | Your PC                        | Installer                                                                                                                                          | Portable                                                                                                                                                 |
 | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **x64** (Intel and AMD)        | [`noctty-1.3.136-windows-x64-setup.exe`](https://github.com/amanthanvi/noctty/releases/download/v1.3.136/noctty-1.3.136-windows-x64-setup.exe)     | [`noctty-1.3.136-windows-x64-portable.zip`](https://github.com/amanthanvi/noctty/releases/download/v1.3.136/noctty-1.3.136-windows-x64-portable.zip)     |
-| **ARM64** (Windows on Arm PCs) | [`noctty-1.3.136-windows-arm64-setup.exe`](https://github.com/amanthanvi/noctty/releases/download/v1.3.136/noctty-1.3.136-windows-arm64-setup.exe) | [`noctty-1.3.136-windows-arm64-portable.zip`](https://github.com/amanthanvi/noctty/releases/download/v1.3.136/noctty-1.3.136-windows-arm64-portable.zip) |
+| **x64** (Intel and AMD)        | [`noctty-1.4.102-windows-x64-setup.exe`](https://github.com/amanthanvi/noctty/releases/download/v1.4.102/noctty-1.4.102-windows-x64-setup.exe)     | [`noctty-1.4.102-windows-x64-portable.zip`](https://github.com/amanthanvi/noctty/releases/download/v1.4.102/noctty-1.4.102-windows-x64-portable.zip)     |
+| **ARM64** (Windows on Arm PCs) | [`noctty-1.4.102-windows-arm64-setup.exe`](https://github.com/amanthanvi/noctty/releases/download/v1.4.102/noctty-1.4.102-windows-arm64-setup.exe) | [`noctty-1.4.102-windows-arm64-portable.zip`](https://github.com/amanthanvi/noctty/releases/download/v1.4.102/noctty-1.4.102-windows-arm64-portable.zip) |
 
 > [!NOTE]
-> Releases are signed with a self-signed certificate, so Windows SmartScreen
-> shows "Windows protected your PC" when you first run one. Check the download
-> first, then click **More info**, then **Run anyway**. Hash the file and
-> compare the result with its line in `SHA256SUMS-windows-x64.txt` or
-> `SHA256SUMS-windows-arm64.txt` from the same release:
+> The release workflow uses Azure Artifact Signing. Check
+> [which versions use the old self-signed certificate](docs/verify-release.md#self-signed-releases).
+> SmartScreen can warn even when Windows verifies the publisher. Before
+> running a download, compare its SHA-256 hash with the entry in
+> `SHA256SUMS-windows-x64.txt` or
+> `SHA256SUMS-windows-arm64.txt` from the same release.
 >
 > ```powershell
-> Get-FileHash .\noctty-1.3.136-windows-x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\noctty-1.4.102-windows-x64-setup.exe -Algorithm SHA256
 > ```
 >
-> A matching checksum shows the file arrived intact, not who published it.
-> [docs/verify-release.md](docs/verify-release.md) covers the stronger
-> provenance and signature checks.
+> A matching checksum shows the file arrived intact. To confirm who
+> published it, [check the provenance and signature](docs/verify-release.md).
+> If a check fails, don't run the file.
 
 Each release also includes signed manifests of the portable ZIP contents
-(`noctty-1.3.136-windows-x64-portable.manifest.ps1` and
-`noctty-1.3.136-windows-arm64-portable.manifest.ps1`) and `SHA256SUMS.txt`, an
+(`noctty-1.4.102-windows-x64-portable.manifest.ps1` and
+`noctty-1.4.102-windows-arm64-portable.manifest.ps1`) and `SHA256SUMS.txt`, an
 alias of the x64 checksum file kept for older auto-update clients. Newer
 releases also publish a symbols zip per architecture,
 `noctty-<version>-windows-<arch>-symbols.zip`, for reading crash dumps;
@@ -191,11 +197,11 @@ Noctty from scripts and the command line, see
 
 - **No telemetry.** On its own, Noctty goes online only to check for updates,
   from GitHub Releases unless you set another update feed.
-- **Updates** are checked when Noctty starts and about every six hours while a
-  window stays open, but no request is made if a check succeeded in the last
-  24 hours. Nothing is installed until you start the update yourself. Set
-  `auto-update = off` to stop checking, or `auto-update = download` to have
-  Noctty download and verify the update ahead of time.
+- In **Settings → Updates**, turn off automatic checks, choose automatic
+  downloads or point Noctty at an [internal mirror](docs/windows.md#using-an-internal-mirror).
+  By default, Noctty checks for stable releases and asks before downloading.
+  On setup-managed and portable copies, choose **Download**, then **Install**
+  when you are ready to close your sessions. Noctty verifies the update first.
 - **Crash dumps** stay on your PC in `%LOCALAPPDATA%\noctty\crash` and are
   never uploaded.
 
@@ -220,7 +226,7 @@ See [docs/windows.md](docs/windows.md#crash-reports-and-diagnostics) for more.
 
 You need:
 
-- Zig 0.15.2 or a later 0.15.x release
+- Zig 0.17.1 or a later 0.17.x release
 - Visual Studio 2022 with the MSVC toolchain on `PATH`
 - Git for Windows
 

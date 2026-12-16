@@ -38,8 +38,27 @@ JSON.parse(fs.readFileSync(path, 'utf8'));
     }
 }
 
+# The root agent instruction file is loaded into every agent session and every
+# subagent, so its size is paid on every request, and Codex stops reading project
+# instruction files at 32 KB. It stays under this budget (AGENTS.md states the
+# same number): move reference material to docs/agents/ and lessons to
+# docs/agents/log/ instead of growing it. Counted as UTF-8 bytes with LF endings,
+# so a CRLF checkout measures the same.
+$agentInstructionBudget = 16384
+$agentInstructionFile = Join-Path $repoRoot 'AGENTS.md'
+if (-not (Test-Path -LiteralPath $agentInstructionFile)) {
+    $failures.Add('AGENTS.md: the root agent instruction file is missing')
+}
+else {
+    $agentInstructionText = [System.IO.File]::ReadAllText($agentInstructionFile).Replace("`r`n", "`n")
+    $agentInstructionBytes = [System.Text.Encoding]::UTF8.GetByteCount($agentInstructionText)
+    if ($agentInstructionBytes -gt $agentInstructionBudget) {
+        $failures.Add("AGENTS.md: $agentInstructionBytes bytes exceeds the $agentInstructionBudget-byte budget; move reference material to docs/agents/ and lessons to docs/agents/log/")
+    }
+}
+
 if ($failures.Count -gt 0) {
     $failures | Sort-Object -Unique | ForEach-Object { Write-Error $_ }
     exit 1
 }
-Write-Host 'PowerShell syntax and JSON validity checks passed.' -ForegroundColor Green
+Write-Host 'PowerShell syntax, JSON validity and agent instruction size checks passed.' -ForegroundColor Green

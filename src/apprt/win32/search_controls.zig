@@ -12,6 +12,7 @@ const gdi = @import("gdi.zig");
 const c = @import("consts.zig");
 const sys = @import("sys.zig");
 const win32_input = @import("input.zig");
+const thread_role = @import("../../sync/thread_role.zig");
 const font_embedded = @import("../../font/embedded.zig");
 const win32_icons = @import("../win32_icons.zig");
 const win32_theme = @import("../win32_theme.zig");
@@ -142,13 +143,13 @@ fn registerSearchIconFont() void {
     }
 }
 
-pub var search_icon_font_registration = std.once(registerSearchIconFont);
+pub var search_icon_font_registration = @import("../../os/once.zig").once(registerSearchIconFont);
 
 fn logSearchIconFontRejected() void {
     log.warn("search bar icon font lacks a Codicon glyph; drawing geometric search icons", .{});
 }
 
-var search_icon_font_rejection_log = std.once(logSearchIconFontRejected);
+var search_icon_font_rejection_log = @import("../../os/once.zig").once(logSearchIconFontRejected);
 
 /// The search bar's Codicons font at `dpi`, or null when it is unavailable,
 /// in which case `win32_icons` draws the buttons.
@@ -198,16 +199,16 @@ const search_bar_button_roles = std.enums.values(Role);
 
 /// The docked search bar's keyboard stops in Tab order: the query, then each
 /// button in the order the bar lays them out.
-pub const search_focus_stop_count = 1 + std.meta.fields(Role).len;
+pub const search_focus_stop_count = 1 + @typeInfo(Role).@"enum".field_names.len;
 
 pub fn searchFocusStopOfRole(role: Role) usize {
-    return 1 + @intFromEnum(role);
+    return 1 + @backingInt(role);
 }
 
 /// The button at a search stop; null for the query (stop 0) or past the end.
 fn searchFocusStopRole(stop: usize) ?Role {
     if (stop == 0 or stop >= search_focus_stop_count) return null;
-    return @enumFromInt(stop - 1);
+    return @fromBackingInt(@intCast(stop - 1));
 }
 
 const SearchBarResultsVisual = struct {
@@ -373,6 +374,7 @@ pub fn searchFocusStopAvailable(surface: *const Surface, stop: usize) bool {
 }
 
 fn searchLabelProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     if (getSurface(hwnd)) |surface| {
         if (msg == c.WM_GETOBJECT) {
             if (surface.searchLabelUiaProvider(hwnd)) |provider| {
@@ -385,6 +387,7 @@ fn searchLabelProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callco
 }
 
 fn searchEditProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     const host = getHost(hwnd);
     if (msg == c.WM_GETOBJECT) {
         if (host) |v| {
@@ -819,12 +822,12 @@ pub const SurfaceControls = struct {
     }
 
     fn searchControlUiaName(_: *anyopaque, tag: usize, _: []u8) []const u8 {
-        return searchBarButtonName(@enumFromInt(tag));
+        return searchBarButtonName(@fromBackingInt(@intCast(tag)));
     }
 
     fn searchToggleUiaState(ctx: *anyopaque, tag: usize) bool {
         const self: *Surface = @ptrCast(@alignCast(ctx));
-        return self.searchBarButtonActive(@enumFromInt(tag));
+        return self.searchBarButtonActive(@fromBackingInt(@intCast(tag)));
     }
 
     fn searchResultsUiaName(ctx: *anyopaque, _: usize, buf: []u8) []const u8 {
@@ -910,7 +913,7 @@ pub const SurfaceControls = struct {
 
     pub fn searchBarButtonPrevProc(self: *const Surface, hwnd: HWND) ?*const anyopaque {
         const role = self.searchBarButtonRole(hwnd) orelse return null;
-        return self.search_bar_button_prev_procs[@intFromEnum(role)];
+        return self.search_bar_button_prev_procs[@backingInt(role)];
     }
 
     pub fn applySearchBarFont(self: *Surface, font: ?*anyopaque) void {
@@ -1027,15 +1030,15 @@ pub const SurfaceControls = struct {
         host.subclassButton(
             hwnd,
             &hostButtonProc,
-            &self.search_bar_button_prev_procs[@intFromEnum(role)],
+            &self.search_bar_button_prev_procs[@backingInt(role)],
         );
-        self.search_bar_button_uia_providers[@intFromEnum(role)] = self.createChromeUiaProvider(hwnd, .{
+        self.search_bar_button_uia_providers[@backingInt(role)] = self.createChromeUiaProvider(hwnd, .{
             .ctx = @ptrCast(self),
             .role = switch (role) {
                 .regex, .case_sensitive, .whole_word => .toggle,
                 else => .button,
             },
-            .tag = @intFromEnum(role),
+            .tag = @backingInt(role),
             .name = &searchControlUiaName,
             .toggled = if (role == .regex or role == .case_sensitive or role == .whole_word)
                 &searchToggleUiaState
@@ -1221,8 +1224,8 @@ pub const SurfaceControls = struct {
         self.search_bar_edit_hwnd = null;
         self.search_bar_bg_hwnd = null;
         self.search_bar_edit_prev_proc = null;
-        self.search_bar_button_prev_procs = [_]?*const anyopaque{null} ** 6;
-        self.search_bar_button_uia_providers = [_]?*win32_uia.ChromeControlProvider{null} ** 6;
+        self.search_bar_button_prev_procs = @as([6]?*const anyopaque, @splat(null));
+        self.search_bar_button_uia_providers = @as([6]?*win32_uia.ChromeControlProvider, @splat(null));
         self.search_bar_label_prev_procs = .{ null, null };
         self.search_bar_bg_placement = .{};
         self.search_bar_edit_placement = .{};
@@ -1397,7 +1400,7 @@ pub const SurfaceControls = struct {
     }
 
     pub fn readSearchBarEditText(self: *Surface) ![:0]u8 {
-        const edit_hwnd = self.search_bar_edit_hwnd orelse return try self.app.core_app.alloc.dupeZ(u8, "");
+        const edit_hwnd = self.search_bar_edit_hwnd orelse return try self.app.core_app.alloc.dupeSentinel(u8, "", 0);
         return try readWindowTextUtf8Alloc(self.app.core_app.alloc, edit_hwnd);
     }
 
@@ -1442,12 +1445,22 @@ pub const SurfaceControls = struct {
     }
 };
 
+/// While a test points this at a list, each pane whose Outcome reaches the
+/// core step goes on it, with the command, in place of the core call: a
+/// fixture pane has no core. A `.search` text is the pane's query storage,
+/// which only its next `.open` or `.edit` replaces.
+var test_core_steps: ?*std.ArrayListUnmanaged(TestCoreStep) = null;
+const TestCoreStep = struct {
+    surface: *const Surface,
+    command: @typeInfo(@FieldType(docked_search.Outcome, "core")).optional.child,
+};
+
 /// Carries out an Outcome. Nothing after the core step may use a View taken
 /// before it: the core's synchronous reports can free what it borrows.
 fn applyDockedSearch(surface: *Surface, out: docked_search.Outcome) anyerror!void {
     if (out.toggled) |role| {
         const now = surface.searchBarButtonActive(role);
-        if (surface.search_bar_button_uia_providers[@intFromEnum(role)]) |provider| {
+        if (surface.search_bar_button_uia_providers[@backingInt(role)]) |provider| {
             provider.raiseToggleChanged(!now, now);
         }
         surface.invalidateSearchButtons();
@@ -1482,13 +1495,19 @@ fn applyDockedSearch(surface: *Surface, out: docked_search.Outcome) anyerror!voi
     if (out.timer_changed) {
         if (surface.host) |host| host.refreshSearchTimerState();
     }
-    if (out.core) |command| switch (command) {
-        .search => |search| _ = try surface.core_surface.setSearchQuery(search.text, search.options),
-        .stop => _ = try surface.core_surface.setSearchQuery("", .{}),
-        .invalidate => _ = try surface.core_surface.invalidateSearchResults(),
-        .navigate => |dir| _ = try surface.core_surface.performBindingAction(.{ .navigate_search = dir }),
-        .end => _ = try surface.core_surface.endSearch(),
-    };
+    if (out.core) |command| core: {
+        if (builtin.is_test) if (test_core_steps) |steps| {
+            try steps.append(std.testing.allocator, .{ .surface = surface, .command = command });
+            break :core;
+        };
+        switch (command) {
+            .search => |search| _ = try surface.core_surface.setSearchQuery(search.text, search.options),
+            .stop => _ = try surface.core_surface.setSearchQuery("", .{}),
+            .invalidate => _ = try surface.core_surface.invalidateSearchResults(),
+            .navigate => |dir| _ = try surface.core_surface.performBindingAction(.{ .navigate_search = dir }),
+            .end => _ = try surface.core_surface.endSearch(),
+        }
+    }
     if (out.focus_terminal) {
         if (surface.hwnd) |hwnd| _ = sys.SetFocus(hwnd);
     }
@@ -1634,4 +1653,152 @@ test "win32 docked search stops run query, prev, next, regex, case, word, close"
         try std.testing.expectEqual(stop, searchFocusStopOfRole(role));
     }
     try std.testing.expectEqual(@as(?Role, null), searchFocusStopRole(search_focus_stop_count));
+}
+
+test "win32 a docked search debounce pending in a tab restored from undo history starts the host's search timer again" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.test_support.runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.test_support.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+
+            // A window of two tabs; the first, in the background, has an
+            // edit waiting out its debounce, not yet due.
+            try app.createWindow(win32.default_title);
+            const background = fixture.newest();
+            const host = background.host.?;
+            try std.testing.expect(try app.performAction(.{ .surface = background.core() }, .new_tab, {}));
+            const now: i64 = @intCast(sys.GetTickCount64());
+            _ = try background.docked_search.apply(.{ .open = "" }, now);
+            _ = try background.docked_search.apply(.{ .edit = "needle" }, now + 60_000);
+            host.refreshSearchTimerState();
+            try std.testing.expect(host.search_timer_active);
+
+            // Closed into undo history: the next tick finds nothing pending
+            // in the window's tabs and stops the timer.
+            var entry = host.detachTabForUndo(0).?;
+            host.tickSearchBars();
+            try std.testing.expect(!host.search_timer_active);
+
+            // Restored, its debounce is pending again, and the timer runs.
+            // Before, it stayed off until the user acted in that tab.
+            try std.testing.expect(try host.restoreClosedTabEntryNative(&entry.payload.close_tab));
+            try std.testing.expect(background.docked_search.view().wants_tick);
+            try std.testing.expect(host.search_timer_active);
+
+            _ = try background.docked_search.apply(.{ .edit = "" }, now);
+            host.refreshSearchTimerState();
+            try std.testing.expect(!host.search_timer_active);
+        }
+    }.body);
+}
+
+test "win32 a docked search debounce pending in a pane a split's redo brings back starts the host's search timer again" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.test_support.runOnHiddenDesktop(struct {
+        fn body() !void {
+            var w: win32.ToastTestWindow = .{};
+            try w.init(false);
+            defer w.deinit();
+            const inserted = try win32.toastTestSplit(&w);
+            defer {
+                var cleanup = inserted;
+                cleanup.deinit();
+            }
+
+            // The split's undo takes `q` out of its tab, and its search
+            // then waits out a debounce: no tab of the window has it.
+            var split_create: Host.SplitCreateUndo = .{
+                .source_surface = &w.p,
+                .created_surface = &w.q,
+                .direction = .right,
+            };
+            try std.testing.expect(try w.host.undoSplitCreateEntry(&split_create));
+            const now: i64 = @intCast(sys.GetTickCount64());
+            _ = try w.q.docked_search.apply(.{ .open = "" }, now);
+            _ = try w.q.docked_search.apply(.{ .edit = "needle" }, now + 60_000);
+
+            // The search timer needs the window's handle; this fixture's
+            // window has none, so a plain one stands in.
+            const hwnd = sys.CreateWindowExW(0, std.unicode.utf8ToUtf16LeStringLiteral("STATIC"), std.unicode.utf8ToUtf16LeStringLiteral(""), 0, 0, 0, 1, 1, null, null, null, null) orelse return error.Unexpected;
+            defer _ = sys.DestroyWindow(hwnd);
+            w.host.hwnd = hwnd;
+            defer w.host.hwnd = null;
+            w.host.tickSearchBars();
+            try std.testing.expect(!w.host.search_timer_active);
+
+            // The redo brings `q` back with its debounce pending, and the
+            // timer runs. Before, it stayed off until the user acted there.
+            try std.testing.expect(try w.host.redoSplitCreateEntry(&split_create));
+            try std.testing.expect(w.q.docked_search.view().wants_tick);
+            try std.testing.expect(w.host.search_timer_active);
+
+            _ = try w.q.docked_search.apply(.{ .edit = "" }, now);
+            w.host.refreshSearchTimerState();
+            try std.testing.expect(!w.host.search_timer_active);
+        }
+    }.body);
+}
+
+test "win32 a docked search debounce pending in a background tab keeps the host's search timer running, and fires there when due" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.test_support.runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.test_support.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+
+            // A window of two tabs; the first, in the background, has an
+            // edit waiting out its debounce, not yet due.
+            try app.createWindow(win32.default_title);
+            const background = fixture.newest();
+            const host = background.host.?;
+            try std.testing.expect(try app.performAction(.{ .surface = background.core() }, .new_tab, {}));
+            try std.testing.expect(host.activeSurface() != background);
+            const now: i64 = @intCast(sys.GetTickCount64());
+            _ = try background.docked_search.apply(.{ .open = "" }, now);
+            _ = try background.docked_search.apply(.{ .edit = "needle" }, now + 60_000);
+            try std.testing.expect(background.docked_search.view().wants_tick);
+
+            // The timer runs for it, and a tick before it is due keeps it
+            // running. Counted in the active tab alone, the timer stopped,
+            // and the search waited for the user's next act in that tab.
+            host.refreshSearchTimerState();
+            try std.testing.expect(host.search_timer_active);
+            host.tickSearchBars();
+            try std.testing.expect(host.search_timer_active);
+            try std.testing.expect(background.docked_search.view().wants_tick);
+
+            // With nothing pending, the timer stops.
+            _ = try background.docked_search.apply(.{ .edit = "" }, now);
+            try std.testing.expect(!background.docked_search.view().wants_tick);
+            host.refreshSearchTimerState();
+            try std.testing.expect(!host.search_timer_active);
+
+            // Once due, a tick runs the background pane's search (its core
+            // step, recorded here), and the timer stops. Ticked in the
+            // active tab alone, it ran nothing and the timer kept running.
+            var core_steps: std.ArrayListUnmanaged(TestCoreStep) = .empty;
+            defer core_steps.deinit(std.testing.allocator);
+            test_core_steps = &core_steps;
+            defer test_core_steps = null;
+            _ = try background.docked_search.apply(.{ .edit = "needle" }, now - 1_000);
+            host.refreshSearchTimerState();
+            try std.testing.expect(host.search_timer_active);
+            host.tickSearchBars();
+            try std.testing.expectEqual(@as(usize, 1), core_steps.items.len);
+            try std.testing.expect(core_steps.items[0].surface == background);
+            const search = switch (core_steps.items[0].command) {
+                .search => |value| value,
+                else => return error.TestExpectedSearch,
+            };
+            try std.testing.expectEqualStrings("needle", search.text);
+            try std.testing.expect(search.options.isDefault());
+            try std.testing.expect(!background.docked_search.view().wants_tick);
+            try std.testing.expect(!host.search_timer_active);
+        }
+    }.body);
 }

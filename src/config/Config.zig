@@ -20,6 +20,7 @@ const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const allocpkg = @import("../lib/allocator.zig");
+const global = @import("../global.zig");
 const deepEqual = @import("../datastruct/comparison.zig").deepEqual;
 const FontCodepointMap = @import("../font/CodepointMap.zig");
 const FontMetrics = @import("../font/Metrics.zig");
@@ -50,6 +51,7 @@ const ClipboardCodepointMap = @import("ClipboardCodepointMap.zig");
 const KeyRemapSet = @import("../input/key_mods.zig").RemapSet;
 pub const WindowPaddingBalance = @import("../renderer/size.zig").PaddingBalance;
 const string = @import("string.zig");
+const Limit = @import("limit.zig").Limit;
 
 const cli = struct {
     const args = cli_args;
@@ -67,8 +69,8 @@ const cli = struct {
 const terminal = struct {
     const CursorStyle = @import("../terminal/cursor.zig").Style;
     const color = @import("../terminal/color.zig");
+    const selection_codepoints = @import("../terminal/selection_codepoints.zig");
     const style = @import("../terminal/style.zig");
-    const x11_color = @import("../terminal/x11_color.zig");
 };
 
 const log = std.log.scoped(.config);
@@ -79,55 +81,50 @@ pub const window_save_state_scrollback_max_lines: u32 = @intCast(win32_session_s
 /// when paired with diff to determine what fields have changed in a config,
 /// amongst other things.
 pub const Key = key: {
-    const field_infos = std.meta.fields(Config);
-    var enumFields: [field_infos.len]std.builtin.Type.EnumField = undefined;
+    const field_infos = @typeInfo(Config).@"struct".field_names;
+    var names: [field_infos.len][]const u8 = undefined;
+    var raw_values: [field_infos.len]comptime_int = undefined;
     var i: usize = 0;
-    for (field_infos) |field| {
+    for (field_infos, &names, &raw_values) |field, *name, *raw| {
         // Ignore fields starting with "_" since they're internal and
         // not copied ever.
-        if (field.name[0] == '_') continue;
+        if (field[0] == '_') continue;
 
-        enumFields[i] = .{
-            .name = field.name,
-            .value = i,
-        };
+        name.* = field;
+        raw.* = i;
         i += 1;
     }
 
-    var decls = [_]std.builtin.Type.Declaration{};
-    break :key @Type(.{
-        .@"enum" = .{
-            .tag_type = std.math.IntFittingRange(0, field_infos.len - 1),
-            .fields = enumFields[0..i],
-            .decls = &decls,
-            .is_exhaustive = true,
-        },
-    });
+    const TagInt = std.math.IntFittingRange(0, field_infos.len - 1);
+    var values: [i]TagInt = undefined;
+    for (raw_values[0..i], &values) |raw, *val| {
+        val.* = raw;
+    }
+
+    break :key @Enum(TagInt, .exhaustive, names[0..i], &values);
 };
 
 /// Returns the value type for a key.
 pub fn Value(comptime key: Key) type {
-    const field = comptime field: {
+    const field_type = comptime field_type: {
         @setEvalBranchQuota(100_000);
 
-        const fields = std.meta.fields(Config);
-        for (fields) |field| {
-            if (!@hasField(Key, field.name)) continue;
-            if (@field(Key, field.name) == key) {
-                break :field field;
+        const fields = @typeInfo(Config).@"struct".field_names;
+        for (fields) |field_name| {
+            if (!@hasField(Key, field_name)) continue;
+            if (@field(Key, field_name) == key) {
+                break :field_type @FieldType(Config, field_name);
             }
         }
 
         unreachable;
     };
 
-    return field.type;
+    return field_type;
 }
 
 /// Used on Unixes for some defaults.
-const c = @cImport({
-    @cInclude("unistd.h");
-});
+const c = @import("posix_c");
 
 pub const compatibility = std.StaticStringMap(
     cli.CompatibilityHandler(Config),
@@ -160,6 +157,16 @@ pub const compatibility = std.StaticStringMap(
     // Ghostty 1.2 removed the "desktop" option and renamed it to "detect".
     // The semantics also changed slightly but this is the correct mapping.
     .{ "gtk-single-instance", compatGtkSingleInstance },
+
+    // Ghostty 1.4 renamed `scrollback-limit` to `scrollback-limit-bytes`
+    // when `scrollback-limit-lines` was added so the units are explicit.
+    .{ "scrollback-limit", cli.compatibilityRenamed(Config, "scrollback-limit-bytes") },
+
+    // Ghostty 1.4 updated "copy-on-select", allow copying to the selection
+    // clipboard (on supported operating systems), the system clipboard, or
+    // both. The semantics also changed but this is the correct mapping.
+    // See: https://github.com/ghostty-org/ghostty/pull/12604
+    .{ "copy-on-select", compatCopyOnSelect },
 });
 
 /// Set noctty's graphical user interface language to a language other than the
@@ -201,6 +208,15 @@ language: ?[:0]const u8 = null,
 /// a hardware driver that may have caused the crash.
 /// Available since 1.3.132.
 renderer: RendererBackend = .opengl,
+
+/// OpenGL implementation for the entire Windows process, including switches
+/// from D3D11 to OpenGL for images. The default "system" uses System32.
+/// "mesa" loads mesa\opengl32.dll relative to noctty.exe instead. Install
+/// a trusted matching-architecture Mesa distribution there yourself. Its
+/// DLLs execute with your account's privileges. Missing Mesa is treated as
+/// unavailable OpenGL without trying the system driver.
+/// Restart all noctty processes to change this. Safe mode uses "system".
+@"windows-opengl-driver": enum { system, mesa } = .system,
 
 /// The font families to use.
 ///
@@ -1410,6 +1426,14 @@ command: ?Command = null,
 /// Available since: 1.2.0
 env: RepeatableStringMap = .{},
 
+/// Set the child process's `PWD` environment variable to the starting
+/// directory when available. This preserves logical paths through symlinks.
+///
+/// Set `inject-pwd = false` for programs that expect to manage `PWD`
+/// themselves. This leaves inherited and explicitly configured values alone.
+/// It does not change the starting directory or shell integration.
+@"inject-pwd": bool = true,
+
 /// Data to send as input to the command on startup.
 ///
 /// The configured `command` will be launched using the typical rules,
@@ -1476,24 +1500,70 @@ input: RepeatableReadableIO = .{},
 /// When this limit is reached, the oldest lines are removed from the
 /// scrollback.
 ///
-/// Scrollback currently exists completely in memory. This means that the
-/// larger this value, the larger potential memory usage. Scrollback is
-/// allocated lazily up to this limit, so if you set this to a very large
-/// value, it will not immediately consume a lot of memory.
+/// Scrollback is stored in memory and allocated lazily up to this limit, so
+/// setting a very large limit does not immediately consume that amount of
+/// memory. On supported systems with scrollback compression enabled, Ghostty
+/// attempts to compress fully historical pages which are not currently visible
+/// while the terminal is idle. This can reduce physical memory usage, depending
+/// on the contents of the scrollback.
+///
+/// This limit always measures the uncompressed logical size of the terminal
+/// pages. Compression does not allow Ghostty to retain more history than the
+/// configured limit. Accessing compressed history restores it transparently
+/// and may increase the terminal's physical memory usage again.
 ///
 /// This size is per terminal surface, not for the entire application.
 ///
-/// It is not currently possible to set an unlimited scrollback buffer.
-/// This is a future planned feature.
+/// A separate maximum can be set with `scrollback-limit-lines`; if both limits
+/// are set, then the first one reached will determine when scrollback is
+/// removed.
+///
+/// The default is 10 MB (10,000,000 bytes). Set this to `unlimited` to remove
+/// the byte limit, or to 0 for no scrollback.
 ///
 /// This can be changed at runtime but will only affect new terminal surfaces.
-@"scrollback-limit": usize = 10_000_000, // 10MB
+@"scrollback-limit-bytes": Limit(usize, 10_000_000) = .default,
 
-/// Compatibility setting from upstream Ghostty, which uses it to compress
-/// scrollback pages while the terminal is idle.
+/// The maximum number of lines of scrollback to retain. This excludes
+/// the active screen. Soft-wrapped lines count as multiple lines.
 ///
-/// This has no effect in the Windows-only fork, which does not compress
-/// scrollback.
+/// This limit is an estimate. Internally, Ghostty will only trim lines
+/// up to the minimum allocation unit that is used internally (called a
+/// "page"). The size of a page depends on how many styles, graphemes, etc.
+/// take up the screen. In practice, this can be anywhere from a handful to
+/// a couple hundred lines. Importantly, memory is capped either way.
+/// This means that the actual limited lines will likely be slightly
+/// higher in practice.
+///
+/// The default is `unlimited`. A separate maximum can be set with
+/// `scrollback-limit-bytes`; if both limits are set, then the first one reached
+/// will determine when scrollback is removed.
+///
+/// This can be changed at runtime but will only affect new terminal surfaces.
+@"scrollback-limit-lines": Limit(usize, std.math.maxInt(usize)) = .default,
+
+/// Whether to compress scrollback pages while the terminal is idle.
+///
+/// Ghostty does its best to only compress when idle and decompress
+/// as needed. This means that compression doesn't lower IO throughput.
+/// We recommend you keep it on.
+///
+/// The scrollback limit remains an uncompressed logical limit regardless of
+/// this setting, so disabling compression can increase physical memory usage
+/// but does not change how much history is retained.
+///
+/// Text-heavy terminal history generally compresses to approximately 10% to
+/// 30% of its uncompressed page memory, corresponding to a 70% to 90% reduction
+/// in physical memory for pages which are compressed. Compression savings are
+/// content-dependent.
+///
+/// Note that the way Ghostty works is that we compress and discard the
+/// physical/resident memory but we retain virtual mappings. You will not
+/// see a decrease in virtual memory usage, but you will see a decrease
+/// in physical/memory usage.
+///
+/// Changing this at runtime affects future compression work. Pages which are
+/// already compressed remain compressed until their contents are accessed.
 @"scrollback-compression": bool = true,
 
 /// Control when the scrollbar is shown to scroll the scrollback buffer.
@@ -1575,6 +1645,50 @@ link: RepeatableLink = .{},
 ///
 /// Available since: 1.2.0
 @"link-previews": LinkPreviews = .true,
+
+/// The editor a Ctrl+click on a compiler's file location, such as
+/// `src\main.zig:142:9`, `src/app.ts:18` or `src\file.cs(12,3)`, opens the
+/// file in, at that line and column. Quick select's open (Ctrl with a label)
+/// does the same. Windows only. Unset by default: such a link then opens the
+/// file with the app Windows sets for it, as any file link does.
+///
+/// The value is a Windows command line. Its first word is the editor's full
+/// path, an `.exe` on a local drive, in double quotes when it holds a space;
+/// noctty does not search `PATH`. The arguments may hold `{path}` (the file,
+/// required), `{line}` and `{col}`, filled in inside the argument they are
+/// in, so `{path}:{line}:{col}` stays one argument. A link that names only a
+/// line gives `{col}` the value 1. Write `{path}` without quotes: noctty
+/// quotes each argument itself, and starts the editor directly, without a
+/// shell, so `%NAME%`, `&` and the like are passed as written. For example:
+///
+///     editor-command = "C:\Program Files\Microsoft VS Code\Code.exe" -g {path}:{line}:{col}
+///     editor-command = C:\Users\me\AppData\Local\Programs\Zed\zed.exe {path}:{line}:{col}
+///     editor-command = "C:\Program Files\Notepad++\notepad++.exe" -n{line} {path}
+///
+/// For VS Code, name `Code.exe`: the `code` command on `PATH` is a `.cmd`
+/// script. A value that both starts and ends with a double quote loses that
+/// outer pair when it is read, as every config value does, so such a value
+/// needs one more pair around it:
+///
+///     editor-command = ""C:\Program Files\Microsoft VS Code\Code.exe" --goto "{path}:{line}:{col}""
+///
+/// The value is checked when the config loads, and a refused one is a config
+/// problem: a program that is not a full path to an existing Windows
+/// program this PC runs (an `.exe` whose headers are an x86, x64 or ARM64
+/// Windows GUI or console program's, not a DLL's, a DOS program's or a
+/// native-subsystem image's, that Windows maps as a program image without
+/// running it; an x64 program runs on Windows 11 on ARM, not Windows 10 on
+/// ARM), a script (`.cmd`, `.bat`, `.ps1`), a Scoop
+/// shim, or a program that runs what it is given (cmd, PowerShell, pwsh,
+/// WSL, bash, zsh, fish, Nushell, Elvish, Windows Script Host, mshta,
+/// rundll32, Python, Perl, Ruby, PHP, Lua, Tcl, Node, Bun, Deno, Java and the
+/// like, also under a version-numbered name such as `python3.12.exe`), and
+/// arguments without `{path}` or with another `{name}`.
+///
+/// The editor opens only an existing file on a local drive that a Ctrl+click
+/// would open anyway, never a program or script. A link to a folder, a URL or
+/// any other target opens as before.
+@"editor-command": ?EditorCommand = null,
 
 /// Whether to start the window in a maximized state. This setting applies
 /// to new windows and does not apply to tabs, splits, etc. However, this setting
@@ -2739,6 +2853,35 @@ keybind: Keybinds = .{},
 @"clipboard-read": ClipboardAccess = .ask,
 @"clipboard-write": ClipboardAccess = .allow,
 
+/// The maximum size in bytes of a single clipboard write by a program
+/// running in the terminal via the Kitty clipboard protocol (OSC 5522).
+/// This doesn't apply to OSC 52, which is limited by the maximum length
+/// of an escape sequence hardcoded into Ghostty for now.
+///
+/// Data beyond the limit fails the entire write with an `EFBIG` status,
+/// discards the transaction, and leaves the clipboard untouched. Later
+/// write-related packets are ignored until a new write begins.
+///
+/// The data is buffered in memory while the write is in progress, so
+/// this limit bounds how much memory a program can make Ghostty
+/// allocate per write. A future improvement will attempt to spool large
+/// writes to disk.
+///
+/// The default is 64 MiB, the minimum a conforming implementation must
+/// accept. Set this to `unlimited` to remove the limit, allowing writes
+/// bounded only by available memory. A value of `0` rejects every non-empty
+/// write. To reject clipboard writes entirely, use `clipboard-write = deny`
+/// instead.
+///
+/// This can be changed at runtime and applies to writes that begin
+/// after the change.
+///
+/// This has no effect on Windows: it bounds Kitty clipboard protocol
+/// (OSC 5522) writes, which the Windows-only fork leaves off.
+///
+/// Available since: 1.4.0
+@"clipboard-write-limit-bytes": Limit(usize, 64 * 1024 * 1024) = .default,
+
 /// Trims trailing whitespace on data that is copied to the clipboard. This does
 /// not affect data sent to the clipboard via `clipboard-write`. This only
 /// applies to trailing whitespace on lines that have other characters.
@@ -2747,7 +2890,7 @@ keybind: Keybinds = .{},
 
 /// Require confirmation before pasting text that appears unsafe. This helps
 /// prevent a "copy/paste attack" where a user may accidentally execute unsafe
-/// commands by pasting text with newlines.
+/// commands by pasting text with newlines or carriage returns.
 @"clipboard-paste-protection": bool = true,
 
 /// If true, bracketed pastes will be considered safe. By default, bracketed
@@ -2776,18 +2919,34 @@ keybind: Keybinds = .{},
 /// limit per surface is double.
 @"image-storage-limit": u32 = 320 * 1000 * 1000,
 
-/// Whether to automatically copy selected text to the clipboard. `true`
-/// prefers the selection clipboard when it is supported, otherwise it copies
-/// to the system clipboard.
+/// Whether to automatically copy selected text to the clipboard.
 ///
-/// The value `clipboard` always copies to the system clipboard and also copies
-/// to the selection clipboard when it is supported.
+/// Valid values:
 ///
-/// Middle-click paste prefers the selection clipboard when it is supported.
-/// Middle-click paste remains enabled even if this is `false`.
+/// * `none` - Do not copy selected text automatically.
 ///
-/// The default value is false in the Windows-only fork.
-@"copy-on-select": CopyOnSelect = .false,
+/// * `primary` - Copy to the selection clipboard only. Windows has no
+///   selection clipboard, so on Windows this copies nothing.
+///   (Available since: 1.4.0)
+///
+/// * `clipboard` - Copy text to the system clipboard only.
+///
+/// * `both` - Copy to the system clipboard and to the selection clipboard
+///   where it is supported. On Windows this is the same as `clipboard`.
+///   (Available since: 1.4.0)
+///
+/// For backward compatibility, a value of `true` is the same as `clipboard`
+/// on Windows (`primary` on Linux), and `false` is an alias for `none`.
+///
+/// Middle-click paste (see `middle-click-action`) remains enabled even if
+/// this is `none`. Windows has no selection clipboard, so on Windows it
+/// reads the system clipboard.
+///
+/// The default value is `none` on Windows (`primary` on Linux).
+@"copy-on-select": CopyOnSelect = switch (builtin.target.os.tag) {
+    .linux => .primary,
+    else => .none,
+},
 
 /// The action to take when the user right-clicks on the terminal surface.
 ///
@@ -2801,6 +2960,18 @@ keybind: Keybinds = .{},
 ///
 /// The default value is `context-menu`.
 @"right-click-action": RightClickAction = .@"context-menu",
+
+/// The action to take when the user middle-clicks on the terminal surface.
+///
+/// Valid values:
+///   * `primary-paste` - Paste from the selection clipboard on Linux.
+///      Does nothing on macOS. On Windows, `primary-paste` pastes from the
+///      system clipboard.
+///   * `clipboard-paste` - Paste from the system clipboard.
+///   * `ignore` - Do nothing, ignore the middle click.
+///
+/// The default value is `primary-paste`.
+@"middle-click-action": MiddleClickAction = .@"primary-paste",
 
 /// The time in milliseconds between clicks to consider a click a repeat
 /// (double, triple, etc.) or an entirely new single click. A value of zero will
@@ -3188,10 +3359,10 @@ keybind: Keybinds = .{},
 ///     (Available since: 1.2.0)
 ///
 ///   * `ssh-terminfo` - Enable automatic terminfo installation on remote hosts.
-///     Attempts to install noctty's terminfo entry using `infocmp` and `tic` when
-///     connecting to hosts that lack it. Requires `infocmp` to be available locally
-///     and `tic` to be available on remote hosts. Once terminfo is installed on a
-///     remote host, it will be automatically "cached" to avoid repeat installations.
+///     Attempts to install noctty's terminfo entry using `infocmp` and `tic` on
+///     local cache misses. Requires `infocmp` to be available locally and `tic`
+///     to be available on remote hosts. Successful installations are cached
+///     locally to avoid repeat installations.
 ///     If desired, the `+ssh-cache` CLI action can be used to manage the installation
 ///     cache manually using various arguments.
 ///     (Available since: 1.2.0)
@@ -3250,6 +3421,17 @@ keybind: Keybinds = .{},
 /// Available since: 1.2.0
 @"command-palette-entry": RepeatableCommand = .{},
 
+/// Show the hint line under the command palette's search field, which says
+/// what to type, how many results match and what Enter does with the
+/// selected one.
+///
+/// With `false` the line is hidden and the palette is one row shorter, so
+/// the terminal under it keeps that row. A message shown while the palette
+/// is open (a help answer, an action that could not run, a notification
+/// that falls back to a message) brings that row back until you type again
+/// or close the palette.
+@"command-palette-hint": bool = true,
+
 /// Sets the reporting format for OSC sequences that request color information.
 /// The terminal core supports OSC 10 (foreground), OSC 11 (background), and
 /// OSC 4 (256 color palette) queries. On Windows, ConPTY may intercept OSC 10
@@ -3278,6 +3460,79 @@ keybind: Keybinds = .{},
 /// if you know you need KAM, you know. If you don't know if you
 /// need KAM, you don't need it.
 @"vt-kam-allowed": bool = false,
+
+/// If true, allows the running program to resize the window using the
+/// xterm `CSI 8 ; rows ; columns t` escape sequence. If a parameter is zero
+/// or omitted, the current size of that dimension is kept. Sizes smaller
+/// than 40 columns by 10 rows are raised to that size so that a program
+/// can't shrink the window to hide its output.
+///
+/// The request is ignored if the terminal is in a split, in a window with
+/// multiple tabs, or the quick terminal, or if the window manager controls
+/// the window size, such as when it is fullscreen, maximized, or tiled.
+/// Sizes larger than the screen are clamped to the screen.
+///
+/// This is disabled by default because it lets any program, including one
+/// running on a remote machine, change the size of your window.
+///
+/// This has no effect on Windows: the Windows-only fork has no window
+/// resize action, so the request is always ignored.
+///
+/// Available since: 1.4.0
+@"vt-window-resize-allowed": bool = false,
+
+/// Enables or disables checksum reporting (DECRQCRA, `CSI Pi ; Pg ; Pt ;
+/// Pl ; Pb ; Pr * y`). This escape sequence allows the running program to
+/// ask for a checksum of an area of the screen. Terminal test suites use it
+/// to check what is on the screen.
+///
+/// This is disabled by default because a program can ask for the checksum of
+/// one cell at a time and so read back everything on the screen, including
+/// the output of other programs.
+///
+/// While this is disabled, XTCHECKSUM (`CSI Ps # y`), which changes how the
+/// checksum is calculated, is ignored as well.
+///
+/// Available since: 1.4.0
+@"vt-xt-checksum-report": bool = false,
+
+/// How the checksum reported for DECRQCRA (see `vt-xt-checksum-report`) is
+/// calculated. This is the calculation used after a reset, like xterm's
+/// `checksumExtension` resource. A running program can change it with
+/// XTCHECKSUM (`CSI Ps # y`) until the next reset. The default is the
+/// calculation of a real DEC terminal.
+///
+/// Valid values are:
+///
+///   * `negate` - Report the negated sum, as DEC terminals do.
+///
+///   * `attributes` - Add bold, underline, blink, inverse, invisible, and
+///     protected attributes to the value of each cell.
+///
+///   * `trim` - Omit plain spaces other than the first cell of the area.
+///
+///   * `undrawn` - Count cells that were never written to as spaces
+///     instead of skipping them.
+///
+///   * `full` - Use the full codepoint of each cell instead of the DEC
+///     8-bit value.
+///
+/// Prefix a value with `no-` to disable it. For example, esctest expects
+/// `no-negate,no-attributes,no-trim,full` when run with `--xterm-checksum`,
+/// which is xterm's `checksumExtension: 23`.
+///
+/// The bits of xterm's resource are described in its
+/// [man page](https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-411/xterm.man#L2870-L2896)
+/// and its [control sequence documentation](https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-411/ctlseqs.ms#L2562-L2569),
+/// but where those disagree with xterm's
+/// [implementation](https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-411/screen.c#L3162-L3290),
+/// Ghostty follows the implementation. The documentation describes bit 3
+/// as omitting cells that were never written to, but xterm skips those
+/// cells by default and counts them as spaces with the bit set, which is
+/// `undrawn` here. It also lists a bit 5 that xterm doesn't implement.
+///
+/// Available since: 1.4.0
+@"vt-xt-checksum-extension": XtChecksumExtension = .{},
 
 /// Custom shaders to run after the default shaders. This is a file path
 /// to a GLSL-syntax shader for all platforms.
@@ -3586,7 +3841,7 @@ keybind: Keybinds = .{},
 /// Retained compatibility setting from the removed GTK runtime.
 ///
 /// This has no effect in the Windows-only fork.
-@"gtk-opengl-debug": bool = builtin.mode == .Debug,
+@"gtk-opengl-debug": bool = builtin.mode == .debug,
 
 /// Deprecated compatibility alias for `single-instance`.
 ///
@@ -3678,6 +3933,10 @@ keybind: Keybinds = .{},
 /// 1 is fully opaque and a value of 0 is fully transparent. A value less than 0
 /// or greater than 1 will be clamped to the nearest valid value.
 ///
+/// When text is both faint (SGR 2) and reversed (SGR 7), noctty blends the
+/// foreground toward the cell background before swapping the colors. Either
+/// order gives the same subdued background and fully opaque text.
+///
 /// Available since Ghostty 1.2.0.
 @"faint-opacity": f64 = 0.5,
 
@@ -3724,51 +3983,31 @@ term: []const u8 = "xterm-ghostty",
 /// Available since: 1.2.0
 @"async-backend": AsyncBackend = .auto,
 
-/// Control the auto-update functionality of noctty.
+/// Choose how noctty checks for stable releases. Installation always
+/// requires your approval and closes all running sessions.
 ///
-/// The Windows runtime supports stable update checks backed by GitHub
-/// Releases. Downloads are staged only after checksum verification and a
-/// valid Windows Authenticode signature check on the installer.
+/// * `check` (default) checks in the background and offers Download.
+/// * `download` also downloads and verifies the update in the background.
+/// * `off` stops background checks and downloads. Check for Updates in the
+///   command palette still works on demand.
 ///
-/// Valid values are:
-///
-///  * `off` - Disable auto-updates.
-///  * `check` - Check for updates and notify the user if an update is
-///    available, but do not automatically install the update.
-///  * `download` - Check for updates, automatically download the update,
-///    notify the user, but do not automatically apply the update. Windows
-///    stages only signed, checksum-matching installer releases and can launch
-///    the verified staged installer after a user click.
+/// Setup-managed and portable-marker copies can install verified updates.
+/// Other copies offer the release page. Automatic checks reuse a successful
+/// result for 24 hours.
 @"auto-update": ?AutoUpdate = null,
 
-/// The HTTPS release-feed URL used for stable auto-update checks.
+/// HTTPS URL of a stable release in GitHub Releases JSON format. A mirror
+/// must host the release page, downloads and redirects on the same host
+/// and port. Use a URL without credentials, a query string or a fragment.
+/// Invalid overrides stop checks. Checksum, signature and publisher
+/// verification always apply.
 ///
-/// The default is noctty's latest GitHub Release API endpoint. Changing the
-/// feed does not weaken checksum, Authenticode, or pinned-publisher-key
-/// verification of downloaded installers. For tests and diagnostics,
-/// `NOCTTY_UPDATE_FEED_URL` can override the default when this option is not
-/// set. Precedence is explicit config, then the environment variable, then the
-/// compiled-in default.
+/// Leave blank to use NOCTTY_UPDATE_FEED_URL or, if that is also blank,
+/// noctty's latest GitHub release. See Updates in docs/windows.md.
 @"auto-update-feed-url": ?[:0]const u8 = null,
 
-/// The release channel to use for auto-updates.
-///
-/// The default value of this matches the release channel of the currently
-/// running noctty version. If you download a pre-release version of noctty
-/// then this will be set to `tip` and you will receive pre-release updates.
-/// If you download a stable version of noctty then this will be set to
-/// `stable` and you will receive stable updates.
-///
-/// Valid values are:
-///
-///  * `stable` - Stable, tagged releases such as "1.0.0".
-///  * `tip` - Pre-release versions generated from each commit to the
-///    main branch. This is the version that was in use during private
-///    beta testing by thousands of people. It is generally stable but
-///    will likely have more bugs than the stable channel.
-///
-/// The Windows updater only checks the `stable` channel. `tip` remains a
-/// manual prerelease channel.
+/// The default follows this build. The built-in updater checks the
+/// `stable` channel only. Choose `tip` to manage prereleases manually.
 @"auto-update-channel": ?build_config.ReleaseChannel = null,
 
 /// This is set by the CLI parser for deinit.
@@ -3810,7 +4049,7 @@ _conditional_set: std.EnumSet(conditional.Key) = .{},
 /// The steps we can use to reload the configuration after it has been loaded
 /// without reopening the files. This is used in very specific cases such
 /// as loadTheme which has more details on why.
-_replay_steps: std.ArrayListUnmanaged(Replay.Step) = .{},
+_replay_steps: std.ArrayList(Replay.Step) = .empty,
 
 /// Deprecated internal compatibility flag from the removed Linux desktop path.
 /// It has no effect in the Windows-only fork.
@@ -3873,7 +4112,7 @@ pub fn loadIter(
 }
 
 /// `loadIter` over a replay, failing when the replay could not copy a
-/// recorded problem (`Replay.Iterator.failed`): the config being rebuilt is
+/// recorded step (`Replay.Iterator.failed`): the config being rebuilt is
 /// then not whole, and its caller drops it (a failed switch keeps the
 /// config it had).
 fn loadReplay(self: *Config, alloc: Allocator, it: *Replay.Iterator) !void {
@@ -3886,18 +4125,10 @@ fn loadReplay(self: *Config, alloc: Allocator, it: *Replay.Iterator) !void {
 /// `path` must be resolved and absolute.
 pub fn loadFile(self: *Config, alloc: Allocator, path: []const u8) !void {
     assert(std.fs.path.isAbsolute(path));
-    var file = file_load.open(path) catch |err| switch (err) {
-        error.NotAFile => {
-            log.warn(
-                "config-file {s}: not reading because it is not a file",
-                .{path},
-            );
-            return;
-        },
-
-        else => return err,
-    };
-    defer file.close();
+    // Propagate NotAFile too. A directory at the default path must be
+    // recorded by loadOptionalFile as an unread configuration source.
+    var file = try file_load.open(global.io(), path);
+    defer file.close(global.io());
 
     try self.loadFsFile(alloc, &file, path, .config);
 }
@@ -3907,10 +4138,10 @@ pub fn loadFile(self: *Config, alloc: Allocator, path: []const u8) !void {
 const file_read_buffer_len = 2048;
 
 /// Load config from the given File.
-fn loadFsFile(self: *Config, alloc: Allocator, file: *std.fs.File, path: []const u8, role: FileRole) !void {
+fn loadFsFile(self: *Config, alloc: Allocator, file: *std.Io.File, path: []const u8, role: FileRole) !void {
     std.log.info("reading configuration file path={s}", .{path});
     var buf: [file_read_buffer_len]u8 = undefined;
-    var file_reader = file.reader(&buf);
+    var file_reader = file.reader(global.io(), &buf);
     const reader = &file_reader.interface;
     try self.loadReaderAs(alloc, reader, path, role);
 }
@@ -4116,7 +4347,7 @@ fn decodeUtf16(
 
 fn invalidUtf16(self: *Config, path: []const u8, what: TextFile, reason: []const u8) error{ OutOfMemory, InvalidUtf16 } {
     const arena_alloc = self._arena.?.allocator();
-    const skipped = arena_alloc.dupeZ(u8, path) catch return error.OutOfMemory;
+    const skipped = arena_alloc.dupeSentinel(u8, path, 0) catch return error.OutOfMemory;
     switch (what) {
         .config, .include => self._undecodable_file = skipped,
         .theme => self._undecodable_theme = skipped,
@@ -4228,16 +4459,16 @@ test "launch-layout is ignored in configuration files" {
         defer td.deinit();
         var write_buf: [4096]u8 = undefined;
         {
-            var file = try td.dir.createFile("theme", .{});
-            defer file.close();
-            var writer = file.writer(&write_buf);
+            var file = try td.dir.createFile(std.testing.io, "theme", .{});
+            defer file.close(std.testing.io);
+            var writer = file.writer(std.testing.io, &write_buf);
             try writer.interface.writeAll(
                 "launch-layout = Theme Layout\nbackground = #123abc\n",
             );
             try writer.end();
         }
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try td.dir.realpath("theme", &path_buf);
+        const path = path_buf[0..try td.dir.realPathFile(std.testing.io, "theme", &path_buf)];
 
         var arena = ArenaAllocator.init(alloc);
         defer arena.deinit();
@@ -4274,14 +4505,14 @@ test "launch-layout does not survive in the replay log once consumed" {
 
     // What `loadCliArgs` leaves behind for `noctty --launch-layout=<name>`.
     try cfg._replay_steps.append(arena_alloc, .{
-        .arg = .{ .value = try arena_alloc.dupeZ(u8, "--launch-layout=Project Alpha") },
+        .arg = .{ .value = try arena_alloc.dupeSentinel(u8, "--launch-layout=Project Alpha", 0) },
     });
     try cfg._replay_steps.append(arena_alloc, .{ .@"-e" = .none });
     try cfg._replay_steps.append(arena_alloc, .{
-        .arg = .{ .value = try arena_alloc.dupeZ(u8, "tool.exe") },
+        .arg = .{ .value = try arena_alloc.dupeSentinel(u8, "tool.exe", 0) },
     });
     try cfg._replay_steps.append(arena_alloc, .{
-        .arg = .{ .value = try arena_alloc.dupeZ(u8, "--launch-layout=child-option") },
+        .arg = .{ .value = try arena_alloc.dupeSentinel(u8, "--launch-layout=child-option", 0) },
     });
     cfg.@"launch-layout" = "Project Alpha";
 
@@ -4357,7 +4588,7 @@ test "handle bom in config files" {
 fn testUtf16Bytes(alloc: Allocator, text: []const u8, order: std.builtin.Endian) ![]u8 {
     const units = try std.unicode.utf8ToUtf16LeAlloc(alloc, text);
     defer alloc.free(units);
-    var out: std.ArrayListUnmanaged(u8) = .{};
+    var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, if (order == .little) "\xff\xfe" else "\xfe\xff");
     for (units) |unit| {
@@ -4426,11 +4657,11 @@ test "the record of a skipped UTF-16 file survives the theme replay and a clone"
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "bad16.conf", .data = "\xff\xfe\x00\xd8f\x00o\x00" });
-    try tmp.dir.writeFile(.{ .sub_path = "x.theme", .data = "cursor-style = underline\n" });
-    const bad_path = try tmp.dir.realpathAlloc(alloc, "bad16.conf");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad16.conf", .data = "\xff\xfe\x00\xd8f\x00o\x00" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "x.theme", .data = "cursor-style = underline\n" });
+    const bad_path = try tmp.dir.realPathFileAlloc(std.testing.io, "bad16.conf", alloc);
     defer alloc.free(bad_path);
-    const theme_path = try tmp.dir.realpathAlloc(alloc, "x.theme");
+    const theme_path = try tmp.dir.realPathFileAlloc(std.testing.io, "x.theme", alloc);
     defer alloc.free(theme_path);
 
     var cfg = try Config.default(alloc);
@@ -4460,8 +4691,8 @@ test "a UTF-16 config file on disk is read through loadFile" {
     defer tmp.cleanup();
     const data = try testUtf16Bytes(alloc, "font-size = 16\r\n", .little);
     defer alloc.free(data);
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = data });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = data });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
 
     var cfg = try Config.default(alloc);
@@ -4552,8 +4783,8 @@ test "loadFile reads lines after an ignored line that ends at the read buffer bo
 
         const name = try std.fmt.allocPrint(alloc, "case{d}.ghostty", .{i});
         defer alloc.free(name);
-        try tmp.dir.writeFile(.{ .sub_path = name, .data = data.items });
-        const path = try tmp.dir.realpathAlloc(alloc, name);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = data.items });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, name, alloc);
         defer alloc.free(path);
 
         var cfg = try Config.default(alloc);
@@ -4611,15 +4842,15 @@ fn noteUnopenableDefaultFile(self: *Config, path: []const u8, err: anyerror) All
 fn writeConfigTemplate(path: []const u8) !void {
     log.info("creating template config file: path={s}", .{path});
     if (std.fs.path.dirname(path)) |dir_path| {
-        try std.fs.cwd().makePath(dir_path);
+        try std.Io.Dir.cwd().createDirPath(global.io(), dir_path);
     }
     // Recheck on the opened file so a config created since the template
     // decision is preserved. Never truncate an existing file with content.
-    const file = try std.fs.createFileAbsolute(path, .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true });
-    defer file.close();
-    if ((try file.stat()).size != 0) return;
+    const file = try std.Io.Dir.createFileAbsolute(global.io(), path, .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true });
+    defer file.close(global.io());
+    if ((try file.stat(global.io())).size != 0) return;
     var buf: [4096]u8 = undefined;
-    var file_writer = file.writer(&buf);
+    var file_writer = file.writer(global.io(), &buf);
     const writer = &file_writer.interface;
     try writer.print(
         @embedFile("./config-template"),
@@ -4632,19 +4863,19 @@ test "a light/dark switch that cannot copy a recorded problem fails, rather than
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "light", .data = "font-size = 13\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "font-size = 14\n" });
-    const light = try tmp.dir.realpathAlloc(testing.allocator, "light");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "font-size = 13\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "font-size = 14\n" });
+    const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", testing.allocator);
     defer testing.allocator.free(light);
-    const dark = try tmp.dir.realpathAlloc(testing.allocator, "dark");
+    const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", testing.allocator);
     defer testing.allocator.free(dark);
     const missing = try std.fs.path.join(testing.allocator, &.{ std.fs.path.dirname(light) orelse return error.TestExpectedDir, "missing.conf" });
     defer testing.allocator.free(missing);
     // A problem the load records and replays: an include that is not there.
     const text = try std.fmt.allocPrint(testing.allocator, "theme = light:{s},dark:{s}\nconfig-file = {s}\n", .{ light, dark, missing });
     defer testing.allocator.free(text);
-    try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-    const path = try tmp.dir.realpathAlloc(testing.allocator, "config");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", testing.allocator);
     defer testing.allocator.free(path);
     const problem = try std.fmt.allocPrint(testing.allocator, "error opening config-file {s}: error.FileNotFound", .{missing});
     defer testing.allocator.free(problem);
@@ -4707,17 +4938,17 @@ test "a UTF-16 theme is decoded as a config file is, and one that does not decod
     defer tmp.cleanup();
     const good = try testUtf16Le("font-size = 14\n");
     defer alloc.free(good);
-    try tmp.dir.writeFile(.{ .sub_path = "light", .data = good });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = good });
     // A lone high surrogate: not UTF-16.
-    try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "\xff\xfe\x00\xd8a\x00" });
-    const light = try tmp.dir.realpathAlloc(alloc, "light");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "\xff\xfe\x00\xd8a\x00" });
+    const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
     defer alloc.free(light);
-    const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+    const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
     defer alloc.free(dark);
     const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\n", .{ light, dark });
     defer alloc.free(text);
-    try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "config");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
     defer alloc.free(path);
     var cfg = try Config.default(alloc);
     defer cfg.deinit();
@@ -4753,13 +4984,13 @@ test "a theme repaired between two finalizes leaves no stale marker, and one tha
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "theme", .data = "\xff\xfe\x00\xd8a\x00" });
-    const theme = try tmp.dir.realpathAlloc(alloc, "theme");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "theme", .data = "\xff\xfe\x00\xd8a\x00" });
+    const theme = try tmp.dir.realPathFileAlloc(std.testing.io, "theme", alloc);
     defer alloc.free(theme);
     const text = try std.fmt.allocPrint(alloc, "theme = {s}\n", .{theme});
     defer alloc.free(text);
-    try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "config");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
     defer alloc.free(path);
     var cfg = try Config.default(alloc);
     defer cfg.deinit();
@@ -4777,14 +5008,14 @@ test "a theme repaired between two finalizes leaves no stale marker, and one tha
     }
     try testing.expectEqual(@as(usize, 1), named);
     // Repaired and finalized again: read, with no marker and no problem left.
-    try tmp.dir.writeFile(.{ .sub_path = "theme", .data = "font-size = 14\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "theme", .data = "font-size = 14\n" });
     try cfg.finalize();
     try testing.expectEqual(@as(f32, 14), cfg.@"font-size");
     try testing.expect(cfg._undecodable_theme == null);
     try testing.expect(cfg._undecodable_file == null);
     for (cfg._diagnostics.items()) |diag| try testing.expect(!std.mem.eql(u8, expected, diag.message));
     // Broken again: the theme's values go with it.
-    try tmp.dir.writeFile(.{ .sub_path = "theme", .data = "\xff\xfe\x00\xd8a\x00" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "theme", .data = "\xff\xfe\x00\xd8a\x00" });
     try cfg.finalize();
     try testing.expectEqual(@as(f32, 12), cfg.@"font-size");
     try testing.expect(cfg._undecodable_theme != null);
@@ -4796,12 +5027,14 @@ test "a default config file that is there and will not open is a problem, naming
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "font-size = 13\n" });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "font-size = 13\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
     // Another program holds it with no sharing.
-    const wide = try std.os.windows.sliceToPrefixedFileW(null, path);
-    const handle = std.os.windows.kernel32.CreateFileW(wide.span().ptr, std.os.windows.GENERIC_READ, 0, null, std.os.windows.OPEN_EXISTING, 0, null);
+    const win32_sys = @import("../apprt/win32/sys.zig");
+    const win32_types = @import("../apprt/win32_types.zig");
+    const wide = try @import("../apprt/win32_prefixed_path.zig").sliceToPrefixedFileW(path);
+    const handle = win32_sys.CreateFileW(wide.span().ptr, win32_types.GENERIC_READ, 0, null, win32_types.OPEN_EXISTING, 0, null);
     if (handle == std.os.windows.INVALID_HANDLE_VALUE) return error.CouldNotHoldFile;
     var held = true;
     defer if (held) std.os.windows.CloseHandle(handle);
@@ -4826,7 +5059,7 @@ test "a default config file that is there and will not open is a problem, naming
     try testing.expectEqual(@as(f32, 13), after.@"font-size");
     try testing.expect(after._diagnostics.empty());
     // An empty one sets nothing and is no problem either.
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "" });
     var empty = try Config.default(alloc);
     defer empty.deinit();
     _ = empty.loadOptionalFile(alloc, path);
@@ -4848,21 +5081,21 @@ test "a UTF-16 theme whose read fails partway is a problem of the theme, not the
     const utf16 = try testUtf16Le(text.written());
     defer alloc.free(utf16);
     try testing.expect(utf16.len > 2 * file_read_buffer_len);
-    try tmp.dir.writeFile(.{ .sub_path = "theme", .data = utf16 });
-    const theme = try tmp.dir.realpathAlloc(alloc, "theme");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "theme", .data = utf16 });
+    const theme = try tmp.dir.realPathFileAlloc(std.testing.io, "theme", alloc);
     defer alloc.free(theme);
     const config_text = try std.fmt.allocPrint(alloc, "theme = {s}\n", .{theme});
     defer alloc.free(config_text);
-    try tmp.dir.writeFile(.{ .sub_path = "config", .data = config_text });
-    const path = try tmp.dir.realpathAlloc(alloc, "config");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = config_text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
     defer alloc.free(path);
     // Another program locks the bytes past the first fill.
-    var locker = try tmp.dir.openFile("theme", .{ .mode = .read_write });
-    defer locker.close();
+    var locker = try tmp.dir.openFile(std.testing.io, "theme", .{ .mode = .read_write });
+    defer locker.close(std.testing.io);
     var io: std.os.windows.IO_STATUS_BLOCK = undefined;
     const offset: std.os.windows.LARGE_INTEGER = 2 * file_read_buffer_len;
     const length: std.os.windows.LARGE_INTEGER = @intCast(utf16.len);
-    try std.os.windows.LockFile(locker.handle, null, null, null, &io, &offset, &length, null, std.os.windows.TRUE, std.os.windows.TRUE);
+    try @import("../apprt/win32/sys.zig").lockFile(locker.handle, null, null, null, &io, &offset, &length, null, 1, 1);
     var cfg = try Config.default(alloc);
     defer cfg.deinit();
     try cfg.loadFile(alloc, path);
@@ -4883,21 +5116,21 @@ test "writeConfigTemplate writes the template with its path" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
     const path = try std.fs.path.join(alloc, &.{ root, "config.ghostty" });
     defer alloc.free(path);
 
     try writeConfigTemplate(path);
-    const content = try tmp.dir.readFileAlloc(alloc, "config.ghostty", 8192);
+    const content = try tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(8192));
     defer alloc.free(content);
     try std.testing.expect(content.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, content, path) != null);
 
     const user_content = "# keep this config\nfont-size = 13\n";
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = user_content });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = user_content });
     try writeConfigTemplate(path);
-    const preserved = try tmp.dir.readFileAlloc(alloc, "config.ghostty", 8192);
+    const preserved = try tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(8192));
     defer alloc.free(preserved);
     try std.testing.expectEqualStrings(user_content, preserved);
 }
@@ -4911,9 +5144,10 @@ test "the embedded config template has LF line endings in every checkout" {
 }
 
 fn defaultConfigIsEmpty(path: []const u8) bool {
-    const file = std.fs.openFileAbsolute(path, .{}) catch return false;
-    defer file.close();
-    const stat = file.stat() catch return false;
+    const io = global.io();
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{ .allow_directory = false }) catch return false;
+    defer file.close(io);
+    const stat = file.stat(io) catch return false;
     return stat.kind == .file and stat.size == 0;
 }
 
@@ -4922,7 +5156,15 @@ fn defaultConfigIsEmpty(path: []const u8) bool {
 ///
 /// The legacy `config` file (without extension) is first loaded,
 /// then `config.ghostty`.
+///
+/// A test build has default files only under the root its test names
+/// (`file_load.test_config_root`); with none it loads nothing and writes no
+/// template. Every load of a test-built App comes through here: `Config.load`
+/// (`App.init`, a hard `reload_config`, a Settings save's reload) and the
+/// palette's theme preview (`Host.loadPaletteThemeConfig`).
 pub fn loadDefaultFiles(self: *Config, alloc: Allocator) !void {
+    if (!file_load.hasConfigHome()) return;
+
     // Load XDG first
     const legacy_xdg_path = try file_load.legacyGhosttyDefaultXdgPath(alloc);
     defer alloc.free(legacy_xdg_path);
@@ -4971,34 +5213,13 @@ test "default config files: an edit to the edit-target takes effect on reload" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    // `xdg.config` pins everything beside the executable in portable mode, so
-    // redirecting the config home below could not steer it. Skip rather than
-    // pass without checking anything.
-    if (try internal_os.xdg.portableRoot(alloc)) |root| {
-        alloc.free(root);
-        return error.SkipZigTest;
-    }
-
+    // Each case names its own scratch config home
+    // (`file_load.test_config_root`), which a test build reads in place of
+    // the portable root, `XDG_CONFIG_HOME` and `LOCALAPPDATA`.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const tmp_path = try tmp.dir.realpathAlloc(alloc, ".");
+    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(tmp_path);
-
-    // Point XDG_CONFIG_HOME (it wins over LOCALAPPDATA) at a scratch directory
-    // for the length of this test, then put the real value back.
-    const saved: ?[:0]u8 = saved: {
-        const value = std.process.getEnvVarOwned(alloc, "XDG_CONFIG_HOME") catch |err| switch (err) {
-            error.EnvironmentVariableNotFound => break :saved null,
-            else => return err,
-        };
-        defer alloc.free(value);
-        break :saved try alloc.dupeZ(u8, value);
-    };
-    defer if (saved) |value| alloc.free(value);
-    defer _ = if (saved) |value|
-        internal_os.setenv("XDG_CONFIG_HOME", value)
-    else
-        internal_os.unsetenv("XDG_CONFIG_HOME");
 
     const File = struct { path: []const u8, content: []const u8 };
     const Case = struct {
@@ -5089,18 +5310,17 @@ test "default config files: an edit to the edit-target takes effect on reload" {
 
         const home_name = try std.fmt.allocPrint(alloc, "case{d}", .{i});
         defer alloc.free(home_name);
-        try tmp.dir.makePath(home_name);
+        try tmp.dir.createDirPath(std.testing.io, home_name);
         const home = try std.fs.path.join(alloc, &.{ tmp_path, home_name });
         defer alloc.free(home);
-        const home_z = try alloc.dupeZ(u8, home);
-        defer alloc.free(home_z);
-        try testing.expectEqual(@as(c_int, 0), internal_os.setenv("XDG_CONFIG_HOME", home_z));
+        file_load.test_config_root = home;
+        defer file_load.test_config_root = null;
 
-        var home_dir = try tmp.dir.openDir(home_name, .{});
-        defer home_dir.close();
+        var home_dir = try tmp.dir.openDir(std.testing.io, home_name, .{});
+        defer home_dir.close(std.testing.io);
         for (case.files) |file| {
-            if (std.fs.path.dirname(file.path)) |parent| try home_dir.makePath(parent);
-            try home_dir.writeFile(.{ .sub_path = file.path, .data = file.content });
+            if (std.fs.path.dirname(file.path)) |parent| try home_dir.createDirPath(std.testing.io, parent);
+            try home_dir.writeFile(std.testing.io, .{ .sub_path = file.path, .data = file.content });
         }
 
         // What a launch does first, including writing the template when
@@ -5114,7 +5334,7 @@ test "default config files: an edit to the edit-target takes effect on reload" {
         // Migration may fill an empty default file, but never replace content
         // or a legacy file, including when a legacy config is the edit target.
         for (case.files) |file| {
-            const content = try home_dir.readFileAlloc(alloc, file.path, 8192);
+            const content = try home_dir.readFileAlloc(std.testing.io, file.path, alloc, .limited(8192));
             defer alloc.free(content);
             if (file.content.len == 0 and std.mem.eql(u8, case.target, file.path)) {
                 try testing.expect(content.len > 0);
@@ -5138,10 +5358,9 @@ test "default config files: an edit to the edit-target takes effect on reload" {
 
         // What Settings does: put a value into the target...
         {
-            const f = try std.fs.openFileAbsolute(target, .{ .mode = .read_write });
-            defer f.close();
-            try f.seekFromEnd(0);
-            try f.writeAll("font-size = 77\n");
+            const f = try std.Io.Dir.openFileAbsolute(std.testing.io, target, .{ .mode = .read_write });
+            defer f.close(std.testing.io);
+            try f.writePositionalAll(std.testing.io, "font-size = 77\n", try f.length(std.testing.io));
         }
 
         // ...and the next launch has to see it.
@@ -5152,13 +5371,36 @@ test "default config files: an edit to the edit-target takes effect on reload" {
     }
 }
 
+test "default config files: a test build has none until its test names a config home" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // No path to read or write (a Settings save's target, `edit.openPath`,
+    // fails before it makes a folder), whatever the environment says.
+    try testing.expect(!file_load.hasConfigHome());
+    try testing.expectError(error.NoTestConfigRoot, file_load.defaultXdgPath(alloc));
+    try testing.expectError(error.NoTestConfigRoot, file_load.legacyGhosttyDefaultXdgPath(alloc));
+    try testing.expectError(error.NoTestConfigRoot, file_load.legacyForkXdgPath(alloc));
+    try testing.expectError(error.NoTestConfigRoot, file_load.preferredDefaultFilePath(alloc));
+
+    // Named, the paths are under it.
+    const root = if (builtin.os.tag == .windows) "C:\\noctty-test-config-home" else "/noctty-test-config-home";
+    file_load.test_config_root = root;
+    defer file_load.test_config_root = null;
+    try testing.expect(file_load.hasConfigHome());
+    const path = try file_load.defaultXdgPath(alloc);
+    defer alloc.free(path);
+    try testing.expect(std.mem.startsWith(u8, path, root));
+    try testing.expect(std.mem.endsWith(u8, path, "config.ghostty"));
+}
+
 /// Load and parse the CLI args.
 pub fn loadCliArgs(self: *Config, alloc_gpa: Allocator) !void {
-    switch (builtin.os.tag) {
+    switch (builtin.target.os.tag) {
         .windows => {},
 
         // Fast-path if we are Linux/BSD and have no args.
-        .linux, .freebsd => if (std.os.argv.len <= 1) return,
+        .linux, .freebsd => if (global.args().vector.len <= 1) return,
 
         // Everything else we have to at least try because it may
         // not use std.os.argv.
@@ -5176,8 +5418,8 @@ pub fn loadCliArgs(self: *Config, alloc_gpa: Allocator) !void {
     //     styling, etc. based on the command.
     //
     // See: https://github.com/Vladimir-csp/xdg-terminal-exec
-    if ((comptime builtin.os.tag == .linux) or (comptime builtin.os.tag == .freebsd)) {
-        if (internal_os.xdg.parseTerminalExec(std.os.argv)) |args| {
+    if ((comptime builtin.target.os.tag == .linux) or (comptime builtin.target.os.tag == .freebsd)) {
+        if (internal_os.xdg.parseTerminalExec(global.args().vector)) |args| {
             const arena_alloc = self._arena.?.allocator();
 
             // First, we add an artificial "-e" so that if we
@@ -5191,7 +5433,7 @@ pub fn loadCliArgs(self: *Config, alloc_gpa: Allocator) !void {
             errdefer builder.deinit(arena_alloc);
             for (args) |arg_raw| {
                 const arg = std.mem.sliceTo(arg_raw, 0);
-                const copy = try arena_alloc.dupeZ(u8, arg);
+                const copy = try arena_alloc.dupeSentinel(u8, arg, 0);
                 try self._replay_steps.append(arena_alloc, .{ .arg = .{ .value = copy } });
                 try builder.append(arena_alloc, copy);
             }
@@ -5227,7 +5469,7 @@ pub fn loadCliArgs(self: *Config, alloc_gpa: Allocator) !void {
     }
 
     // Initialize our CLI iterator.
-    var iter = try cli.args.argsIterator(alloc_gpa);
+    var iter = try cli.args.argsIterator(alloc_gpa, global.args());
     defer iter.deinit();
     try self.loadIter(alloc_gpa, &iter);
 
@@ -5252,8 +5494,12 @@ pub fn loadCliArgs(self: *Config, alloc_gpa: Allocator) !void {
 
     // Any paths referenced from the CLI are relative to the current working
     // directory.
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    try self.expandPaths(try std.fs.cwd().realpath(".", &buf));
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try self.expandPaths(buf[0..try std.Io.Dir.cwd().realPathFile(
+        global.io(),
+        ".",
+        &buf,
+    )]);
 }
 
 /// Load and parse the config files that were added in the "config-file" key.
@@ -5303,8 +5549,7 @@ pub fn loadRecursiveFiles(self: *Config, alloc_gpa: Allocator) !void {
         // We must only load a unique file once
         if (try loaded.fetchPut(path, {}) != null) {
             const diag: cli.Diagnostic = .{
-                .message = try std.fmt.allocPrintSentinel(
-                    arena_alloc,
+                .message = try arena_alloc.printSentinel(
                     "config-file {s}: cycle detected",
                     .{path},
                     0,
@@ -5316,11 +5561,10 @@ pub fn loadRecursiveFiles(self: *Config, alloc_gpa: Allocator) !void {
             continue;
         }
 
-        var file = std.fs.openFileAbsolute(path, .{}) catch |err| {
+        var file = std.Io.Dir.openFileAbsolute(global.io(), path, .{}) catch |err| {
             if (err != error.FileNotFound or !optional) {
                 const diag: cli.Diagnostic = .{
-                    .message = try std.fmt.allocPrintSentinel(
-                        arena_alloc,
+                    .message = try arena_alloc.printSentinel(
                         "error opening config-file {s}: {}",
                         .{ path, err },
                         0,
@@ -5332,15 +5576,14 @@ pub fn loadRecursiveFiles(self: *Config, alloc_gpa: Allocator) !void {
             }
             continue;
         };
-        defer file.close();
+        defer file.close(global.io());
 
-        const stat = try file.stat();
+        const stat = try file.stat(global.io());
         switch (stat.kind) {
             .file => {},
             else => |kind| {
                 const diag: cli.Diagnostic = .{
-                    .message = try std.fmt.allocPrintSentinel(
-                        arena_alloc,
+                    .message = try arena_alloc.printSentinel(
                         "config-file {s}: not reading because file type is {s}",
                         .{ path, @tagName(kind) },
                         0,
@@ -5391,15 +5634,15 @@ pub fn changeConditionalState(
     // If the conditional state between the old and new is the same,
     // then we don't need to do anything.
     relevant: {
-        inline for (@typeInfo(conditional.Key).@"enum".fields) |field| {
-            const key: conditional.Key = @field(conditional.Key, field.name);
+        inline for (@typeInfo(conditional.Key).@"enum".field_names) |field| {
+            const key: conditional.Key = @field(conditional.Key, field);
 
             // Conditional set contains the keys that this config uses. So we
             // only continue if we use this key.
             if (self._conditional_set.contains(key) and !deepEqual(
-                @TypeOf(@field(self._conditional_state, field.name)),
-                @field(self._conditional_state, field.name),
-                @field(new, field.name),
+                @TypeOf(@field(self._conditional_state, field)),
+                @field(self._conditional_state, field),
+                @field(new, field),
             )) {
                 break :relevant;
             }
@@ -5439,17 +5682,17 @@ fn expandPaths(self: *Config, base: []const u8) !void {
     );
 
     // Expand all of our paths
-    inline for (@typeInfo(Config).@"struct".fields) |field| {
-        switch (field.type) {
+    inline for (@typeInfo(Config).@"struct".field_names, @typeInfo(Config).@"struct".field_types) |field, field_type| {
+        switch (field_type) {
             RepeatablePath, Path => {
-                try @field(self, field.name).expand(
+                try @field(self, field).expand(
                     arena_alloc,
                     base,
                     &self._diagnostics,
                 );
             },
             ?RepeatablePath, ?Path => {
-                if (@field(self, field.name)) |*path| {
+                if (@field(self, field)) |*path| {
                     try path.expand(
                         arena_alloc,
                         base,
@@ -5460,6 +5703,24 @@ fn expandPaths(self: *Config, base: []const u8) !void {
             else => {},
         }
     }
+}
+
+/// Expand tilde paths to absolute paths to the user's home directory.
+/// If expansion fails, an error is logged and the original path is returned.
+fn expandHome(path: []const u8, buf: []u8) []const u8 {
+    if (!std.mem.startsWith(u8, path, "~/"))
+        return path;
+
+    var environ_map = global.environMap() catch |err| {
+        log.warn("failed to get environment map for path={f}: {}", .{ internal_os.redact.bytes(path), err });
+        return path;
+    };
+    defer environ_map.deinit();
+
+    return internal_os.expandHome(global.io(), &environ_map, path, buf) catch |err| {
+        log.warn("failed to expand home directory in path={f}: {}", .{ internal_os.redact.bytes(path), err });
+        return path;
+    };
 }
 
 fn loadTheme(self: *Config, theme: Theme) !void {
@@ -5479,7 +5740,7 @@ fn loadTheme(self: *Config, theme: Theme) !void {
     )) orelse return;
     const path = themefile.path;
     const file = themefile.file;
-    defer file.close();
+    defer file.close(global.io());
     const alloc_gpa = self._arena.?.child_allocator;
 
     // From this point onwards, we load the theme and do a bit of a dance
@@ -5507,7 +5768,7 @@ fn loadTheme(self: *Config, theme: Theme) !void {
     // the theme too: a problem, as one that fails in a UTF-8 theme is, not
     // the end of the whole load.
     var buf: [file_read_buffer_len]u8 = undefined;
-    var file_reader = file.reader(&buf);
+    var file_reader = file.reader(global.io(), &buf);
     var decoded: ?[]u8 = null;
     defer if (decoded) |text| alloc_gpa.free(text);
     var decoded_reader: std.Io.Reader = undefined;
@@ -5596,7 +5857,7 @@ fn loadTheme(self: *Config, theme: Theme) !void {
     // The replay re-applies values, not the loader's record of a file it
     // skipped; carry that over before the old arena goes.
     if (self._undecodable_file) |skipped| {
-        new_config._undecodable_file = try new_config._arena.?.allocator().dupeZ(u8, skipped);
+        new_config._undecodable_file = try new_config._arena.?.allocator().dupeSentinel(u8, skipped, 0);
     }
 
     // Success, swap our new config in and free the old.
@@ -5609,14 +5870,17 @@ fn loadTheme(self: *Config, theme: Theme) !void {
 pub fn finalize(self: *Config) !void {
     // The theme read below decides it; an earlier finalize's is stale.
     self._undecodable_theme = null;
+    const alloc = self._arena.?.allocator();
+
     // We always load the theme first because it may set other fields
     // in our config.
-    if (self.theme) |theme| {
+    if (self.theme) |*theme| {
+        try theme.finalize(alloc);
         const different = !std.mem.eql(u8, theme.light, theme.dark);
 
         // Warning: loadTheme will deinit our existing config and replace
         // it so all memory from self prior to this point will be freed.
-        try self.loadTheme(theme);
+        try self.loadTheme(theme.*);
 
         // If we have different light vs dark mode themes, disable
         // window-theme = auto since that breaks it.
@@ -5629,8 +5893,6 @@ pub fn finalize(self: *Config) !void {
             self._conditional_set.insert(.theme);
         }
     }
-
-    const alloc = self._arena.?.allocator();
 
     // Used for a variety of defaults. See the function docs as well the
     // specific variable use sites for more details.
@@ -5692,10 +5954,10 @@ pub fn finalize(self: *Config) !void {
                 // read from SHELL if we're in a probable CLI environment.
                 if (!probable_cli) break :shell_env;
 
-                if (std.process.getEnvVarOwned(alloc, "SHELL")) |value| {
+                if (global.environ().getAlloc(alloc, "SHELL")) |value| {
                     log.info("default shell source=env value={f}", .{internal_os.redact.bytes(value)});
 
-                    const copy = try alloc.dupeZ(u8, value);
+                    const copy = try alloc.dupeSentinel(u8, value, 0);
                     self.command = .{ .shell = copy };
 
                     // If we don't need the working directory, then we can exit now.
@@ -5703,11 +5965,13 @@ pub fn finalize(self: *Config) !void {
                 } else |_| {}
             }
 
-            switch (builtin.os.tag) {
+            switch (builtin.target.os.tag) {
                 .windows => {
                     if (wd == .home and !windows_shell.isWslCommand(self.command.?)) {
+                        var environ_map = try global.environMap();
+                        defer environ_map.deinit();
                         var buf: [std.fs.max_path_bytes]u8 = undefined;
-                        if (try internal_os.home(&buf)) |home| {
+                        if (try internal_os.home(global.io(), &environ_map, &buf)) |home| {
                             wd = .{ .path = try alloc.dupe(u8, home) };
                         } else {
                             wd = .inherit;
@@ -5852,6 +6116,28 @@ fn testFormatChanged(alloc: Allocator, cfg: *const Config) ![]u8 {
     return try buf.toOwnedSlice();
 }
 
+test "windows-opengl-driver defaults to system and accepts only explicit provider names" {
+    const alloc = std.testing.allocator;
+    var defaults = try Config.default(alloc);
+    defer defaults.deinit();
+    try std.testing.expect(defaults.@"windows-opengl-driver" == .system);
+
+    var mesa = try testLoadProfileText(alloc, "windows-opengl-driver = mesa\n");
+    defer mesa.deinit();
+    try std.testing.expect(mesa.@"windows-opengl-driver" == .mesa);
+    const text = try testFormatChanged(alloc, &mesa);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "windows-opengl-driver = mesa") != null);
+
+    var invalid = try testLoadProfileText(alloc, "windows-opengl-driver = .\\opengl32.dll\n");
+    defer invalid.deinit();
+    try std.testing.expect(invalid.@"windows-opengl-driver" == .system);
+    for (invalid._diagnostics.list.items) |diag| {
+        if (std.mem.eql(u8, diag.key, "windows-opengl-driver")) return;
+    }
+    return error.MissingDriverDiagnostic;
+}
+
 /// The user profile example of the design (discussion #529, VS 18), plus
 /// values that a Windows command line holds and a loader must not touch.
 const test_profile_text =
@@ -5874,7 +6160,7 @@ const test_profile_text =
 test "profile keys keep every value exactly as written and format back to the same lines" {
     const testing = std.testing;
     const alloc = testing.allocator;
-    const long_arg = "x" ** 320;
+    const long_arg = &@as([320]u8, @splat('x'));
     const long_line = "profile-command = long: tool.exe " ++ long_arg ++ "\n";
     const text = test_profile_text ++ long_line;
 
@@ -5923,7 +6209,7 @@ test "profile keys: a line of the longest length the reader takes formats to a l
     const max = cli.args.LineIterator.max_line_len;
     const fill = struct {
         fn line(comptime head: []const u8, comptime byte: u8, comptime tail: []const u8) []const u8 {
-            return head ++ [_]u8{byte} ** (max - head.len - tail.len) ++ tail;
+            return head ++ &@as([max - head.len - tail.len]u8, @splat(byte)) ++ tail;
         }
     }.line;
     // Each line is exactly `max` bytes as written, without the optional
@@ -6001,9 +6287,9 @@ test "default-profile, profile-order and profile-hidden load and format back" {
 
 /// Load `files` (name, text), the first as the main config, through the real
 /// file reader and include order, and finalize, as a real load does.
-fn testLoadProfileFiles(alloc: Allocator, dir: std.fs.Dir, files: []const [2][]const u8) !Config {
-    for (files) |file| try dir.writeFile(.{ .sub_path = file[0], .data = file[1] });
-    const path = try dir.realpathAlloc(alloc, files[0][0]);
+fn testLoadProfileFiles(alloc: Allocator, dir: std.Io.Dir, files: []const [2][]const u8) !Config {
+    for (files) |file| try dir.writeFile(std.testing.io, .{ .sub_path = file[0], .data = file[1] });
+    const path = try dir.realPathFileAlloc(std.testing.io, files[0][0], alloc);
     defer alloc.free(path);
     var cfg = try Config.default(alloc);
     errdefer cfg.deinit();
@@ -6172,11 +6458,11 @@ test "profile keys: a line the loader refuses is reported at its line, without i
     // replay before the conditional replay below.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "light", .data = "background = #ffffff\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "background = #000000\n" });
-    const light = try tmp.dir.realpathAlloc(alloc, "light");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "background = #ffffff\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "background = #000000\n" });
+    const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
     defer alloc.free(light);
-    const dark_theme = try tmp.dir.realpathAlloc(alloc, "dark");
+    const dark_theme = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
     defer alloc.free(dark_theme);
     const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\n{s}", .{ light, dark_theme, body });
     defer alloc.free(text);
@@ -6210,6 +6496,179 @@ test "profile keys: a line the loader refuses is reported at its line, without i
     }
 }
 
+test "editor-command: a refused line is a config problem that quotes nothing, and the accepted value stays" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = try @import("editor_command.zig").testProgram(alloc, tmp.dir, "editor.exe");
+    defer alloc.free(exe);
+    const accepted = try std.fmt.allocPrint(alloc, "\"{s}\" -g {{path}}:{{line}}:{{col}}", .{exe});
+    defer alloc.free(accepted);
+    const text = try std.fmt.allocPrint(alloc, "editor-command = {s}\n" ++
+        "editor-command = C:\\Windows\\System32\\cmd.exe /c start secret-token {{path}}\n" ++
+        "editor-command = code --token=hidden-value {{path}}\n" ++
+        "editor-command = \"{s}\" --token=other-value\n", .{ accepted, exe });
+    defer alloc.free(text);
+
+    var cfg = try testLoadProfileText(alloc, text);
+    defer cfg.deinit();
+    const Want = struct { line: usize, message: []const u8 };
+    const wants = [_]Want{
+        .{ .line = 2, .message = "the program would run the file it is given" },
+        .{ .line = 3, .message = "the program must be its full path on a local drive" },
+        .{ .line = 4, .message = "the arguments need {path}" },
+    };
+    var found: usize = 0;
+    for (cfg._diagnostics.list.items) |diag| {
+        if (!std.mem.eql(u8, diag.key, "editor-command")) continue;
+        if (found == wants.len) return error.TestUnexpectedDiagnostic;
+        try testing.expectEqual(wants[found].line, diag.location.file.line);
+        testing.expect(std.mem.startsWith(u8, diag.message, wants[found].message)) catch |err| {
+            std.debug.print("line {d}: {s}\n", .{ wants[found].line, diag.message });
+            return err;
+        };
+        for ([_][]const u8{ "secret-token", "hidden-value", "other-value", "editor.exe" }) |hidden| {
+            try testing.expect(std.mem.indexOf(u8, diag.message, hidden) == null);
+        }
+        found += 1;
+    }
+    try testing.expectEqual(wants.len, found);
+
+    // The first line stays in force, and formats back as written.
+    const editor = cfg.@"editor-command" orelse return error.TestExpectedEditor;
+    try testing.expectEqualStrings(exe, editor.argv[0]);
+    const shown = try testFormatChanged(alloc, &cfg);
+    defer alloc.free(shown);
+    const line = try std.fmt.allocPrint(alloc, "editor-command = {s}\n", .{accepted});
+    defer alloc.free(line);
+    try testing.expect(std.mem.indexOf(u8, shown, line) != null);
+
+    // Unset by default, and an empty value unsets it again.
+    var defaults = try testLoadProfileText(alloc, "");
+    defer defaults.deinit();
+    try testing.expect(defaults.@"editor-command" == null);
+    const cleared_text = try std.fmt.allocPrint(alloc, "editor-command = {s}\neditor-command =\n", .{accepted});
+    defer alloc.free(cleared_text);
+    var cleared = try testLoadProfileText(alloc, cleared_text);
+    defer cleared.deinit();
+    try testing.expect(cleared.@"editor-command" == null);
+}
+
+test "editor-command: a theme switch keeps the load's decision when the program disappears or returns" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = try @import("editor_command.zig").testProgram(alloc, tmp.dir, "editor.exe");
+    defer alloc.free(exe);
+    // Real themes exercise both the switch's replay and loadTheme's.
+    const home = try tmp.dir.realPathFileAlloc(testing.io, ".", alloc);
+    defer alloc.free(home);
+    file_load.test_config_root = home;
+    defer file_load.test_config_root = null;
+    try tmp.dir.createDirPath(testing.io, "noctty/themes");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "noctty/themes/light", .data = "background = #ffffff\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "noctty/themes/dark", .data = "background = #000000\n" });
+    const text = try std.fmt.allocPrint(alloc, "theme = light:light,dark:dark\n" ++
+        "editor-command = \"{s}\" -g {{path}}:{{line}}:{{col}}\n", .{exe});
+    defer alloc.free(text);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "noctty/config.ghostty", .data = text });
+
+    // The app installs a clone and frees the config that was loaded.
+    var installed = installed: {
+        var loaded = try Config.load(alloc);
+        defer loaded.deinit();
+        try testing.expectEqual(0xff, loaded.background.r);
+        try testing.expect(loaded.@"editor-command" != null);
+        break :installed try loaded.clone(alloc);
+    };
+    defer installed.deinit();
+    try tmp.dir.rename("editor.exe", tmp.dir, "away.exe", testing.io);
+
+    // A fresh load of the same input still checks the program on disk.
+    var fresh = try Config.load(alloc);
+    defer fresh.deinit();
+    try testing.expect(fresh.@"editor-command" == null);
+    try testing.expectEqual(1, fresh._diagnostics.list.items.len);
+    try testing.expectEqualStrings("editor-command", fresh._diagnostics.list.items[0].key);
+    try testing.expect(std.mem.startsWith(u8, fresh._diagnostics.list.items[0].message, "the program was not found"));
+
+    var switched = (try installed.changeConditionalState(.{ .theme = .dark })) orelse return error.TestExpectedSwitch;
+    defer switched.deinit();
+    try testing.expectEqual(0, switched.background.r);
+    const editor = switched.@"editor-command" orelse return error.TestExpectedEditor;
+    try testing.expectEqual(3, editor.argv.len);
+    try testing.expectEqualStrings(exe, editor.argv[0]);
+    try testing.expectEqualStrings("{path}:{line}:{col}", editor.argv[2]);
+    try testing.expect(switched._diagnostics.empty());
+
+    // Nor should the refused line take effect just because the file is back.
+    try tmp.dir.rename("away.exe", tmp.dir, "editor.exe", testing.io);
+    var refused = (try fresh.changeConditionalState(.{ .theme = .dark })) orelse return error.TestExpectedSwitch;
+    defer refused.deinit();
+    try testing.expect(refused.@"editor-command" == null);
+    try testing.expectEqual(1, refused._diagnostics.list.items.len);
+    try testing.expectEqualStrings(fresh._diagnostics.list.items[0].message, refused._diagnostics.list.items[0].message);
+    try testing.expectEqual(2, refused._diagnostics.list.items[0].location.file.line);
+}
+
+test "editor-command: the documented lines load through the config file reader, and one that lost its outer quotes says why" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "Microsoft VS Code");
+    const code = try @import("editor_command.zig").testProgram(alloc, tmp.dir, "Microsoft VS Code/Code.exe");
+    defer alloc.free(code);
+    const zed = try @import("editor_command.zig").testProgram(alloc, tmp.dir, "zed.exe");
+    defer alloc.free(zed);
+
+    for ([_]struct { []const u8, []const u8, []const []const u8 }{
+        // docs/windows.md's form: the program quoted, the placeholders not.
+        .{ "editor-command = \"{exe}\" -g {path}:{line}:{col}\n", code, &.{ "-g", "{path}:{line}:{col}" } },
+        // A line that starts and ends with a quote, in one more pair.
+        .{ "editor-command = \"\"{exe}\" --goto \"{path}:{line}:{col}\"\"\n", code, &.{ "--goto", "{path}:{line}:{col}" } },
+        .{ "editor-command = \"\"{exe}\" \"{path}\"\"\n", zed, &.{"{path}"} },
+    }) |case| {
+        const text = try std.mem.replaceOwned(u8, alloc, case[0], "{exe}", case[1]);
+        defer alloc.free(text);
+        var cfg = try testLoadProfileText(alloc, text);
+        defer cfg.deinit();
+        for (cfg._diagnostics.list.items) |diag| try testing.expect(!std.mem.eql(u8, diag.key, "editor-command"));
+        const editor = cfg.@"editor-command" orelse return error.TestExpectedEditor;
+        try testing.expectEqual(case[2].len + 1, editor.argv.len);
+        try testing.expectEqualStrings(case[1], editor.argv[0]);
+        for (case[2], editor.argv[1..]) |want, got| try testing.expectEqualStrings(want, got);
+    }
+
+    // Without that pair the reader takes the outer quotes off: the program
+    // splits at its first space, or takes in the arguments, and the problem
+    // says why. Which problem depends on where the test folder is (a space
+    // in its path splits `zed.exe`'s too, and `C:\tools.exe dir\...` splits
+    // into an `.exe` that is not there), so only the hint is checked.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "editor-command = \"{exe}\" --goto \"{path}:{line}:{col}\"\n", code },
+        .{ "editor-command = \"{exe}\" \"{path}\"\n", zed },
+    }) |case| {
+        const text = try std.mem.replaceOwned(u8, alloc, case[0], "{exe}", case[1]);
+        defer alloc.free(text);
+        var cfg = try testLoadProfileText(alloc, text);
+        defer cfg.deinit();
+        try testing.expect(cfg.@"editor-command" == null);
+        var found = false;
+        for (cfg._diagnostics.list.items) |diag| {
+            if (!std.mem.eql(u8, diag.key, "editor-command")) continue;
+            try testing.expect(std.mem.indexOf(u8, diag.message, "starts and ends with a double quote loses that pair") != null);
+            found = true;
+        }
+        try testing.expect(found);
+    }
+}
+
 test "a config line longer than the reader takes is reported once and the next line loads" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -6223,14 +6682,14 @@ test "a config line longer than the reader takes is reported once and the next l
     // The line ends past the first 2048-byte read buffer and past the
     // second; a three-byte character crosses the limit.
     const prefix = "env = LONG=";
-    const long_env = prefix ++ "x" ** (max - prefix.len - 2) ++ "\xe2\x82\xac";
+    const long_env = prefix ++ &@as([max - prefix.len - 2]u8, @splat('x')) ++ "\xe2\x82\xac";
     // Theme files that exist: `finalize` then swaps in a config rebuilt by
     // replay (`loadTheme`), which `changeConditionalState` replays again.
-    try tmp.dir.writeFile(.{ .sub_path = "light", .data = "background = #ffffff\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "background = #000000\n" });
-    const light = try tmp.dir.realpathAlloc(alloc, "light");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "background = #ffffff\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "background = #000000\n" });
+    const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
     defer alloc.free(light);
-    const dark_theme = try tmp.dir.realpathAlloc(alloc, "dark");
+    const dark_theme = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
     defer alloc.free(dark_theme);
     const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\n" ++
         "env = BEFORE=1\n" ++
@@ -6238,8 +6697,8 @@ test "a config line longer than the reader takes is reported once and the next l
         "title = after the long line\n" ++
         "config-file = missing-include.ghostty\n", .{ light, dark_theme });
     defer alloc.free(text);
-    try tmp.dir.writeFile(.{ .sub_path = "main.ghostty", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "main.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.ghostty", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "main.ghostty", alloc);
     defer alloc.free(path);
     var cfg = try Config.default(alloc);
     defer cfg.deinit();
@@ -6276,7 +6735,7 @@ test "a config line longer than the reader takes is reported once and the next l
     }
 
     // 4094 bytes is still read.
-    const fits = prefix ++ "x" ** (max - prefix.len);
+    const fits = prefix ++ &@as([max - prefix.len]u8, @splat('x'));
     var reader: std.Io.Reader = .fixed(fits ++ "\n");
     var ok = try Config.default(alloc);
     defer ok.deinit();
@@ -6295,20 +6754,20 @@ test "a theme file's problems are its own and are reported once, however the con
     // Three problems of the light theme: an over-long line (a problem that
     // is only a replay step), an unknown key and a refused profile line
     // (both parse problems of a line that is replayed).
-    const long = "background = #" ++ "1" ** (cli.args.LineIterator.max_line_len - "background = #".len + 1);
-    try tmp.dir.writeFile(.{ .sub_path = "light", .data = long ++ "\nforeground = #111111\n" ++
+    const long = "background = #" ++ &@as([cli.args.LineIterator.max_line_len - "background = #".len + 1]u8, @splat('1'));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = long ++ "\nforeground = #111111\n" ++
         "foo-bogus = 1\nprofile-command = C:\\Tools\\x.exe\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "foreground = #eeeeee\n" });
-    const light = try tmp.dir.realpathAlloc(alloc, "light");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "foreground = #eeeeee\n" });
+    const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
     defer alloc.free(light);
-    const dark_theme = try tmp.dir.realpathAlloc(alloc, "dark");
+    const dark_theme = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
     defer alloc.free(dark_theme);
     // And one of the main file, which every config keeps.
     const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\n" ++
         "config-file = missing-include.ghostty\n", .{ light, dark_theme });
     defer alloc.free(text);
-    try tmp.dir.writeFile(.{ .sub_path = "main.ghostty", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "main.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.ghostty", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "main.ghostty", alloc);
     defer alloc.free(path);
 
     // Start light and start dark (a cold start in that mode), finalize twice
@@ -6381,7 +6840,7 @@ test "a theme file's problems are its own and are reported once, however the con
 /// `docs/windows.md` (and its subsections), read from the checkout at test
 /// time (`zig build test` runs from its root), joined in order.
 fn testDocExamples(alloc: Allocator, comptime heading: []const u8, blocks: *usize) ![]u8 {
-    const raw = std.fs.cwd().readFileAlloc(alloc, "docs/windows.md", 4 << 20) catch |err| {
+    const raw = std.Io.Dir.cwd().readFileAlloc(std.testing.io, "docs/windows.md", alloc, .limited(4 << 20)) catch |err| {
         std.debug.print("cannot read docs/windows.md from the current directory: {}\n", .{err});
         return err;
     };
@@ -6421,8 +6880,8 @@ test "every example in the user profile docs loads with no problem" {
     // not read: a load reads includes in a later step).
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
     var cfg = try Config.default(alloc);
     defer cfg.deinit();
@@ -6493,6 +6952,24 @@ pub fn consumeManuallyHook(
     return pane_launch.consume(self, alloc, arg, iter);
 }
 
+/// Record the result of the field parse on the argument parseManuallyHook
+/// just saved. The editor's program is checked on disk, so parsing the same
+/// text again on a theme switch could lose a good editor or accept a bad line.
+pub fn parsedFieldHook(self: *Config, alloc: Allocator, key: []const u8, problem: ?cli.Diagnostic) Allocator.Error!void {
+    if (!std.mem.eql(u8, key, "editor-command")) return;
+    const arg = &self._replay_steps.items[self._replay_steps.items.len - 1].arg;
+    if (problem) |diag| {
+        // Keep the argument for origin.fileSteps and replay only the problem.
+        arg.editor = .refused;
+        try self._replay_steps.append(alloc, .{ .diagnostic = diag });
+    } else if (self.@"editor-command") |editor| {
+        const saved = try alloc.create(EditorCommand);
+        saved.* = editor;
+        arg.editor = .{ .accepted = saved };
+    }
+    // An empty value needs no record. Replaying it always resets the field.
+}
+
 /// Callback for src/cli/args.zig to allow us to handle special cases
 /// like `--help` or `-e`. Returns "false" if the CLI parsing should halt.
 pub fn parseManuallyHook(
@@ -6524,7 +7001,7 @@ pub fn parseManuallyHook(
         errdefer command.deinit(alloc);
 
         while (iter.next()) |param| {
-            const copy = try alloc.dupeZ(u8, param);
+            const copy = try alloc.dupeSentinel(u8, param, 0);
             try self._replay_steps.append(alloc, .{ .arg = .{
                 .value = copy,
                 .location = try cli.Location.fromIter(iter, alloc),
@@ -6535,8 +7012,7 @@ pub fn parseManuallyHook(
         if (command.items.len == 0) {
             try self._diagnostics.append(alloc, .{
                 .location = try cli.Location.fromIter(iter, alloc),
-                .message = try std.fmt.allocPrintSentinel(
-                    alloc,
+                .message = try alloc.printSentinel(
                     "missing command after {s}",
                     .{arg},
                     0,
@@ -6562,7 +7038,7 @@ pub fn parseManuallyHook(
     try self._replay_steps.append(
         alloc,
         .{ .arg = .{
-            .value = try alloc.dupeZ(u8, arg),
+            .value = try alloc.dupeSentinel(u8, arg, 0),
             .location = try cli.Location.fromIter(iter, alloc),
         } },
     );
@@ -6575,11 +7051,54 @@ test "handoff embedding switch is consumed by Windows config parsing" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     var cfg = try Config.default(std.testing.allocator);
     defer cfg.deinit();
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(std.testing.allocator, "-Embedding");
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(std.testing.allocator, "-Embedding");
     defer iter.deinit();
     try cli.args.parse(Config, std.testing.allocator, &cfg, &iter);
     try std.testing.expect(cfg._diagnostics.empty());
     try std.testing.expectEqual(@as(usize, 0), cfg._replay_steps.items.len);
+}
+
+test "a command line's notification flags are read byte for byte" {
+    // The reference for the accessibility leaf's run-time check
+    // (`Get-AccessibilitySaveLaunchVerdict`, EVIDENCE-TOAST-FOREGROUND in
+    // docs/agents/log/test-harnesses.md): the same command lines, split as
+    // `loadCliArgs` splits them (Zig's ArgIteratorWindows, the program name
+    // dropped). Keys and values compare as bytes, so a soft hyphen or a
+    // control character inside `false` leaves the default on, and `-` U+00AD
+    // `e` is no `-e`: parsing goes on past it.
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const unicode = std.unicode;
+    const Case = struct {
+        line: []const u16,
+        desktop: bool,
+        clipboard_copy: bool,
+        config_reload: bool,
+    };
+    const launch = "\"C:\\noctty\\noctty.exe\" --single-instance=false --class=noctty-accessibility-settings-save-0 --command=cmd.exe";
+    // The literals convert at compile time, past the default branch quota.
+    const cases = comptime cases: {
+        @setEvalBranchQuota(100_000);
+        break :cases [_]Case{
+            .{ .line = unicode.utf8ToUtf16LeStringLiteral(launch ++ " --app-notifications=false --desktop-notifications=false"), .desktop = false, .clipboard_copy = false, .config_reload = false },
+            .{ .line = unicode.utf8ToUtf16LeStringLiteral(launch ++ " --app-notifications=fa\u{00AD}lse --desktop-notifications=false"), .desktop = false, .clipboard_copy = true, .config_reload = true },
+            .{ .line = unicode.utf8ToUtf16LeStringLiteral(launch ++ " --app-notifications=fa\x01lse --desktop-notifications=false"), .desktop = false, .clipboard_copy = true, .config_reload = true },
+            .{ .line = unicode.utf8ToUtf16LeStringLiteral(launch ++ " --app-notifications=false --desktop-notifications=false -\u{00AD}e --app-notifications=true"), .desktop = false, .clipboard_copy = true, .config_reload = true },
+            .{ .line = unicode.utf8ToUtf16LeStringLiteral(launch ++ " --app-notifications=false --desktop-notifications=false -e cmd.exe --app-notifications=true"), .desktop = false, .clipboard_copy = false, .config_reload = false },
+            .{ .line = unicode.utf8ToUtf16LeStringLiteral("C:\\x\"y --app-notifications=false --desktop-notifications=false"), .desktop = true, .clipboard_copy = true, .config_reload = true },
+        };
+    };
+    for (cases) |case| {
+        var cfg = try Config.default(std.testing.allocator);
+        defer cfg.deinit();
+        var windows_iter = try std.process.Args.Iterator.Windows.init(std.testing.allocator, case.line);
+        _ = windows_iter.next();
+        var iter: cli.args.ArgsIterator(std.process.Args.Iterator.Windows) = .{ .iterator = windows_iter };
+        defer iter.deinit();
+        try cli.args.parse(Config, std.testing.allocator, &cfg, &iter);
+        try std.testing.expectEqual(case.desktop, cfg.@"desktop-notifications");
+        try std.testing.expectEqual(case.clipboard_copy, cfg.@"app-notifications".@"clipboard-copy");
+        try std.testing.expectEqual(case.config_reload, cfg.@"app-notifications".@"config-reload");
+    }
 }
 
 fn compatGtkTabsLocation(
@@ -6679,6 +7198,31 @@ fn compatBoldIsBright(
     return true;
 }
 
+fn compatCopyOnSelect(
+    self: *Config,
+    alloc: Allocator,
+    key: []const u8,
+    value: ?[]const u8,
+) bool {
+    _ = alloc;
+    assert(std.mem.eql(u8, key, "copy-on-select"));
+
+    if (std.mem.eql(u8, value orelse "", "true")) {
+        self.@"copy-on-select" = switch (builtin.target.os.tag) {
+            .linux, .freebsd => .primary,
+            else => .clipboard,
+        };
+        return true;
+    }
+
+    if (std.mem.eql(u8, value orelse "", "false")) {
+        self.@"copy-on-select" = .none;
+        return true;
+    }
+
+    return false;
+}
+
 /// Add a diagnostic message to the config with the given string.
 /// This is always added with a location of "none".
 pub fn addDiagnosticFmt(
@@ -6688,8 +7232,7 @@ pub fn addDiagnosticFmt(
 ) Allocator.Error!void {
     const alloc = self._arena.?.allocator();
     try self._diagnostics.append(alloc, .{
-        .message = try std.fmt.allocPrintSentinel(
-            alloc,
+        .message = try alloc.printSentinel(
             fmt,
             args,
             0,
@@ -6737,12 +7280,12 @@ pub fn clone(
     const alloc_arena = result._arena.?.allocator();
 
     // Copy our values
-    inline for (@typeInfo(Config).@"struct".fields) |field| {
-        if (!@hasField(Key, field.name)) continue;
-        @field(result, field.name) = try cloneValue(
+    inline for (@typeInfo(Config).@"struct".field_names, @typeInfo(Config).@"struct".field_types) |field, field_type| {
+        if (!@hasField(Key, field)) continue;
+        @field(result, field) = try cloneValue(
             alloc_arena,
-            field.type,
-            @field(self, field.name),
+            field_type,
+            @field(self, field),
         );
     }
 
@@ -6754,11 +7297,11 @@ pub fn clone(
     result._launch = try self._launch.clone(alloc_arena);
     if (self._e_command) |words| {
         const copy = try alloc_arena.alloc([:0]const u8, words.len);
-        for (words, copy) |word, *slot| slot.* = try alloc_arena.dupeZ(u8, word);
+        for (words, copy) |word, *slot| slot.* = try alloc_arena.dupeSentinel(u8, word, 0);
         result._e_command = copy;
     }
-    if (self._undecodable_file) |skipped| result._undecodable_file = try alloc_arena.dupeZ(u8, skipped);
-    if (self._undecodable_theme) |skipped| result._undecodable_theme = try alloc_arena.dupeZ(u8, skipped);
+    if (self._undecodable_file) |skipped| result._undecodable_file = try alloc_arena.dupeSentinel(u8, skipped, 0);
+    if (self._undecodable_theme) |skipped| result._undecodable_theme = try alloc_arena.dupeSentinel(u8, skipped, 0);
 
     // Preserve our replay steps. We copy them exactly to also preserve
     // the exact conditionals required for some steps.
@@ -6787,7 +7330,7 @@ fn cloneValue(
     // Do known named types first
     switch (T) {
         []const u8 => return try alloc.dupe(u8, src),
-        [:0]const u8 => return try alloc.dupeZ(u8, src),
+        [:0]const u8 => return try alloc.dupeSentinel(u8, src, 0),
 
         else => {},
     }
@@ -6841,20 +7384,20 @@ pub fn changeIterator(old: *const Config, new: *const Config) ChangeIterator {
 pub fn changed(self: *const Config, new: *const Config, comptime key: Key) bool {
     // Get the field at comptime
     const field = comptime field: {
-        const fields = std.meta.fields(Config);
-        for (fields) |field| {
-            if (!@hasField(Key, field.name)) continue;
-            if (@field(Key, field.name) == key) {
-                break :field field;
+        const fields = @typeInfo(Config).@"struct".field_names;
+        for (fields) |field_name| {
+            if (!@hasField(Key, field_name)) continue;
+            if (@field(Key, field_name) == key) {
+                break :field field_name;
             }
         }
 
         unreachable;
     };
 
-    const old_value = @field(self, field.name);
-    const new_value = @field(new, field.name);
-    return !deepEqual(field.type, old_value, new_value);
+    const old_value = @field(self, field);
+    const new_value = @field(new, field);
+    return !deepEqual(@FieldType(Config, field), old_value, new_value);
 }
 
 /// This yields a key for every changed field between old and new.
@@ -6864,14 +7407,14 @@ pub const ChangeIterator = struct {
     i: usize = 0,
 
     pub fn next(self: *ChangeIterator) ?Key {
-        const fields = comptime std.meta.fields(Config);
+        const fields = comptime @typeInfo(Config).@"struct".field_names;
         while (self.i < fields.len) {
             switch (self.i) {
                 inline 0...(fields.len - 1) => |i| {
                     const field = fields[i];
                     self.i += 1;
-                    if (!@hasField(Key, field.name)) continue;
-                    const key = @field(Key, field.name);
+                    if (!@hasField(Key, field)) continue;
+                    const key = @field(Key, field);
                     if (self.old.changed(self.new, key)) return key;
                 },
 
@@ -6892,14 +7435,17 @@ fn probableCliEnvironment() bool {
     // explicit runtime decisions for shell/working-directory behavior.
     if (builtin.os.tag == .windows) return false;
 
-    // If we have TERM_PROGRAM set to a non-empty value, we assume
-    // a graphical terminal environment.
-    if (std.posix.getenv("TERM_PROGRAM")) |v| {
-        if (v.len > 0) return true;
-    }
+    // If we have TERM_PROGRAM set to a non-empty value, we assume a graphical
+    // terminal environment.
+    //
+    // TODO: This is not available on WASI without libc due to the memory
+    // allocation requirement. This restricts this function to said platforms.
+    // To be fair, the legacy getenv path had more restrictive issues (no WASI
+    // period, or Windows for that matter).
+    if (global.environ().containsUnemptyConstant("TERM_PROGRAM")) return true;
 
     // CLI arguments makes things probable
-    if (std.os.argv.len > 1) return true;
+    if (global.args().vector.len > 1) return true;
 
     // Unlikely CLI environment
     return false;
@@ -6912,6 +7458,13 @@ const Replay = struct {
         arg: struct {
             value: [:0]const u8,
             location: cli.Location = .none,
+            /// Only for the original inputs. A theme's own arguments become
+            /// conditional_arg and the selected theme is read afresh.
+            editor: union(enum) {
+                none,
+                accepted: *const EditorCommand,
+                refused,
+            } = .none,
         },
 
         /// A base path to expand relative paths against.
@@ -6964,8 +7517,16 @@ const Replay = struct {
                 .@"-e" => |v| .{ .@"-e" = try v.clone(alloc) },
                 .diagnostic => |v| .{ .diagnostic = try v.clone(alloc) },
                 .arg => |v| .{ .arg = .{
-                    .value = try alloc.dupeZ(u8, v.value),
+                    .value = try alloc.dupeSentinel(u8, v.value, 0),
                     .location = try v.location.clone(alloc),
+                    .editor = switch (v.editor) {
+                        .accepted => |editor| saved: {
+                            const copy = try alloc.create(EditorCommand);
+                            copy.* = try editor.clone(alloc);
+                            break :saved .{ .accepted = copy };
+                        },
+                        else => v.editor,
+                    },
                 } },
                 .expand => |v| .{ .expand = try alloc.dupe(u8, v) },
                 .conditional_arg => |v| conditional: {
@@ -6992,11 +7553,9 @@ const Replay = struct {
         /// those, from the theme file's lines, so they are a theme read by
         /// an earlier `loadTheme`; set when the theme has just been read.
         skip_theme_lines: bool = false,
-        /// A problem the replay could not copy into the config it rebuilds,
-        /// for want of memory. The replay stops there, and `loadReplay`
-        /// fails: a rebuilt config without a problem the load recorded would
-        /// look whole (Settings' save checks read those problems), so it is
-        /// not made at all (CONFIG-REPLAY-DIAG-FAIL-CLOSED).
+        /// A step the replay could not copy for want of memory. Stop and fail
+        /// `loadReplay` rather than lose an editor or a recorded problem that
+        /// Settings' save checks read (CONFIG-REPLAY-DIAG-FAIL-CLOSED).
         failed: ?Allocator.Error = null,
 
         pub fn location(self: *const Self, alloc: Allocator) Allocator.Error!?cli.Location {
@@ -7006,7 +7565,7 @@ const Replay = struct {
 
         /// End the replay here, recording why (`failed`).
         fn stop(self: *Self, err: Allocator.Error) ?[]const u8 {
-            log.warn("replay stopped: a recorded problem could not be copied err={}", .{err});
+            log.warn("replay stopped: a recorded step could not be copied err={}", .{err});
             self.failed = err;
             self.idx = self.slice.len;
             return null;
@@ -7051,6 +7610,16 @@ const Replay = struct {
                     },
 
                     .arg => |arg| {
+                        // Apply the original decision in order, over the new
+                        // theme. A refused line sets nothing and its recorded
+                        // diagnostic follows. Keep the step for the next switch.
+                        if (arg.editor != .none) {
+                            const alloc = self.config._arena.?.allocator();
+                            const step = self.slice[self.idx].clone(alloc) catch |err| return self.stop(err);
+                            self.config._replay_steps.append(alloc, step) catch |err| return self.stop(err);
+                            if (step.arg.editor == .accepted) self.config.@"editor-command" = step.arg.editor.accepted.*;
+                            continue;
+                        }
                         self.current_location = arg.location;
                         return arg.value;
                     },
@@ -7219,8 +7788,17 @@ pub const WorkingDirectory = union(enum) {
 
         if (!std.mem.startsWith(u8, path, "~/")) return;
 
+        var environ_map = global.environMap() catch |err| {
+            log.warn(
+                "error expanding home directory for working-directory path={f}: {}",
+                .{ internal_os.redact.bytes(path), err },
+            );
+            return;
+        };
+        defer environ_map.deinit();
+
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const expanded = internal_os.expandHome(path, &buf) catch |err| {
+        const expanded = internal_os.expandHome(global.io(), &environ_map, path, &buf) catch |err| {
             log.warn(
                 "error expanding home directory for working-directory path={f}: {}",
                 .{ internal_os.redact.bytes(path), err },
@@ -7279,13 +7857,17 @@ pub const WorkingDirectory = union(enum) {
         var arena = ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
+        var environ_map = try testing.environ.createMap(testing.allocator);
+        defer environ_map.deinit();
 
         {
             var wd: Self = .{ .path = "~/projects/ghostty" };
             try wd.finalize(alloc);
 
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const expected = internal_os.expandHome(
+                testing.io,
+                &environ_map,
                 "~/projects/ghostty",
                 &buf,
             ) catch "~/projects/ghostty";
@@ -7321,16 +7903,8 @@ pub const Color = struct {
 
     pub fn parseCLI(input_: ?[]const u8) !Color {
         const input = input_ orelse return error.ValueRequired;
-        // Trim any whitespace before processing
-        const trimmed = std.mem.trim(u8, input, " \t");
-
-        if (terminal.x11_color.map.get(trimmed)) |rgb| return .{
-            .r = rgb.r,
-            .g = rgb.g,
-            .b = rgb.b,
-        };
-
-        return fromHex(trimmed);
+        const rgb: terminal.color.RGB = terminal.color.RGB.parse(input) catch return error.InvalidValue;
+        return .{ .r = rgb.r, .g = rgb.g, .b = rgb.b };
     }
 
     /// Deep copy of the struct. Required by Config.
@@ -7354,55 +7928,22 @@ pub const Color = struct {
 
     /// Format the color as a string.
     pub fn formatBuf(self: Color, buf: []u8) Allocator.Error![]const u8 {
-        return std.fmt.bufPrint(
+        return std.mem.print(
             buf,
             "#{x:0>2}{x:0>2}{x:0>2}",
             .{ self.r, self.g, self.b },
         ) catch error.OutOfMemory;
     }
 
-    /// fromHex parses a color from a hex value such as #RRGGBB. The "#"
-    /// is optional.
-    pub fn fromHex(input: []const u8) !Color {
-        // Trim the beginning '#' if it exists
-        const trimmed = if (input.len != 0 and input[0] == '#') input[1..] else input;
-        if (trimmed.len != 6 and trimmed.len != 3) return error.InvalidValue;
-
-        // Expand short hex values to full hex values
-        const rgb: []const u8 = if (trimmed.len == 3) &.{
-            trimmed[0], trimmed[0],
-            trimmed[1], trimmed[1],
-            trimmed[2], trimmed[2],
-        } else trimmed;
-
-        // Parse the colors two at a time.
-        var result: Color = undefined;
-        comptime var i: usize = 0;
-        inline while (i < 6) : (i += 2) {
-            const v: u8 =
-                ((try std.fmt.charToDigit(rgb[i], 16)) * 16) +
-                try std.fmt.charToDigit(rgb[i + 1], 16);
-
-            @field(result, switch (i) {
-                0 => "r",
-                2 => "g",
-                4 => "b",
-                else => unreachable,
-            }) = v;
-        }
-
-        return result;
-    }
-
-    test "fromHex" {
+    test "parseCLI hex" {
         const testing = std.testing;
 
-        try testing.expectEqual(Color{ .r = 0, .g = 0, .b = 0 }, try Color.fromHex("#000000"));
-        try testing.expectEqual(Color{ .r = 10, .g = 11, .b = 12 }, try Color.fromHex("#0A0B0C"));
-        try testing.expectEqual(Color{ .r = 10, .g = 11, .b = 12 }, try Color.fromHex("0A0B0C"));
-        try testing.expectEqual(Color{ .r = 255, .g = 255, .b = 255 }, try Color.fromHex("FFFFFF"));
-        try testing.expectEqual(Color{ .r = 255, .g = 255, .b = 255 }, try Color.fromHex("FFF"));
-        try testing.expectEqual(Color{ .r = 51, .g = 68, .b = 85 }, try Color.fromHex("#345"));
+        try testing.expectEqual(Color{ .r = 0, .g = 0, .b = 0 }, try Color.parseCLI("#000000"));
+        try testing.expectEqual(Color{ .r = 10, .g = 11, .b = 12 }, try Color.parseCLI("#0A0B0C"));
+        try testing.expectEqual(Color{ .r = 10, .g = 11, .b = 12 }, try Color.parseCLI("0A0B0C"));
+        try testing.expectEqual(Color{ .r = 255, .g = 255, .b = 255 }, try Color.parseCLI("FFFFFF"));
+        try testing.expectEqual(Color{ .r = 255, .g = 255, .b = 255 }, try Color.parseCLI("FFF"));
+        try testing.expectEqual(Color{ .r = 51, .g = 68, .b = 85 }, try Color.parseCLI("#345"));
     }
 
     test "parseCLI from name" {
@@ -7561,8 +8102,8 @@ pub const BoldColor = union(enum) {
 pub const ColorList = struct {
     const Self = @This();
 
-    colors: std.ArrayListUnmanaged(Color) = .{},
-    colors_c: std.ArrayListUnmanaged(Color.C) = .{},
+    colors: std.ArrayList(Color) = .empty,
+    colors_c: std.ArrayList(Color.C) = .empty,
 
     /// ghostty_config_color_list_s
     pub const C = extern struct {
@@ -7723,7 +8264,7 @@ pub const Palette = struct {
     value: terminal.color.Palette = terminal.color.default,
 
     /// Keep track of which indexes were manually set by the user.
-    mask: terminal.color.PaletteMask = .initEmpty(),
+    mask: terminal.color.PaletteMask = .empty,
 
     /// ghostty_config_palette_s
     pub const C = extern struct {
@@ -7748,20 +8289,12 @@ pub const Palette = struct {
         input: ?[]const u8,
     ) !void {
         const value = input orelse return error.ValueRequired;
-        const eqlIdx = std.mem.indexOf(u8, value, "=") orelse
-            return error.InvalidValue;
-
-        // Parse the key part (trim whitespace)
-        const key = try std.fmt.parseInt(
-            u8,
-            std.mem.trim(u8, value[0..eqlIdx], " \t"),
-            0,
-        );
-
-        // Parse the color part (Color.parseCLI will handle whitespace)
-        const rgb = try Color.parseCLI(value[eqlIdx + 1 ..]);
-        self.value[key] = .{ .r = rgb.r, .g = rgb.g, .b = rgb.b };
-        self.mask.set(key);
+        const entry = terminal.color.parsePaletteEntry(value) catch |err| switch (err) {
+            error.Overflow => return error.Overflow,
+            error.InvalidFormat => return error.InvalidValue,
+        };
+        self.value[entry.index] = entry.color;
+        self.mask.set(entry.index);
     }
 
     /// Deep copy of the struct. Required by Config.
@@ -7780,7 +8313,7 @@ pub const Palette = struct {
         for (0.., self.value) |k, v| {
             try formatter.formatEntry(
                 []const u8,
-                std.fmt.bufPrint(
+                std.mem.print(
                     &buf,
                     "{d}=#{x:0>2}{x:0>2}{x:0>2}",
                     .{ k, v.r, v.g, v.b },
@@ -7883,7 +8416,7 @@ pub const RepeatableString = struct {
     const Self = @This();
 
     // Allocator for the list is the arena for the parent config.
-    list: std.ArrayListUnmanaged([:0]const u8) = .{},
+    list: std.ArrayList([:0]const u8) = .empty,
 
     // If true, then the next value will clear the list and start over
     // rather than append. This is a bit of a hack but is here to make
@@ -7905,7 +8438,7 @@ pub const RepeatableString = struct {
             self.overwrite_next = false;
         }
 
-        const copy = try alloc.dupeZ(u8, value);
+        const copy = try alloc.dupeSentinel(u8, value, 0);
         try self.list.append(alloc, copy);
     }
 
@@ -7921,7 +8454,7 @@ pub const RepeatableString = struct {
             list.deinit(alloc);
         }
         for (self.list.items) |item| {
-            const copy = try alloc.dupeZ(u8, item);
+            const copy = try alloc.dupeSentinel(u8, item, 0);
             list.appendAssumeCapacity(copy);
         }
 
@@ -8038,32 +8571,8 @@ pub const RepeatableString = struct {
 pub const SelectionWordChars = struct {
     const Self = @This();
 
-    /// Default boundary characters: ` \t'"│`|:;,()[]{}<>$`
-    const default_codepoints = [_]u21{
-        0, // null
-        ' ', // space
-        '\t', // tab
-        '\'', // single quote
-        '"', // double quote
-        '│', // U+2502 box drawing
-        '`', // backtick
-        '|', // pipe
-        ':', // colon
-        ';', // semicolon
-        ',', // comma
-        '(', // left paren
-        ')', // right paren
-        '[', // left bracket
-        ']', // right bracket
-        '{', // left brace
-        '}', // right brace
-        '<', // less than
-        '>', // greater than
-        '$', // dollar
-    };
-
     /// The parsed codepoints. Always includes null (U+0000) at index 0.
-    codepoints: []const u21 = &default_codepoints,
+    codepoints: []const u21 = &terminal.selection_codepoints.default_word_boundaries,
 
     pub fn parseCLI(self: *Self, alloc: Allocator, input: ?[]const u8) !void {
         const value = input orelse return error.ValueRequired;
@@ -8179,6 +8688,21 @@ pub const SelectionWordChars = struct {
         try testing.expectEqual(@as(u21, '│'), chars.codepoints[1]);
         try testing.expectEqual(@as(u21, ';'), chars.codepoints[2]);
     }
+
+    test "parseCLI truncated UTF-8" {
+        const testing = std.testing;
+        for ([_][]const u8{
+            "\xc2",
+            "\xe2",
+            "\xe2\x94",
+            "\xf0",
+            "\xf0\x9f",
+            "\xf0\x9f\x98",
+        }) |input| {
+            var chars: Self = .{};
+            try testing.expectError(error.InvalidValue, chars.parseCLI(testing.allocator, input));
+        }
+    }
 };
 
 /// FontVariation is a repeatable configuration value that sets a single
@@ -8197,7 +8721,7 @@ pub const RepeatableFontVariation = struct {
     const Self = @This();
 
     // Allocator for the list is the arena for the parent config.
-    list: std.ArrayListUnmanaged(FontVariation) = .{},
+    list: std.ArrayListUnmanaged(FontVariation) = .empty,
 
     pub fn parseCLI(self: *Self, alloc: Allocator, input_: ?[]const u8) !void {
         const input = input_ orelse return error.ValueRequired;
@@ -8241,7 +8765,7 @@ pub const RepeatableFontVariation = struct {
 
         var buf: [128]u8 = undefined;
         for (self.list.items) |value| {
-            const str = std.fmt.bufPrint(&buf, "{s}={d}", .{
+            const str = std.mem.print(&buf, "{s}={d}", .{
                 value.id.str(),
                 value.value,
             }) catch return error.OutOfMemory;
@@ -8307,6 +8831,22 @@ pub const RepeatableFontVariation = struct {
     }
 };
 
+/// Returns true if the given key event would trigger a keybinding
+/// if it were to be processed. This is useful for determining if
+/// a key event should be sent to the terminal or not.
+pub fn keyEventIsBinding(
+    self: *Config,
+    event: inputpkg.KeyEvent,
+) bool {
+    switch (event.action) {
+        .release => return false,
+        .press, .repeat => {},
+    }
+
+    // If we have a keybinding for this event then we return true.
+    return self.keybind.set.getEvent(event) != null;
+}
+
 /// Stores a set of keybinds.
 pub const Keybinds = struct {
     set: inputpkg.Binding.Set = .{},
@@ -8342,7 +8882,7 @@ pub const Keybinds = struct {
         try self.set.put(
             alloc,
             .{ .key = .{ .unicode = ',' }, .mods = inputpkg.ctrlOrSuper(.{}) },
-            .{ .open_config = {} },
+            .{ .open_config = .default },
         );
 
         {
@@ -9474,10 +10014,10 @@ pub const Keybinds = struct {
     ) !void {
         try formatter.writer.writeAll("\n");
         const name = @tagName(action);
-        inline for (@typeInfo(help_strings.KeybindAction).@"struct".decls) |decl| {
-            if (std.mem.eql(u8, decl.name, name)) {
-                const help = @field(help_strings.KeybindAction, decl.name);
-                try formatter.writer.writeAll("# " ++ decl.name ++ "\n");
+        inline for (@typeInfo(help_strings.KeybindAction).@"struct".decl_names) |decl| {
+            if (std.mem.eql(u8, decl, name)) {
+                const help = @field(help_strings.KeybindAction, decl);
+                try formatter.writer.writeAll("# " ++ decl ++ "\n");
                 var lines = std.mem.splitScalar(u8, help, '\n');
                 while (lines.next()) |line| {
                     try formatter.writer.writeAll("#   ");
@@ -10287,7 +10827,7 @@ pub const RepeatableCodepointMap = struct {
         const whitespace = " \t";
         const key = std.mem.trim(u8, input[0..eql_idx], whitespace);
         const value = std.mem.trim(u8, input[eql_idx + 1 ..], whitespace);
-        const valueZ = try alloc.dupeZ(u8, value);
+        const valueZ = try alloc.dupeSentinel(u8, value, 0);
 
         var p: UnicodeRangeParser = .{ .input = key };
         while (try p.next()) |range| {
@@ -10335,7 +10875,7 @@ pub const RepeatableCodepointMap = struct {
             if (range[0] == range[1]) {
                 try formatter.formatEntry(
                     []const u8,
-                    std.fmt.bufPrint(
+                    std.mem.print(
                         &buf,
                         "U+{X:0>4}={s}",
                         .{
@@ -10347,7 +10887,7 @@ pub const RepeatableCodepointMap = struct {
             } else {
                 try formatter.formatEntry(
                     []const u8,
-                    std.fmt.bufPrint(
+                    std.mem.print(
                         &buf,
                         "U+{X:0>4}-U+{X:0>4}={s}",
                         .{
@@ -10624,14 +11164,14 @@ pub const RepeatableClipboardCodepointMap = struct {
         const replacements = self.map.list.items(.replacement);
         for (ranges, replacements) |range, replacement| {
             const value_str = switch (replacement) {
-                .codepoint => |cp| try std.fmt.bufPrint(&value_buf, "U+{X:0>4}", .{cp}),
+                .codepoint => |cp| try std.mem.print(&value_buf, "U+{X:0>4}", .{cp}),
                 .string => |s| s,
             };
 
             if (range[0] == range[1]) {
                 try formatter.formatEntry(
                     []const u8,
-                    std.fmt.bufPrint(
+                    std.mem.print(
                         &buf,
                         "U+{X:0>4}={s}",
                         .{ range[0], value_str },
@@ -10640,7 +11180,7 @@ pub const RepeatableClipboardCodepointMap = struct {
             } else {
                 try formatter.formatEntry(
                     []const u8,
-                    std.fmt.bufPrint(
+                    std.mem.print(
                         &buf,
                         "U+{X:0>4}-U+{X:0>4}={s}",
                         .{ range[0], range[1], value_str },
@@ -10758,7 +11298,7 @@ pub const FontStyle = union(enum) {
             return;
         }
 
-        const nameZ = try alloc.dupeZ(u8, value);
+        const nameZ = try alloc.dupeSentinel(u8, value, 0);
         self.* = .{ .name = nameZ };
     }
 
@@ -10775,7 +11315,7 @@ pub const FontStyle = union(enum) {
     pub fn clone(self: Self, alloc: Allocator) Allocator.Error!Self {
         return switch (self) {
             .default, .false => self,
-            .name => |v| .{ .name = try alloc.dupeZ(u8, v) },
+            .name => |v| .{ .name = try alloc.dupeSentinel(u8, v, 0) },
         };
     }
 
@@ -10868,7 +11408,7 @@ pub const FontShapingBreak = packed struct {
 pub const RepeatableLink = struct {
     const Self = @This();
 
-    links: std.ArrayListUnmanaged(inputpkg.Link) = .{},
+    links: std.ArrayList(inputpkg.Link) = .empty,
 
     pub fn parseCLI(self: *Self, alloc: Allocator, input_: ?[]const u8) !void {
         const regex = try parseOptionalRegexEntry(alloc, input_) orelse {
@@ -11066,7 +11606,7 @@ fn parseOptionalRegexEntry(alloc: Allocator, input_: ?[]const u8) !?[]const u8 {
 pub const QuickSelectPatterns = struct {
     const Self = @This();
 
-    list: std.ArrayListUnmanaged([]const u8) = .{},
+    list: std.ArrayListUnmanaged([]const u8) = .empty,
 
     pub fn parseCLI(self: *Self, alloc: Allocator, input_: ?[]const u8) !void {
         const regex = try parseOptionalRegexEntry(alloc, input_) orelse {
@@ -11152,7 +11692,7 @@ pub const QuickSelectAlphabet = struct {
     pub fn validate(alphabet: []const u8) Error!void {
         if (alphabet.len == 0) return error.EmptyAlphabet;
         if (alphabet.len == 1) return error.AlphabetTooShort;
-        var seen = [_]bool{false} ** 128;
+        var seen: [128]bool = @splat(false);
         for (alphabet) |char| {
             if (char < 0x20 or char >= 0x7f) return error.NonAsciiCharacter;
             if (seen[char]) return error.DuplicateCharacter;
@@ -11177,11 +11717,11 @@ pub const QuickSelectAlphabet = struct {
         const alphabet = try RepeatableLink.parseRegexValue(alloc, input);
         defer alloc.free(alphabet);
         validate(alphabet) catch return error.InvalidValue;
-        self.value = try alloc.dupeZ(u8, alphabet);
+        self.value = try alloc.dupeSentinel(u8, alphabet, 0);
     }
 
     pub fn clone(self: *const Self, alloc: Allocator) Allocator.Error!Self {
-        return .{ .value = try alloc.dupeZ(u8, self.value) };
+        return .{ .value = try alloc.dupeSentinel(u8, self.value, 0) };
     }
 
     pub fn equal(self: Self, other: Self) bool {
@@ -11218,16 +11758,20 @@ pub const QuickSelectAlphabet = struct {
 
 /// Options for copy on select behavior.
 pub const CopyOnSelect = enum {
-    /// Disables copy on select entirely.
-    false,
+    /// Disables copy on select entirely. This is the default on macOS.
+    none,
 
-    /// Copy on select is enabled. This prefers the selection clipboard when it
-    /// is supported, otherwise it falls back to the system clipboard.
-    true,
+    /// Copy on select is enabled, but goes to the selection clipboard.
+    /// This is not supported on platforms such as macOS. This is the default
+    /// on Linux.
+    primary,
 
-    /// Copy on select is enabled and goes to the system clipboard and the
-    /// selection clipboard when it is supported.
+    /// Copy on select is enabled and goes to the system clipboard.
     clipboard,
+
+    /// Copy on select is enabled and goes to both the system clipboard
+    /// and the selection clipboard (for Linux).
+    both,
 };
 
 /// Options for right-click actions.
@@ -11249,6 +11793,17 @@ pub const RightClickAction = enum {
     @"context-menu",
 };
 
+/// Options for middle-click actions.
+pub const MiddleClickAction = enum {
+    /// Paste from the selection clipboard.
+    @"primary-paste",
+    /// Paste from the standard clipboard.
+    @"clipboard-paste",
+
+    /// No action is taken on middle click.
+    ignore,
+};
+
 /// Shell integration values
 pub const ShellIntegration = enum {
     none,
@@ -11263,6 +11818,9 @@ pub const ShellIntegration = enum {
 /// See utf8-console.
 pub const Utf8Console = windows_shell.Utf8Console;
 
+/// See editor-command.
+pub const EditorCommand = @import("editor_command.zig").EditorCommand;
+
 /// See `visual-studio-profiles`.
 pub const VisualStudioProfiles = windows_shell.VisualStudioProfiles;
 
@@ -11274,6 +11832,15 @@ pub const ShellIntegrationFeatures = packed struct {
     @"ssh-env": bool = false,
     @"ssh-terminfo": bool = false,
     path: bool = true,
+};
+
+/// See vt-xt-checksum-extension
+pub const XtChecksumExtension = packed struct {
+    negate: bool = true,
+    attributes: bool = true,
+    trim: bool = true,
+    undrawn: bool = false,
+    full: bool = false,
 };
 
 pub const SplitPreserveZoom = packed struct {
@@ -11306,8 +11873,14 @@ pub const RepeatableCommand = struct {
             self.value.deinit(alloc);
             self.value_c.deinit(alloc);
         }
-        try self.value.appendSlice(alloc, inputpkg.command.defaults);
-        try self.value_c.appendSlice(alloc, inputpkg.command.defaultsC);
+        try self.value.ensureUnusedCapacity(alloc, inputpkg.command.defaults.len);
+        try self.value_c.ensureUnusedCapacity(alloc, inputpkg.command.defaults.len);
+        for (inputpkg.command.defaults) |cmd| {
+            // Upstream translates these for its GTK runtime only. The fork
+            // ships only the Win32 runtime, so the entries stay as written.
+            self.value.appendAssumeCapacity(cmd);
+            self.value_c.appendAssumeCapacity(try cmd.cval(alloc));
+        }
     }
 
     pub fn parseCLI(
@@ -11486,6 +12059,46 @@ pub const RepeatableCommand = struct {
 
         try list.parseCLI(alloc, "");
         try testing.expectEqual(inputpkg.command.defaults.len, list.value.items.len);
+    }
+
+    test "RepeatableCommand parseCLI: an action without its parameter takes the parameter's default (QR-44)" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        // A 1.3 palette entry: `open_config` had no parameter before 1.4.
+        // `new_split` is another tagged union with a declared default.
+        var list: RepeatableCommand = .{};
+        try list.parseCLI(alloc, "title:Open Config,action:open_config");
+        try list.parseCLI(alloc, "title:Split,action:new_split");
+        try list.parseCLI(alloc, "title:Split Left,action:new_split:left");
+        try testing.expectEqual(@as(usize, 3), list.value.items.len);
+        try testing.expectEqual(inputpkg.Binding.Action{ .open_config = .os_open }, list.value.items[0].action);
+        try testing.expectEqual(inputpkg.Binding.Action{ .new_split = .auto }, list.value.items[1].action);
+        try testing.expectEqual(inputpkg.Binding.Action{ .new_split = .left }, list.value.items[2].action);
+        // A colon with nothing after it still names no value.
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "title:Bad,action:open_config:"));
+    }
+
+    test "RepeatableCommand clone rebuilds the C mirror" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        var list: RepeatableCommand = .{};
+        try list.parseCLI(alloc, "title:Foo,description:bar,action:new_tab");
+
+        const copy = try list.clone(alloc);
+        try testing.expectEqual(list.value_c.items.len, copy.value_c.items.len);
+        // The clone's C strings must not alias the source's — the
+        // source config can be freed while the clone lives on.
+        try testing.expect(list.value_c.items[0].title != copy.value_c.items[0].title);
+        try testing.expectEqualStrings(
+            std.mem.span(list.value_c.items[0].title),
+            std.mem.span(copy.value_c.items[0].title),
+        );
     }
 
     test "RepeatableCommand formatConfig empty" {
@@ -12278,8 +12891,8 @@ pub const BackgroundBlur = union(enum) {
         )) |v| switch (v) {
             inline else => |tag| tag: {
                 // We can only parse void types
-                const info = std.meta.fieldInfo(BackgroundBlur, tag);
-                if (info.type != void) break :tag;
+                const info_ty = @typeInfo(BackgroundBlur).@"union".field_types[@backingInt(tag)];
+                if (info_ty != void) break :tag;
                 self.* = @unionInit(
                     BackgroundBlur,
                     @tagName(tag),
@@ -12460,7 +13073,7 @@ pub const Theme = struct {
         //
         // On Windows, a colon at index 1 is a drive letter (e.g. C:\...)
         // and should not trigger light/dark pair parsing.
-        const has_colon = if (comptime builtin.os.tag == .windows)
+        const has_colon = if (comptime builtin.target.os.tag == .windows)
             if (std.mem.indexOf(u8, input, ":")) |idx| idx != 1 else false
         else
             std.mem.indexOf(u8, input, ":") != null;
@@ -12479,16 +13092,29 @@ pub const Theme = struct {
 
         // Set the value to the specified value directly.
         self.* = .{
-            .light = try alloc.dupeZ(u8, trimmed),
+            .light = try alloc.dupeSentinel(u8, trimmed, 0),
             .dark = self.light,
         };
+    }
+
+    /// Expand tilde paths in light/dark theme values.
+    pub fn finalize(self: *Theme, alloc: Allocator) Allocator.Error!void {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+        const light = expandHome(self.light, &buf);
+        if (!std.mem.eql(u8, light, self.light))
+            self.light = try alloc.dupeSentinel(u8, light, 0);
+
+        const dark = expandHome(self.dark, &buf);
+        if (!std.mem.eql(u8, dark, self.dark))
+            self.dark = try alloc.dupeSentinel(u8, dark, 0);
     }
 
     /// Deep copy of the struct. Required by Config.
     pub fn clone(self: *const Theme, alloc: Allocator) Allocator.Error!Theme {
         return .{
-            .light = try alloc.dupeZ(u8, self.light),
-            .dark = try alloc.dupeZ(u8, self.dark),
+            .light = try alloc.dupeSentinel(u8, self.light, 0),
+            .dark = try alloc.dupeSentinel(u8, self.dark, 0),
         };
     }
 
@@ -12556,6 +13182,34 @@ pub const Theme = struct {
             try v.parseCLI(alloc, " light:foo,  dark : bar  ");
             try testing.expectEqualStrings("foo", v.light);
             try testing.expectEqualStrings("bar", v.dark);
+        }
+
+        // Expand tilde to home
+        {
+            var environ_map = try testing.environ.createMap(alloc);
+            defer environ_map.deinit();
+
+            var home_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const home = try internal_os.expandHome(
+                testing.io,
+                &environ_map,
+                "~/",
+                &home_buf,
+            );
+
+            var v: Theme = undefined;
+            try v.parseCLI(alloc, "light:~/foo, dark:~/bar");
+            try v.finalize(alloc);
+
+            var expected_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try testing.expectEqualStrings(
+                try std.mem.print(&expected_buf, "{s}foo", .{home}),
+                v.light,
+            );
+            try testing.expectEqualStrings(
+                try std.mem.print(&expected_buf, "{s}bar", .{home}),
+                v.dark,
+            );
         }
 
         var v: Theme = undefined;
@@ -12759,7 +13413,7 @@ pub const WindowPadding = struct {
         if (self.top_left == self.bottom_right) {
             try formatter.formatEntry(
                 []const u8,
-                std.fmt.bufPrint(
+                std.mem.print(
                     &buf,
                     "{}",
                     .{self.top_left},
@@ -12768,7 +13422,7 @@ pub const WindowPadding = struct {
         } else {
             try formatter.formatEntry(
                 []const u8,
-                std.fmt.bufPrint(
+                std.mem.print(
                     &buf,
                     "{},{}",
                     .{ self.top_left, self.bottom_right },
@@ -12841,14 +13495,14 @@ pub const NotifyOnCommandFinishAction = packed struct {
 test "parse duration" {
     inline for (Duration.units) |unit| {
         var buf: [16]u8 = undefined;
-        const t = try std.fmt.bufPrint(&buf, "0{s}", .{unit.name});
+        const t = try std.mem.print(&buf, "0{s}", .{unit.name});
         const d = try Duration.parseCLI(t);
         try std.testing.expectEqual(@as(u64, 0), d.duration);
     }
 
     inline for (Duration.units) |unit| {
         var buf: [16]u8 = undefined;
-        const t = try std.fmt.bufPrint(&buf, "1{s}", .{unit.name});
+        const t = try std.mem.print(&buf, "1{s}", .{unit.name});
         const d = try Duration.parseCLI(t);
         try std.testing.expectEqual(unit.factor, d.duration);
     }
@@ -12933,10 +13587,10 @@ test "test format" {
     inline for (Duration.units) |unit| {
         const d: Duration = .{ .duration = unit.factor };
         var actual_buf: [16]u8 = undefined;
-        const actual = try std.fmt.bufPrint(&actual_buf, "{f}", .{d});
+        const actual = try std.mem.print(&actual_buf, "{f}", .{d});
         var expected_buf: [16]u8 = undefined;
         const expected = if (!std.mem.eql(u8, unit.name, "us"))
-            try std.fmt.bufPrint(&expected_buf, "1{s}", .{unit.name})
+            try std.mem.print(&expected_buf, "1{s}", .{unit.name})
         else
             "1µs";
         try std.testing.expectEqualSlices(u8, expected, actual);
@@ -13050,7 +13704,9 @@ test "clone command C view survives source config deinit" {
         try testing.expectEqualStrings(std.mem.span(expected.title), std.mem.span(commands.commands[i].title));
     }
     const custom = commands.commands[commands.len - 1];
-    try testing.expectEqualStrings("open_config", std.mem.span(custom.action));
+    // Since Ghostty 1.4 `open_config` has a parameter, which the entry left
+    // at its default and the C view writes out, as `+list-keybinds` does.
+    try testing.expectEqualStrings("open_config:os_open", std.mem.span(custom.action));
     try testing.expectEqualStrings("Custom", std.mem.span(custom.title));
     try testing.expectEqualStrings("", std.mem.span(custom.description));
 
@@ -13187,29 +13843,28 @@ test "clone can then change conditional state" {
     defer td.deinit();
     var buf: [4096]u8 = undefined;
     {
-        var file = try td.dir.createFile("theme_light", .{});
-        defer file.close();
-        var writer = file.writer(&buf);
+        var file = try td.dir.createFile(testing.io, "theme_light", .{});
+        defer file.close(testing.io);
+        var writer = file.writer(testing.io, &buf);
         try writer.interface.writeAll(@embedFile("testdata/theme_light"));
         try writer.end();
     }
     {
-        var file = try td.dir.createFile("theme_dark", .{});
-        defer file.close();
-        var writer = file.writer(&buf);
+        var file = try td.dir.createFile(testing.io, "theme_dark", .{});
+        defer file.close(testing.io);
+        var writer = file.writer(testing.io, &buf);
         try writer.interface.writeAll(@embedFile("testdata/theme_dark"));
         try writer.end();
     }
-    var light_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const light = try td.dir.realpath("theme_light", &light_buf);
-    var dark_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dark = try td.dir.realpath("theme_dark", &dark_buf);
+    var light_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const light = light_buf[0..try td.dir.realPathFile(testing.io, "theme_light", &light_buf)];
+    var dark_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dark = dark_buf[0..try td.dir.realPathFile(testing.io, "theme_dark", &dark_buf)];
 
     var cfg_light = try Config.default(alloc);
     defer cfg_light.deinit();
     var it: TestIterator = .{ .data = &.{
-        try std.fmt.allocPrint(
-            alloc_arena,
+        try alloc_arena.print(
             "--theme=light:{s},dark:{s}",
             .{ light, dark },
         ),
@@ -13279,7 +13934,10 @@ test "quick-terminal-screen accepts all" {
 
 test "working-directory expands tilde" {
     const testing = std.testing;
+    const io = testing.io;
     const alloc = testing.allocator;
+    var environ_map = try testing.environ.createMap(testing.allocator);
+    defer environ_map.deinit();
 
     var cfg = try Config.default(alloc);
     defer cfg.deinit();
@@ -13289,8 +13947,10 @@ test "working-directory expands tilde" {
     try cfg.loadIter(alloc, &it);
     try cfg.finalize();
 
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const expected = internal_os.expandHome(
+        io,
+        &environ_map,
         "~/projects/ghostty",
         &buf,
     ) catch "~/projects/ghostty";
@@ -13382,12 +14042,12 @@ test "conditional replay retains theme locations after source config is freed" {
     const alloc = testing.allocator;
     var td = try internal_os.TempDir.init();
     defer td.deinit();
-    try td.dir.writeFile(.{ .sub_path = "light", .data = "# light\nfont-szie = 14\n" });
-    try td.dir.writeFile(.{ .sub_path = "dark", .data = "# dark\n# second comment\nfont-szie = 15\n" });
+    try td.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "# light\nfont-szie = 14\n" });
+    try td.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "# dark\n# second comment\nfont-szie = 15\n" });
     var light_buf: [std.fs.max_path_bytes]u8 = undefined;
     var dark_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const light_path = try td.dir.realpath("light", &light_buf);
-    const dark_path = try td.dir.realpath("dark", &dark_buf);
+    const light_path = light_buf[0..try td.dir.realPathFile(std.testing.io, "light", &light_buf)];
+    const dark_path = dark_buf[0..try td.dir.realPathFile(std.testing.io, "dark", &dark_buf)];
     const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nfont-size = invalid\n", .{ light_path, dark_path });
     defer alloc.free(text);
     var source_path = "C:/theme02/config.ghostty".*;
@@ -13453,19 +14113,19 @@ test "theme loading" {
     defer td.deinit();
     var buf: [4096]u8 = undefined;
     {
-        var file = try td.dir.createFile("theme", .{});
-        defer file.close();
-        var writer = file.writer(&buf);
+        var file = try td.dir.createFile(testing.io, "theme", .{});
+        defer file.close(testing.io);
+        var writer = file.writer(testing.io, &buf);
         try writer.interface.writeAll(@embedFile("testdata/theme_simple"));
         try writer.end();
     }
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try td.dir.realpath("theme", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try td.dir.realPathFile(testing.io, "theme", &path_buf)];
 
     var cfg = try Config.default(alloc);
     defer cfg.deinit();
     var it: TestIterator = .{ .data = &.{
-        try std.fmt.allocPrint(alloc_arena, "--theme={s}", .{path}),
+        try alloc_arena.print("--theme={s}", .{path}),
     } };
     try cfg.loadIter(alloc, &it);
     try cfg.finalize();
@@ -13492,20 +14152,20 @@ test "theme loading preserves conditional state" {
     defer td.deinit();
     var buf: [4096]u8 = undefined;
     {
-        var file = try td.dir.createFile("theme", .{});
-        defer file.close();
-        var writer = file.writer(&buf);
+        var file = try td.dir.createFile(testing.io, "theme", .{});
+        defer file.close(testing.io);
+        var writer = file.writer(testing.io, &buf);
         try writer.interface.writeAll(@embedFile("testdata/theme_simple"));
         try writer.end();
     }
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try td.dir.realpath("theme", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try td.dir.realPathFile(testing.io, "theme", &path_buf)];
 
     var cfg = try Config.default(alloc);
     defer cfg.deinit();
     cfg._conditional_state = .{ .theme = .dark };
     var it: TestIterator = .{ .data = &.{
-        try std.fmt.allocPrint(alloc_arena, "--theme={s}", .{path}),
+        try alloc_arena.print("--theme={s}", .{path}),
     } };
     try cfg.loadIter(alloc, &it);
     try cfg.finalize();
@@ -13525,20 +14185,20 @@ test "theme priority is lower than config" {
     defer td.deinit();
     var buf: [4096]u8 = undefined;
     {
-        var file = try td.dir.createFile("theme", .{});
-        defer file.close();
-        var writer = file.writer(&buf);
+        var file = try td.dir.createFile(testing.io, "theme", .{});
+        defer file.close(testing.io);
+        var writer = file.writer(testing.io, &buf);
         try writer.interface.writeAll(@embedFile("testdata/theme_simple"));
         try writer.end();
     }
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try td.dir.realpath("theme", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try td.dir.realPathFile(testing.io, "theme", &path_buf)];
 
     var cfg = try Config.default(alloc);
     defer cfg.deinit();
     var it: TestIterator = .{ .data = &.{
         "--background=#ABCDEF",
-        try std.fmt.allocPrint(alloc_arena, "--theme={s}", .{path}),
+        try alloc_arena.print("--theme={s}", .{path}),
     } };
     try cfg.loadIter(alloc, &it);
     try cfg.finalize();
@@ -13562,31 +14222,30 @@ test "theme loading correct light/dark" {
     defer td.deinit();
     var buf: [4096]u8 = undefined;
     {
-        var file = try td.dir.createFile("theme_light", .{});
-        defer file.close();
-        var writer = file.writer(&buf);
+        var file = try td.dir.createFile(testing.io, "theme_light", .{});
+        defer file.close(testing.io);
+        var writer = file.writer(testing.io, &buf);
         try writer.interface.writeAll(@embedFile("testdata/theme_light"));
         try writer.end();
     }
     {
-        var file = try td.dir.createFile("theme_dark", .{});
-        defer file.close();
-        var writer = file.writer(&buf);
+        var file = try td.dir.createFile(testing.io, "theme_dark", .{});
+        defer file.close(testing.io);
+        var writer = file.writer(testing.io, &buf);
         try writer.interface.writeAll(@embedFile("testdata/theme_dark"));
         try writer.end();
     }
-    var light_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const light = try td.dir.realpath("theme_light", &light_buf);
-    var dark_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dark = try td.dir.realpath("theme_dark", &dark_buf);
+    var light_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const light = light_buf[0..try td.dir.realPathFile(testing.io, "theme_light", &light_buf)];
+    var dark_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dark = dark_buf[0..try td.dir.realPathFile(testing.io, "theme_dark", &dark_buf)];
 
     // Light
     {
         var cfg = try Config.default(alloc);
         defer cfg.deinit();
         var it: TestIterator = .{ .data = &.{
-            try std.fmt.allocPrint(
-                alloc_arena,
+            try alloc_arena.print(
                 "--theme=light:{s},dark:{s}",
                 .{ light, dark },
             ),
@@ -13607,8 +14266,7 @@ test "theme loading correct light/dark" {
         defer cfg.deinit();
         cfg._conditional_state = .{ .theme = .dark };
         var it: TestIterator = .{ .data = &.{
-            try std.fmt.allocPrint(
-                alloc_arena,
+            try alloc_arena.print(
                 "--theme=light:{s},dark:{s}",
                 .{ light, dark },
             ),
@@ -13628,8 +14286,7 @@ test "theme loading correct light/dark" {
         var cfg = try Config.default(alloc);
         defer cfg.deinit();
         var it: TestIterator = .{ .data = &.{
-            try std.fmt.allocPrint(
-                alloc_arena,
+            try alloc_arena.print(
                 "--theme=light:{s},dark:{s}",
                 .{ light, dark },
             ),
@@ -13682,6 +14339,129 @@ test "theme specifying light/dark sets theme usage in conditional state" {
         try testing.expect(cfg.@"window-theme" == .system);
         try testing.expect(cfg._conditional_set.contains(.theme));
     }
+}
+
+test "scrollback limits" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    // The fork keeps its 1.3 default of 10 MB where upstream 1.4 has 50 MB.
+    // Whether to take 50 MB is still open (Qg10-1 in
+    // plans/stone-1a/drift-decisions.tsv).
+    try testing.expectEqual(
+        @as(usize, 10_000_000),
+        cfg.@"scrollback-limit-bytes".value,
+    );
+    try testing.expectEqual(
+        std.math.maxInt(usize),
+        cfg.@"scrollback-limit-lines".value,
+    );
+
+    var it: TestIterator = .{ .data = &.{
+        "--scrollback-limit-bytes=1234",
+        "--scrollback-limit-lines=567",
+    } };
+    try cfg.loadIter(alloc, &it);
+
+    try testing.expectEqual(
+        @as(usize, 1234),
+        cfg.@"scrollback-limit-bytes".value,
+    );
+    try testing.expectEqual(
+        @as(usize, 567),
+        cfg.@"scrollback-limit-lines".value,
+    );
+
+    var unlimited_it: TestIterator = .{ .data = &.{
+        "--scrollback-limit-bytes=unlimited",
+        "--scrollback-limit-lines=unlimited",
+    } };
+    try cfg.loadIter(alloc, &unlimited_it);
+
+    try testing.expectEqual(
+        std.math.maxInt(usize),
+        cfg.@"scrollback-limit-bytes".value,
+    );
+    try testing.expectEqual(
+        std.math.maxInt(usize),
+        cfg.@"scrollback-limit-lines".value,
+    );
+
+    var reset_it: TestIterator = .{ .data = &.{
+        "--scrollback-limit-bytes=",
+        "--scrollback-limit-lines=",
+    } };
+    try cfg.loadIter(alloc, &reset_it);
+
+    try testing.expectEqual(
+        @as(usize, 10_000_000),
+        cfg.@"scrollback-limit-bytes".value,
+    );
+    try testing.expectEqual(
+        std.math.maxInt(usize),
+        cfg.@"scrollback-limit-lines".value,
+    );
+}
+
+test "clipboard write limit" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    try testing.expectEqual(
+        @as(usize, 64 * 1024 * 1024),
+        cfg.@"clipboard-write-limit-bytes".value,
+    );
+
+    var it: TestIterator = .{ .data = &.{
+        "--clipboard-write-limit-bytes=1234",
+    } };
+    try cfg.loadIter(alloc, &it);
+
+    try testing.expectEqual(
+        @as(usize, 1234),
+        cfg.@"clipboard-write-limit-bytes".value,
+    );
+
+    var unlimited_it: TestIterator = .{ .data = &.{
+        "--clipboard-write-limit-bytes=unlimited",
+    } };
+    try cfg.loadIter(alloc, &unlimited_it);
+
+    try testing.expectEqual(
+        std.math.maxInt(usize),
+        cfg.@"clipboard-write-limit-bytes".value,
+    );
+}
+
+test "compatibility: scrollback-limit renamed to bytes" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    var it: TestIterator = .{ .data = &.{
+        "--scrollback-limit=1234",
+    } };
+    try cfg.loadIter(alloc, &it);
+
+    try testing.expectEqual(
+        @as(usize, 1234),
+        cfg.@"scrollback-limit-bytes".value,
+    );
+
+    var unlimited_it: TestIterator = .{ .data = &.{
+        "--scrollback-limit=unlimited",
+    } };
+    try cfg.loadIter(alloc, &unlimited_it);
+
+    try testing.expectEqual(
+        std.math.maxInt(usize),
+        cfg.@"scrollback-limit-bytes".value,
+    );
 }
 
 test "compatibility: gtk-single-instance desktop" {

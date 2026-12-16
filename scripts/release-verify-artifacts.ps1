@@ -19,6 +19,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot 'windows-architecture.ps1')
+. (Join-Path $PSScriptRoot 'windows-package-notices.ps1')
 . (Join-Path $PSScriptRoot 'signing-trust.ps1')
 . (Join-Path $PSScriptRoot 'portable-manifest-verification.ps1')
 . (Join-Path $PSScriptRoot 'symbols-verification.ps1')
@@ -42,13 +43,9 @@ if (-not (Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue)) 
     throw 'Get-AuthenticodeSignature is required to verify release artifacts.'
 }
 
-$allowedPins = @(
-    Get-UpdaterPublisherSpkiPins `
-        -SourcePath (Join-Path $repoRoot 'src/update/github_releases.zig')
-)
-if ($allowedPins.Count -eq 0) {
-    throw 'Updater publisher-pin allowlist is empty.'
-}
+$updaterSource = Join-Path $repoRoot 'src/update/github_releases.zig'
+$signingPolicy = Get-ReleaseSigningPolicy -Version $Version -SourcePath $updaterSource -TrustSelfSigned $TrustSelfSigned
+$signatureEvidence = [System.Collections.Generic.List[object]]::new()
 
 $conptyPin = Get-Content `
     -LiteralPath (Join-Path $repoRoot 'dist/windows/conpty-redist.json') `
@@ -113,16 +110,18 @@ foreach ($architecture in (Get-WindowsPackageArchitectures)) {
         }
     }
 
-    [void](Assert-ReleaseSignature `
+    $signatureEvidence.Add((Assert-ReleaseSignature `
         -Path $setup `
         -Label "Setup $architecture" `
-        -AllowedPins $allowedPins `
-        -TrustSelfSigned $TrustSelfSigned)
-    [void](Assert-ReleaseSignature `
+        @signingPolicy))
+    $signatureEvidence.Add((Assert-ReleaseSignature `
         -Path $manifest `
         -Label "Portable manifest $architecture" `
-        -AllowedPins $allowedPins `
-        -TrustSelfSigned $TrustSelfSigned)
+        @signingPolicy))
+
+    Assert-PortableNoticeArchive `
+        -ZipPath $portable `
+        -NoticePath (Join-Path $repoRoot 'dist/windows/THIRD-PARTY-NOTICES.txt')
 
     $extractDirectory = Join-Path $ExtractionRoot "noctty-release-verify-$architecture"
     if (Test-Path -LiteralPath $extractDirectory) {
@@ -148,11 +147,10 @@ foreach ($architecture in (Get-WindowsPackageArchitectures)) {
         -Label "Symbols $architecture")
 
     foreach ($relativePath in (Get-WindowsSignedRuntimePayloads)) {
-        [void](Assert-ReleaseSignature `
+        $signatureEvidence.Add((Assert-ReleaseSignature `
             -Path (Join-Path $extractDirectory $relativePath) `
             -Label "$relativePath $architecture" `
-            -AllowedPins $allowedPins `
-            -TrustSelfSigned $TrustSelfSigned)
+            @signingPolicy))
     }
 
     # The bundled ConPTY pair is Microsoft's, not ours: it is never re-signed,
@@ -183,4 +181,9 @@ foreach ($architecture in (Get-WindowsPackageArchitectures)) {
     }
 }
 
-Write-Host "Release artifact signature and checksum verification: PASS ($Version)" -ForegroundColor Green
+$expectedSignatureCount = @(Get-WindowsPackageArchitectures).Count * (2 + @(Get-WindowsSignedRuntimePayloads).Count)
+if ($signatureEvidence.Count -ne $expectedSignatureCount) {
+    throw "Release must contain exactly $expectedSignatureCount verified Authenticode signatures; found $($signatureEvidence.Count)."
+}
+$signer = Assert-ConsistentReleaseSigner -Evidence $signatureEvidence
+Write-Host "Release artifact signature and checksum verification: PASS ($Version, $signer)" -ForegroundColor Green

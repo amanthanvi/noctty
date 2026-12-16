@@ -15,35 +15,4 @@ pub const Resource = struct {
     /// on this you'll force it to regenerate. This does NOT point to the
     /// "path" above.
     generated: std.Build.LazyPath,
-
-    /// Returns the path to use for this resource.
-    pub fn path(self: *const Resource, b: *std.Build) std.Build.LazyPath {
-        // If the dist path exists at build compile time then we use it.
-        if (self.exists(b)) {
-            return b.path(self.dist);
-        }
-
-        // Otherwise we use the generated path.
-        return self.generated;
-    }
-
-    /// Returns true if the dist path exists at build time.
-    pub fn exists(self: *const Resource, b: *std.Build) bool {
-        if (b.build_root.handle.access(self.dist, .{})) {
-            // If we have a ".git" directory then we're a git checkout
-            // and we never want to use the dist path. This shouldn't happen
-            // so show a warning to the user.
-            if (b.build_root.handle.access(".git", .{})) {
-                std.log.warn(
-                    "dist resource '{s}' should not be in a git checkout",
-                    .{self.dist},
-                );
-                return false;
-            } else |_| {}
-
-            return true;
-        } else |_| {
-            return false;
-        }
-    }
 };

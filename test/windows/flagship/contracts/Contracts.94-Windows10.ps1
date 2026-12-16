@@ -1,7 +1,7 @@
-# The Windows 10 pre-release checklist must keep up with the code that branches on
+# The Windows 10 manual checklist must keep up with the code that branches on
 # the Windows build, and the report-only workflow must stay what the checklist
-# says it is. No GitHub-hosted image is Windows 10, so these contracts are what
-# stops the checklist from going stale between releases.
+# says it is. No GitHub-hosted image is Windows 10 and a release does not
+# require the checklist, so these contracts are what stops it from going stale.
 $win10ChecklistPath = Join-Path $repoRoot 'docs\windows10-release-checklist.md'
 $win10WorkflowPath = Join-Path $repoRoot '.github\workflows\windows10-branches.yml'
 $win10Checklist = Get-Content -LiteralPath $win10ChecklistPath -Raw
@@ -73,7 +73,7 @@ $win10ExpectedIds = @(1..$win10RowIds.Count | ForEach-Object { 'W10-{0:D2}' -f $
 # must stay in the job that runs unconditionally, because a green run is the evidence.
 $win10Job = Get-YamlJobText -Content $win10Workflow -Name 'server-2022' -Source $win10WorkflowPath
 function Get-Win10WorkflowStep([string] $Name, [string] $Job = $win10Job) {
-    $step = Get-YamlStepBlock -Content $Job -Name $Name -Source $win10WorkflowPath
+    $step = Get-YamlJobStepBlock -JobText $Job -Name $Name -Source $win10WorkflowPath
     return (($step -split "`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
 }
 function Get-Win10StepCode([string] $Step) {
@@ -99,7 +99,7 @@ $win10WorkflowSteps = [ordered]@{
         '(?m)^if \(\$build -ge 22000\) \{\s*throw '
     )
     'Full Zig test suite' = @(
-        '(?m)^zig build test -Demit-test-exe=true -Dcustom-shaders=true --summary all 2>&1 \| Tee-Object -FilePath zig-test\.log\s*\r?\n\$code = \$LASTEXITCODE\s*$'
+        '(?m)^zig build test -Demit-test-exe=true -Dcustom-shaders=true -Dtest-shards=4 --summary all --test-timeout 240s 2>&1 \| Tee-Object -FilePath zig-test\.log\s*\r?\n\$code = \$LASTEXITCODE\s*$'
         '(?m)^if \(\$code -ne 0\) \{ exit \$code \}\s*$'
     )
     'noctty +version smoke' = @(
@@ -141,7 +141,37 @@ function Assert-Win10Inventory([string] $Checklist) {
         }
     }
 }
+# The job's limit is the 125 minutes the comment above it sizes from a measured run (about 95 minutes, +25%). A
+# shorter limit cuts the job off before it collects its evidence, so the limit changes only with a new measurement
+# and this pin. Exactly one job-level limit, so a second line cannot override it.
+function Assert-Win10JobTimeout([string] $Job) {
+    $head = $Job -replace '(?s)\r?\n    steps:.*', ''
+    $limits = @([regex]::Matches($head, '(?m)^[ \t]*[''"]?timeout-minutes[''"]?[ \t]*:[^\r\n]*'))
+    if ($limits.Count -ne 1 -or $limits[0].Value.TrimEnd() -cne '    timeout-minutes: 125') {
+        throw 'Windows 10 job must keep exactly one job-level limit of 125 minutes.'
+    }
+}
+# All explicit step limits in the report-only Windows 10 evidence job.
+$win10StepTimeouts = [ordered]@{
+    'Default-desktop nested-job oracle positive control' = 3
+    'Profile matrix on a hidden desktop' = 10
+    'Embedding idle exit leaves state alone' = 5
+    'Embedding window oracle negative control' = 5
+    'Build D3D11 lifecycle smoke tools' = 30
+    'Hidden-desktop WARP lifecycle smoke' = 10
+}
+function Assert-Win10StepTimeout([string] $Name, [string] $Step, [int] $Minutes) {
+    $limits = [regex]::Matches($Step, '(?m)^ {8}[''"]?timeout-minutes[''"]?[ \t]*:[^\r\n]*')
+    $expected = "        timeout-minutes: $Minutes"
+    if ($limits.Count -ne 1 -or -not [string]::Equals($limits[0].Value.TrimEnd(), $expected, [StringComparison]::Ordinal)) {
+        throw "Windows 10 step '$Name' must keep exactly one step-level limit of $Minutes minutes."
+    }
+}
 Assert-Win10Triggers $win10Workflow
+Assert-Win10JobTimeout $win10Job
+foreach ($stepName in $win10StepTimeouts.Keys) {
+    Assert-Win10StepTimeout $stepName (Get-Win10WorkflowStep $stepName) $win10StepTimeouts[$stepName]
+}
 Assert-Win10Inventory $win10Checklist
 
 $win10Contracts = @(
@@ -165,13 +195,6 @@ $win10Contracts = @(
         Pattern = '\(\.\./\.github/workflows/windows10-branches\.yml\)'
         Kind = 'Text'
         Description = 'the checklist links the report-only Windows 10 workflow'
-    }
-    @{
-        File = (Join-Path $repoRoot 'PACKAGING.md')
-        Content = { Get-Content -LiteralPath (Join-Path $repoRoot 'PACKAGING.md') -Raw }
-        Pattern = '(?s)### Release runbook.*docs/windows10-release-checklist\.md.*### WinGet'
-        Kind = 'Text'
-        Description = 'the release runbook links the Windows 10 checklist'
     }
     @{
         File = $win10WorkflowPath
@@ -204,14 +227,14 @@ $win10Contracts = @(
     @{
         File = $win10WorkflowPath
         Content = { $win10Workflow }
-        Pattern = '(?m)^    timeout-minutes: \d+\s*$'
+        Pattern = '(?m)^    timeout-minutes: 125\s*$'
         Kind = 'Text'
-        Description = 'the Windows 10 workflow bounds its job'
+        Description = 'the Windows 10 workflow bounds its job at the 125 minutes its comment sizes'
     }
     @{
         File = $win10WorkflowPath
         Content = { $win10Workflow }
-        Pattern = '(?ms)- name: Setup Zig.*?with:\s+version: 0\.15\.2\s+use-cache: false'
+        Pattern = '(?ms)- name: Setup Zig.*?with:\s+version: 0\.17\.1\s+use-cache: false'
         Kind = 'Text'
         Description = 'the Windows 10 workflow cannot restore failed Zig build caches'
     }
@@ -283,6 +306,31 @@ foreach ($case in @(
     }
 }
 Assert-Win10Mutation 'extra push event' $win10Workflow ($win10Workflow.Replace("on:`n", "on:`n  push:`n")) ${function:Assert-Win10Triggers}
+foreach ($case in @(
+    @{ Name = 'a too-short job limit (90 minutes, where the sizing run was cut off)'; To = '    timeout-minutes: 90' }
+    @{ Name = 'a one-minute job limit'; To = '    timeout-minutes: 1' }
+    @{ Name = 'a limit one minute short'; To = '    timeout-minutes: 124' }
+    @{ Name = 'the job limit removed'; To = '' }
+    @{ Name = 'the job limit as an expression'; To = '    timeout-minutes: ${{ 125 }}' }
+    @{ Name = 'a second, shorter job limit'; To = "    timeout-minutes: 125`n    timeout-minutes: 30" }
+)) {
+    Assert-Win10Mutation "job timeout: $($case.Name)" $win10Job ($win10Job.Replace('    timeout-minutes: 125', $case.To)) ${function:Assert-Win10JobTimeout}
+}
+foreach ($stepName in $win10StepTimeouts.Keys) {
+    $minutes = $win10StepTimeouts[$stepName]
+    $stepText = Get-Win10WorkflowStep $stepName
+    $limit = "        timeout-minutes: $minutes"
+    foreach ($case in @(
+        @{ Name = 'a one-minute limit'; To = '        timeout-minutes: 1' }
+        @{ Name = 'the limit removed'; To = '' }
+        @{ Name = 'the limit as an expression'; To = '        timeout-minutes: ${{ ' + $minutes + ' }}' }
+        @{ Name = 'a second, shorter limit'; To = "$limit`n        timeout-minutes: 1" }
+    )) {
+        Assert-Win10Mutation "$($stepName): $($case.Name)" $stepText ($stepText.Replace($limit, $case.To)) {
+            param($text) Assert-Win10StepTimeout $stepName $text $minutes
+        }
+    }
+}
 Assert-Win10Mutation 'extra pull request path' $win10Workflow ($win10Workflow.Replace('      - .github/workflows/windows10-branches.yml', "      - .github/workflows/windows10-branches.yml`n      - src/**")) ${function:Assert-Win10Triggers}
 foreach ($symbol in $win10GateFunctions) {
     $withoutRow = [regex]::Replace($win10Checklist, ('(?m)^\|[^\r\n]*`' + [regex]::Escape($symbol) + '`[^\r\n]*\r?\n'), '')

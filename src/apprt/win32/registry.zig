@@ -59,6 +59,21 @@ pub const Registry = struct {
         return null;
     }
 
+    /// The host with the lowest id above `after`, or the lowest of all when
+    /// `after` is null. A walk that looks each step up here visits every
+    /// host still registered exactly once, even when the list changes order
+    /// between steps (`detachHost` swaps the last reference into a gap).
+    pub fn nextHostAfter(self: *Registry, after: ?u32) ?*Host {
+        var next: ?*Host = null;
+        for (self.hosts.items) |host| {
+            if (after) |id| {
+                if (host.id <= id) continue;
+            }
+            if (next == null or host.id < next.?.id) next = host;
+        }
+        return next;
+    }
+
     /// The quick terminal is its host window, whatever tabs and splits it
     /// holds. Surfaces carry no flag of their own: one opened inside it later
     /// is as much the quick terminal as the pane it was created with, and
@@ -293,6 +308,31 @@ test "Registry adds in order and removes the first match by swapping the last" {
     registry.removeWindow(&surfaces[2]);
     try std.testing.expect(std.mem.eql(*Host, &.{ &hosts[0], &hosts[1], &hosts[2] }, registry.hosts.items));
     try std.testing.expect(std.mem.eql(*Surface, &.{ &surfaces[0], &surfaces[1], &surfaces[2] }, registry.windows.items));
+}
+
+test "Registry walks hosts by id across a swap removal" {
+    var registry: Registry = .{};
+    defer registry.deinit(std.testing.allocator);
+    var hosts: [3]Host = undefined;
+    for (&hosts, [_]u32{ 4, 6, 9 }) |*host, id| {
+        host.id = id;
+        try registry.addHost(std.testing.allocator, host);
+    }
+    // Greptile's ordering on #801: A visited, then A closes while B is
+    // visited, which swaps C into A's slot. C is still visited.
+    try std.testing.expectEqual(&hosts[0], registry.nextHostAfter(null).?);
+    try std.testing.expectEqual(&hosts[1], registry.nextHostAfter(4).?);
+    try std.testing.expect(registry.detachHost(&hosts[0]));
+    try std.testing.expect(std.mem.eql(*Host, &.{ &hosts[2], &hosts[1] }, registry.hosts.items));
+    try std.testing.expectEqual(&hosts[2], registry.nextHostAfter(6).?);
+    try std.testing.expect(registry.nextHostAfter(9) == null);
+
+    // Registry order does not matter, only ids.
+    try registry.addHost(std.testing.allocator, &hosts[0]);
+    try std.testing.expect(std.mem.eql(*Host, &.{ &hosts[2], &hosts[1], &hosts[0] }, registry.hosts.items));
+    try std.testing.expectEqual(&hosts[0], registry.nextHostAfter(null).?);
+    try std.testing.expectEqual(&hosts[1], registry.nextHostAfter(5).?);
+    try std.testing.expectEqual(&hosts[2], registry.nextHostAfter(6).?);
 }
 
 const LookupFixture = struct {

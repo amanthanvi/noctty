@@ -33,6 +33,54 @@ from `VERSION` or `build.zig.zon` for the numeric fields and retains the
 `-dev` suffix and build metadata in its version strings. Packaging requires
 the staged executable's version string and numeric fields to match `-Version`.
 
+## Use Mesa when the system OpenGL driver hangs
+
+If a vendor driver hangs or shows a black window, you can try Mesa's
+OpenGL implementation. This also covers panes that start on D3D11 and
+later need OpenGL to display an image.
+
+1. Close all noctty processes. Create a `mesa` folder next to `noctty.exe`
+   in a directory you trust. Only trusted users should be able to change
+   its contents. These libraries run with the same privileges as noctty.
+2. Install a trusted Windows Mesa build matching the architecture of
+   `noctty.exe` in that folder. For example, a Mesa D3D12 build can include
+   `mesa\opengl32.dll`, `mesa\libgallium_wgl.dll` and `mesa\dxil.dll`.
+   Keep its required companion DLLs together. Noctty does not bundle,
+   download or update Mesa.
+3. Add this line to `config.ghostty` and start noctty again.
+
+   ```ini
+   windows-opengl-driver = mesa
+   ```
+
+The setting takes effect at process startup. Reloading the config or
+opening a tab in an existing process won't switch drivers. If the Mesa
+DLL is missing or unusable, [the usual D3D11 fallback](#starting-without-opengl)
+applies. Noctty won't retry the system OpenGL driver in that process.
+If another OpenGL DLL is already loaded, Noctty declines to start Mesa
+to avoid mixing drivers (Win32 error 183). Close graphics overlays and
+restart noctty to try again.
+
+Mesa must provide OpenGL 4.3 or newer. The version depends on the GPU
+and driver. For example, Mesa 26.3.1 on one Intel Iris Xe system reported
+OpenGL 4.1 with D3D12. If your Mesa build includes the llvmpipe software
+renderer, close all noctty processes and try launching from Command Prompt
+with the following commands in the installation directory.
+
+```bat
+set "GALLIUM_DRIVER=llvmpipe"
+noctty.exe
+```
+
+This uses the CPU and can be slower. The variable applies to that Command
+Prompt and its child processes. Close the prompt and restart noctty from
+your usual shortcut to return to Mesa's default driver.
+
+To undo the change, remove the line or set `windows-opengl-driver = system`
+and restart noctty. The default and safe mode use Windows' System32
+OpenGL library. Noctty never looks in the shell's working directory or
+on `PATH` for the selected OpenGL library.
+
 ## D3D11 renderer beta
 
 OpenGL remains the default, and noctty switches to this renderer on its own
@@ -48,9 +96,17 @@ renderer = d3d11
 
 D3D11 first tries hardware, then Microsoft's WARP software renderer if a
 capable hardware device cannot be created. An unavailable D3D11 runtime or
-failed software initialization falls back to OpenGL. Selection and fallback
-reasons appear in the host banner; the inspector shows the active backend and
-`+version` reports whether the build includes the beta.
+failed software initialization falls back to OpenGL. The host banner says
+which renderer a pane started on, and why, when you chose the D3D11 beta or a
+fallback happened in either direction. A pane that starts on OpenGL as
+configured shows no banner. Once OpenGL has failed to start, a later pane in
+the same process starts on Direct3D 11 without one when it is configured for
+OpenGL, or for the D3D11 beta with a background image or custom shaders, which
+Direct3D 11 then leaves out. The inspector's panel
+gives the tab and pane counts and no renderer name, and `+version` reports
+whether the build includes the beta, not which renderer a pane uses. In a build
+that includes the beta (the default), each pane's start also writes
+`renderer started backend=` with `opengl`, `d3d11` or `d3d11-warp` to stderr.
 `renderer = d3d11-warp` selects WARP explicitly for driver diagnostics;
 `renderer = opengl` restores the default for newly created surfaces. Changing
 the backend preference does not interrupt an existing terminal session.
@@ -89,7 +145,9 @@ background translucent. While the notice banner is on screen (about
 non-layered child over the pane, which the measurement points to as the
 cause. Once it was gone the pane's presents were `Hardware Composed:
 Independent Flip`, whether the overlay scrollbar was shown, hidden or absent. Overlay ordering, opacity,
-and visible OpenGL handoff require the maintainer desktop check below. GPU loss injection in
+and visible OpenGL handoff can be seen only in the maintainer desktop check below, which is optional: no
+change or release requires it (the maintainer's decision, 2026-11-22), and the hidden-desktop readback,
+the hidden-desktop GUI suite and multi-agent review are the evidence. GPU loss injection in
 the automated harness tests the recovery path, rather than a physical GPU
 reset. Hidden-desktop readback proves rendered pixels, and does not prove DWM
 composition, scanout, unoccluded frame latency, monitor hotplug, or RDP behavior.
@@ -180,11 +238,11 @@ Each release publishes signed Windows artifacts for x64 and ARM64:
   dumps. They are not in the installer or the portable ZIP.
 - `SHA256SUMS-windows-<arch>.txt`: architecture-specific checksums.
 
-The installer, portable manifest, and binaries inside the portable ZIP are
-Authenticode-signed with a self-signed certificate. The ZIP container is
-checksummed and bound to the canonical release workflow by GitHub build
-provenance. The legacy `SHA256SUMS.txt` file remains an x64 auto-update
-compatibility alias.
+The release workflow uses Azure Artifact Signing for the installer,
+portable manifest and Noctty binaries inside the portable ZIP. Downloads
+through v1.4.102 still use the self-signed certificate. Checksums and GitHub
+build provenance cover the ZIP container. The legacy `SHA256SUMS.txt` file
+remains an x64 auto-update compatibility alias.
 
 The Chocolatey package (`noctty`) is approved on chocolatey.org:
 `choco install noctty` installs it (1.3.134 was approved on 2026-10-23). The
@@ -212,7 +270,7 @@ the normal packaged app environment.
 | `%LOCALAPPDATA%\noctty\config.ghostty`     | User config, written on first launch.                                                                                                                                                                                                |
 | `%LOCALAPPDATA%\noctty\session-state.json` | Window, tab, split, profile, cwd, and title restore state, saved only by the noctty process that owns it (see Session restore and recovery), and never in safe mode, when elevated through UAC, or with `window-save-state = never`. |
 | `%LOCALAPPDATA%\noctty\layouts\`           | Named layouts, stored as one-window session-state JSON documents.                                                                                                                                                                    |
-| `%LOCALAPPDATA%\noctty\crash\`             | Local crash dumps. Nothing here is uploaded automatically.                                                                                                                                                                           |
+| `%LOCALAPPDATA%\noctty\crash\`             | Local crash dumps (in portable mode, `crash\` beside `noctty.exe`). Nothing here is uploaded automatically.                                                                                                                          |
 | `%LOCALAPPDATA%\noctty\shell-integration\` | Installed shell-integration payloads and manual fallbacks.                                                                                                                                                                           |
 
 [PRIVACY.md](../PRIVACY.md) describes the other files and registry entries
@@ -264,7 +322,8 @@ above:
   [named layout](#named-layouts) in a new window. A layout records the profile
   each pane was opened with, not the command running in it (typing `wsl` in a
   PowerShell tab saves PowerShell). Open the tab from the profile (palette `~`
-  or the [▾] menu), then `save_layout:<name>` from a window with that one tab;
+  or the [▾] menu), then run **Save Current Window as Layout…** from the
+  command palette (or `save_layout:<name>`) from a window with that one tab;
   the layout then opens it on one key press, with no UAC prompt, in the noctty
   that runs the binding (so at that noctty's own level). This works for
   profiles that restore, such as a shell or a WSL distribution. A layout never
@@ -365,6 +424,12 @@ else, define it as a [user profile](#user-profiles) with
 `profile-working-directory`. A restored pane goes back to the last folder its
 shell reported.
 
+By default, noctty sets `PWD` in the child environment when it knows the
+starting directory. If a program such as Yazi or herdr should manage that
+variable itself, set `inject-pwd = false` and open a new pane. This keeps the
+same starting directory. A `PWD` inherited from Windows or set through
+`env` or `profile-env` still reaches the child.
+
 Shell integration is automatic for PowerShell and for directly launched
 Unix-like shells such as Git Bash. WSL sessions manage their own
 integration inside the distribution. PowerShell integration emits OSC 7
@@ -393,6 +458,14 @@ parser accepts it (it has a unit test for exactly this form), but the snippet
 was not run end to end through `wsl.exe` for this page. It reports the
 directory only; OSC 133 prompt and command marks still need a shell
 integration of their own.
+
+A Kitty image that a WSL program names by a Linux path (`/tmp/image.png`,
+`/mnt/c/...` included) or a `\\wsl.localhost` or `\\wsl$` path is not drawn;
+a drive-absolute path on a local Windows drive, such as
+`C:\Users\me\image.png`, is accepted. Like every Kitty image, it also needs a
+ConPTY that passes Kitty commands (use the bundled one) and the OpenGL
+renderer. See
+[A Kitty image sent by file path is not drawn](#a-kitty-image-sent-by-file-path-is-not-drawn).
 
 For `cmd.exe`, noctty wraps the inherited `PROMPT` (or cmd's `$P$G` default)
 so the shell emits OSC 133 A/B prompt marks and an OSC 9;9 working-directory
@@ -466,11 +539,14 @@ code page is a legacy CJK page (932, 936, 949, 950, or 1361); `always` ignores
 that guard; `never` leaves the encoding alone. The cmd preamble applies only to
 an interactive launch with no `/c`, `/r`, or `/k` payload: option switches such
 as `/d`, `/q`, and `/v:on` are kept in order ahead of it, and it is a no-op
-when the console already uses code page 65001. The PowerShell half runs inside
-the injected shell-integration script, so it does nothing with
-`shell-integration = none` or a command line that injection declines
-(`-Command` other than a Developer PowerShell's, `-File`, `-EncodedCommand`,
-`-NonInteractive`). WSL and Git Bash are unaffected.
+when the console already uses code page 65001. It runs `chcp.com` by its full
+path in the Windows system folder, so a `chcp.bat` or `chcp.cmd` in the folder
+a pane starts in never runs; on a system whose folder path would need quoting
+inside the command (a space or a cmd special character), the preamble is left
+out. The PowerShell half runs inside the injected shell-integration script, so
+it does nothing with `shell-integration = none` or a command line that
+injection declines (`-Command` other than a Developer PowerShell's, `-File`,
+`-EncodedCommand`, `-NonInteractive`). WSL and Git Bash are unaffected.
 
 WSL appears in the picker but never becomes the default shell implicitly,
 because `wsl.exe --status` can report a healthy installation even when
@@ -1415,9 +1491,7 @@ command. Shipping one requires a sparse MSIX manifest with package identity,
 an `IExplorerCommand` COM server, `windows.comServer` plus
 `Windows.FileExplorerContextMenus` (`windows.fileExplorerContextMenus` in the
 manifest) extension registration, and a signed package whose Publisher
-matches the signing certificate. The current self-signed release certificate
-must be trusted explicitly on each machine before Windows accepts such a
-package.
+matches the signing certificate.
 
 ## Notifications and progress
 
@@ -1465,8 +1539,11 @@ click on a portable copy's entry in Action Center goes to the installed
 copy's activator, which hands it to the portable copy when that is the
 running single-instance noctty. Uninstalling removes the activator and its
 `CustomActivator` value. None of this has been exercised against Windows'
-notification platform yet; the release checklist (W10-23) carries the
-checks.
+notification platform yet. Row W10-23 of the
+[Windows 10 manual checklist](windows10-release-checklist.md) checks most of
+these paths. It does not cover a toast shown by a second instance, or a copy
+running as administrator, in safe mode or as the default terminal's console
+host.
 
 A pane keeps at most one toast in Action Center: a newer toast from the same
 pane that Windows takes replaces its older one (one Windows refuses, or one
@@ -1499,7 +1576,8 @@ such as coding agents, build tools and deploy scripts, tell noctty whether
 they are idle, working (with optional progress), done, blocked on you (for a
 permission, an answer, or a sign-in), or failed. noctty answers the
 protocol's support query (`OSC 7501 ; ?`) and advertises it with the `Pst`
-terminfo capability, so a program can check before it reports.
+terminfo capability, so a program can check before it reports. Claude Code
+and Codex report by themselves: see [agent-status.md](agent-status.md).
 
 - **Tab badge.** A tab shows the most urgent status of the programs in its
   panes: a ring for working (a bright arc for the progress, when reported), a
@@ -1518,8 +1596,12 @@ terminfo capability, so a program can check before it reports.
   OSC 9;4 does: working is normal or indeterminate progress, blocked is the
   paused (yellow) bar and failed the error (red) bar. Once a program has
   reported status, OSC 9;4 from the same terminal no longer changes the
-  taskbar until a full reset, as the protocol asks. `progress-style = false`
-  turns this off too.
+  taskbar until a full reset, as the protocol asks. A program that is blocked
+  or failed in any other tab or split pane of the window turns the button
+  yellow or red too, even while noctty is minimized or behind another window:
+  blocked outranks failed, as on the tab badges and in `goto_attention`, and
+  the active pane's progress value stays. It clears when the badge does.
+  `progress-style = false` turns this off too.
 - **Notifications.** When a tab you are not looking at becomes blocked,
   done or failed, noctty shows a toast that names the program, the tab and,
   with more than one window open, the window; clicking it focuses that pane.
@@ -1614,12 +1696,36 @@ render trace when the first traced surface is destroyed. Presented fps is
 `(swap_buffers_count - 1) * 1000 / (last_swap_at_ms - first_swap_at_ms)`
 when at least two swaps are present and the time difference is positive.
 
+## Font zoom
+
+Changing the font size with a key binding keeps the window at its current
+size. If you set both `window-width` and `window-height`, the
+`reset_window_size` action sizes the window from those dimensions and the
+current font. Tabs and splits can leave less space for an individual pane.
+
+A zoom step or font reset that would grow the pane past 262,144 cells
+is ignored. At very small font sizes, a large window can otherwise spend
+minutes processing a console resize. Shrink the window or split the pane
+to zoom out further. You can still zoom in to reduce the grid. The limit
+leaves startup font settings and window resizing unchanged.
+
 ## Installed variable fonts
 
 Font discovery includes the system and per-user font directories and both
 the HKCU and HKLM Windows font registrations, including registered fonts
 outside those directories. Config reload checks both registry keys for
 changes before deciding whether to rescan.
+
+The first launch or `+list-fonts` run after an upgrade reads the installed
+fonts with FreeType. Later scans still enumerate all four sources, but
+reuse [cached face information](../PRIVACY.md#data-stored-on-your-pc)
+when the path, file ID, size, last write time and change time match.
+Replacing a font in place may leave the directory and registry timestamps
+unchanged. Restart Noctty to pick up that change. If the cache is missing
+or unreadable, discovery reads the fonts directly. Noctty skips the cache
+on network drives and when a directory link redirects the cache path.
+If you set `XDG_CACHE_HOME`, create that directory first. Noctty can
+create the `noctty` folder inside it.
 
 For a variable font with a `wght` axis reaching at least 600, a bold request
 uses `wght=700` (limited to the font's supported range by FreeType). For
@@ -1722,8 +1828,13 @@ are not part of the cycle.
 ## Windows, tabs, and splits
 
 The native Win32 host window provides a tab bar with overflow handling,
-same-window drag reorder, and exact-pane drag-to-split with reversible
-subtree transfer; horizontal and vertical splits; per-monitor DPI handling;
+drag reorder, exact-pane drag-to-split with reversible subtree transfer, and
+tab tear-off (drag a tab out of the bar for a new window, or onto another
+window's bar of the same noctty process, since a drop onto another process's
+window opens a new window instead; `move_tab_to_new_window` from the
+keyboard, which does nothing for a window's only tab; see the
+[tab dragging notes](windows-capability-matrix.md#tab-dragging)), which keeps
+the tab's programs running; horizontal and vertical splits; per-monitor DPI handling;
 a DWM dark caption; high-contrast palette switching; IME support;
 drag-and-drop of files, plain text, URLs, and HTML into a pane; and native
 right-click context menus.
@@ -1752,7 +1863,7 @@ are read back through the CPU. The host is created with `WS_EX_NOREDIRECTIONBITM
 contains each pane's Acrylic brush and swap-chain panel, plus the existing
 GDI chrome as a `WriteableBitmap` image. Pane rectangles are transparent in
 that image, so chrome neither covers terminal pixels nor tints their backdrop.
-Existing native controls retain their own input and accessibility providers. This path requires the driver's GPU sharing extension and the
+Existing native controls retain their own input and accessibility providers. Mesa uses the DWM fallback because the GPU sharing probe loads the system OpenGL driver. The native path requires that driver's GPU sharing extension and the
 pinned `TerminalThemeHelpers.dll` used by Windows Terminal. `zig build` downloads,
 verifies and stages that helper automatically. The scene, WinRT ABI and GPU
 transport are implemented in Zig; no C++/WinRT bridge is compiled.
@@ -1856,7 +1967,13 @@ The universal palette puts actions, live tabs, panes, Windows profiles,
 named layouts, and native settings in one fuzzy-ranked, keyboard-driven
 list. Type a prefix to filter one category: `>` actions, `@` tabs, `/`
 panes, `~` profiles, `:` settings, `%` themes, `!` recent commands, `^`
-layouts, or `?` for help. The native Settings window stages edits until Save
+layouts, or `?` for help. The line under the search field says what to
+type, how many results match and what Enter does; `command-palette-hint =
+false` hides it and makes the palette one row shorter. A message shown while
+the palette is open (a help answer, an action that could not run, a
+notification that falls back to a message) brings that row back until you
+type again or close the palette. The native Settings window stages edits
+until Save
 (or Discard changes, which first asks how many fields would be lost) and
 patches your config without rewriting unrelated text. While you edit, Window
 theme and Background opacity preview in the open windows; the other fields,
@@ -2270,11 +2387,15 @@ starts one shell per pane, using the working directories and profiles the
 file names. Anyone who can write to that directory can influence what your
 next layout launch runs, exactly as they could by editing your config.
 
-Bind `save_layout:<name>` to save or atomically replace a layout, and
-`launch_layout:<name>` to open it in a new window. Saved layouts also appear
-in the command palette as `Launch layout: <name>`. From the command line,
-`noctty +new-window --launch-layout=<name>` forwards the request to a
-running instance or launches cold when none is running.
+Run **Save Current Window as Layout…** from the command palette (or bind
+`prompt_save_layout`) to prompt for a name and save the window the prompt was
+opened from; if a layout with that name already exists, noctty asks once before
+replacing it. You can also bind `save_layout:<name>` to save or atomically
+replace a layout directly, and `launch_layout:<name>` to open it in a new
+window. Saved layouts appear in the command palette as `Launch layout: <name>`
+(filter with `^`). From the command line,
+`noctty +new-window --launch-layout=<name>` forwards the request to a running
+instance or launches cold when none is running.
 
 The warm (running-instance) half of that command is not a forwarded
 configuration argument. It is a dedicated IPC request whose whole payload
@@ -2297,60 +2418,127 @@ integration; noctty does not currently add jump-list layout entries.
 
 ## Updates
 
+Open **Settings → Updates** to choose a mode, release channel and feed.
+Save to apply changes. On the stable channel, **Check for Updates** in the
+command palette checks immediately, even with automatic checks off.
+Safe mode blocks all update checks. If noctty cannot read the update
+settings reliably, fix the config problems and reload before checking.
+
+| `auto-update`     | What happens                                                                              |
+| ----------------- | ----------------------------------------------------------------------------------------- |
+| `check` (default) | Check in the background. Choose **Download** to fetch and verify the update.              |
+| `download`        | Check, download and verify in the background.                                             |
+| `off`             | Stop automatic checks and downloads. You can still check and download by hand in the app. |
+
+Choose **Install** and confirm when you are ready to close your windows
+and sessions. No mode installs silently. You can **Cancel** a download
+you started. The notice shows **Cancelling** until you can retry.
+Choose **Dismiss** to skip that version. A manual check can bring it back.
+If a newer version appears between the notice and your click, noctty
+shows the new version and waits for you to choose **Download** again.
+
+Automatic checks run on startup and every six hours while a window is open
+and no staged update is waiting. A successful check is reused for 24 hours.
+The cache remembers which packages the feed offered for your architecture.
+Switching to `download` during that time does not repeat the transfer.
+Choose **Download** or **Check for Updates** to refresh immediately.
+The channel follows this build by default. Prereleases (`tip`) are managed
+manually. See [PRIVACY.md](../PRIVACY.md) for what the updater sends.
+
+### Using an internal mirror
+
+For a segmented network, put the mirror URL in your main config before
+first launch. This takes precedence over themes, which can also supply
+update settings. You can also set **Update feed URL** in Settings.
+
 ```ini
 auto-update = check
+auto-update-channel = stable
+auto-update-feed-url = https://updates.example.org:9443/noctty/latest.json
 ```
 
-The updater checks the configured release feed when the app starts, unless a
-check succeeded in the last 24 hours, and never replaces binaries silently. A
-copy that stays open re-runs the same check every six hours while a window is
-open and no staged update is waiting; the 24 hour limit and a dismissed version
-still apply, so most of those ticks make no request. The feed defaults to noctty's GitHub
-Releases API and can be changed with `auto-update-feed-url`; checksum,
-Authenticode, and pinned-publisher-key verification stay mandatory whatever
-the feed host. For tests and diagnostics, `NOCTTY_UPDATE_FEED_URL` overrides
-the compiled-in default when no explicit `auto-update-feed-url` is set. The
-precedence is explicit config, then the environment variable, then the
-compiled-in default; a blank or whitespace-only value at either level falls
-through to the next, and a value that is not a valid HTTPS URL is ignored
-with a warning. Changing the effective feed discards the previous feed's
-cached release, dismissal, and staged installer. When a newer stable version
-exists, `check` mode shows a notice that opens the release page when clicked.
-The updater is the only part of the app that goes online on its own; there is
-no telemetry and no analytics. [PRIVACY.md](../PRIVACY.md) covers what its
-requests send and the connections you start yourself, such as links and SSH
-entries.
+A nonblank config value takes precedence over `NOCTTY_UPDATE_FEED_URL`.
+When both are blank, noctty uses its latest stable release on GitHub.
+An invalid or unreachable override stops the check without trying GitHub.
+Changing the feed clears the old release and dismissal. The new feed
+cannot install a download from the old one. If another copy is launching
+Setup, retry the check after launch. Once Setup starts, other copies can
+check their own feeds while the installed copy keeps its recovery record.
+Restart the installed copy after Setup finishes to check the result.
+Saving a different mode, channel or URL cancels pending work and removes
+the old notice.
+
+Serve a GitHub Releases JSON object encoded as UTF-8 without a byte order
+mark over HTTPS with a Windows-trusted certificate. The feed and `html_url`
+are stored locally, so use plain URLs
+without credentials, query strings or fragments. Use absolute HTTPS URLs
+on the feed's **same host and port** for the release page, checksums and
+assets. Redirects must also stay on that origin. Only the official Noctty
+GitHub API endpoints for the latest release and specific stable tags can
+follow links to GitHub's release and download hosts. The updater connects
+directly without proxy discovery, cookies or automatic authentication.
+
+A minimal setup feed for x64 looks like this. Replace the example version
+and URLs with those for the signed release you mirror.
+
+```json
+{
+  "tag_name": "v1.4.100",
+  "html_url": "https://updates.example.org:9443/noctty/1.4.100",
+  "assets": [
+    {
+      "name": "SHA256SUMS-windows-x64.txt",
+      "browser_download_url": "https://updates.example.org:9443/noctty/1.4.100/SHA256SUMS-windows-x64.txt"
+    },
+    {
+      "name": "noctty-1.4.100-windows-x64-setup.exe",
+      "browser_download_url": "https://updates.example.org:9443/noctty/1.4.100/noctty-1.4.100-windows-x64-setup.exe"
+    }
+  ]
+}
+```
+
+Mirror the original files unchanged. A portable-only mirror can omit the
+setup executable. For portable copies list the checksum file alongside
+`noctty-1.4.100-windows-x64-portable.zip` and
+`noctty-1.4.100-windows-x64-portable.manifest.ps1`. For ARM64 add the
+corresponding files with `arm64` in place of `x64`. Publish the feed after
+the files are available. Use a stable version tag and omit draft and
+prerelease flags or set both to false. Windows may contact certificate
+issuers during signature verification.
+
+### Download and installation safeguards
 
 Update requests allow 30 seconds for connection setup (including DNS and TLS),
 the response headers, and each body read. A stalled request is canceled before
 the worker finishes, so a later check can retry. A download that keeps making
 progress may take longer than 30 seconds. Requests use Windows' certificate
-trust with TLS 1.2 or later; checksum and publisher verification still apply.
+trust with TLS 1.2 or later. Checksum and publisher verification still apply.
 They accept only uncompressed responses, and a response that arrives
 compressed anyway is refused.
 
-Upstream Ghostty is leaving GitHub, so the maintainer periodically checks
-that the `upstream` remote and the release-feed host are still live and
-re-points them if either moves.
+Both **Download** and automatic downloads verify the selected installer or
+portable ZIP against the architecture-specific SHA-256 file. The installer
+or extracted noctty executable must have a valid Authenticode signature.
+Its major, minor and patch versions must match the release on offer, both
+when it is staged and before installation. Changing the offer invalidates
+any pending installation confirmation. Portable updates additionally
+require a signed payload manifest whose SHA-256 entries cover every
+extracted file. Each extracted `.exe`, `.com`, and `.dll` must pass its own
+Authenticode check.
 
-`auto-update = download` downloads only stable Windows releases that ship
-architecture-specific SHA256 metadata, verifies the selected installer or
-portable ZIP against that manifest, and requires a valid Windows Authenticode
-signature before staging it under the local noctty state directory. Portable
-updates additionally require a signed payload-manifest asset whose SHA-256
-entries cover every extracted file, and every extracted `.exe`, `.com`, and
-`.dll` must pass its own Authenticode check. The signature check is not
-generic: the signer's public key must match a SHA-256 SPKI pin compiled into
-the app, so a binary signed by any other key is rejected even when its
-signature is otherwise valid. Unsigned binaries fail that verification too.
-The bundled Microsoft `conpty.dll` and `OpenConsole.exe` are the two
-exceptions, because noctty never re-signs them: each must match the SHA-256
-pinned in `dist/windows/conpty-redist.json` and carry a signature that chains
-to a trusted root, which is stricter about the chain than the pinned-publisher
-path. Every other PE keeps the publisher pin.
-See
-[ADR 0005](adr/0005-pin-updater-publisher-public-keys.md) for the pinning
-and key-rotation rules.
+Starting with v1.4.102, the updater recognizes Noctty's Azure Artifact
+Signing identity. Windows must trust the signature, and both the policy CA
+and the subscriber EKU must match the updater's pins. It still checks
+self-signed releases against the SHA-256 pin for the legacy public key.
+If an older updater rejects an Azure-signed release,
+[verify the download](verify-release.md) and install it manually.
+
+Microsoft's bundled `conpty.dll` and `OpenConsole.exe` each need a trusted
+signature and an exact match for the SHA-256 in `dist/windows/conpty-redist.json`.
+See [ADR 0005](adr/0005-pin-updater-publisher-public-keys.md) and
+[ADR 0006](adr/0006-code-signing-certificate-decision.md) for the two
+publisher policies.
 
 Only a setup-managed copy or one with the `noctty.portable` marker stages
 anything. A copy installed another way (Scoop, a ZIP extracted without the
@@ -2362,10 +2550,14 @@ staged update keeps the staged files and records the dismissal.
 
 For installer-managed installs, the update notice can launch the verified
 staged installer. Applying an update is always user-initiated. The notice says
-that installing closes all windows and running sessions, and **Install**
-asks first, like quitting, when a terminal still has a running process. It
-then re-verifies the staged installer, records apply intent, launches the
-installer elevated (UAC may prompt), and exits the app. The silent setup
+that installing closes all windows and running sessions. While the Settings
+window has unsaved changes, a banner asks you to save or discard them
+and then press **Install** again. Otherwise noctty asks you to confirm,
+even if no terminal would prompt on close. After you confirm, it checks
+Settings again, then re-verifies the staged installer, launches it
+elevated (UAC may prompt), records apply intent, and exits the app. If that
+record cannot be written, noctty logs it and exits anyway, and the check for
+an unfinished update described below has nothing to go on. The silent setup
 starts noctty again when it finishes, through Explorer so that it is meant to
 run as the logged-on user and not elevated, so an update that works ends with
 a new window. (The wizard's "Launch noctty" box starts it the same way.) That
@@ -2381,13 +2573,15 @@ update state is shared by every copy of the user's. Declining the elevation
 prompt does not quit noctty or record anything: the banner just says the
 installer could not be launched.
 
-For portable installs, **Apply** re-verifies the staged ZIP payload, records the
-pending update, and exits noctty. On the next launch, noctty backs up the files
-being replaced, swaps in the staged payload, and starts the new build. The new
-build confirms the update only when its version matches the staged target;
-otherwise noctty restores the backup. A new build that exits with an error
-during the bounded startup check, or a swap that remains unconfirmed on a later
-launch, also rolls back and relaunches the previous build.
+For portable installs, the notice's button is also **Install**, and it behaves
+the same way up to the point where it starts: Settings, the same question, and
+the second Settings check. It then re-verifies the staged ZIP payload, records
+the pending update, and exits noctty. On the next launch, noctty backs up the
+files being replaced, swaps in the staged payload, and starts the new build.
+The new build confirms the update only when its version matches the staged
+target; otherwise noctty restores the backup. A new build that exits with an
+error during the bounded startup check, or a swap that remains unconfirmed on
+a later launch, also rolls back and relaunches the previous build.
 
 If recovery files are lost after a swap, noctty abandons the unrecoverable
 transaction, launches the installed build, and shows a warning with manual
@@ -2399,7 +2593,7 @@ installed build is inconsistent.
 
 Portable apply fails closed until a release publishes that signed complete-file
 manifest. Releases without it are not downloaded or staged for portable apply;
-the update notice opens the normal GitHub release page for manual updating.
+the notice offers **Open Release** for manual updating.
 
 ### Installing and upgrading while noctty runs
 
@@ -2509,6 +2703,68 @@ file and `/c/x/run.cmd` are refused, while `/c/x/config.fish` opens like any
 document. A drive's root is never opened from text, just as `C:\` is not a
 link: `/c` alone is a switch in `cmd /c` far more often than a drive.
 
+### Opening a file location in your editor
+
+Set `editor-command` to open a compiler's file location, such as
+`src\main.zig:142:9`, `src/app.ts:18` or `src\file.cs(12,3)`, in your
+editor at that line and column, with a Ctrl+click or with Ctrl in quick
+select:
+
+```
+editor-command = "C:\Program Files\Microsoft VS Code\Code.exe" -g {path}:{line}:{col}
+```
+
+```
+editor-command = C:\Users\me\AppData\Local\Programs\Zed\zed.exe {path}:{line}:{col}
+```
+
+```
+editor-command = "C:\Program Files\Notepad++\notepad++.exe" -n{line} {path}
+```
+
+The first word is the editor's full path, an `.exe` on a local drive, in
+double quotes when it holds a space; noctty does not search `PATH`. For VS
+Code, name `Code.exe`: the `code` command on `PATH` is a `.cmd` script.
+`{path}` (required), `{line}` and `{col}` are filled in inside the argument
+they are in, so `{path}:{line}:{col}` stays one argument; a location with
+only a line gives `{col}` the value 1. Write `{path}` without quotes. noctty
+starts the editor itself, without a shell, and quotes each argument, so a
+file name with spaces, `%`, `&` or `^` reaches the editor as written. A value
+that both starts and ends with a double quote loses that outer pair when it is
+read, as every config value does, so such a value needs one more pair around
+it:
+
+```
+editor-command = ""C:\Program Files\Microsoft VS Code\Code.exe" --goto "{path}:{line}:{col}""
+```
+
+The config load refuses, as a config problem, a program that is not a full
+path to an existing Windows program this PC runs, a script (`.cmd`, `.bat`,
+`.ps1`), a Scoop shim, and a program that runs what it is given: cmd,
+PowerShell, pwsh, WSL, bash, zsh, fish, Nushell, Elvish and other shells,
+Windows Script Host, mshta, rundll32, Python, Perl, Ruby, PHP, Lua, Tcl,
+Node, Bun, Deno, Java and the like, also under a version-numbered name such
+as `python3.12.exe`. Opening a file with one of those could
+run it. A Windows program here is an `.exe` whose headers are a Windows GUI
+or console program's (x86, x64 or ARM64; not a DLL, a DOS program or a
+native-subsystem image), that Windows maps as a program image without
+running it, and whose machine this PC runs: an ARM64 program only on Windows
+on ARM, and an x64 program on Windows 11 on ARM, not Windows 10 on ARM.
+noctty checks it again before each start.
+
+Only a link whose text ends in a line and column (`:12`, `:12:5`, `(12)` or
+`(12,5)`, each number from 1 to 2147483647) and names an existing file opens
+in the editor, and only a file a Ctrl+click would open anyway: on a local
+drive, and not a program or a file Windows would run or install. A relative
+path resolves against the pane's directory, as for any link, and a file
+whose whole name ends like a location (`report(1)`) is still that file, with
+no location. It opens at once, as a local file opens without
+`editor-command`. If the editor does not start, the banner says the link was
+not opened. A link to a folder, a URL, a file link
+with no location, and everything else open as before, and without
+`editor-command` nothing changes. A bare file name with no folder
+(`main.zig:12`) is not a link.
+
 A pane counts as WSL when its command starts `wsl.exe` or WSL's `bash.exe`
 launcher (the one in the Windows folder, or the WindowsApps alias), directly
 or as `command = wsl.exe ...`; a bare `bash` counts when the first `bash` on
@@ -2590,7 +2846,22 @@ scrolling.
 
 Pasting a clipboard that holds text sends the text, bracketed when the
 program turned on bracketed paste (mode 2004), after the usual paste
-protection.
+protection. When the paste prompt asks, its body line says why, such as
+"It contains a line break, which can run a command." With
+`clipboard-paste-protection` on, text that reads differently from what runs
+asks first even when it would be bracketed: a hidden bidirectional-text
+control ("Trojan Source": `U+202A`-`U+202E`, `U+2066`-`U+2069`), a C1
+control, a Unicode line or paragraph separator, or Unicode tag characters
+outside the England, Scotland and Wales flag emoji. Emoji, Arabic, Persian,
+Hebrew and Thai text, with
+their joiners and directional marks, pastes without asking. The full list is
+in the [capability matrix](windows-capability-matrix.md#clipboard-and-drag-drop).
+Paste protection covers the pastes noctty makes (the ways listed below,
+copied files, drops and quick select). Ctrl+V is not bound, so it reaches the
+program: PowerShell's PSReadLine pastes on Ctrl+V by reading the clipboard
+itself, and noctty never sees or checks that paste. A program that turned on
+Kitty paste events (mode 5522) gets a paste event instead and reads the text
+itself, so that paste is not checked either.
 
 Files copied in Explorer (Copy, Ctrl+C) put no text on the clipboard, only
 their names. Pasting such a clipboard types the paths of all the copied files,
@@ -2602,6 +2873,23 @@ characters raises the paste prompt, and the paths are typed only once you
 allow it. Text on the clipboard always wins over copied files, a program's
 OSC 52 read never returns file names, and a clipboard with neither text nor
 files falls through to the empty paste below.
+
+When the target pane runs WSL (launched through `wsl.exe` or WSL's `bash.exe`
+launcher; not `ubuntu.exe`, `wsl` typed at a prompt, or an adopted console),
+dropped and pasted file paths are translated to POSIX paths using WSL's
+default `/mnt` automount root (`'/mnt/c/a b/x.txt'`) and single-quoted
+individually without spawning `wslpath`; if `/etc/wsl.conf` sets a custom
+automount root, drive paths still use `/mnt`. `\\wsl.localhost\<distro>\...`
+and `\\wsl$\<distro>\...` paths become `/...` when the pane's `-d` or
+`--distribution` argument names that distribution, while other distributions,
+implicit-distribution panes, and other UNC shares stay in Windows form (still
+single-quoted). Because detection comes from the pane's launch command, a WSL
+pane that later runs `ssh` to another host still translates Windows drive
+paths as `/mnt/...`. Panes started from the detected Git Bash profile
+translate drive paths to MSYS form (`'/c/a b/x.txt'`) and single-quote each
+path the same way. The Git Bash profile can fall back to a `bash.exe` found
+only on `PATH` (MSYS2's or Cygwin's); it gets the same `/x/...` form, which
+Cygwin (`/cygdrive/x/...`) does not use.
 
 When a paste finds no text and no copied files on the clipboard, such as an
 image copied from a screenshot tool, and the program has bracketed paste on in
@@ -2633,11 +2921,51 @@ program: the empty paste consumes it, as in Windows Terminal. A program that
 exits without turning bracketed paste off leaves the shell receiving the empty
 paste on such a clipboard.
 
+In a writable pane, a program that turned on Kitty paste events (mode 5522)
+gets a paste event instead of any of these pastes, whether bracketed paste is
+on or off: see [the Kitty clipboard protocol](#kitty-clipboard-protocol-osc-5522).
+
 A clipboard of copied files is a paste like one of text, so Ctrl+Shift+V is
 consumed whether bracketed paste is on or off, and a paste prompt for a flagged
 path takes the key too. The files are read on the UI thread with the clipboard
 open, as text is, so a source that renders them late (Explorer on a large
 folder or a network share) can stall the window for a moment.
+
+### Kitty clipboard protocol (OSC 5522)
+
+noctty serves the read side of the Kitty clipboard protocol (OSC 5522) for
+text, and nothing else:
+
+- A program that turns on Kitty paste events (mode 5522) gets a paste event
+  instead of the text when you paste. The event lists the clipboard's types:
+  `text/plain` when the clipboard holds a text format, even an empty one, and
+  none otherwise. It carries a one-time password, and no clipboard data is read
+  for it.
+- The program's read of text that carries that password, with a `name` of its
+  own as the protocol requires, is served with no prompt, once. Under the default
+  `clipboard-read = ask`, a read of data without them is answered `ENOSYS`,
+  because Win32 has no prompt for it yet; `clipboard-read = allow` serves it. A
+  type listing needs no password. `clipboard-read = deny` answers every read
+  `EPERM`, listings and password reads included.
+- Copied files and image formats are never listed or served, and a read of the
+  primary selection is answered `ENOSYS`: Windows has one clipboard.
+- Writes are never applied: under `clipboard-write = deny` a write is answered
+  `EPERM` as it starts, otherwise a complete, valid write is answered `ENOSYS`,
+  and the clipboard is not changed. A write is answered `EFBIG` once its data
+  passes the size limit, and `EINVAL` for malformed data (a bad or unpadded
+  base64 payload, an alias without a target type), before it gets that far.
+
+### Images and remote agents
+
+A program that reads the clipboard itself reads the clipboard of the machine it
+runs on. For an agent CLI running over SSH that is the remote host, which does
+not hold this PC's image unless something bridges the two clipboards.
+
+The workaround is to move the file yourself. Save the image to a file on this
+PC, copy it to the remote host over the SSH connection you already use (`scp`,
+or an SFTP client for the same host), and give the agent the path on the remote
+host. For example, from the folder that holds the file:
+`scp shot.png host:/home/you/shot.png`. noctty does not copy the file for you.
 
 ## Quick terminal and global hotkeys
 
@@ -2772,9 +3100,12 @@ window. The running instance re-checks every argument regardless.
 
 ## Crash reports and diagnostics
 
-Crash dumps stay under `%LOCALAPPDATA%\noctty\crash`, and noctty never
-uploads anything from it. On Windows the Sentry initialization path is a
-no-op. Instead, noctty installs a local unhandled-exception filter that
+Crash dumps stay under `%LOCALAPPDATA%\noctty\crash` (under
+`%XDG_STATE_HOME%\noctty\crash` when that is set), and noctty never uploads
+anything from it. A portable copy writes them to the `crash` folder beside its
+`noctty.exe` instead, with that folder's permissions: whoever can read the
+portable folder can read its dumps. On Windows the Sentry initialization path
+is a no-op. Instead, noctty installs a local unhandled-exception filter that
 writes `.dmp` minidumps for process-level crash exceptions. Some hard-abort
 paths may still terminate before Windows can produce a dump.
 
@@ -2792,8 +3123,8 @@ can walk noctty's stacks without symbols, but only the PDBs turn frames into
 function names and source lines. Extract the zip and add its `symbols` folder
 to the debugger's symbol path. A debugger accepts a PDB only when its GUID and
 age equal the ones recorded in the binary, so a PDB from another build is
-rejected rather than misread. With `cdb` or WinDbg, and the dump from
-`%LOCALAPPDATA%\noctty\crash` (`noctty-<pid>-<timestamp>.dmp`):
+rejected rather than misread. With `cdb` or WinDbg, and the dump from the
+crash folder above (`noctty-<pid>-<timestamp>.dmp`):
 
 ```text
 cdb -z <dump>.dmp -y <extracted folder>\symbols -i <folder that holds the release's noctty.exe>
@@ -2814,11 +3145,11 @@ the explicit `--include-crash-dumps` flag.
 
 ## Troubleshooting
 
-SmartScreen warns on release downloads because the current signing
-certificate is self-signed and carries no publisher reputation.
-[getting-started.md](getting-started.md#about-the-smartscreen-warning)
-explains the warning and how to verify a download against its checksum file
-first.
+SmartScreen can warn about an unfamiliar download even when Windows
+verifies the publisher. Releases through v1.4.102 also use a self-signed
+certificate that Windows does not trust by default. Follow the
+[verification steps for your version](verify-release.md) before running
+the file. Stop if any check fails.
 
 Desktop notifications missing: check Windows notification settings, Focus
 Assist, and whether you are running an installed build with Start menu
@@ -2992,19 +3323,131 @@ come. See the
 and the
 [transport catalog](windows-vt-conformance.md#conpty-transport-generations-and-mangling-catalog).
 
+### A Kitty image sent by file path is not drawn
+
+A Kitty graphics command can name a file for noctty to read the image from:
+`t=f` for a file, or `t=t` for a temporary file that noctty tries to delete
+once its path passes the checks below, even if the image then fails to load.
+noctty opens that file only by a drive-absolute path on a local drive
+(`C:\...` or `C:/...` on a fixed, removable, CD-ROM or RAM disk), follows a
+symbolic link or junction on the way only when it leads to a local drive, and
+requires the opened file's final path to be on a drive letter
+(`terminal/kitty/windows.zig` `checkPath`, then `os/local_path.zig` `open`,
+then `checkCanonicalPath`, also in `terminal/kitty/windows.zig`, on the
+opened file). It refuses each of these without contacting a share:
+
+- a UNC path, including WSL's `\\wsl.localhost\<distro>\...` and
+  `\\wsl$\<distro>\...`, or a device path (`\\?\`, `\\.\`, `\??\`);
+- a path that is not drive-absolute: a relative path, or a Linux path that a
+  program inside WSL sends (`/tmp/image.png`, and `/mnt/c/Users/me/image.png`
+  too), which Windows would read as rooted on noctty's own current drive
+  (`\tmp\image.png` for the first);
+- a path with a component that names a reserved device (`CON`, `NUL`,
+  `COM1`);
+- a file on a mapped network drive or a SUBST drive, behind a link to a
+  share, or in an alternate data stream (`image.png:stream`).
+
+A cloud placeholder (OneDrive and the like) on a local drive opens as its
+provider presents it, which may first download it.
+
+A `t=t` file must also be in noctty's temporary folder (the one
+`GetTempPath` gives noctty, normally `%TMP%` or `%TEMP%`), with
+`tty-graphics-protocol` in its resolved path; otherwise it is refused and
+left in place. Shared memory (`t=s`) is not supported on Windows. A refused
+image draws nothing. While Kitty images are enabled (`image-storage-limit` is
+not 0), a transmission that carries an image id or number gets an error reply
+unless it sets `q=2`, and a query (`a=q`) gets one only with an image id
+(`i=`; see the replies item under
+[Inline graphics](#inline-graphics-replies-sixel-and-memory)):
+`EINVAL: invalid data` for a refused, missing or unreadable file,
+`EINVAL: file path too long` for one over 32,767 bytes,
+`EINVAL: temporary file not in temp dir` or
+`EINVAL: temporary file not named correctly` for a `t=t` file outside those
+rules, and `EINVAL: unsupported medium` for `t=s`.
+
+The WSL spellings are refused like any other UNC path. Opening one makes
+Windows resolve the name, and can make it connect and authenticate to a
+server; output from a program in a pane must not be able to cause that.
+WSL's own file provider normally serves `\\wsl.localhost` and `\\wsl$`
+locally, but noctty cannot tie an open to that provider beforehand. Windows
+picks the provider for a UNC name from its cache or by asking its registered
+network providers in order, so if WSL's does not claim the name, another one,
+such as SMB, could; the spelling alone does not tell noctty which provider
+will answer. The program in the pane also chooses every byte of the path, the
+distribution included, and Windows reads a file through `\\wsl$` as that
+distribution's default Linux user, who need not be the pane's user.
+
+A program running in WSL can still show images in two ways. Both need what
+every Kitty image needs: a ConPTY that passes Kitty commands, and the OpenGL
+renderer (see
+[GPU floor and OpenGL driver issues](#gpu-floor-and-opengl-driver-issues)).
+Use the bundled ConPTY, which passed a measured Kitty command byte for byte;
+the tested in-box conhost dropped the whole command, and a command that names
+a file travels the same way (see [ConPTY source](#conpty-source)).
+That command came from a native console program; neither way was run end to
+end through `wsl.exe` for this page. In each, keep the image and display
+keys, such as `a=T` to display the image and `f=100` for a PNG, and change
+the medium and its payload.
+
+- Send the image bytes inline (`t=d`, the default). If the file command used
+  `O` or `S`, send only the bytes they select and drop both keys. For a still
+  image, base64-encode the bytes and split the base64 text into chunks of at
+  most 4096 bytes, each but the last a multiple of 4 bytes, one Kitty command
+  per chunk: the image and display keys on the first only, later chunks with
+  only `m` (and `q`), `m=1` on every chunk but the last and `m=0` on the
+  last. Finish one image before sending another Kitty command. Resizing the
+  pane during a long transfer can break it (see the
+  [transport catalog](windows-vt-conformance.md#conpty-transport-generations-and-mangling-catalog)).
+- Write the image to a file on a local Windows drive (under `/mnt/c/`, for
+  example) and send, base64-encoded as for any file path, the Windows path
+  that `wslpath -a -w` prints for it, such as
+  `C:\Users\me\Pictures\image.png`. For `t=t`, write it under noctty's
+  temporary folder instead (normally
+  `/mnt/c/Users/<Windows user>/AppData/Local/Temp/`) with
+  `tty-graphics-protocol` in its name.
+
+Either way, noctty takes at most 400 MiB of image data (under that for a file
+read to its end without `S`) and at most 10,000 pixels a side, and
+`image-storage-limit` bounds what it keeps (see the memory item under
+[Inline graphics](#inline-graphics-replies-sixel-and-memory)).
+
+A program that sends only Linux paths shows no images in a WSL pane. If it
+has a Windows build that sends drive-absolute paths on a local drive, run
+that from a PowerShell or Command Prompt pane instead.
+
 ### Inline graphics: replies, Sixel and memory
 
+- **Kitty animations use the same OpenGL path as still images.** Transmit
+  the root image with `a=t`, add frames with `a=f`, place it with `a=p` and
+  start playback with `a=a,s=3`. Give the root frame a gap with `r=1,z=100`
+  on the control command to show it for 100 ms. Without a gap, playback
+  skips it. Use `v=1` to loop indefinitely or `v=2` to play once. A program
+  can also select a frame with `a=a,c=N`, stop playback with `a=a,s=1` or
+  compose a rectangle from one frame into another with `a=c`. Hidden panes
+  suspend repainting. Power saver and unfocused frame limits can slow
+  playback. The bundled ConPTY carries Kitty commands, while the tested
+  in-box conhost strips them.
 - **Kitty graphics replies reach the child as input.** A command that carries
   an image id or number (`i=` or `I=`) is answered on the child's input with
   `ESC _ G ... ESC \`, an `OK` or an error, unless `q=1` (suppress success
-  replies) or `q=2` (suppress all replies) is set. A successful delete never
-  replies (`graphics_exec.zig`, `StreamHandler.apcEnd`).
-  noctty has no ConPTY-specific suppression. The 2026-10-10 audit measured the
-  bundled ConPTY handing a native console program (`[Console]::ReadKey` in
-  pwsh, and `cmd`) a lone `\` for such a reply, while the same reply arrived
-  intact through WSL's raw pty; this was not re-measured for this page. A tool
-  run directly under ConPTY that does not parse APC replies should send
-  `q=2`.
+  replies) or `q=2` (suppress all replies) is set. Successful deletes and
+  animation controls (`a=a`) send no reply. A successful `a=f` reply
+  includes the assigned frame number (`r=`).
+  noctty has no ConPTY-specific suppression. Measured through the bundled
+  ConPTY with Win32 input mode on (REPLY-PATH-01 in
+  `docs/agents/log/conpty.md`): a console program that reads with
+  `ENABLE_VIRTUAL_TERMINAL_INPUT` on, as records or as bytes, gets the reply
+  whole; one that reads records with it off (PSReadLine does) gets a single
+  Alt+`\` key and nothing of the body. `[Console]::ReadKey` and `cmd` read
+  with it off by default and are expected to get the lone `\` the 2026-10-10
+  audit saw (not re-measured). Before OpenSSH for Windows 9.8.2, `ssh.exe`
+  reads a reply longer than 16 bytes in 16-record parts. That it sends each
+  part as its own channel write is inferred, not observed (no channel trace
+  was taken): with `ObscureKeystrokeTiming` off, a Windows far end lost
+  exactly the first 16 bytes of most such replies, though not all (a 28-byte
+  split reply arrived whole), and with the default timing, at most 1 of 5 in
+  a run. A tool run
+  directly under ConPTY that does not parse APC replies should send `q=2`.
 - **Sixel is passed through but not rendered.** The bundled ConPTY delivers a
   Sixel DCS payload byte-for-byte (see the
   [transport catalog](windows-vt-conformance.md#conpty-transport-generations-and-mangling-catalog)),
@@ -3015,7 +3458,9 @@ and the
 - **`image-storage-limit` bounds the terminal's decoded copy only.** The limit
   (320 MB per screen by default; the primary and alternate screens each have
   one) is checked against the image bytes the terminal stores
-  (`kitty/graphics_storage.zig`). The renderer's own copies, pending upload
+  (`kitty/graphics_storage.zig`). Each extra animation frame costs the full
+  image width × height × 4 bytes, even for a small patch. The root also
+  converts to RGBA for composition. The renderer's own copies, pending upload
   data and GPU textures, are not counted against it (`src/renderer` never
   reads it), so the process can hold a multiple of the limit while images are
   on screen. The audit measured about 750 MB of growth from 12 zlib-compressed

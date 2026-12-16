@@ -11,11 +11,22 @@ const semantic_output = @import("../terminal/semantic_output.zig");
 const Config = @import("../config.zig").Config;
 const MessageData = @import("../datastruct/main.zig").MessageData;
 
+/// The `Io` of this file's mutex waits and wakes. `std.Io.Mutex`'s
+/// `lockUncancelable` and `unlock` reach only `futexWaitUncancelable` and
+/// `futexWake`, which `std.Io.Threaded` runs on the OS futex whatever the
+/// instance, so the single-threaded instance keeps 0.15's Io-free locking
+/// with no cancelation point (as `sync/state_mutex.zig`'s `innerIo`).
+fn mutexIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
 /// Fixed-memory semantic terminal-output handoff from the PTY thread to the UI
 /// thread. Producers never block: lock contention and capacity exhaustion
 /// become one ordered omission barrier. While that barrier is pending, newer
 /// bytes are rejected until the UI consumes all retained chunks and the
-/// omission marker.
+/// omission marker. A push fills the newest chunk before it starts another,
+/// unless a reset has to come between, so between resets the capacity is
+/// `capacity` bytes however many pushes bring them; each reset takes a chunk.
 pub const TerminalOutputTransport = struct {
     pub const chunk_bytes = semantic_output.transport_chunk_bytes;
     pub const max_chunks = semantic_output.transport_max_chunks;
@@ -41,10 +52,10 @@ pub const TerminalOutputTransport = struct {
 
     interest_state: std.atomic.Value(u64) = .init(0),
     omission_pending: std.atomic.Value(u64) = .init(0),
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     chunks: [max_chunks][chunk_bytes]u8 = undefined,
-    lengths: [max_chunks]usize = [_]usize{0} ** max_chunks,
-    resets_before: [max_chunks]bool = [_]bool{false} ** max_chunks,
+    lengths: [max_chunks]usize = @splat(0),
+    resets_before: [max_chunks]bool = @splat(false),
     trailing_reset: bool = false,
     head: usize = 0,
     count: usize = 0,
@@ -53,8 +64,8 @@ pub const TerminalOutputTransport = struct {
         const state = self.interest_state.load(.acquire);
         if ((state & 1 != 0) == interested) return;
         if (!interested) self.interest_state.store(state +% 1, .release);
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(mutexIo());
+        defer self.mutex.unlock(mutexIo());
         self.head = 0;
         self.count = 0;
         self.trailing_reset = false;
@@ -116,7 +127,7 @@ pub const TerminalOutputTransport = struct {
             if (!self.markOmissionForEpoch(epoch)) return .stale;
             return .contended;
         }
-        defer self.mutex.unlock();
+        defer self.mutex.unlock(mutexIo());
 
         if (self.interest_state.load(.acquire) != epoch) return .stale;
         if (self.omissionPendingForEpoch(epoch)) return .rejecting;
@@ -124,6 +135,15 @@ pub const TerminalOutputTransport = struct {
         var remaining = output;
         var reset_pending = reset_before or self.trailing_reset;
         if (remaining.len == 0 and reset_pending) self.trailing_reset = true;
+        // Top up the newest chunk first. A pending reset belongs before these
+        // bytes, so they start a chunk of their own instead.
+        if (remaining.len != 0 and !reset_pending and self.count != 0) {
+            const tail = (self.head + self.count - 1) % max_chunks;
+            const fit = utf8FitLen(remaining, chunk_bytes - self.lengths[tail]);
+            @memcpy(self.chunks[tail][self.lengths[tail]..][0..fit], remaining[0..fit]);
+            self.lengths[tail] += fit;
+            remaining = remaining[fit..];
+        }
         while (remaining.len != 0) {
             if (self.count == max_chunks) {
                 _ = self.markOmissionForEpoch(epoch);
@@ -204,14 +224,22 @@ pub const TerminalOutputTransport = struct {
         return false;
     }
 
-    fn utf8PrefixLen(output: []const u8, max_len: usize) usize {
-        if (output.len <= max_len) return output.len;
-
-        var len = max_len;
+    /// The longest prefix of `output` that fits in `room` bytes without
+    /// splitting a UTF-8 sequence, possibly 0. It tops up a chunk that
+    /// already holds bytes, so it needs no progress guarantee: what does not
+    /// fit starts the next chunk.
+    fn utf8FitLen(output: []const u8, room: usize) usize {
+        if (output.len <= room) return output.len;
+        var len = room;
         while (len > 0 and output[len] & 0xc0 == 0x80) len -= 1;
+        return len;
+    }
+
+    fn utf8PrefixLen(output: []const u8, max_len: usize) usize {
+        const len = utf8FitLen(output, max_len);
         // Semantic producers always provide valid UTF-8. Keep the historical
         // progress guarantee for generic callers if malformed bytes arrive.
-        return if (len == 0) max_len else len;
+        return if (len == 0 and output.len != 0) max_len else len;
     }
 
     pub fn drain(
@@ -222,12 +250,12 @@ pub const TerminalOutputTransport = struct {
         const epoch = self.captureEpoch() orelse return;
 
         var chunks: [max_chunks][chunk_bytes]u8 = undefined;
-        var lengths: [max_chunks]usize = [_]usize{0} ** max_chunks;
-        var resets_before: [max_chunks]bool = [_]bool{false} ** max_chunks;
+        var lengths: [max_chunks]usize = @splat(0);
+        var resets_before: [max_chunks]bool = @splat(false);
         var count: usize = 0;
-        self.mutex.lock();
+        self.mutex.lockUncancelable(mutexIo());
         if (self.interest_state.load(.acquire) != epoch) {
-            self.mutex.unlock();
+            self.mutex.unlock(mutexIo());
             return;
         }
         while (self.count != 0) {
@@ -252,7 +280,7 @@ pub const TerminalOutputTransport = struct {
             .acq_rel,
             .acquire,
         ) == null;
-        self.mutex.unlock();
+        self.mutex.unlock(mutexIo());
 
         for (0..count) |index| {
             if (resets_before[index]) callback(ctx, .reset);
@@ -296,6 +324,47 @@ pub const Message = union(enum) {
     pub const SearchViewportMatches = renderer.Message.SearchMatches;
     pub const SearchSelectedMatch = renderer.Message.SearchSelectedMatch;
 
+    /// A fixed-size desktop notification payload sent to the app thread.
+    pub const DesktopNotification = struct {
+        /// Desktop notification title.
+        title: [63:0]u8,
+
+        /// Desktop notification body.
+        body: [255:0]u8,
+
+        pub fn init(title: []const u8, body: []const u8) DesktopNotification {
+            var result: DesktopNotification = undefined;
+            copyUtf8Z(result.title.len, &result.title, title);
+            copyUtf8Z(result.body.len, &result.body, body);
+            return result;
+        }
+
+        /// UTF-8 continuation bytes occupy the range 0x80 through 0xBF.
+        fn isUtf8ContinuationByte(byte: u8) bool {
+            return switch (byte) {
+                0x80...0xBF => true,
+                else => false,
+            };
+        }
+
+        /// Copy as much of `src` as fits, backing up from a UTF-8 continuation
+        /// byte so valid input is never truncated in the middle of a codepoint.
+        fn copyUtf8Z(
+            comptime capacity: usize,
+            dst: *[capacity:0]u8,
+            src: []const u8,
+        ) void {
+            var len = @min(src.len, capacity);
+            while (len > 0 and
+                len < src.len and
+                isUtf8ContinuationByte(src[len])) : (len -= 1)
+            {}
+
+            @memcpy(dst[0..len], src[0..len]);
+            dst[len] = 0;
+        }
+    };
+
     /// Set the title of the surface.
     /// TODO: we should change this to a "WriteReq" style structure in
     /// the termio message so that we can more efficiently send strings
@@ -308,11 +377,25 @@ pub const Message = union(enum) {
     /// Report the window title back to the terminal
     report_title: ReportTitleStyle,
 
+    /// Resize the window to the given grid size, as requested by the
+    /// running program (CSI 8 t).
+    resize_window: terminal.StreamAction.ResizeWindow,
+
     /// Set the mouse shape.
     set_mouse_shape: terminal.MouseShape,
 
     /// Read the clipboard and write to the pty.
     clipboard_read: apprt.Clipboard,
+
+    /// A Kitty clipboard protocol (OSC 5522) read request. The receiver
+    /// takes ownership of the request state and must eventually destroy
+    /// it.
+    kitty_clipboard_read: *apprt.ClipboardRequest.KittyRead,
+
+    /// A committed Kitty clipboard protocol (OSC 5522) write
+    /// transaction. The receiver takes ownership of the request state
+    /// and must eventually destroy it.
+    kitty_clipboard_write: *apprt.ClipboardRequest.KittyWrite,
 
     /// Write the clipboard contents.
     clipboard_write: struct {
@@ -335,13 +418,7 @@ pub const Message = union(enum) {
     child_exited: ChildExited,
 
     /// Show a desktop notification.
-    desktop_notification: struct {
-        /// Desktop notification title.
-        title: [63:0]u8,
-
-        /// Desktop notification body.
-        body: [255:0]u8,
-    },
+    desktop_notification: DesktopNotification,
 
     /// Health status change for the renderer.
     renderer_health: renderer.Health,
@@ -407,8 +484,13 @@ pub const Message = union(enum) {
     /// Force-clear search state for the current search generation.
     search_clear: SearchClear,
 
+    /// Renderer pushed a new frame, redraw this surface.
+    redraw,
+
     pub fn deinit(self: *Message) void {
         switch (self.*) {
+            .kitty_clipboard_read => |req| req.destroy(),
+            .kitty_clipboard_write => |req| req.destroy(),
             .clipboard_write => |v| v.req.deinit(),
             .pwd_change => |v| v.deinit(),
             .search_viewport_matches => |*v| v.deinit(),
@@ -465,10 +547,10 @@ pub const Mailbox = struct {
     ) App.Mailbox.Queue.Size {
         // Surface message sending is actually implemented on the app
         // thread, so we have to rewrap the message with our surface
-        // pointer and send it to the app thread.
+        // ID and send it to the app thread.
         return self.app.push(.{
             .surface_message = .{
-                .surface = self.surface,
+                .surface_id = self.surface.id,
                 .message = msg,
             },
         }, timeout);
@@ -503,17 +585,11 @@ test "terminal output transport saturation is nonblocking and ordered" {
 
     var transport: TerminalOutputTransport = .{};
     transport.setInterested(true);
-    const retained = [_][]const u8{
-        "old-0|",
-        "old-1|",
-        "old-2|",
-        "old-3|",
-        "old-4|",
-        "old-5|",
-        "old-6|",
-        "old-7|",
-    };
-    for (retained) |chunk| {
+    // The capacity is bytes: once every chunk is full, the next byte has
+    // nowhere to go.
+    var retained: [TerminalOutputTransport.max_chunks][TerminalOutputTransport.chunk_bytes]u8 = undefined;
+    for (&retained, 0..) |*chunk, index| {
+        @memset(chunk, 'a' + @as(u8, @intCast(index)));
         try std.testing.expectEqual(
             TerminalOutputTransport.PushResult.enqueued,
             transport.push(chunk),
@@ -531,10 +607,7 @@ test "terminal output transport saturation is nonblocking and ordered" {
     var ctx: Context = .{};
     defer ctx.bytes.deinit(std.testing.allocator);
     transport.drain(&ctx, Context.callback);
-    try std.testing.expectEqualStrings(
-        "old-0|old-1|old-2|old-3|old-4|old-5|old-6|old-7|",
-        ctx.bytes.items,
-    );
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&retained), ctx.bytes.items);
     try std.testing.expectEqual(@as(usize, 1), ctx.omissions);
 
     try std.testing.expectEqual(
@@ -546,6 +619,154 @@ test "terminal output transport saturation is nonblocking and ordered" {
     transport.drain(&ctx, Context.callback);
     try std.testing.expectEqualStrings("accepted-after-omission", ctx.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), ctx.omissions);
+}
+
+test "terminal output transport counts its capacity in bytes, not pushes" {
+    const Context = struct {
+        items: usize = 0,
+        bytes: std.ArrayList(u8) = .empty,
+        omissions: usize = 0,
+
+        fn callback(raw: *anyopaque, item: TerminalOutputTransport.Item) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (item) {
+                .reset => {},
+                .data => |data| {
+                    self.items += 1;
+                    self.bytes.appendSlice(std.testing.allocator, data) catch unreachable;
+                },
+                .omitted => self.omissions += 1,
+            }
+        }
+    };
+
+    // A typing burst: each echoed byte is a PTY read of its own, and more of
+    // them arrive before the UI drains than there are chunks.
+    var burst: [TerminalOutputTransport.max_chunks * 4]u8 = undefined;
+    for (&burst, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
+
+    var transport: TerminalOutputTransport = .{};
+    transport.setInterested(true);
+    for (0..burst.len) |index| {
+        try std.testing.expectEqual(
+            TerminalOutputTransport.PushResult.enqueued,
+            transport.push(burst[index .. index + 1]),
+        );
+    }
+
+    var ctx: Context = .{};
+    defer ctx.bytes.deinit(std.testing.allocator);
+    transport.drain(&ctx, Context.callback);
+    try std.testing.expectEqual(@as(usize, 1), ctx.items);
+    try std.testing.expectEqualSlices(u8, &burst, ctx.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), ctx.omissions);
+
+    // The last chunk tops up too: after seven full chunks and one short of a
+    // full eighth, one more byte fits, and only the byte after it is dropped.
+    const chunk_bytes = TerminalOutputTransport.chunk_bytes;
+    var filler: [chunk_bytes]u8 = undefined;
+    @memset(&filler, 'y');
+    for (0..TerminalOutputTransport.max_chunks - 1) |_| {
+        try std.testing.expectEqual(
+            TerminalOutputTransport.PushResult.enqueued,
+            transport.push(&filler),
+        );
+    }
+    try std.testing.expectEqual(
+        TerminalOutputTransport.PushResult.enqueued,
+        transport.push(filler[0 .. chunk_bytes - 1]),
+    );
+    try std.testing.expectEqual(
+        TerminalOutputTransport.PushResult.enqueued,
+        transport.push("z"),
+    );
+    try std.testing.expectEqual(
+        TerminalOutputTransport.PushResult.omitted,
+        transport.push("!"),
+    );
+    ctx.items = 0;
+    ctx.bytes.clearRetainingCapacity();
+    transport.drain(&ctx, Context.callback);
+    try std.testing.expectEqual(@as(usize, TerminalOutputTransport.max_chunks), ctx.items);
+    try std.testing.expectEqual(@as(usize, TerminalOutputTransport.capacity), ctx.bytes.items.len);
+    try std.testing.expectEqual(@as(u8, 'z'), ctx.bytes.items[ctx.bytes.items.len - 1]);
+    try std.testing.expectEqual(@as(usize, 1), ctx.omissions);
+}
+
+test "terminal output transport tops up a chunk only behind its reset and on utf8 boundaries" {
+    const Context = struct {
+        items: std.ArrayList([]u8) = .empty,
+
+        fn callback(raw: *anyopaque, item: TerminalOutputTransport.Item) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const text: []const u8 = switch (item) {
+                .reset => "<reset>",
+                .data => |data| data,
+                .omitted => "<omitted>",
+            };
+            const copy = std.testing.allocator.dupe(u8, text) catch unreachable;
+            self.items.append(std.testing.allocator, copy) catch unreachable;
+        }
+
+        fn clear(self: *@This()) void {
+            for (self.items.items) |text| std.testing.allocator.free(text);
+            self.items.clearRetainingCapacity();
+        }
+
+        fn deinit(self: *@This()) void {
+            self.clear();
+            self.items.deinit(std.testing.allocator);
+        }
+    };
+
+    const chunk_bytes = TerminalOutputTransport.chunk_bytes;
+    const E = TerminalOutputTransport.PushResult.enqueued;
+    var transport: TerminalOutputTransport = .{};
+    transport.setInterested(true);
+    const epoch = transport.captureEpoch().?;
+    var ctx: Context = .{};
+    defer ctx.deinit();
+
+    // Bytes behind a reset start a chunk of their own, and later bytes top
+    // that chunk up, behind the same reset.
+    try std.testing.expectEqual(E, transport.push("a"));
+    try std.testing.expectEqual(E, transport.pushSemanticBatchForEpoch(epoch, "b", false, true));
+    try std.testing.expectEqual(E, transport.push("c"));
+    transport.drain(&ctx, Context.callback);
+    try std.testing.expectEqual(@as(usize, 3), ctx.items.items.len);
+    try std.testing.expectEqualStrings("a", ctx.items.items[0]);
+    try std.testing.expectEqualStrings("<reset>", ctx.items.items[1]);
+    try std.testing.expectEqualStrings("bc", ctx.items.items[2]);
+
+    var filler: [chunk_bytes]u8 = undefined;
+    @memset(&filler, 'x');
+
+    // A sequence that does not fit whole in the newest chunk starts the next.
+    ctx.clear();
+    try std.testing.expectEqual(E, transport.push(filler[0 .. chunk_bytes - 1]));
+    try std.testing.expectEqual(E, transport.push("🙂"));
+    transport.drain(&ctx, Context.callback);
+    try std.testing.expectEqual(@as(usize, 2), ctx.items.items.len);
+    try std.testing.expectEqualSlices(u8, filler[0 .. chunk_bytes - 1], ctx.items.items[0]);
+    try std.testing.expectEqualStrings("🙂", ctx.items.items[1]);
+
+    // One that fits exactly tops the chunk up to full.
+    ctx.clear();
+    try std.testing.expectEqual(E, transport.push(filler[0 .. chunk_bytes - 4]));
+    try std.testing.expectEqual(E, transport.push("🙂"));
+    transport.drain(&ctx, Context.callback);
+    try std.testing.expectEqual(@as(usize, 1), ctx.items.items.len);
+    try std.testing.expectEqual(chunk_bytes, ctx.items.items[0].len);
+    try std.testing.expectEqualStrings("🙂", ctx.items.items[0][chunk_bytes - 4 ..]);
+
+    // ASCII splits wherever the chunk fills.
+    ctx.clear();
+    try std.testing.expectEqual(E, transport.push(filler[0 .. chunk_bytes - 2]));
+    try std.testing.expectEqual(E, transport.push("abc"));
+    transport.drain(&ctx, Context.callback);
+    try std.testing.expectEqual(@as(usize, 2), ctx.items.items.len);
+    try std.testing.expectEqualStrings("ab", ctx.items.items[0][chunk_bytes - 2 ..]);
+    try std.testing.expectEqualStrings("c", ctx.items.items[1]);
 }
 
 test "terminal output transport keeps utf8 chunks before batch omission marker" {
@@ -603,11 +824,11 @@ test "terminal output transport lock contention returns immediately" {
 
     var transport: TerminalOutputTransport = .{};
     transport.setInterested(true);
-    transport.mutex.lock();
+    transport.mutex.lockUncancelable(mutexIo());
     var parsing_continued = false;
     const result = transport.push("cannot wait");
     parsing_continued = true;
-    transport.mutex.unlock();
+    transport.mutex.unlock(mutexIo());
     try std.testing.expectEqual(TerminalOutputTransport.PushResult.contended, result);
     try std.testing.expect(parsing_continued);
     try std.testing.expectEqual(
@@ -647,9 +868,9 @@ test "terminal output transport reentrant callbacks preserve epochs and contenti
                     self.events.appendSlice(std.testing.allocator, "<omitted>|") catch unreachable;
                     if (self.reenter) {
                         self.pushed_from_omission = self.transport.push("during-omission|");
-                        self.transport.mutex.lock();
+                        self.transport.mutex.lockUncancelable(mutexIo());
                         self.contended_after_clear = self.transport.push("dropped-after-clear");
-                        self.transport.mutex.unlock();
+                        self.transport.mutex.unlock(mutexIo());
                         self.reenter = false;
                     }
                 },
@@ -663,9 +884,9 @@ test "terminal output transport reentrant callbacks preserve epochs and contenti
         TerminalOutputTransport.PushResult.enqueued,
         transport.push("old|"),
     );
-    transport.mutex.lock();
+    transport.mutex.lockUncancelable(mutexIo());
     const initial_contention = transport.push("initially-dropped");
-    transport.mutex.unlock();
+    transport.mutex.unlock(mutexIo());
     try std.testing.expectEqual(
         TerminalOutputTransport.PushResult.contended,
         initial_contention,
@@ -879,4 +1100,79 @@ pub fn newConfig(
     }
 
     return copy;
+}
+
+test "DesktopNotification init" {
+    const notification = Message.DesktopNotification.init("Title", "Body");
+
+    try std.testing.expectEqualStrings("Title", std.mem.sliceTo(&notification.title, 0));
+    try std.testing.expectEqualStrings("Body", std.mem.sliceTo(&notification.body, 0));
+}
+
+test "copyUtf8Z handles len at the final byte of every UTF-8 sequence length" {
+    const DesktopNotification = Message.DesktopNotification;
+
+    var dst_1_byte: [1:0]u8 = undefined;
+    const src_ending_in_1_byte_codepoint = "ab";
+    try std.testing.expect(!DesktopNotification.isUtf8ContinuationByte(
+        src_ending_in_1_byte_codepoint[dst_1_byte.len],
+    ));
+    DesktopNotification.copyUtf8Z(
+        dst_1_byte.len,
+        &dst_1_byte,
+        src_ending_in_1_byte_codepoint,
+    );
+    try std.testing.expectEqualStrings("a", std.mem.sliceTo(&dst_1_byte, 0));
+
+    var dst_2_bytes: [2:0]u8 = undefined;
+    const src_ending_in_2_byte_codepoint = "aЯ";
+    try std.testing.expect(DesktopNotification.isUtf8ContinuationByte(
+        src_ending_in_2_byte_codepoint[dst_2_bytes.len],
+    ));
+    DesktopNotification.copyUtf8Z(
+        dst_2_bytes.len,
+        &dst_2_bytes,
+        src_ending_in_2_byte_codepoint,
+    );
+    try std.testing.expectEqualStrings("a", std.mem.sliceTo(&dst_2_bytes, 0));
+
+    var dst_3_bytes: [3:0]u8 = undefined;
+    const src_ending_in_3_byte_codepoint = "a€";
+    try std.testing.expect(DesktopNotification.isUtf8ContinuationByte(
+        src_ending_in_3_byte_codepoint[dst_3_bytes.len],
+    ));
+    DesktopNotification.copyUtf8Z(
+        dst_3_bytes.len,
+        &dst_3_bytes,
+        src_ending_in_3_byte_codepoint,
+    );
+    try std.testing.expectEqualStrings("a", std.mem.sliceTo(&dst_3_bytes, 0));
+
+    var dst_4_bytes: [4:0]u8 = undefined;
+    const src_ending_in_4_byte_codepoint = "a😀";
+    try std.testing.expect(DesktopNotification.isUtf8ContinuationByte(
+        src_ending_in_4_byte_codepoint[dst_4_bytes.len],
+    ));
+    DesktopNotification.copyUtf8Z(
+        dst_4_bytes.len,
+        &dst_4_bytes,
+        src_ending_in_4_byte_codepoint,
+    );
+    try std.testing.expectEqualStrings("a", std.mem.sliceTo(&dst_4_bytes, 0));
+}
+
+test "copyUtf8Z keeps a complete codepoint at the truncation boundary" {
+    var dst: [5:0]u8 = undefined;
+
+    Message.DesktopNotification.copyUtf8Z(dst.len, &dst, "abcЯz");
+
+    try std.testing.expectEqualStrings("abcЯ", std.mem.sliceTo(&dst, 0));
+}
+
+test "copyUtf8Z preserves UTF-8 that fits" {
+    var dst: [5:0]u8 = undefined;
+
+    Message.DesktopNotification.copyUtf8Z(dst.len, &dst, "abcЯ");
+
+    try std.testing.expectEqualStrings("abcЯ", std.mem.sliceTo(&dst, 0));
 }

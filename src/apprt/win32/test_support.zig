@@ -22,6 +22,7 @@ const child_window = @import("child_window.zig");
 const paint_text = @import("text.zig");
 const window_state = @import("window_state.zig");
 const win32_input = @import("input.zig");
+const thread_role = @import("../../sync/thread_role.zig");
 const HWND = types.HWND;
 const BOOL = types.BOOL;
 const UINT = types.UINT;
@@ -31,6 +32,86 @@ const LRESULT = types.LRESULT;
 const RECT = sys.RECT;
 const WINDOWPOS = sys.WINDOWPOS;
 const WINDOWPLACEMENT = sys.WINDOWPLACEMENT;
+
+/// Acceptance test 5 (PLAN.md §2.7): a window that a hidden-desktop runner's
+/// body makes and dispatches, whose window procedure records the role its
+/// thread has. Like every window procedure it asserts PN7, which in the test
+/// exe also lets a thread with no role through, so the probe checks `.ui`
+/// itself: a runner that lost its UI scope still passes PN7 and fails here.
+/// It needs no runtime binding, so the Settings tests' runner reaches it too
+/// (`win32_settings.zig` imports this file in its test).
+pub const RoleProbeWindow = struct {
+    /// A private message: `WM_APP` plus an offset no window here uses.
+    const probe_message: UINT = 0x8000 + 0x5a1;
+
+    /// What the procedure found, on the thread that made the window.
+    threadlocal var seen_create: ?thread_role.Role = null;
+    threadlocal var seen_sent: ?thread_role.Role = null;
+    threadlocal var seen_posted: ?thread_role.Role = null;
+
+    fn proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRESULT {
+        thread_role.assertWindowProc();
+        switch (msg) {
+            c.WM_NCCREATE => seen_create = thread_role.current(),
+            probe_message => {
+                if (wp == 0) seen_sent = thread_role.current() else seen_posted = thread_role.current();
+                return 0;
+            },
+            else => {},
+        }
+        return sys.DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    /// On the calling thread (a runner's body): makes the probe window, sends
+    /// it a message, posts it one and dispatches that, then expects its
+    /// procedure to have found `.ui` each time where the layer is on, and no
+    /// role where it is off.
+    pub fn expectUi() !void {
+        seen_create = null;
+        seen_sent = null;
+        seen_posted = null;
+        // The process id and the tick keep concurrent test processes
+        // (`-Dtest-shards`) and earlier runs off each other's class.
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "noctty-role-probe-{d}-{d}", .{ sys.GetCurrentProcessId(), sys.GetTickCount64() });
+        const class = try std.unicode.utf8ToUtf16LeAllocZ(std.testing.allocator, name);
+        defer std.testing.allocator.free(class);
+        const instance = sys.GetModuleHandleW(null);
+        const wc: sys.WNDCLASSEXW = .{
+            .cbSize = @sizeOf(sys.WNDCLASSEXW),
+            .style = 0,
+            .lpfnWndProc = &proc,
+            .cbClsExtra = 0,
+            .cbWndExtra = 0,
+            .hInstance = instance,
+            .hIcon = null,
+            .hCursor = null,
+            .hbrBackground = null,
+            .lpszMenuName = null,
+            .lpszClassName = class.ptr,
+            .hIconSm = null,
+        };
+        if (sys.RegisterClassExW(&wc) == 0) return child_window.lastError();
+        defer _ = sys.UnregisterClassW(class.ptr, instance);
+        // A top-level window, never shown, on this thread's desktop.
+        const hwnd = sys.CreateWindowExW(0, class.ptr, class.ptr, c.WS_POPUP, 0, 0, 64, 64, null, null, instance, null) orelse
+            return child_window.lastError();
+        {
+            defer _ = sys.DestroyWindow(hwnd);
+            _ = sys.SendMessageW(hwnd, probe_message, 0, 0);
+            if (sys.PostMessageW(hwnd, probe_message, 1, 0) == 0) return child_window.lastError();
+            var msg: sys.MSG = undefined;
+            while (seen_posted == null and sys.PeekMessageW(&msg, hwnd, probe_message, probe_message, c.PM_REMOVE) != 0) {
+                _ = sys.DispatchMessageW(&msg);
+            }
+        }
+        const expected: thread_role.Role = if (thread_role.layer == .on) .ui else .none;
+        for ([_]?thread_role.Role{ seen_create, seen_sent, seen_posted }) |seen| {
+            const role = seen orelse return error.ProbeWindowProcedureNotRun;
+            try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(role));
+        }
+    }
+};
 
 /// Bind the private runtime types and operations once, keeping one fixture
 /// implementation for the tests in win32.zig and in the modules under win32/.
@@ -90,11 +171,16 @@ pub fn Fixtures(comptime runtime: anytype) type {
         /// own thread cannot do it (AGENTS.md 2026-10-06).
         pub fn runOnHiddenDesktop(comptime body: anytype) !void {
             const Desktop = struct {
-                extern "user32" fn CreateDesktopW(name: [*:0]const u16, device: ?*anyopaque, mode: ?*anyopaque, flags: u32, access: u32, attributes: ?*anyopaque) callconv(.winapi) ?*anyopaque;
-                extern "user32" fn SetThreadDesktop(desktop: *anyopaque) callconv(.winapi) BOOL;
-                extern "user32" fn CloseDesktop(desktop: *anyopaque) callconv(.winapi) BOOL;
+                const CreateDesktopW = sys.CreateDesktopW;
+                const SetThreadDesktop = sys.SetThreadDesktop;
+                const CloseDesktop = sys.CloseDesktop;
 
                 fn run(desktop: *anyopaque, result: *anyerror!void) void {
+                    // This desktop's UI thread from its first statement (test 9 wants an
+                    // entry's role scope first): the body's windows are made and
+                    // dispatched here, as the app's are on its main thread.
+                    const role_scope = thread_role.enter(.ui);
+                    defer role_scope.exit();
                     if (SetThreadDesktop(desktop) == 0) {
                         result.* = lastError();
                         return;
@@ -108,13 +194,15 @@ pub fn Fixtures(comptime runtime: anytype) type {
                     body() catch |err| {
                         // The test fails at `return result` on the runner's thread;
                         // this trace shows which check failed.
-                        if (@errorReturnTrace()) |trace| std.debug.dumpStackTrace(trace.*);
+                        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
                         result.* = err;
                     };
                 }
             };
-            var name_buf: [80]u8 = undefined;
-            const name = try std.fmt.bufPrint(&name_buf, "noctty-pkg43-test-{x}-{d}", .{ @intFromPtr(&name_buf), sys.GetTickCount64() });
+            // The process id keeps concurrent test processes (`-Dtest-shards`)
+            // off each other's desktop: CreateDesktopW opens an existing one.
+            var name_buf: [96]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "noctty-pkg43-test-{d}-{x}-{d}", .{ sys.GetCurrentProcessId(), @intFromPtr(&name_buf), sys.GetTickCount64() });
             const wide_name = try std.unicode.utf8ToUtf16LeAllocZ(std.testing.allocator, name);
             defer std.testing.allocator.free(wide_name);
             const desktop = Desktop.CreateDesktopW(wide_name.ptr, null, null, 0, 0x10000000, null) orelse return error.SkipZigTest;
@@ -250,9 +338,9 @@ pub fn Fixtures(comptime runtime: anytype) type {
             app: ?*App = null,
             core_app_initialized: bool = false,
             app_initialized: bool = false,
-            hosts: [max_hosts]?*Host = .{null} ** max_hosts,
+            hosts: [max_hosts]?*Host = @splat(null),
             host_count: usize = 0,
-            surfaces: [max_surfaces]?SurfaceRecord = .{null} ** max_surfaces,
+            surfaces: [max_surfaces]?SurfaceRecord = @splat(null),
             surface_count: usize = 0,
 
             pub fn init(self: *TestSession, options: Options) !void {
@@ -289,6 +377,7 @@ pub fn Fixtures(comptime runtime: anytype) type {
                         .saveAndReload = &settingsSaveAndReloadThunk,
                         .configRevision = &settingsConfigRevisionThunk,
                         .previewField = &settingsPreviewFieldThunk,
+                        .endPreviews = &App.settingsEndPreviewsThunk,
                         .notifyConflict = &settingsNotifyConflictThunk,
                         .reconcileDisk = &settingsReconcileDiskThunk,
                         .failureDetail = &settingsFailureDetailThunk,
@@ -354,6 +443,7 @@ pub fn Fixtures(comptime runtime: anytype) type {
                             self.allocator,
                             @ptrCast(surface),
                             &surfaceDropPayloadCallback,
+                            &Surface.dropFilePathStyle,
                         ),
                     };
                     self.surfaces[self.surface_count] = .{
@@ -427,6 +517,8 @@ pub fn Fixtures(comptime runtime: anytype) type {
                     app.registry.deinit(self.allocator);
                     app.notifications.deinit();
                     runtime.appDiscardDeferredOpens(app);
+                    // Tab moves a test asked for and never drained.
+                    app.pending_tab_moves.deinit(self.allocator);
                 }
                 if (self.core_app_initialized) self.core_app.?.deinit();
                 self.* = .{};
@@ -535,6 +627,7 @@ pub fn Fixtures(comptime runtime: anytype) type {
                 errdefer if (self.app.com_initialized) sys.OleUninitialize();
                 try runtime.appEnsureWindowClass(&self.app);
                 self.app.test_surface_init_stage = &stage;
+                App.test_tear_off_window_created = &standInTabStrip;
                 watched = null;
                 first_show = null;
                 minimize_first_show = false;
@@ -542,7 +635,10 @@ pub fn Fixtures(comptime runtime: anytype) type {
             }
 
             pub fn deinit(self: *WindowStartTestApp) void {
+                App.test_tear_off_window_created = null;
                 self.closeWindows();
+                // A drag's label and its UIA provider, before the apartment.
+                self.app.releaseTabDragPreview();
                 if (self.app.com_initialized) sys.OleUninitialize();
                 const instance = self.app.hinstance;
                 self.session.deinit();
@@ -573,8 +669,17 @@ pub fn Fixtures(comptime runtime: anytype) type {
             }
 
             pub fn closeWindows(self: *WindowStartTestApp) void {
-                var left: usize = 16;
+                // One pass per window there is (a test can open more than 16).
+                var left: usize = self.app.registry.windows.items.len + 1;
                 while (self.app.registry.windows.items.len > 0 and left > 0) : (left -= 1) self.closeWindow(self.newest());
+            }
+
+            /// The stand-in tab strip `stage` gives a window its pane's init
+            /// creates, for a window a torn-off tab opens in.
+            pub fn standInTabStrip(host: *Host) anyerror!void {
+                if (host.tab_container_hwnd == null) {
+                    host.tab_container_hwnd = try createTestChromeChild(host.hwnd.?, prompt_label_class);
+                }
             }
 
             pub fn stage(surface: *Surface, at: SurfaceInitStage) anyerror!void {
@@ -613,6 +718,7 @@ pub fn Fixtures(comptime runtime: anytype) type {
             }
 
             pub fn proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRESULT {
+                thread_role.assertWindowProc();
                 var shown = false;
                 if (msg == c.WM_WINDOWPOSCHANGED and hwnd == watched and first_show == null) {
                     const pos: *const WINDOWPOS = @ptrFromInt(@as(usize, @bitCast(lp)));

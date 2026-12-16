@@ -3,6 +3,8 @@
 //! from renderer-thread updates during replacement. OpenGL is the default.
 const Windows = @This();
 const std = @import("std");
+const global = @import("../global.zig");
+const internal_os = @import("../os/main.zig");
 const renderer = @import("../renderer.zig");
 const apprt = @import("../apprt.zig");
 const font = @import("../font/main.zig");
@@ -20,8 +22,10 @@ pub const FrameUpdate = generic.CommonFrameUpdate;
 
 alloc: std.mem.Allocator,
 rt_surface: *apprt.Surface,
+/// The device `init` was given, for the renderer a fallback starts.
+device: *renderer.Device,
 surface_mailbox: apprt.surface.Mailbox,
-mutex: std.Thread.Mutex = .{},
+mutex: std.Io.Mutex = .init,
 /// Published once, after full GL construction/state transfer. GL never changes
 /// again, so default surfaces forward with the original GenericRenderer locks.
 opengl: std.atomic.Value(?*GL) = .init(null),
@@ -57,7 +61,7 @@ fn initGL(alloc: std.mem.Allocator, options: renderer.Options) !*GL {
         return err;
     }
     if (comptime build_config.renderer_test_tools) {
-        if (std.process.hasEnvVarConstant("NOCTTY_RENDERER_FAIL_OPENGL")) return error.OpenGLTestFailure;
+        if (internal_os.hasEnvVarConstant("NOCTTY_RENDERER_FAIL_OPENGL")) return error.OpenGLTestFailure;
     }
     // The default surface was prepared in surfaceInit, before font allocation.
     if (!options.rt_surface.renderer_gl_prepared) {
@@ -94,7 +98,7 @@ pub fn init(alloc: std.mem.Allocator, options: renderer.Options) !Windows {
     const safe_mode = options.rt_surface.app.safe_mode;
     const recovery_preference = if (safe_mode) .@"d3d11-warp" else requested;
     const feature = selection.unsupported(options.config.custom_shaders.value.items.len != 0, options.config.bg_image != null, false);
-    var result: Windows = .{ .alloc = alloc, .rt_surface = options.rt_surface, .surface_mailbox = options.surface_mailbox, .active = undefined, .thread = options.thread };
+    var result: Windows = .{ .alloc = alloc, .rt_surface = options.rt_surface, .device = options.device, .surface_mailbox = options.surface_mailbox, .active = undefined, .thread = options.thread };
     const skip_opengl = apprt.win32.openGLUnavailable();
     var opengl_error: ?anyerror = null;
     var opengl_unavailable = false;
@@ -114,6 +118,7 @@ pub fn init(alloc: std.mem.Allocator, options: renderer.Options) !Windows {
                         result.setNotice("OpenGL: D3D11 startup failed ({s}).", .{@errorName(err)});
                     }
                 }
+                logStarted("opengl");
                 return result;
             } else |err| {
                 opengl_error = err;
@@ -143,7 +148,8 @@ pub fn init(alloc: std.mem.Allocator, options: renderer.Options) !Windows {
             apprt.win32.markOpenGLUnavailable();
             // Later surfaces in this process come straight here
             // without a banner.
-            result.setNotice("{s}", .{selection.openGLFallbackNotice(result.last_warp)});
+            if (!result.noticeMesaFailure(opengl_error.?, false))
+                result.setNotice("{s}", .{selection.openGLFallbackNotice(result.last_warp)});
         } else if (opengl_error) |err| {
             // OpenGL started, but its renderer could not be built.
             result.setNotice("OpenGL failed ({s}); D3D11 will draw text without unsupported features.", .{@errorName(err)});
@@ -157,6 +163,7 @@ pub fn init(alloc: std.mem.Allocator, options: renderer.Options) !Windows {
         // An OpenGL failure tried above is handled: neither the startup
         // dialog nor the recovery ledger may blame a later error on it.
         apprt.win32.clearOpenGLStartupFailure();
+        logStarted(if (result.last_warp) "d3d11-warp" else "d3d11");
         return result;
     }
     // The startup dialog explains an OpenGL failure ahead of any other, and
@@ -168,17 +175,77 @@ pub fn init(alloc: std.mem.Allocator, options: renderer.Options) !Windows {
     return d3d11_error orelse error.OpenGLUnavailable;
 }
 
+/// The renderer a surface started with, once its candidate has fully started:
+/// `initialized driver=` (Direct3D11.zig) is logged when the device is made,
+/// before the rest of the candidate, which can still fail after it. The
+/// hidden-desktop GUI suite reads this line (gui-hidden-runner.ps1,
+/// Get-GuiHiddenRendererStartups), and its contract pins the text. It has a
+/// scope of its own: `renderer_windows` holds only notices and warnings, and
+/// #738's hosted probe counts that scope's lines (gui-hosted-probe.ps1,
+/// Test-WarpOnlyLog takes exactly one, the WARP notice).
+const start_log = std.log.scoped(.renderer_start);
+
+fn logStarted(backend: []const u8) void {
+    start_log.info("renderer started backend={s}", .{backend});
+}
+
 fn setNotice(self: *Windows, comptime fmt: []const u8, args: anytype) void {
     const message = std.fmt.bufPrint(&self.notice, fmt, args) catch return;
     self.notice_len = message.len;
     log.warn("{s}", .{message});
 }
 
+fn noticeMesaFailure(self: *Windows, err: anyerror, d3d11_unavailable: bool) bool {
+    const wgl = @import("../apprt/win32/wgl.zig");
+    if (!wgl.usingMesa()) return false;
+    const failure: MesaFailure = if (err == error.OpenGLOutdated)
+        .outdated
+    else
+        .{ .load = wgl.mesaLoadError() orelse return false };
+    self.setMesaNotice(failure, d3d11_unavailable);
+    return true;
+}
+
+const MesaFailure = union(enum) { load: u32, outdated };
+
+fn setMesaNotice(self: *Windows, failure: MesaFailure, d3d11_unavailable: bool) void {
+    const status = if (d3d11_unavailable)
+        "D3D11 is unavailable. Retrying in 5 seconds."
+    else
+        "D3D11 will draw text without images or custom shaders.";
+    switch (failure) {
+        .outdated => self.setNotice("Mesa does not provide the required OpenGL 4.3. Try starting noctty with GALLIUM_DRIVER=llvmpipe for software rendering. {s}", .{status}),
+        .load => |code| if (code == 183)
+            self.setNotice("Mesa cannot start because another OpenGL DLL is loaded (Win32 error 183). Restart noctty without graphics overlays. {s}", .{status})
+        else
+            self.setNotice("Mesa OpenGL load failed (Win32 error {d}). Check mesa\\opengl32.dll and its dependencies beside noctty.exe. {s}", .{ code, status }),
+    }
+}
+
+test "Mesa notices promise text only when D3D11 can draw" {
+    var value: Windows = undefined;
+    const cases = [_]struct { failure: MesaFailure, reason: []const u8 }{
+        .{ .failure = .{ .load = 126 }, .reason = "Win32 error 126). Check mesa\\opengl32.dll" },
+        .{ .failure = .{ .load = 183 }, .reason = "Win32 error 183). Restart" },
+        .{ .failure = .outdated, .reason = "OpenGL 4.3. Try starting noctty with GALLIUM_DRIVER=llvmpipe" },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |unavailable| {
+            value.notice_len = 0;
+            value.setMesaNotice(case.failure, unavailable);
+            const notice = value.notice[0..value.notice_len];
+            try std.testing.expect(std.mem.indexOf(u8, notice, case.reason) != null);
+            try std.testing.expectEqual(!unavailable, std.mem.indexOf(u8, notice, "will draw text") != null);
+            try std.testing.expectEqual(unavailable, std.mem.indexOf(u8, notice, "unavailable. Retrying in 5 seconds.") != null);
+        }
+    }
+}
+
 fn showNotice(self: *Windows) void {
     if (self.notice_len == 0) return;
     if (comptime build_config.renderer_test_tools) {
         // Target-pixel parity fixes geometry independently of host banners.
-        if (std.process.hasEnvVarConstant("NOCTTY_RENDERER_HIDE_NOTICES")) {
+        if (internal_os.hasEnvVarConstant("NOCTTY_RENDERER_HIDE_NOTICES")) {
             self.notice_len = 0;
             return;
         }
@@ -195,7 +262,7 @@ fn fallBack(self: *Windows) !void {
         .d3d11 => |v| v,
     };
     try old.api.suspendPresentation();
-    const replacement = initGL(self.alloc, .{ .config = old.config, .font_grid = old.font_grid, .size = old.size, .surface_mailbox = old.surface_mailbox, .rt_surface = self.rt_surface, .thread = self.thread }) catch |err| {
+    const replacement = initGL(self.alloc, .{ .device = self.device, .config = old.config, .font_grid = old.font_grid, .size = old.size, .surface_mailbox = old.surface_mailbox, .rt_surface = self.rt_surface, .thread = self.thread }) catch |err| {
         // Where OpenGL could not start, later surfaces in this process start
         // without it. Nothing of the attempt is bound for later frames.
         if (openGLCouldNotStart(self.rt_surface)) apprt.win32.markOpenGLUnavailable();
@@ -208,26 +275,34 @@ fn fallBack(self: *Windows) !void {
     self.active = .{ .opengl = replacement };
     self.pending_fallback = false;
     self.setPresentationPending(false);
+    var retry_snapshot = false;
     if (self.state) |state| {
         if (comptime terminal_options.kitty_graphics) {
-            state.mutex.lock();
-            state.terminal.screens.active.kitty_images.dirty = true;
+            state.mutex.lockUncancelable();
+            // The counter, never cleared since upstream 1.4.0: moving it
+            // makes the next frame place the images again, as setting the
+            // old flag did.
+            state.terminal.screens.active.kitty_images.markDirty();
             state.mutex.unlock();
         }
         _ = replacement.updateFrame(state, self.cursor_blink_visible) catch |err| {
+            retry_snapshot = true;
             log.warn("OpenGL frame preparation after fallback failed err={}", .{err});
         };
     }
     self.setNotice("OpenGL: switched from D3D11 beta ({s}).", .{if (self.fallback_blocked) "repeated draw failure" else "unsupported feature or device recovery"});
     self.showNotice();
     self.opengl.store(replacement, .release);
+    // This first snapshot runs in the UI paint, outside the pacer. A
+    // stopped animation may have no future tick to retry a failed copy.
+    if (retry_snapshot) self.rt_surface.requestRendererFrameNow(.apprt_repaint_retry);
     // Its window can show its opacity per pixel now.
     self.rt_surface.rendererSwitchedToOpenGL();
 }
 
 fn tryFallback(self: *Windows) bool {
     const old = self.active.d3d11;
-    const now = std.time.milliTimestamp();
+    const now = std.Io.Timestamp.now(global.io(), .real).toMilliseconds();
     if (now < self.fallback_retry_ms) return false;
     if (comptime build_config.renderer_test_tools) self.fallback_attempts +|= 1;
     self.fallBack() catch |err| {
@@ -236,7 +311,8 @@ fn tryFallback(self: *Windows) bool {
         self.pending_fallback = false;
         self.fallback_blocked = true;
         self.fallback_retry_ms = now + 5000;
-        self.setNotice("D3D11: OpenGL fallback failed ({s}); unsupported images/effects are ignored. Retrying unavailable devices in 5 seconds.", .{@errorName(err)});
+        if (!self.noticeMesaFailure(err, old.api.isUnavailable()))
+            self.setNotice("D3D11: OpenGL fallback failed ({s}); unsupported images/effects are ignored. Retrying unavailable devices in 5 seconds.", .{@errorName(err)});
         self.showNotice();
         old.cells_rebuilt = true;
         return false;
@@ -250,8 +326,8 @@ pub fn drawFrame(self: *Windows, sync: bool) !void {
         self.showNotice();
         return v.drawFrame(sync);
     }
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     self.showNotice();
     if (self.active == .opengl) return self.active.opengl.drawFrame(sync);
     const v = self.active.d3d11;
@@ -301,19 +377,22 @@ pub fn drawFrame(self: *Windows, sync: bool) !void {
 
 pub fn updateFrame(self: *Windows, state: *renderer.State, cursor_blink_visible: bool) std.mem.Allocator.Error!FrameUpdate {
     if (self.opengl.load(.acquire)) |v| return v.updateFrame(state, cursor_blink_visible);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     self.state = state;
     self.cursor_blink_visible = cursor_blink_visible;
     switch (self.active) {
         .opengl => |v| return v.updateFrame(state, cursor_blink_visible),
         .d3d11 => |v| {
-            const result = try v.updateFrame(state, cursor_blink_visible);
+            var result = try v.updateFrame(state, cursor_blink_visible);
             // Images include Kitty graphics and the generated hint overlay.
             if (v.images.hasLiveImages() and !self.fallback_blocked) {
                 if (!self.pending_fallback) log.warn("D3D11 does not support terminal images; using OpenGL", .{});
                 self.pending_fallback = true;
             }
+            // Only OpenGL draws images. Keep the first deadline for the
+            // switch, but don't keep waking D3D11 if OpenGL was rejected.
+            if (!self.pending_fallback) result.kitty_due_ms = null;
             return result;
         },
     }
@@ -321,8 +400,8 @@ pub fn updateFrame(self: *Windows, state: *renderer.State, cursor_blink_visible:
 
 pub fn changeConfig(self: *Windows, config: *DerivedConfig) !void {
     if (self.opengl.load(.acquire)) |v| return v.changeConfig(config);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     if (self.active == .d3d11) {
         if (selection.unsupported(config.custom_shaders.value.items.len != 0, config.bg_image != null, self.active.d3d11.images.hasLiveImages())) |feature| {
             log.warn("D3D11 does not support {s}; trying OpenGL on next draw", .{@tagName(feature)});
@@ -338,8 +417,8 @@ pub fn changeConfig(self: *Windows, config: *DerivedConfig) !void {
 
 pub fn setBackgroundOpacity(self: *Windows, opacity: ?f64) void {
     if (self.opengl.load(.acquire)) |v| return v.setBackgroundOpacity(opacity);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| v.setBackgroundOpacity(opacity),
     }
@@ -355,14 +434,70 @@ pub fn deinit(self: *Windows) void {
     self.* = undefined;
 }
 
+/// `deinit` after `prepareSurfaceDeinit` failed: OpenGL frees its memory and
+/// leaves its objects to the context's destruction
+/// (`GenericRenderer.deinitAbandoningGpuObjects`). Direct3D 11 needs no
+/// current context, and its `prepareSurfaceDeinit` cannot fail, so it is
+/// released as `deinit` releases it.
+pub fn deinitAbandoningGpuObjects(self: *Windows) void {
+    switch (self.active) {
+        .opengl => |v| {
+            v.deinitAbandoningGpuObjects();
+            self.alloc.destroy(v);
+        },
+        .d3d11 => |v| {
+            v.deinit();
+            self.alloc.destroy(v);
+        },
+    }
+    self.* = undefined;
+}
+
+test "the Windows renderer whose OpenGL context could not be made current frees the renderer and makes no GL call" {
+    const fixture = generic.test_gl_teardown;
+    const configpkg = @import("../config.zig");
+    const terminal = @import("../terminal/main.zig");
+    var config = try configpkg.Config.default(std.testing.allocator);
+    defer config.deinit();
+    var t = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{ .cols = 8, .rows = 3 });
+    defer t.deinit(std.testing.allocator);
+
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = counting.allocator();
+
+    const dispatch = fixture.Dispatch.install();
+    defer dispatch.restore();
+
+    var names: fixture.Names = .{};
+    const gl_renderer = try fixture.build(alloc, &config, &t, &names);
+    var windows: Windows = .{
+        .alloc = alloc,
+        .rt_surface = undefined,
+        .device = undefined,
+        .surface_mailbox = undefined,
+        .active = .{ .opengl = gl_renderer },
+        .thread = undefined,
+    };
+    windows.opengl.store(gl_renderer, .release);
+    try std.testing.expect(counting.allocated_bytes > counting.freed_bytes);
+
+    // What core `Surface.deinit` calls when `prepareSurfaceDeinit` failed:
+    // the renderer's memory and the heap renderer itself are freed, and no
+    // GL object is deleted against another pane's context or none.
+    windows.deinitAbandoningGpuObjects();
+    try std.testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+    try std.testing.expectEqual(counting.allocations, counting.deallocations);
+    try std.testing.expectEqual(@as(usize, 0), fixture.Dispatch.calls);
+}
+
 pub fn capture(self: *Windows, hdc: *anyopaque) !void {
     if (!build_config.renderer_test_tools) return error.TestToolsDisabled;
-    self.mutex.lock();
-    defer self.mutex.unlock();
-    const status_path = try std.process.getEnvVarOwned(self.alloc, "NOCTTY_RENDERER_STATUS_PATH");
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
+    const status_path = try internal_os.getEnvVarOwned(self.alloc, "NOCTTY_RENDERER_STATUS_PATH");
     defer self.alloc.free(status_path);
-    const file = try std.fs.cwd().createFile(status_path, .{});
-    defer file.close();
+    const file = try std.Io.Dir.cwd().createFile(global.io(), status_path, .{});
+    defer file.close(global.io());
     const json = switch (self.active) {
         .opengl => |v| try std.json.Stringify.valueAlloc(self.alloc, .{ .backend = "opengl", .split_dimmed = v.split_dimmed, .preedit_caret_clean_rebuilds = v.preedit_caret_clean_rebuilds }, .{}),
         .d3d11 => |v| report: {
@@ -409,13 +544,13 @@ pub fn capture(self: *Windows, hdc: *anyopaque) !void {
         },
     };
     defer self.alloc.free(json);
-    try file.writeAll(json);
+    try file.writeStreamingAll(global.io(), json);
     // Status remains observable when the device cannot provide GPU pixels.
     // The harness still requires successful capture for pixel assertions.
     switch (self.active) {
         inline else => |v| {
-            v.draw_mutex.lock();
-            defer v.draw_mutex.unlock();
+            v.draw_mutex.lockUncancelable(global.io());
+            defer v.draw_mutex.unlock(global.io());
             if (self.active == .opengl) try self.rt_surface.makeGLContextCurrent();
             try v.api.capture(hdc);
         },
@@ -424,8 +559,8 @@ pub fn capture(self: *Windows, hdc: *anyopaque) !void {
 
 pub fn requestDeviceLoss(self: *Windows) bool {
     if (!build_config.renderer_test_tools) return false;
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     if (self.active != .d3d11) return false;
     self.active.d3d11.api.requestDeviceLoss() catch return false;
     return true;
@@ -437,8 +572,8 @@ test {
 
 pub fn finalizeSurfaceInit(self: *Windows, surface: *apprt.Surface) !void {
     if (self.opengl.load(.acquire)) |v| return v.finalizeSurfaceInit(surface);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| try v.finalizeSurfaceInit(surface),
     }
@@ -446,8 +581,8 @@ pub fn finalizeSurfaceInit(self: *Windows, surface: *apprt.Surface) !void {
 
 pub fn threadEnter(self: *Windows, surface: *apprt.Surface) !void {
     if (self.opengl.load(.acquire)) |v| return v.threadEnter(surface);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| try v.threadEnter(surface),
     }
@@ -455,8 +590,8 @@ pub fn threadEnter(self: *Windows, surface: *apprt.Surface) !void {
 
 pub fn prepareSurfaceDeinit(self: *Windows, surface: *apprt.Surface) !void {
     if (self.opengl.load(.acquire)) |v| return v.prepareSurfaceDeinit(surface);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| try v.prepareSurfaceDeinit(surface),
     }
@@ -464,8 +599,8 @@ pub fn prepareSurfaceDeinit(self: *Windows, surface: *apprt.Surface) !void {
 
 pub fn threadExit(self: *Windows) void {
     if (self.opengl.load(.acquire)) |v| return v.threadExit();
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| v.threadExit(),
     }
@@ -473,8 +608,8 @@ pub fn threadExit(self: *Windows) void {
 
 pub fn loopEnter(self: *Windows, thr: *renderer.Thread) !void {
     if (self.opengl.load(.acquire)) |v| return v.loopEnter(thr);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| try v.loopEnter(thr),
     }
@@ -482,8 +617,8 @@ pub fn loopEnter(self: *Windows, thr: *renderer.Thread) !void {
 
 pub fn loopExit(self: *Windows) void {
     if (self.opengl.load(.acquire)) |v| return v.loopExit();
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| v.loopExit(),
     }
@@ -491,8 +626,8 @@ pub fn loopExit(self: *Windows) void {
 
 pub fn hasAnimations(self: *Windows) bool {
     if (self.opengl.load(.acquire)) |v| return v.hasAnimations();
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| return v.hasAnimations(),
     }
@@ -500,8 +635,8 @@ pub fn hasAnimations(self: *Windows) bool {
 
 pub fn hasVsync(self: *Windows) bool {
     if (self.opengl.load(.acquire)) |v| return v.hasVsync();
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| return v.hasVsync(),
     }
@@ -509,8 +644,8 @@ pub fn hasVsync(self: *Windows) bool {
 
 pub fn setFocus(self: *Windows, focus: bool) !void {
     if (self.opengl.load(.acquire)) |v| return v.setFocus(focus);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| try v.setFocus(focus),
     }
@@ -518,8 +653,8 @@ pub fn setFocus(self: *Windows, focus: bool) !void {
 
 pub fn setSplitDimmed(self: *Windows, dimmed: bool) void {
     if (self.opengl.load(.acquire)) |v| return v.setSplitDimmed(dimmed);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| v.setSplitDimmed(dimmed),
     }
@@ -527,8 +662,8 @@ pub fn setSplitDimmed(self: *Windows, dimmed: bool) void {
 
 pub fn setVisible(self: *Windows, visible: bool) void {
     if (self.opengl.load(.acquire)) |v| return v.setVisible(visible);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| v.setVisible(visible),
     }
@@ -536,8 +671,8 @@ pub fn setVisible(self: *Windows, visible: bool) void {
 
 pub fn setFontGrid(self: *Windows, grid: *font.SharedGrid) void {
     if (self.opengl.load(.acquire)) |v| return v.setFontGrid(grid);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| v.setFontGrid(grid),
     }
@@ -545,8 +680,8 @@ pub fn setFontGrid(self: *Windows, grid: *font.SharedGrid) void {
 
 pub fn setScreenSize(self: *Windows, size: renderer.Size) void {
     if (self.opengl.load(.acquire)) |v| return v.setScreenSize(size);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| v.setScreenSize(size),
     }
@@ -554,8 +689,8 @@ pub fn setScreenSize(self: *Windows, size: renderer.Size) void {
 
 pub fn setSearchMatches(self: *Windows, value: ?renderer.Message.SearchMatches) void {
     if (self.opengl.load(.acquire)) |v| return v.setSearchMatches(value);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| v.setSearchMatches(value),
     }
@@ -563,8 +698,8 @@ pub fn setSearchMatches(self: *Windows, value: ?renderer.Message.SearchMatches) 
 
 pub fn setSearchSelectedMatch(self: *Windows, value: ?renderer.Message.SearchMatch) void {
     if (self.opengl.load(.acquire)) |v| return v.setSearchSelectedMatch(value);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     switch (self.active) {
         inline else => |v| v.setSearchSelectedMatch(value),
     }
@@ -572,8 +707,8 @@ pub fn setSearchSelectedMatch(self: *Windows, value: ?renderer.Message.SearchMat
 
 pub fn setTestFailures(self: *Windows, hardware: bool, device: bool) bool {
     if (!build_config.renderer_test_tools) return false;
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     if (self.active != .d3d11) return false;
     self.active.d3d11.api.setTestFailures(hardware, device) catch return false;
     return true;
@@ -581,8 +716,8 @@ pub fn setTestFailures(self: *Windows, hardware: bool, device: bool) bool {
 
 pub fn failNextPresent(self: *Windows) bool {
     if (!build_config.renderer_test_tools) return false;
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.mutex.lockUncancelable(global.io());
+    defer self.mutex.unlock(global.io());
     if (self.active != .d3d11) return false;
     self.active.d3d11.api.failNextPresent() catch return false;
     return true;
@@ -607,10 +742,10 @@ test "OpenGL scheduling queries bypass the dispatcher lock" {
     var gl: GL = undefined;
     gl.has_custom_shaders = true;
     var value: Windows = undefined;
-    value.mutex = .{};
+    value.mutex = .init;
     value.opengl = .init(&gl);
-    value.mutex.lock();
-    defer value.mutex.unlock();
+    value.mutex.lockUncancelable(std.testing.io);
+    defer value.mutex.unlock(std.testing.io);
     try std.testing.expect(value.hasAnimations());
     try std.testing.expect(!value.hasVsync());
 }

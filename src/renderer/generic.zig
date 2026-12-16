@@ -8,6 +8,8 @@ const configpkg = @import("../config.zig");
 const font = @import("../font/main.zig");
 const inputpkg = @import("../input.zig");
 const os = @import("../os/main.zig");
+const global = @import("../global.zig");
+const compat_file = @import("../lib/compat/file.zig");
 const terminal = @import("../terminal/main.zig");
 const renderer = @import("../renderer.zig");
 const math = @import("../math.zig");
@@ -268,7 +270,7 @@ test "a renderer held by synchronized output shows its old opacity whole until a
     const Gl = Renderer(@import("OpenGL.zig"));
     const r = try std.testing.allocator.create(Gl);
     defer std.testing.allocator.destroy(r);
-    r.draw_mutex = .{};
+    r.draw_mutex = .init;
     r.background_opacity_override = null;
     r.config.background_opacity = 1.0;
     r.uniforms.bg_color = .{ 0x10, 0x20, 0x30, 0xff };
@@ -295,6 +297,166 @@ test "a renderer held by synchronized output shows its old opacity whole until a
     r.terminal_state.dirty = .false;
     r.setBackgroundOpacity(null);
     try std.testing.expect(r.terminal_state.dirty == .false);
+}
+
+/// SGR colors before selection, search or cursor overrides. A reverse cell
+/// needs an opaque fill, so apply faint to the original foreground in RGB
+/// before swapping.
+const CellColors = struct {
+    fg: terminal.color.RGB,
+    bg: terminal.color.RGB,
+    explicit_bg: bool,
+
+    fn init(
+        style: terminal.Style,
+        cell: *const terminal.page.Cell,
+        colors: *const terminal.RenderState.Colors,
+        config: *const CommonDerivedConfig,
+    ) CellColors {
+        const bg_style = style.bg(cell, &colors.palette);
+        const bg = bg_style orelse colors.background;
+        const fg = style.fg(.{
+            .default = colors.foreground,
+            .palette = &colors.palette,
+            .bold = config.bold_color,
+        });
+        if (style.flags.inverse) return .{
+            .fg = bg,
+            .bg = if (style.flags.faint) .{
+                .r = faintChannel(fg.r, bg.r, config.faint_opacity),
+                .g = faintChannel(fg.g, bg.g, config.faint_opacity),
+                .b = faintChannel(fg.b, bg.b, config.faint_opacity),
+            } else fg,
+            .explicit_bg = true,
+        };
+        return .{
+            .fg = fg,
+            .bg = bg,
+            .explicit_bg = bg_style != null,
+        };
+    }
+
+    // Interpolate the sRGB bytes, rounding to the nearest channel value.
+    fn faintChannel(fg: u8, bg: u8, opacity: u8) u8 {
+        const alpha: u16 = opacity;
+        return @intCast((fg * alpha + bg * (255 - alpha) + 127) / 255);
+    }
+
+    fn resolve(self: CellColors, color: configpkg.Config.TerminalColor) terminal.color.RGB {
+        return switch (color) {
+            .color => |v| v.toTerminalRGB(),
+            .@"cell-foreground" => self.fg,
+            .@"cell-background" => self.bg,
+        };
+    }
+};
+
+test "OpenGL faint reverse cell colors in both SGR orders and selections" {
+    try testFaintReverse(renderer.OpenGL);
+}
+
+test "D3D11 faint reverse cell colors in both SGR orders and selections" {
+    if (build_config.d3d11) try testFaintReverse(renderer.Direct3D11);
+}
+
+fn testFaintReverse(comptime API: type) !void {
+    const alloc = std.testing.allocator;
+    const expectEqual = std.testing.expectEqual;
+    var t = try Terminal.init(std.testing.io, alloc, .{ .cols = 8, .rows = 1 });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b[2;7mA\x1b[0m\x1b[7;2mB\x1b[0m\x1b[2mC\x1b[0m\x1b[7mD");
+    stream.nextSlice("\x1b[2;38;2;240;0;60;48;2;40;80;20mEF█\x1b[4;58;2;7;8;9mH\r");
+
+    // Build the actual row buffers for each backend without starting a GPU.
+    var lib = try font.Library.init(alloc);
+    defer lib.deinit();
+    var grid = grid: {
+        var collection = font.Collection.init();
+        errdefer collection.deinit(alloc);
+        collection.load_options = .{ .library = lib };
+        _ = try collection.add(alloc, try .init(lib, font.embedded.regular, .{
+            .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 },
+        }), .{ .style = .regular, .fallback = false, .size_adjustment = .none });
+        break :grid try font.SharedGrid.init(alloc, .{ .collection = collection });
+    };
+    defer grid.deinit(alloc);
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    config.@"background-opacity" = 0.3;
+    config.@"background-opacity-cells" = true;
+    config.@"selection-foreground" = .@"cell-background";
+    config.@"selection-background" = .@"cell-foreground";
+    config.@"cursor-color" = .@"cell-foreground";
+    config.@"cursor-text" = .@"cell-background";
+
+    const r = try alloc.create(Renderer(API));
+    defer alloc.destroy(r);
+    r.alloc = alloc;
+    r.config = try CommonDerivedConfig.init(alloc, &config);
+    defer r.config.deinit();
+    r.uniforms = std.mem.zeroes(@TypeOf(r.uniforms));
+    r.focused = true;
+    r.background_opacity_override = null;
+    r.font_grid = &grid;
+    r.grid_metrics = grid.metrics;
+    r.font_shaper = try font.Shaper.init(alloc, .{});
+    defer r.font_shaper.deinit();
+    r.font_shaper_cache = font.ShaperCache.init();
+    defer r.font_shaper_cache.deinit(alloc);
+    r.cells = .{};
+    defer r.cells.deinit(alloc);
+    r.bg_cells_dirty = .none;
+    r.fg_cells_dirty_from = null;
+    r.terminal_state = .empty;
+    defer r.terminal_state.deinit(alloc);
+    try r.terminal_state.update(alloc, &t);
+    r.terminal_state.colors.foreground = .{ .r = 169, .g = 177, .b = 220 };
+    r.terminal_state.colors.background = .{ .r = 26, .g = 27, .b = 44 };
+    r.terminal_state.row_data.items(.selection)[0] = .{ 5, 5 };
+    const links: terminal.RenderState.CellSet = .empty;
+    try r.rebuildCells(null, .block, &links);
+
+    const glyphs = r.cells.fg_rows[1].items;
+    try expectEqual(9, glyphs.len);
+    for (0..2) |x| {
+        try expectEqual([4]u8{ 98, 102, 132, 255 }, r.cells.bgCell(0, x).*);
+        try expectEqual([4]u8{ 26, 27, 44, 255 }, glyphs[x].color);
+    }
+    // Faint alone still uses glyph alpha. Reverse alone swaps at full strength.
+    try expectEqual([4]u8{ 26, 27, 44, 0 }, r.cells.bgCell(0, 2).*);
+    try expectEqual([4]u8{ 169, 177, 220, 128 }, glyphs[2].color);
+    try expectEqual([4]u8{ 169, 177, 220, 255 }, r.cells.bgCell(0, 3).*);
+    try expectEqual([4]u8{ 26, 27, 44, 255 }, glyphs[3].color);
+    // E and F use explicit cell colors. Selecting F swaps the resolved pair.
+    try expectEqual([4]u8{ 140, 40, 40, 255 }, r.cells.bgCell(0, 4).*);
+    try expectEqual([4]u8{ 40, 80, 20, 255 }, glyphs[4].color);
+    try expectEqual([4]u8{ 40, 80, 20, 255 }, r.cells.bgCell(0, 5).*);
+    try expectEqual([4]u8{ 140, 40, 40, 255 }, glyphs[5].color);
+    // A full block extends the visible glyph color into the padding.
+    try expectEqual([4]u8{ 40, 80, 20, 255 }, r.cells.bgCell(0, 6).*);
+    // SGR 58 sets a separate underline color which never participates in reverse.
+    try expectEqual([4]u8{ 7, 8, 9, 128 }, glyphs[7].color);
+    try expectEqual([4]u8{ 40, 80, 20, 255 }, glyphs[8].color);
+    // Cursor references on A see the same resolved pair.
+    const cursor = r.cells.getCursorGlyph() orelse return error.TestExpectedEqual;
+    try expectEqual(glyphs[0].color, cursor.color);
+    try expectEqual(r.cells.bgCell(0, 0).*, r.uniforms.cursor_color);
+
+    // A fixed selection foreground retains its own faint alpha.
+    r.config.selection_foreground = .{ .color = .{ .r = 9, .g = 8, .b = 7 } };
+    r.config.selection_background = .{ .color = .{ .r = 6, .g = 5, .b = 4 } };
+    for ([_]u8{ 0, 255 }) |opacity| {
+        r.config.faint_opacity = opacity;
+        r.terminal_state.dirty = .full;
+        try r.rebuildCells(null, null, &links);
+        const expected = if (opacity == 0) [4]u8{ 40, 80, 20, 255 } else [4]u8{ 240, 0, 60, 255 };
+        try expectEqual(expected, r.cells.bgCell(0, 4).*);
+        try expectEqual([4]u8{ 6, 5, 4, 255 }, r.cells.bgCell(0, 5).*);
+        try expectEqual([4]u8{ 9, 8, 7, opacity }, r.cells.fg_rows[1].items[5].color);
+        try expectEqual([4]u8{ 7, 8, 9, opacity }, r.cells.fg_rows[1].items[7].color);
+    }
 }
 
 test "an unfocused split is dimmed after the conversion of a composed frame, and in any other frame" {
@@ -408,9 +570,21 @@ test "split dim uniforms blend in gamma space" {
 pub const CommonFrameUpdate = struct {
     cursor_blinking: bool,
     output_progress: ?renderer.State.OutputProgress = null,
+    /// Absolute on the renderer pacer's monotonic clock.
+    kitty_due_ms: ?u64 = null,
     /// Synchronized output (mode 2026) held the frame, so nothing
     /// was rebuilt and the previous frame is still current.
     synchronized_output: bool = false,
+};
+
+/// What a renderer's teardown does with the objects it made in its graphics
+/// context (buffers, textures, framebuffers, programs, samplers).
+const GpuObjects = enum {
+    /// Delete them: their context is current on this thread.
+    delete,
+    /// Leave them to the context's own destruction: it could not be made
+    /// current. The renderer's memory is freed either way.
+    abandon,
 };
 
 /// Create a renderer type with the provided graphics API wrapper.
@@ -471,7 +645,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// This mutex must be held whenever any state used in `drawFrame` is
         /// being modified, and also when it's being accessed in `drawFrame`.
-        draw_mutex: std.Thread.Mutex = .{},
+        draw_mutex: std.Io.Mutex = .init,
 
         /// The configuration we need derived from the main config.
         config: DerivedConfig,
@@ -541,6 +715,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// cells for the draw call.
         cells_rebuilt: bool = false,
 
+        /// Set to true after the Kitty image placements are rebuilt. Like
+        /// `cells_rebuilt`, this means the next frame must be drawn. This
+        /// matters when the images change but no cell does, for example
+        /// when a program places an image.
+        images_rebuilt: bool = false,
+
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
 
@@ -550,12 +730,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Timestamp we rendered out first frame.
         ///
         /// This is used when updating custom shader uniforms.
-        first_frame_time: ?std.time.Instant = null,
+        first_frame_time: ?std.Io.Timestamp = null,
 
         /// Timestamp when we rendered out more recent frame.
         ///
         /// This is used when updating custom shader uniforms.
-        last_frame_time: ?std.time.Instant = null,
+        last_frame_time: ?std.Io.Timestamp = null,
 
         /// The font structures.
         font_grid: *font.SharedGrid,
@@ -647,7 +827,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             frame_index: std.math.IntFittingRange(0, buf_count) = 0,
             /// Semaphore that we wait on to make sure we have an available
             /// frame state struct so we can start working on a new frame.
-            frame_sema: std.Thread.Semaphore = .{ .permits = buf_count },
+            frame_sema: std.Io.Semaphore = .{ .permits = buf_count },
 
             /// Set to true when deinited, if you try to deinit a defunct
             /// swap chain it will just be ignored, to prevent double-free.
@@ -674,7 +854,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Wait for all of our inflight draws to complete
                 // so that we can cleanly deinit our GPU state.
-                for (0..buf_count) |_| self.frame_sema.wait();
+                for (0..buf_count) |_| self.frame_sema.waitUncancelable(global.io());
                 for (&self.frames) |*frame| frame.deinit();
             }
 
@@ -684,15 +864,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             pub fn nextFrame(self: *SwapChain) error{Defunct}!*FrameState {
                 if (self.defunct) return error.Defunct;
 
-                self.frame_sema.wait();
-                errdefer self.frame_sema.post();
+                self.frame_sema.waitUncancelable(global.io());
+                errdefer self.frame_sema.post(global.io());
                 self.frame_index = (self.frame_index + 1) % buf_count;
                 return &self.frames[self.frame_index];
             }
 
             /// This should be called when the frame has completed drawing.
             pub fn releaseFrame(self: *SwapChain) void {
-                self.frame_sema.post();
+                self.frame_sema.post(global.io());
             }
         };
 
@@ -966,8 +1146,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 metrics: font.Metrics,
             } = font_critical: {
                 const grid: *font.SharedGrid = options.font_grid;
-                grid.lock.lockShared();
-                defer grid.lock.unlockShared();
+                grid.lock.lockSharedUncancelable(global.io());
+                defer grid.lock.unlockShared(global.io());
                 break :font_critical .{
                     .metrics = grid.metrics,
                 };
@@ -1085,20 +1265,46 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         }
 
         pub fn deinit(self: *Self) void {
-            self.deinitInternal(true);
+            self.deinitInternal(true, .delete);
         }
 
         /// Used after a backend replacement adopts the same config arena.
         pub fn deinitAfterBackendSwitch(self: *Self) void {
-            self.deinitInternal(false);
+            self.deinitInternal(false, .delete);
         }
 
-        fn deinitInternal(self: *Self, free_config: bool) void {
+        /// `deinit` for a renderer whose graphics context could not be made
+        /// current (`prepareSurfaceDeinit` failed). It frees everything the
+        /// renderer holds in memory and makes no call to the graphics API,
+        /// whose deletes would reach no context or another pane's. The
+        /// objects it made in that context are left to the context's own
+        /// destruction (`wglDeleteContext` in the Win32 `releaseGL`), which
+        /// frees them, since no context shares its objects. Skipping all of
+        /// `deinit` there leaked the memory too (GL-TEARDOWN-ABANDON-01 in
+        /// docs/agents/log/renderer.md).
+        pub fn deinitAbandoningGpuObjects(self: *Self) void {
+            comptime {
+                if (!@hasDecl(GraphicsAPI, "deinitAbandoningGpuObjects")) @compileError(
+                    "only a graphics API whose objects belong to a context can leave them to it",
+                );
+            }
+            self.deinitInternal(true, .abandon);
+        }
+
+        fn deinitInternal(
+            self: *Self,
+            free_config: bool,
+            comptime gpu: GpuObjects,
+        ) void {
             if (self.overlay) |*overlay| overlay.deinit(self.alloc);
             self.terminal_state.deinit(self.alloc);
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.deinit();
-            self.swap_chain.deinit();
+            // A frame's state is all objects in the graphics context.
+            switch (gpu) {
+                .delete => self.swap_chain.deinit(),
+                .abandon => {},
+            }
 
             if (DisplayLink != void) {
                 if (self.display_link) |display_link| {
@@ -1114,13 +1320,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             if (free_config) self.config.deinit();
 
-            self.images.deinit(self.alloc);
+            switch (gpu) {
+                .delete => self.images.deinit(self.alloc),
+                .abandon => self.images.deinitAbandoningTextures(self.alloc),
+            }
 
-            if (self.bg_image) |img| img.deinit(self.alloc);
+            if (self.bg_image) |img| switch (gpu) {
+                .delete => img.deinit(self.alloc),
+                .abandon => img.deinitAbandoningTexture(self.alloc),
+            };
 
-            self.deinitShaders();
+            switch (gpu) {
+                .delete => self.deinitShaders(),
+                .abandon => self.shaders.deinitAbandoningPipelines(self.alloc),
+            }
 
-            self.api.deinit();
+            switch (gpu) {
+                .delete => self.api.deinit(),
+                .abandon => self.api.deinitAbandoningGpuObjects(),
+            }
 
             self.* = undefined;
         }
@@ -1262,8 +1480,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Lock the draw mutex so that we can
             // safely reinitialize our GPU resources.
-            self.draw_mutex.lock();
-            defer self.draw_mutex.unlock();
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
 
             // We assume that the swap chain was deinited in
             // `displayUnrealized`, in which case it should be
@@ -1291,8 +1509,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Lock the draw mutex so that we can
             // safely deinitialize our GPU resources.
-            self.draw_mutex.lock();
-            defer self.draw_mutex.unlock();
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
 
             // We deinit our swap chain and shaders.
             //
@@ -1326,8 +1544,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// synchronized output holds keeps both at the old opacity until the
         /// hold ends, rather than showing one at each.
         pub fn setBackgroundOpacity(self: *Self, opacity: ?f64) void {
-            self.draw_mutex.lock();
-            defer self.draw_mutex.unlock();
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
             const before = self.backgroundOpacity();
             self.background_opacity_override = opacity;
             if (self.backgroundOpacity() != before) self.markDirty();
@@ -1423,8 +1641,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Must be called on the render thread.
         pub fn setSplitDimmed(self: *Self, dimmed: bool) void {
-            self.draw_mutex.lock();
-            defer self.draw_mutex.unlock();
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
             self.split_dimmed = dimmed;
         }
 
@@ -1449,8 +1667,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Must be called on the render thread.
         pub fn setFontGrid(self: *Self, grid: *font.SharedGrid) void {
-            self.draw_mutex.lock();
-            defer self.draw_mutex.unlock();
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
 
             // Update our grid
             self.font_grid = grid;
@@ -1516,6 +1734,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             //     );
             // }
 
+            // CoreText shaping accumulates objects for deferred release over
+            // the course of a frame. Always flush those objects, including
+            // when rebuilding the frame fails due to memory pressure.
+            defer self.font_shaper.endFrame();
+
             // We fully deinit and reset the terminal state every so often
             // so that a particularly large terminal state doesn't cause
             // the renderer to hold on to retained memory.
@@ -1543,8 +1766,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 overlay_features: []const Overlay.Feature,
                 cursor_blinking: bool,
                 output_progress: renderer.State.OutputProgress,
+                kitty_due_ms: ?u64,
             };
 
+            var kitty_error: ?Allocator.Error = null;
             // Update all our data as tightly as possible within the mutex.
             var critical: Critical = critical: {
                 // const start = try std.time.Instant.now();
@@ -1554,8 +1779,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 //     std.log.err("[updateFrame critical time] start={}\tduration={} us", .{ start_micro, end.since(start) / std.time.ns_per_us });
                 // }
 
-                state.mutex.lock();
-                defer state.mutex.unlock();
+                // Lock while signaling demand so the IO parse thread
+                // can't starve us. See renderer.State.lockDemand.
+                state.lockDemand();
+                defer state.unlockDemand();
 
                 const cursor_blinking = state.terminal.modes.get(.cursor_blinking);
 
@@ -1595,9 +1822,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const pre_update_rows = self.terminal_state.rows;
                 const pre_update_cols = self.terminal_state.cols;
 
-                // Update our terminal state
-                try self.terminal_state.update(self.alloc, state.terminal);
-                state.drawn_undirtied = .init(state.terminal);
+                // Clone before advancing playback or beginning the snapshot.
+                // A failed clone must leave the frame pending and every
+                // successful beginUpdate must reach endUpdate.
+                const preedit = if (state.preedit) |p| try p.clone(arena_alloc) else null;
+
+                // Begin the update of our terminal state. Work that
+                // doesn't require terminal access (e.g. style
+                // denormalization) is deferred to the endUpdate call
+                // outside of this critical section, keeping our lock
+                // hold time as short as possible.
+                const kitty_due_ms = try @import("image.zig").beginFrameUpdate(
+                    self.alloc,
+                    state.terminal,
+                    &self.terminal_state,
+                    null,
+                );
 
                 // Cached search pins target row geometry. If the grid
                 // changed, drop them so highlights are recomputed
@@ -1627,32 +1867,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // cross-thread mailbox message within the IO path.
                 const scrollbar = state.terminal.screens.active.pages.scrollbar();
 
-                // Get our preedit state
-                const preedit: ?renderer.State.Preedit = preedit: {
-                    const p = state.preedit orelse break :preedit null;
-                    break :preedit try p.clone(arena_alloc);
-                };
-
-                // If we have Kitty graphics data, we enter a SLOW SLOW SLOW path.
-                // We only do this if the Kitty image state is dirty meaning only if
-                // it changes.
-                //
-                // If we have any virtual references, we must also rebuild our
-                // kitty state on every frame because any cell change can move
-                // an image.
-                if (self.images.kittyRequiresUpdate(state.terminal)) {
+                // Rebuild our Kitty image placements when the placements
+                // or the images changed. The render state update above
+                // has already positioned every placement, so this is
+                // cheap. Most frames that only change text skip it.
+                if (self.images.kittyRequiresUpdate(
+                    state.terminal,
+                    &self.terminal_state,
+                )) {
                     // We need to grab the draw mutex since this updates
                     // our image state that drawFrame uses.
-                    self.draw_mutex.lock();
-                    defer self.draw_mutex.unlock();
+                    self.draw_mutex.lockUncancelable(global.io());
+                    defer self.draw_mutex.unlock(global.io());
                     self.images.kittyUpdate(
                         self.alloc,
                         state.terminal,
-                        .{
-                            .width = self.grid_metrics.cell_width,
-                            .height = self.grid_metrics.cell_height,
-                        },
-                    );
+                        &self.terminal_state,
+                    ) catch |err| {
+                        kitty_error = err;
+                    };
+                    self.images_rebuilt = true;
                 }
 
                 // Get our OSC8 links we're hovering if we have a mouse.
@@ -1683,6 +1917,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     ) catch &.{};
                 };
 
+                // Acknowledge the generation only after its placements
+                // have been captured for this frame.
+                if (kitty_error == null) state.drawn_undirtied = .init(state.terminal);
                 break :critical .{
                     .links = links,
                     .mouse = state.mouse,
@@ -1691,8 +1928,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .overlay_features = overlay_features,
                     .cursor_blinking = cursor_blinking,
                     .output_progress = state.outputProgress(),
+                    .kitty_due_ms = kitty_due_ms,
                 };
             };
+
+            // Outside the critical area, complete the update we began
+            // within it. This must be done before anything reads the
+            // render state (e.g. rebuildCells).
+            self.terminal_state.endUpdate();
+            if (kitty_error) |err| {
+                // The grid snapshot consumed dirty rows before the image
+                // copy failed. Rebuild them on the pacer's retry.
+                self.markDirty();
+                return err;
+            }
 
             // Outside the critical area we can update our links to contain
             // our regex results.
@@ -1733,7 +1982,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (self.search_selected_match) |m| {
                     self.terminal_state.updateHighlightsFlattened(
                         self.alloc,
-                        @intFromEnum(HighlightTag.search_match_selected),
+                        @backingInt(HighlightTag.search_match_selected),
                         &.{m.match},
                     ) catch |err| {
                         // Not a critical error, we just won't show highlights.
@@ -1744,7 +1993,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (self.search_matches) |m| {
                     self.terminal_state.updateHighlightsFlattened(
                         self.alloc,
-                        @intFromEnum(HighlightTag.search_match),
+                        @backingInt(HighlightTag.search_match),
                         m.matches,
                     ) catch |err| {
                         // Not a critical error, we just won't show highlights.
@@ -1774,8 +2023,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Acquire the draw mutex for all remaining state updates.
             {
-                self.draw_mutex.lock();
-                defer self.draw_mutex.unlock();
+                self.draw_mutex.lockUncancelable(global.io());
+                defer self.draw_mutex.unlock(global.io());
 
                 // Build our GPU cells
                 self.rebuildCells(
@@ -1835,12 +2084,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.updateCustomShaderUniformsFromState();
             }
 
-            // Notify our shaper we're done for the frame. For some shapers,
-            // such as CoreText, this triggers off-thread cleanup logic.
-            self.font_shaper.endFrame();
             return .{
                 .cursor_blinking = critical.cursor_blinking,
                 .output_progress = output_progress,
+                .kitty_due_ms = critical.kitty_due_ms,
             };
         }
 
@@ -1864,8 +2111,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // We hold a the draw mutex to prevent changes to any
             // data we access while we're in the middle of drawing.
-            self.draw_mutex.lock();
-            defer self.draw_mutex.unlock();
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
 
             // After the graphics API is complete (so we defer) we want to
             // update our scrollbar state.
@@ -1903,6 +2150,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 (if (@hasDecl(GraphicsAPI, "needsRedraw")) self.api.needsRedraw() else false) or
                 size_changed or
                 self.cells_rebuilt or
+                self.images_rebuilt or
                 self.hasAnimations() or
                 sync;
 
@@ -1926,6 +2174,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 return;
             }
             self.cells_rebuilt = false;
+            self.images_rebuilt = false;
 
             // Wait for a frame to be available. Once `beginFrame` succeeds the
             // frame context owns the frame and `complete` releases it on every
@@ -2044,13 +2293,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                     if (self.fg_cells_dirty_from) |start| {
                         self.fg_cell_count = try frame.cells.syncFromArrayListsStart(
-                            self.cells.fg_rows.lists,
+                            self.cells.fg_rows,
                             start,
                         );
                     }
                 } else {
                     try frame.cells_bg.sync(self.cells.bg_cells);
-                    self.fg_cell_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows.lists);
+                    self.fg_cell_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
                 }
 
                 self.bg_cells_dirty.reset();
@@ -2073,8 +2322,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             texture: {
                 const modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
                 if (modified <= frame.grayscale_modified) break :texture;
-                self.font_grid.lock.lockShared();
-                defer self.font_grid.lock.unlockShared();
+                self.font_grid.lock.lockSharedUncancelable(global.io());
+                defer self.font_grid.lock.unlockShared(global.io());
                 const uploaded = self.font_grid.atlas_grayscale.modified.load(.monotonic);
                 try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale);
                 frame.grayscale_modified = uploaded;
@@ -2083,8 +2332,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             texture: {
                 const modified = self.font_grid.atlas_color.modified.load(.monotonic);
                 if (modified <= frame.color_modified) break :texture;
-                self.font_grid.lock.lockShared();
-                defer self.font_grid.lock.unlockShared();
+                self.font_grid.lock.lockSharedUncancelable(global.io());
+                defer self.font_grid.lock.unlockShared(global.io());
                 const uploaded = self.font_grid.atlas_color.modified.load(.monotonic);
                 try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
                 frame.color_modified = uploaded;
@@ -2330,17 +2579,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
 
                 // Open the file
-                var file = std.fs.openFileAbsolute(path, .{}) catch |err| {
+                var file = std.Io.Dir.openFileAbsolute(
+                    global.io(),
+                    path,
+                    .{ .allow_directory = false },
+                ) catch |err| {
                     log.warn(
                         "error opening background image file \"{s}\": {}",
                         .{ path, err },
                     );
                     break :load_background;
                 };
-                defer file.close();
+                defer file.close(global.io());
 
                 // Read it
-                const contents = file.readToEndAlloc(
+                const contents = compat_file.readToEndAlloc(
+                    file,
                     self.alloc,
                     std.math.maxInt(u32), // Max size of 4 GiB, for now.
                 ) catch |err| {
@@ -2417,8 +2671,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Update the configuration.
         pub fn changeConfig(self: *Self, config: *DerivedConfig) !void {
-            self.draw_mutex.lock();
-            defer self.draw_mutex.unlock();
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
 
             // We always redo the font shaper in case font features changed. We
             // could check to see if there was an actual config change but this is
@@ -2511,16 +2765,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         }
 
         pub fn setSearchMatches(self: *Self, value: ?renderer.Message.SearchMatches) void {
-            self.draw_mutex.lock();
-            defer self.draw_mutex.unlock();
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
             if (self.search_matches) |*m| m.deinit();
             self.search_matches = value;
             self.search_matches_dirty = true;
         }
 
         pub fn setSearchSelectedMatch(self: *Self, value: ?renderer.Message.SearchMatch) void {
-            self.draw_mutex.lock();
-            defer self.draw_mutex.unlock();
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
             if (self.search_selected_match) |*m| m.arena.deinit();
             self.search_selected_match = value;
             self.search_matches_dirty = true;
@@ -2533,15 +2787,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // These fields own API-specific resources, shared ownership, or
             // fresh-renderer synchronization state. A backport must classify
             // every new field explicitly instead of silently dropping state.
-            const recreated = .{ "alloc", "draw_mutex", "config", "surface_mailbox", "custom_shader_focused_changed", "cells_rebuilt", "font_grid", "images", "bg_image", "bg_image_changed", "bg_image_buffer", "bg_image_buffer_modified", "api", "display_link", "health", "swap_chain", "target_config_modified", "reinitialize_shaders", "has_custom_shaders", "shaders" };
+            const recreated = .{ "alloc", "draw_mutex", "config", "surface_mailbox", "custom_shader_focused_changed", "cells_rebuilt", "images_rebuilt", "font_grid", "images", "bg_image", "bg_image_changed", "bg_image_buffer", "bg_image_buffer_modified", "api", "display_link", "health", "swap_chain", "target_config_modified", "reinitialize_shaders", "has_custom_shaders", "shaders" };
             comptime {
                 @setEvalBranchQuota(100_000);
-                for (std.meta.fields(Self)) |field| {
+                for (@typeInfo(Self).@"struct".field_names) |field_name| {
                     var covered = false;
                     for (transferred ++ recreated) |name| {
-                        if (std.mem.eql(u8, name, field.name)) covered = true;
+                        if (std.mem.eql(u8, name, field_name)) covered = true;
                     }
-                    if (!covered) @compileError("classify new renderer field for backend transfer: " ++ field.name);
+                    if (!covered) @compileError("classify new renderer field for backend transfer: " ++ field_name);
                 }
             }
             inline for (transferred) |field| {
@@ -2557,8 +2811,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self: *Self,
             size: renderer.Size,
         ) void {
-            self.draw_mutex.lock();
-            defer self.draw_mutex.unlock();
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
 
             // We only actually need the padding from this,
             // everything else is derived elsewhere.
@@ -2589,12 +2843,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             ).add(self.size.padding);
 
             // Setup our uniforms
-            self.uniforms.projection_matrix = math.ortho2d(
+            self.uniforms.projection_matrix = @bitCast(math.ortho2d(
                 -1 * @as(f32, @floatFromInt(self.size.padding.left)),
                 @floatFromInt(terminal_size.width + self.size.padding.right),
                 @floatFromInt(terminal_size.height + self.size.padding.bottom),
                 -1 * @as(f32, @floatFromInt(self.size.padding.top)),
-            );
+            ));
             self.uniforms.grid_padding = .{
                 @floatFromInt(blank.top),
                 @floatFromInt(blank.right),
@@ -2730,7 +2984,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Cursor style
             const cursor_style: renderer.CursorStyle = .fromTerminal(self.terminal_state.cursor.visual_style);
             uniforms.previous_cursor_style = uniforms.current_cursor_style;
-            uniforms.current_cursor_style = @as(i32, @intFromEnum(cursor_style));
+            uniforms.current_cursor_style = @as(i32, @backingInt(cursor_style));
         }
 
         /// Update per-frame custom shader uniforms.
@@ -2742,7 +2996,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             const uniforms: *shadertoy.Uniforms = &self.custom_shader_uniforms;
 
-            const now = try std.time.Instant.now();
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
             defer self.last_frame_time = now;
             const first_frame_time = self.first_frame_time orelse t: {
                 self.first_frame_time = now;
@@ -2750,10 +3004,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             };
             const last_frame_time = self.last_frame_time orelse now;
 
-            const since_ns: f32 = @floatFromInt(now.since(first_frame_time));
+            const since_ns: f32 = @floatFromInt(first_frame_time.durationTo(now).nanoseconds);
             uniforms.time = since_ns / std.time.ns_per_s;
 
-            const delta_ns: f32 = @floatFromInt(now.since(last_frame_time));
+            const delta_ns: f32 = @floatFromInt(last_frame_time.durationTo(now).nanoseconds);
             uniforms.time_delta = delta_ns / std.time.ns_per_s;
 
             uniforms.frame += 1;
@@ -3090,9 +3344,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.bg_cells_dirty = bg_cells_dirty;
             const cursor_end_list = @as(usize, self.cells.size.rows) + 1;
             const old_cursor_start = self.cells.size.rows > 0 and
-                self.cells.fg_rows.lists[0].items.len > 0;
+                self.cells.fg_rows[0].items.len > 0;
             const old_cursor_end = self.cells.size.rows > 0 and
-                self.cells.fg_rows.lists[cursor_end_list].items.len > 0;
+                self.cells.fg_rows[cursor_end_list].items.len > 0;
             const old_cursor = self.cells.getCursorGlyph();
 
             // Setup our cursor rendering information.
@@ -3146,44 +3400,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // we don't render a cursor.
                 const style = cursor_style_ orelse break :cursor;
 
-                // Determine the cursor color.
-                const cursor_color = cursor_color: {
-                    // If an explicit cursor color was set by OSC 12, use that.
-                    if (state.colors.cursor) |v| break :cursor_color v;
-
-                    // Use our configured color if specified
-                    if (self.config.cursor_color) |v| switch (v) {
-                        .color => |color| break :cursor_color color.toTerminalRGB(),
-
-                        inline .@"cell-foreground",
-                        .@"cell-background",
-                        => |_, tag| {
-                            const fg_style = cursor_style.fg(.{
-                                .default = state.colors.foreground,
-                                .palette = &state.colors.palette,
-                                .bold = self.config.bold_color,
-                            });
-                            const bg_style = cursor_style.bg(
-                                &state.cursor.cell,
-                                &state.colors.palette,
-                            ) orelse state.colors.background;
-
-                            break :cursor_color switch (tag) {
-                                .color => unreachable,
-                                .@"cell-foreground" => if (cursor_style.flags.inverse)
-                                    bg_style
-                                else
-                                    fg_style,
-                                .@"cell-background" => if (cursor_style.flags.inverse)
-                                    fg_style
-                                else
-                                    bg_style,
-                            };
-                        },
-                    };
-
-                    break :cursor_color state.colors.foreground;
-                };
+                const cursor_colors = CellColors.init(cursor_style, &state.cursor.cell, &state.colors, &self.config);
+                // OSC 12 takes priority over the configured cursor color.
+                const cursor_color = state.colors.cursor orelse if (self.config.cursor_color) |v|
+                    cursor_colors.resolve(v)
+                else
+                    state.colors.foreground;
 
                 self.addCursor(
                     &state.cursor,
@@ -3211,37 +3433,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         .wide, .spacer_tail => true,
                     };
 
-                    const uniform_color = if (self.config.cursor_text) |txt| blk: {
-                        // If cursor-text is set, then compute the correct color.
-                        // Otherwise, use the background color.
-                        if (txt == .color) {
-                            // Use the color set by cursor-text, if any.
-                            break :blk txt.color.toTerminalRGB();
-                        }
-
-                        const fg_style = cursor_style.fg(.{
-                            .default = state.colors.foreground,
-                            .palette = &state.colors.palette,
-                            .bold = self.config.bold_color,
-                        });
-                        const bg_style = cursor_style.bg(
-                            &state.cursor.cell,
-                            &state.colors.palette,
-                        ) orelse state.colors.background;
-
-                        break :blk switch (txt) {
-                            // If the cell is reversed, use the opposite cell color instead.
-                            .@"cell-foreground" => if (cursor_style.flags.inverse)
-                                bg_style
-                            else
-                                fg_style,
-                            .@"cell-background" => if (cursor_style.flags.inverse)
-                                fg_style
-                            else
-                                bg_style,
-                            else => unreachable,
-                        };
-                    } else state.colors.background;
+                    const uniform_color = if (self.config.cursor_text) |txt|
+                        cursor_colors.resolve(txt)
+                    else
+                        state.colors.background;
 
                     self.uniforms.cursor_color = .{
                         uniform_color.r,
@@ -3253,9 +3448,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             const new_cursor_start = self.cells.size.rows > 0 and
-                self.cells.fg_rows.lists[0].items.len > 0;
+                self.cells.fg_rows[0].items.len > 0;
             const new_cursor_end = self.cells.size.rows > 0 and
-                self.cells.fg_rows.lists[cursor_end_list].items.len > 0;
+                self.cells.fg_rows[cursor_end_list].items.len > 0;
             const new_cursor = self.cells.getCursorGlyph();
             if (!std.meta.eql(old_cursor, new_cursor) or
                 old_cursor_start != new_cursor_start or
@@ -3489,7 +3684,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         if (x_compare >= hl.range[0] and
                             x_compare <= hl.range[1])
                         {
-                            const tag: HighlightTag = @enumFromInt(hl.tag);
+                            const tag: HighlightTag = @fromBackingInt(@intCast(hl.tag));
                             break :selected switch (tag) {
                                 .search_match => .search,
                                 .search_match_selected => .search_selected,
@@ -3500,101 +3695,33 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :selected .false;
                 };
 
-                // The `_style` suffixed values are the colors based on
-                // the cell style (SGR), before applying any additional
-                // configuration, inversions, selections, etc.
-                const bg_style = style.bg(
-                    cell,
-                    &state.colors.palette,
-                );
-                const fg_style = style.fg(.{
-                    .default = state.colors.foreground,
-                    .palette = &state.colors.palette,
-                    .bold = self.config.bold_color,
-                });
-
-                // The final background color for the cell.
-                const bg = switch (selected) {
-                    // If we have an explicit selection background color
-                    // specified in the config, use that.
-                    //
-                    // If no configuration, then our selection background
-                    // is our foreground color.
-                    .selection => if (self.config.selection_background) |v| switch (v) {
-                        .color => |color| color.toTerminalRGB(),
-                        .@"cell-foreground" => if (style.flags.inverse) bg_style else fg_style,
-                        .@"cell-background" => if (style.flags.inverse) fg_style else bg_style,
-                    } else state.colors.foreground,
-
-                    .search => switch (self.config.search_background) {
-                        .color => |color| color.toTerminalRGB(),
-                        .@"cell-foreground" => if (style.flags.inverse) bg_style else fg_style,
-                        .@"cell-background" => if (style.flags.inverse) fg_style else bg_style,
-                    },
-
-                    .search_selected => switch (self.config.search_selected_background) {
-                        .color => |color| color.toTerminalRGB(),
-                        .@"cell-foreground" => if (style.flags.inverse) bg_style else fg_style,
-                        .@"cell-background" => if (style.flags.inverse) fg_style else bg_style,
-                    },
-
-                    // Not selected
-                    .false => if (style.flags.inverse != isCovering(cell.codepoint()))
-                        // Two cases cause us to invert (use the fg color as the bg)
-                        // - The "inverse" style flag.
-                        // - A "covering" glyph; we use fg for bg in that
-                        //   case to help make sure that padding extension
-                        //   works correctly.
-                        //
-                        // If one of these is true (but not the other)
-                        // then we use the fg style color for the bg.
-                        fg_style
-                    else
-                        // Otherwise they cancel out.
-                        bg_style,
+                const colors = CellColors.init(style, cell, &state.colors, &self.config);
+                const source: ?configpkg.Config.TerminalColor = switch (selected) {
+                    .selection => self.config.selection_foreground,
+                    .search => self.config.search_foreground,
+                    .search_selected => self.config.search_selected_foreground,
+                    .false => .@"cell-foreground",
                 };
-
-                const fg = fg: {
-                    // Our happy-path non-selection background color
-                    // is our style or our configured defaults.
-                    const final_bg = bg_style orelse state.colors.background;
-
-                    // Whether we need to use the bg color as our fg color:
-                    // - Cell is selected, inverted, and set to cell-foreground
-                    // - Cell is selected, not inverted, and set to cell-background
-                    // - Cell is inverted and not selected
-                    break :fg switch (selected) {
-                        .selection => if (self.config.selection_foreground) |v| switch (v) {
-                            .color => |color| color.toTerminalRGB(),
-                            .@"cell-foreground" => if (style.flags.inverse) final_bg else fg_style,
-                            .@"cell-background" => if (style.flags.inverse) fg_style else final_bg,
-                        } else state.colors.background,
-
-                        .search => switch (self.config.search_foreground) {
-                            .color => |color| color.toTerminalRGB(),
-                            .@"cell-foreground" => if (style.flags.inverse) final_bg else fg_style,
-                            .@"cell-background" => if (style.flags.inverse) fg_style else final_bg,
-                        },
-
-                        .search_selected => switch (self.config.search_selected_foreground) {
-                            .color => |color| color.toTerminalRGB(),
-                            .@"cell-foreground" => if (style.flags.inverse) final_bg else fg_style,
-                            .@"cell-background" => if (style.flags.inverse) fg_style else final_bg,
-                        },
-
-                        .false => if (style.flags.inverse)
-                            final_bg
-                        else
-                            fg_style,
-                    };
-                };
-
-                // Foreground alpha for this cell.
-                const alpha: u8 = if (style.flags.faint) self.config.faint_opacity else 255;
+                const fg = if (source) |v| colors.resolve(v) else state.colors.background;
+                // Only cell-relative colors already account for faint on reverse.
+                const faint_alpha: u8 = if (style.flags.faint) self.config.faint_opacity else 255;
+                const alpha: u8 = if (style.flags.inverse and source != null and source.? != .color)
+                    255
+                else
+                    faint_alpha;
 
                 // Set the cell's background color.
                 {
-                    const rgb = bg orelse state.colors.background;
+                    const rgb = switch (selected) {
+                        .selection => if (self.config.selection_background) |v|
+                            colors.resolve(v)
+                        else
+                            state.colors.foreground,
+                        .search => colors.resolve(self.config.search_background),
+                        .search_selected => colors.resolve(self.config.search_selected_background),
+                        // Extend a covering glyph's visible color into the padding.
+                        .false => if (isCovering(cell.codepoint())) colors.fg else colors.bg,
+                    };
 
                     // Determine our background alpha. If we have transparency configured
                     // then this is dynamic depending on some situations. This is all
@@ -3606,18 +3733,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         // Cells that are selected should be fully opaque.
                         if (selected != .false) break :bg_alpha default;
 
-                        // Cells that are reversed should be fully opaque.
+                        // Reverse fills stay opaque even with background-opacity-cells.
                         if (style.flags.inverse) break :bg_alpha default;
 
                         // If the user requested to have opacity on all cells, apply it.
-                        if (self.config.background_opacity_cells and bg_style != null) {
+                        if (self.config.background_opacity_cells and colors.explicit_bg) {
                             var opacity: f64 = @floatFromInt(default);
                             opacity *= self.backgroundOpacity();
                             break :bg_alpha @intFromFloat(opacity);
                         }
 
                         // Cells that have an explicit bg color should be fully opaque.
-                        if (bg_style != null) break :bg_alpha default;
+                        if (colors.explicit_bg) break :bg_alpha default;
 
                         // Otherwise, we won't draw the bg for this cell,
                         // we'll let the already-drawn background color
@@ -3661,18 +3788,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // We draw underlines first so that they layer underneath text.
                 // This improves readability when a colored underline is used
                 // which intersects parts of the text (descenders).
-                if (underline != .none) self.addUnderline(
-                    @intCast(x),
-                    @intCast(y),
-                    underline,
-                    style.underlineColor(&state.colors.palette) orelse fg,
-                    alpha,
-                ) catch |err| {
-                    log.warn(
-                        "error adding underline to cell, will be invalid x={} y={}, err={}",
-                        .{ x, y, err },
-                    );
-                };
+                if (underline != .none) {
+                    const underline_color = style.underlineColor(&state.colors.palette);
+                    self.addUnderline(
+                        @intCast(x),
+                        @intCast(y),
+                        underline,
+                        underline_color orelse fg,
+                        if (underline_color != null) faint_alpha else alpha,
+                    ) catch |err| {
+                        log.warn(
+                            "error adding underline to cell, will be invalid x={} y={}, err={}",
+                            .{ x, y, err },
+                        );
+                    };
+                }
 
                 if (style.flags.overline) self.addOverline(@intCast(x), @intCast(y), fg, alpha) catch |err| {
                     log.warn(
@@ -3791,7 +3921,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const render = try self.font_grid.renderGlyph(
                 self.alloc,
                 font.sprite_index,
-                @intFromEnum(sprite),
+                @backingInt(sprite),
                 .{
                     .cell_width = 1,
                     .grid_metrics = self.grid_metrics,
@@ -3822,7 +3952,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const render = try self.font_grid.renderGlyph(
                 self.alloc,
                 font.sprite_index,
-                @intFromEnum(font.Sprite.overline),
+                @backingInt(font.Sprite.overline),
                 .{
                     .cell_width = 1,
                     .grid_metrics = self.grid_metrics,
@@ -3853,7 +3983,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const render = try self.font_grid.renderGlyph(
                 self.alloc,
                 font.sprite_index,
-                @intFromEnum(font.Sprite.strikethrough),
+                @backingInt(font.Sprite.strikethrough),
                 .{
                     .cell_width = 1,
                     .grid_metrics = self.grid_metrics,
@@ -3992,7 +4122,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :render self.font_grid.renderGlyph(
                         self.alloc,
                         font.sprite_index,
-                        @intFromEnum(sprite),
+                        @backingInt(sprite),
                         .{
                             .cell_width = if (wide) 2 else 1,
                             .grid_metrics = self.grid_metrics,
@@ -4102,4 +4232,341 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
         }
     };
+}
+
+/// Test-only: an OpenGL renderer that holds memory as a live one does (its
+/// config, cells, render state, shaper, overlay, search matches, images with
+/// pending data, the list of post pipelines), with stand-in GL objects, and
+/// a GL dispatch table whose delete functions record the names they are
+/// given. Every other GL function is null, so a teardown that made any other
+/// GL call would panic rather than pass. Nothing here needs a GL context.
+pub const test_gl_teardown = struct {
+    const gl = @import("opengl");
+    const OpenGL = @import("OpenGL.zig");
+    pub const Gl = Renderer(OpenGL);
+    /// A GL object's name.
+    pub const Name = gl.c.GLuint;
+
+    const SwapChain = @FieldType(Gl, "swap_chain");
+    const FrameState = @typeInfo(@FieldType(SwapChain, "frames")).array.child;
+    const CustomShaderState = @typeInfo(@FieldType(FrameState, "custom_shader_state")).optional.child;
+    const Shaders = @FieldType(Gl, "shaders");
+    const Image = @typeInfo(@FieldType(Gl, "bg_image")).optional.child;
+
+    /// The GL names a fixture made: every object a full teardown deletes.
+    /// A pipeline's framebuffer and vertex array take name 0, which the
+    /// checks ignore: the fixture pins the renderer's teardown calls, not
+    /// what `Pipeline.deinit` does with its own objects.
+    pub const Names = struct {
+        made: [64]gl.c.GLuint = undefined,
+        len: usize = 0,
+
+        fn next(self: *Names) gl.c.GLuint {
+            const name: gl.c.GLuint = @intCast(self.len + 1);
+            self.made[self.len] = name;
+            self.len += 1;
+            return name;
+        }
+
+        pub fn slice(self: *const Names) []const gl.c.GLuint {
+            return self.made[0..self.len];
+        }
+    };
+
+    /// The GL dispatch table while a test runs: deletes recorded, nothing
+    /// else callable. `restore` puts the table it replaced back.
+    pub const Dispatch = struct {
+        saved: gl.glad.Context,
+
+        /// Every delete call, whatever names it was given.
+        pub var calls: usize = 0;
+        /// The nonzero names the deletes were given, in order.
+        var deleted: [64]gl.c.GLuint = undefined;
+        var deleted_len: usize = 0;
+
+        fn Conv(comptime field: []const u8) std.builtin.CallingConvention {
+            const Pfn = @typeInfo(@FieldType(gl.glad.Context, field)).optional.child;
+            return @typeInfo(@typeInfo(Pfn).pointer.child).@"fn".attrs.@"callconv";
+        }
+
+        fn note(name: gl.c.GLuint) void {
+            if (name == 0) return;
+            deleted[deleted_len] = name;
+            deleted_len += 1;
+        }
+
+        fn deleteMany(n: gl.c.GLsizei, names: [*c]const gl.c.GLuint) callconv(Conv("DeleteBuffers")) void {
+            calls += 1;
+            for (names[0..@intCast(n)]) |name| note(name);
+        }
+
+        fn deleteOne(name: gl.c.GLuint) callconv(Conv("DeleteProgram")) void {
+            calls += 1;
+            note(name);
+        }
+
+        pub fn install() Dispatch {
+            const result: Dispatch = .{ .saved = gl.glad.context };
+            calls = 0;
+            deleted_len = 0;
+            var table = std.mem.zeroes(gl.glad.Context);
+            table.DeleteBuffers = &deleteMany;
+            table.DeleteTextures = &deleteMany;
+            table.DeleteFramebuffers = &deleteMany;
+            table.DeleteRenderbuffers = &deleteMany;
+            table.DeleteSamplers = &deleteMany;
+            table.DeleteVertexArrays = &deleteMany;
+            table.DeleteProgram = &deleteOne;
+            table.DeleteShader = &deleteOne;
+            gl.glad.context = table;
+            return result;
+        }
+
+        pub fn restore(self: Dispatch) void {
+            gl.glad.context = self.saved;
+        }
+
+        /// The nonzero names the deletes since `install` were given, in the
+        /// order they were deleted.
+        pub fn deletedNames() []const gl.c.GLuint {
+            return deleted[0..deleted_len];
+        }
+    };
+
+    fn buffer(comptime B: type, names: *Names) B {
+        return .{ .buffer = .{ .id = names.next() }, .opts = .{}, .len = 1 };
+    }
+
+    fn texture(names: *Names) OpenGL.Texture {
+        return .{
+            .texture = .{ .id = names.next() },
+            .width = 1,
+            .height = 1,
+            .format = .rgba,
+            .target = .@"2d",
+        };
+    }
+
+    fn pipeline(names: *Names) OpenGL.Pipeline {
+        return .{
+            .program = .{ .id = names.next() },
+            .fbo = .{ .id = 0 },
+            .vao = .{ .id = 0 },
+            .stride = 0,
+            .blending_enabled = true,
+            .framebuffer_srgb = true,
+        };
+    }
+
+    fn pending(alloc: Allocator) !Image.Pending {
+        const data = try alloc.alloc(u8, 2 * 2 * 4);
+        @memset(data, 0x7f);
+        return .{ .width = 2, .height = 2, .pixel_format = .rgba, .data = data.ptr };
+    }
+
+    /// A renderer made with `alloc`, which its teardown frees with it.
+    /// `config` and `t` belong to the caller and must outlive the renderer.
+    pub fn build(
+        alloc: Allocator,
+        config: *const configpkg.Config,
+        t: *terminal.Terminal,
+        names: *Names,
+    ) !*Gl {
+        const r = try alloc.create(Gl);
+        r.* = undefined;
+        r.alloc = alloc;
+        r.config = try CommonDerivedConfig.init(alloc, config);
+        r.overlay = try Overlay.init(alloc, .{
+            .screen = .{ .width = 80, .height = 60 },
+            .cell = .{ .width = 10, .height = 20 },
+            .padding = .{},
+        });
+        r.terminal_state = .empty;
+        try r.terminal_state.update(alloc, t);
+        r.search_selected_match = .{
+            .arena = ArenaAllocator.init(alloc),
+            .match = .empty,
+        };
+        _ = try r.search_selected_match.?.arena.allocator().alloc(u8, 64);
+        r.search_matches = .{
+            .generation = 1,
+            .arena = ArenaAllocator.init(alloc),
+            .matches = &.{},
+        };
+        _ = try r.search_matches.?.arena.allocator().alloc(u8, 64);
+        r.cells = .{};
+        try r.cells.resize(alloc, .{ .columns = 8, .rows = 3 });
+        r.font_shaper = try font.Shaper.init(alloc, .{});
+        r.font_shaper_cache = font.ShaperCache.init();
+        var run: font.shape.TextRun = undefined;
+        run.hash = 1;
+        try r.font_shaper_cache.put(alloc, run, &.{
+            .{ .x = 0, .glyph_index = 0 },
+            .{ .x = 1, .glyph_index = 1 },
+        });
+
+        r.swap_chain = .{ .frames = undefined };
+        for (&r.swap_chain.frames) |*frame| frame.* = .{
+            .uniforms = buffer(@FieldType(FrameState, "uniforms"), names),
+            .split_dim_uniforms = buffer(@FieldType(FrameState, "split_dim_uniforms"), names),
+            .cells = buffer(@FieldType(FrameState, "cells"), names),
+            .cells_bg = buffer(@FieldType(FrameState, "cells_bg"), names),
+            .grayscale = texture(names),
+            .color = texture(names),
+            .target = .{
+                .storage = .offscreen,
+                .framebuffer = .{ .id = names.next() },
+                .renderbuffer = .{ .id = names.next() },
+                .texture = .{ .id = names.next() },
+                .width = 1,
+                .height = 1,
+            },
+            .bg_image_buffer = buffer(@FieldType(FrameState, "bg_image_buffer"), names),
+            .custom_shader_state = .{
+                .front_texture = texture(names),
+                .back_texture = texture(names),
+                .sampler = .{ .sampler = .{ .id = names.next() } },
+                .uniforms = buffer(@FieldType(CustomShaderState, "uniforms"), names),
+            },
+        };
+
+        r.images = .empty;
+        try r.images.images.put(alloc, .{ .kitty = 1 }, .{
+            .image = .{ .pending = try pending(alloc) },
+            .generation = 1,
+        });
+        try r.images.images.put(alloc, .{ .kitty = 2 }, .{
+            .image = .{ .ready = texture(names) },
+            .generation = 1,
+        });
+        try r.images.images.put(alloc, .{ .kitty = 3 }, .{
+            .image = .{ .unload_replace = .{
+                .texture = texture(names),
+                .pending = try pending(alloc),
+            } },
+            .generation = 1,
+        });
+        try r.images.kitty_placements.ensureTotalCapacity(alloc, 2);
+        try r.images.overlay_placements.ensureTotalCapacity(alloc, 2);
+        r.bg_image = .{ .replace = .{
+            .texture = texture(names),
+            .pending = try pending(alloc),
+        } };
+
+        var pipelines: @FieldType(Shaders, "pipelines") = undefined;
+        inline for (@typeInfo(@TypeOf(pipelines)).@"struct".field_names) |field_name| {
+            @field(pipelines, field_name) = pipeline(names);
+        }
+        const post = try alloc.alloc(OpenGL.Pipeline, 1);
+        post[0] = pipeline(names);
+        r.shaders = .{ .pipelines = pipelines, .post_pipelines = post };
+
+        r.api = .{
+            .alloc = alloc,
+            .blending = .native,
+            .rt_surface = undefined,
+            .vsync_enabled = false,
+            .default_framebuffer = .{ .id = 0 },
+            .default_framebuffer_srgb = false,
+            .present_composed = pipeline(names),
+        };
+        return r;
+    }
+};
+
+test "a renderer whose context could not be made current frees its memory and makes no GL call" {
+    const fixture = test_gl_teardown;
+    var config = try configpkg.Config.default(std.testing.allocator);
+    defer config.deinit();
+    var t = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{ .cols = 8, .rows = 3 });
+    defer t.deinit(std.testing.allocator);
+
+    // Counts what the renderer's own allocator gives out and takes back;
+    // `std.testing.allocator` underneath reports anything left as a leak.
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = counting.allocator();
+
+    const dispatch = fixture.Dispatch.install();
+    defer dispatch.restore();
+
+    var names: fixture.Names = .{};
+    const r = try fixture.build(alloc, &config, &t, &names);
+    // Positive control: the renderer holds memory, which the old abandon
+    // path (no teardown at all) left allocated, and GL objects.
+    try std.testing.expect(counting.allocated_bytes > counting.freed_bytes);
+    try std.testing.expect(names.len > 0);
+
+    r.deinitAbandoningGpuObjects();
+    alloc.destroy(r);
+    try std.testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+    try std.testing.expectEqual(counting.allocations, counting.deallocations);
+    try std.testing.expectEqual(@as(usize, 0), fixture.Dispatch.calls);
+}
+
+test "a renderer whose context is current deletes every GL object it made, in deinit's order, and frees its memory" {
+    const fixture = test_gl_teardown;
+    var config = try configpkg.Config.default(std.testing.allocator);
+    defer config.deinit();
+    var t = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{ .cols = 8, .rows = 3 });
+    defer t.deinit(std.testing.allocator);
+
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = counting.allocator();
+
+    const dispatch = fixture.Dispatch.install();
+    defer dispatch.restore();
+
+    var names: fixture.Names = .{};
+    const r = try fixture.build(alloc, &config, &t, &names);
+    try std.testing.expect(counting.allocated_bytes > counting.freed_bytes);
+
+    // The order `deinit` deleted the objects in before the abandon mode was
+    // split out of it, read from the renderer before its teardown: each
+    // frame's target, buffers, atlas textures and custom shader state; the
+    // image textures in the map's own order; the background image's; the
+    // pipelines' programs; the composed-present pipeline's.
+    const e = std.testing.allocator;
+    var expected: std.ArrayListUnmanaged(fixture.Name) = .empty;
+    defer expected.deinit(e);
+    for (r.swap_chain.frames) |frame| {
+        const custom = frame.custom_shader_state.?;
+        try expected.appendSlice(e, &.{
+            frame.target.framebuffer.id,
+            frame.target.renderbuffer.?.id,
+            frame.target.texture.?.id,
+            frame.uniforms.buffer.id,
+            frame.split_dim_uniforms.buffer.id,
+            frame.cells.buffer.id,
+            frame.cells_bg.buffer.id,
+            frame.grayscale.texture.id,
+            frame.color.texture.id,
+            frame.bg_image_buffer.buffer.id,
+            custom.front_texture.texture.id,
+            custom.back_texture.texture.id,
+            custom.sampler.sampler.id,
+            custom.uniforms.buffer.id,
+        });
+    }
+    var images = r.images.images.valueIterator();
+    while (images.next()) |value| switch (value.image) {
+        .pending, .unload_pending => {},
+        .replace, .unload_replace => |replace| try expected.append(e, replace.texture.texture.id),
+        .ready, .unload_ready => |texture| try expected.append(e, texture.texture.id),
+    };
+    try expected.append(e, r.bg_image.?.replace.texture.texture.id);
+    inline for (@typeInfo(@TypeOf(r.shaders.pipelines)).@"struct".field_names) |field_name| {
+        try expected.append(e, @field(r.shaders.pipelines, field_name).program.id);
+    }
+    for (r.shaders.post_pipelines) |pipeline| try expected.append(e, pipeline.program.id);
+    try expected.append(e, r.api.present_composed.?.program.id);
+    // The list names every object the fixture made, once.
+    const sorted = try e.dupe(fixture.Name, expected.items);
+    defer e.free(sorted);
+    std.mem.sort(fixture.Name, sorted, {}, std.sort.asc(fixture.Name));
+    try std.testing.expectEqualSlices(fixture.Name, names.slice(), sorted);
+
+    r.deinit();
+    alloc.destroy(r);
+    try std.testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+    try std.testing.expectEqualSlices(fixture.Name, expected.items, fixture.Dispatch.deletedNames());
 }

@@ -1,27 +1,62 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const build_config = @import("../build_config.zig");
 const xdg = @import("../os/xdg.zig");
+const global = @import("../global.zig");
 
 const log = std.log.scoped(.config);
+
+/// Tests only: the per-user config home a test names for itself, which a
+/// test build reads in place of `xdg.config` (the portable root,
+/// `XDG_CONFIG_HOME`, then `LOCALAPPDATA`). Every default config path below
+/// and the user theme directories (`theme.Location.dir`) resolve under it.
+///
+/// Null, the default, names none. A test build then loads no default file
+/// and writes no template (`Config.loadDefaultFiles`), has no user theme
+/// directory, and the paths below fail with `error.NoTestConfigRoot`, so a
+/// test-built App (`App.init`, a reload, the palette's theme preview, a
+/// Settings save or its target, a theme lookup) never reads or writes the
+/// developer's own config files or themes. The environment
+/// does not decide this: a test that sets `XDG_CONFIG_HOME` for its own
+/// length leaves it set for whatever else runs meanwhile.
+///
+/// Thread-local, so a root one test names reaches nothing on another thread.
+/// A test that sets it puts it back to null before it returns.
+pub threadlocal var test_config_root: if (builtin.is_test) ?[]const u8 else void =
+    if (builtin.is_test) null else {};
+
+/// Whether this build has a per-user config home: always outside tests, and
+/// in a test build only while its test names one (`test_config_root`).
+pub fn hasConfigHome() bool {
+    if (comptime !builtin.is_test) return true;
+    return test_config_root != null;
+}
+
+/// `subdir` under the per-user config home: `xdg.config`'s, or in a test
+/// build the root its test names (`test_config_root`). The caller owns the
+/// returned path.
+pub fn configHomePath(alloc: Allocator, subdir: []const u8) ![]u8 {
+    if (comptime builtin.is_test) {
+        const root = test_config_root orelse return error.NoTestConfigRoot;
+        return try std.fs.path.join(alloc, &.{ root, subdir });
+    }
+    var environ_map = try global.environMap();
+    defer environ_map.deinit();
+    return try xdg.config(global.io(), alloc, &environ_map, .{ .subdir = subdir });
+}
 
 /// Default path for the XDG home configuration file. Returned value
 /// must be freed by the caller.
 pub fn defaultXdgPath(alloc: Allocator) ![]const u8 {
-    return try xdg.config(
-        alloc,
-        .{ .subdir = build_config.data_dir_name ++ "/config.ghostty" },
-    );
+    return try configHomePath(alloc, build_config.data_dir_name ++ "/config.ghostty");
 }
 
 /// Legacy Ghostty default path for the XDG home configuration file.
 /// Returned value must be freed by the caller.
 pub fn legacyGhosttyDefaultXdgPath(alloc: Allocator) ![]const u8 {
-    return try xdg.config(
-        alloc,
-        .{ .subdir = "ghostty/config" },
-    );
+    return try configHomePath(alloc, "ghostty/config");
 }
 
 /// Pre-rename fork default path for the XDG home configuration file.
@@ -29,10 +64,7 @@ pub fn legacyGhosttyDefaultXdgPath(alloc: Allocator) ![]const u8 {
 /// existing users still have their config under that directory.
 /// Returned value must be freed by the caller.
 pub fn legacyForkXdgPath(alloc: Allocator) ![]const u8 {
-    return try xdg.config(
-        alloc,
-        .{ .subdir = "winghostty/config.ghostty" },
-    );
+    return try configHomePath(alloc, "winghostty/config.ghostty");
 }
 
 pub const FileState = enum { missing, empty, content };
@@ -42,13 +74,14 @@ pub const FileState = enum { missing, empty, content };
 pub const FileProbe = *const fn (alloc: Allocator, path: []const u8) ?FileState;
 
 fn fileState(path: []const u8) FileState {
-    const file = std.fs.openFileAbsolute(path, .{}) catch |err| switch (err) {
+    const io = global.io();
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{ .allow_directory = false }) catch |err| switch (err) {
         error.FileNotFound, error.BadPathName => return .missing,
         // Something is there that we cannot open; it still exists.
         else => return .content,
     };
-    defer file.close();
-    const stat = file.stat() catch return .content;
+    defer file.close(io);
+    const stat = file.stat(io) catch return .content;
     return if (stat.size == 0) .empty else .content;
 }
 
@@ -143,10 +176,11 @@ const OpenFileError = error{
 /// Opens the file at the given path and returns the file handle
 /// if it exists and is non-empty. This also constrains the possible
 /// errors to a smaller set that we can explicitly handle.
-pub fn open(path: []const u8) OpenFileError!std.fs.File {
+pub fn open(io: std.Io, path: []const u8) OpenFileError!std.Io.File {
     assert(std.fs.path.isAbsolute(path));
 
-    var file = std.fs.openFileAbsolute(
+    var file = std.Io.Dir.openFileAbsolute(
+        io,
         path,
         .{},
     ) catch |err| switch (err) {
@@ -159,9 +193,9 @@ pub fn open(path: []const u8) OpenFileError!std.fs.File {
             return OpenFileError.FileOpenFailed;
         },
     };
-    errdefer file.close();
+    errdefer file.close(io);
 
-    const stat = file.stat() catch |err| {
+    const stat = file.stat(io) catch |err| {
         log.warn("error getting file stat path={s} err={}", .{
             path,
             err,

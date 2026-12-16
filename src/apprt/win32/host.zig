@@ -7,6 +7,12 @@ const BannerButton = win32.BannerButton;
 const ButtonTooltipAction = win32.ButtonTooltipAction;
 const CaptionButton = win32.CaptionButton;
 const ChildPlacement = child_window.ChildPlacement;
+const MONITORINFO = sys.MONITORINFO;
+const stackChildAbove = win32.stackChildAbove;
+const tab_drag = @import("tab_drag.zig");
+const window_start = @import("window_start.zig");
+/// `SetWindowPos`'s bottom of the z-order.
+const HWND_BOTTOM: ?*anyopaque = @ptrFromInt(1);
 const ChromeRepaintMask = win32.ChromeRepaintMask;
 const ChromeTextDirty = win32.ChromeTextDirty;
 const CloseScope = confirm_text.CloseScope;
@@ -118,6 +124,7 @@ const host_titlebar_action_button_size = win32.host_titlebar_action_button_size;
 const infoBannersExpire = win32.infoBannersExpire;
 const input = @import("../../input.zig");
 const internal_os = @import("../../os/main.zig");
+const global = @import("../../global.zig");
 const isHighContrastActive = win32.isHighContrastActive;
 const keyEventFromWin32Message = win32.keyEventFromWin32Message;
 const keyPressed = win32.keyPressed;
@@ -140,6 +147,7 @@ const overlayLabelReservation = win32.overlayLabelReservation;
 const overlayPanelInterior = win32.overlayPanelInterior;
 const overlay_session = @import("overlay_session.zig");
 const overlay_view = @import("overlay_view.zig");
+const pane_divider = @import("pane_divider.zig");
 const ownedStringEquals = paint_text.ownedStringEquals;
 const paintPinnedSlotBadge = win32.paintPinnedSlotBadge;
 const paintTargetButtonBadge = win32.paintTargetButtonBadge;
@@ -197,6 +205,7 @@ const terminalDisconnectThunk = win32.terminalDisconnectThunk;
 const terminalReleaseThunk = win32.terminalReleaseThunk;
 const themeSurface = win32.themeSurface;
 const themepkg = @import("../../config/theme.zig");
+const thread_role = @import("../../sync/thread_role.zig");
 const titlebarButtonVisual = win32.titlebarButtonVisual;
 const titlebarCaptionFromHitTest = win32.titlebarCaptionFromHitTest;
 const titlebarRoleFromCaption = win32.titlebarRoleFromCaption;
@@ -240,6 +249,7 @@ const CoreApp = @import("../../App.zig");
 const CoreSurface = @import("../../Surface.zig");
 const UpdateNotice = win32.UpdateNotice;
 const build_config = @import("../../build_config.zig");
+const win32_layouts = @import("../win32_layouts.zig");
 const hostWindowProc = win32.hostWindowProc;
 const palette_list_class_name = win32.palette_list_class_name;
 const TestSession = win32.TestSession;
@@ -271,9 +281,20 @@ const host_tab_small_button_width: i32 = (win32_theme.ThemeMetrics{}).tab_small_
 
 const host_tab_overflow_button_width: i32 = (win32_theme.ThemeMetrics{}).tab_overflow_button_width;
 
-pub const palette_catalog_capacity: usize = 768;
+const host_overlay_query_height: i32 = (win32_theme.ThemeMetrics{}).height_overlay_query;
 
-const palette_catalog_label_capacity: usize = 768;
+/// The palette catalog's rows and the labels it copies (a tab's, a pane's, a
+/// theme's, a saved layout's title), held inline in the Host. Themes get what
+/// every other row leaves, less a reserve, and past it are left out with no
+/// message (`appendInstalledThemesToPalette`), so a theme pin bump checks
+/// both against its theme count (chrome-overlays.md, 2026-11-20
+/// PALETTE-CAPACITY). Sized for 819 themes (upstream v1.4.0's pin; the fork
+/// ships 590) in the heavy session `PaletteCapacityTest` builds: 865 other
+/// rows and 192 labels, and 64 saved layouts after them, leave 300 rows and
+/// 205 labels to spare.
+pub const palette_catalog_capacity: usize = 2048;
+
+const palette_catalog_label_capacity: usize = 1280;
 
 /// The program status badge a tab draws before its label, and the slot it
 /// takes with the gap after it, in DIPs. `tab_label.key` charges the slot to
@@ -459,11 +480,12 @@ fn keyEventTogglesCommandPalette(
 ) bool {
     const event = remapWin32KeyEvent(event_orig, remaps);
     const entry = keybinds.getEvent(event) orelse return false;
-    const actions: []const input.Binding.Action = switch (entry.value_ptr.*) {
+    // A local, not a temporary: a single action's slice points into it.
+    const generic: input.Binding.Set.GenericLeaf = switch (entry.value_ptr.*) {
         .leader => return false,
-        inline .leaf, .leaf_chained => |leaf| leaf.generic().actionsSlice(),
+        inline .leaf, .leaf_chained => |leaf| leaf.generic(),
     };
-    return bindingActionsToggleCommandPalette(actions);
+    return bindingActionsToggleCommandPalette(generic.actionsSlice());
 }
 
 /// A menu item's text: the label, then the shortcut after a tab. In a menu
@@ -523,6 +545,80 @@ fn nextTabOverviewSelection(current: usize, total: usize, reverse: bool) usize {
     return if (clamped >= total) 1 else clamped + 1;
 }
 
+const PaneDividers = pane_divider.For(SplitTreeSurface);
+
+/// A split divider drag in progress (`Host.beginPaneDividerDrag`): what it
+/// moves and what Esc puts back. The tab and its tree are checked again at
+/// every step (`Host.paneDividerDragTab`): a pane can close, and the tree be
+/// replaced, while the button is held.
+pub const PaneDividerDrag = struct {
+    tab_id: u32,
+    nodes: [*]const SplitTreeSurface.Node,
+    nodes_len: usize,
+    handle: SplitTreeSurface.Node.Handle,
+    layout: SplitTreeSurface.Split.Layout,
+    start_ratio: f16,
+    /// The pointer's coordinate along the split's axis at the press. A move
+    /// puts the split at `start_ratio` plus the pointer's distance from here
+    /// over the split's extent, so the divider keeps its offset from the
+    /// pointer, and a pointer back at the press gives `start_ratio` exactly,
+    /// which a round trip through the rounded pixel position would not.
+    press_along: i32,
+    /// The pointer's distance from the divider's position at the press,
+    /// along the axis: where a re-anchor puts the divider.
+    grab_offset: i32,
+    /// The next undo sequence at the press: history recorded before it is
+    /// what this drag, as a resize made at the press, discards when it ends
+    /// changed (`Host.clearPaneDividerHistory`); history recorded during it
+    /// stays.
+    press_sequence: u64,
+    /// The tree's generation at the press (`SplitTree.generation`): a tree
+    /// that replaced it has another, even at the same address and length.
+    generation: u64,
+    /// What moves are measured from: the pointer coordinate, the ratio and
+    /// the panes' rectangle of the last anchor, at first the press. When the
+    /// rectangle changes mid-drag (an overlay opens and moves the content's
+    /// top), coordinates from the old anchor no longer match the layout, so
+    /// the drag re-anchors where the divider sits under the pointer at its
+    /// grab offset (`Host.dragPaneDivider`).
+    anchor_along: i32,
+    anchor_ratio: f32,
+    anchor_content: RECT,
+    /// Whether the drag ever wrote a ratio other than `start_ratio`: the
+    /// panes were resized, so its end catches their repaints up.
+    moved: bool = false,
+    /// Whether the divider sits off the pixel it started on, as of the last
+    /// step taken while the drag's tree was valid. When the tree is
+    /// replaced (a pane closes under the drag), that decides the history:
+    /// a divider off its start pixel is a change that may live on in the
+    /// new tree and cannot be put back, so it counts as one change; one
+    /// back on its start pixel (an out-and-back drag) changed nothing.
+    off_start: bool = false,
+    /// The ratios the drag may take (the minimum pane), measured at the
+    /// press and again only when the split's extent changes
+    /// (`Host.paneDividerBounds`).
+    bounds: PaneDividers.Bounds,
+};
+
+/// A divider under the mouse, with the tab and tree it was read on.
+const PaneDividerHover = struct {
+    layout: SplitTreeSurface.Split.Layout,
+    tab_id: u32,
+    generation: u64,
+};
+
+/// A press on a divider, which a second one on the same divider within the
+/// system's double-click time and rectangle makes a double-click.
+pub const PaneDividerPress = struct {
+    tab_id: u32,
+    /// The tree's generation: a pane that exits between the clicks can put
+    /// another split at the same handle and spot.
+    generation: u64,
+    handle: SplitTreeSurface.Node.Handle,
+    time_ms: u32,
+    point: POINT,
+};
+
 pub const Host = struct {
     app: *App,
     id: u32,
@@ -552,6 +648,32 @@ pub const Host = struct {
     hidden_by_toggle: bool = false,
     tabs: std.ArrayListUnmanaged(Tab) = .empty,
     active_tab: usize = 0,
+    /// What the programs in every tab asked of the taskbar button when
+    /// `App.syncTaskbarProgressForHost` last ran for this window
+    /// (`taskbarAttention`). Owned by that function.
+    taskbar_attention: win32_program_status.TaskbarAttention = .none,
+    /// The desired report at the last sync, including when delivery failed.
+    /// Hidden windows keep their previous report until the next show.
+    taskbar_report: ?win32_program_status.TaskbarReport = null,
+    /// Explorer announced this button. Hiding the window or losing that
+    /// shell invalidates the announcement.
+    taskbar_button_ready: bool = false,
+    /// The last report applied to the taskbar button showed something, and
+    /// no clear has been applied since. `taskbar_report` is what a sync last
+    /// recorded, which before the button is ready need not be what the
+    /// button was told; a cleared report is applied while this is set, on a
+    /// new button too, since whether Explorer keeps old progress is not
+    /// observable.
+    taskbar_button_shows: bool = false,
+    /// A button disappeared with progress showing. A successful clear
+    /// only posts a message and can miss the replacement button. Replay
+    /// it on announcements even across further hides.
+    taskbar_replay_clear: bool = false,
+    /// A failed delivery gets one request to replace the shared interface
+    /// and at most three local retries, all on this window's UI thread.
+    taskbar_reconnect: bool = false,
+    taskbar_retry_count: u8 = 0,
+    taskbar_retry_at: ?u64 = null,
     /// Retry failed label syncs even after layout has committed button placements.
     tab_buttons_dirty: bool = false,
     next_tab_id: u32 = 1,
@@ -567,13 +689,50 @@ pub const Host = struct {
     /// must still defer terminal surface repaints so the explicit
     /// post-layout flush owns the single repaint request.
     defer_surface_repaints_until_flush: bool = false,
+    /// The split divider the mouse is dragging (`beginPaneDividerDrag`),
+    /// while the host holds the capture.
+    pane_divider_drag: ?PaneDividerDrag = null,
+    /// The divider the last host `WM_MOUSEMOVE` was over, for a
+    /// `WM_SETCURSOR` whose `GetCursorPos` fails (a private desktop). It
+    /// holds only for the tree it was read on (`PaneDividerHover`), and a
+    /// pane that keeps the mouse in its hit test clears it: the host hears
+    /// no `WM_MOUSEMOVE` while the pointer is in a pane.
+    pane_divider_hover: ?PaneDividerHover = null,
+    /// The last press on a divider, which a second press makes a
+    /// double-click (the host class has no `CS_DBLCLKS`).
+    pane_divider_press: ?PaneDividerPress = null,
+    /// The host still holds the capture for a left button whose press was a
+    /// divider's but whose drag already ended (Esc, a double-click, the
+    /// panes changing under it), until that button's release.
+    pane_divider_button_held: bool = false,
+    /// While a divider step lays the panes out, how many more of them may
+    /// paint synchronously on their WM_SIZE (`paneDividerStepRepaintMode`);
+    /// null outside a step.
+    pane_divider_step_paints: ?u8 = null,
+    /// Test-only: the content rectangle `paneDividerContent` reports for a
+    /// host with no window, so tests can drive `handlePaneDividerMessage`.
+    test_pane_divider_content: ?RECT = null,
+    /// Test-only: makes `paneDividerPosition` fail, as when its slots
+    /// cannot be allocated.
+    test_pane_divider_lookup_fails: bool = false,
+    /// Test-only: `WM_SETCURSOR` reads no cursor position, as on a private
+    /// desktop, where `GetCursorPos` fails.
+    test_pane_divider_no_cursor_pos: bool = false,
     overlay_mode: HostOverlayMode = .none,
+    test_layout_alloc: if (builtin.is_test) ?Allocator else void = if (builtin.is_test) null else {},
+    test_confirm_write: if (builtin.is_test) ?*const fn (*Host, HWND, [:0]const u16) anyerror!void else void = if (builtin.is_test) null else {},
     /// Surface a title prompt's text was last filled from, while
     /// `overlay_view.shape(overlay_mode).follows_active_surface`, so the
     /// text refills when the active surface changes (a tab switch or focus
     /// moving to another split pane). Only compared with `activeSurface()`,
     /// never dereferenced.
     overlay_text_surface: ?*const Surface = null,
+    /// Source window ID captured when `HostOverlayMode.save_layout` opens, so
+    /// submitting saves the window the prompt was opened from even if focus
+    /// moves elsewhere before Enter.
+    save_layout_source_host_id: ?u32 = null,
+    /// Layout overwrite waiting for `HostOverlayMode.confirm` approval.
+    pending_layout_save: ?PendingLayoutSave = null,
     /// Active confirm overlay payload when `overlay_mode == .confirm`.
     /// Owned byte slices (`title`, `body`, `accept_label`,
     /// `cancel_label`) are allocated via `app.core_app.alloc` and
@@ -744,6 +903,10 @@ pub const Host = struct {
     /// `WM_NCMOUSELEAVE`.
     caption_hover: CaptionButton = .none,
     caption_pressed: CaptionButton = .none,
+    /// The integrated titlebar's Close took the press and holds the pointer
+    /// (`SetCapture`) until the release, which closes the window only over
+    /// Close; a capture lost meanwhile forgets the press.
+    caption_close_held: bool = false,
     /// Last zoomed state the caption buttons were announced with. The
     /// middle button's UIA name is "Maximize" or "Restore", so a flip has
     /// to raise a Name property-changed event.
@@ -785,10 +948,14 @@ pub const Host = struct {
     banner_placement: ChildPlacement = .{},
     banner_prev_proc: ?*const anyopaque = null,
     banner_uia_provider: ?*win32_uia.ChromeControlProvider = null,
-    /// Open Release or Install (control 1914) and the close button or
+    /// The current update action (control 1914) and the close button or
     /// Dismiss (1915): BUTTON children of the banner, indexed by
     /// `BannerButton`.
     banner_buttons: [2]?HWND = .{ null, null },
+    banner_revision: usize = 0,
+    /// Only the check failure still occupying this window's banner may
+    /// be retired by a successful retry.
+    update_check_error_revision: ?usize = null,
     banner_button_placements: [2]ChildPlacement = .{ .{}, .{} },
     banner_button_uia_providers: [2]?*win32_uia.ChromeControlProvider = .{ null, null },
     /// The content area and top `layout` last gave the banner;
@@ -801,6 +968,18 @@ pub const Host = struct {
     banner_focused: bool = false,
     /// A new update notice to announce once the banner is on screen.
     banner_announce_pending: bool = false,
+    /// The message (`banner_text`) was raised behind a prompt that keeps
+    /// its body (`confirmKeepsBody`: a program's, or a user's paste), which
+    /// does not show it, and has not been painted since. No overlay's
+    /// line shows it (`overlayBannerText`), and an overlay's own clears
+    /// leave it (`clearOverlayBanner`: an overlay's open and close, a
+    /// palette keystroke, `submitOverlay`), until its first paint announces
+    /// it (`bannerPainted`) or a direct `setBanner` replaces or clears it,
+    /// a dismissal included. This flag alone owes that announcement:
+    /// `banner_announce_pending` is the update notice's.
+    banner_kept_from_prompt: bool = false,
+    /// Test-only: announcements of a kept message (`announceKeptBanner`).
+    test_kept_banner_announcements: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {},
     /// When the running `.info` countdown ends (`GetTickCount64`), null
     /// while none runs. See `syncBannerExpiry`.
     banner_expires_at: ?u64 = null,
@@ -819,6 +998,49 @@ pub const Host = struct {
     tab_drop_operation: win32_tab_drop_zones.Operation = .none,
     tab_drop_target_surface: ?*Surface = null,
     tab_drop_preview_hwnd: ?HWND = null,
+    /// Where the pointer held the dragged tab's button when the drag began,
+    /// in the button's client coordinates, so a torn-off tab lands under the
+    /// pointer in its new window (`tearOffDrop`). `tab_drag_start_*` moves
+    /// with each reorder step; this does not.
+    tab_drag_grab: POINT = .{ .x = 0, .y = 0 },
+    /// The tab's index when the drag began.
+    tab_drag_origin_index: ?usize = null,
+    /// The dragged tab, and the tab after it when the drag began (null: it
+    /// was last), by id: Esc puts it back before that tab. By id, since a
+    /// key binding (`move_tab`, `move_tab_to_new_window`, a close) can change
+    /// the list during a drag; the tab button's handler finds the dragged
+    /// tab by its own button for the same reason.
+    tab_drag_tab_id: u32 = 0,
+    tab_drag_next_id: ?u32 = null,
+    /// Esc ended the drag while the button was still down: the button keeps
+    /// the capture until it comes up, and that release does nothing, so it
+    /// neither clicks a tab's X nor reaches a terminal as a stray release.
+    tab_drag_cancelled: bool = false,
+    /// The tab button that took the press inside its close X: only its own
+    /// release there closes its tab, never a release whose press began
+    /// elsewhere (on a tab that left mid-drag, in another window, outside
+    /// noctty).
+    tab_close_press: ?HWND = null,
+    /// What dropping the dragged tab would do now (`tab_drag.decide`).
+    tab_drag_target: tab_drag.Target = .stay,
+    /// In this window, while another window's tab is dragged over its strip:
+    /// the bar where the tab would go.
+    tab_insert_marker_hwnd: ?HWND = null,
+    tab_insert_marker_placement: ChildPlacement = .{},
+    /// The insert bar's UIA element: decorative, since the drag label says
+    /// where the tab goes.
+    tab_insert_marker_uia_provider: ?*win32_uia.ChromeControlProvider = null,
+    tab_insert_marker_prev_proc: ?*const anyopaque = null,
+    /// This window's only tab started a window move (`beginOnlyTabWindowMove`):
+    /// its rect and DPI then. How the move ends decides whether the tab joins
+    /// another window's strip (`tab_drag.windowMoveMerges`).
+    only_tab_window_move: ?OnlyTabMove = null,
+    /// The same, while the system's move loop runs (`WM_SYSCOMMAND`).
+    only_tab_move_loop: ?OnlyTabMove = null,
+    /// A moved tab is being shown here (`App.moveTabToWindow`): a pane's
+    /// `initial_size` from its new DPI's font records its size but does not
+    /// resize the window, whose size the move decided (`placeTearOff`).
+    hold_initial_size: bool = false,
 
     // Hover tooltip for the tab strip. Created on the first hover that has
     // something to show and reused after that; `tab_tooltip_tab_id` names the
@@ -892,8 +1114,18 @@ pub const Host = struct {
     resize_settle_until_ms: u64 = 0,
     structural_history_disposing: bool = false,
     destroy_after_structural_dispose: bool = false,
+    /// Structural history with a lower sequence (`sequence_id`) is from
+    /// before a tab move that could not dispose it (`App.retireMoveHistory`):
+    /// it keeps tab indices and panes of the windows as they were, so it
+    /// never replays. An undo or redo that reaches it disposes it instead.
+    history_floor: u64 = 0,
     structural_undo_entries: win32_structural_history.List(StructuralUndoEntry) = .empty,
     structural_redo_entries: win32_structural_history.List(StructuralUndoEntry) = .empty,
+
+    pub const PendingLayoutSave = struct {
+        source_host_id: u32,
+        name: []u8,
+    };
 
     const StructuralHistoryDisposeMode = enum {
         normal,
@@ -1091,8 +1323,10 @@ pub const Host = struct {
     }
 
     fn disposeStructuralNormalLogged(self: *Host, entry: *StructuralUndoEntry) !void {
+        // A warning: the entry stays, whole, and the undo prune disposes it
+        // later (`pruneUndoHistoryNow` retries a second on); nothing is lost.
         entry.dispose(self, .normal) catch |err| {
-            log.err("structural history disposal deferred err={}", .{err});
+            log.warn("structural history disposal deferred err={}", .{err});
             return err;
         };
     }
@@ -1199,6 +1433,15 @@ pub const Host = struct {
             &self.structural_undo_entries,
             &self.structural_redo_entries,
         );
+    }
+
+    /// Disposes the structural undo and redo recorded before
+    /// `min_sequence_id` (`App.nextUndoSequence`), keeping what was recorded
+    /// since. False when an entry could not be disposed now.
+    pub fn pruneStructuralHistoryBeforeSequence(self: *Host, min_sequence_id: u64) bool {
+        const undo_complete = win32_structural_history.pruneBeforeSequence(StructuralUndoEntry, &self.structural_undo_entries, min_sequence_id, self, disposeStructuralNormalLogged);
+        const redo_complete = win32_structural_history.pruneBeforeSequence(StructuralUndoEntry, &self.structural_redo_entries, min_sequence_id, self, disposeStructuralNormalLogged);
+        return undo_complete and redo_complete;
     }
 
     pub fn pruneStructuralHistoryBefore(self: *Host, min_timestamp_ms: u64) bool {
@@ -1354,6 +1597,9 @@ pub const Host = struct {
         self.active_tab = activeTabAfterRemoval(self.active_tab, index, self.tabs.items.len);
         window_state.refreshBackgroundOpacity(self);
         self.notifyActiveTabUiaSelectionChanged(previous_tab_id);
+        // A closed tab's programs no longer color the taskbar button, though
+        // its panes stay alive in undo history.
+        self.syncTaskbarAttention();
 
         return .{
             .kind = .close_tab,
@@ -1384,6 +1630,11 @@ pub const Host = struct {
         }
         // Its programs may have ended while the tab waited in undo history.
         self.refreshTabStatus(insert_index);
+        // A pane of it may wait out a search debounce, which no tick reached
+        // while the tab was in undo history (the tick walks this window's
+        // tabs: the 2026-11-07 background-tab debounce entry in
+        // search-scrollbar.md).
+        self.refreshSearchTimerState();
         // A D3D11 pane coming back fades the window whole again.
         window_state.refreshBackgroundOpacity(self);
         return self.activeSurface() != null;
@@ -1411,6 +1662,8 @@ pub const Host = struct {
             value.tab = self.tabs.orderedRemove(insert_index);
             self.active_tab = previous_active;
             window_state.refreshBackgroundOpacity(self);
+            // The restore published the tab's status; the tab is gone again.
+            self.syncTaskbarAttention();
             return err;
         };
         if (shell_prepared) |*prepared| self.app.applyShellEffects(prepared.effects(), .{});
@@ -1560,6 +1813,8 @@ pub const Host = struct {
             self.active_tab = edit.tab_index;
         }
         value.detached = false;
+        // The pane back may wait out a search debounce, as a restored tab's.
+        self.refreshSearchTimerState();
         self.notifyActiveTabUiaSelectionChanged(previous_tab_id);
         return true;
     }
@@ -1882,7 +2137,17 @@ pub const Host = struct {
         return true;
     }
 
+    /// What an undo or redo says when history from before a tab move
+    /// (`history_floor`) could not be disposed yet; the prune tries again.
+    const history_floor_message = "Undo history from before a tab moved is still being cleared.";
+
     pub fn applyLatestStructuralUndo(self: *Host) !?[]const u8 {
+        // From before a tab move: disposed, never replayed. No live tab
+        // changes, so nothing to refresh or audit, which also holds when a
+        // move is still under way.
+        if (self.peekStructuralUndo()) |newest| if (newest.sequence_id < self.history_floor) {
+            return if (self.discardNewestStructuralUndo()) null else history_floor_message;
+        };
         // Replays move panes between tabs; their status badges follow.
         defer self.refreshAllTabStatus();
         // Once the replay's activation is done: an undo may show another
@@ -1933,6 +2198,9 @@ pub const Host = struct {
     }
 
     pub fn applyLatestStructuralRedo(self: *Host) !?[]const u8 {
+        if (self.peekStructuralRedo()) |newest| if (newest.sequence_id < self.history_floor) {
+            return if (self.discardNewestStructuralRedo()) null else history_floor_message;
+        };
         // Replays move panes between tabs; their status badges follow.
         defer self.refreshAllTabStatus();
         defer self.app.auditShellNativeMapping("structural-redo");
@@ -2326,7 +2594,10 @@ pub const Host = struct {
     pub fn handleNcMouseLeave(self: *Host) void {
         self.caption_track_armed = false;
         self.setCaptionHover(.none);
-        self.clearCaptionPressed();
+        // A press on Close holds the pointer (`caption_close_held`): the
+        // pointer may leave the frame and come back before the release, as
+        // with a stock caption button (council round 7 L1).
+        if (!self.caption_close_held) self.clearCaptionPressed();
     }
 
     pub const paletteSnapshot = palette_controller.HostControls.paletteSnapshot;
@@ -2393,7 +2664,7 @@ pub const Host = struct {
 
     fn setConfigTheme(config: *configpkg.Config, name: []const u8) !void {
         const arena = config._arena.?.allocator();
-        const owned = try arena.dupeZ(u8, name);
+        const owned = try arena.dupeSentinel(u8, name, 0);
         config.theme = .{
             .light = owned,
             .dark = owned,
@@ -2402,15 +2673,16 @@ pub const Host = struct {
 
     fn loadPaletteThemeConfig(self: *Host, name: []const u8) !configpkg.Config {
         const alloc = self.app.core_app.alloc;
-        const cwd_before = try std.process.getCwdAlloc(alloc);
+        const io = global.io();
+        const cwd_before = try std.process.currentPathAlloc(io, alloc);
         defer alloc.free(cwd_before);
 
         var changed_cwd = false;
         if (self.app.startup_cwd) |cwd| {
-            try std.process.changeCurDir(cwd);
+            try std.process.setCurrentPath(io, cwd);
             changed_cwd = true;
         }
-        defer if (changed_cwd) std.process.changeCurDir(cwd_before) catch |err| {
+        defer if (changed_cwd) std.process.setCurrentPath(io, cwd_before) catch |err| {
             log.warn("palette theme cwd restore failed path={f} err={}", .{ internal_os.redact.bytes(cwd_before), err });
         };
 
@@ -2441,15 +2713,18 @@ pub const Host = struct {
         try preview.finalize();
         App.forgetLaunchLayout(preview);
         try configpkg.pane_launch.keepSources(preview, running);
+        // This preview skips the normal config-change path. Keep the
+        // committed network policy, including the lifetime of its URL.
+        preview.@"auto-update" = running.@"auto-update";
+        preview.@"auto-update-channel" = running.@"auto-update-channel";
+        preview.@"auto-update-feed-url" = if (running.@"auto-update-feed-url") |url|
+            try preview._arena.?.allocator().dupeSentinel(u8, url, 0)
+        else
+            null;
     }
 
     pub fn swapRuntimeConfigFromPalette(self: *Host, new_config: configpkg.Config) configpkg.Config {
-        const old = self.app.config;
-        self.app.config = new_config;
-        // A Settings preview stays shown over the palette's theme.
-        self.app.restoreSettingsPreview();
-        self.app.config_revision +%= 1;
-        if (self.app.config_revision == 0) self.app.config_revision = 1;
+        const old = self.installRuntimeConfigFromPalette(new_config);
         self.app.reconfigureTheme(.caller_applies);
         {
             // Every pane, then every window: an app-wide change, whose
@@ -2474,7 +2749,28 @@ pub const Host = struct {
             host.refreshChrome() catch |err| {
                 log.warn("palette theme chrome refresh failed err={}", .{err});
             };
+            // A theme file is a config file and can set
+            // `command-palette-hint`, which moves an open palette's band
+            // with the tab strip and the decorations unchanged, so nothing
+            // above lays the window out (`refreshChrome` moves the list,
+            // not the terminal). The swap changes nothing else the band's
+            // height reads, so the replaced config's height is its height
+            // before the swap.
+            host.overlayBandChanged(host.overlayBandHeightWith(old.@"command-palette-hint"));
         }
+        return old;
+    }
+
+    /// `swapRuntimeConfigFromPalette` without showing `new_config`: no
+    /// theme, pane or window takes it. Only for a config equal to the one it
+    /// replaces, or one a reload replaces before it shows anything.
+    fn installRuntimeConfigFromPalette(self: *Host, new_config: configpkg.Config) configpkg.Config {
+        const old = self.app.config;
+        self.app.config = new_config;
+        // A Settings preview stays shown over the palette's theme.
+        self.app.restoreSettingsPreview();
+        self.app.config_revision +%= 1;
+        if (self.app.config_revision == 0) self.app.config_revision = 1;
         return old;
     }
 
@@ -2501,7 +2797,9 @@ pub const Host = struct {
         if (self.palette_catalog_config_source != .live) return;
         var clone = try self.app.config.clone(self.app.core_app.alloc);
         errdefer clone.deinit();
-        const old = self.swapRuntimeConfigFromPalette(clone);
+        // The clone shows what is shown already, and the save's reload
+        // replaces it: nothing applies it.
+        const old = self.installRuntimeConfigFromPalette(clone);
         std.debug.assert(self.palette_catalog_retained_config == null);
         self.palette_catalog_retained_config = old;
         self.palette_catalog_config_source = .retained;
@@ -2518,7 +2816,7 @@ pub const Host = struct {
             return;
         };
         self.previewPaletteTheme(name) catch |err| {
-            log.warn("palette theme preview failed theme={s} err={}", .{ name, err });
+            log.warn("palette theme preview failed theme={f} err={}", .{ internal_os.redact.bytes(name), err });
             self.revertPaletteThemePreview();
             runUiActionOrLog(
                 "palette theme preview banner failed",
@@ -2535,9 +2833,32 @@ pub const Host = struct {
             if (std.mem.eql(u8, current.light, name) and std.mem.eql(u8, current.dark, name)) return;
         }
 
-        var preview = try self.loadPaletteThemeConfig(name);
-        errdefer preview.deinit();
+        const preview = try self.loadPaletteThemeConfig(name);
+        self.showPaletteThemePreview(preview);
+    }
+
+    /// Shows `preview` as this palette's live theme preview, taking it over.
+    /// One window's preview at a time. The overlay code keeps that already:
+    /// a palette opening closes every other window's (`showOverlay`), and
+    /// every other overlay's open closes the window's own first, each
+    /// reverting its preview. Another window's preview still live here is a
+    /// regression there: it is logged as an error, and ends first, unshown,
+    /// as a reload ends it (`supersedePaletteThemePreview`), so this
+    /// preview's own swap shows it once. Started over another's, its
+    /// original would be that unsaved preview, and ending both would free
+    /// the config the other palette's catalog borrows.
+    /// Tests start a preview here: `previewPaletteTheme` reads the user's
+    /// config files.
+    pub fn showPaletteThemePreview(self: *Host, preview: configpkg.Config) void {
         if (self.palette_theme_preview_original == null) {
+            for (self.app.registry.hosts.items) |other| {
+                if (other == self or other.palette_theme_preview_original == null) continue;
+                // An error log, not an assert: it fails any test that gets
+                // here (Zig's test runner fails a test that logs an error)
+                // and costs a release build nothing it could turn into UB.
+                log.err("palette theme preview started while another window's is live; ending that one", .{});
+                other.supersedePaletteThemePreview();
+            }
             const original = self.swapRuntimeConfigFromPalette(preview);
             self.palette_theme_preview_original = original;
             if (self.palette_catalog_config_source == .live) {
@@ -2549,9 +2870,28 @@ pub const Host = struct {
     }
 
     pub fn revertPaletteThemePreview(self: *Host) void {
+        self.endPaletteThemePreview(.revert);
+    }
+
+    /// A reload supersedes a live theme preview. The config the preview
+    /// replaced goes back as the app config without being shown, so a
+    /// reload of the app config (a light/dark change) starts from it, and
+    /// the reload alone shows its config, once, in every pane and window.
+    /// Restored and shown, it would put every window at the pre-preview
+    /// opacity first and give every pane the pre-preview config after the
+    /// reload's. The screen still shows it until something shows the app
+    /// config.
+    pub fn supersedePaletteThemePreview(self: *Host) void {
+        self.endPaletteThemePreview(.superseded);
+    }
+
+    fn endPaletteThemePreview(self: *Host, how: enum { revert, superseded }) void {
         const original = self.palette_theme_preview_original orelse return;
         self.palette_theme_preview_original = null;
-        const old = self.swapRuntimeConfigFromPalette(original);
+        const old = switch (how) {
+            .revert => self.swapRuntimeConfigFromPalette(original),
+            .superseded => self.installRuntimeConfigFromPalette(original),
+        };
         switch (self.palette_catalog_config_source) {
             .live => {
                 std.debug.assert(self.palette_catalog_retained_config == null);
@@ -2619,10 +2959,11 @@ pub const Host = struct {
         });
         switch (save_outcome) {
             .completed, .completed_masked, .completed_lists_unchecked => {},
-            // Saved, with a reload the save does not apply, or applied only
-            // partly: the running config stays as it is (the preview, when
-            // one ran; else the config from before the pick, or what part of
-            // the reload took). Nothing is rolled back: the file holds the
+            // Saved, with a reload the save does not apply, or that failed:
+            // the running config stays as it is (the preview, when one ran;
+            // else the config from before the pick, which a terminal's step
+            // that fails puts back, or the reload, where a later step of the
+            // app's failed). Nothing is rolled back: the file holds the
             // pick. An open Settings window hears of the running config, as
             // it would of a reload.
             .completed_unread,
@@ -2630,7 +2971,7 @@ pub const Host = struct {
             .completed_partly_applied,
             => self.app.settings_window.externalConfigChanged(&self.app.config, self.app.config_revision),
             .failed => |err| {
-                log.warn("palette theme save failed theme={s} err={}", .{ theme_name, err });
+                log.warn("palette theme save failed theme={f} err={}", .{ internal_os.redact.bytes(theme_name), err });
                 // Roll back without another allocation: `original` is already
                 // an owned deep clone of the pre-preview baseline. Transfer it
                 // into the runtime config and suppress the local deferred deinit.
@@ -2680,28 +3021,28 @@ pub const Host = struct {
             );
         }
         if (saved_but_masked) {
-            log.warn("palette theme saved but masked by a later config layer theme={s}", .{theme_name});
+            log.warn("palette theme saved but masked by a later config layer theme={f}", .{internal_os.redact.bytes(theme_name)});
             runUiActionOrLog(
                 "palette masked theme banner failed",
                 self.setBanner(.err, "Theme saved, but a later config layer masks it."),
             );
         }
         if (saved_but_unread) {
-            log.warn("palette theme saved, but the reload could not read a config file whole theme={s}", .{theme_name});
+            log.warn("palette theme saved, but the reload could not read a config file whole theme={f}", .{internal_os.redact.bytes(theme_name)});
             runUiActionOrLog(
                 "palette unread theme banner failed",
                 self.setBanner(.err, "Theme saved, but a config file could not be read whole. Reload the configuration once it can be read."),
             );
         }
         if (saved_not_applied) {
-            log.warn("palette theme saved, but the reload could not be applied theme={s}", .{theme_name});
+            log.warn("palette theme saved, but the reload could not be applied theme={f}", .{internal_os.redact.bytes(theme_name)});
             runUiActionOrLog(
                 "palette unapplied theme banner failed",
                 self.setBanner(.err, "Theme saved, but the saved settings could not be applied. Reload the configuration to use them."),
             );
         }
         if (saved_partly_applied) {
-            log.warn("palette theme saved, but applying the reload failed partway theme={s}", .{theme_name});
+            log.warn("palette theme saved, but applying the reload failed; the running settings are the previous ones, or partly updated after a late failure theme={f}", .{internal_os.redact.bytes(theme_name)});
             runUiActionOrLog(
                 "palette partly applied theme banner failed",
                 self.setBanner(.err, if (partly_masked)
@@ -2751,6 +3092,7 @@ pub const Host = struct {
     pub const paintPaletteList = palette_controller.HostControls.paintPaletteList;
 
     pub fn deinit(self: *Host) void {
+        self.taskbarButtonLost();
         self.power_notifications.deinit();
         // Stop the tween heartbeat timer before we tear down the
         // scheduler — leaving a SetTimer bound to a destroyed HWND
@@ -2795,6 +3137,7 @@ pub const Host = struct {
         // A prompt still open when its window goes, such as a window-close
         // prompt whose last terminal exited meanwhile.
         if (self.confirm_payload) |*payload| payload.deinit(self.app.core_app.alloc);
+        self.clearPendingLayoutSave();
         if (self.overlay_completion_seed) |value| self.app.core_app.alloc.free(value);
         if (self.overlay_completion_value) |value| self.app.core_app.alloc.free(value);
         if (self.cached_overlay_edit) |value| self.app.core_app.alloc.free(value);
@@ -2824,20 +3167,12 @@ pub const Host = struct {
         self.* = undefined;
     }
 
-    pub fn destroyChildControls(self: *Host) void {
-        if (self.hwnd) |hwnd| {
-            if (sys.IsWindow(hwnd) != 0) {
-                setWindowData(hwnd, null);
-            }
-        }
-
-        for (self.tabs.items) |*tab| detachChromeControlProvider(self.app, &tab.uia_provider);
-        detachChromeControlProvider(self.app, &self.tab_container_uia_provider);
-        detachChromeControlProvider(self.app, &self.new_tab_uia_provider);
-        detachChromeControlProvider(self.app, &self.overflow_uia_provider);
-        detachChromeControlProvider(self.app, &self.banner_uia_provider);
-        for (&self.banner_button_uia_providers) |*provider| detachChromeControlProvider(self.app, provider);
-
+    /// The overlay's prompt controls (`ensureOverlayControls` makes them)
+    /// and their UIA providers, detached before each window goes. Also the
+    /// unwind of a failed `ensureOverlayControls`, whose guard keys off
+    /// `overlay_edit_hwnd`: a control left behind there would make every
+    /// later open skip creation and find the overlay incomplete.
+    pub fn destroyOverlayControls(self: *Host) void {
         detachChromeControlProvider(self.app, &self.overlay_title_uia_provider);
         detachChromeControlProvider(self.app, &self.overlay_body_uia_provider);
         destroySubclassedWindow(&self.overlay_label_hwnd, &self.overlay_label_prev_proc);
@@ -2885,6 +3220,23 @@ pub const Host = struct {
         self.overlay_button_prev_proc = null;
         destroySubclassedWindowWithPrev(&self.overlay_accept_hwnd, overlay_prev);
         destroySubclassedWindowWithPrev(&self.overlay_cancel_hwnd, overlay_prev);
+    }
+
+    pub fn destroyChildControls(self: *Host) void {
+        if (self.hwnd) |hwnd| {
+            if (sys.IsWindow(hwnd) != 0) {
+                setWindowData(hwnd, null);
+            }
+        }
+
+        for (self.tabs.items) |*tab| detachChromeControlProvider(self.app, &tab.uia_provider);
+        detachChromeControlProvider(self.app, &self.tab_container_uia_provider);
+        detachChromeControlProvider(self.app, &self.new_tab_uia_provider);
+        detachChromeControlProvider(self.app, &self.overflow_uia_provider);
+        detachChromeControlProvider(self.app, &self.banner_uia_provider);
+        for (&self.banner_button_uia_providers) |*provider| detachChromeControlProvider(self.app, provider);
+
+        self.destroyOverlayControls();
 
         const chrome_prev = self.chrome_button_prev_proc;
         self.chrome_button_prev_proc = null;
@@ -2916,6 +3268,8 @@ pub const Host = struct {
         }
         destroyChildWindow(&self.palette_list_hwnd);
         destroyChildWindow(&self.tab_drop_preview_hwnd);
+        detachChromeControlProvider(self.app, &self.tab_insert_marker_uia_provider);
+        destroySubclassedWindow(&self.tab_insert_marker_hwnd, &self.tab_insert_marker_prev_proc);
         detachChromeControlProvider(self.app, &self.tab_tooltip_uia_provider);
         destroyChildWindow(&self.tab_tooltip_hwnd);
         self.tab_tooltip_tab_id = null;
@@ -3040,6 +3394,23 @@ pub const Host = struct {
         if (self.tab_tooltip_tab_id) |shown| {
             if (shown == tab.id) self.hideTabTooltip();
         }
+        // The button of a tab being dragged (a key binding moved or closed
+        // it during the drag): the drag ends here. Its subclass is taken off
+        // before the window goes, so its own `WM_CAPTURECHANGED` cleanup
+        // would never run, and the label, the insert bar and the drag state
+        // (which takes the next Esc anywhere) would stay.
+        // Its press still holds the button down (a drag, a press on its X),
+        // and the release comes to whatever is under the pointer then:
+        // swallowed, so it closes no other tab's X (council round 5 M1).
+        // `endTabDrag` releases the capture, whose `WM_CAPTURECHANGED`
+        // clears the swallow, so it is set after.
+        if (tab.button_hwnd) |button| if (sys.GetCapture() == button) {
+            self.endTabDrag();
+            self.tab_drag_cancelled = true;
+            // With the capture gone it can land in any window, on a
+            // terminal there too: the pump takes it (`App.takeHeldRelease`).
+            self.app.held_release_pending = true;
+        };
         detachChromeControlProvider(self.app, &tab.uia_provider);
         destroySubclassedWindow(&tab.button_hwnd, &tab.button_prev_proc);
     }
@@ -3109,28 +3480,34 @@ pub const Host = struct {
         try std.testing.expectEqual(@as(?usize, null), host.tabIndexAtScreenX(x));
     }
 
-    pub fn swapTabs(self: *Host, a: usize, b: usize) void {
-        if (a == b) return;
-        if (a >= self.tabs.items.len or b >= self.tabs.items.len) return;
+    /// Refuses every reorder, quietly, for the test of a refused one: each
+    /// real refusal logs an error, which fails a test.
+    pub var test_swap_refused = false;
+
+    /// Whether the tab moved: a refused reorder leaves every index as it was.
+    pub fn swapTabs(self: *Host, a: usize, b: usize) bool {
+        if (a == b) return false;
+        if (a >= self.tabs.items.len or b >= self.tabs.items.len) return false;
+        if (builtin.is_test and test_swap_refused) return false;
         var shell_prepared: ?win32_shell.runtime.Prepared = null;
         if (self.app.shell_runtime_initialized) shell: {
             const shell_id = self.tabs.items[a].shell_id orelse {
                 log.err("refusing tab drag reorder: shell tab mapping missing", .{});
-                return;
+                return false;
             };
             shell_prepared = self.app.shell_runtime.prepare(.{ .reorder_tab = .{
                 .tab = shell_id,
                 .index = b,
             } }) catch |err| {
                 log.err("refusing tab drag reorder: shell preflight failed err={}", .{err});
-                return;
+                return false;
             };
             break :shell;
         }
         defer if (shell_prepared) |*prepared| prepared.deinit();
         if (!self.tryClearStructuralHistory(.normal)) {
             log.err("refusing tab drag reorder: structural history disposal deferred", .{});
-            return;
+            return false;
         }
 
         const old_active = self.active_tab;
@@ -3143,13 +3520,14 @@ pub const Host = struct {
             self.tabs.insertAssumeCapacity(a, rollback);
             self.active_tab = old_active;
             log.err("tab drag reorder shell commit failed err={}", .{err});
-            return;
+            return false;
         };
         if (shell_prepared) |*prepared| self.app.applyShellEffects(prepared.effects(), .{});
         self.tabs.items[a].clearRedoHistory();
         self.tabs.items[b].clearRedoHistory();
         self.app.auditShellNativeMapping("tab-drag-reorder");
         runUiActionOrLog("tab drag reorder layout failed", self.layout());
+        return true;
     }
 
     /// Hide the tooltip popup if one is up (a tab's title or a chrome button's name).
@@ -3543,6 +3921,497 @@ pub const Host = struct {
         _ = sys.InvalidateRect(preview, null, 1);
     }
 
+    /// Where this window's only tab started a window move, and its size once
+    /// the move loop moved it (`Host.only_tab_window_move`).
+    pub const OnlyTabMove = struct {
+        rect: RECT,
+        dpi: u32,
+        /// The window's size once the move loop began moving it (its first
+        /// `WM_MOVING`): a snapped or maximized window takes back its normal
+        /// size there, which is not a resize at the end.
+        moving: ?tab_drag.Size = null,
+    };
+
+    /// A tab move asked of a window (`App.requestTabMove`): the tab by its
+    /// id in that window, and where it goes.
+    pub const TabMoveRequest = struct {
+        tab_id: u32,
+        dest: Dest,
+
+        pub const Dest = union(enum) {
+            /// A new window, where the tab was dropped, or (null) a cascade
+            /// step off this one (`move_tab_to_new_window`).
+            new_window: ?window_start.Drop,
+            /// Another window of this process, by id, at `index` in its strip.
+            window: tab_drag.Over,
+        };
+    };
+
+    /// The tab strip's band in screen coordinates: the client top, as tall
+    /// as the strip, as wide as tabs may go (the [+] and [v] cluster and the
+    /// caption buttons aside). Null with the strip hidden.
+    pub fn tabStripScreenRect(self: *Host) ?RECT {
+        if (!self.shouldShowTabBar()) return null;
+        const hwnd = self.hwnd orelse return null;
+        const height = self.tabBarHeight();
+        if (height <= 0) return null;
+        var client: RECT = undefined;
+        if (sys.GetClientRect(hwnd, &client) == 0) return null;
+        const width = @max(1, (client.right - client.left) - self.rightButtonsWidth() - self.captionButtonsWidth());
+        var origin: POINT = .{ .x = 0, .y = 0 };
+        if (sys.ClientToScreen(hwnd, &origin) == 0) return null;
+        return .{ .left = origin.x, .top = origin.y, .right = origin.x + width, .bottom = origin.y + height };
+    }
+
+    /// Where a tab dropped at screen `x` goes in this window's strip, from
+    /// the buttons on screen (`tab_drag.insertIndex`). A button scrolled out
+    /// of the strip keeps a stale rect, so only the shown ones count (the
+    /// 2026-09-19 entry in chrome-tabs-paint.md).
+    pub fn tabInsertIndexAtScreenX(self: *Host, x: i32) usize {
+        var scan: tab_drag.InsertScan = .{ .x = x, .tab_count = self.tabs.items.len };
+        for (self.tabs.items, 0..) |tab, i| {
+            if (!tab.button_placement.visible_known or !tab.button_placement.visible) continue;
+            const button = tab.button_hwnd orelse continue;
+            var rect: RECT = undefined;
+            if (sys.GetWindowRect(button, &rect) == 0) continue;
+            if (scan.add(.{ .index = i, .left = rect.left, .right = rect.right })) |index| return index;
+        }
+        return scan.end();
+    }
+
+    /// The bar that shows where a tab dragged from another window would go
+    /// in this strip: at the left edge of the tab now at `index`, or past the
+    /// last tab shown.
+    pub fn showTabInsertMarker(self: *Host, index: usize) void {
+        const hwnd = self.hwnd orelse return;
+        const placement = chrome_layout.tabButtonPlacement(self.tabBarHeight(), self.current_dpi, self.tabsFlushWithTop());
+        var x: ?i32 = null;
+        var last_right: ?i32 = null;
+        for (self.tabs.items, 0..) |tab, i| {
+            if (!tab.button_placement.visible_known or !tab.button_placement.visible or !tab.button_placement.rect_known) continue;
+            if (i >= index and x == null) x = tab.button_placement.rect.left;
+            last_right = tab.button_placement.rect.right;
+        }
+        const left = x orelse last_right orelse 0;
+        const width = @max(2, self.scaled(3));
+        const rect = childRect(@max(0, left - @divTrunc(width, 2)), placement.top, width, placement.height);
+        if (self.tab_insert_marker_hwnd == null) {
+            self.tab_insert_marker_hwnd = sys.CreateWindowExW(
+                0,
+                prompt_label_class,
+                std.unicode.utf8ToUtf16LeStringLiteral(""),
+                c.WS_CHILD | c.SS_OWNERDRAW,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                hwnd,
+                null,
+                self.app.hinstance,
+                null,
+            );
+            self.tab_insert_marker_placement = .{};
+            // Subclassed once, as it is made: a second subclass would save
+            // `tabInsertMarkerProc` as its own previous procedure, and every
+            // message would forward to itself until the stack ran out.
+            if (self.tab_insert_marker_hwnd) |made| {
+                setWindowData(made, self);
+                const previous = sys.SetWindowLongPtrW(made, c.GWLP_WNDPROC, @bitCast(@intFromPtr(&tabInsertMarkerProc)));
+                self.tab_insert_marker_prev_proc = if (previous == 0) null else @ptrFromInt(@as(usize, @bitCast(previous)));
+            }
+        }
+        const marker = self.tab_insert_marker_hwnd orelse return;
+        // Its UIA element may be made later than the bar (no COM yet, or a
+        // failed allocation): only the provider is tried again.
+        if (self.tab_insert_marker_uia_provider == null) {
+            self.tab_insert_marker_uia_provider = self.createChromeUiaProvider(marker, .{
+                .ctx = @ptrCast(self),
+                .role = .decorative,
+                .name = &tabInsertMarkerUiaName,
+            });
+        }
+        _ = applyChildRect(marker, &self.tab_insert_marker_placement, rect);
+        if (applyChildVisibility(marker, &self.tab_insert_marker_placement, true)) raiseChildToTop(hwnd, marker);
+        _ = sys.InvalidateRect(marker, null, 0);
+    }
+
+    fn tabInsertMarkerUiaName(_: *anyopaque, _: usize, _: []u8) []const u8 {
+        return "";
+    }
+
+    /// The insert bar answers UIA with its decorative element; the rest is
+    /// the STATIC's.
+    fn tabInsertMarkerProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+        thread_role.assertWindowProc();
+        const data: usize = @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWLP_USERDATA));
+        const host: ?*Host = if (data == 0) null else @ptrFromInt(data);
+        if (host) |v| {
+            if (msg == c.WM_GETOBJECT) if (v.tab_insert_marker_uia_provider) |provider| {
+                if (win32_uia.returnChromeControlProvider(hwnd, wParam, lParam, provider)) |lr| return lr;
+            };
+            if (v.tab_insert_marker_prev_proc) |previous| return sys.CallWindowProcW(previous, hwnd, msg, wParam, lParam);
+        }
+        return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    pub fn hideTabInsertMarker(self: *Host) void {
+        const marker = self.tab_insert_marker_hwnd orelse return;
+        _ = applyChildVisibility(marker, &self.tab_insert_marker_placement, false);
+    }
+
+    /// `WM_DRAWITEM` for the insert bar: the accent, which High Contrast
+    /// gives the system highlight.
+    pub fn drawTabInsertMarker(self: *Host, draw: *const DRAWITEMSTRUCT) bool {
+        const marker = self.tab_insert_marker_hwnd orelse return false;
+        if (draw.hwndItem != marker) return false;
+        gdi.fillSolidRect(draw.hDC, draw.rcItem, self.app.resolved_theme.accent);
+        return true;
+    }
+
+    /// Where a restored window of this one's kind puts its client area, from
+    /// its window rect's top-left, at `dpi`: the frame a
+    /// torn-off tab's window opens with, whatever state this one is in now.
+    /// The integrated caption and a 0 px caption row put the client area's
+    /// top at the window's top (`handleNcCalcSize` keeps only the stock
+    /// side frame); the stock caption keeps the whole stock frame.
+    pub fn restoredClientOffset(self: *const Host, hwnd: HWND, dpi: u32) POINT {
+        const keeps_frame = window_start.undecoratedKeepsFrame(self.app.os_build, self.quick_terminal);
+        const framed = self.top_level.decorations_visible or keeps_frame;
+        const ex_style: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWL_EXSTYLE))));
+        var rect: RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+        if (sys.AdjustWindowRectExForDpi(&rect, window_start.hostStyle(framed, false), 0, ex_style, dpi) == 0) {
+            // Not a (0,0) frame: this window's own, scaled to `dpi`, which is
+            // what the grab used before #703.
+            log.warn("tear-off frame at dpi={} not known err={}; this window's own frame, scaled", .{ dpi, std.os.windows.GetLastError() });
+            var window_rect: RECT = undefined;
+            var origin: POINT = .{ .x = 0, .y = 0 };
+            if (sys.GetWindowRect(hwnd, &window_rect) == 0 or sys.ClientToScreen(hwnd, &origin) == 0) return .{ .x = 0, .y = 0 };
+            const from = @max(self.current_dpi, 1);
+            return .{ .x = scaleByDpi(origin.x - window_rect.left, dpi, from), .y = scaleByDpi(origin.y - window_rect.top, dpi, from) };
+        }
+        const client_top = self.usingIntegratedTitlebar() or (keeps_frame and !self.top_level.decorations_visible);
+        return .{ .x = -rect.left, .y = if (client_top) 0 else -rect.top };
+    }
+
+    /// Where the window of a tab torn off at `screen` goes: the pointer, and
+    /// where it held the tab (`tab_drag_grab`) as an offset from the new
+    /// window's top-left (`tab_drag.grabOffset`), on the monitor under it.
+    pub fn tearOffDrop(self: *Host, screen: POINT, button: ?HWND) ?window_start.Drop {
+        if (self.hwnd == null) return null;
+        const monitor = sys.MonitorFromPoint(screen, c.MONITOR_DEFAULTTONEAREST) orelse return null;
+        var info: MONITORINFO = std.mem.zeroes(MONITORINFO);
+        info.cbSize = @sizeOf(MONITORINFO);
+        if (sys.GetMonitorInfoW(monitor, &info) == 0) return null;
+        var dpi_x: u32 = 0;
+        var dpi_y: u32 = 0;
+        // 0 (unknown) keeps the source's DPI.
+        if (sys.GetDpiForMonitor(monitor, 0, &dpi_x, &dpi_y) < 0) dpi_x = 0;
+        return self.tearOffDropOn(screen, button, info.rcWork, dpi_x);
+    }
+
+    /// `tearOffDrop` onto a monitor of work area `work` and DPI `dpi` (0:
+    /// this window's). The new window opens restored, whatever this one is
+    /// now (maximized, with its extra top margin and its tabs flush with the
+    /// top; fullscreen, with no caption), and at the DPI it is dropped at:
+    /// the pointer goes where that window's frame and tab row put the tab
+    /// (Greptile r4520680639), each taken at that DPI, since a frame does
+    /// not scale with it (a stock caption is 8,31 at 96 DPI and 13,58 at 192,
+    /// not 16,62; #703 M1). Only where the pointer held the tab scales. The
+    /// grab is in the destination's pixels (`grab_dpi`).
+    pub fn tearOffDropOn(self: *Host, screen: POINT, button: ?HWND, work: RECT, dpi: u32) ?window_start.Drop {
+        const hwnd = self.hwnd orelse return null;
+        const from = @max(self.current_dpi, 1);
+        const to = if (dpi == 0) from else dpi;
+        const frame = self.restoredClientOffset(hwnd, to);
+        // Only `.top` is read, which depends on the DPI alone (this window's
+        // tab-bar height, at its own DPI, sets only `.height`).
+        const placement = chrome_layout.tabButtonPlacement(self.tabBarHeight(), to, false);
+        var button_width: i32 = self.scaled(host_tab_max_button_width);
+        if (button) |held| {
+            var rect: RECT = undefined;
+            if (sys.GetClientRect(held, &rect) != 0) button_width = rect.right - rect.left;
+        }
+        const grab = tab_drag.grabOffset(
+            frame.x,
+            frame.y,
+            placement.top,
+            scaleByDpi(self.tab_drag_grab.x, to, from),
+            scaleByDpi(self.tab_drag_grab.y, to, from),
+            scaleByDpi(button_width, to, from),
+        );
+        return .{ .at = screen, .grab = .{ .x = grab.x, .y = grab.y }, .work = work, .dpi = dpi, .grab_dpi = to };
+    }
+
+    /// The pointer moved during a tab drag that passed its threshold: lays
+    /// out what a drop there would do (`tab_drag.decide`) and shows it.
+    /// `client` is `screen` in this window's client coordinates.
+    pub fn updateTabDragTarget(self: *Host, drag_index: usize, screen: POINT, client: POINT) void {
+        const hwnd = self.hwnd orelse return;
+        var client_rect: RECT = undefined;
+        const inside = sys.GetClientRect(hwnd, &client_rect) != 0 and
+            client.x >= client_rect.left and client.x < client_rect.right and
+            client.y >= client_rect.top and client.y < client_rect.bottom;
+        const band = @max(1, self.tabBarHeight());
+        const target = tab_drag.decide(.{
+            .tab_count = self.tabs.items.len,
+            .quick_terminal = self.quick_terminal,
+            .inside_source = inside,
+            .outside_strip = tab_drag.leavesStrip(client.y, 0, band, @max(self.scaled(16), @divTrunc(band, 2))),
+            .split_zone = self.tab_drop_operation != .none,
+            .over = self.app.tabStripTargetAt(screen, null, hwnd),
+        });
+        self.tab_drag_target = target;
+        // A tear-off or a move takes no split zone of this window.
+        if (target != .stay) self.hideTabDropPreview();
+        self.app.showTabDragFeedback(self, drag_index, target, screen);
+    }
+
+    /// Hides an open close prompt that counted this window's terminals
+    /// (`window`, `other_tabs`, `right_tabs`). The quit prompt counts every
+    /// window's, which a move leaves the same; `this_tab` is the tab's own,
+    /// which `cancelConfirmFromTab` handles.
+    fn cancelCountingClosePrompt(self: *Host) void {
+        const payload = self.confirm_payload orelse return;
+        const scope = payload.close_scope orelse return;
+        switch (scope) {
+            .window, .other_tabs, .right_tabs => self.hideOverlay(),
+            .this_tab, .app, .update => {},
+        }
+    }
+
+    /// A drag that ends because its tab left: nothing to put back.
+    pub fn endTabDrag(self: *Host) void {
+        self.tab_drag_index = null;
+        self.tab_drag_active = false;
+        self.tab_drag_origin_index = null;
+        self.tab_drag_target = .stay;
+        self.tab_drag_cancelled = false;
+        self.hideTabDropPreview();
+        self.app.endTabDragFeedback();
+        if (sys.GetCapture()) |captured| if (self.tabIndexForButton(captured) != null) {
+            _ = sys.ReleaseCapture();
+        };
+    }
+
+    /// Esc during a tab drag: the drag ends where it began, a reorder made
+    /// on the way taken back, and nothing is dropped.
+    pub fn cancelTabDrag(self: *Host) void {
+        self.tab_drag_index = null;
+        self.tab_drag_active = false;
+        self.tab_drag_origin_index = null;
+        self.tab_drag_target = .stay;
+        self.tab_drag_cancelled = true;
+        self.hideTabDropPreview();
+        self.app.endTabDragFeedback();
+        // Back before the tab it was before, whatever else changed meanwhile.
+        const at = self.findTabIndexById(self.tab_drag_tab_id) orelse return;
+        const before: usize = if (self.tab_drag_next_id) |next| before: {
+            const next_at = self.findTabIndexById(next) orelse return;
+            break :before if (next_at > at) next_at - 1 else next_at;
+        } else self.tabs.items.len - 1;
+        if (before != at) _ = self.swapTabs(at, before);
+    }
+
+    /// The drag of a window's only tab passed its threshold: the window moves
+    /// with it, as the system moves it by its caption (Windows Terminal's
+    /// behaviour), and where the move ends decides whether the tab joins
+    /// another window's strip (`App.finishOnlyTabWindowMove`). A fullscreen
+    /// window stays where it is.
+    ///
+    /// The button gives up the pointer here. When no move starts after all
+    /// (no window, fullscreen, no rect, the post failing), the release would
+    /// land on whatever is under the pointer, a terminal pane included,
+    /// with no press there: the pump swallows it (`App.takeHeldRelease`;
+    /// CodeRabbit r4528360855). Only while `button_down`, the left button
+    /// down in the mouse move that got here, so its release is still to
+    /// come; a release already made is never armed for.
+    pub fn beginOnlyTabWindowMove(self: *Host, screen: POINT, button_down: bool) void {
+        self.tab_drag_index = null;
+        self.tab_drag_active = false;
+        self.tab_drag_origin_index = null;
+        self.tab_drag_target = .stay;
+        _ = sys.ReleaseCapture();
+        if (!self.startOnlyTabWindowMove(screen) and button_down) self.app.held_release_pending = true;
+    }
+
+    /// The system move `beginOnlyTabWindowMove` asks for, posted; false when
+    /// none was.
+    fn startOnlyTabWindowMove(self: *Host, screen: POINT) bool {
+        const hwnd = self.hwnd orelse return false;
+        if (self.top_level.isFullscreen()) return false;
+        var rect: RECT = undefined;
+        if (sys.GetWindowRect(hwnd, &rect) == 0) return false;
+        self.only_tab_window_move = .{ .rect = rect, .dpi = sys.GetDpiForWindow(hwnd) };
+        const x: u32 = @as(u16, @bitCast(@as(i16, @truncate(screen.x))));
+        const y: u32 = @as(u16, @bitCast(@as(i16, @truncate(screen.y))));
+        const packed_point: LPARAM = @bitCast(@as(usize, (y << 16) | x));
+        // SC_MOVE with HTCAPTION in its low bits is the caption drag.
+        if (sys.PostMessageW(hwnd, c.WM_SYSCOMMAND, c.SC_MOVE | c.HTCAPTION, packed_point) == 0) {
+            self.only_tab_window_move = null;
+            return false;
+        }
+        return true;
+    }
+
+    /// Runs at the two points of handing a tab over where window code has
+    /// just run (the prompts it cancels), for the tests that make a window go
+    /// there (council round 8 M1).
+    pub var test_give_tab_step: ?*const fn (*Host, GiveTabStep) void = null;
+    pub const GiveTabStep = enum { after_source_prompts, after_target_prompts };
+
+    /// What handing tab `tab_id` over to the window `target_id` runs first,
+    /// all of it window code: the prompts it puts away, the rename it hides,
+    /// the drag it ends. Before the model's commit (`App.moveTabToWindow`),
+    /// so nothing between the commit and the transfer runs a window's code
+    /// (council round 8 M1); each window is found again by id before it is
+    /// read, since what ran can close one, and the caller finds them and the
+    /// tab again after it.
+    pub fn prepareGiveTab(source: *Host, tab_id: u32, target_id: u32) void {
+        const app = source.app;
+        const source_id = source.id;
+        // A prompt one of its terminals raised stays with this window and
+        // would answer a terminal that has left it.
+        if (source.findTabIndexById(tab_id)) |at| source.cancelConfirmFromTab(&source.tabs.items[at]);
+        // A prompt to close this window, or its other or right tabs, counted
+        // terminals the tab takes away; one in the window it joins counted
+        // none of its own, so its Close would end them unwarned. Both go,
+        // and the next close asks with the windows as they are.
+        if (app.registry.findHostById(source_id)) |host| {
+            host.cancelCountingClosePrompt();
+            if (builtin.is_test) {
+                if (test_give_tab_step) |hook| hook(host, .after_source_prompts);
+            }
+        }
+        if (app.registry.findHostById(target_id)) |host| host.cancelCountingClosePrompt();
+        if (builtin.is_test) {
+            if (app.registry.findHostById(source_id)) |host| if (test_give_tab_step) |hook| hook(host, .after_target_prompts);
+        }
+        const self = app.registry.findHostById(source_id) orelse return;
+        const first = self.findTabIndexById(tab_id) orelse return;
+        // So would a rename of the tab in front, or of its terminal, which
+        // `submitOverlay` applies to the front tab as it is at Enter.
+        if (first == self.active_tab and (self.overlay_mode == .tab_title or self.overlay_mode == .surface_title)) self.hideOverlay();
+        const host = app.registry.findHostById(source_id) orelse return;
+        host.setHoveredButton(null);
+        // The dragged tab leaving (a key binding moved it mid-drag) ends the
+        // drag, as a pane's teardown does (`windowDestroyed`).
+        // So does a drag Esc ended whose release has not come yet. The
+        // button is still down: its release is swallowed, in this window and
+        // wherever it lands (`App.takeHeldRelease`).
+        if ((host.tab_drag_index != null or host.tab_drag_cancelled) and tab_id == host.tab_drag_tab_id) {
+            host.endTabDrag();
+            host.tab_drag_cancelled = true;
+            app.held_release_pending = true;
+        }
+        // A split divider of the tab mid-drag (automation moved it): the
+        // drag ends as Esc ends it, its ratio back, so the tab leaves with
+        // the split it had, and the button stays this window's until its
+        // release, no drag left for a tab it no longer has (council round
+        // 11 L2). Last: its layout is window code too.
+        if (host.pane_divider_drag) |drag| if (drag.tab_id == tab_id) host.cancelPaneDividerDrag();
+    }
+
+    /// Takes the tab at `index` out of this window and puts it at `insert`
+    /// in `target` with its panes, which keep running: the transfer alone,
+    /// once the model has the move (`App.moveTabToWindow`) and what it runs
+    /// first has run (`prepareGiveTab`). It runs no code of a window that
+    /// can close a tab or a window: list moves, the panes hidden and given
+    /// their new parent (`SetParent`), and the old button destroyed, whose
+    /// messages reach only noctty's own pane, button and host procedures.
+    /// The panes are hidden while they change windows, so no two OpenGL
+    /// children overlap in either (the 2026-04-14 entries in tabs-panes.md),
+    /// and nothing pumps messages between the tab leaving one list and
+    /// joining the other (the 2026-11-01 NOTIFY-MODULE entry in
+    /// app-lifecycle.md). `target` has room for the tab. Returns the tab's
+    /// index there.
+    pub fn giveTab(self: *Host, index: usize, target: *Host, insert: usize) usize {
+        const previous_tab_id = if (self.active_tab < self.tabs.items.len) self.tabs.items[self.active_tab].id else null;
+        var tab = self.tabs.orderedRemove(index);
+        self.destroyTabButton(&tab);
+        tab.button_placement = .{};
+        tab.button_label_cache_valid = false;
+        self.active_tab = activeTabAfterRemoval(self.active_tab, index, self.tabs.items.len);
+        var hide_it = tab.tree.iterator();
+        while (hide_it.next()) |entry| {
+            entry.view.host_active = false;
+            entry.view.setVisible(false);
+            _ = entry.view.hideSearchBarControls();
+        }
+        var move_it = tab.tree.iterator();
+        while (move_it.next()) |entry| reparentSurface(entry.view, target);
+        // Tab ids are a window's own.
+        tab.id = target.nextTabId();
+        const at = @min(insert, target.tabs.items.len);
+        target.tabs.insertAssumeCapacity(at, tab);
+        if (target.tabs.items.len == 1) target.active_tab = 0 else if (at <= target.active_tab) target.active_tab += 1;
+        self.notifyActiveTabUiaSelectionChanged(previous_tab_id);
+        self.notifyTabListUiaChanged();
+        return at;
+    }
+
+    /// `surface`'s pane and the controls it keeps in its window (the
+    /// scrollbar and the docked search bar) become `target`'s children. A
+    /// pane keeps its HWND, and with it its OpenGL context and pixel format
+    /// or its Direct3D 11 swap chain and composition target, which belong to
+    /// the pane's own window, not to the top-level one.
+    fn reparentSurface(surface: *Surface, target: *Host) void {
+        surface.host = target;
+        surface.host_id = target.id;
+        const parent = target.hwnd orelse return;
+        const pane = surface.hwnd orelse return;
+        _ = sys.SetParent(pane, parent);
+        // At the bottom, where a new tab's pane is made, so chrome the target
+        // raised over its panes stays over this one (the 2026-10-15 entry in
+        // chrome-tabs-paint.md).
+        _ = sys.SetWindowPos(pane, HWND_BOTTOM, 0, 0, 0, 0, c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE);
+        // The cached rects and visibility were the old window's.
+        surface.placement = .{};
+        const controls = [_]struct { hwnd: ?HWND, placement: *ChildPlacement }{
+            .{ .hwnd = surface.scrollbar_hwnd, .placement = &surface.scrollbar_placement },
+            .{ .hwnd = surface.search_bar_bg_hwnd, .placement = &surface.search_bar_bg_placement },
+            .{ .hwnd = surface.search_bar_edit_hwnd, .placement = &surface.search_bar_edit_placement },
+            .{ .hwnd = surface.search_bar_prev_hwnd, .placement = &surface.search_bar_prev_placement },
+            .{ .hwnd = surface.search_bar_next_hwnd, .placement = &surface.search_bar_next_placement },
+            .{ .hwnd = surface.search_bar_regex_hwnd, .placement = &surface.search_bar_regex_placement },
+            .{ .hwnd = surface.search_bar_case_hwnd, .placement = &surface.search_bar_case_placement },
+            .{ .hwnd = surface.search_bar_word_hwnd, .placement = &surface.search_bar_word_placement },
+            .{ .hwnd = surface.search_bar_close_hwnd, .placement = &surface.search_bar_close_placement },
+            .{ .hwnd = surface.search_bar_results_hwnd, .placement = &surface.search_bar_results_placement },
+        };
+        for (controls) |control| {
+            const child = control.hwnd orelse continue;
+            _ = sys.SetParent(child, parent);
+            control.placement.* = .{};
+            // A window whose background alone is translucent makes the
+            // controls that paint themselves solid as they arrive; an opaque
+            // one gives back what a translucent source layered.
+            window_state.childReparented(target, child);
+        }
+        // The search edit and its six buttons find their pane through the
+        // Host in their window data (`searchEditProc`, `hostButtonProc`,
+        // `Host.searchControlSurface`); the pane, its quick-select overlay,
+        // the scrollbar, the search frame and the results chip name the
+        // Surface itself, which moves with them. Left naming the window the
+        // tab left, search stopped in the new one, and once an only tab's
+        // merge freed that window, they read freed memory.
+        const host_named = [_]?HWND{
+            surface.search_bar_edit_hwnd,
+            surface.search_bar_prev_hwnd,
+            surface.search_bar_next_hwnd,
+            surface.search_bar_regex_hwnd,
+            surface.search_bar_case_hwnd,
+            surface.search_bar_word_hwnd,
+            surface.search_bar_close_hwnd,
+        };
+        for (host_named) |control| if (control) |child| setWindowData(child, target);
+        if (surface.scrollbar_hwnd) |bar| stackChildAbove(bar, pane);
+        // The pseudo console's window, which a console program parents its
+        // dialogs to, is owned by the window it opened in (`consoleOwner`).
+        if (surface.core_initialized and surface.console_window_attached) surface.core_surface.ptyOwnerCallback(parent);
+        // The old window's font goes with it.
+        if (surface.search_bar_edit_hwnd != null) surface.applySearchBarFont(target.chrome_font);
+    }
+
     pub fn commitTabDropSplit(self: *Host, source_index: usize) bool {
         const direction: SplitTreeSurface.Split.Direction = switch (self.tab_drop_operation) {
             .split_left => .left,
@@ -3607,7 +4476,7 @@ pub const Host = struct {
         const prior_target_tree = self.tabs.items[self.active_tab].tree;
         const prior_target_focus = self.tabs.items[self.active_tab].focused;
         self.tabs.items[self.active_tab].tree = next_tree;
-        self.tabs.items[self.active_tab].focused = @enumFromInt(target_node_count + source_focus.idx());
+        self.tabs.items[self.active_tab].focused = @fromBackingInt(@intCast(target_node_count + source_focus.idx()));
         var removed = self.tabs.orderedRemove(source_index);
         self.destroyTabButton(&removed);
         removed.button_placement = .{};
@@ -3931,7 +4800,7 @@ pub const Host = struct {
         try std.testing.expectEqual(@as(usize, 0), host.active_tab);
 
         // Backward with Shift held.
-        var held = [_]u8{0} ** 256;
+        var held = @as([256]u8, @splat(0));
         held[c.VK_SHIFT] = 0x80;
         keyboard.set(&held);
         _ = sys.SetFocus(stops[0]);
@@ -3941,13 +4810,14 @@ pub const Host = struct {
             try std.testing.expectEqual(@as(LRESULT, 0), sys.SendMessageW(from, c.WM_KEYDOWN, c.VK_TAB, 0));
             try std.testing.expectEqual(@as(?HWND, stops[(count - i - 1) % count]), sys.GetFocus());
         }
-        keyboard.set(&([_]u8{0} ** 256));
+        keyboard.set(&(@as([256]u8, @splat(0))));
 
         // Enter is a keyboard activation, not a synthetic mouse press.
         const Clicks = struct {
             threadlocal var click_count: usize = 0;
             threadlocal var previous: WNDPROC = undefined;
             fn proc(h: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRESULT {
+                thread_role.assertWindowProc();
                 if (msg == c.WM_COMMAND) {
                     click_count += 1;
                     return 0;
@@ -4251,6 +5121,161 @@ pub const Host = struct {
         try runOnPrivateDesktop(shownTabResizeTestBody);
     }
 
+    test "a divider drag step makes one synchronous paint request across all the panes it moves" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(dividerStepPaintCountTestBody);
+    }
+
+    fn dividerStepPaintCountTestBody() !void {
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var host: Host = undefined;
+        var surface_a: Surface = undefined;
+        var surface_b: Surface = undefined;
+        var surface_c: Surface = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .hosts = &.{.{ .storage = &host, .register = true }},
+            .surfaces = &.{
+                .{ .storage = &surface_a, .host = &host, .register = true, .window_visible = false },
+                .{ .storage = &surface_b, .host = &host, .register = true, .window_visible = false },
+                .{ .storage = &surface_c, .host = &host, .register = true, .window_visible = false },
+            },
+            .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+        });
+        defer session.deinit();
+        const window = try BannerTestWindow.init(&host);
+        defer window.deinit(&host);
+        _ = sys.ShowWindow(window.parent, c.SW_SHOWNOACTIVATE);
+        defer if (host.cached_window_title) |value| std.testing.allocator.free(value);
+        host.surfaces_visible = true;
+        try startTestPane(&surface_a, &host, window.parent);
+        defer stopTestPane(&surface_a);
+        try startTestPane(&surface_b, &host, window.parent);
+        defer stopTestPane(&surface_b);
+        try startTestPane(&surface_c, &host, window.parent);
+        defer stopTestPane(&surface_c);
+
+        // [A | (B / C)]: the root's divider moves all three panes.
+        const tab = &host.tabs.items[0];
+        var b_tree = try SplitTreeSurface.init(std.testing.allocator, &surface_b);
+        defer b_tree.deinit();
+        const with_b = try tab.tree.split(std.testing.allocator, .root, .right, 0.5, &b_tree);
+        tab.tree.deinit();
+        tab.tree = with_b;
+        var c_tree = try SplitTreeSurface.init(std.testing.allocator, &surface_c);
+        defer c_tree.deinit();
+        const with_c = try tab.tree.split(std.testing.allocator, tab.findHandle(&surface_b).?, .down, 0.5, &c_tree);
+        tab.tree.deinit();
+        tab.tree = with_c;
+        tab.focused = tab.findHandle(&surface_a).?;
+        // The stand-ins have no renderer: the dim the layout gives each pane
+        // is the one already "sent", so nothing goes to a renderer thread.
+        const high_contrast = isHighContrastActive();
+        surface_a.split_dimmed_sent = win32_chrome_state.splitDimmed(3, true, high_contrast);
+        surface_b.split_dimmed_sent = win32_chrome_state.splitDimmed(3, false, high_contrast);
+        surface_c.split_dimmed_sent = win32_chrome_state.splitDimmed(3, false, high_contrast);
+        try host.layout();
+        try std.testing.expect(surface_a.window_visible and surface_b.window_visible and surface_c.window_visible);
+
+        // The stand-ins are STATIC windows: their WM_SIZE goes to the pane's
+        // `windowSizeChanged` here, as the terminal window's own procedure
+        // sends it.
+        SizeChangeForwarder.install(0, surface_a.hwnd.?, &surface_a);
+        SizeChangeForwarder.install(1, surface_b.hwnd.?, &surface_b);
+        SizeChangeForwarder.install(2, surface_c.hwnd.?, &surface_c);
+        defer SizeChangeForwarder.uninstall();
+        // Settle mode is on, as right after an earlier drag ended: on its own
+        // it makes every resized pane paint at once on its WM_SIZE.
+        host.startResizeSettleRepaints();
+        defer host.killResizeSettleTimer();
+        try std.testing.expect(surface_presentation.resizeSettleActive(&host, sys.GetTickCount64()));
+
+        const content = host.paneDividerContent() orelse return error.TestNoContent;
+        const press = try paneDividerPositionForTest(&host, content);
+        try std.testing.expect(host.beginPaneDividerDrag(content, .{ .x = press, .y = content.top + 10 }, 1000));
+        surface_presentation.test_sync_paint_requests = 0;
+        SizeChangeForwarder.sizes = 0;
+        // One step of the drag: the layout moves A, B and C. Their WM_SIZE
+        // paints and the layout's own repaint of every visible pane all
+        // count; one of them may paint at once, the others queue.
+        host.dragPaneDivider(content, .{ .x = press - 60, .y = content.top + 10 });
+        try std.testing.expect(tab.tree.nodes[0].split.ratio < 0.5);
+        try std.testing.expect(SizeChangeForwarder.sizes >= 3);
+        try std.testing.expectEqual(@as(usize, 1), surface_presentation.test_sync_paint_requests);
+        host.finishPaneDividerDrag(content);
+
+        // A step of the inner divider moves B and C and leaves A alone. A
+        // holds a repaint an earlier frame resize deferred and never
+        // flushed: the step's layout flushes it with the rest, within the
+        // same one synchronous paint, not as one more.
+        surface_a.paint_pending = false;
+        surface_a.live_resize_repaint_deferred = true;
+        const inner = tab.tree.nodes[0].split.right;
+        const line = try paneDividerPositionAt(&host, content, inner);
+        const x = content.right - 40;
+        try std.testing.expect(host.beginPaneDividerDrag(content, .{ .x = x, .y = line }, 9000));
+        try std.testing.expectEqual(inner, host.pane_divider_drag.?.handle);
+        surface_presentation.test_sync_paint_requests = 0;
+        host.dragPaneDivider(content, .{ .x = x, .y = line - 30 });
+        try std.testing.expect(!surface_a.live_resize_repaint_deferred);
+        try std.testing.expectEqual(@as(usize, 1), surface_presentation.test_sync_paint_requests);
+        host.finishPaneDividerDrag(content);
+    }
+
+    fn paneDividerPositionAt(host: *Host, content: RECT, handle: SplitTreeSurface.Node.Handle) !i32 {
+        const tab = host.activeTab() orelse return error.TestNoTab;
+        var spatial = try tab.tree.spatial(std.testing.allocator);
+        defer spatial.deinit(std.testing.allocator);
+        return (PaneDividers.divider(&tab.tree, spatial, paneDividerArea(content), handle, 0) orelse return error.TestNoDivider).position;
+    }
+
+    /// Sends a stand-in pane's WM_SIZE to its Surface's `windowSizeChanged`.
+    const SizeChangeForwarder = struct {
+        var panes: [3]?HWND = .{ null, null, null };
+        var surfaces: [3]?*Surface = .{ null, null, null };
+        var previous: [3]?*const anyopaque = .{ null, null, null };
+        var sizes: usize = 0;
+
+        fn install(index: usize, pane: HWND, surface: *Surface) void {
+            panes[index] = pane;
+            surfaces[index] = surface;
+            const old = sys.SetWindowLongPtrW(pane, c.GWLP_WNDPROC, @as(LONG_PTR, @intCast(@intFromPtr(&proc))));
+            previous[index] = if (old == 0) null else @ptrFromInt(@as(usize, @intCast(old)));
+        }
+
+        fn uninstall() void {
+            for (panes, previous) |pane, old| {
+                const window = pane orelse continue;
+                _ = sys.SetWindowLongPtrW(window, c.GWLP_WNDPROC, @as(LONG_PTR, @intCast(@intFromPtr(old))));
+            }
+            panes = .{ null, null, null };
+            surfaces = .{ null, null, null };
+        }
+
+        fn proc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+            thread_role.assertWindowProc();
+            for (panes, 0..) |pane, i| {
+                if (pane != hwnd) continue;
+                if (msg == c.WM_SIZE) {
+                    sizes += 1;
+                    surfaces[i].?.windowSizeChanged();
+                }
+                return sys.CallWindowProcW(previous[i], hwnd, msg, wParam, lParam);
+            }
+            return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    };
+
+    fn paneDividerPositionForTest(host: *Host, content: RECT) !i32 {
+        const tab = host.activeTab() orelse return error.TestNoTab;
+        var spatial = try tab.tree.spatial(std.testing.allocator);
+        defer spatial.deinit(std.testing.allocator);
+        return (PaneDividers.divider(&tab.tree, spatial, paneDividerArea(content), .root, 0) orelse return error.TestNoDivider).position;
+    }
+
     test "showing a zoomed tab keeps its other panes hidden until a layout places them" {
         if (builtin.os.tag != .windows) return error.SkipZigTest;
         try runOnPrivateDesktop(shownZoomedTabTestBody);
@@ -4280,7 +5305,7 @@ pub const Host = struct {
 
         fn take() usize {
             var count: usize = 0;
-            while (watched.?.core_surface.io.mailbox.spsc.queue.pop()) |message| {
+            while (watched.?.core_surface.io.mailbox.spsc.queue.pop(std.testing.io)) |message| {
                 message.deinit();
                 count += 1;
             }
@@ -4288,6 +5313,7 @@ pub const Host = struct {
         }
 
         fn proc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+            thread_role.assertWindowProc();
             if (msg == c.WM_SHOWWINDOW and wParam != 0) {
                 shows += 1;
                 at_show += take();
@@ -4330,10 +5356,10 @@ pub const Host = struct {
         var client: RECT = undefined;
         _ = sys.GetClientRect(surface.hwnd.?, &client);
         const queue = surface.core_surface.io.mailbox.spsc.queue;
-        const resize = (queue.pop() orelse return error.TestExpectedResize).resize;
+        const resize = (queue.pop(std.testing.io) orelse return error.TestExpectedResize).resize;
         try std.testing.expectEqual(@as(u32, @intCast(client.right)), resize.screen.width);
         try std.testing.expectEqual(@as(u32, @intCast(client.bottom)), resize.screen.height);
-        try std.testing.expect(queue.pop() == null);
+        try std.testing.expect(queue.pop(std.testing.io) == null);
         try std.testing.expectEqual(@as(u8, 0), surface.core_surface.resize_batch.depth);
     }
 
@@ -4472,7 +5498,7 @@ pub const Host = struct {
         try std.testing.expectEqual(@as(usize, 0), PaneQueueRecorder.shows);
         try std.testing.expect(!surface_b.window_visible);
         try std.testing.expect(sys.IsWindowVisible(surface_b.hwnd.?) == 0);
-        try std.testing.expect(surface_b.core_surface.io.mailbox.spsc.queue.pop() == null);
+        try std.testing.expect(surface_b.core_surface.io.mailbox.spsc.queue.pop(std.testing.io) == null);
         try std.testing.expectEqual(@as(u8, 0), surface_b.core_surface.resize_batch.depth);
         try expectOneLaidOutResize(&surface_a);
     }
@@ -4500,6 +5526,7 @@ pub const Host = struct {
         }
 
         fn proc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+            thread_role.assertWindowProc();
             if (msg == c.WM_SHOWWINDOW and wParam != 0) {
                 var mine: RECT = undefined;
                 _ = sys.GetWindowRect(hwnd, &mine);
@@ -4596,8 +5623,16 @@ pub const Host = struct {
     /// Recompute what tab `index` shows for its programs' status (OSC 7501)
     /// and repaint it when that changed. Assistive technology hears when
     /// what `ItemStatus` says changes other than by progress: a new state,
-    /// a new request or result, or another record taking the lead.
+    /// a new request or result, or another record taking the lead. Then the
+    /// taskbar button follows.
     pub fn refreshTabStatus(self: *Host, index: usize) void {
+        self.recomputeTabStatus(index);
+        self.syncTaskbarAttention();
+    }
+
+    /// `refreshTabStatus` without the taskbar sync, which looks at every pane
+    /// of the window: for a caller that recomputes many tabs and syncs once.
+    fn recomputeTabStatus(self: *Host, index: usize) void {
         if (index >= self.tabs.items.len) return;
         const tab = &self.tabs.items[index];
         const previous = tab.status_indicator;
@@ -4630,8 +5665,95 @@ pub const Host = struct {
         }
     }
 
+    /// What the programs in every tab and pane of this window ask of the
+    /// taskbar button (see `win32_program_status.TaskbarAttention`).
+    pub fn taskbarAttention(self: *const Host) win32_program_status.TaskbarAttention {
+        var attention: win32_program_status.TaskbarAttention = .none;
+        for (self.tabs.items) |*tab| {
+            var it = tab.tree.iterator();
+            while (it.next()) |entry| {
+                const next = entry.view.taskbarAttention();
+                if (@backingInt(next) > @backingInt(attention)) attention = next;
+            }
+        }
+        return attention;
+    }
+
+    /// What the button should show for this window now: the active pane's
+    /// own report with the window's attention put over it
+    /// (`win32_program_status.windowTaskbarReport`).
+    pub fn taskbarReportNow(self: *const Host) ?win32_program_status.TaskbarReport {
+        const active = if (self.activeSurface()) |surface| surface.effectiveTaskbarProgress() else null;
+        return win32_program_status.windowTaskbarReport(active, self.taskbarAttention());
+    }
+
+    /// Update the taskbar button when what it should show is not what it
+    /// last showed. Runs wherever tab status is recomputed and wherever a
+    /// tab leaves or joins the strip, so a background tab's news, its
+    /// acknowledgement and its closing reach the button immediately. Only
+    /// a failed delivery needs a timer, which bypasses this equality check.
+    /// The whole report is compared, not the attention alone: a pane's
+    /// config can make its own value eligible while the attention stays.
+    /// A window that is not shown is left to the sync that follows its show
+    /// (`App.syncTaskbarProgressForHost` does nothing for it).
+    pub fn syncTaskbarAttention(self: *Host) void {
+        if (std.meta.eql(self.taskbarReportNow(), self.taskbar_report)) return;
+        self.app.syncTaskbarProgressForHost(self.id);
+    }
+
+    /// A pre-hide message can arrive after re-show. GetMessageTime refers
+    /// to the last dequeued message, and two shows can share a tick. Accept
+    /// visible announcements and replay even an apparently successful clear.
+    pub fn taskbarButtonCreated(self: *Host) void {
+        const hwnd = self.hwnd orelse return;
+        if (sys.IsWindowVisible(hwnd) == 0) return;
+        self.app.taskbarButtonReady(self);
+    }
+
+    pub fn taskbarButtonLost(self: *Host) void {
+        if (self.taskbar_button_ready and self.taskbar_button_shows) self.taskbar_replay_clear = true;
+        self.taskbar_button_ready = false;
+        self.stopTaskbarRetry();
+    }
+
+    pub fn stopTaskbarRetry(self: *Host) void {
+        if (self.taskbar_retry_at != null) {
+            if (self.hwnd) |hwnd| _ = sys.KillTimer(hwnd, c.TASKBAR_RETRY_TIMER_ID);
+            self.taskbar_retry_at = null;
+        }
+        self.taskbar_retry_count = 0;
+        self.taskbar_reconnect = false;
+    }
+
+    pub fn scheduleTaskbarRetry(self: *Host, reconnect: bool) void {
+        const hwnd = self.hwnd orelse return;
+        const delays = [_]UINT{ 100, 500, 2000 };
+        if (!self.taskbar_button_ready or self.taskbar_retry_at != null or
+            self.taskbar_retry_count >= delays.len) return;
+        if (self.taskbar_retry_count == 0) self.taskbar_reconnect = reconnect;
+        const delay = delays[self.taskbar_retry_count];
+        self.taskbar_retry_count += 1;
+        if (sys.SetTimer(hwnd, c.TASKBAR_RETRY_TIMER_ID, delay, null) == 0) {
+            log.warn("taskbar retry timer failed err={d}", .{sys.GetLastError()});
+            return;
+        }
+        self.taskbar_retry_at = sys.GetTickCount64() + delay;
+    }
+
+    /// KillTimer leaves queued messages behind. A tick from a previous
+    /// delivery must not consume a newer deadline or restart a stopped retry.
+    pub fn taskbarRetryTick(self: *Host) void {
+        const at = self.taskbar_retry_at orelse return;
+        if (sys.GetTickCount64() < at) return;
+        if (self.hwnd) |hwnd| _ = sys.KillTimer(hwnd, c.TASKBAR_RETRY_TIMER_ID);
+        self.taskbar_retry_at = null;
+        if (self.taskbar_button_ready) self.app.syncTaskbarProgressForHost(self.id);
+    }
+
     fn refreshAllTabStatus(self: *Host) void {
-        for (0..self.tabs.items.len) |index| self.refreshTabStatus(index);
+        for (0..self.tabs.items.len) |index| self.recomputeTabStatus(index);
+        // One window-wide sync for the batch, not one per tab.
+        self.syncTaskbarAttention();
     }
 
     /// A tab joined or left the strip. Neither needs to change a selection (a
@@ -4641,6 +5763,9 @@ pub const Host = struct {
     /// children of the Selection container, so the host's root is told its
     /// children changed.
     pub fn notifyTabListUiaChanged(self: *Host) void {
+        // The tab that left or joined may have been what colored the
+        // taskbar button.
+        self.syncTaskbarAttention();
         for (self.tabs.items) |tab| {
             if (tab.uia_provider) |provider| provider.syncCloseChild();
         }
@@ -5300,7 +6425,14 @@ pub const Host = struct {
     pub fn showAfterToggle(self: *Host) !void {
         if (!self.hidden_by_toggle) return;
         self.hidden_by_toggle = false;
+        // An empty window waiting for its undo history to go
+        // (`destroy_after_structural_dispose`) stays hidden.
+        if (self.destroy_after_structural_dispose and self.tabs.items.len == 0) return;
         self.setVisible(true);
+        // Changes while it was hidden were not sent to its button
+        // (`syncTaskbarAttention`), and `toggle_visibility` activates the
+        // pane of one window only.
+        self.app.syncTaskbarProgressForHost(self.id);
         try self.layout();
     }
 
@@ -5391,6 +6523,7 @@ pub const Host = struct {
     }
 
     pub fn setBanner(self: *Host, kind: HostBannerKind, text: ?[]const u8) !void {
+        const band_height = self.overlayBandHeight();
         var next_text = text;
         var next_kind: HostBannerKind = if (text == null) .none else kind;
         if (text == null) {
@@ -5421,24 +6554,28 @@ pub const Host = struct {
 
         self.banner_kind = next_kind;
         try appendOwnedString(self.app.core_app.alloc, &self.banner_text, next_text);
-        // This announces the banner itself, below.
-        self.banner_announce_pending = false;
-        // A new message gets a full countdown of its own, from its first
-        // paint (`bannerPainted`).
-        self.banner_painted = false;
-        self.stopBannerExpiry();
-        self.placeBanner(true);
-        if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
+        self.finishBannerChange();
         // While an overlay is open, banner text is rendered inside the
         // overlay feedback lane rather than the ordinary host banner lane.
         if (self.overlay_mode != .none) self.invalidateOverlayText();
+        // A command palette without its hint line has that lane only while
+        // a message is up, so the message coming or going moves the results
+        // list and the terminal by one row. Not while the overlay is still
+        // opening: `showOverlay` clears a message before it shows its query
+        // field, and lays the window out itself once it has.
+        if (self.overlay_edit_placement.visible) self.overlayBandChanged(band_height);
         // A confirm prompt's feedback lane is an owner-drawn child rather
         // than chrome paint, so invalidating the paint text is not enough
         // to put a banner raised mid-prompt on screen. Push it into the
         // control now instead of waiting for whatever runs `refreshChrome`
         // next, and announce it there: the host banner's own provider is
-        // on an HWND that stays hidden for the whole overlay.
-        if (self.overlay_mode == .confirm) {
+        // on an HWND that stays hidden for the whole overlay. A prompt that
+        // keeps its body (a program's, or a user's paste) shows no message
+        // in its line (`overlayBannerText`): one raised or cleared behind
+        // it changes nothing there, so there is nothing to push or
+        // announce, and a raised one is kept for the banner. On any other
+        // prompt this call has already cleared the kept flag.
+        if (self.overlay_mode == .confirm and !self.confirmKeepsBody()) {
             _ = chromeSyncOrLog("confirm body banner sync failed", self.syncOverlayHint());
             if (self.confirmBodyTextPlaced()) {
                 if (self.overlay_body_uia_provider) |provider| provider.raiseLiveRegionChanged();
@@ -5446,9 +6583,50 @@ pub const Host = struct {
         }
     }
 
+    /// Closing a prompt clears its message, revealing a covered config
+    /// warning. Opening the next prompt clears that warning too. A kept
+    /// message survives both clears. Commit their combined effect without
+    /// allocating the intermediate text or rewriting the staged hint.
+    pub fn commitConfirmBanners(self: *Host) void {
+        if (self.banner_kept_from_prompt) return;
+        if (self.banner_text == null and self.config_problems_text == null) return;
+        const alloc = self.app.core_app.alloc;
+        if (self.config_problems_text) |value| alloc.free(value);
+        self.config_problems_text = null;
+        if (self.banner_text) |value| alloc.free(value);
+        self.banner_text = null;
+        self.banner_kind = .none;
+        self.finishBannerChange();
+    }
+
+    // The same HWND can go from Cancel to Install while a press or an
+    // asynchronous UIA invocation is outstanding. Neither transfers.
+    fn invalidateBannerPress(self: *Host) void {
+        self.banner_revision +%= 1;
+        if (self.bannerButtonOf(sys.GetCapture()) != null) _ = sys.ReleaseCapture();
+    }
+
+    fn finishBannerChange(self: *Host) void {
+        self.invalidateBannerPress();
+        self.banner_announce_pending = false;
+        // A message raised behind a prompt that keeps its body (a program's,
+        // or a user's paste) is not shown there (`overlay_view.confirmBody`):
+        // it is kept, and announced at its first paint instead of now.
+        self.banner_kept_from_prompt = self.banner_text != null and self.confirmKeepsBody();
+        // A new message gets a full countdown of its own, from its first
+        // paint (`bannerPainted`).
+        self.banner_painted = false;
+        self.stopBannerExpiry();
+        self.placeBanner(true);
+        if (!self.banner_kept_from_prompt) {
+            if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
+        }
+    }
+
     /// The app's update notice appeared, changed or went away. `announce`
     /// is true on one host only, so a reader hears a new notice once.
     pub fn updateNoticeChanged(self: *Host, announce: bool) void {
+        if (self.banner_text == null) self.invalidateBannerPress();
         // A message set with `setBanner` takes the banner's place, and stays
         // what the banner says and announces. A notice that an overlay keeps
         // off screen is announced when it comes on (`syncBannerChild`).
@@ -5602,7 +6780,7 @@ pub const Host = struct {
         host.active_tab = 0;
         try host.refreshModeIndicatorAt(1600);
         try std.testing.expectEqualStrings("COPY MODE", bannerUiaName(@ptrCast(&host), 0, &name));
-        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", false);
+        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", .open_release, "https://example.invalid/latest");
         defer {
             app.update_notice.?.deinit(std.testing.allocator);
             app.update_notice = null;
@@ -5614,6 +6792,28 @@ pub const Host = struct {
         try std.testing.expectEqual(.update, host.bannerActions());
         try std.testing.expect(!host.banner_announce_pending);
         try std.testing.expect(bannerTestVisible(banner));
+    }
+
+    /// The message an open overlay's line shows: one raised while it is
+    /// open, never one kept from a prompt that keeps its body
+    /// (`banner_kept_from_prompt`), which waits for the banner, whatever
+    /// overlay opens next, a user's own prompt included. Such a prompt (a
+    /// program's, or a user's paste) shows none: its body stays its own
+    /// (`overlay_view.confirmBody`), and nothing colours it.
+    pub fn overlayBannerText(self: *const Host) ?[:0]const u8 {
+        if (self.banner_kept_from_prompt or self.confirmKeepsBody()) return null;
+        return self.banner_text;
+    }
+
+    /// Takes down the message an overlay's line showed, as the overlay
+    /// tidies up: as it opens or closes, at a palette keystroke
+    /// (`syncCommandPaletteBanner`), after a rename or jump is submitted
+    /// (`submitOverlay`). A kept message (`banner_kept_from_prompt`) was in
+    /// no overlay's line, so it stays for the banner. A new message, the
+    /// user's Dismiss and any other `setBanner` still end it.
+    pub fn clearOverlayBanner(self: *Host) !void {
+        if (self.banner_kept_from_prompt) return;
+        try self.setBanner(.none, null);
     }
 
     /// Whether the banner child belongs on screen: message, mode or update
@@ -5628,7 +6828,11 @@ pub const Host = struct {
     fn bannerActions(self: *const Host) chrome_layout.BannerActions {
         if (self.banner_text == null) {
             if (self.mode_indicator_text != null) return .mode;
-            if (self.app.update_notice) |notice| return if (notice.staged) .update_staged else .update;
+            if (self.app.update_notice) |notice| return switch (notice.action) {
+                .install => .update_staged,
+                .cancelling => .update_cancelling,
+                else => .update,
+            };
         }
         return .close;
     }
@@ -5636,7 +6840,7 @@ pub const Host = struct {
     pub fn bannerButtonOf(self: *const Host, hwnd: ?HWND) ?BannerButton {
         const value = hwnd orelse return null;
         for (self.banner_buttons, 0..) |button, i| {
-            if (button == value) return @enumFromInt(i);
+            if (button == value) return @fromBackingInt(@intCast(i));
         }
         return null;
     }
@@ -5699,7 +6903,10 @@ pub const Host = struct {
             _ = sys.InvalidateRect(hwnd, null, 0);
             for (self.banner_buttons, self.banner_button_uia_providers) |button, provider| {
                 if (button) |value| _ = sys.InvalidateRect(value, null, 0);
-                // Their names carry the banner's text.
+                // Their names carry the banner's text, which a kept message
+                // must not give away before it is painted
+                // (`announceKeptBanner` raises them then).
+                if (self.banner_kept_from_prompt) continue;
                 if (provider) |value| value.raiseNameChanged();
             }
         }
@@ -5806,7 +7013,24 @@ pub const Host = struct {
     pub fn bannerPainted(self: *Host) void {
         if (self.banner_painted) return;
         self.banner_painted = true;
+        if (self.banner_kept_from_prompt) self.announceKeptBanner();
         self.syncBannerExpiry();
+    }
+
+    /// A message kept from a program's prompt (`banner_kept_from_prompt`)
+    /// is on screen at last: announce it, and it is an ordinary message from
+    /// now on. The kept state alone decides this, so the update notice's
+    /// bookkeeping (`banner_announce_pending`) cannot cancel it, and a mode
+    /// indicator does not hold it back: the message is drawn over it.
+    fn announceKeptBanner(self: *Host) void {
+        self.banner_kept_from_prompt = false;
+        if (builtin.is_test) self.test_kept_banner_announcements += 1;
+        if (self.banner_uia_provider) |provider| provider.raiseLiveRegionChanged();
+        // The buttons' names carry the message, which changed while it was
+        // held (`placeBanner`).
+        for (self.banner_button_uia_providers) |provider| {
+            if (provider) |value| value.raiseNameChanged();
+        }
     }
 
     fn stopBannerExpiry(self: *Host) void {
@@ -5853,7 +7077,7 @@ pub const Host = struct {
         // UIA Invoke is posted, so it can arrive after the button went away
         // (an overlay opened, the notice changed): a hidden button does
         // nothing.
-        if (!self.bannerShown() or !self.banner_button_placements[@intFromEnum(button)].visible) return;
+        if (!self.bannerShown() or !self.banner_button_placements[@backingInt(button)].visible) return;
         if (self.banner_text != null) {
             if (button != .dismiss) return;
             const had_focus = self.banner_focused;
@@ -5869,8 +7093,8 @@ pub const Host = struct {
             .primary => {
                 // Install can destroy this host; only the app is used after.
                 const app = self.app;
-                app.update_action_host = self;
-                defer app.update_action_host = null;
+                app.update_action_host_id = self.id;
+                defer app.update_action_host_id = null;
                 app.openUpdateNotice() catch |err| {
                     log.warn("failed to open update notice err={}", .{err});
                 };
@@ -5890,7 +7114,7 @@ pub const Host = struct {
             .dismiss => self.activateBannerButton(.dismiss),
             .other_button => {
                 const other: BannerButton = if (button == .primary) .dismiss else .primary;
-                if (focusableHwnd(self.banner_buttons[@intFromEnum(other)])) |target| {
+                if (focusableHwnd(self.banner_buttons[@backingInt(other)])) |target| {
                     if (target != hwnd) _ = sys.SetFocus(target);
                 }
             },
@@ -6001,14 +7225,21 @@ pub const Host = struct {
 
     fn bannerButtonLabel(self: *const Host, button: BannerButton) [:0]const u16 {
         if (self.banner_text != null) return std.unicode.utf8ToUtf16LeStringLiteral("\u{00D7}");
-        const staged = if (self.app.update_notice) |notice| notice.staged else false;
+        const action: UpdateNotice.Action = if (self.app.update_notice) |notice| notice.action else .open_release;
         return switch (button) {
-            .primary => if (staged)
-                std.unicode.utf8ToUtf16LeStringLiteral("Install")
-            else
-                std.unicode.utf8ToUtf16LeStringLiteral("Open Release"),
+            .primary => switch (action) {
+                inline else => |a| std.unicode.utf8ToUtf16LeStringLiteral(comptime a.label()),
+            },
             .dismiss => std.unicode.utf8ToUtf16LeStringLiteral("Dismiss"),
         };
+    }
+
+    fn bannerButtonUiaInvoke(ctx: *anyopaque, tag: usize) bool {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        const banner = self.banner_hwnd orelse return false;
+        if (!self.bannerShown() or !self.banner_button_placements[tag].visible) return false;
+        const child = self.banner_buttons[tag] orelse return false;
+        return sys.PostMessageW(banner, c.WM_WINHOSTTY_BANNER_INVOKE, self.banner_revision, @bitCast(@intFromPtr(child))) != 0;
     }
 
     /// A button's UIA name. F6 lands on a button, not on the banner's text,
@@ -6019,8 +7250,8 @@ pub const Host = struct {
             return std.fmt.bufPrint(buf, "Close: {s}", .{utf8BoundedPrefix(text, buf.len -| 7)}) catch "Close";
         }
         const notice = self.app.update_notice orelse return "";
-        const label = if (notice.staged) "Install" else "Open Release";
-        return switch (@as(BannerButton, @enumFromInt(tag))) {
+        const label = notice.action.label();
+        return switch (@as(BannerButton, @fromBackingInt(@intCast(tag)))) {
             .primary => if (notice.message_text) |text|
                 std.fmt.bufPrint(buf, "{s}: {s}", .{ label, utf8BoundedPrefix(text, buf.len -| label.len -| 2) }) catch label
             else
@@ -6093,7 +7324,7 @@ pub const Host = struct {
         };
         pub const raw = struct {
             extern "gdi32" fn CreateDIBSection(hdc: HDC, info: *const BITMAPINFOHEADER, usage: u32, bits: *?[*]u32, section: ?*anyopaque, offset: u32) callconv(.winapi) HGDIOBJ;
-            pub extern "gdi32" fn GdiFlush() callconv(.winapi) i32;
+            pub const GdiFlush = sys.GdiFlush;
         };
 
         dc: HDC,
@@ -6180,8 +7411,8 @@ pub const Host = struct {
 
     fn bannerTestPress(host: *Host, button: BannerButton) void {
         const banner = host.banner_hwnd.?;
-        const child = host.banner_buttons[@intFromEnum(button)].?;
-        const id: usize = 1914 + @as(usize, @intFromEnum(button));
+        const child = host.banner_buttons[@backingInt(button)].?;
+        const id: usize = 1914 + @as(usize, @backingInt(button));
         _ = sys.SendMessageW(banner, c.WM_COMMAND, (c.BN_CLICKED << 16) | id, @bitCast(@intFromPtr(child)));
     }
 
@@ -6201,7 +7432,7 @@ pub const Host = struct {
         const window = try BannerTestWindow.init(&host);
         defer window.deinit(&host);
         const banner = host.banner_hwnd.?;
-        const close_button = host.banner_buttons[@intFromEnum(BannerButton.dismiss)].?;
+        const close_button = host.banner_buttons[@backingInt(BannerButton.dismiss)].?;
 
         // Nothing to show: hidden, so F6 skips it.
         host.layoutBanner(window.content, window.content.top);
@@ -6224,7 +7455,7 @@ pub const Host = struct {
         try std.testing.expectEqual(@as(i32, 32), banner_rect.bottom - banner_rect.top);
         // A close button, nothing else.
         try std.testing.expect(bannerTestVisible(close_button));
-        try std.testing.expect(!bannerTestVisible(host.banner_buttons[@intFromEnum(BannerButton.primary)].?));
+        try std.testing.expect(!bannerTestVisible(host.banner_buttons[@backingInt(BannerButton.primary)].?));
         // Opaque to the pointer, unlike the hit-transparent child it was.
         const center_x: LPARAM = @divTrunc(banner_rect.left + banner_rect.right, 2);
         const center_y: LPARAM = @divTrunc(banner_rect.top + banner_rect.bottom, 2);
@@ -6274,6 +7505,65 @@ pub const Host = struct {
         try std.testing.expect(!bannerTestVisible(banner));
     }
 
+    test "a manual update retry reveals Install behind the previous check error" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var host: Host = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .hosts = &.{.{ .storage = &host, .register = true }},
+        });
+        defer session.deinit();
+        const window = try BannerTestWindow.init(&host);
+        defer window.deinit(&host);
+        host.layoutBanner(window.content, window.content.top);
+        const primary = host.banner_buttons[@backingInt(BannerButton.primary)].?;
+        defer if (app.update_notice) |*notice| {
+            notice.deinit(std.testing.allocator);
+            app.update_notice = null;
+        };
+
+        var busy: win32.UpdateCheckCompletion = .{
+            .alloc = std.testing.allocator,
+            .host_id = host.id,
+            .manual = true,
+            .release = .{
+                .version_text = @constCast("2.0.0"),
+                .release_url = @constCast("https://mirror.invalid/release"),
+            },
+            .action = .download,
+            .manual_kind = .err,
+            .manual_message = @constCast("Another update is in progress. Try again when it finishes."),
+        };
+        app.handleUpdateCheckCompletion(&busy);
+        try std.testing.expectEqualStrings(busy.manual_message.?, host.banner_text.?);
+        try std.testing.expect(!bannerTestVisible(primary));
+
+        // Background verification can change the notice under a persistent
+        // error. A manual retry may then replay that exact same notice.
+        var verified = busy;
+        verified.action = .install;
+        verified.manual_kind = .info;
+        verified.manual_message = null;
+        verified.manual = false;
+        app.handleUpdateCheckCompletion(&verified);
+        try std.testing.expectEqualStrings(busy.manual_message.?, host.banner_text.?);
+        verified.manual = true;
+        app.handleUpdateCheckCompletion(&verified);
+        try std.testing.expect(bannerTestVisible(primary));
+        try std.testing.expectEqual(chrome_layout.BannerActions.update_staged, host.bannerActions());
+
+        // A newer error in the same window still takes priority.
+        app.handleUpdateCheckCompletion(&busy);
+        try host.setBanner(.err, "Layout failed.");
+        app.handleUpdateCheckCompletion(&verified);
+        try std.testing.expectEqualStrings("Layout failed.", host.banner_text.?);
+        try std.testing.expect(!bannerTestVisible(primary));
+    }
+
     test "the update notice shows in the banner with its two buttons" {
         if (builtin.os.tag != .windows) return error.SkipZigTest;
 
@@ -6290,13 +7580,13 @@ pub const Host = struct {
         const window = try BannerTestWindow.init(&host);
         defer window.deinit(&host);
         const banner = host.banner_hwnd.?;
-        const primary = host.banner_buttons[@intFromEnum(BannerButton.primary)].?;
-        const dismiss = host.banner_buttons[@intFromEnum(BannerButton.dismiss)].?;
+        const primary = host.banner_buttons[@backingInt(BannerButton.primary)].?;
+        const dismiss = host.banner_buttons[@backingInt(BannerButton.dismiss)].?;
         host.layoutBanner(window.content, window.content.top);
 
         // Never press these here: Dismiss writes the real update state and
         // Open Release starts a browser.
-        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", false);
+        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", .open_release, "https://example.invalid/latest");
         defer {
             app.update_notice.?.deinit(std.testing.allocator);
             app.update_notice = null;
@@ -6307,20 +7597,43 @@ pub const Host = struct {
         try std.testing.expect(bannerTestVisible(dismiss));
         var name_buf: [256]u8 = undefined;
         try std.testing.expectEqualStrings(
-            "Update available: noctty 1.3.200 is ready on GitHub Releases.",
+            "noctty 1.3.200 is available on the release page.",
             bannerUiaName(@ptrCast(&host), 0, &name_buf),
         );
         try std.testing.expectEqualStrings(
-            "Open Release: Update available: noctty 1.3.200 is ready on GitHub Releases.",
-            bannerButtonUiaName(@ptrCast(&host), @intFromEnum(BannerButton.primary), &name_buf),
+            "Open Release: noctty 1.3.200 is available on the release page.",
+            bannerButtonUiaName(@ptrCast(&host), @backingInt(BannerButton.primary), &name_buf),
         );
-        try std.testing.expectEqualStrings("Dismiss update notice", bannerButtonUiaName(@ptrCast(&host), @intFromEnum(BannerButton.dismiss), &name_buf));
-        // A staged update offers Install instead, in the label and the name.
-        app.update_notice.?.staged = true;
+        try std.testing.expectEqualStrings("Dismiss update notice", bannerButtonUiaName(@ptrCast(&host), @backingInt(BannerButton.dismiss), &name_buf));
+        // Each transition changes both the visible label and the UIA name.
+        inline for (.{ UpdateNotice.Action.download, UpdateNotice.Action.cancel }) |action| {
+            app.update_notice.?.action = action;
+            try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral(comptime action.label()), host.bannerButtonLabel(.primary));
+            try std.testing.expect(std.mem.startsWith(u8, bannerButtonUiaName(@ptrCast(&host), @backingInt(BannerButton.primary), &name_buf), action.label()));
+        }
+        app.update_notice.?.action = .cancelling;
+        host.updateNoticeChanged(true);
+        try std.testing.expect(!bannerTestVisible(primary));
+        try std.testing.expect(bannerTestVisible(dismiss));
+        app.update_notice.?.action = .cancel;
+        host.updateNoticeChanged(true);
+        try std.testing.expect(bannerTestVisible(primary));
+        // Start a press on Cancel. Completion must disarm it before
+        // release. Never deliver a click to a live update action here.
+        _ = sys.SendMessageW(primary, c.WM_LBUTTONDOWN, 0, 0);
+        defer if (sys.GetCapture() == primary) {
+            _ = sys.ReleaseCapture();
+        };
+        try std.testing.expect(sys.GetCapture() == primary);
+        app.update_notice.?.action = .install;
+        host.updateNoticeChanged(true);
+        try std.testing.expect(sys.GetCapture() != primary);
+        _ = sys.SendMessageW(primary, c.WM_LBUTTONDBLCLK, 0, 0);
+        try std.testing.expect(sys.GetCapture() != primary);
         try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Install"), host.bannerButtonLabel(.primary));
-        try std.testing.expect(std.mem.startsWith(u8, bannerButtonUiaName(@ptrCast(&host), @intFromEnum(BannerButton.primary), &name_buf), "Install: "));
+        try std.testing.expect(std.mem.startsWith(u8, bannerButtonUiaName(@ptrCast(&host), @backingInt(BannerButton.primary), &name_buf), "Install: "));
         try std.testing.expectEqual(chrome_layout.BannerActions.update_staged, host.bannerActions());
-        app.update_notice.?.staged = false;
+        app.update_notice.?.action = .open_release;
         // Updates never count down.
         try std.testing.expectEqual(@as(?u64, null), host.banner_expires_at);
 
@@ -6338,14 +7651,23 @@ pub const Host = struct {
         try host.setBanner(.info, "Layout saved.");
         try std.testing.expectEqual(chrome_layout.BannerActions.close, host.bannerActions());
         try std.testing.expect(!bannerTestVisible(primary));
-        try std.testing.expectEqualStrings("Close: Layout saved.", bannerButtonUiaName(@ptrCast(&host), @intFromEnum(BannerButton.dismiss), &name_buf));
+        try std.testing.expectEqualStrings("Close: Layout saved.", bannerButtonUiaName(@ptrCast(&host), @backingInt(BannerButton.dismiss), &name_buf));
         // UIA Invoke is posted: one that lands while an overlay hides the
         // banner does nothing.
         host.overlay_mode = .tab_title;
         bannerTestPress(&host, .dismiss);
         try std.testing.expectEqualStrings("Layout saved.", host.banner_text.?);
         host.overlay_mode = .none;
-        bannerTestPress(&host, .dismiss);
+        // An invocation for the previous message cannot dismiss its
+        // replacement. A fresh invocation must still work.
+        for ([_]bool{ true, false }) |replace| {
+            try std.testing.expect(bannerButtonUiaInvoke(@ptrCast(&host), @backingInt(BannerButton.dismiss)));
+            var queued: sys.MSG = undefined;
+            try std.testing.expect(sys.PeekMessageW(&queued, banner, c.WM_WINHOSTTY_BANNER_INVOKE, c.WM_WINHOSTTY_BANNER_INVOKE, c.PM_REMOVE) != 0);
+            if (replace) try host.setBanner(.info, "Saved again.");
+            _ = sys.DispatchMessageW(&queued);
+            if (replace) try std.testing.expectEqualStrings("Saved again.", host.banner_text.?);
+        }
         try std.testing.expectEqual(chrome_layout.BannerActions.update, host.bannerActions());
         try std.testing.expect(bannerTestVisible(banner));
         try std.testing.expect(bannerTestVisible(primary));
@@ -6367,10 +7689,15 @@ pub const Host = struct {
     /// no window yet).
     pub fn runOnPrivateDesktop(comptime body: anytype) !void {
         const Desktop = struct {
-            extern "user32" fn CreateDesktopW(name: [*:0]const u16, device: ?*anyopaque, mode: ?*anyopaque, flags: u32, access: u32, attributes: ?*anyopaque) callconv(.winapi) ?*anyopaque;
-            extern "user32" fn SetThreadDesktop(desktop: *anyopaque) callconv(.winapi) BOOL;
-            extern "user32" fn CloseDesktop(desktop: *anyopaque) callconv(.winapi) BOOL;
+            const CreateDesktopW = sys.CreateDesktopW;
+            const SetThreadDesktop = sys.SetThreadDesktop;
+            const CloseDesktop = sys.CloseDesktop;
             fn run(desktop: *anyopaque, result: *anyerror!void) void {
+                // This desktop's UI thread from its first statement (test 9 wants an
+                // entry's role scope first): the body's windows are made and
+                // dispatched here, as the app's are on its main thread.
+                const role_scope = thread_role.enter(.ui);
+                defer role_scope.exit();
                 if (SetThreadDesktop(desktop) == 0) {
                     result.* = lastError();
                     return;
@@ -6384,8 +7711,10 @@ pub const Host = struct {
                 result.* = body();
             }
         };
-        var name_buf: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "noctty-banner-test-{x}-{d}", .{ @intFromPtr(&name_buf), sys.GetTickCount64() });
+        // The process id keeps concurrent test processes (`-Dtest-shards`) off
+        // each other's desktop: CreateDesktopW opens an existing one.
+        var name_buf: [96]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "noctty-banner-test-{d}-{x}-{d}", .{ sys.GetCurrentProcessId(), @intFromPtr(&name_buf), sys.GetTickCount64() });
         const wide_name = try std.unicode.utf8ToUtf16LeAllocZ(std.testing.allocator, name);
         defer std.testing.allocator.free(wide_name);
         const desktop = Desktop.CreateDesktopW(wide_name.ptr, null, null, 0, 0x10000000, null) orelse return error.SkipZigTest;
@@ -6394,6 +7723,27 @@ pub const Host = struct {
         const thread = try std.Thread.spawn(.{}, Desktop.run, .{ desktop, &result });
         thread.join();
         return result;
+    }
+
+    test "thread_role: runOnPrivateDesktop runs its body as the UI thread" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(struct {
+            fn body() !void {
+                const expected: thread_role.Role = if (thread_role.layer == .on) .ui else .none;
+                try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(thread_role.current()));
+            }
+        }.body);
+    }
+
+    test "thread_role: a window made on runOnPrivateDesktop's thread finds .ui in its window procedure (acceptance test 5)" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(@import("test_support.zig").RoleProbeWindow.expectUi);
+    }
+
+    test "thread_role: a window made on runOnHiddenDesktop's thread finds .ui in its window procedure (acceptance test 5)" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        // test_support.zig's runner, through the one Fixtures instance.
+        try win32.runOnHiddenDesktop(@import("test_support.zig").RoleProbeWindow.expectUi);
     }
 
     test "an info banner counts down only while it is unread; errors stay" {
@@ -6452,7 +7802,7 @@ pub const Host = struct {
         try std.testing.expectEqual(@as(?u64, null), host.banner_expires_at);
         host.bannerPointerLeft();
         try std.testing.expect(host.banner_expires_at != null);
-        host.setHoveredButton(host.banner_buttons[@intFromEnum(BannerButton.dismiss)]);
+        host.setHoveredButton(host.banner_buttons[@backingInt(BannerButton.dismiss)]);
         try std.testing.expectEqual(@as(?u64, null), host.banner_expires_at);
         host.setHoveredButton(null);
         try std.testing.expect(host.banner_expires_at != null);
@@ -6548,8 +7898,8 @@ pub const Host = struct {
         host.refreshSurfaceVisibility();
 
         const name = std.unicode.utf8ToUtf16LeStringLiteral("NOCTTY_RENDERER_KEEP_NOTICES");
-        if (windows.kernel32.SetEnvironmentVariableW(name, std.unicode.utf8ToUtf16LeStringLiteral("1")) == 0) return lastError();
-        defer _ = windows.kernel32.SetEnvironmentVariableW(name, null);
+        if (sys.SetEnvironmentVariableW(name, std.unicode.utf8ToUtf16LeStringLiteral("1")) == 0) return lastError();
+        defer _ = sys.SetEnvironmentVariableW(name, null);
         try host.setBanner(.info, "OpenGL could not start.");
         bannerTestPaint(&host);
         if (build_config.renderer_test_tools) {
@@ -7041,7 +8391,8 @@ pub const Host = struct {
             &self.app.resolved_theme,
             title,
             self.banner_kind,
-            self.banner_text != null,
+            // A kept message is in no overlay's line, so it colours none.
+            self.overlayBannerText() != null,
         );
     }
 
@@ -7254,6 +8605,7 @@ pub const Host = struct {
                     .role = .button,
                     .tag = i,
                     .name = &bannerButtonUiaName,
+                    .button_invoke = &bannerButtonUiaInvoke,
                 });
             }
         }
@@ -7302,7 +8654,50 @@ pub const Host = struct {
 
     pub const programConfirmOpen = overlay_session.HostControls.programConfirmOpen;
 
+    pub const confirmKeepsBody = overlay_session.HostControls.confirmKeepsBody;
+
     pub const cancelConfirmIfOwnedBy = overlay_session.HostControls.cancelConfirmIfOwnedBy;
+
+    pub fn setPendingLayoutSave(self: *Host, source_host_id: u32, owned_name: []u8) void {
+        self.clearPendingLayoutSave();
+        self.pending_layout_save = .{
+            .source_host_id = source_host_id,
+            .name = owned_name,
+        };
+    }
+
+    pub fn takePendingLayoutSave(self: *Host) ?PendingLayoutSave {
+        const pending = self.pending_layout_save;
+        self.pending_layout_save = null;
+        return pending;
+    }
+
+    pub fn clearPendingLayoutSave(self: *Host) void {
+        if (self.pending_layout_save) |pending| {
+            self.app.core_app.alloc.free(pending.name);
+            self.pending_layout_save = null;
+        }
+    }
+
+    pub fn promptSaveLayout(self: *Host) !void {
+        if (self.quick_terminal) {
+            if (self.overlay_mode != .none) {
+                self.hideOverlay();
+                try self.layout();
+            }
+            try self.setBanner(.err, "Named layouts save regular windows only.");
+            return;
+        }
+        if (self.overlay_mode == .save_layout) {
+            self.hideOverlay();
+            try self.layout();
+            return;
+        }
+        const source_host_id = self.id;
+        self.hideOverlay();
+        try self.showOverlay(.save_layout, null);
+        self.save_layout_source_host_id = source_host_id;
+    }
 
     pub fn overlayInitialText(self: *Host, mode: HostOverlayMode) ?[]const u8 {
         const surface = self.activeSurface() orelse return null;
@@ -7333,6 +8728,7 @@ pub const Host = struct {
                 const status = self.app.hostTabStatus(surface);
                 break :blk std.fmt.allocPrint(self.app.core_app.alloc, "{d}", .{status.index + 1}) catch null;
             },
+            .save_layout => null,
             // Confirm overlays don't carry editable text — the body is
             // held by `confirm_payload.body` and painted by the paint
             // branch. Returning null leaves the hidden EDIT empty.
@@ -7491,27 +8887,26 @@ pub const Host = struct {
         self.search_timer_active = false;
     }
 
+    /// The timer runs while a pane of any tab waits out a debounce, a
+    /// background tab's included, so its search fires on schedule rather
+    /// than when the user next acts in that tab (the 2026-11-07
+    /// background-tab debounce entry in search-scrollbar.md).
     pub fn refreshSearchTimerState(self: *Host) void {
-        const tab = self.activeTab() orelse {
-            self.killSearchTimer();
-            return;
-        };
-
-        var wants_timer = false;
-        var it = tab.tree.iterator();
-        while (it.next()) |entry| {
-            if (entry.view.docked_search.view().wants_tick) {
-                wants_timer = true;
-                break;
+        const wants_timer = tabs: for (self.tabs.items) |*tab| {
+            var it = tab.tree.iterator();
+            while (it.next()) |entry| {
+                if (entry.view.docked_search.view().wants_tick) break :tabs true;
             }
-        }
+        } else false;
 
         if (wants_timer) self.ensureSearchTimer() else self.killSearchTimer();
     }
 
     pub fn tickSearchBars(self: *Host) void {
-        if (self.activeTab()) |tab| {
-            var it = tab.tree.iterator();
+        // By index: a search's core reports run inside the tick.
+        var index: usize = 0;
+        while (index < self.tabs.items.len) : (index += 1) {
+            var it = self.tabs.items[index].tree.iterator();
             while (it.next()) |entry| {
                 _ = entry.view.dockedSearch(.tick) catch |err| {
                     log.warn("win32 search refresh failed err={}", .{err});
@@ -8098,10 +9493,10 @@ pub const Host = struct {
     pub fn chromeUiaProviderForHwnd(self: *Host, child: HWND) ?*win32_uia.ChromeControlProvider {
         if (self.new_tab_hwnd == child) return self.new_tab_uia_provider;
         if (self.overflow_hwnd == child) return self.overflow_uia_provider;
-        if (self.bannerButtonOf(child)) |button| return self.banner_button_uia_providers[@intFromEnum(button)];
+        if (self.bannerButtonOf(child)) |button| return self.banner_button_uia_providers[@backingInt(button)];
         const surface = self.searchControlSurface(child) orelse return null;
         const role = surface.searchBarButtonRole(child) orelse return null;
-        return surface.search_bar_button_uia_providers[@intFromEnum(role)];
+        return surface.search_bar_button_uia_providers[@backingInt(role)];
     }
 
     pub const searchBarButtonRole = search_controls.HostControls.searchBarButtonRole;
@@ -8583,6 +9978,9 @@ pub const Host = struct {
 
     pub fn submitOverlay(self: *Host) !bool {
         _ = self.overlay_edit_hwnd orelse return false;
+        if (self.overlay_mode == .save_layout) {
+            return try self.submitSaveLayoutOverlay();
+        }
         const text = std.mem.trim(u8, try overlayEditText(self), " \t\r\n");
         // Confirm prompts must NOT take this path: their query EDIT is
         // hidden and always empty, so dismissing on "empty" would close
@@ -8617,7 +10015,7 @@ pub const Host = struct {
                     return false;
                 }
                 const action = input.Binding.Action.parse(text) catch |err| {
-                    log.warn("win32 command palette invalid action action={s} err={}", .{ text, err });
+                    log.warn("win32 command palette invalid action action={f} err={}", .{ internal_os.redact.bytes(text), err });
                     try self.setBanner(.err, "Unknown Noctty action. Example: new_tab or toggle_fullscreen");
                     if (self.palette_list_uia_provider) |provider| {
                         win32_uia.events.raiseNotification(&provider.base, .action_aborted, "Unknown command");
@@ -8647,9 +10045,10 @@ pub const Host = struct {
             .tab_title => {
                 try surface.setTabTitleOverride(if (text.len == 0) null else text);
             },
+            .save_layout => unreachable,
             .tab_overview => {
                 const requested = std.fmt.parseUnsigned(usize, text, 10) catch |err| {
-                    log.warn("win32 tab overview invalid selection value={s} err={}", .{ text, err });
+                    log.warn("win32 tab overview invalid selection value={f} err={}", .{ internal_os.redact.bytes(text), err });
                     try self.setBanner(.err, "Enter a numeric tab index.");
                     return false;
                 };
@@ -8670,8 +10069,27 @@ pub const Host = struct {
 
         self.hideOverlay();
         try self.layout();
-        try self.setBanner(.none, null);
+        try self.clearOverlayBanner();
         return true;
+    }
+
+    fn submitSaveLayoutOverlay(self: *Host) !bool {
+        const raw_name = try overlayEditText(self);
+        win32_layouts.validateName(raw_name) catch |err| {
+            const reason = win32_layouts.describeNameError(err);
+            try self.setBanner(.err, reason);
+            if (self.overlay_edit_uia_provider) |provider| {
+                win32_uia.events.raiseNotification(&provider.base, .action_aborted, reason);
+            }
+            return false;
+        };
+        const alloc = self.app.core_app.alloc;
+        const name = try alloc.dupe(u8, raw_name);
+        defer alloc.free(name);
+        const source_host_id = self.save_layout_source_host_id orelse self.id;
+        self.hideOverlay();
+        try self.layout();
+        return self.app.saveNamedLayoutFromPrompt(source_host_id, self, name);
     }
 
     pub fn shouldShowTabBar(self: *const Host) bool {
@@ -8881,16 +10299,66 @@ pub const Host = struct {
         return win32_chrome_state.scaled(base, self.current_dpi);
     }
 
+    /// `value`, in pixels at DPI `from`, in pixels at `to`: rounded as
+    /// kernel32's `MulDiv`, as `window_start.placeTearOff` scales (that leaf
+    /// keeps its own copy private: its pub surface is budgeted).
+    pub fn scaleByDpi(value: i32, to: u32, from: u32) i32 {
+        std.debug.assert(from > 0);
+        const product = @as(i64, value) * to;
+        const half: i64 = from / 2;
+        const rounded = if (product < 0) product - half else product + half;
+        return std.math.cast(i32, @divTrunc(rounded, @as(i64, from))) orelse -1;
+    }
+
     /// DPI-scale helper usable from free functions that lack a Host pointer.
     pub fn scaledBy(base: i32, dpi: u32) i32 {
         return win32_chrome_state.scaled(base, dpi);
     }
 
-    pub fn contentRectFromClient(self: *Host, rect: RECT) RECT {
-        const tab_offset: i32 = self.tabBarHeight();
-        const overlay_offset: i32 = if (self.overlay_mode == .none) 0 else self.scaled(host_overlay_height);
+    /// The overlay band's height, scaled: none with no overlay open, else
+    /// the query row and the line under it, which the command palette has
+    /// only while it has something to say there (`overlay_view.feedbackRow`).
+    /// A message coming or going can change it (`setBanner`), and so can a
+    /// palette theme, whose file may set `command-palette-hint`
+    /// (`swapRuntimeConfigFromPalette`); both lay the window out again when
+    /// it does (`overlayBandChanged`).
+    pub fn overlayBandHeight(self: *const Host) i32 {
+        return self.overlayBandHeightWith(self.app.config.@"command-palette-hint");
+    }
+
+    /// `overlayBandHeight` with `palette_hint` for the app config's
+    /// `command-palette-hint`.
+    fn overlayBandHeightWith(self: *const Host, palette_hint: bool) i32 {
+        if (self.overlay_mode == .none) return 0;
+        const feedback_row = overlay_view.feedbackRow(self.overlay_mode, palette_hint, self.overlayBannerText() != null);
+        return self.scaled(if (feedback_row) host_overlay_height else host_overlay_query_height);
+    }
+
+    /// The overlay band was `before` high and may not be now: lay the window
+    /// out so the results list and the terminal follow it, paint the band
+    /// at its new height as an overlay's open does, and when it shrank, the
+    /// terminal rows it gave up as `hideOverlay` does.
+    fn overlayBandChanged(self: *Host, before: i32) void {
+        const after = self.overlayBandHeight();
+        if (after == before) return;
+        runUiActionOrLog("overlay band layout failed", self.layout());
+        self.forceOverlayTransitionPaint();
+        if (after < before) self.forceVisibleSurfaceRepaintsNow();
+    }
+
+    /// Where the overlay band, the inspector panel and the terminal start
+    /// under the tab strip now. Chrome paint draws the band from these
+    /// (`paintChrome`), the terminal is placed from them
+    /// (`contentRectFromClient`) and the palette counts its rows from them
+    /// (`paletteListRowCapacity`), so the band they paint, the terminal's
+    /// top and the list's room agree.
+    pub fn chromeBands(self: *Host) win32_nc_layout.ContentBands {
         const inspector_offset: i32 = if (self.inspectorPanelVisible()) self.scaled(host_inspector_panel_height) else 0;
-        const bands = self.contentBands(tab_offset, overlay_offset, inspector_offset);
+        return self.contentBands(self.tabBarHeight(), self.overlayBandHeight(), inspector_offset);
+    }
+
+    pub fn contentRectFromClient(self: *Host, rect: RECT) RECT {
+        const bands = self.chromeBands();
         return .{
             .left = 0,
             .top = bands.content_top,
@@ -8960,7 +10428,9 @@ pub const Host = struct {
         const prompt = words.close(alloc, .{ .scope = .{ .scope = scope, .terminals = count, .behind = behind } });
         self.showConfirm(prompt, on_accept, null, userdata) catch |err| {
             log.warn("close confirm unavailable err={}; declining close to honour confirm-close-surface", .{err});
+            return;
         };
+        if (self.confirm_payload) |*payload| payload.close_scope = scope;
     }
 
     /// The tab of this window that holds `surface`, as a prompt names it,
@@ -9029,9 +10499,9 @@ pub const Host = struct {
         const id = self.id;
         self.closing = true;
         for (surfaces.items) |surface| surface.close(false);
-        if (app.registry.findHostById(id) == null) return;
-        self.closing = false;
-        window_state.refreshBackgroundOpacity(self);
+        const kept = app.registry.findHostById(id) orelse return;
+        kept.closing = false;
+        window_state.refreshBackgroundOpacity(kept);
     }
 
     /// The tab and window title prompts are filled from the active surface
@@ -9097,7 +10567,7 @@ pub const Host = struct {
         var profiles = [_]windows_shell.Profile{.{ .kind = .powershell, .key = "chrome57-profile", .label = "PowerShell", .command = .{ .shell = "pwsh" } }};
         host.profiles = &profiles;
         defer host.profiles = null;
-        const key = try std.testing.allocator.dupeZ(u8, profiles[0].key);
+        const key = try std.testing.allocator.dupeSentinel(u8, profiles[0].key, 0);
         defer std.testing.allocator.free(key);
         app.launcher_quick_slot_keys[0] = key;
         defer app.launcher_quick_slot_keys[0] = null;
@@ -10071,11 +11541,8 @@ pub const Host = struct {
             const edit_hwnd = self.overlay_edit_hwnd orelse return false;
             const accept_hwnd = self.overlay_accept_hwnd orelse return false;
             const cancel_hwnd = self.overlay_cancel_hwnd orelse return false;
-            const bands = self.contentBands(
-                self.tabBarHeight(),
-                self.scaled(host_overlay_height),
-                0,
-            );
+            const band_height = self.overlayBandHeight();
+            const bands = self.contentBands(self.tabBarHeight(), band_height, 0);
             const overlay_y = bands.overlay_top;
             const padding = self.scaled(host_overlay_padding);
             const label_w = self.scaled(host_overlay_label_width);
@@ -10125,7 +11592,7 @@ pub const Host = struct {
             // above the topmost Surface sibling on the transition to
             // visible.
             const confirm_prompt = self.overlay_mode == .confirm;
-            const overlay_bottom = overlay_y + self.scaled(host_overlay_height);
+            const overlay_bottom = overlay_y + band_height;
             const panel_interior = overlayPanelInterior(overlay_y, overlay_bottom, self.current_dpi);
             const title_text = if (confirm_prompt)
                 confirmTextPlacement(confirmTitlePaintRect(
@@ -10244,7 +11711,7 @@ pub const Host = struct {
                     // feedback was still painting there and terminal content
                     // began at 58 px, producing the visible overlap reported
                     // in the palette theme screenshot.
-                    const list_y = overlay_y + self.scaled(host_overlay_height);
+                    const list_y = overlay_y + band_height;
                     const list_width_bounds = paletteListRect(width, list_x, padding, list_y, 0);
                     const has_list_width = paletteListWidthIsReadable(list_width_bounds, self.scaled(160));
                     const row_capacity = if (has_list_width)
@@ -10313,7 +11780,7 @@ pub const Host = struct {
                     confirmPreviewRect(
                         width,
                         rect.bottom,
-                        overlay_y + self.scaled(host_overlay_height),
+                        overlay_y + band_height,
                         padding + self.scaled(10),
                         padding,
                         self.current_dpi,
@@ -10525,10 +11992,537 @@ pub const Host = struct {
         try std.testing.expect(!surface_b.split_dimmed_sent);
     }
 
+    // Split dividers under the mouse. The host paints the 2 px gap between
+    // panes and receives the mouse there; a pane leaves the rest of a
+    // divider's grab zone to the host by answering `HTTRANSPARENT`
+    // (`paneDividerAtScreen`), as it does for the frame's resize edges
+    // (`resizesFrom`). Geometry and ratios are `win32/pane_divider.zig`'s.
+
+    /// The rectangle the panes are laid out in, in client coordinates, as
+    /// `layout` computes it, without recording the client rect.
+    fn paneDividerContent(self: *Host) ?RECT {
+        if (builtin.is_test) if (self.test_pane_divider_content) |content| return content;
+        const hwnd = self.hwnd orelse return null;
+        var live: RECT = undefined;
+        if (sys.GetClientRect(hwnd, &live) == 0) return null;
+        const rect = hostLayoutClientRect(live, self.last_layout_client_rect) orelse return null;
+        return self.contentRectFromClient(rect);
+    }
+
+    /// The tab whose dividers the mouse can use: the active one, when it is
+    /// split, not zoomed, and no overlay is over the window.
+    fn paneDividerTab(self: *Host) ?*Tab {
+        if (self.overlay_mode != .none) return null;
+        const tab = self.activeTab() orelse return null;
+        if (tab.tree.zoomed != null or tab.leafCount() < 2) return null;
+        return tab;
+    }
+
+    fn paneDividerArea(content: RECT) pane_divider.Rect {
+        return .{ .left = content.left, .top = content.top, .right = content.right, .bottom = content.bottom };
+    }
+
+    /// The innermost divider of the active tab whose grab zone holds `point`
+    /// (client coordinates), with the panes laid out in `content`.
+    pub fn paneDividerAt(self: *Host, content: RECT, point: POINT) ?PaneDividers.Divider {
+        const tab = self.paneDividerTab() orelse return null;
+        // 0.15's `stackFallback(2048, ...)`: 0.17's BufferFirstAllocator.
+        var fallback_buf: [2048]u8 = undefined;
+        var fallback: std.heap.BufferFirstAllocator = .init(&fallback_buf, self.app.core_app.alloc);
+        const alloc = fallback.allocator();
+        var spatial = tab.tree.spatial(alloc) catch return null;
+        defer spatial.deinit(alloc);
+        return PaneDividers.hitTest(
+            &tab.tree,
+            spatial,
+            paneDividerArea(content),
+            .{ .x = point.x, .y = point.y },
+            pane_divider.grabMargin(self.current_dpi),
+        );
+    }
+
+    /// Whether a terminal pane's `WM_NCHITTEST` point (`lParam`, screen
+    /// coordinates) is in a divider's grab zone, which the pane then leaves
+    /// to the host.
+    pub fn paneDividerAtScreen(self: *Host, lParam: LPARAM) bool {
+        const hwnd = self.hwnd orelse return false;
+        if (self.paneDividerTab() == null) return false;
+        const bits: u32 = @truncate(@as(u64, @bitCast(lParam)));
+        var point: POINT = .{
+            .x = @as(i16, @bitCast(@as(u16, @truncate(bits)))),
+            .y = @as(i16, @bitCast(@as(u16, @truncate(bits >> 16)))),
+        };
+        if (sys.ScreenToClient(hwnd, &point) == 0) return false;
+        const content = self.paneDividerContent() orelse return false;
+        return self.paneDividerAt(content, point) != null;
+    }
+
+    /// The hovered divider's layout, while the tree it was read on is still
+    /// the front tab's.
+    fn paneDividerHoverNow(self: *Host) ?SplitTreeSurface.Split.Layout {
+        const hover = self.pane_divider_hover orelse return null;
+        const tab = self.paneDividerTab() orelse return null;
+        // Both are needed. A tree's generation changes whenever the tree is
+        // rebuilt (`SplitTree.nextGeneration`), but a tab moved to another
+        // window and back (`App.moveTabToWindow`) keeps its tree, and
+        // so its generation, while each window gives it a new id: the
+        // hover cached before the move then names the same generation under
+        // the old id (Sol, council round 2 on #702).
+        if (tab.id != hover.tab_id or tab.tree.generation != hover.generation) return null;
+        return hover.layout;
+    }
+
+    fn setPaneDividerCursor(self: *const Host, divider_layout: SplitTreeSurface.Split.Layout) void {
+        if (self.hwnd == null) return;
+        _ = sys.SetCursor(sys.LoadCursorW(null, switch (divider_layout) {
+            .horizontal => c.IDC_SIZEWE,
+            .vertical => c.IDC_SIZENS,
+        }));
+    }
+
+    /// The host's `WM_SETCURSOR`, `WM_MOUSEMOVE`, `WM_LBUTTONDOWN`,
+    /// `WM_LBUTTONUP` and `WM_CAPTURECHANGED` for the dividers. Returns
+    /// whether the message was a divider's; the window procedure then
+    /// answers it (TRUE for `WM_SETCURSOR`, else 0).
+    pub fn handlePaneDividerMessage(self: *Host, msg: UINT, wParam: WPARAM, lParam: LPARAM) bool {
+        switch (msg) {
+            c.WM_SETCURSOR => {
+                const hwnd = self.hwnd orelse return false;
+                // The host's own client area only: a child's DefWindowProc
+                // passes its WM_SETCURSOR up with the child in wParam.
+                if (wParam != @intFromPtr(hwnd)) return false;
+                if ((@as(usize, @bitCast(lParam)) & 0xFFFF) != c.HTCLIENT) return false;
+                if (self.pane_divider_drag) |drag| {
+                    self.setPaneDividerCursor(drag.layout);
+                    return true;
+                }
+                var point: POINT = .{ .x = 0, .y = 0 };
+                const no_position = builtin.is_test and self.test_pane_divider_no_cursor_pos;
+                const divider_layout = if (!no_position and sys.GetCursorPos(&point) != 0 and sys.ScreenToClient(hwnd, &point) != 0) found: {
+                    const content = self.paneDividerContent() orelse return false;
+                    break :found (self.paneDividerAt(content, point) orelse return false).layout;
+                } else self.paneDividerHoverNow() orelse return false;
+                self.setPaneDividerCursor(divider_layout);
+                return true;
+            },
+            c.WM_MOUSEMOVE => {
+                const point = paneDividerClientPoint(lParam);
+                // MK_LBUTTON clear: the button went up where the host never
+                // heard of it. End as the release would have.
+                if ((wParam & c.MK_LBUTTON) == 0 and (self.pane_divider_drag != null or self.pane_divider_button_held)) {
+                    if (self.pane_divider_drag != null) self.finishPaneDividerDrag(self.paneDividerContent());
+                    self.pane_divider_button_held = false;
+                    self.releasePaneDividerCapture();
+                    return true;
+                }
+                if (self.pane_divider_drag != null) {
+                    if (self.paneDividerContent()) |content| self.dragPaneDivider(content, point);
+                    if (self.pane_divider_drag) |drag| self.setPaneDividerCursor(drag.layout);
+                    return true;
+                }
+                // The drag ended with the button still down: its moves are
+                // nobody's until the release.
+                if (self.pane_divider_button_held) return true;
+                const content = self.paneDividerContent() orelse {
+                    self.pane_divider_hover = null;
+                    return false;
+                };
+                const found = self.paneDividerAt(content, point);
+                self.pane_divider_hover = null;
+                if (found) |hit| if (self.paneDividerTab()) |tab| {
+                    self.pane_divider_hover = .{ .layout = hit.layout, .tab_id = tab.id, .generation = tab.tree.generation };
+                };
+                if (found) |hit| self.setPaneDividerCursor(hit.layout);
+                return found != null;
+            },
+            c.WM_LBUTTONDOWN => {
+                const content = self.paneDividerContent() orelse return false;
+                return self.beginPaneDividerDrag(content, paneDividerClientPoint(lParam), @bitCast(sys.GetMessageTime()));
+            },
+            c.WM_LBUTTONUP => {
+                if (self.pane_divider_drag == null and !self.pane_divider_button_held) return false;
+                if (self.pane_divider_drag != null) {
+                    const content = self.paneDividerContent();
+                    if (content) |area| self.dragPaneDivider(area, paneDividerClientPoint(lParam));
+                    self.finishPaneDividerDrag(content);
+                }
+                // Before the capture goes: `ReleaseCapture` sends
+                // WM_CAPTURECHANGED at once.
+                self.pane_divider_button_held = false;
+                self.releasePaneDividerCapture();
+                return true;
+            },
+            c.WM_CAPTURECHANGED => {
+                // Another window took the mouse (Alt+Tab, a menu, a modal
+                // loop): the drag ends where it is, as a release does, and
+                // the button is no longer the host's.
+                const owned = self.pane_divider_drag != null or self.pane_divider_button_held;
+                if (self.pane_divider_drag != null) self.finishPaneDividerDrag(self.paneDividerContent());
+                self.pane_divider_button_held = false;
+                return owned;
+            },
+            else => return false,
+        }
+    }
+
+    fn paneDividerClientPoint(lParam: LPARAM) POINT {
+        const bits: u32 = @truncate(@as(u64, @bitCast(lParam)));
+        return .{
+            .x = @as(i16, @bitCast(@as(u16, @truncate(bits)))),
+            .y = @as(i16, @bitCast(@as(u16, @truncate(bits >> 16)))),
+        };
+    }
+
+    /// A press at `point` (client coordinates, panes in `content`, message
+    /// time `time_ms`): on a divider it takes the mouse and starts a drag,
+    /// or, as the second press of a double-click on the same divider,
+    /// equalizes that split (`equalizePaneDivider`). Returns whether the
+    /// press was on a divider.
+    pub fn beginPaneDividerDrag(self: *Host, content: RECT, point: POINT, time_ms: u32) bool {
+        if (self.pane_divider_drag != null) return true;
+        const found = self.paneDividerAt(content, point) orelse {
+            self.pane_divider_press = null;
+            return false;
+        };
+        const tab = self.activeTab() orelse return false;
+        if (self.pane_divider_press) |press| {
+            if (press.tab_id == tab.id and press.generation == tab.tree.generation and press.handle == found.handle and paneDividerDoubleClick(press, time_ms, point)) {
+                self.pane_divider_press = null;
+                self.equalizePaneDivider(tab, found.handle);
+                // The divider may have moved from under the pointer: the
+                // button's release must not land on a terminal.
+                self.pane_divider_button_held = true;
+                if (self.hwnd) |hwnd| _ = sys.SetCapture(hwnd);
+                return true;
+            }
+        }
+        const start_ratio = tab.tree.nodes[found.handle.idx()].split.ratio;
+        const bounds = self.paneDividerBounds(tab, found.handle, start_ratio, content) orelse return false;
+        self.pane_divider_press = .{ .tab_id = tab.id, .generation = tab.tree.generation, .handle = found.handle, .time_ms = time_ms, .point = point };
+        const along = switch (found.layout) {
+            .horizontal => point.x,
+            .vertical => point.y,
+        };
+        self.pane_divider_drag = .{
+            .tab_id = tab.id,
+            .nodes = tab.tree.nodes.ptr,
+            .nodes_len = tab.tree.nodes.len,
+            .handle = found.handle,
+            .layout = found.layout,
+            .start_ratio = start_ratio,
+            .press_along = along,
+            .press_sequence = self.app.next_undo_sequence,
+            .generation = tab.tree.generation,
+            .grab_offset = along - found.position,
+            .anchor_along = along,
+            .anchor_ratio = start_ratio,
+            .anchor_content = content,
+            .bounds = bounds,
+        };
+        if (self.hwnd) |hwnd| _ = sys.SetCapture(hwnd);
+        self.setPaneDividerCursor(found.layout);
+        return true;
+    }
+
+    fn paneDividerDoubleClick(press: PaneDividerPress, time_ms: u32, point: POINT) bool {
+        if (time_ms -% press.time_ms > sys.GetDoubleClickTime()) return false;
+        const half_width = @divTrunc(@max(1, sys.GetSystemMetrics(c.SM_CXDOUBLECLK)), 2);
+        const half_height = @divTrunc(@max(1, sys.GetSystemMetrics(c.SM_CYDOUBLECLK)), 2);
+        return @abs(point.x - press.point.x) <= half_width and @abs(point.y - press.point.y) <= half_height;
+    }
+
+    /// The tab a drag started in, while its tree is still the one the drag
+    /// changes: the tab found by id, the same nodes, and the drag's node
+    /// still a split of its layout; null once anything replaced the tree.
+    /// Whether the tab is in front, zoomed or under an overlay does not
+    /// matter here: those decide whether the drag goes on
+    /// (`paneDividerDragLive`) and whether a new one may start
+    /// (`paneDividerTab`), never whether its change still needs accounting.
+    fn paneDividerDragTab(self: *Host, drag: PaneDividerDrag) ?*Tab {
+        for (self.tabs.items) |*tab| {
+            if (tab.id != drag.tab_id) continue;
+            if (tab.tree.generation != drag.generation) return null;
+            if (tab.tree.nodes.ptr != drag.nodes or tab.tree.nodes.len != drag.nodes_len) return null;
+            if (drag.handle.idx() >= tab.tree.nodes.len) return null;
+            return switch (tab.tree.nodes[drag.handle.idx()]) {
+                .split => |s| if (s.layout == drag.layout) tab else null,
+                .leaf => null,
+            };
+        }
+        return null;
+    }
+
+    /// Whether a drag in `tab` can go on: the tab is in front and not
+    /// zoomed. An overlay that opens mid-drag (an OSC 52 prompt, a close
+    /// confirmation) changes no tree, so the drag goes on under it and ends
+    /// as any drag does; the overlay only keeps a new drag from starting.
+    fn paneDividerDragLive(self: *Host, tab: *Tab) bool {
+        const active = self.activeTab() orelse return false;
+        return active == tab and tab.tree.zoomed == null;
+    }
+
+    fn paneDividerSameRect(a: RECT, b: RECT) bool {
+        return a.left == b.left and a.top == b.top and a.right == b.right and a.bottom == b.bottom;
+    }
+
+    fn paneDividerAlong(divider_layout: SplitTreeSurface.Split.Layout, point: POINT) i32 {
+        return switch (divider_layout) {
+            .horizontal => point.x,
+            .vertical => point.y,
+        };
+    }
+
+    /// Move the dragged divider to follow `point`, held at the minimum pane
+    /// size, and lay the panes out at once: the terminals reflow as the
+    /// mouse moves, as they do for a keyboard `resize_split`. The ratio is
+    /// changed in place (`resizeInPlace`); the history is not touched until
+    /// the drag ends. A drag whose tab went behind another or was zoomed
+    /// ends there, as a release would.
+    pub fn dragPaneDivider(self: *Host, content: RECT, point: POINT) void {
+        const drag = if (self.pane_divider_drag) |*active| active else return;
+        const tab = self.paneDividerDragTab(drag.*) orelse return self.dropPaneDividerDrag();
+        if (!self.paneDividerDragLive(tab)) {
+            self.finishPaneDividerDrag(content);
+            // The button is still down: its release must not reach a
+            // terminal that never saw the press.
+            self.pane_divider_button_held = true;
+            return;
+        }
+        const along = paneDividerAlong(drag.layout, point);
+        const same_content = paneDividerSameRect(content, drag.anchor_content);
+        const ratio = if (same_content and along == drag.press_along and drag.anchor_along == drag.press_along) drag.start_ratio else ratio: {
+            // 0.15's `stackFallback(2048, ...)`: 0.17's BufferFirstAllocator.
+            var fallback_buf: [2048]u8 = undefined;
+            var fallback: std.heap.BufferFirstAllocator = .init(&fallback_buf, self.app.core_app.alloc);
+            const alloc = fallback.allocator();
+            var spatial = tab.tree.spatial(alloc) catch return;
+            defer spatial.deinit(alloc);
+            const area = paneDividerArea(content);
+            const found = PaneDividers.divider(&tab.tree, spatial, area, drag.handle, 0) orelse return;
+            const extent = PaneDividers.splitExtent(found);
+            if (extent <= 0) return;
+            if (extent != drag.bounds.extent or pane_divider.minPane(self.current_dpi) != drag.bounds.min_px) {
+                drag.bounds = self.paneDividerBounds(tab, drag.handle, drag.start_ratio, content) orelse return;
+            }
+            const span: f32 = @floatFromInt(extent);
+            if (!same_content) {
+                const split_start = switch (drag.layout) {
+                    .horizontal => found.split.left,
+                    .vertical => found.split.top,
+                };
+                drag.anchor_ratio = @as(f32, @floatFromInt(along - drag.grab_offset - split_start)) / span;
+                drag.anchor_along = along;
+                drag.anchor_content = content;
+            }
+            const want = drag.anchor_ratio + @as(f32, @floatFromInt(along - drag.anchor_along)) / span;
+            break :ratio PaneDividers.stepRatio(alloc, &tab.tree, area, found, want, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return;
+        };
+        const changed = ratio != tab.tree.nodes[drag.handle.idx()].split.ratio;
+        if (changed) {
+            tab.tree.resizeInPlace(drag.handle, ratio);
+            if (ratio != drag.start_ratio) drag.moved = true;
+        }
+        // Read on every step, not only when the ratio moves: the same ratio
+        // lands on another pixel once the panes' width changes.
+        drag.off_start = self.paneDividerOffStart(tab, drag.*, content);
+        if (changed) self.layoutPaneDividerStep();
+    }
+
+    /// The ratios a drag of the divider at `handle` may take, measured with
+    /// that split at `ratio`, its ratio at the press: a pane that started
+    /// below the minimum keeps its starting size as its floor for the whole
+    /// drag, wherever the drag has moved it since.
+    fn paneDividerBounds(self: *Host, tab: *Tab, handle: SplitTreeSurface.Node.Handle, ratio: f16, content: RECT) ?PaneDividers.Bounds {
+        const now = tab.tree.nodes[handle.idx()].split.ratio;
+        defer tab.tree.resizeInPlace(handle, now);
+        tab.tree.resizeInPlace(handle, ratio);
+        // 0.15's `stackFallback(2048, ...)`: 0.17's BufferFirstAllocator.
+        var fallback_buf: [2048]u8 = undefined;
+        var fallback: std.heap.BufferFirstAllocator = .init(&fallback_buf, self.app.core_app.alloc);
+        const alloc = fallback.allocator();
+        var spatial = tab.tree.spatial(alloc) catch return null;
+        defer spatial.deinit(alloc);
+        const area = paneDividerArea(content);
+        const found = PaneDividers.divider(&tab.tree, spatial, area, handle, 0) orelse return null;
+        return PaneDividers.ratioBounds(&tab.tree, spatial, area, found, pane_divider.minPane(self.current_dpi));
+    }
+
+    /// The drag's tree was replaced (a pane closed under it). A divider off
+    /// its start pixel is a change that may live on in the tree that
+    /// replaced it and cannot be put back, so it counts as a change of the
+    /// split (`off_start`); one back on its start pixel changed nothing.
+    fn dropPaneDividerDrag(self: *Host) void {
+        const drag = self.pane_divider_drag orelse return;
+        self.pane_divider_drag = null;
+        self.pane_divider_button_held = true;
+        if (drag.moved) self.settlePaneDividerRepaints();
+        if (drag.off_start) _ = self.clearPaneDividerHistory(drag.tab_id, drag.press_sequence);
+    }
+
+    /// What one keyboard `resize_split` clears (`App.resizeSplitFallback`),
+    /// for a resize made at the press: the structural undo and redo recorded
+    /// before `press_sequence`, and the terminal redo of the tab's panes.
+    /// What was recorded during the drag (a close or a split that
+    /// automation made meanwhile) is newer than the resize and stays: a
+    /// close's entry keeps its tab's sessions. Undo and redo cannot run
+    /// mid-drag (keys are intercepted, and `isSafeAutomationAction` refuses
+    /// both); an entry `moveNewest` carries between the stacks keeps its old
+    /// sequence, so one moved during a drag would go. False when an entry
+    /// could not be disposed now.
+    fn clearPaneDividerHistory(self: *Host, tab_id: u32, press_sequence: u64) bool {
+        if (!self.pruneStructuralHistoryBeforeSequence(press_sequence)) return false;
+        for (self.tabs.items) |*tab| {
+            if (tab.id == tab_id) tab.clearRedoHistory();
+        }
+        return true;
+    }
+
+    /// Where the divider at `handle` sits in `content`, along its axis.
+    fn paneDividerPosition(self: *Host, tab: *Tab, handle: SplitTreeSurface.Node.Handle, content: RECT) ?i32 {
+        if (builtin.is_test and self.test_pane_divider_lookup_fails) return null;
+        // 0.15's `stackFallback(2048, ...)`: 0.17's BufferFirstAllocator.
+        var fallback_buf: [2048]u8 = undefined;
+        var fallback: std.heap.BufferFirstAllocator = .init(&fallback_buf, self.app.core_app.alloc);
+        const alloc = fallback.allocator();
+        var spatial = tab.tree.spatial(alloc) catch return null;
+        defer spatial.deinit(alloc);
+        const found = PaneDividers.divider(&tab.tree, spatial, paneDividerArea(content), handle, 0) orelse return null;
+        return found.position;
+    }
+
+    /// Whether the drag's divider sits on the pixel it started on, in
+    /// `content`: both positions come from the same layout code, so this is
+    /// exact where comparing ratios is not (f16 holds no 1 px step on a wide
+    /// window, and a stationary click on an odd width rounds off the ratio).
+    /// Null when a position could not be computed (its slots could not be
+    /// allocated): nothing is confirmed, and callers keep the last reading
+    /// (`paneDividerOffStart`).
+    fn paneDividerOnStartPixel(self: *Host, tab: *Tab, drag: PaneDividerDrag, content: RECT) ?bool {
+        const now = tab.tree.nodes[drag.handle.idx()].split.ratio;
+        defer tab.tree.resizeInPlace(drag.handle, now);
+        const now_position = self.paneDividerPosition(tab, drag.handle, content) orelse return null;
+        tab.tree.resizeInPlace(drag.handle, drag.start_ratio);
+        const start_position = self.paneDividerPosition(tab, drag.handle, content) orelse return null;
+        return now_position == start_position;
+    }
+
+    /// Whether the drag's divider sits off its start pixel now, or, when
+    /// the position lookup fails, the last confirmed reading: an
+    /// unconfirmed position must not count as a move, since a move decides
+    /// that history (and the sessions it keeps) goes.
+    fn paneDividerOffStart(self: *Host, tab: *Tab, drag: PaneDividerDrag, content: RECT) bool {
+        if (tab.tree.nodes[drag.handle.idx()].split.ratio == drag.start_ratio) return false;
+        const on = self.paneDividerOnStartPixel(tab, drag, content) orelse {
+            log.warn("pane divider position lookup failed; keeping the last start-pixel reading", .{});
+            return drag.off_start;
+        };
+        return !on;
+    }
+
+    /// End the drag where it is. A drag is one change of the split, so it
+    /// clears the undo history once, as one keyboard `resize_split` does
+    /// (`clearPaneDividerHistory`). A drag that leaves the divider on the
+    /// pixel it started on changed nothing anyone can see: the split gets
+    /// its starting ratio back exactly and the history is kept, since
+    /// clearing it can close sessions kept for undo. History that cannot be
+    /// disposed now refuses the change, as it does for the keyboard.
+    /// `content` is the panes' rectangle for that pixel check; without one
+    /// (no window) the ratios are compared as they are.
+    pub fn finishPaneDividerDrag(self: *Host, content: ?RECT) void {
+        const drag = self.pane_divider_drag orelse return;
+        // A release or a capture loss calls this and ends the hold itself;
+        // a drag ended from a move (its tab left the front or was zoomed)
+        // keeps the button until its release (`dragPaneDivider`).
+        self.pane_divider_drag = null;
+        if (drag.moved) self.settlePaneDividerRepaints();
+        const tab = self.paneDividerDragTab(drag) orelse {
+            if (drag.off_start) _ = self.clearPaneDividerHistory(drag.tab_id, drag.press_sequence);
+            return;
+        };
+        if (tab.tree.nodes[drag.handle.idx()].split.ratio == drag.start_ratio) return;
+        if (content) |area| if (!self.paneDividerOffStart(tab, drag, area)) {
+            tab.tree.resizeInPlace(drag.handle, drag.start_ratio);
+            self.layoutPaneDividerStep();
+            return;
+        };
+        if (!self.clearPaneDividerHistory(drag.tab_id, drag.press_sequence)) {
+            tab.tree.resizeInPlace(drag.handle, drag.start_ratio);
+            self.layoutPaneDividerStep();
+        }
+    }
+
+    /// Esc during a drag: the split goes back to the ratio the drag started
+    /// from, and the history is kept. A drag whose tree was replaced after
+    /// it moved cannot be put back and counts as a change instead.
+    pub fn cancelPaneDividerDrag(self: *Host) void {
+        const drag = self.pane_divider_drag orelse return;
+        self.pane_divider_drag = null;
+        self.pane_divider_press = null;
+        self.pane_divider_button_held = true;
+        if (drag.moved) self.settlePaneDividerRepaints();
+        const tab = self.paneDividerDragTab(drag) orelse {
+            if (drag.off_start) _ = self.clearPaneDividerHistory(drag.tab_id, drag.press_sequence);
+            return;
+        };
+        if (tab.tree.nodes[drag.handle.idx()].split.ratio == drag.start_ratio) return;
+        tab.tree.resizeInPlace(drag.handle, drag.start_ratio);
+        self.layoutPaneDividerStep();
+    }
+
+    /// Lay the panes out for a divider step. One pane the step resizes
+    /// paints synchronously on its WM_SIZE and the others queue
+    /// (`surface_presentation.paneDividerStepRepaintMode`): a stream of
+    /// WM_MOUSEMOVE outranks queued WM_PAINT, but a synchronous paint per
+    /// resized pane would wait for vsync once each, on every move. The
+    /// drag's end catches every pane up (`settlePaneDividerRepaints`).
+    fn layoutPaneDividerStep(self: *Host) void {
+        self.pane_divider_step_paints = 1;
+        defer self.pane_divider_step_paints = null;
+        runUiActionOrLog("pane divider layout failed", self.layout());
+    }
+
+    /// After a drag that changed the panes, resize-settle repaints bring
+    /// every pane up to date, as after WM_EXITSIZEMOVE, within settle
+    /// mode's bounds (renderer.md, 2026-10-10).
+    fn settlePaneDividerRepaints(self: *Host) void {
+        self.startResizeSettleRepaints();
+    }
+
+    /// While a drag's tree is still valid, reread whether its divider sits
+    /// off its start pixel in the panes' current rectangle. A layout the
+    /// drag did not make (WM_SIZE, an overlay opening) moves the pixels
+    /// without a drag step, and a tree replaced before the next step is
+    /// decided by this value (`dropPaneDividerDrag`); once the tree is
+    /// replaced, it keeps the last value read on the valid tree.
+    fn refreshPaneDividerOffStart(self: *Host) void {
+        const drag = if (self.pane_divider_drag) |*active| active else return;
+        const tab = self.paneDividerDragTab(drag.*) orelse return;
+        const content = self.paneDividerContent() orelse return;
+        drag.off_start = self.paneDividerOffStart(tab, drag.*, content);
+    }
+
+    fn releasePaneDividerCapture(self: *Host) void {
+        const hwnd = self.hwnd orelse return;
+        if (sys.GetCapture() == hwnd) _ = sys.ReleaseCapture();
+    }
+
+    /// Double-click on a divider: that split takes the ratio `equalize_splits`
+    /// gives it (its sides weighted by their panes), one change of the split
+    /// like a drag. `equalize_splits` itself still equalizes the whole tab.
+    fn equalizePaneDivider(self: *Host, tab: *Tab, handle: SplitTreeSurface.Node.Handle) void {
+        const ratio = PaneDividers.equalRatio(&tab.tree, handle) orelse return;
+        if (ratio == tab.tree.nodes[handle.idx()].split.ratio) return;
+        if (!self.clearPaneDividerHistory(tab.id, self.app.next_undo_sequence)) return;
+        tab.tree.resizeInPlace(handle, ratio);
+        self.layoutPaneDividerStep();
+        self.settlePaneDividerRepaints();
+    }
+
     pub fn layout(self: *Host) !void {
         // Every structural change ends in a layout, including the ones that
         // fail or return before placing panes.
         defer self.syncSplitDim();
+        self.refreshPaneDividerOffStart();
         const rect = (try self.layoutClientRect()) orelse return;
         var chrome_layout_changed = false;
         if (!self.layoutChromeForRect(rect, &chrome_layout_changed)) return;
@@ -10593,8 +12587,9 @@ pub const Host = struct {
                 entry.view.syncContentScaleToHostDpi();
             }
         } else {
-            var spatial = try active_tab.tree.spatial(self.app.core_app.alloc);
-            defer spatial.deinit(self.app.core_app.alloc);
+            const alloc = if (builtin.is_test) self.test_layout_alloc orelse self.app.core_app.alloc else self.app.core_app.alloc;
+            var spatial = try active_tab.tree.spatial(alloc);
+            defer spatial.deinit(alloc);
             const has_multi_panes = active_tab.leafCount() > 1;
             // Panes already on screen are placed before the hidden ones are
             // shown: leaving a zoom, the zoomed pane shrinks to its slot first,
@@ -10690,6 +12685,7 @@ test "win32 overlayTextNeedsRefill refills on a tab switch and keeps typing othe
     try std.testing.expect(!overlayTextNeedsRefill(.search, one, two));
     try std.testing.expect(!overlayTextNeedsRefill(.command_palette, one, two));
     try std.testing.expect(!overlayTextNeedsRefill(.tab_overview, one, two));
+    try std.testing.expect(!overlayTextNeedsRefill(.save_layout, one, two));
 }
 
 test "win32 buildHostAwareBaseTitle prefixes host tab position" {
@@ -10900,9 +12896,9 @@ test "win32 settings patch persists a palette theme selection" {
     defer pending.deinit();
     try Host.setConfigTheme(&pending, "0x96f");
 
-    var edited: std.StaticBitSet(std.enums.values(ConfigKey).len) = .initEmpty();
-    edited.set(@intFromEnum(ConfigKey.theme));
-    var patched: std.ArrayListUnmanaged(u8) = .{};
+    var edited: std.StaticBitSet(std.enums.values(ConfigKey).len) = .empty;
+    edited.set(@backingInt(ConfigKey.theme));
+    var patched: std.ArrayListUnmanaged(u8) = .empty;
     defer patched.deinit(testing.allocator);
     try patchOrAppendEdits(
         testing.allocator,
@@ -10957,8 +12953,8 @@ test "win32 a palette theme preview drops the startup launch-layout it parses ag
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "preview-theme", .data = "background = #102030\n" });
-    const theme = try tmp.dir.realpathAlloc(alloc, "preview-theme");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "preview-theme", .data = "background = #102030\n" });
+    const theme = try tmp.dir.realPathFileAlloc(std.testing.io, "preview-theme", alloc);
     defer alloc.free(theme);
 
     // What `loadPaletteThemeConfig` has before it finishes: the command line,
@@ -10971,7 +12967,14 @@ test "win32 a palette theme preview drops the startup launch-layout it parses ag
     try preview.loadIter(alloc, &args);
     var running = try configpkg.Config.default(alloc);
     defer running.deinit();
+    running.@"auto-update" = .off;
+    running.@"auto-update-channel" = .stable;
+    running.@"auto-update-feed-url" = "https://mirror.example/latest";
     try Host.finishPaletteThemeConfig(&preview, &running, theme);
+    try std.testing.expectEqual(configpkg.Config.AutoUpdate.off, preview.@"auto-update".?);
+    try std.testing.expect(preview.@"auto-update-channel" == .stable);
+    try std.testing.expectEqualStrings(running.@"auto-update-feed-url".?, preview.@"auto-update-feed-url".?);
+    try std.testing.expect(running.@"auto-update-feed-url".?.ptr != preview.@"auto-update-feed-url".?.ptr);
     // The theme loaded, so `finalize` replayed the command line over it.
     try std.testing.expectEqual(@as(u8, 0x10), preview.background.r);
     // `swapRuntimeConfigFromPalette` installs this as the app config, which
@@ -10984,8 +12987,8 @@ test "win32 a palette theme preview keeps the running profile definitions until 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "preview-theme", .data = "background = #102030\n" });
-    const theme = try tmp.dir.realpathAlloc(alloc, "preview-theme");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "preview-theme", .data = "background = #102030\n" });
+    const theme = try tmp.dir.realPathFileAlloc(std.testing.io, "preview-theme", alloc);
     defer alloc.free(theme);
 
     // The running config, which the hosts' lists were built from.
@@ -11148,6 +13151,507 @@ test "win32 palette theme commit mutates pending without losing rollback source"
 
     try std.testing.expectEqualStrings("Original Theme", original.theme.?.light);
     try std.testing.expectEqualStrings("Committed Theme", pending.theme.?.light);
+}
+
+test "win32 a palette pick with no live preview keeps the catalog's config alive with a clone it does not show" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const host = fixture.newest().host.?;
+
+            // Before a pick's save reloads, the catalog's config is kept and
+            // the app takes a clone of the config shown, which shows nothing
+            // new: no theme rebuild, so no window applies it. Shown, it
+            // rebuilt the theme and applied every window once.
+            try std.testing.expect(host.palette_catalog_config_source == .live);
+            const rebuilds = app.theme_rebuilds;
+            const revision = app.config_revision;
+            try host.detachLivePaletteCatalogConfig();
+            try std.testing.expectEqual(rebuilds, app.theme_rebuilds);
+            try std.testing.expect(app.config_revision != revision);
+            try std.testing.expect(host.palette_catalog_config_source == .retained);
+            host.resetPaletteCatalogConfigOwner();
+        }
+    }.body);
+}
+
+/// The geometry the `command-palette-hint` tests check, in a window sized so
+/// that the row the hint line gives back makes room for one more result row:
+/// in a tall window both bands leave room for `palette_max_visible_rows`, and
+/// the palette's row count could not tell them apart.
+const PaletteBandTest = struct {
+    /// Where the band starts, under the tab strip.
+    band_top: i32,
+    /// The terminal's top with no overlay open.
+    closed_top: i32,
+    /// The query row and the line under it.
+    both_rows: i32,
+    /// The query row alone in its panel: 4 above it, 24 for it, 4 under it
+    /// in the panel and 6 under the panel.
+    query_row: i32,
+
+    const rows_under_both: usize = 2;
+    const rows_under_query: usize = 3;
+
+    fn init(host: *Host, pane: anytype) !PaletteBandTest {
+        const hwnd = host.hwnd orelse return error.SkipZigTest;
+        const band_top = host.contentBands(host.tabBarHeight(), 0, 0).overlay_top;
+        const both_rows = host.scaled(58);
+        const query_row = host.scaled(38);
+        const row_h = host.scaled(palette_row_height);
+        // Under both rows, room for two result rows and all but half the
+        // line's height of a third: without the line, the third fits.
+        const room = 3 * row_h - @divTrunc(both_rows - query_row, 2);
+        const client_bottom = band_top + both_rows + host.scaled(8) + room;
+        var client: RECT = undefined;
+        var outer: RECT = undefined;
+        if (sys.GetClientRect(hwnd, &client) == 0 or sys.GetWindowRect(hwnd, &outer) == 0) return error.SkipZigTest;
+        _ = sys.SetWindowPos(
+            hwnd,
+            null,
+            0,
+            0,
+            outer.right - outer.left,
+            outer.bottom - outer.top + client_bottom - client.bottom,
+            c.SWP_NOMOVE | c.SWP_NOZORDER | c.SWP_NOACTIVATE,
+        );
+        if (sys.GetClientRect(hwnd, &client) == 0) return error.SkipZigTest;
+        try std.testing.expectEqual(client_bottom, client.bottom);
+        try host.layout();
+        return .{
+            .band_top = band_top,
+            .closed_top = pane.placement.rect.top,
+            .both_rows = both_rows,
+            .query_row = query_row,
+        };
+    }
+
+    /// Every reader of the band's height sees `band`: the bands chrome
+    /// paint draws from (`chromeBands`), the results list, the terminal, and
+    /// the rows the palette counts room for (`paletteListRowCapacity`).
+    fn expectBand(self: PaletteBandTest, host: *Host, pane: anytype, band: i32) !void {
+        const bands = host.chromeBands();
+        try std.testing.expectEqual(self.band_top + band, bands.inspector_top);
+        try std.testing.expectEqual(self.band_top + band, host.palette_list_placement.rect.top);
+        try std.testing.expectEqual(self.closed_top + band, pane.placement.rect.top);
+        try std.testing.expectEqual(bands.content_top, pane.placement.rect.top);
+        const rows = if (band == self.both_rows) rows_under_both else rows_under_query;
+        try std.testing.expectEqual(rows, host.paletteListRowCapacity());
+    }
+};
+
+test "win32 command-palette-hint = false takes the palette's hint line and its row away, and a message brings the row back" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.runOnHiddenDesktop(struct {
+        /// The status line chrome paint draws under the query, from the
+        /// same facts paint reads.
+        fn feedback(arena: Allocator, host: *Host) ![]const u8 {
+            return (try overlay_view.compose(arena, host.overlayFacts(""))).feedback;
+        }
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            // The palette opens with no catalog: building one lists the
+            // user's theme and layout folders.
+            const catalog = host.palette_catalog;
+            host.palette_catalog = null;
+            defer host.palette_catalog = catalog;
+            const geometry = try PaletteBandTest.init(host, pane);
+
+            // By default the line and its row are there: the results list
+            // and the terminal start under both.
+            try host.showOverlay(.command_palette, null);
+            try geometry.expectBand(host, pane, geometry.both_rows);
+            try std.testing.expect(std.mem.indexOf(u8, try feedback(arena, host), "Type to search") != null);
+            host.hideOverlay();
+            try std.testing.expectEqual(geometry.closed_top, pane.placement.rect.top);
+
+            // Turned off, the line goes and so does its row: the list and
+            // the terminal move up under the query row.
+            app.config.@"command-palette-hint" = false;
+            try host.showOverlay(.command_palette, null);
+            try std.testing.expectEqualStrings("", try feedback(arena, host));
+            try geometry.expectBand(host, pane, geometry.query_row);
+
+            // A message the palette raises has no other place on screen
+            // while it is open, so the row comes back for it, and the
+            // terminal moves down under it (`setBanner` lays the window out
+            // again)...
+            try host.setBanner(.err, "Tab is no longer available; reopen the palette.");
+            try std.testing.expectEqualStrings("Error: Tab is no longer available; reopen the palette.", try feedback(arena, host));
+            try geometry.expectBand(host, pane, geometry.both_rows);
+            // ... and goes again with it, as the next keystroke clears it
+            // (`syncCommandPaletteBanner`).
+            try host.setBanner(.none, null);
+            try std.testing.expectEqualStrings("", try feedback(arena, host));
+            try geometry.expectBand(host, pane, geometry.query_row);
+            host.hideOverlay();
+            try std.testing.expectEqual(geometry.closed_top, pane.placement.rect.top);
+        }
+    }.body);
+}
+
+test "win32 a palette theme preview whose theme sets command-palette-hint moves the terminal with the band, and its revert moves it back" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            const catalog = host.palette_catalog;
+            host.palette_catalog = null;
+            defer host.palette_catalog = catalog;
+            const geometry = try PaletteBandTest.init(host, pane);
+
+            // The palette opens with the key on...
+            try host.showOverlay(.command_palette, null);
+            try geometry.expectBand(host, pane, geometry.both_rows);
+
+            // ... and a theme whose file sets it off is previewed. A theme
+            // file is a config file: it changes the key for as long as the
+            // preview runs, with the tab strip and the decorations as they
+            // were, so nothing else lays the window out. Before, the band
+            // and the list moved up a row and the terminal stayed under
+            // both rows.
+            var previewed = try app.config.clone(std.testing.allocator);
+            previewed.@"command-palette-hint" = false;
+            host.showPaletteThemePreview(previewed);
+            try std.testing.expect(!app.config.@"command-palette-hint");
+            try geometry.expectBand(host, pane, geometry.query_row);
+
+            // The palette stays open when a preview is taken back without
+            // closing it (High Contrast, or a row that is no theme).
+            host.revertPaletteThemePreview();
+            try std.testing.expect(app.config.@"command-palette-hint");
+            try geometry.expectBand(host, pane, geometry.both_rows);
+            host.hideOverlay();
+            try std.testing.expectEqual(geometry.closed_top, pane.placement.rect.top);
+        }
+    }.body);
+}
+
+test "win32 with command-palette-hint = false, a message up when the palette opens costs it no extra paint" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.runOnHiddenDesktop(struct {
+        const Paints = struct {
+            threadlocal var count: usize = 0;
+            threadlocal var previous: WNDPROC = undefined;
+            fn proc(h: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRESULT {
+                thread_role.assertWindowProc();
+                if (msg == c.WM_PAINT) count += 1;
+                return sys.CallWindowProcW(previous, h, msg, wp, lp);
+            }
+        };
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.config.@"command-palette-hint" = false;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            const hwnd = host.hwnd.?;
+            const catalog = host.palette_catalog;
+            host.palette_catalog = null;
+            defer host.palette_catalog = catalog;
+            const geometry = try PaletteBandTest.init(host, pane);
+            // Makes the overlay's controls.
+            try host.showOverlay(.command_palette, null);
+            host.hideOverlay();
+
+            Paints.previous = @ptrFromInt(@as(usize, @intCast(sys.SetWindowLongPtrW(hwnd, c.GWLP_WNDPROC, @intCast(@intFromPtr(&Paints.proc))))));
+            defer _ = sys.SetWindowLongPtrW(hwnd, c.GWLP_WNDPROC, @intCast(@intFromPtr(Paints.previous)));
+
+            Paints.count = 0;
+            try host.showOverlay(.command_palette, null);
+            const quiet = Paints.count;
+            try std.testing.expect(quiet > 0);
+            host.hideOverlay();
+
+            // The open clears a message that is up (`setOverlayDefaultBanner`)
+            // before it shows its controls, which drops the band's second
+            // row. That is the open's own layout and paint, not one more:
+            // before, `setBanner` laid the window out and painted it there,
+            // halfway through the open.
+            try host.setBanner(.info, "Layout saved.");
+            Paints.count = 0;
+            try host.showOverlay(.command_palette, null);
+            try std.testing.expectEqual(quiet, Paints.count);
+            try std.testing.expect(host.banner_text == null);
+            try geometry.expectBand(host, pane, geometry.query_row);
+            host.hideOverlay();
+        }
+    }.body);
+}
+
+/// The heavy session the palette catalog's capacities are sized for (the
+/// 2026-11-20 PALETTE-CAPACITY entry in chrome-overlays.md): one window of
+/// 64 tabs of two panes each, a profile list at discovery's SSH bound and 32
+/// more, every Settings row, a full recent-action list and the default
+/// commands. Every row but the themes' comes first or is reserved before them
+/// (`rebuildPaletteList`); themes get what is left, and a full saved-layouts
+/// folder still fits after them.
+const PaletteCapacityTest = struct {
+    const tabs: usize = 64;
+    const panes_per_tab: usize = 2;
+    /// `windows_ssh_hosts.max_hosts`, the most SSH hosts discovery lists, and
+    /// 32 for the local shells, WSL distros, Visual Studio shells and user
+    /// profiles.
+    const profiles: usize = @import("../../config/windows_ssh_hosts.zig").max_hosts + 32;
+    const layouts = @import("../win32_layouts.zig").max_palette_entries;
+    const Kind = win32_palette.catalog.Kind;
+
+    /// A run whose `themes` installed themes must all reach the catalog.
+    fn listsEvery(comptime themes: usize) fn () anyerror!void {
+        return struct {
+            fn body() anyerror!void {
+                return run(themes);
+            }
+        }.body;
+    }
+
+    fn run(comptime theme_count: usize) !void {
+        var fixture: win32.WindowStartTestApp = .{};
+        try fixture.init();
+        defer fixture.deinit();
+        const app = &fixture.app;
+        try app.createWindow(default_title);
+        var pane = fixture.newest();
+        const host = pane.host.?;
+        while (true) {
+            const found = Host.findTabForSurface(pane).?;
+            const split = try app.createWindowSurface(&app.config, default_title, .{
+                .host_id = host.id,
+                .tab_id = found.tab.id,
+                .clone_state_from = pane,
+                .split_direction = .right,
+            });
+            app.activateSurface(split);
+            if (host.tabs.items.len == tabs) break;
+            pane = try app.createWindowSurface(&app.config, default_title, .{ .host_id = host.id });
+            app.activateSurface(pane);
+        }
+        // The stand-in core has no id; core init gives each pane its own,
+        // which keys its palette row.
+        var pane_id: u64 = 0x7000;
+        for (host.tabs.items) |*tab| {
+            var panes = tab.tree.iterator();
+            while (panes.next()) |entry| : (pane_id += 1) entry.view.core().id = pane_id;
+        }
+
+        // The window's profile list, as discovery leaves it (the host frees
+        // it), so the build asks no discovery.
+        var profile_list: [profiles]windows_shell.Profile = undefined;
+        var profile_keys: [profiles][16]u8 = undefined;
+        for (&profile_list, &profile_keys, 0..) |*profile, *key, index| {
+            profile.* = .{
+                .kind = .ssh,
+                .key = try std.fmt.bufPrint(key, "ssh:host-{d}", .{index}),
+                .label = "SSH host",
+                .command = .{ .direct = &.{} },
+            };
+        }
+        host.profiles = try windows_shell.cloneProfiles(app.core_app.alloc, &profile_list);
+        host.profiles_complete = true;
+
+        // A full recent-action list, of distinct commands the palette lists
+        // (`catalog.listsAction`: not `open_config:new_window`).
+        const snap = host.paletteSnapshot();
+        defer app.palette_mru = @splat(null);
+        var recent: usize = 0;
+        var listed_commands: usize = 0;
+        for (snap.cvals) |cval| {
+            if (win32_palette.catalog.listsAction(std.mem.span(cval.action))) listed_commands += 1;
+        }
+        try std.testing.expect(listed_commands < snap.commands.len);
+        for (snap.cvals) |cval| {
+            if (recent == app.palette_mru.len) break;
+            const action = std.mem.span(cval.action);
+            if (!win32_palette.catalog.listsAction(action)) continue;
+            for (app.palette_mru[0..recent]) |slot| {
+                if (std.mem.eql(u8, slot.?, action)) break;
+            } else {
+                app.palette_mru[recent] = action;
+                recent += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, app.palette_mru.len), recent);
+
+        var theme_names: [theme_count][16]u8 = undefined;
+        var themes: [theme_count]themepkg.Entry = undefined;
+        for (&themes, &theme_names, 0..) |*theme, *name, index| {
+            theme.* = .{ .location = .resources, .path = "", .name = try std.fmt.bufPrint(name, "Theme {d:0>4}", .{index}) };
+        }
+        palette_controller.test_installed_themes = &themes;
+        defer palette_controller.test_installed_themes = null;
+        host.rebuildPaletteList();
+
+        const catalog = &host.palette_catalog.?;
+        var kinds = std.EnumArray(Kind, usize).initFill(0);
+        var transfers: usize = 0;
+        for (catalog.items(), catalog.payload_storage[0..catalog.items().len]) |item, payload| {
+            kinds.getPtr(item.id.kind).* += 1;
+            if (payload == .action and payload.action.tab_transfer != null) transfers += 1;
+        }
+        // No installed theme is left out.
+        try std.testing.expectEqual(theme_count, kinds.get(.theme));
+        // The session is as heavy as it says: every other tab can move into
+        // the front tab's pane four ways.
+        try std.testing.expectEqual(tabs, kinds.get(.tab));
+        try std.testing.expectEqual(tabs * panes_per_tab, kinds.get(.pane));
+        try std.testing.expectEqual((tabs - 1) * 4, transfers);
+        try std.testing.expectEqual(listed_commands + transfers, kinds.get(.action));
+        try std.testing.expectEqual(profiles, kinds.get(.profile));
+        try std.testing.expectEqual(std.enums.values(win32_settings.SettingField).len, kinds.get(.setting));
+        try std.testing.expectEqual(@as(usize, win32_palette.catalog.reviewed_help.len), kinds.get(.help));
+        try std.testing.expectEqual(@as(usize, app.palette_mru.len), kinds.get(.recent_command));
+        // A test has no layouts folder; a full one still fits after the
+        // themes, in items and in labels (each tab, pane and theme holds one).
+        try std.testing.expectEqual(@as(usize, 0), kinds.get(.layout));
+        try std.testing.expectEqual(tabs + tabs * panes_per_tab + theme_count, host.palette_catalog_label_count);
+        try std.testing.expect(catalog.capacity() - catalog.items().len >= layouts);
+        try std.testing.expect(host.palette_catalog_labels.len - host.palette_catalog_label_count >= layouts);
+    }
+};
+
+test "win32 the palette lists all 590 themes of the bundled pin in a window of 64 split tabs with every profile, Settings row and recent action" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.runOnHiddenDesktop(PaletteCapacityTest.listsEvery(590));
+}
+
+test "win32 the palette lists all 819 themes of upstream v1.4.0's pin in a window of 64 split tabs with every profile, Settings row and recent action" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.runOnHiddenDesktop(PaletteCapacityTest.listsEvery(819));
+}
+
+test "win32 the palette catalog's inline storage is what its capacities add to the Host, and the Host stays under 1 MiB" {
+    // Each catalog slot (an item and its payload) and each label is held
+    // inline in the Host, which production allocates (`App.createHost`) and
+    // tests keep on their stacks, a few at a time (16 MiB reserved).
+    // The Host was 272,736 bytes at 768 and 768, and is 594,272 now.
+    const slot_bytes = @sizeOf(PaletteItem) + @sizeOf(PalettePayload);
+    const catalog_bytes = @sizeOf(@FieldType(Host, "palette_catalog_items")) +
+        @sizeOf(@FieldType(Host, "palette_catalog_payloads")) +
+        @sizeOf(@FieldType(Host, "palette_catalog_labels"));
+    try std.testing.expectEqual(
+        palette_catalog_capacity * slot_bytes + palette_catalog_label_capacity * palette_catalog_label_bytes,
+        catalog_bytes,
+    );
+    // 2048 slots of 200 bytes and 1280 labels of 128: 560 KiB, from 246 KiB
+    // at 768 and 768.
+    try std.testing.expectEqual(@as(usize, 573_440), catalog_bytes);
+    try std.testing.expect(@sizeOf(Host) <= 1024 * 1024);
+}
+
+test "win32 the tab overview's toggle ends what is open first: a palette's theme preview and catalog, a confirm prompt's pending operation" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.runOnHiddenDesktop(struct {
+        var cancels: usize = 0;
+
+        fn accept(_: ?*anyopaque) void {}
+
+        fn cancel(_: ?*anyopaque, reason: overlay_session.ConfirmCancelReason) void {
+            std.debug.assert(reason == .dismissed);
+            cancels += 1;
+        }
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.config.@"background-opacity" = 0.5;
+            try app.createWindow(default_title);
+            const first_pane = fixture.newest();
+            const first = first_pane.host.?;
+            try app.createWindow(default_title);
+            const second = fixture.newest().host.?;
+
+            // The first window's palette, with one row in its catalog (the
+            // palette opens with no catalog: building one lists the user's
+            // theme and layout folders) and a theme preview. The tab
+            // overview's toggle then replaces it: the palette ends as Escape
+            // ends it, the preview reverted and the catalog empty, letting
+            // go of the config. Before, both stayed with the window in
+            // `.tab_overview`, which the next palette's open, looking for
+            // `.command_palette`, left alone: two live previews, and a
+            // catalog borrowing a config the other palette's swaps free.
+            const catalog = first.palette_catalog;
+            first.palette_catalog = null;
+            try first.showOverlay(.command_palette, null);
+            first.palette_catalog = catalog;
+            try std.testing.expect(first.appendPaletteDescriptor(.{
+                .item = .{
+                    .id = win32_palette.catalog.actionStableId("Row", "text:row"),
+                    .title = "Row",
+                    .subtitle = "",
+                    .keywords = "text:row",
+                },
+                .payload = .{ .action = .{ .snapshot_index = 0, .action = "text:row" } },
+            }));
+            try std.testing.expectEqual(@as(usize, 1), first.palette_catalog.?.items().len);
+            var previewed = try app.config.clone(std.testing.allocator);
+            previewed.@"background-opacity" = 0.7;
+            first.showPaletteThemePreview(previewed);
+            try std.testing.expect(first.palette_catalog_config_source == .preview_original);
+            try std.testing.expect(try first_pane.toggleTabOverview());
+            try std.testing.expect(first.overlay_mode == .tab_overview);
+            try std.testing.expectEqual(@as(usize, 0), first.palette_catalog.?.items().len);
+            try std.testing.expect(first.palette_theme_preview_original == null);
+            try std.testing.expect(first.palette_catalog_config_source == .live);
+            try std.testing.expect(first.palette_catalog_retained_config == null);
+            try std.testing.expectEqual(@as(f64, 0.5), app.config.@"background-opacity");
+
+            // Another window's palette opens and previews: its original is
+            // the saved config, and it is the one palette open.
+            second.palette_catalog = null;
+            try second.showOverlay(.command_palette, null);
+            var other = try app.config.clone(std.testing.allocator);
+            other.@"background-opacity" = 0.8;
+            second.showPaletteThemePreview(other);
+            try std.testing.expectEqual(@as(f64, 0.5), second.palette_theme_preview_original.?.@"background-opacity");
+            var open: usize = 0;
+            for (app.registry.hosts.items) |host| {
+                if (host.overlay_mode == .command_palette) open += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), open);
+            second.hideOverlay();
+            first.hideOverlay();
+            try std.testing.expectEqual(@as(f64, 0.5), app.config.@"background-opacity");
+
+            // A confirm prompt the toggle replaces releases its pending
+            // operation, as any other overlay's open does (`.dismissed`).
+            // Before, the payload stayed under `.tab_overview`.
+            cancels = 0;
+            try first.showConfirm(.{ .title = "Close?", .body = "Body", .accept_label = "Close" }, &accept, &cancel, null);
+            try std.testing.expect(first.overlay_mode == .confirm);
+            try std.testing.expect(try first_pane.toggleTabOverview());
+            try std.testing.expect(first.overlay_mode == .tab_overview);
+            try std.testing.expect(first.confirm_payload == null);
+            try std.testing.expectEqual(@as(usize, 1), cancels);
+            first.hideOverlay();
+        }
+    }.body);
 }
 
 test "win32 a clicked search button's tooltip stays down until the button is left, hidden or destroyed" {

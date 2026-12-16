@@ -24,7 +24,7 @@ const Face = font.Face;
 const Glyph = font.Glyph;
 const Library = font.Library;
 const Presentation = font.Presentation;
-const RenderOptions = font.face.RenderOptions;
+const RenderOptions = font.Glyph.RenderOptions;
 const SpriteFace = font.SpriteFace;
 const Style = font.Style;
 
@@ -554,7 +554,7 @@ test "getIndex box glyph" {
     // Should find a box glyph
     const idx = r.getIndex(alloc, 0x2500, .regular, null).?;
     try testing.expectEqual(Style.regular, idx.style);
-    try testing.expectEqual(@intFromEnum(Collection.Index.Special.sprite), idx.idx);
+    try testing.expectEqual(@backingInt(Collection.Index.Special.sprite), idx.idx);
 }
 
 test "getIndex nerd font PUA fallback order" {

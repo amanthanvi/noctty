@@ -10,6 +10,7 @@ param(
     [switch]$SplitDimOnly,
     [switch]$PreeditCaretOnly,
     [switch]$PaletteThemeOnly,
+    [switch]$KittyAnimationOnly,
     [switch]$Driver,
     [string]$RealProfile = '',
     [string]$DesktopName = ''
@@ -67,6 +68,7 @@ if (!$Driver) {
         if ($SplitDimOnly) { $command += ' -SplitDimOnly' }
         if ($PreeditCaretOnly) { $command += ' -PreeditCaretOnly' }
         if ($PaletteThemeOnly) { $command += ' -PaletteThemeOnly' }
+        if ($KittyAnimationOnly) { $command += ' -KittyAnimationOnly' }
         if (![RendererNative]::CreateProcessW($exe, [Text.StringBuilder]::new($command), [IntPtr]::Zero, [IntPtr]::Zero, $false, 0x08004000, [IntPtr]::Zero, $PSScriptRoot, [ref]$si, [ref]$pi)) { throw 'Hidden driver CreateProcess failed.' }
         Write-Output "Hidden renderer driver PID=$($pi.pid) desktop=$DesktopName"
         $wait = [Diagnostics.Stopwatch]::StartNew()
@@ -222,6 +224,30 @@ function Invoke-Case([string]$Label, [string]$Backend, [hashtable]$ExtraEnvironm
             return @{ path = $image; status = $status; pixels = $pixels }
         }
         $case.initial = & $capture 'initial'
+        if ($ExtraEnvironment['NOCTTY_RENDERER_TEST_ANIMATION'] -eq '1') {
+            if ($case.initial.status.backend -ne 'opengl') { throw 'Kitty animation requires OpenGL.' }
+            # Read the last target without requesting a redraw. Playback
+            # alone must change it, twice, and return to the first colour.
+            $case.animation = @()
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            foreach ($expected in @('ff0000', '0000ff', 'ff0000', '00ff00')) {
+                if ($expected -eq '00ff00') { [IO.File]::WriteAllText($environment.NOCTTY_RENDERER_READY_PATH + '.stop', '') }
+                do {
+                    Start-Sleep -Milliseconds 85
+                    $frame = & $capture ('kitty-' + $case.animation.Count) -NoReplay
+                    if ($clock.Elapsed.TotalSeconds -gt 30) { throw "Kitty playback never reached #$expected." }
+                } until ($frame.pixels.dominant -eq $expected)
+                $case.animation += $frame
+            }
+            # If s=1 were ignored the loop would alternate green and blue.
+            $steady = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                Start-Sleep -Milliseconds 85
+                $frame = & $capture 'kitty-stopped' -NoReplay
+                if ($frame.pixels.dominant -ne '00ff00') { throw 'Kitty playback continued after stop.' }
+            } while ($steady.ElapsedMilliseconds -lt 1500)
+            $case.stopped = $frame
+        }
         if ($OpenGLStartupFallback) {
             if ($case.initial.status.backend -ne 'd3d11' -or !$case.initial.status.opengl_unavailable -or $case.initial.status.opengl_context) { throw 'Unavailable OpenGL did not fall back, cache its failure, and release WGL.' }
             if ($case.fallbackBanner -notmatch 'OpenGL could not start.*Custom shaders and images are not available.*renderer') {
@@ -844,12 +870,16 @@ function Invoke-PaletteThemeCases {
     Invoke-PaletteThemeCase 'palette-theme-hardware' 'd3d11'
     Invoke-PaletteThemeCase 'palette-theme-warp' 'd3d11-warp'
 }
+function Invoke-KittyAnimationCase {
+    $result.runs += Invoke-Case 'kitty-animation' 'opengl' @{ NOCTTY_RENDERER_TEST_ANIMATION = '1' } -HideCursor
+}
 try {
     # The split-dim, preedit and palette theme cases include OpenGL runs, so
     # they need an OpenGL 4.3 driver.
     if ($SplitDimOnly) { Invoke-SplitDimCases; $result.status = 'pass'; return }
     if ($PreeditCaretOnly) { Invoke-PreeditCaretCases; $result.status = 'pass'; return }
     if ($PaletteThemeOnly) { Invoke-PaletteThemeCases; $result.status = 'pass'; return }
+    if ($KittyAnimationOnly) { Invoke-KittyAnimationCase; $result.status = 'pass'; return }
     # These cases need no GL driver and run on x64 and native ARM64 CI too.
     $startupFallback = Invoke-Case 'opengl-startup-fallback' 'opengl' @{NOCTTY_RENDERER_FAIL_OPENGL_VERSION='1'} -OpenGLStartupFallback
     $result.runs += $startupFallback
@@ -871,6 +901,7 @@ try {
         return
     }
     $gl = Invoke-Case 'opengl' 'opengl'; $result.runs += $gl
+    Invoke-KittyAnimationCase
     $hardware = Invoke-Case 'hardware' 'd3d11' @{ NOCTTY_RENDERER_TEST_PRESENT_STATUS = '1' } -Lifecycle; $result.runs += $hardware
     if ($hardware.initial.status.last_present_status -ne 0x087A0007 -or $hardware.initial.status.composition_commits -lt 1 -or $hardware.initial.status.presents -lt 1) { throw 'Successful nonzero Present status did not commit and complete startup.' }
     if ($RequireHardware -and $hardware.initial.status.warp) { throw 'Hardware required, but adapter selection used WARP.' }
@@ -899,7 +930,7 @@ try {
     if ($lostAll.afterFailure.status.backend -ne 'opengl') { throw 'Device recovery failure did not select OpenGL.' }
     $multiPane = Invoke-Case 'multi-pane-power-saver' 'd3d11' @{} @('power-saver-rendering=on', 'unfocused-render-fps=10') -MultiPane; $result.runs += $multiPane
     $stream = Invoke-Case 'stream-power-saver' 'd3d11' @{} @('power-saver-rendering=on', 'unfocused-render-fps=10') -Streaming; $result.runs += $stream
-    $shaderPath = Join-Path $OutputDirectory 'passthrough.glsl'
+    $shaderPath = Join-Path $OutputDirectory 'renderer-parity-shader.glsl'
     Set-Content -LiteralPath $shaderPath -Value 'void mainImage(out vec4 fragColor, in vec2 fragCoord) { fragColor = texture(iChannel0, fragCoord / iResolution.xy); }'
     $shader = Invoke-Case 'shader-fallback' 'd3d11' @{} @('custom-shader=' + $shaderPath, 'custom-shader-animation=false'); $result.runs += $shader
     if ($shader.initial.status.backend -ne 'opengl') { throw 'Custom shader did not select OpenGL.' }

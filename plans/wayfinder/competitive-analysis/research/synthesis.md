@@ -482,14 +482,17 @@ object.**
 
 **C28. SmartScreen/signing reputation hardening.**
 
-- _What:_ Sign every release consistently (SignPath Foundation or equivalent) and build SmartScreen file-hash reputation over time — EV certificates no longer grant instant SmartScreen reputation (Microsoft removed that privilege in 2024; reputation now accrues per file hash) — and sign or attest the portable ZIP container.
+- _What:_ Sign each Windows release and attest the portable ZIP.
 - _Evidence:_ `[ala]` §3/§10.5 (unsigned since 2021; SignPath proposal
   [#8725](https://github.com/alacritty/alacritty/issues/8725)); `[rio]` §3
   ("click Run anyway" docs); `[conemu]` §9 (AV reputation death spiral);
   status.md's own caveat (SmartScreen can still warn).
-- _Why:_ The last trust gap in an otherwise best-in-field distribution story; SmartScreen warnings kill first installs, and only consistent signing plus accumulated hash reputation makes them fade.
+- _Why:_ A verified publisher helps users evaluate a first download.
+  SmartScreen can still warn while a download builds reputation.
 - _Cost:_ S/M.
-- _Recommendation:_ **Adopt.**
+- _Outcome:_ **Implemented.** Releases after v1.4.102 use Azure Artifact
+  Signing. GitHub attests the portable ZIP. See the
+  [verification guide](../../../../docs/verify-release.md).
 
 **C29. Portable mode + portable-ZIP updater apply.**
 

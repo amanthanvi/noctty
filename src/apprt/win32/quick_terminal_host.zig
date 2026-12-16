@@ -27,6 +27,8 @@ const window_state = @import("window_state.zig");
 // Test dependencies.
 const CoreApp = @import("../../App.zig");
 const LPCWSTR = @import("../win32_types.zig").LPCWSTR;
+const terminal = @import("../../terminal/main.zig");
+const win32_program_status = @import("../win32_program_status.zig");
 const QuickTerminalToggleFixture = win32.test_support.QuickTerminalToggleFixture;
 const SplitTreeSurface = win32.SplitTreeSurface;
 const Surface = win32.Surface;
@@ -140,7 +142,13 @@ pub fn toggleQuickTerminal(self: *App) !void {
                     entry.view.setVisible(tab.tree.zoomed == null or tab.tree.zoomed.? == entry.handle);
                 }
             }
-            if (want_focus) surface.present();
+            // Present with focus ends in `activateSurface`'s sync. The
+            // passive reopen has none, and a status that changed while the
+            // window was hidden (nothing is sent to a window that is not
+            // shown) has not reached its taskbar button, which Windows gives
+            // an ordinary top-level window of this kind (no tool-window
+            // style, no owner).
+            if (want_focus) surface.present() else self.syncTaskbarProgressForHost(host.id);
         }
         return;
     }
@@ -752,6 +760,84 @@ test "win32 showing a host window by any other means ends its wait for toggle_vi
             try std.testing.expect(fixture.other.hidden_by_toggle);
             _ = hostWindowProc(hwnd, c.WM_SHOWWINDOW, 1, 0);
             try std.testing.expect(!fixture.other.hidden_by_toggle);
+        }
+    }.body);
+}
+
+/// Report `body` (an OSC 7501 body, with its number) from `surface`.
+fn sendStatus(app: *App, surface: *Surface, body: []const u8) !void {
+    var parser: terminal.osc.Parser = .init(std.testing.allocator);
+    defer parser.deinit();
+    parser.nextSlice(body);
+    try std.testing.expect(try app.performAction(
+        .{ .surface = surface.core() },
+        .program_status,
+        .{ .report = parser.end('\x1b').?.program_status.report },
+    ));
+}
+
+test "win32 the quick terminal's passive reopen sends a status changed while it was hidden to its taskbar button" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: QuickTerminalToggleFixture = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            defer fixture.surface.program_status.deinit(std.testing.allocator);
+            fixture.surface.core().config.progress_style = true;
+            try std.testing.expect(fixture.visible());
+            try std.testing.expect(fixture.host.taskbar_report == null);
+
+            // Dismissed, then a program in it blocks: no button to tell, so
+            // nothing is worked out.
+            try fixture.app.toggleQuickTerminal();
+            try std.testing.expect(!fixture.visible());
+            try sendStatus(&fixture.app, &fixture.surface, "7501;state=blocked");
+            try std.testing.expect(fixture.host.taskbar_report == null);
+
+            // The passive reopen (`quick-terminal-keyboard-interactivity =
+            // none`) presents nothing, and still brings the button up to date.
+            try fixture.app.toggleQuickTerminal();
+            try std.testing.expect(fixture.visible());
+            try std.testing.expectEqual(
+                @as(?win32_program_status.TaskbarReport, .{ .state = .pause, .progress = 100 }),
+                fixture.host.taskbar_report,
+            );
+
+            // Dismissed again, the program is answered: the button still
+            // shows the block until the reopen clears it.
+            try fixture.app.toggleQuickTerminal();
+            try std.testing.expect(!fixture.visible());
+            try sendStatus(&fixture.app, &fixture.surface, "7501;state=idle");
+            try std.testing.expect(fixture.host.taskbar_report != null);
+            try fixture.app.toggleQuickTerminal();
+            try std.testing.expect(fixture.visible());
+            try std.testing.expect(fixture.host.taskbar_report == null);
+        }
+    }.body);
+}
+
+test "win32 toggle_visibility brings a window's taskbar button up to date when it shows the window again" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: QuickTerminalToggleFixture = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            try fixture.app.registry.addHost(std.testing.allocator, &fixture.other);
+            // Its tab is detached, as in the tests above: laying out a tab
+            // needs chrome windows this fixture does not create. The button
+            // last showed a block that is gone by now.
+            var detached = fixture.host.tabs.orderedRemove(0);
+            defer detached.deinit();
+            fixture.host.taskbar_report = .{ .state = .pause, .progress = 100 };
+
+            try std.testing.expect(try fixture.app.performAction(.app, .toggle_visibility, {}));
+            try std.testing.expect(!fixture.visible());
+            try std.testing.expect(fixture.host.taskbar_report != null);
+            try std.testing.expect(try fixture.app.performAction(.app, .toggle_visibility, {}));
+            try std.testing.expect(fixture.visible());
+            try std.testing.expect(fixture.host.taskbar_report == null);
         }
     }.body);
 }

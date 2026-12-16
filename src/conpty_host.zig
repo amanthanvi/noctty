@@ -2,6 +2,8 @@
 //! disposable host/client pair, not a product session protocol.
 
 const std = @import("std");
+const win32_sys = @import("apprt/win32/sys.zig");
+const win32_types = @import("apprt/win32_types.zig");
 const builtin = @import("builtin");
 const Command = @import("Command.zig");
 const Pty = @import("pty.zig").Pty;
@@ -47,6 +49,19 @@ const Resize = struct {
     rows: u16,
 };
 
+/// The `Io` of the ring's mutex and of the two threads nobody joins (the stats
+/// sampler and attach's input reader). Both can still run after `main`
+/// returns, when `std.start` has torn down the `Io` it handed `main`, so they
+/// take the static single-threaded instance, which is never torn down.
+/// `std.Io.Mutex`'s `lockUncancelable` and `unlock`, `sleep`, and a streaming
+/// file read touch no state of the instance on Windows (0.17.1
+/// `lib/std/Io/Threaded.zig`: `futexWaitUncancelable`, `futexWake`,
+/// `parking_sleep`, `fileReadStreamingWindows`), so this keeps 0.15's Io-free
+/// calls, as `sync/state_mutex.zig`'s `innerIo` does.
+fn staticIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
 const TokenUser = extern struct {
     user: extern struct {
         sid: *anyopaque,
@@ -56,11 +71,11 @@ const TokenUser = extern struct {
 
 extern "kernel32" fn ConnectNamedPipe(
     pipe: windows.HANDLE,
-    overlapped: ?*windows.OVERLAPPED,
-) callconv(.winapi) windows.BOOL;
-extern "kernel32" fn DisconnectNamedPipe(pipe: windows.HANDLE) callconv(.winapi) windows.BOOL;
-extern "kernel32" fn SetEvent(event: windows.HANDLE) callconv(.winapi) windows.BOOL;
-extern "kernel32" fn ResetEvent(event: windows.HANDLE) callconv(.winapi) windows.BOOL;
+    overlapped: ?*win32_types.OVERLAPPED,
+) callconv(.winapi) win32_types.BOOL;
+extern "kernel32" fn DisconnectNamedPipe(pipe: windows.HANDLE) callconv(.winapi) win32_types.BOOL;
+extern "kernel32" fn SetEvent(event: windows.HANDLE) callconv(.winapi) win32_types.BOOL;
+extern "kernel32" fn ResetEvent(event: windows.HANDLE) callconv(.winapi) win32_types.BOOL;
 extern "kernel32" fn PeekNamedPipe(
     pipe: windows.HANDLE,
     buffer: ?*anyopaque,
@@ -68,38 +83,38 @@ extern "kernel32" fn PeekNamedPipe(
     bytes_read: ?*windows.DWORD,
     total_available: ?*windows.DWORD,
     bytes_left: ?*windows.DWORD,
-) callconv(.winapi) windows.BOOL;
-extern "kernel32" fn WaitNamedPipeW(name: [*:0]const u16, timeout_ms: windows.DWORD) callconv(.winapi) windows.BOOL;
+) callconv(.winapi) win32_types.BOOL;
+extern "kernel32" fn WaitNamedPipeW(name: [*:0]const u16, timeout_ms: windows.DWORD) callconv(.winapi) win32_types.BOOL;
 extern "kernel32" fn LocalFree(memory: ?*anyopaque) callconv(.winapi) ?*anyopaque;
 extern "advapi32" fn OpenProcessToken(
     process: windows.HANDLE,
     access: windows.DWORD,
     token: *?windows.HANDLE,
-) callconv(.winapi) windows.BOOL;
+) callconv(.winapi) win32_types.BOOL;
 extern "advapi32" fn GetTokenInformation(
     token: windows.HANDLE,
     information_class: windows.DWORD,
     information: ?*anyopaque,
     information_len: windows.DWORD,
     return_len: *windows.DWORD,
-) callconv(.winapi) windows.BOOL;
+) callconv(.winapi) win32_types.BOOL;
 extern "advapi32" fn ConvertSidToStringSidW(
     sid: *anyopaque,
     string_sid: *?[*:0]u16,
-) callconv(.winapi) windows.BOOL;
+) callconv(.winapi) win32_types.BOOL;
 extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
     sddl: [*:0]const u16,
     revision: windows.DWORD,
     descriptor: *?*anyopaque,
     descriptor_size: ?*windows.DWORD,
-) callconv(.winapi) windows.BOOL;
+) callconv(.winapi) win32_types.BOOL;
 extern "kernel32" fn GetNamedPipeServerProcessId(
     pipe: windows.HANDLE,
     process_id: *windows.DWORD,
-) callconv(.winapi) windows.BOOL;
+) callconv(.winapi) win32_types.BOOL;
 extern "kernel32" fn OpenProcess(
     access: windows.DWORD,
-    inherit_handle: windows.BOOL,
+    inherit_handle: win32_types.BOOL,
     process_id: windows.DWORD,
 ) callconv(.winapi) ?windows.HANDLE;
 
@@ -108,7 +123,7 @@ extern "kernel32" fn OpenProcess(
 fn tokenUserSidAlloc(alloc: Allocator, process: windows.HANDLE) ![]u8 {
     var token: ?windows.HANDLE = null;
     if (OpenProcessToken(process, token_query, &token) == 0) {
-        return windows.unexpectedError(windows.kernel32.GetLastError());
+        return windows.unexpectedError(std.os.windows.GetLastError());
     }
     defer _ = windows.CloseHandle(token.?);
 
@@ -120,12 +135,12 @@ fn tokenUserSidAlloc(alloc: Allocator, process: windows.HANDLE) ![]u8 {
         &token_buffer,
         token_buffer.len,
         &token_len,
-    ) == 0) return windows.unexpectedError(windows.kernel32.GetLastError());
+    ) == 0) return windows.unexpectedError(std.os.windows.GetLastError());
 
     const token_user: *const TokenUser = @ptrCast(&token_buffer);
     var sid_w: ?[*:0]u16 = null;
     if (ConvertSidToStringSidW(token_user.user.sid, &sid_w) == 0) {
-        return windows.unexpectedError(windows.kernel32.GetLastError());
+        return windows.unexpectedError(std.os.windows.GetLastError());
     }
     defer _ = LocalFree(sid_w);
     return std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.span(sid_w.?));
@@ -153,7 +168,7 @@ const PipeSecurity = struct {
             sddl_revision_1,
             &descriptor,
             null,
-        ) == 0) return windows.unexpectedError(windows.kernel32.GetLastError());
+        ) == 0) return windows.unexpectedError(std.os.windows.GetLastError());
 
         return .{ .descriptor = descriptor.? };
     }
@@ -167,7 +182,7 @@ const PipeSecurity = struct {
         return .{
             .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
             .lpSecurityDescriptor = self.descriptor,
-            .bInheritHandle = windows.FALSE,
+            .bInheritHandle = .FALSE,
         };
     }
 };
@@ -177,7 +192,7 @@ const Ring = struct {
     head: usize = 0,
     len: usize = 0,
     total: u64 = 0,
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
 
     const Stats = struct {
         total: u64,
@@ -191,8 +206,8 @@ const Ring = struct {
     };
 
     fn append(self: *Ring, src: []const u8) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(staticIo());
+        defer self.mutex.unlock(staticIo());
 
         self.total += src.len;
         if (src.len >= self.bytes.len) {
@@ -217,14 +232,14 @@ const Ring = struct {
     }
 
     fn stats(self: *Ring) Stats {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(staticIo());
+        defer self.mutex.unlock(staticIo());
         return self.statsLocked();
     }
 
     fn read(self: *Ring, cursor: *u64, dst: []u8) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(staticIo());
+        defer self.mutex.unlock(staticIo());
 
         const retained_start = self.total - self.len;
         if (cursor.* < retained_start) cursor.* = retained_start;
@@ -242,8 +257,8 @@ const Ring = struct {
 
     fn snapshotInto(self: *Ring, dst: []u8) Snapshot {
         std.debug.assert(dst.len >= self.bytes.len);
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(staticIo());
+        defer self.mutex.unlock(staticIo());
 
         const first_len = @min(self.len, self.bytes.len - self.head);
         @memcpy(dst[0..first_len], self.bytes[self.head .. self.head + first_len]);
@@ -274,7 +289,7 @@ fn drainConpty(context: *DrainContext) void {
     var buffer: [64 * 1024]u8 = undefined;
     while (true) {
         var read_len: windows.DWORD = 0;
-        if (windows.kernel32.ReadFile(
+        if (win32_sys.ReadFile(
             context.output,
             &buffer,
             buffer.len,
@@ -312,23 +327,24 @@ fn reportRingStats(context: *StatsContext) void {
             );
         }
         if (stopping) return;
-        std.Thread.sleep(stats_sample_interval_ns);
+        // The static instance has no cancelation, so this never fails.
+        std.Io.sleep(staticIo(), .fromNanoseconds(stats_sample_interval_ns), .awake) catch {};
     }
 }
 
-pub fn main() !void {
-    var gpa: std.heap.GeneralPurposeAllocator(.{}) = .init;
-    defer _ = gpa.deinit();
-    const alloc = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    // `std.start`'s general purpose allocator: in Debug it checks for leaks
+    // when main returns, as 0.15's GeneralPurposeAllocator did at its deinit.
+    const alloc = init.gpa;
 
-    const args = try std.process.argsAlloc(alloc);
-    defer std.process.argsFree(alloc, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) return usage();
 
     if (std.mem.eql(u8, args[1], "serve")) {
-        try serve(alloc, args[2..]);
+        try serve(io, alloc, args[2..]);
     } else if (std.mem.eql(u8, args[1], "attach")) {
-        try attach(alloc, args[2..]);
+        try attach(io, alloc, args[2..]);
     } else {
         return usage();
     }
@@ -343,7 +359,7 @@ fn usage() error{InvalidArguments} {
     return error.InvalidArguments;
 }
 
-fn serve(alloc: Allocator, args: []const [:0]u8) !void {
+fn serve(io: std.Io, alloc: Allocator, args: []const [:0]const u8) !void {
     var pipe_name_arg: ?[]const u8 = null;
     var ring_size: usize = default_ring_size;
     var i: usize = 0;
@@ -413,7 +429,7 @@ fn serve(alloc: Allocator, args: []const [:0]u8) !void {
 
     try command.start(alloc);
     const shell_pid = win32_job_object.GetProcessId(command.pid.?);
-    if (shell_pid == 0) return windows.unexpectedError(windows.kernel32.GetLastError());
+    if (shell_pid == 0) return windows.unexpectedError(std.os.windows.GetLastError());
 
     var drain_context = DrainContext{ .output = pty.out_pipe, .ring = ring };
     drain_thread = try std.Thread.spawn(.{}, drainConpty, .{&drain_context});
@@ -442,7 +458,7 @@ fn serve(alloc: Allocator, args: []const [:0]u8) !void {
     const server = OverlappedPipe{ .handle = pipe, .event = accept_event };
 
     var stdout_buffer: [1024]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
     try stdout_writer.interface.print(
         "CONPTY_HOST_READY pipe={s} host_pid={} shell_pid={} ring_capacity={} security=current-user\n",
         .{ pipe_name, windows.GetCurrentProcessId(), shell_pid, ring_size },
@@ -463,7 +479,7 @@ fn serve(alloc: Allocator, args: []const [:0]u8) !void {
         };
         if (outcome == .shell_exited) break;
 
-        serveClient(alloc, server, &pty, ring, command.pid.?) catch |err| switch (err) {
+        serveClient(io, alloc, server, &pty, ring, command.pid.?) catch |err| switch (err) {
             error.BrokenPipe, error.NoData, error.PipeNotConnected => {},
             else => return err,
         };
@@ -481,6 +497,7 @@ fn serve(alloc: Allocator, args: []const [:0]u8) !void {
 }
 
 fn serveClient(
+    io: std.Io,
     alloc: Allocator,
     pipe: OverlappedPipe,
     pty: *Pty,
@@ -536,7 +553,7 @@ fn serveClient(
         }
 
         if (read_len == 0 and available < 5) {
-            std.Thread.sleep(2 * std.time.ns_per_ms);
+            try io.sleep(.fromMilliseconds(2), .awake);
         }
     }
 }
@@ -547,7 +564,7 @@ const SyncPipe = struct {
 
     fn read(self: SyncPipe, dst: []u8) !usize {
         var read_len: windows.DWORD = 0;
-        if (windows.kernel32.ReadFile(
+        if (win32_sys.ReadFile(
             self.handle,
             dst.ptr,
             @intCast(dst.len),
@@ -559,7 +576,7 @@ const SyncPipe = struct {
 
     fn write(self: SyncPipe, src: []const u8) !usize {
         var write_len: windows.DWORD = 0;
-        if (windows.kernel32.WriteFile(
+        if (win32_sys.WriteFile(
             self.handle,
             src.ptr,
             @intCast(src.len),
@@ -581,7 +598,7 @@ const OverlappedPipe = struct {
 
     fn read(self: OverlappedPipe, dst: []u8) !usize {
         var request = try self.beginRequest();
-        return self.finish(windows.kernel32.ReadFile(
+        return self.finish(win32_sys.ReadFile(
             self.handle,
             dst.ptr,
             @intCast(dst.len),
@@ -592,7 +609,7 @@ const OverlappedPipe = struct {
 
     fn write(self: OverlappedPipe, src: []const u8) !usize {
         var request = try self.beginRequest();
-        return self.finish(windows.kernel32.WriteFile(
+        return self.finish(win32_sys.WriteFile(
             self.handle,
             src.ptr,
             @intCast(src.len),
@@ -601,30 +618,30 @@ const OverlappedPipe = struct {
         ), &request);
     }
 
-    fn beginRequest(self: OverlappedPipe) !windows.OVERLAPPED {
+    fn beginRequest(self: OverlappedPipe) !win32_types.OVERLAPPED {
         if (ResetEvent(self.event) == 0) {
-            return windows.unexpectedError(windows.kernel32.GetLastError());
+            return windows.unexpectedError(std.os.windows.GetLastError());
         }
-        var result: windows.OVERLAPPED = std.mem.zeroes(windows.OVERLAPPED);
+        var result: win32_types.OVERLAPPED = std.mem.zeroes(win32_types.OVERLAPPED);
         result.hEvent = self.event;
         return result;
     }
 
     fn finish(
         self: OverlappedPipe,
-        issued: windows.BOOL,
-        overlapped: *windows.OVERLAPPED,
+        issued: win32_types.BOOL,
+        overlapped: *win32_types.OVERLAPPED,
     ) !usize {
         if (issued == 0) {
-            const err = windows.kernel32.GetLastError();
+            const err = std.os.windows.GetLastError();
             if (err != .IO_PENDING) return pipeErrorFrom(err);
         }
         var transferred: windows.DWORD = 0;
-        if (windows.kernel32.GetOverlappedResult(
+        if (win32_sys.GetOverlappedResult(
             self.handle,
             overlapped,
             &transferred,
-            windows.TRUE,
+            win32_types.TRUE,
         ) == 0) return pipeError();
         return transferred;
     }
@@ -640,10 +657,10 @@ fn createHostPipe(
     pipe_name_w: [*:0]const u16,
     security_attributes: ?*windows.SECURITY_ATTRIBUTES,
 ) !windows.HANDLE {
-    const pipe = windows.kernel32.CreateNamedPipeW(
+    const pipe = win32_sys.CreateNamedPipeW(
         pipe_name_w,
-        pipe_access_duplex | file_flag_first_pipe_instance | windows.FILE_FLAG_OVERLAPPED,
-        windows.PIPE_TYPE_BYTE | pipe_reject_remote_clients,
+        pipe_access_duplex | file_flag_first_pipe_instance | win32_types.FILE_FLAG_OVERLAPPED,
+        win32_types.PIPE_TYPE_BYTE | pipe_reject_remote_clients,
         1,
         max_frame_payload,
         max_frame_payload,
@@ -651,17 +668,17 @@ fn createHostPipe(
         security_attributes,
     );
     if (pipe == windows.INVALID_HANDLE_VALUE) {
-        return windows.unexpectedError(windows.kernel32.GetLastError());
+        return windows.unexpectedError(std.os.windows.GetLastError());
     }
     return pipe;
 }
 
 fn createManualResetEvent() !windows.HANDLE {
-    return windows.CreateEventExW(
+    return win32_sys.createEventExW(
         null,
         null,
-        windows.CREATE_EVENT_MANUAL_RESET,
-        windows.EVENT_ALL_ACCESS,
+        win32_types.CREATE_EVENT_MANUAL_RESET,
+        win32_types.EVENT_ALL_ACCESS,
     );
 }
 
@@ -676,13 +693,13 @@ fn acceptClientOrShellExit(
     shell: windows.HANDLE,
 ) !AcceptOutcome {
     if (ResetEvent(accept_event) == 0) {
-        return windows.unexpectedError(windows.kernel32.GetLastError());
+        return windows.unexpectedError(std.os.windows.GetLastError());
     }
-    var overlapped: windows.OVERLAPPED = std.mem.zeroes(windows.OVERLAPPED);
+    var overlapped: win32_types.OVERLAPPED = std.mem.zeroes(win32_types.OVERLAPPED);
     overlapped.hEvent = accept_event;
 
     if (ConnectNamedPipe(pipe, &overlapped) != 0) return .client_connected;
-    switch (windows.kernel32.GetLastError()) {
+    switch (std.os.windows.GetLastError()) {
         .IO_PENDING => {},
         // A client opened the instance before this accept was issued.
         .PIPE_CONNECTED => return .client_connected,
@@ -690,10 +707,10 @@ fn acceptClientOrShellExit(
     }
 
     const handles = [_]windows.HANDLE{ accept_event, shell };
-    const signalled = try windows.WaitForMultipleObjectsEx(&handles, false, windows.INFINITE, false);
+    const signalled = try win32_sys.waitForMultipleObjectsEx(&handles, false, win32_types.INFINITE, false);
     if (signalled == 0) {
         var transferred: windows.DWORD = 0;
-        if (windows.kernel32.GetOverlappedResult(pipe, &overlapped, &transferred, windows.FALSE) == 0) {
+        if (win32_sys.GetOverlappedResult(pipe, &overlapped, &transferred, win32_types.FALSE) == 0) {
             return pipeError();
         }
         return .client_connected;
@@ -703,9 +720,9 @@ fn acceptClientOrShellExit(
     // to completion in the meantime; either way GetOverlappedResult returns
     // promptly once the request is no longer in flight. Its result is
     // irrelevant because the host is tearing down.
-    _ = windows.kernel32.CancelIoEx(pipe, &overlapped);
+    _ = win32_sys.CancelIoEx(pipe, &overlapped);
     var transferred: windows.DWORD = 0;
-    _ = windows.kernel32.GetOverlappedResult(pipe, &overlapped, &transferred, windows.TRUE);
+    _ = win32_sys.GetOverlappedResult(pipe, &overlapped, &transferred, win32_types.TRUE);
     return .shell_exited;
 }
 
@@ -715,7 +732,7 @@ fn readHeader(pipe: anytype) !FrameHeader {
     var header: [5]u8 = undefined;
     try readExact(pipe, &header);
     return .{
-        .tag = std.meta.intToEnum(Tag, header[0]) catch return error.InvalidFrame,
+        .tag = std.enums.fromInt(Tag, header[0]) orelse return error.InvalidFrame,
         .len = std.mem.readInt(u32, header[1..5], .little),
     };
 }
@@ -723,7 +740,7 @@ fn readHeader(pipe: anytype) !FrameHeader {
 fn sendFrame(pipe: anytype, tag: Tag, payload: []const u8) !void {
     if (payload.len > max_frame_payload) return error.FrameTooLarge;
     var header: [5]u8 = undefined;
-    header[0] = @intFromEnum(tag);
+    header[0] = @backingInt(tag);
     std.mem.writeInt(u32, header[1..5], @intCast(payload.len), .little);
     try writeAll(pipe, &header);
     try writeAll(pipe, payload);
@@ -750,25 +767,25 @@ fn writeAll(pipe: anytype, src: []const u8) !void {
 fn writePtyInput(handle: windows.HANDLE, src: []const u8) !void {
     var offset: usize = 0;
     while (offset < src.len) {
-        var overlapped: windows.OVERLAPPED = std.mem.zeroes(windows.OVERLAPPED);
-        const submitted = windows.kernel32.WriteFile(
+        var overlapped: win32_types.OVERLAPPED = std.mem.zeroes(win32_types.OVERLAPPED);
+        const submitted = win32_sys.WriteFile(
             handle,
             src[offset..].ptr,
             @intCast(src.len - offset),
             null,
             &overlapped,
         );
-        if (submitted == 0 and @intFromEnum(windows.kernel32.GetLastError()) != error_io_pending) {
-            return windows.unexpectedError(windows.kernel32.GetLastError());
+        if (submitted == 0 and @backingInt(std.os.windows.GetLastError()) != error_io_pending) {
+            return windows.unexpectedError(std.os.windows.GetLastError());
         }
-        const write_len = try windows.GetOverlappedResult(handle, &overlapped, true);
+        const write_len = try win32_sys.getOverlappedResult(handle, &overlapped, true);
         if (write_len == 0) return error.BrokenPipe;
         offset += write_len;
     }
 }
 
 fn pipeError() anyerror {
-    return pipeErrorFrom(windows.kernel32.GetLastError());
+    return pipeErrorFrom(std.os.windows.GetLastError());
 }
 
 fn pipeErrorFrom(last_error: windows.Win32Error) anyerror {
@@ -782,11 +799,11 @@ fn pipeErrorFrom(last_error: windows.Win32Error) anyerror {
 
 fn shellRunning(process: windows.HANDLE) bool {
     var exit_code: windows.DWORD = 0;
-    if (windows.kernel32.GetExitCodeProcess(process, &exit_code) == 0) return false;
+    if (win32_sys.GetExitCodeProcess(process, &exit_code) == 0) return false;
     return exit_code == still_active;
 }
 
-fn attach(alloc: Allocator, args: []const [:0]u8) !void {
+fn attach(io: std.Io, alloc: Allocator, args: []const [:0]const u8) !void {
     var pipe_name_arg: ?[]const u8 = null;
     var resize: ?Resize = null;
     var stay_on_eof = false;
@@ -809,7 +826,7 @@ fn attach(alloc: Allocator, args: []const [:0]u8) !void {
     defer alloc.free(pipe_name);
     const pipe_name_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, pipe_name);
     defer alloc.free(pipe_name_w);
-    const handle = try connectClient(alloc, pipe_name_w);
+    const handle = try connectClient(io, alloc, pipe_name_w);
     defer _ = windows.CloseHandle(handle);
     const pipe = SyncPipe{ .handle = handle };
 
@@ -833,7 +850,7 @@ fn attach(alloc: Allocator, args: []const [:0]u8) !void {
         };
         if (header.tag != .output or header.len > payload.len) return error.InvalidFrame;
         try readExact(pipe, payload[0..header.len]);
-        try std.fs.File.stdout().writeAll(payload[0..header.len]);
+        try std.Io.File.stdout().writeStreamingAll(io, payload[0..header.len]);
     }
 }
 
@@ -845,7 +862,12 @@ const InputContext = struct {
 fn attachInput(context: InputContext) void {
     var input: [16 * 1024]u8 = undefined;
     while (true) {
-        const read_len = std.fs.File.stdin().read(&input) catch return;
+        // 0.15's read gave 0 at end of file and on a broken pipe; 0.17's
+        // streaming read reports both as EndOfStream (`ntReadFileResult`).
+        const read_len = std.Io.File.stdin().readStreaming(staticIo(), &.{&input}) catch |err| switch (err) {
+            error.EndOfStream => 0,
+            else => return,
+        };
         if (read_len == 0) {
             if (context.detach_on_eof) sendFrame(context.pipe, .detach, "") catch {};
             return;
@@ -870,7 +892,7 @@ fn verifyPipeServer(alloc: Allocator, pipe: windows.HANDLE) !void {
     }
     const server = OpenProcess(
         process_query_limited_information,
-        windows.FALSE,
+        win32_types.FALSE,
         server_pid,
     ) orelse return error.UntrustedPipeServer;
     defer _ = windows.CloseHandle(server);
@@ -892,8 +914,8 @@ fn verifyPipeServer(alloc: Allocator, pipe: windows.HANDLE) !void {
     if (!std.mem.eql(u8, server_sid, own_sid)) return error.UntrustedPipeServer;
 }
 
-fn connectClient(alloc: Allocator, pipe_name: [:0]const u16) !windows.HANDLE {
-    const deadline = std.time.nanoTimestamp() + (10 * std.time.ns_per_s);
+fn connectClient(io: std.Io, alloc: Allocator, pipe_name: [:0]const u16) !windows.HANDLE {
+    const deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromSeconds(10));
     while (true) {
         // Named pipes default to SecurityImpersonation when the caller supplies no
         // SQOS, which would let any server on the other end impersonate this
@@ -901,13 +923,13 @@ fn connectClient(alloc: Allocator, pipe_name: [:0]const u16) !windows.HANDLE {
         // cannot act as us. This does NOT authenticate the server; the host keeps
         // its single pipe instance alive precisely so the name is never available
         // for an impostor to claim.
-        const pipe = windows.kernel32.CreateFileW(
+        const pipe = win32_sys.CreateFileW(
             pipe_name.ptr,
-            windows.GENERIC_READ | windows.GENERIC_WRITE,
+            win32_types.GENERIC_READ | win32_types.GENERIC_WRITE,
             0,
             null,
-            windows.OPEN_EXISTING,
-            windows.FILE_ATTRIBUTE_NORMAL | security_sqos_present | security_identification,
+            win32_types.OPEN_EXISTING,
+            win32_types.FILE_ATTRIBUTE_NORMAL | security_sqos_present | security_identification,
             null,
         );
         if (pipe != windows.INVALID_HANDLE_VALUE) {
@@ -916,10 +938,10 @@ fn connectClient(alloc: Allocator, pipe_name: [:0]const u16) !windows.HANDLE {
             return pipe;
         }
 
-        const last_error = windows.kernel32.GetLastError();
-        const last_error_int = @intFromEnum(last_error);
+        const last_error = std.os.windows.GetLastError();
+        const last_error_int = @backingInt(last_error);
         if ((last_error_int != error_pipe_busy and last_error_int != error_file_not_found) or
-            std.time.nanoTimestamp() >= deadline)
+            std.Io.Timestamp.now(io, .awake).compare(.gte, deadline))
         {
             return windows.unexpectedError(last_error);
         }
@@ -957,7 +979,7 @@ const TestPipe = struct {
 
     fn init(alloc: Allocator) !TestPipe {
         var random: [8]u8 = undefined;
-        std.crypto.random.bytes(&random);
+        std.testing.io.random(&random);
         const name = try std.fmt.allocPrint(alloc, "test-{x}", .{&random});
         defer alloc.free(name);
         const pipe_name = try makePipeName(alloc, name);
@@ -998,23 +1020,23 @@ const TestPipe = struct {
     }
 
     fn openClient(self: *TestPipe) !windows.HANDLE {
-        const client = windows.kernel32.CreateFileW(
+        const client = win32_sys.CreateFileW(
             self.name_w.ptr,
-            windows.GENERIC_READ | windows.GENERIC_WRITE,
+            win32_types.GENERIC_READ | win32_types.GENERIC_WRITE,
             0,
             null,
-            windows.OPEN_EXISTING,
-            windows.FILE_ATTRIBUTE_NORMAL | security_sqos_present | security_identification,
+            win32_types.OPEN_EXISTING,
+            win32_types.FILE_ATTRIBUTE_NORMAL | security_sqos_present | security_identification,
             null,
         );
         if (client == windows.INVALID_HANDLE_VALUE) {
-            return windows.unexpectedError(windows.kernel32.GetLastError());
+            return windows.unexpectedError(std.os.windows.GetLastError());
         }
         return client;
     }
 
     fn openClientAfterDelay(self: *TestPipe, client: *windows.HANDLE) void {
-        std.Thread.sleep(50 * std.time.ns_per_ms);
+        std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch {};
         client.* = self.openClient() catch windows.INVALID_HANDLE_VALUE;
     }
 };
@@ -1073,7 +1095,7 @@ test "conpty-host accept: shell exit wins while the accept is pending" {
     // accept must return shell_exited rather than wait for a client forever.
     const Signaller = struct {
         fn run(event: windows.HANDLE) void {
-            std.Thread.sleep(50 * std.time.ns_per_ms);
+            std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch {};
             _ = SetEvent(event);
         }
     };

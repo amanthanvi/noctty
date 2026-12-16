@@ -5,26 +5,108 @@ function Get-UpdaterPublisherSpkiPins {
     )
 
     $source = [System.IO.File]::ReadAllText($SourcePath)
-    $allowlist = [regex]::Match(
+    $allowlists = [regex]::Matches(
         $source,
-        '(?s)const\s+pinned_publisher_spki_sha256\s*=\s*\[_\]\[Sha256\.digest_length\]u8\s*\{(?<body>.*?)\r?\n\};'
+        '(?ms)^const\s+pinned_publisher_spki_sha256\s*=\s*\[_\]\[Sha256\.digest_length\]u8\s*\{(?<body>.*?)^\};[ \t]*\r?$'
     )
-    if (-not $allowlist.Success) {
-        throw "Could not locate pinned_publisher_spki_sha256 in $SourcePath."
+    if ($allowlists.Count -ne 1) {
+        throw 'Expected exactly one literal pinned_publisher_spki_sha256 declaration in the updater.'
     }
 
+    # A commented-out retiring key or a nonliteral entry must never become
+    # another way around the timestamped Artifact Signing policy.
+    $body = $allowlists[0].Groups['body'].Value -creplace '(?m)//.*$', ''
+    $entryPattern = '\.\s*\{(?<bytes>[^}]*)\}\s*,'
+    if (-not [string]::IsNullOrWhiteSpace(($body -creplace $entryPattern, ''))) {
+        throw 'Malformed updater publisher pin allowlist.'
+    }
     $pins = [System.Collections.Generic.List[string]]::new()
-    foreach ($entry in [regex]::Matches($allowlist.Groups['body'].Value, '(?s)\.\s*\{(?<bytes>.*?)\}')) {
-        $hexBytes = @([regex]::Matches($entry.Groups['bytes'].Value, '0x(?<byte>[0-9a-fA-F]{2})'))
+    foreach ($entry in [regex]::Matches($body, $entryPattern)) {
+        $bytes = $entry.Groups['bytes'].Value
+        $bytePattern = '0x(?<byte>[0-9a-fA-F]{2})\s*,'
+        $hexBytes = [regex]::Matches($bytes, $bytePattern)
+        if (-not [string]::IsNullOrWhiteSpace(($bytes -creplace $bytePattern, ''))) {
+            throw 'Malformed updater publisher pin byte.'
+        }
         if ($hexBytes.Count -ne 32) {
             throw "Updater publisher pin entry must contain exactly 32 bytes; found $($hexBytes.Count)."
         }
-        $pins.Add((($hexBytes | ForEach-Object { $_.Groups['byte'].Value }) -join '').ToLowerInvariant())
+        $pin = (($hexBytes | ForEach-Object { $_.Groups['byte'].Value }) -join '').ToLowerInvariant()
+        if ($pin -ceq ('0' * 64) -or $pins.Contains($pin)) { throw 'Empty or duplicate updater publisher pin.' }
+        $pins.Add($pin)
     }
     if ($pins.Count -eq 0) {
         throw 'Updater publisher pin allowlist must not be empty.'
     }
     return @($pins)
+}
+
+function Test-ArtifactSigningSubscriberEku {
+    param([string] $Value)
+
+    # Four canonical decimal arcs distinguish a subscriber from the generic
+    # 1.3.6.1.4.1.311.97.1.0 EKU shared by every profile.
+    if ($Value -cnotmatch '\A1\.3\.6\.1\.4\.1\.311\.97(?:\.(?:0|[1-9][0-9]{0,9})){4}\z' -or
+        $Value -ceq '1.3.6.1.4.1.311.97.0.0.0.0') { return $false }
+    foreach ($arc in ($Value.Split('.') | Select-Object -Last 4)) {
+        if ([long]$arc -gt [uint32]::MaxValue) { return $false }
+    }
+    return $true
+}
+
+# The two literal arrays are data from the candidate checkout. Never execute
+# candidate code or infer a pin from a comment, a reference or a partial list.
+function Get-UpdaterArtifactSigningPins {
+    param(
+        [Parameter(Mandatory)] [string] $SourcePath,
+        [switch] $Required
+    )
+
+    $source = [IO.File]::ReadAllText($SourcePath)
+    $declarations = @{
+        Ekus = 'pinned_publisher_artifact_signing_ekus'
+        PcaTbsSha256 = 'pinned_publisher_artifact_signing_pca_tbs_sha256'
+    }
+    if ($source -cnotmatch '\bpinned_publisher_artifact_signing_(?:ekus|pca_tbs_sha256)\b') {
+        if ($Required) {
+            throw 'The updater does not accept Azure Artifact Signing. Check the PCA and subscriber EKU pins in the candidate source.'
+        }
+        return $null # Historical release, SPKI pins only.
+    }
+
+    $pins = @{}
+    foreach ($key in $declarations.Keys) {
+        $name = $declarations[$key]
+        # Only a closing line ends the array. A rotation comment can contain
+        # braces, and the literal parser below still checks every entry.
+        $matchesFound = [regex]::Matches($source,
+            "(?ms)^const[ \t]+$name[ \t]*=[ \t]*\[_\]\[\]const[ \t]+u8[ \t]*\{[ \t]*\r?\n(?<body>.*?)^\};[ \t]*\r?$")
+        if ($matchesFound.Count -ne 1) {
+            throw "Expected exactly one literal $name declaration in the updater."
+        }
+        $values = [System.Collections.Generic.List[string]]::new()
+        foreach ($line in $matchesFound[0].Groups['body'].Value -split '\r?\n') {
+            if ($line -cmatch '^[ \t]*(?://.*)?$') { continue }
+            $literal = [regex]::Match($line, '^[ \t]*"(?<pin>[^"\\]+)",[ \t]*(?://.*)?$')
+            if (-not $literal.Success) {
+                throw "Expected one quoted pin per line in $name."
+            }
+            $value = $literal.Groups['pin'].Value
+            if ($key -eq 'Ekus') {
+                if (-not (Test-ArtifactSigningSubscriberEku -Value $value)) {
+                    throw "Invalid Artifact Signing subscriber EKU in $name."
+                }
+            }
+            elseif ($value -cnotmatch '\A[0-9a-f]{64}\z' -or $value -ceq ('0' * 64)) {
+                throw "Invalid Artifact Signing PCA TBS SHA-256 in $name."
+            }
+            if ($values.Contains($value)) { throw "Duplicate pin in $name." }
+            $values.Add($value)
+        }
+        if ($values.Count -eq 0) { throw "Updater $name must not be empty." }
+        $pins[$key] = $values.ToArray()
+    }
+    return [pscustomobject]$pins
 }
 
 function Get-CertificateSpkiSha256 {
@@ -153,6 +235,99 @@ public static class NocttyAuthenticodeVerifier
         [In] ref Guid pgActionID,
         ref WintrustData pWVTData);
 
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    private static extern IntPtr WTHelperProvDataFromStateData(IntPtr state);
+
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    private static extern IntPtr WTHelperGetProvSignerFromChain(
+        IntPtr provider, uint index, int counterSigner, uint counterIndex);
+
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    private static extern IntPtr WTHelperGetProvCertFromChain(IntPtr signer, uint index);
+
+    // WinTrust.h prefixes only. Use the helper for indexing rather than
+    // depending on the full CRYPT_PROVIDER_CERT stride.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SignerPrefix
+    {
+        internal uint cbStruct, timeLow, timeHigh, csCertChain;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProviderCertPrefix
+    {
+        internal uint cbStruct;
+        internal IntPtr pCert;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CertContextPrefix
+    {
+        internal uint dwCertEncodingType;
+        internal IntPtr pbCertEncoded;
+        internal uint cbCertEncoded;
+    }
+
+    // Use the same trust flags and primary signer as the updater. A second
+    // X509Chain.Build can take another path when a CA is cross-signed.
+    public static byte[][] VerifiedSignerChain(string path)
+    {
+        var file = new WintrustFileInfo {
+            cbStruct = (uint)Marshal.SizeOf<WintrustFileInfo>(),
+            pcwszFilePath = path
+        };
+        var data = new WintrustData {
+            cbStruct = (uint)Marshal.SizeOf<WintrustData>(),
+            dwUIChoice = WtdUiNone,
+            fdwRevocationChecks = 1, // WTD_REVOKE_WHOLECHAIN
+            dwUnionChoice = WtdChoiceFile,
+            dwStateAction = 1 // WTD_STATEACTION_VERIFY
+        };
+        Guid action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+        data.pFile = Marshal.AllocCoTaskMem(Marshal.SizeOf<WintrustFileInfo>());
+        bool marshalled = false;
+        try
+        {
+            Marshal.StructureToPtr(file, data.pFile, false);
+            marshalled = true;
+            int status = WinVerifyTrust(IntPtr.Zero, ref action, ref data);
+            if (status != 0 || data.hWVTStateData == IntPtr.Zero)
+                throw new InvalidOperationException("WinVerifyTrust failed: " + status.ToString("X8"));
+            IntPtr provider = WTHelperProvDataFromStateData(data.hWVTStateData);
+            IntPtr signer = provider == IntPtr.Zero ? IntPtr.Zero :
+                WTHelperGetProvSignerFromChain(provider, 0, 0, 0);
+            if (signer == IntPtr.Zero) throw new InvalidOperationException("Missing Authenticode signer.");
+            var info = Marshal.PtrToStructure<SignerPrefix>(signer);
+            if (info.cbStruct < Marshal.SizeOf<SignerPrefix>() || info.csCertChain < 3)
+                throw new InvalidOperationException("Missing signer intermediates.");
+            var result = new byte[info.csCertChain][];
+            for (uint i = 0; i < info.csCertChain; i++)
+            {
+                IntPtr entry = WTHelperGetProvCertFromChain(signer, i);
+                if (entry == IntPtr.Zero) throw new InvalidOperationException("Missing provider entry.");
+                var cert = Marshal.PtrToStructure<ProviderCertPrefix>(entry);
+                if (cert.cbStruct < Marshal.SizeOf<ProviderCertPrefix>() || cert.pCert == IntPtr.Zero)
+                    throw new InvalidOperationException("Missing signer certificate.");
+                var context = Marshal.PtrToStructure<CertContextPrefix>(cert.pCert);
+                if (context.pbCertEncoded == IntPtr.Zero || context.cbCertEncoded == 0)
+                    throw new InvalidOperationException("Empty signer certificate.");
+                result[i] = new byte[context.cbCertEncoded];
+                Marshal.Copy(context.pbCertEncoded, result[i], 0, result[i].Length);
+            }
+            return result;
+        }
+        finally
+        {
+            if (data.hWVTStateData != IntPtr.Zero)
+            {
+                data.dwStateAction = 2; // WTD_STATEACTION_CLOSE
+                WinVerifyTrust(IntPtr.Zero, ref action, ref data);
+            }
+            if (marshalled) Marshal.DestroyStructure<WintrustFileInfo>(data.pFile);
+            Marshal.FreeCoTaskMem(data.pFile);
+        }
+    }
+
     public static bool VerifyEmbeddedSignatureAndFileHash(string path)
     {
         IntPtr certificateStore = IntPtr.Zero;
@@ -279,6 +454,87 @@ function Test-SelfSignedTrustStatus {
     )
 }
 
+function Get-CertificateTbsSha256 {
+    param([Parameter(Mandatory)] [byte[]] $Der)
+
+    # ReadEncodedValue includes the TBSCertificate SEQUENCE tag and length.
+    $reader = [System.Formats.Asn1.AsnReader]::new(
+        $Der,
+        [System.Formats.Asn1.AsnEncodingRules]::DER
+    )
+    $tbs = $reader.ReadSequence().ReadEncodedValue().ToArray()
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($tbs)).ToLowerInvariant()
+}
+
+function Get-VerifiedSignerChain {
+    param([Parameter(Mandatory)] [string] $Path)
+
+    Initialize-NocttyAuthenticodeVerifier
+    return ,([NocttyAuthenticodeVerifier]::VerifiedSignerChain([IO.Path]::GetFullPath($Path)))
+}
+
+function Get-ArtifactSigningIdentity {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [Security.Cryptography.X509Certificates.X509Certificate2] $Certificate,
+        [Parameter(Mandatory)] $Pins
+    )
+
+    $extensions = @($Certificate.Extensions | Where-Object { $_.Oid.Value -ceq '2.5.29.37' })
+    if ($extensions.Count -ne 1) { throw 'Artifact Signing leaf must have one EKU extension.' }
+    $usages = @($extensions[0].EnhancedKeyUsages | ForEach-Object { $_.Value })
+    $subscriber = @($usages | Where-Object {
+        $_ -cmatch '\A1\.3\.6\.1\.4\.1\.311\.97(?:\.|\z)' -and
+        $_ -cne '1.3.6.1.4.1.311.97.1.0'
+    })
+    if ($usages -cnotcontains '1.3.6.1.5.5.7.3.3' -or $subscriber.Count -ne 1 -or
+        -not (Test-ArtifactSigningSubscriberEku -Value $subscriber[0]) -or
+        [Array]::IndexOf($Pins.Ekus, $subscriber[0]) -lt 0) {
+        throw 'Artifact Signing leaf must have code signing and one pinned subscriber EKU.'
+    }
+
+    $chain = Get-VerifiedSignerChain -Path $Path
+    if ($chain.Length -lt 3 -or
+        [Convert]::ToBase64String($chain[0]) -cne [Convert]::ToBase64String($Certificate.RawData)) {
+        throw 'WinVerifyTrust did not verify the same Authenticode signer.'
+    }
+    # The EOC CA can sit between the leaf and the PCA. Neither the leaf
+    # nor the trust anchor is an eligible PCA, even if listed by mistake.
+    $pca = $null
+    for ($i = 1; $i -lt $chain.Length - 1; $i++) {
+        $hash = Get-CertificateTbsSha256 -Der $chain[$i]
+        if ([Array]::IndexOf($Pins.PcaTbsSha256, $hash) -lt 0) { continue }
+        if ($pca) { throw 'Ambiguous Artifact Signing PCA in signer chain.' }
+        $pca = $hash
+    }
+    if (-not $pca) { throw 'Artifact Signing signer chain has no pinned PCA.' }
+    return [pscustomobject]@{ PcaTbsSha256 = $pca; SubscriberEku = $subscriber[0] }
+}
+
+# Installed updaters keep both identities for migration. Release verification
+# can be stricter because we know which signer issued each release. The last
+# PFX release shipped the Azure pins but was itself signed with the old key.
+function Get-ReleaseSigningPolicy {
+    param(
+        [Parameter(Mandatory)] [version] $Version,
+        [Parameter(Mandatory)] [string] $SourcePath,
+        [bool] $TrustSelfSigned = $false
+    )
+
+    if ($Version -le [version]'1.4.102') {
+        return @{
+            AllowedPins = @(Get-UpdaterPublisherSpkiPins -SourcePath $SourcePath)
+            TrustSelfSigned = $TrustSelfSigned
+        }
+    }
+
+    return @{
+        AllowedPins = @()
+        ArtifactSigningPins = Get-UpdaterArtifactSigningPins -SourcePath $SourcePath -Required
+        TrustSelfSigned = $false
+    }
+}
+
 function Assert-ReleaseSignature {
     param(
         [Parameter(Mandatory)]
@@ -288,10 +544,13 @@ function Assert-ReleaseSignature {
         [string] $Label,
 
         [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
         [string[]] $AllowedPins,
 
         [Parameter(Mandatory)]
-        [bool] $TrustSelfSigned
+        [bool] $TrustSelfSigned,
+
+        $ArtifactSigningPins
     )
 
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
@@ -300,19 +559,25 @@ function Assert-ReleaseSignature {
         throw "$Label has no Authenticode signer certificate: $Path"
     }
 
-    $statusAccepted = $signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid
-    if (-not $statusAccepted -and $TrustSelfSigned -and
-        $certificate.Subject -eq $certificate.Issuer -and
-        (Test-SelfSignedTrustStatus -Signature $signature -Path $Path)) {
-        $statusAccepted = $true
-    }
-    if (-not $statusAccepted) {
-        throw "$Label Authenticode signature is not valid: $($signature.Status) $($signature.StatusMessage)"
-    }
-
     $pin = Get-CertificateSpkiSha256 -Certificate $certificate
-    if ($AllowedPins -notcontains $pin) {
-        throw "$Label signer SPKI SHA-256 is not allowed: $pin"
+    $valid = $signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid
+    $identity = $null
+    if ([Array]::IndexOf($AllowedPins, $pin) -ge 0) {
+        if (-not $valid -and -not ($TrustSelfSigned -and
+            $certificate.Subject -eq $certificate.Issuer -and
+            (Test-SelfSignedTrustStatus -Signature $signature -Path $Path))) {
+            throw "$Label Authenticode signature is not valid: $($signature.Status)"
+        }
+    }
+    else {
+        if ($null -eq $ArtifactSigningPins) { throw "$Label signer SPKI SHA-256 is not allowed: $pin" }
+        if (-not $valid -or $signature.SignatureType -ne [System.Management.Automation.SignatureType]::Authenticode) {
+            throw "$Label requires a valid embedded Authenticode signature for Artifact Signing."
+        }
+        if ($null -eq $signature.TimeStamperCertificate) {
+            throw "$Label requires an Authenticode timestamp for Artifact Signing."
+        }
+        $identity = Get-ArtifactSigningIdentity -Certificate $certificate -Pins $ArtifactSigningPins -Path $Path
     }
 
     return [pscustomobject]@{
@@ -320,7 +585,36 @@ function Assert-ReleaseSignature {
         Thumbprint = $certificate.Thumbprint
         SpkiSha256 = $pin
         Status = [string]$signature.Status
+        ArtifactSigningIdentity = $identity
     }
+}
+
+# Compare every file from every architecture, even during an allowlist
+# overlap. Only Artifact Signing may rotate its leaf within one release.
+function Assert-ConsistentReleaseSigner {
+    param([Parameter(Mandatory)] [object[]] $Evidence)
+
+    $first = $Evidence[0]
+    $identity = $first.ArtifactSigningIdentity
+    foreach ($item in $Evidence) {
+        $other = $item.ArtifactSigningIdentity
+        if (($null -eq $identity) -ne ($null -eq $other)) {
+            throw 'Release files mix PFX and Artifact Signing identities.'
+        }
+        if ($null -ne $identity) {
+            if (-not $identity.PcaTbsSha256 -or -not $identity.SubscriberEku -or
+                $other.PcaTbsSha256 -cne $identity.PcaTbsSha256 -or
+                $other.SubscriberEku -cne $identity.SubscriberEku) {
+                throw 'Release files must share one Artifact Signing PCA and subscriber EKU.'
+            }
+        }
+        elseif (-not $first.Thumbprint -or -not $first.SpkiSha256 -or
+            $item.Thumbprint -cne $first.Thumbprint -or $item.SpkiSha256 -cne $first.SpkiSha256) {
+            throw 'Release files must use one consistent PFX certificate and SPKI.'
+        }
+    }
+    if ($null -ne $identity) { return "Artifact Signing PCA TBS SHA-256 $($identity.PcaTbsSha256), EKU $($identity.SubscriberEku)" }
+    return "SPKI $($first.SpkiSha256)"
 }
 
 function Get-ChecksumEntries {
@@ -427,11 +721,8 @@ function Assert-CodeSigningCertificatePolicy {
     }
 }
 
-# Azure Artifact Signing (ADR 0006) is dormant: it is selected only when the
-# release environment defines all of these variables, and otherwise signing
-# stays on the PFX path untouched. A partial set, or one next to a PFX or the
-# self-signed switch, is a configuration error rather than a fallback, so a
-# half-finished migration can never quietly sign with the old key.
+# Hosted releases use all five settings with GitHub OIDC (ADR 0006).
+# Local PFX fixtures must remain separate. Reject mixed configurations.
 $script:ArtifactSigningVariableNames = @(
     'ARTIFACT_SIGNING_ENDPOINT',
     'ARTIFACT_SIGNING_ACCOUNT_NAME',
@@ -441,6 +732,14 @@ $script:ArtifactSigningVariableNames = @(
 )
 
 function Get-ArtifactSigningConfiguration {
+    param(
+        # Signing settings the caller has already taken out of its own
+        # environment, each of which still counts as set below:
+        # package-windows.ps1 removes the PFX settings before it starts any
+        # child process.
+        [string[]] $RemovedSettings = @()
+    )
+
     $values = [ordered]@{}
     foreach ($name in $script:ArtifactSigningVariableNames) {
         $value = [Environment]::GetEnvironmentVariable($name)
@@ -457,7 +756,8 @@ function Get-ArtifactSigningConfiguration {
         throw "Azure Artifact Signing is partly configured; also set: $($missing -join ', ')."
     }
     foreach ($name in @('WINDOWS_CODESIGN_PFX_BASE64', 'WINDOWS_CODESIGN_PFX_PATH', 'WINDOWS_CODESIGN_PFX_PASSWORD', 'WINDOWS_CODESIGN_TRUST_SELF_SIGNED')) {
-        if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+        if ($RemovedSettings -ccontains $name -or
+            -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
             throw "Azure Artifact Signing is configured, so $name must be removed from the release environment."
         }
     }
@@ -482,20 +782,13 @@ function Get-ArtifactSigningConfiguration {
     }
 }
 
-# Artifact Signing issues a new leaf certificate every day, so the updater's
-# leaf-SPKI pin rejects every installer it signs. ADR 0006 replaces that pin
-# with the issuing PCA plus the subscriber's 1.3.6.1.4.1.311.97.* EKU, and the
-# change that teaches the updater (and Assert-ReleaseSignature) that rule
-# declares pinned_publisher_artifact_signing_ekus. Until a release carrying it
-# has shipped, signing with Artifact Signing would strand every install.
+# Preflight has no leaf to inspect. Require both complete allowlists, then
+# verify the actual identity on every signed file before publishing.
 function Assert-UpdaterAcceptsArtifactSigning {
     param(
         [Parameter(Mandatory)]
         [string] $UpdaterSourcePath
     )
 
-    $source = [System.IO.File]::ReadAllText($UpdaterSourcePath)
-    if ($source -notmatch '\bpinned_publisher_artifact_signing_ekus\b') {
-        throw "The updater does not accept Azure Artifact Signing yet: $UpdaterSourcePath pins only the leaf key and declares no pinned_publisher_artifact_signing_ekus, so every installed copy would reject this release. Ship the ADR 0006 pin rule in a release signed by the current key first (docs/artifact-signing-runbook.md, step 8)."
-    }
+    [void](Get-UpdaterArtifactSigningPins -SourcePath $UpdaterSourcePath -Required)
 }

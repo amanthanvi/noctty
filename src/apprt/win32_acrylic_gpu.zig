@@ -1,17 +1,7 @@
 //! WGL/D3D11 shared texture transport for the XAML SwapChainPanel.
 const std = @import("std");
 const abi = @import("win32_acrylic_abi.zig");
-pub const c = @cImport({
-    @cDefine("WIN32_LEAN_AND_MEAN", "1");
-    @cDefine("CINTERFACE", "1");
-    @cDefine("NO_STRICT", "1");
-    @cInclude("windows.h");
-    @cInclude("commctrl.h");
-    @cInclude("uxtheme.h");
-    @cInclude("dwmapi.h");
-    @cInclude("d3d11.h");
-    @cInclude("dxgi1_3.h");
-});
+pub const c = @import("win32-acrylic-c");
 pub const Error = error{NativeFailure};
 threadlocal var failure: i32 = @bitCast(@as(u32, 0x80004005));
 pub fn check(hr: i32) Error!void {
@@ -46,7 +36,7 @@ pub fn retain(value: anytype) void {
     _ = raw.vtbl.AddRef(raw);
 }
 pub fn load(comptime T: type, module: c.HMODULE, name: [:0]const u8) Error!T {
-    return @ptrCast(c.GetProcAddress(module, name) orelse return failed(0x80004002));
+    return @ptrCast(@alignCast(c.GetProcAddress(module, name) orelse return failed(0x80004002)));
 }
 pub fn pin(module: c.HMODULE) Error!void {
     var pinned: c.HMODULE = null;
@@ -75,7 +65,7 @@ pub fn ensureGL() Error!void {
     defer _ = c.FreeLibrary(module);
     var api: GL = undefined;
     const names = .{ "wglGetProcAddress", "wglGetCurrentDC", "wglGetCurrentContext", "wglMakeCurrent", "wglCreateContext", "wglDeleteContext", "glGetIntegerv", "glIsEnabled", "glDisable", "glEnable", "glReadBuffer", "glFlush", "glGetError" };
-    inline for (std.meta.fields(GL), names) |field, name| @field(api, field.name) = try load(field.type, module, name);
+    inline for (@typeInfo(GL).@"struct".field_names, names) |field, name| @field(api, field) = try load(@FieldType(GL, field), module, name);
     try pin(module);
     gl = api;
 }
@@ -83,14 +73,14 @@ fn proc(comptime T: type, name: [:0]const u8) Error!T {
     const address = gl.?.proc(name) orelse return failed(0x80004001);
     const number = @intFromPtr(address);
     if (number <= 3 or number == std.math.maxInt(usize)) return failed(0x80004001);
-    return @ptrCast(address);
+    return @ptrCast(@alignCast(address));
 }
 const Interop = struct {
     open: *const fn (Handle) callconv(.winapi) Handle,
     register: *const fn (Handle, Handle, u32, u32, u32) callconv(.winapi) Handle,
     unregister: *const fn (Handle, Handle) callconv(.winapi) i32,
-    lock: *const fn (Handle, i32, *Handle) callconv(.winapi) i32,
-    unlock: *const fn (Handle, i32, *Handle) callconv(.winapi) i32,
+    lockObjects: *const fn (Handle, i32, *Handle) callconv(.winapi) i32,
+    unlockObjects: *const fn (Handle, i32, *Handle) callconv(.winapi) i32,
     close: *const fn (Handle) callconv(.winapi) i32,
     genR: *const fn (i32, *u32) callconv(.winapi) void,
     genF: *const fn (i32, *u32) callconv(.winapi) void,
@@ -103,7 +93,7 @@ const Interop = struct {
     fn init() Error!Interop {
         var api: Interop = undefined;
         const names = .{ "wglDXOpenDeviceNV", "wglDXRegisterObjectNV", "wglDXUnregisterObjectNV", "wglDXLockObjectsNV", "wglDXUnlockObjectsNV", "wglDXCloseDeviceNV", "glGenRenderbuffers", "glGenFramebuffers", "glDeleteRenderbuffers", "glDeleteFramebuffers", "glBindFramebuffer", "glFramebufferRenderbuffer", "glCheckFramebufferStatus", "glBlitFramebuffer" };
-        inline for (std.meta.fields(Interop), names) |field, name| @field(api, field.name) = try proc(field.type, name);
+        inline for (@typeInfo(Interop).@"struct".field_names, names) |field, name| @field(api, field) = try proc(@FieldType(Interop, field), name);
         return api;
     }
 };
@@ -246,7 +236,7 @@ pub const Frame = struct {
         api.integer(0x0c02, &read_buffer);
         const scissor = api.enabled(0x0c11) != 0;
         const srgb = api.enabled(0x8db9) != 0;
-        if (self.api.lock(self.interop, 1, &self.object) == 0) return lastError();
+        if (self.api.lockObjects(self.interop, 1, &self.object) == 0) return lastError();
         self.api.bindF(0x8ca9, self.framebuffer);
         self.api.attach(0x8ca9, 0x8ce0, 0x8d41, self.renderbuffer);
         var hr: i32 = if (self.api.status(0x8ca9) == 0x8cd5) 0 else @bitCast(@as(u32, 0x80004005));
@@ -266,7 +256,7 @@ pub const Frame = struct {
         self.api.bindF(0x8ca9, @bitCast(draw));
         if (scissor) api.enable(0x0c11);
         if (srgb) api.enable(0x8db9);
-        if (self.api.unlock(self.interop, 1, &self.object) == 0) return lastError();
+        if (self.api.unlockObjects(self.interop, 1, &self.object) == 0) return lastError();
         try check(hr);
         const swap = self.swapchain.?;
         var buffer: ?*c.ID3D11Texture2D = null;

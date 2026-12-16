@@ -2,11 +2,15 @@
 //! bound DNS/TCP/TLS, response-head and body waits without a second update worker.
 //! Cancellation waits for HANDLE_CLOSING before freeing any callback or buffer.
 const std = @import("std");
+const win32_repeat = @import("../apprt/win32_repeat.zig");
+const win32_types = @import("../apprt/win32_types.zig");
+const update_util = @import("util.zig");
 const builtin = @import("builtin");
 const windows = std.os.windows;
 const Allocator = std.mem.Allocator;
 const Handle = *anyopaque;
 const WINAPI = std.builtin.CallingConvention.winapi;
+const updateIo = update_util.updateIo;
 const status_send_complete = 0x00400000;
 const status_headers_available = 0x00020000;
 const status_read_complete = 0x00080000;
@@ -37,14 +41,21 @@ const error_invalid_parameter = 87; // winerror.h
 
 pub const timeout_ms: i32 = 30_000;
 pub const user_agent = "noctty-updater";
+const CancelFlag = ?*const std.atomic.Value(bool);
 
 const Context = struct {
-    complete: std.Thread.ResetEvent = .{},
-    closing: std.Thread.ResetEvent = .{},
+    complete: std.Io.Event = .unset,
+    closing: std.Io.Event = .unset,
     closed: bool = false, // Worker-only; callbacks never access this field.
     err: ?u32 = null,
     read_len: usize = 0,
     limit_ms: i32,
+    cancelled: CancelFlag,
+    test_wait_started: if (builtin.is_test) ?*std.Io.Event else void = if (builtin.is_test) null else {},
+
+    fn checkCancelled(self: *const Context) !void {
+        if (self.cancelled) |flag| if (flag.load(.acquire)) return error.UpdateCancelled;
+    }
 
     fn prepare(self: *Context) void {
         self.complete.reset();
@@ -53,41 +64,65 @@ const Context = struct {
     }
 
     fn wait(self: *Context, request: Handle) !void {
-        self.complete.timedWait(@as(u64, @intCast(self.limit_ms)) * std.time.ns_per_ms) catch {
-            // In-flight async reads may still reference the caller's buffer.
-            // Cancel and wait here, before any error can unwind that buffer.
-            self.close(request);
-            return error.UpdateHttpTimeout;
-        };
+        // An async read may still own the caller's buffer. Drain callbacks
+        // before either cancellation or a timeout can unwind that buffer.
+        errdefer self.close(request);
+        if (!self.complete.isSet()) try self.waitForCompletion();
+        try self.checkCancelled();
         if (self.err) |code| return failureCode(code);
+    }
+
+    fn waitForCompletion(self: *Context) !void {
+        const io = updateIo();
+        if (builtin.is_test) if (self.test_wait_started) |started| started.set(io);
+        const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{
+            .raw = .fromMilliseconds(self.limit_ms),
+            .clock = .awake,
+        });
+        // The UI only sets an atomic flag. Wake periodically while a request
+        // can be cancelled, retaining the same deadline for this operation.
+        while (true) {
+            try self.checkCancelled();
+            const poll: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromMilliseconds(50), .clock = .awake });
+            const polling = self.cancelled != null and poll.compare(.lt, deadline);
+            self.complete.waitTimeout(io, .{ .deadline = if (polling) poll else deadline }) catch |err| switch (err) {
+                error.Canceled => return error.UpdateCancelled,
+                error.Timeout => {
+                    if (polling) continue;
+                    try self.checkCancelled();
+                    return error.UpdateHttpTimeout;
+                },
+            };
+            return;
+        }
     }
 
     fn close(self: *Context, request: Handle) void {
         if (self.closed) return;
         self.closed = true;
         _ = WinHttpCloseHandle(request);
-        self.closing.wait();
+        self.closing.waitUncancelable(updateIo());
     }
 
     fn callback(_: Handle, opaque_context: usize, status: u32, info: ?*anyopaque, info_len: u32) callconv(WINAPI) void {
         if (opaque_context == 0) return;
         const self: *Context = @ptrFromInt(opaque_context);
         switch (status) {
-            status_handle_closing => self.closing.set(),
-            status_send_complete, status_headers_available => self.complete.set(),
+            status_handle_closing => self.closing.set(updateIo()),
+            status_send_complete, status_headers_available => self.complete.set(updateIo()),
             status_read_complete => {
                 self.read_len = info_len;
-                self.complete.set();
+                self.complete.set(updateIo());
             },
             status_data_available => {
                 self.read_len = @as(*const u32, @ptrCast(@alignCast(info.?))).*;
-                self.complete.set();
+                self.complete.set(updateIo());
             },
             status_request_error => {
                 const Result = extern struct { result: usize, err: u32 };
                 const result: *const Result = @ptrCast(@alignCast(info.?));
                 self.err = result.err;
-                self.complete.set();
+                self.complete.set(updateIo());
             },
             else => {},
         }
@@ -102,18 +137,19 @@ pub const Response = struct {
     allocator: Allocator,
     status: std.http.Status,
 
-    pub fn open(alloc: Allocator, uri: std.Uri, headers: []const std.http.Header) !Response {
-        return openImpl(alloc, uri, headers, timeout_ms, true);
+    /// The caller owns the cancellation flag until deinit returns.
+    pub fn open(alloc: Allocator, uri: std.Uri, headers: []const std.http.Header, cancelled: CancelFlag) !Response {
+        return openImpl(alloc, uri, headers, timeout_ms, true, cancelled);
     }
 
     // Only the in-module wire tests use plaintext, avoiding any certificate
     // bypass or changes to the machine's trust store for the fake feed.
-    fn openImpl(alloc: Allocator, uri: std.Uri, headers: []const std.http.Header, limit_ms: i32, secure: bool) !Response {
+    fn openImpl(alloc: Allocator, uri: std.Uri, headers: []const std.http.Header, limit_ms: i32, secure: bool, cancelled: CancelFlag) !Response {
         if (!secure and !builtin.is_test) unreachable;
         if (!std.ascii.eqlIgnoreCase(uri.scheme, if (secure) "https" else "http") or uri.user != null or uri.password != null)
             return error.InvalidUpdateUrl;
-        var host_buf: [std.Uri.host_name_max]u8 = undefined;
-        const host = try uri.getHost(&host_buf);
+        var host_buf: [host_name_max]u8 = undefined;
+        const host = try uriHost(uri, &host_buf);
         const host_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, host);
         defer alloc.free(host_w);
         var target: std.Io.Writer.Allocating = .init(alloc);
@@ -131,7 +167,7 @@ pub const Response = struct {
         // Preserve the old TLS floor. Older Windows builds may reject TLS 1.3.
         var protocols: u32 = secure_protocol_tls1_2 | secure_protocol_tls1_3;
         if (WinHttpSetOption(session, option_secure_protocols, &protocols, @sizeOf(u32)) == 0) {
-            if (@intFromEnum(windows.kernel32.GetLastError()) != error_invalid_parameter) return failure();
+            if (@backingInt(std.os.windows.GetLastError()) != error_invalid_parameter) return failure();
             protocols = secure_protocol_tls1_2;
             if (WinHttpSetOption(session, option_secure_protocols, &protocols, @sizeOf(u32)) == 0) return failure();
         }
@@ -142,7 +178,7 @@ pub const Response = struct {
             _ = WinHttpCloseHandle(request);
             return err;
         };
-        context.* = .{ .limit_ms = limit_ms };
+        context.* = .{ .limit_ms = limit_ms, .cancelled = cancelled };
         errdefer alloc.destroy(context);
         var callback_bound = false;
         errdefer if (callback_bound) context.close(request) else {
@@ -160,8 +196,11 @@ pub const Response = struct {
         var header_text: std.Io.Writer.Allocating = .init(alloc);
         defer header_text.deinit();
         // Identity only: the feed's JSON is small and release assets are
-        // already compressed, and refusing every other coding keeps update
-        // bodies away from Zig 0.15.2's std.compress decoders (#570).
+        // already compressed. Refusing every other coding first kept update
+        // bodies away from Zig 0.15.2's std.compress decoders (#570); 0.17.1's
+        // std flate no longer crashes, and the refusal is kept by decision
+        // (build-release-ci.md, the 2026-10-30 std flate entry: update
+        // traffic is decoded by WUFFS or not at all).
         try header_text.writer.writeAll("Accept-Encoding: identity\r\n");
         for (headers) |entry| {
             if (std.mem.indexOfAny(u8, entry.name, "\r\n:") != null or
@@ -170,6 +209,7 @@ pub const Response = struct {
         }
         const headers_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, header_text.written());
         defer alloc.free(headers_w);
+        try context.checkCancelled();
         context.prepare();
         if (WinHttpSendRequest(request, headers_w.ptr, @intCast(headers_w.len), null, 0, 0, context_value) == 0) return failure();
         try context.wait(request);
@@ -180,7 +220,7 @@ pub const Response = struct {
         var status_len: u32 = @sizeOf(u32);
         if (WinHttpQueryHeaders(request, query_status_code | query_flag_number, null, &status, &status_len, null) == 0) return failure();
         if (status > 999) return error.InvalidHttpStatus;
-        return .{ .session = session, .connection = connection, .request = request, .context = context, .allocator = alloc, .status = @enumFromInt(status) };
+        return .{ .session = session, .connection = connection, .request = request, .context = context, .allocator = alloc, .status = @fromBackingInt(@intCast(status)) };
     }
 
     pub fn deinit(self: *Response) void {
@@ -202,7 +242,7 @@ pub const Response = struct {
         var buffer: [8192]u16 = undefined;
         var len: u32 = @sizeOf(@TypeOf(buffer));
         if (WinHttpQueryHeaders(self.request, query, null, &buffer, &len, index) == 0) {
-            if (@intFromEnum(windows.kernel32.GetLastError()) == error_winhttp_header_not_found) return null;
+            if (@backingInt(std.os.windows.GetLastError()) == error_winhttp_header_not_found) return null;
             return failure();
         }
         return try std.unicode.utf16LeToUtf8Alloc(alloc, buffer[0 .. len / 2]);
@@ -239,6 +279,7 @@ pub const Response = struct {
     }
 
     pub fn read(self: *Response, buffer: []u8) !usize {
+        try self.context.checkCancelled();
         if (self.context.closed) return error.UpdateHttpTimeout;
         if (buffer.len == 0) return 0;
         // Read only the bytes already available. Asking WinHttpReadData for a
@@ -256,6 +297,21 @@ pub const Response = struct {
         return self.context.read_len;
     }
 };
+
+/// 0.15's `std.Uri.host_name_max`, the buffer `uriHost` fills.
+const host_name_max = 255;
+
+/// 0.15's `std.Uri.getHost`: the host component, percent-decoded into
+/// `buffer` when it has to be. Zig 0.17 moved it to
+/// `std.Io.net.HostName.fromUri`, which also checks the name against
+/// RFC 1123 and so would refuse hosts this transport has always passed to
+/// WinHTTP as they are (an IPv6 literal, an underscore).
+fn uriHost(uri: std.Uri, buffer: []u8) error{ UriMissingHost, UriHostTooLong }![]const u8 {
+    const component = uri.host orelse return error.UriMissingHost;
+    return component.toRaw(buffer) catch |err| switch (err) {
+        error.NoSpaceLeft => return error.UriHostTooLong,
+    };
+}
 
 /// Pump `reader` into `writer`, refusing a body longer than `max_bytes`.
 /// At most one byte past the cap reaches `writer` before the error, and
@@ -321,7 +377,7 @@ const BodyReader = struct {
 };
 
 fn failure() error{ UpdateHttpTimeout, UpdateHttpTransportFailed } {
-    return failureCode(@intFromEnum(windows.kernel32.GetLastError()));
+    return failureCode(@backingInt(std.os.windows.GetLastError()));
 }
 
 fn failureCode(code: u32) error{ UpdateHttpTimeout, UpdateHttpTransportFailed } {
@@ -332,40 +388,62 @@ fn failureCode(code: u32) error{ UpdateHttpTimeout, UpdateHttpTransportFailed } 
 }
 
 extern "winhttp" fn WinHttpOpen([*:0]const u16, u32, ?[*:0]const u16, ?[*:0]const u16, u32) callconv(WINAPI) ?Handle;
-extern "winhttp" fn WinHttpSetTimeouts(Handle, i32, i32, i32, i32) callconv(WINAPI) windows.BOOL;
+extern "winhttp" fn WinHttpSetTimeouts(Handle, i32, i32, i32, i32) callconv(WINAPI) win32_types.BOOL;
 extern "winhttp" fn WinHttpConnect(Handle, [*:0]const u16, u16, u32) callconv(WINAPI) ?Handle;
 extern "winhttp" fn WinHttpOpenRequest(Handle, [*:0]const u16, [*:0]const u16, ?[*:0]const u16, ?[*:0]const u16, ?[*:null]const ?[*:0]const u16, u32) callconv(WINAPI) ?Handle;
-extern "winhttp" fn WinHttpSetOption(Handle, u32, ?*anyopaque, u32) callconv(WINAPI) windows.BOOL;
+extern "winhttp" fn WinHttpSetOption(Handle, u32, ?*anyopaque, u32) callconv(WINAPI) win32_types.BOOL;
 extern "winhttp" fn WinHttpSetStatusCallback(Handle, *const fn (Handle, usize, u32, ?*anyopaque, u32) callconv(WINAPI) void, u32, usize) callconv(WINAPI) ?*anyopaque;
-extern "winhttp" fn WinHttpSendRequest(Handle, ?[*]const u16, u32, ?*anyopaque, u32, u32, usize) callconv(WINAPI) windows.BOOL;
-extern "winhttp" fn WinHttpReceiveResponse(Handle, ?*anyopaque) callconv(WINAPI) windows.BOOL;
-extern "winhttp" fn WinHttpQueryHeaders(Handle, u32, ?[*:0]const u16, ?*anyopaque, *u32, ?*u32) callconv(WINAPI) windows.BOOL;
-extern "winhttp" fn WinHttpReadData(Handle, [*]u8, u32, ?*u32) callconv(WINAPI) windows.BOOL;
-extern "winhttp" fn WinHttpQueryDataAvailable(Handle, ?*u32) callconv(WINAPI) windows.BOOL;
-extern "winhttp" fn WinHttpCloseHandle(Handle) callconv(WINAPI) windows.BOOL;
+extern "winhttp" fn WinHttpSendRequest(Handle, ?[*]const u16, u32, ?*anyopaque, u32, u32, usize) callconv(WINAPI) win32_types.BOOL;
+extern "winhttp" fn WinHttpReceiveResponse(Handle, ?*anyopaque) callconv(WINAPI) win32_types.BOOL;
+extern "winhttp" fn WinHttpQueryHeaders(Handle, u32, ?[*:0]const u16, ?*anyopaque, *u32, ?*u32) callconv(WINAPI) win32_types.BOOL;
+extern "winhttp" fn WinHttpReadData(Handle, [*]u8, u32, ?*u32) callconv(WINAPI) win32_types.BOOL;
+extern "winhttp" fn WinHttpQueryDataAvailable(Handle, ?*u32) callconv(WINAPI) win32_types.BOOL;
+extern "winhttp" fn WinHttpCloseHandle(Handle) callconv(WINAPI) win32_types.BOOL;
 
 const FakePeer = struct {
-    server: std.net.Server,
+    server: std.Io.net.Server,
     mode: enum { tls, head, body, capture, progress },
     response: []const u8 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     fragment_bytes: usize = 0,
-    stop: std.Thread.ResetEvent = .{},
+    stop: std.Io.Event = .unset,
+    cancel_on_stall: ?*std.atomic.Value(bool) = null,
+    cancel_time: std.Io.Timestamp = undefined,
+    body_wait_started: std.Io.Event = .unset,
     head: [4096]u8 = undefined,
     head_len: usize = 0,
 
-    fn serve(self: *FakePeer) void {
-        const conn = self.server.accept() catch return;
-        defer conn.stream.close();
-        if (self.stop.isSet()) return;
-        if (self.mode == .tls) {
-            self.stop.timedWait(2 * std.time.ns_per_s) catch {};
-            return;
+    /// Waits up to `ms`, or until `finish` sets `stop`.
+    fn pause(self: *FakePeer, ms: i64) void {
+        self.stop.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
+    }
+
+    fn stall(self: *FakePeer) void {
+        if (self.cancel_on_stall) |flag| {
+            if (self.mode == .body) {
+                self.body_wait_started.waitTimeout(std.testing.io, .{
+                    .duration = .{ .raw = .fromSeconds(2), .clock = .awake },
+                }) catch return;
+            } else {
+                self.pause(100);
+            }
+            self.cancel_time = .now(std.testing.io, .awake);
+            flag.store(true, .release);
         }
+        // Finite fallback makes a missing timeout or cancellation fail instead of hanging.
+        self.pause(2 * std.time.ms_per_s);
+    }
+
+    fn serve(self: *FakePeer) void {
+        const io = std.testing.io;
+        const conn = self.server.accept(io) catch return;
+        defer conn.close(io);
+        if (self.stop.isSet()) return;
+        if (self.mode == .tls) return self.stall();
         var read_buffer: [4096]u8 = undefined;
         var write_buffer: [256]u8 = undefined;
-        var reader = conn.stream.reader(&read_buffer);
-        var writer = conn.stream.writer(&write_buffer);
-        var server = std.http.Server.init(reader.interface(), &writer.interface);
+        var reader = conn.reader(io, &read_buffer);
+        var writer = conn.writer(io, &write_buffer);
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
         const request = server.receiveHead() catch return;
         self.head_len = @min(request.head_buffer.len, self.head.len);
         @memcpy(self.head[0..self.head_len], request.head_buffer[0..self.head_len]);
@@ -380,7 +458,7 @@ const FakePeer = struct {
                     writer.interface.writeAll(self.response[offset..end]) catch return;
                     writer.interface.flush() catch return;
                     offset = end;
-                    self.stop.timedWait(std.time.ns_per_ms) catch {};
+                    self.pause(1);
                 }
                 return;
             }
@@ -392,7 +470,7 @@ const FakePeer = struct {
             writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n") catch return;
             writer.interface.flush() catch return;
             for ("progress") |byte| {
-                self.stop.timedWait(75 * std.time.ns_per_ms) catch {};
+                self.pause(75);
                 writer.interface.writeByte(byte) catch return;
                 writer.interface.flush() catch return;
             }
@@ -402,25 +480,26 @@ const FakePeer = struct {
             writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc") catch return;
             writer.interface.flush() catch return;
         }
-        // Finite fallback makes removing the timeout fail instead of hanging.
-        self.stop.timedWait(2 * std.time.ns_per_s) catch {};
+        self.stall();
     }
 
-    fn listenLoopback() !std.net.Server {
-        return (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
+    fn listenLoopback() !std.Io.net.Server {
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        return address.listen(std.testing.io, .{});
     }
 
     fn finish(self: *FakePeer, thread: std.Thread) void {
-        self.stop.set();
+        const io = std.testing.io;
+        self.stop.set(io);
         // Also release accept if request setup failed before connecting.
-        if (std.net.tcpConnectToAddress(self.server.listen_address)) |stream| stream.close() else |_| {}
+        if (self.server.socket.address.connect(io, .{ .mode = .stream, .protocol = .tcp })) |stream| stream.close(io) else |_| {}
         thread.join();
-        self.server.deinit();
+        self.server.deinit(io);
     }
 
     fn uri(self: *FakePeer, buffer: []u8) !std.Uri {
         const url = try std.fmt.bufPrint(buffer, "{s}://127.0.0.1:{d}/fake-feed?escaped=%2F", .{
-            @as([]const u8, if (self.mode == .tls) "https" else "http"), self.server.listen_address.getPort(),
+            @as([]const u8, if (self.mode == .tls) "https" else "http"), self.server.socket.address.getPort(),
         });
         return std.Uri.parse(url);
     }
@@ -444,9 +523,9 @@ test "update HTTPS timeout interrupts stalled TLS and permits another request" {
         const thread = try std.Thread.spawn(.{}, FakePeer.serve, .{&peer});
         defer peer.finish(thread);
         var url: [256]u8 = undefined;
-        var timer = try std.time.Timer.start();
-        try std.testing.expectError(error.UpdateHttpTimeout, Response.openImpl(std.testing.allocator, try peer.uri(&url), &.{}, 100, true));
-        try std.testing.expect(timer.read() < 1500 * std.time.ns_per_ms);
+        const started = std.Io.Timestamp.now(std.testing.io, .awake);
+        try std.testing.expectError(error.UpdateHttpTimeout, Response.openImpl(std.testing.allocator, try peer.uri(&url), &.{}, 100, true, null));
+        try std.testing.expect(started.untilNow(std.testing.io, .awake).toNanoseconds() < 1500 * std.time.ns_per_ms);
     }
 }
 
@@ -457,19 +536,76 @@ test "update HTTP timeout interrupts stalled response headers and body" {
         const thread = try std.Thread.spawn(.{}, FakePeer.serve, .{&peer});
         defer peer.finish(thread);
         var url: [256]u8 = undefined;
-        var timer = try std.time.Timer.start();
+        const cancel = std.atomic.Value(bool).init(false);
+        const started = std.Io.Timestamp.now(std.testing.io, .awake);
         if (mode == .head) {
-            try std.testing.expectError(error.UpdateHttpTimeout, Response.openImpl(std.testing.allocator, try peer.uri(&url), &.{}, 100, false));
+            try std.testing.expectError(error.UpdateHttpTimeout, Response.openImpl(std.testing.allocator, try peer.uri(&url), &.{}, 100, false, &cancel));
         } else {
-            var response = try Response.openImpl(std.testing.allocator, try peer.uri(&url), &.{}, 100, false);
+            var response = try Response.openImpl(std.testing.allocator, try peer.uri(&url), &.{}, 100, false, &cancel);
             defer response.deinit();
             var buffer: [16]u8 = undefined;
             while (response.read(&buffer)) |n| {
                 try std.testing.expect(n != 0);
             } else |err| try std.testing.expectEqual(error.UpdateHttpTimeout, err);
         }
-        try std.testing.expect(timer.read() < 1500 * std.time.ns_per_ms);
+        try std.testing.expect(started.untilNow(std.testing.io, .awake).toNanoseconds() < 1500 * std.time.ns_per_ms);
     }
+}
+
+test "update HTTP cancellation interrupts stalled TLS, headers and body before the peer closes" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    inline for (.{ .tls, .head, .body }) |mode| {
+        var cancel = std.atomic.Value(bool).init(false);
+        var peer: FakePeer = .{ .server = try FakePeer.listenLoopback(), .mode = mode, .cancel_on_stall = &cancel };
+        const thread = try std.Thread.spawn(.{}, FakePeer.serve, .{&peer});
+        defer peer.finish(thread);
+        var url: [256]u8 = undefined;
+        const uri = try peer.uri(&url);
+        if (mode == .tls) {
+            try std.testing.expectError(error.UpdateCancelled, Response.open(alloc, uri, &.{}, &cancel));
+        } else if (mode == .head) {
+            try std.testing.expectError(error.UpdateCancelled, Response.openImpl(alloc, uri, &.{}, timeout_ms, false, &cancel));
+        } else {
+            var response = try Response.openImpl(alloc, uri, &.{}, timeout_ms, false, &cancel);
+            defer response.deinit();
+            var prefix: [3]u8 = undefined;
+            var n: usize = 0;
+            while (n < prefix.len) {
+                const len = try response.read(prefix[n..]);
+                try std.testing.expect(len != 0);
+                n += len;
+            }
+            try std.testing.expectEqualStrings("abc", &prefix);
+            // Arm the event after reading the prefix so the peer cancels
+            // while discardBody owns a pending operation.
+            response.context.test_wait_started = &peer.body_wait_started;
+            try std.testing.expectError(error.UpdateCancelled, response.discardBody(alloc, 3));
+            try std.testing.expect(response.context.closed);
+        }
+        try std.testing.expect(cancel.load(.acquire));
+        try std.testing.expect(peer.cancel_time.untilNow(std.testing.io, .awake).toMilliseconds() < 1000);
+    }
+}
+
+test "cancelling a download stops a live response before the next body read" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var peer: FakePeer = .{
+        .server = try FakePeer.listenLoopback(),
+        .mode = .capture,
+        .response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+    };
+    const thread = try std.Thread.spawn(.{}, FakePeer.serve, .{&peer});
+    defer peer.finish(thread);
+    var url: [256]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var response = try Response.openImpl(std.testing.allocator, try peer.uri(&url), &.{}, 1000, false, &cancel);
+    defer response.deinit();
+    var buf: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try response.read(&buf));
+    try std.testing.expectEqualStrings("a", &buf);
+    cancel.store(true, .release);
+    try std.testing.expectError(error.UpdateCancelled, response.read(&buf));
 }
 
 test "update requests send exactly one User-Agent and accept only identity through the production transport" {
@@ -479,7 +615,7 @@ test "update requests send exactly one User-Agent and accept only identity throu
     var finished = false;
     defer if (!finished) peer.finish(thread);
     var url: [256]u8 = undefined;
-    var response = try Response.openImpl(std.testing.allocator, try peer.uri(&url), &.{.{ .name = "accept", .value = "application/octet-stream" }}, 1000, false);
+    var response = try Response.openImpl(std.testing.allocator, try peer.uri(&url), &.{.{ .name = "accept", .value = "application/octet-stream" }}, 1000, false, null);
     defer response.deinit();
     peer.finish(thread);
     finished = true;
@@ -528,7 +664,7 @@ test "update HTTP transport refuses every content coding but identity" {
         const thread = try std.Thread.spawn(.{}, FakePeer.serve, .{&peer});
         defer peer.finish(thread);
         var url: [256]u8 = undefined;
-        var response = try Response.openImpl(alloc, try peer.uri(&url), &.{}, 1000, false);
+        var response = try Response.openImpl(alloc, try peer.uri(&url), &.{}, 1000, false, null);
         defer response.deinit();
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
@@ -554,7 +690,7 @@ test "update HTTP redirect bodies are discarded under the same coding refusal an
         const thread = try std.Thread.spawn(.{}, FakePeer.serve, .{&peer});
         defer peer.finish(thread);
         var url: [256]u8 = undefined;
-        var response = try Response.openImpl(alloc, try peer.uri(&url), &.{}, 1000, false);
+        var response = try Response.openImpl(alloc, try peer.uri(&url), &.{}, 1000, false, null);
         defer response.deinit();
         try std.testing.expectEqual(std.http.Status.found, response.status);
         if (case.err) |err| {
@@ -596,7 +732,7 @@ test "update HTTP transport decodes fragmented chunked replies across reader bou
         var url: [256]u8 = undefined;
         // This tests framing, not deadlines. Bytewise writes can each wait a
         // whole Windows timer tick even though the peer requests only 1 ms.
-        var response = try Response.openImpl(alloc, try peer.uri(&url), &.{}, 5000, false);
+        var response = try Response.openImpl(alloc, try peer.uri(&url), &.{}, 5000, false, null);
         defer response.deinit();
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
@@ -612,7 +748,7 @@ test "update HTTP transport bounds aggregate headers and leaves redirects to HTT
             .server = try FakePeer.listenLoopback(),
             .mode = .capture,
             .response = if (oversized)
-                "HTTP/1.1 200 OK\r\nX-Padding: " ++ "x" ** 9000 ++ "\r\nContent-Length: 0\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nX-Padding: " ++ comptime win32_repeat.repeat("x", 9000) ++ "\r\nContent-Length: 0\r\n\r\n"
             else
                 "HTTP/1.1 302 Found\r\nLocation: http://example.invalid/no-plaintext-redirect\r\nContent-Length: 0\r\n\r\n",
         };
@@ -620,9 +756,9 @@ test "update HTTP transport bounds aggregate headers and leaves redirects to HTT
         defer peer.finish(thread);
         var url: [256]u8 = undefined;
         if (oversized) {
-            try std.testing.expectError(error.UpdateHttpTransportFailed, Response.openImpl(alloc, try peer.uri(&url), &.{}, 1000, false));
+            try std.testing.expectError(error.UpdateHttpTransportFailed, Response.openImpl(alloc, try peer.uri(&url), &.{}, 1000, false, null));
         } else {
-            var response = try Response.openImpl(alloc, try peer.uri(&url), &.{}, 1000, false);
+            var response = try Response.openImpl(alloc, try peer.uri(&url), &.{}, 1000, false, null);
             defer response.deinit();
             try std.testing.expectEqual(std.http.Status.found, response.status);
             const location = (try response.header(alloc, query_location)).?;
@@ -639,12 +775,13 @@ test "update HTTP body reads reset the deadline while a slow fake feed progresse
     const thread = try std.Thread.spawn(.{}, FakePeer.serve, .{&peer});
     defer peer.finish(thread);
     var url: [256]u8 = undefined;
-    var response = try Response.openImpl(alloc, try peer.uri(&url), &.{}, 400, false);
+    const cancel = std.atomic.Value(bool).init(false);
+    var response = try Response.openImpl(alloc, try peer.uri(&url), &.{}, 400, false, &cancel);
     defer response.deinit();
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    var timer = try std.time.Timer.start();
+    const started = std.Io.Timestamp.now(std.testing.io, .awake);
     try response.streamBody(alloc, &out.writer, 8);
     try std.testing.expectEqualStrings("progress", out.written());
-    try std.testing.expect(timer.read() > 400 * std.time.ns_per_ms);
+    try std.testing.expect(started.untilNow(std.testing.io, .awake).toNanoseconds() > 400 * std.time.ns_per_ms);
 }

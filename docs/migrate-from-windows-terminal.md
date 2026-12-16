@@ -40,8 +40,10 @@ from that folder.
 
 For a direct download, run the checksum and signature checks on the
 [Why Noctty and verification page](https://noctty.com/why-noctty.html#verify).
-The release signing certificate is self-signed, so SmartScreen warns even when
-every check passes.
+New releases use Azure Artifact Signing.
+[Earlier downloads](verify-release.md#self-signed-releases) still use the
+original self-signed certificate. SmartScreen can warn even when Windows
+verifies the publisher. If verification fails, don't run the file.
 
 ## 3. Translate the settings
 
@@ -61,7 +63,7 @@ profile inheritance. Copy only the lines you need.
 | `padding`                    | `window-padding-x`, `window-padding-y` | Noctty splits horizontal and vertical padding.                                      |
 | `copyOnSelect`               | `copy-on-select`                       |                                                                                     |
 | `cursorShape`                | `cursor-style`                         |                                                                                     |
-| `historySize`                | `scrollback-limit`                     | Different unit: WT counts lines, Noctty counts bytes. The default is 10 MB.         |
+| `historySize`                | `scrollback-limit-lines`               | Lines, as in WT. `scrollback-limit-bytes` (default 10 MB) also caps it.             |
 | `initialCols`, `initialRows` | `window-width`, `window-height`        | Grid cells, as in WT. Both must be set or both are ignored.                         |
 | `backgroundImage`            | `background-image`                     |                                                                                     |
 | `bellStyle`, `bellSound`     | `bell-features`, `bell-audio-path`     | See [The bell](#the-bell) below.                                                    |

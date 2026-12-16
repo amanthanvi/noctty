@@ -18,6 +18,8 @@ pub const GWLP_WNDPROC = -4;
 pub const GWL_STYLE = -16;
 pub const GWL_EXSTYLE = -20;
 pub const IDC_ARROW = @as(INTRESOURCE, @ptrFromInt(32512));
+pub const IDC_SIZEWE = @as(INTRESOURCE, @ptrFromInt(32644));
+pub const IDC_SIZENS = @as(INTRESOURCE, @ptrFromInt(32645));
 pub const ID_ICON_GHOSTTY = 1;
 pub const IMAGE_ICON = 1;
 pub const LR_SHARED = 0x00008000;
@@ -27,6 +29,8 @@ pub const SM_CXSMICON = 49;
 pub const SM_CYSMICON = 50;
 pub const SM_CXDRAG = 68;
 pub const SM_CYDRAG = 69;
+pub const SM_CXDOUBLECLK = 36;
+pub const SM_CYDOUBLECLK = 37;
 pub const WM_SETICON = 0x0080;
 pub const ICON_SMALL = 0;
 pub const ICON_BIG = 1;
@@ -73,6 +77,7 @@ pub const HRESULT_NO_ASSOCIATION: i32 = @bitCast(@as(u32, 0x80070483));
 pub const WPF_RESTORETOMAXIMIZED = 0x0002;
 const WM_APP = 0x8000;
 pub const WM_ACTIVATE = 0x0006;
+pub const WM_ACTIVATEAPP = 0x001C;
 pub const WA_INACTIVE = 0;
 pub const WM_COMMAND = 0x0111;
 pub const WM_CAPTURECHANGED = 0x0215;
@@ -172,6 +177,7 @@ pub const WM_SHOWWINDOW = 0x0018;
 pub const WM_WINDOWPOSCHANGING = 0x0046;
 pub const WM_WINDOWPOSCHANGED = 0x0047;
 pub const WM_ENTERSIZEMOVE = 0x0231;
+pub const WM_MOVING = 0x0216;
 pub const WM_EXITSIZEMOVE = 0x0232;
 pub const SIZE_MAXIMIZED: u32 = 2;
 pub const SIZE_MINIMIZED: u32 = 1;
@@ -210,6 +216,15 @@ pub const WM_WINHOSTTY_TOAST_REMOVALS = WM_APP + 16;
 /// its opacity another way (`window_state.refreshBackgroundOpacity`). Posted:
 /// the switch runs inside the pane's paint, holding the renderer's lock.
 pub const WM_WINHOSTTY_RENDERER_SWITCHED = WM_APP + 17;
+/// Wakes the message loop for a tab move a drag or `move_tab_to_new_window`
+/// asked of this window (`App.pending_tab_moves`). The outer pump runs it
+/// (`App.drainPendingTabMoves`); the message only wakes it, so a nested modal
+/// loop (a menu, the system move loop) that dispatches it runs no move under
+/// the handler that opened that loop, and arms the App's re-wake timer
+/// instead (`App.noteTabMoveWake`).
+pub const WM_WINHOSTTY_TAB_MOVE = WM_APP + 18;
+/// WPARAM identifies the banner revision, LPARAM the invoked child button.
+pub const WM_WINHOSTTY_BANNER_INVOKE = WM_APP + 19;
 
 pub const PM_NOREMOVE: UINT = 0x0000;
 pub const PM_REMOVE: UINT = 0x0001;
@@ -253,6 +268,10 @@ pub const SWP_NOZORDER = 0x0004;
 pub const SWP_NOACTIVATE = 0x0010;
 pub const SWP_FRAMECHANGED = 0x0020;
 pub const SWP_SHOWWINDOW: UINT = 0x0040;
+pub const SWP_HIDEWINDOW: UINT = 0x0080;
+/// `ChangeWindowMessageFilterEx`'s action that lets a lower-integrity
+/// process send the message.
+pub const MSGFLT_ALLOW: u32 = 1;
 pub const RDW_INVALIDATE: UINT = 0x0001;
 pub const RDW_INTERNALPAINT: UINT = 0x0002;
 pub const RDW_ERASE: UINT = 0x0004;
@@ -289,6 +308,9 @@ pub const EN_CHANGE = 0x0300;
 pub const BS_OWNERDRAW = 0x0000000B;
 pub const SS_RIGHT = 0x00000002;
 pub const SS_CENTERIMAGE = 0x00000200;
+pub const SS_CENTER = 0x00000001;
+pub const SS_NOPREFIX = 0x00000080;
+pub const SS_ENDELLIPSIS = 0x00004000;
 pub const SS_OWNERDRAW = 0x0000000D;
 pub const ES_AUTOHSCROLL = 0x0080;
 pub const ES_MULTILINE = 0x0004;
@@ -361,6 +383,7 @@ pub const TERMINAL_UIA_TIMER_ID: UINT_PTR = 0x77684705; // "whgT5" in 32-bit hex
 /// One-shot expiry of an `.info` host banner; see `Host.syncBannerExpiry`.
 pub const BANNER_TIMER_ID: UINT_PTR = 0x77684706; // "whgT6" in 32-bit hex
 pub const INPUT_MODE_TIMER_ID: UINT_PTR = 0x77684707;
+pub const TASKBAR_RETRY_TIMER_ID: UINT_PTR = 0x77684708;
 pub const RESIZE_SETTLE_REPAINT_TICKS: u8 = 12;
 pub const FW_NORMAL: i32 = 400;
 pub const DEFAULT_CHARSET: u8 = 1;

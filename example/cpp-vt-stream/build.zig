@@ -14,6 +14,9 @@ pub fn build(b: *std.Build) void {
         .root = b.path("src"),
         .files = &.{"main.cpp"},
     });
+    // MSVC builds compile C++ against MSVC's own STL (the fork's rule in
+    // pkg/*/build.zig): Zig's bundled libc++ headers conflict with it.
+    if (target.result.abi != .msvc) exe_mod.link_libcpp = true;
 
     // You'll want to use a lazy dependency here so that ghostty is only
     // downloaded if you actually need it.
@@ -37,6 +40,6 @@ pub fn build(b: *std.Build) void {
     // Run
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 }

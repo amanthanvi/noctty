@@ -2,7 +2,10 @@ const std = @import("std");
 const fs = std.fs;
 const Allocator = std.mem.Allocator;
 const args = @import("args.zig");
+const global = @import("../global.zig");
 const actionpkg = @import("action.zig");
+const Duration = @import("../config.zig").Config.Duration;
+const terminfopkg = @import("../terminfo/main.zig");
 pub const Entry = @import("ssh-cache/Entry.zig");
 pub const DiskCache = @import("ssh-cache/DiskCache.zig");
 
@@ -10,7 +13,7 @@ pub const Options = struct {
     clear: bool = false,
     add: ?[]const u8 = null,
     remove: ?[]const u8 = null,
-    host: ?[]const u8 = null,
+    prune: ?Duration = null,
 
     pub fn deinit(self: *Options) void {
         _ = self;
@@ -28,21 +31,35 @@ pub const Options = struct {
 /// noctty automatically installs its terminfo on remote hosts. This command
 /// manages the cache of successful installations to avoid redundant uploads.
 ///
-/// The cache stores hostnames (or user@hostname combinations) along with timestamps.
-/// Entries never expire: remove one with `--remove`, or all of them with `--clear`.
+/// The cache stores destinations (a hostname or user@hostname) along with
+/// timestamps. A destination on a port other than 22 carries it as a
+/// `:port` suffix (`user@hostname:2222`, or `user@[2001:db8::1]:2222` for an
+/// IPv6 address), since each port can be a different machine.
 ///
-/// Only one of `--clear`, `--add`, `--remove`, or `--host` can be specified.
-/// If multiple are specified, one of the actions will be executed but
-/// it isn't guaranteed which one. This is entirely unsafe so you should split
-/// multiple actions into separate commands.
+/// A positional destination queries the cache: `user@hostname` shows that
+/// exact entry, while a bare `hostname` shows every cached entry for that
+/// host regardless of user and port, and a bare `hostname:port` every entry
+/// for that port. With no destination and no action, the entire cache is
+/// listed. A query that matches nothing exits 1.
+///
+/// At most one action (`--clear`, `--add`, `--remove`, or `--prune`) may be
+/// specified, and not together with a positional destination; combining them
+/// is an error.
+///
+/// `--prune` takes a duration with unit suffixes (`s`, `m`, `h`, `d`, `w`,
+/// `y`) and removes every entry older than it, e.g. `--prune=30d`,
+/// `--prune=6h`, `--prune=1y`.
 ///
 /// Examples:
-///   noctty +ssh-cache                          # List all cached hosts
-///   noctty +ssh-cache --host=example.com       # Check if host is cached
-///   noctty +ssh-cache --add=example.com        # Manually add host to cache
-///   noctty +ssh-cache --add=user@example.com   # Add user@host combination
-///   noctty +ssh-cache --remove=example.com     # Remove host from cache
-///   noctty +ssh-cache --clear                  # Clear entire cache
+///
+///     noctty +ssh-cache                           # List all cached destinations
+///     noctty +ssh-cache user@example.com          # Show that destination
+///     noctty +ssh-cache example.com               # Show all users on that host
+///     noctty +ssh-cache user@example.com:2222     # Show that destination on port 2222
+///     noctty +ssh-cache --add=user@example.com    # Manually add a destination
+///     noctty +ssh-cache --remove=user@example.com # Remove a destination
+///     noctty +ssh-cache --prune=30d               # Remove entries older than 30 days
+///     noctty +ssh-cache --clear                   # Clear entire cache
 pub fn run(alloc_gpa: Allocator) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc_gpa);
     defer arena.deinit();
@@ -51,23 +68,46 @@ pub fn run(alloc_gpa: Allocator) !u8 {
     var opts: Options = .{};
     defer opts.deinit();
 
-    {
-        var iter = try args.argsIterator(alloc_gpa);
-        defer iter.deinit();
-        try args.parse(Options, alloc_gpa, &opts, &iter);
-    }
-
     var stdout_buffer: [1024]u8 = undefined;
-    var stdout_file: std.fs.File = .stdout();
-    var stdout_writer = stdout_file.writer(&stdout_buffer);
+    var stdout_file: std.Io.File = .stdout();
+    var stdout_writer = stdout_file.writer(global.io(), &stdout_buffer);
     const stdout = &stdout_writer.interface;
 
     var stderr_buffer: [1024]u8 = undefined;
-    var stderr_file: std.fs.File = .stderr();
-    var stderr_writer = stderr_file.writer(&stderr_buffer);
+    var stderr_file: std.Io.File = .stderr();
+    var stderr_writer = stderr_file.writer(global.io(), &stderr_buffer);
     const stderr = &stderr_writer.interface;
 
-    const result = runInner(alloc, opts, stdout, stderr);
+    const query = query: {
+        var iter = try args.argsIterator(alloc_gpa, global.args());
+        defer iter.deinit();
+        break :query parseArgs(alloc_gpa, alloc, &iter, &opts, stderr) catch |err| switch (err) {
+            error.Usage => {
+                stderr.flush() catch {};
+                return 2;
+            },
+            else => return err,
+        };
+    };
+
+    // Setup our disk cache to the standard location
+    const cache_path = defaultCachePath(alloc) catch |err| {
+        try stderr.print(
+            "Error: unable to determine the cache path: {t}\n",
+            .{err},
+        );
+        stderr.flush() catch {};
+        return 1;
+    };
+
+    const result = runInner(
+        alloc,
+        opts,
+        query,
+        .{ .path = cache_path },
+        stdout,
+        stderr,
+    );
 
     // Flushing *shouldn't* fail but...
     stdout.flush() catch {};
@@ -75,120 +115,232 @@ pub fn run(alloc_gpa: Allocator) !u8 {
     return result;
 }
 
+/// Read the command line from `iter` (the action already skipped): its
+/// flags go into `opts`, and a positional destination is returned as the
+/// query. A command line that is wrong has its error written to `stderr`
+/// and gives `error.Usage`, which exits 2.
+///
+/// The fork's shell wrappers call `+ssh-cache <target>` and
+/// `+ssh-cache --add=<target>` (README.md in src/shell-integration); this is
+/// the seam their tests drive those forms through.
+fn parseArgs(
+    alloc_gpa: Allocator,
+    alloc: Allocator,
+    iter: anytype,
+    opts: *Options,
+    stderr: *std.Io.Writer,
+) !?[]const u8 {
+    // The cache is queried by a positional destination (`user@host` or a
+    // bare `host`). `args.parse` rejects non-`--` tokens, so we lift the
+    // positional out here and parse only the remaining flags. `--host=X`
+    // is accepted as a deprecated spelling of the positional (it was the
+    // original shipped flag name).
+    var query: ?[]const u8 = null;
+    var flags: std.ArrayList([]const u8) = .empty;
+    while (iter.next()) |arg| {
+        const is_host_flag = std.mem.startsWith(u8, arg, "--host=");
+        if (is_host_flag) {
+            try stderr.print(
+                "Warning: --host is deprecated; pass the destination " ++
+                    "directly, e.g. `noctty +ssh-cache {s}`.\n",
+                .{arg["--host=".len..]},
+            );
+        }
+        const dest: ?[]const u8 = if (is_host_flag)
+            arg["--host=".len..]
+        else if (!std.mem.startsWith(u8, arg, "-"))
+            arg
+        else
+            null;
+
+        if (dest) |d| {
+            if (query != null) {
+                try stderr.print(
+                    "Error: only one destination may be specified.\n",
+                    .{},
+                );
+                return error.Usage;
+            }
+            query = try alloc.dupe(u8, d);
+        } else {
+            try flags.append(alloc, try alloc.dupe(u8, arg));
+        }
+    }
+
+    var flag_iter = args.sliceIterator(flags.items);
+    args.parse(Options, alloc_gpa, opts, &flag_iter) catch |err| switch (err) {
+        error.InvalidField => {
+            try stderr.print("Error: unknown flag.\n", .{});
+            return error.Usage;
+        },
+        error.InvalidValue, error.ValueRequired => {
+            try stderr.print("Error: invalid flag value.\n", .{});
+            return error.Usage;
+        },
+        else => return err,
+    };
+
+    return query;
+}
+
 pub fn runInner(
     alloc: Allocator,
     opts: Options,
+    query: ?[]const u8,
+    cache: DiskCache,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !u8 {
-    // Setup our disk cache to the standard location
-    const cache_path = try defaultCachePath(alloc);
-    const cache: DiskCache = .{ .path = cache_path };
+    // At most one action may be specified, and a query (positional
+    // destination) is itself an action.
+    const action_count =
+        @as(usize, @intFromBool(opts.clear)) +
+        @intFromBool(opts.add != null) +
+        @intFromBool(opts.remove != null) +
+        @intFromBool(opts.prune != null) +
+        @intFromBool(query != null);
+    if (action_count > 1) {
+        try stderr.print(
+            "Error: only one of a destination, --clear, --add, --remove, " ++
+                "or --prune may be specified.\n",
+            .{},
+        );
+        return 2;
+    }
 
     if (opts.clear) {
-        try cache.clear();
-        try stdout.print("Cache cleared.\n", .{});
-        return 0;
-    }
-
-    if (opts.add) |host| {
-        const result = cache.add(alloc, host) catch |err| switch (err) {
-            DiskCache.Error.HostnameIsInvalid => {
-                try stderr.print("Error: Invalid hostname format '{s}'\n", .{host});
-                try stderr.print("Expected format: hostname or user@hostname\n", .{});
-                return 1;
-            },
-            DiskCache.Error.CacheIsLocked => {
-                try stderr.print("Error: Cache is busy, try again\n", .{});
-                return 1;
-            },
-            else => {
-                try stderr.print(
-                    "Error: Unable to add '{s}' to cache. Error: {}\n",
-                    .{ host, err },
-                );
-                return 1;
-            },
-        };
-
-        switch (result) {
-            .added => try stdout.print("Added '{s}' to cache.\n", .{host}),
-            .updated => try stdout.print("Updated '{s}' cache entry.\n", .{host}),
-        }
-        return 0;
-    }
-
-    if (opts.remove) |host| {
-        cache.remove(alloc, host) catch |err| switch (err) {
-            DiskCache.Error.HostnameIsInvalid => {
-                try stderr.print("Error: Invalid hostname format '{s}'\n", .{host});
-                try stderr.print("Expected format: hostname or user@hostname\n", .{});
-                return 1;
-            },
-            DiskCache.Error.CacheIsLocked => {
-                try stderr.print("Error: Cache is busy, try again\n", .{});
-                return 1;
-            },
-            else => {
-                try stderr.print(
-                    "Error: Unable to remove '{s}' from cache. Error: {}\n",
-                    .{ host, err },
-                );
-                return 1;
-            },
-        };
-        try stdout.print("Removed '{s}' from cache.\n", .{host});
-        return 0;
-    }
-
-    if (opts.host) |host| {
-        const cached = cache.contains(alloc, host) catch |err| switch (err) {
-            error.HostnameIsInvalid => {
-                try stderr.print("Error: Invalid hostname format '{s}'\n", .{host});
-                try stderr.print("Expected format: hostname or user@hostname\n", .{});
-                return 1;
-            },
-            else => {
-                try stderr.print(
-                    "Error: Unable to check host '{s}' in cache. Error: {}\n",
-                    .{ host, err },
-                );
-                return 1;
-            },
-        };
-
-        if (cached) {
-            try stdout.print(
-                "'{s}' has noctty terminfo installed.\n",
-                .{host},
-            );
-            return 0;
-        } else {
-            try stdout.print(
-                "'{s}' does not have noctty terminfo installed.\n",
-                .{host},
+        cache.clear() catch |err| {
+            try stderr.print(
+                "Error: unable to clear cache '{s}': {t}\n",
+                .{ cache.path, err },
             );
             return 1;
-        }
+        };
+        return 0;
     }
 
-    // Default action: list all hosts
-    var entries = try cache.list(alloc);
+    if (opts.add) |dest| {
+        cache.add(
+            alloc,
+            dest,
+            terminfopkg.version,
+            std.Io.Timestamp.now(global.io(), .real).toSeconds(),
+        ) catch |err| switch (err) {
+            error.InvalidCacheKey => {
+                try stderr.print(
+                    "Error: invalid destination '{s}' (expected [user@]hostname[:port])\n",
+                    .{dest},
+                );
+                return 2;
+            },
+            else => {
+                try stderr.print(
+                    "Error: unable to add '{s}' to cache '{s}': {t}\n",
+                    .{ dest, cache.path, err },
+                );
+                return 1;
+            },
+        };
+        return 0;
+    }
+
+    if (opts.remove) |dest| {
+        const removed = cache.remove(alloc, dest) catch |err| switch (err) {
+            error.InvalidCacheKey => {
+                try stderr.print(
+                    "Error: invalid destination '{s}' (expected [user@]hostname[:port])\n",
+                    .{dest},
+                );
+                return 2;
+            },
+            else => {
+                try stderr.print(
+                    "Error: unable to remove '{s}' from cache '{s}': {t}\n",
+                    .{ dest, cache.path, err },
+                );
+                return 1;
+            },
+        };
+        // Silence on success; a no-op removal is an error (exit 1).
+        if (!removed) {
+            try stderr.print("Error: '{s}' is not in the cache.\n", .{dest});
+            return 1;
+        }
+        return 0;
+    }
+
+    if (opts.prune) |max_age| {
+        const max_age_s = max_age.duration / std.time.ns_per_s;
+        if (max_age_s == 0) {
+            try stderr.print(
+                "Error: --prune requires a duration of at least one second.\n",
+                .{},
+            );
+            return 2;
+        }
+        const pruned = cache.prune(alloc, max_age_s) catch |err| {
+            try stderr.print(
+                "Error: unable to prune cache '{s}': {t}\n",
+                .{ cache.path, err },
+            );
+            return 1;
+        };
+        try stdout.print("Pruned cache entries: {d}\n", .{pruned});
+        return 0;
+    }
+
+    var entries = cache.list(alloc) catch |err| {
+        try stderr.print(
+            "Error: unable to read cache '{s}': {t}\n",
+            .{ cache.path, err },
+        );
+        return 1;
+    };
     defer DiskCache.deinitEntries(alloc, &entries);
+
+    // A positional query filters the listing: an exact `user@host` match,
+    // or every entry on a bare `host`.
+    if (query) |q| {
+        if (!DiskCache.isValidCacheKey(q)) {
+            try stderr.print(
+                "Error: invalid destination '{s}' (expected [user@]hostname[:port])\n",
+                .{q},
+            );
+            return 2;
+        }
+
+        var matches: std.StringHashMap(Entry) = .init(alloc);
+        defer matches.deinit();
+        var iter = entries.iterator();
+        while (iter.next()) |kv| {
+            const key = kv.key_ptr.*;
+            if (matchesQuery(key, q)) try matches.put(key, kv.value_ptr.*);
+        }
+
+        if (matches.count() == 0) return 1;
+        try listEntries(alloc, &matches, stdout);
+        return 0;
+    }
+
+    // List all destinations by default.
     try listEntries(alloc, &entries, stdout);
     return 0;
 }
 
 fn defaultCachePath(alloc: Allocator) ![]const u8 {
     // The full relative file name lets portable mode strip `noctty/`.
-    return @import("../os/xdg.zig").state(alloc, .{
+    var environ_map = try global.environMap();
+    defer environ_map.deinit();
+    return @import("../os/xdg.zig").state(global.io(), alloc, &environ_map, .{
         .subdir = @import("../build_config.zig").data_dir_name ++ "/ssh_cache",
     });
 }
 
 test "PKG61 SSH cache uses noctty state path including portable layout" {
     const alloc = std.testing.allocator;
-    const expected = try @import("../os/xdg.zig").state(alloc, .{
+    var environ_map = try std.testing.environ.createMap(alloc);
+    defer environ_map.deinit();
+    const expected = try @import("../os/xdg.zig").state(std.testing.io, alloc, &environ_map, .{
         .subdir = @import("../build_config.zig").data_dir_name ++ "/ssh_cache",
     });
     defer alloc.free(expected);
@@ -202,10 +354,7 @@ fn listEntries(
     entries: *const std.StringHashMap(Entry),
     writer: *std.Io.Writer,
 ) !void {
-    if (entries.count() == 0) {
-        try writer.print("No hosts in cache.\n", .{});
-        return;
-    }
+    if (entries.count() == 0) return;
 
     // Sort entries by hostname for consistent output
     var items: std.ArrayList(Entry) = .empty;
@@ -222,28 +371,210 @@ fn listEntries(
         }
     }.lessThan);
 
-    try writer.print("Cached hosts ({d}):\n", .{items.items.len});
-    const now = std.time.timestamp();
-
+    // Align the timestamp column by padding destinations to the widest.
+    var widest: usize = 0;
     for (items.items) |entry| {
-        // Saturating so a garbage timestamp can't overflow; clamp at 0 so a
-        // future timestamp reads as today rather than a negative age.
-        const age_days = @divTrunc(@max(0, now -| entry.timestamp), std.time.s_per_day);
-        if (age_days == 0) {
-            try writer.print("  {s} (today)\n", .{entry.hostname});
-        } else if (age_days == 1) {
-            try writer.print("  {s} (yesterday)\n", .{entry.hostname});
-        } else {
-            try writer.print("  {s} ({d} days ago)\n", .{ entry.hostname, age_days });
-        }
+        widest = @max(widest, entry.hostname.len);
     }
+
+    const now = std.Io.Timestamp.now(global.io(), .real).toSeconds();
+    for (items.items) |entry| {
+        try writer.print("{s}", .{entry.hostname});
+        try writer.splatByteAll(' ', widest - entry.hostname.len + 2);
+
+        var iso_buf: [20]u8 = undefined;
+        var age_buf: [32]u8 = undefined;
+        try writer.print("{s} ({s})\n", .{
+            formatTimestamp(&iso_buf, entry.timestamp),
+            relativeAge(&age_buf, now, entry.timestamp),
+        });
+    }
+}
+
+/// Whether a cache `key` matches a positional `query`. A `user@host` query
+/// (containing `@`) matches one exact destination; a bare `host` query
+/// matches every key on that host regardless of user and port, and a bare
+/// `host:port` query every key on that host and port regardless of user.
+/// A missing port is the same as port 22.
+fn matchesQuery(key: []const u8, query: []const u8) bool {
+    const key_at = std.mem.indexOfScalar(u8, key, '@');
+    const query_at = std.mem.indexOfScalar(u8, query, '@');
+    if (query_at) |i| {
+        const key_user = if (key_at) |j| key[0..j] else return false;
+        if (!std.mem.eql(u8, key_user, query[0..i])) return false;
+    }
+
+    const key_hp = DiskCache.splitHostPort(if (key_at) |i| key[i + 1 ..] else key);
+    const query_hp = DiskCache.splitHostPort(if (query_at) |i| query[i + 1 ..] else query);
+    if (!std.mem.eql(u8, key_hp.host, query_hp.host)) return false;
+
+    // Only a bare host query matches every port.
+    if (query_at == null and query_hp.port == null) return true;
+    return std.mem.eql(u8, key_hp.port orelse "22", query_hp.port orelse "22");
+}
+
+test matchesQuery {
+    const testing = std.testing;
+
+    // Exact user@host: only the identical key.
+    try testing.expect(matchesQuery("user@example.com", "user@example.com"));
+    try testing.expect(!matchesQuery("root@example.com", "user@example.com"));
+    try testing.expect(!matchesQuery("example.com", "user@example.com"));
+
+    // Bare host: every key on that host, plus a keyless entry for it.
+    try testing.expect(matchesQuery("user@example.com", "example.com"));
+    try testing.expect(matchesQuery("root@example.com", "example.com"));
+    try testing.expect(matchesQuery("example.com", "example.com"));
+    try testing.expect(!matchesQuery("user@other.com", "example.com"));
+
+    // Bare host: every port on that host too.
+    try testing.expect(matchesQuery("user@example.com:2222", "example.com"));
+    try testing.expect(matchesQuery("user@[::1]:2222", "::1"));
+    try testing.expect(matchesQuery("user@::1", "::1"));
+
+    // Bare host:port: that port only, any user.
+    try testing.expect(matchesQuery("user@example.com:2222", "example.com:2222"));
+    try testing.expect(matchesQuery("root@example.com:2222", "example.com:2222"));
+    try testing.expect(!matchesQuery("user@example.com", "example.com:2222"));
+    try testing.expect(!matchesQuery("user@example.com:2223", "example.com:2222"));
+    try testing.expect(matchesQuery("user@[::1]:2222", "[::1]:2222"));
+
+    // Exact user@host:port.
+    try testing.expect(matchesQuery("user@example.com:2222", "user@example.com:2222"));
+    try testing.expect(!matchesQuery("user@example.com", "user@example.com:2222"));
+    try testing.expect(!matchesQuery("user@example.com:2222", "user@example.com"));
+
+    // A missing port is port 22.
+    try testing.expect(matchesQuery("user@example.com", "example.com:22"));
+    try testing.expect(matchesQuery("user@example.com", "user@example.com:22"));
+    try testing.expect(matchesQuery("user@example.com:22", "user@example.com"));
+    try testing.expect(matchesQuery("user@[::1]:22", "user@::1"));
+    try testing.expect(!matchesQuery("user@example.com:2222", "example.com:22"));
+}
+
+/// Format a Unix timestamp as an ISO-8601 UTC string
+/// (`YYYY-MM-DDTHH:MM:SSZ`) into `buf`, which must be at least 20 bytes.
+/// Out-of-range input is clamped so this can't crash on a garbage cache line.
+fn formatTimestamp(buf: []u8, timestamp: i64) []const u8 {
+    // Clamp to [epoch, last second of 9999-12-31Z]: `std.time.epoch`
+    // accumulates the year in a `u16` (panics beyond that), and the buffer
+    // only fits a 4-digit year.
+    const secs: u64 = @intCast(std.math.clamp(timestamp, 0, 253402300799));
+
+    const epoch = std.time.epoch;
+    const epoch_secs: epoch.EpochSeconds = .{ .secs = secs };
+    const day = epoch_secs.getEpochDay();
+    const year_day = day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const ds = epoch_secs.getDaySeconds();
+    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        year_day.year,
+        month_day.month.numeric(),
+        month_day.day_index + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    }) catch unreachable;
+}
+
+test formatTimestamp {
+    const testing = std.testing;
+    var buf: [20]u8 = undefined;
+
+    try testing.expectEqualStrings(
+        "2026-05-05T22:49:33Z",
+        formatTimestamp(&buf, 1778021373),
+    );
+
+    // Epoch.
+    try testing.expectEqualStrings(
+        "1970-01-01T00:00:00Z",
+        formatTimestamp(&buf, 0),
+    );
+
+    // Out-of-range inputs clamp instead of overflowing the [20]u8 /
+    // panicking inside std: negatives floor at the epoch, huge values cap
+    // at the last second of year 9999.
+    try testing.expectEqualStrings(
+        "1970-01-01T00:00:00Z",
+        formatTimestamp(&buf, -5),
+    );
+    try testing.expectEqualStrings(
+        "9999-12-31T23:59:59Z",
+        formatTimestamp(&buf, std.math.maxInt(i64)),
+    );
+}
+
+/// Format the age of `timestamp` (relative to `now`, both Unix seconds)
+/// as a coarse relative time into `buf`, e.g. "2w ago". Uses `Duration`'s
+/// unit vocabulary but keeps only the single largest unit for scannability.
+/// A non-positive age (timestamp at or after `now`) is "now".
+fn relativeAge(buf: []u8, now: i64, timestamp: i64) []const u8 {
+    // Saturating so a garbage timestamp can't overflow; clamp at 0 so a
+    // future timestamp becomes a zero age rather than going negative.
+    const age: u64 = @intCast(@max(0, now -| timestamp));
+    if (age == 0) return "now";
+
+    // Round down to the largest unit that fits, so Duration.format emits
+    // only that unit (e.g. 19d -> 2w, 90m -> 1h).
+    const units = [_]u64{
+        365 * std.time.s_per_day, // y
+        std.time.s_per_week, // w
+        std.time.s_per_day, // d
+        std.time.s_per_hour, // h
+        std.time.s_per_min, // m
+        1, // s
+    };
+    const unit = for (units) |u| {
+        if (age >= u) break u;
+    } else 1;
+
+    // Cap the age so `age * ns_per_s` can't overflow u64 (a garbage, e.g.
+    // hugely negative, timestamp otherwise yields an age near i64-max).
+    const max_age = std.math.maxInt(u64) / std.time.ns_per_s;
+    const rounded = @min(age, max_age) / unit * unit;
+    const d: Duration = .{ .duration = rounded * std.time.ns_per_s };
+    return std.mem.print(buf, "{f} ago", .{d}) catch unreachable;
+}
+
+test relativeAge {
+    const testing = std.testing;
+    var buf: [32]u8 = undefined;
+    const now: i64 = 2_000_000_000; // fixed reference
+    const min = std.time.s_per_min;
+    const hour = std.time.s_per_hour;
+    const day = std.time.s_per_day;
+
+    // Out-of-range timestamps don't crash: a huge future one saturates to
+    // a non-positive age ("now"); a negative one is a large but real age.
+    try testing.expectEqualStrings("now", relativeAge(&buf, now, std.math.maxInt(i64)));
+    try testing.expectEqualStrings("63y ago", relativeAge(&buf, now, -100));
+
+    // A huge age (garbage timestamp) saturates the ns conversion instead of
+    // overflowing; it must not crash and must fit the buffer.
+    try testing.expect(std.mem.endsWith(u8, relativeAge(&buf, std.math.maxInt(i64), 0), " ago"));
+
+    // Future timestamp (clock skew) and same-instant read "now".
+    try testing.expectEqualStrings("now", relativeAge(&buf, now, now + 100));
+    try testing.expectEqualStrings("now", relativeAge(&buf, now, now));
+
+    // Only the single largest unit is kept (smaller units rounded away).
+    try testing.expectEqualStrings("30s ago", relativeAge(&buf, now, now - 30));
+    try testing.expectEqualStrings("1m ago", relativeAge(&buf, now, now - min));
+    try testing.expectEqualStrings("1m ago", relativeAge(&buf, now, now - 90)); // 90s -> 1m
+    try testing.expectEqualStrings("1h ago", relativeAge(&buf, now, now - hour));
+    try testing.expectEqualStrings("1h ago", relativeAge(&buf, now, now - (hour + 30 * min))); // 1h30m -> 1h
+    try testing.expectEqualStrings("1d ago", relativeAge(&buf, now, now - day));
+    try testing.expectEqualStrings("2w ago", relativeAge(&buf, now, now - 19 * day)); // 19d -> 2w
 }
 
 test "listEntries survives garbage timestamps" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    // The cache file is plain text, so a timestamp can be any i64.
+    // The cache file is plain text, so a timestamp can be any i64. Both
+    // columns clamp: the date to [epoch, 9999-12-31Z], the age at "now" for
+    // a future timestamp and at the largest Duration for a past one.
     var entries = std.StringHashMap(Entry).init(alloc);
     defer entries.deinit();
     try entries.put("future.example", .{
@@ -261,9 +592,8 @@ test "listEntries survives garbage timestamps" {
     var writer: std.Io.Writer = .fixed(&buf);
     try listEntries(alloc, &entries, &writer);
     try testing.expectEqualStrings(
-        "Cached hosts (2):\n" ++
-            "  future.example (today)\n" ++
-            "  past.example (106751991167300 days ago)\n",
+        "future.example  9999-12-31T23:59:59Z (now)\n" ++
+            "past.example    1970-01-01T00:00:00Z (584y ago)\n",
         writer.buffered(),
     );
 }
@@ -271,4 +601,204 @@ test "listEntries survives garbage timestamps" {
 test {
     _ = DiskCache;
     _ = Entry;
+}
+
+test "runInner rejects multiple actions" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var stdout: std.Io.Writer.Allocating = .init(alloc);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(alloc);
+    defer stderr.deinit();
+
+    // The check runs before any cache access, so it never touches disk.
+    const cache: DiskCache = .{ .path = "/nonexistent/ssh_cache" };
+    const code = try runInner(alloc, .{
+        .add = "example.com",
+        .remove = "other.com",
+    }, null, cache, &stdout.writer, &stderr.writer);
+
+    try testing.expectEqual(@as(u8, 2), code);
+    try testing.expectEqualStrings("", stdout.written());
+    try testing.expect(std.mem.indexOf(u8, stderr.written(), "only one") != null);
+
+    // A positional query is itself an action: query + a flag conflicts.
+    stderr.clearRetainingCapacity();
+    const code2 = try runInner(alloc, .{
+        .clear = true,
+    }, "example.com", cache, &stdout.writer, &stderr.writer);
+    try testing.expectEqual(@as(u8, 2), code2);
+    try testing.expect(std.mem.indexOf(u8, stderr.written(), "only one") != null);
+}
+
+test "runInner fails cleanly when the cache is unusable" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    // A directory where the cache file belongs fails every operation.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ssh_cache");
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const cache_path = try std.fs.path.join(alloc, &.{ tmp_path, "ssh_cache" });
+    defer alloc.free(cache_path);
+    const cache: DiskCache = .{ .path = cache_path };
+
+    var stdout: std.Io.Writer.Allocating = .init(alloc);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(alloc);
+    defer stderr.deinit();
+
+    const opts: []const Options = &.{
+        .{}, // the default listing
+        .{ .add = "example.com" },
+        .{ .remove = "example.com" },
+        .{ .prune = .{ .duration = std.time.ns_per_s } },
+    };
+    for (opts) |o| {
+        const code = try runInner(alloc, o, null, cache, &stdout.writer, &stderr.writer);
+        try testing.expectEqual(@as(u8, 1), code);
+    }
+}
+
+test "a cache file from before versioned entries reads as unversioned entries" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    // The fork's cache before 69b9abf09: `add` wrote the literal
+    // `xterm-ghostty` as every entry's version, and an older line may have
+    // no version field at all (`Entry.parse` reads it as `xterm-ghostty`).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var file = try tmp.dir.createFile(io, "ssh_cache", .{});
+        defer file.close(io);
+        var buf: [256]u8 = undefined;
+        var file_writer = file.writer(io, &buf);
+        try file_writer.interface.writeAll(
+            "user@example.com|1700000000|xterm-ghostty\n" ++
+                "example.org|1700000000\n",
+        );
+        try file_writer.interface.flush();
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "ssh_cache", alloc);
+    defer alloc.free(path);
+    const cache: DiskCache = .{ .path = path };
+
+    // It reads without an error, and keeps both entries.
+    {
+        var entries = try cache.list(alloc);
+        defer DiskCache.deinitEntries(alloc, &entries);
+        try testing.expectEqual(@as(u32, 2), entries.count());
+        try testing.expectEqualStrings("xterm-ghostty", entries.get("user@example.com").?.terminfo_version);
+        try testing.expectEqualStrings("xterm-ghostty", entries.get("example.org").?.terminfo_version);
+    }
+
+    // As upstream treats an entry written for another terminfo: it is not
+    // an install of this one, so `+ssh` installs again.
+    try testing.expect(!std.mem.eql(u8, terminfopkg.version, "xterm-ghostty"));
+    try testing.expect(!try cache.contains(alloc, "user@example.com", terminfopkg.version));
+    try testing.expect(!try cache.contains(alloc, "example.org", terminfopkg.version));
+
+    // The shell wrappers' positional query does not compare versions, so the
+    // hosts they recorded still answer as cached.
+    var stdout: std.Io.Writer.Allocating = .init(alloc);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(alloc);
+    defer stderr.deinit();
+    try testing.expectEqual(@as(u8, 0), try runInner(alloc, .{}, "user@example.com", cache, &stdout.writer, &stderr.writer));
+    try testing.expect(std.mem.startsWith(u8, stdout.written(), "user@example.com  "));
+    try testing.expectEqualStrings("", stderr.written());
+
+    // An add (after an install) records the current version over the old one.
+    try testing.expectEqual(@as(u8, 0), try runInner(alloc, .{ .add = "user@example.com" }, null, cache, &stdout.writer, &stderr.writer));
+    try testing.expect(try cache.contains(alloc, "user@example.com", terminfopkg.version));
+    try testing.expect(!try cache.contains(alloc, "example.org", terminfopkg.version));
+}
+
+/// Run `+ssh-cache` on `cache` as a shell wrapper calls it: `line` is the
+/// command line after the program name, the action included.
+fn runCommandLine(
+    alloc: Allocator,
+    line: []const u8,
+    cache: DiskCache,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    const general = try std.process.Args.IteratorGeneral(.{}).init(arena_alloc, line);
+    var iter: args.ArgsIterator(@TypeOf(general)) = .{ .iterator = general };
+    defer iter.deinit();
+
+    var opts: Options = .{};
+    defer opts.deinit();
+    const query = parseArgs(arena_alloc, arena_alloc, &iter, &opts, stderr) catch |err| switch (err) {
+        error.Usage => return 2,
+        else => return err,
+    };
+    return runInner(alloc, opts, query, cache, stdout, stderr);
+}
+
+test "+ssh-cache answers the shell wrappers' call forms" {
+    // The bash, zsh, fish, nushell and elvish wrappers run
+    // `noctty +ssh-cache <target>` and take exit 0 as cached, and after an
+    // install `noctty +ssh-cache --add=<target>`; PowerShell runs the first
+    // and reads $LASTEXITCODE. A target is `user@hostname` from `ssh -G`, or
+    // the bare hostname when it names no user (bash, PowerShell), and never
+    // carries a port.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const cache_path = try std.fs.path.join(alloc, &.{ tmp_path, "ssh_cache" });
+    defer alloc.free(cache_path);
+    const cache: DiskCache = .{ .path = cache_path };
+
+    var stdout: std.Io.Writer.Allocating = .init(alloc);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(alloc);
+    defer stderr.deinit();
+
+    const targets = [_][]const u8{ "user@example.com", "example.org", "user@2001:db8::1" };
+    for (targets) |target| {
+        const query = try alloc.print("+ssh-cache {s}", .{target});
+        defer alloc.free(query);
+        const add = try alloc.print("+ssh-cache --add={s}", .{target});
+        defer alloc.free(add);
+
+        // A miss exits 1 and prints nothing.
+        stdout.clearRetainingCapacity();
+        stderr.clearRetainingCapacity();
+        try testing.expectEqual(@as(u8, 1), try runCommandLine(alloc, query, cache, &stdout.writer, &stderr.writer));
+        try testing.expectEqualStrings("", stdout.written());
+        try testing.expectEqualStrings("", stderr.written());
+
+        // The add exits 0 and prints nothing.
+        try testing.expectEqual(@as(u8, 0), try runCommandLine(alloc, add, cache, &stdout.writer, &stderr.writer));
+        try testing.expectEqualStrings("", stdout.written());
+        try testing.expectEqualStrings("", stderr.written());
+
+        // A hit exits 0 and prints one line, the saved destination first.
+        try testing.expectEqual(@as(u8, 0), try runCommandLine(alloc, query, cache, &stdout.writer, &stderr.writer));
+        try testing.expect(std.mem.startsWith(u8, stdout.written(), target));
+        try testing.expectEqual(@as(u8, ' '), stdout.written()[target.len]);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, stdout.written(), "\n"));
+        try testing.expectEqualStrings("", stderr.written());
+    }
+
+    // Another user on a cached host is a miss.
+    stdout.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 1), try runCommandLine(alloc, "+ssh-cache root@example.com", cache, &stdout.writer, &stderr.writer));
+    try testing.expectEqualStrings("", stdout.written());
 }

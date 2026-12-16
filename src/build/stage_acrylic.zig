@@ -14,22 +14,35 @@ fn assertHash(bytes: []const u8, expected: []const u8) !void {
     Sha256.hash(bytes, &actual, .{});
     if (!std.mem.eql(u8, wanted, &actual)) return error.AcrylicHelperHashMismatch;
 }
-pub fn main() !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const args = try std.process.argsAlloc(allocator);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const allocator = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(allocator);
+    // Install paths are only resolved by Zig's make process, not configure.
+    if (args.len == 4 and std.mem.eql(u8, args[1], "test-app")) {
+        var environ = try init.environ_map.clone(allocator);
+        try environ.put("NOCTTY_ACRYLIC_NATIVE_TEST", "1");
+        try environ.put("NOCTTY_ACRYLIC_TEST_APP", args[3]);
+        var child = try std.process.spawn(io, .{
+            .argv = &.{args[2]},
+            .environ_map = &environ,
+        });
+        switch (try child.wait(io)) {
+            .exited => |code| std.process.exit(code),
+            else => return error.AcrylicTestFailed,
+        }
+    }
     if (args.len != 6) return error.InvalidArguments;
-    const pin_text = try std.fs.cwd().readFileAlloc(allocator, args[1], 64 * 1024);
+    const pin_text = try std.Io.Dir.cwd().readFileAlloc(io, args[1], allocator, .limited(64 * 1024 + 1));
     const pin = try std.json.parseFromSliceLeaky(Pin, allocator, pin_text, .{ .ignore_unknown_fields = true });
     const entry = if (std.mem.eql(u8, args[2], "x64")) pin.files.x64 else if (std.mem.eql(u8, args[2], "arm64")) pin.files.arm64 else return error.UnsupportedArchitecture;
-    var cache = try std.fs.cwd().makeOpenPath(args[3], .{});
-    defer cache.close();
+    var cache = try std.Io.Dir.cwd().createDirPathOpen(io, args[3], .{});
+    defer cache.close(io);
     const package_name = try std.fmt.allocPrint(allocator, "{s}.nupkg", .{pin.sha256});
-    const package = cache.readFileAlloc(allocator, package_name, 16 * 1024 * 1024) catch |err| switch (err) {
+    const package = cache.readFileAlloc(io, package_name, allocator, .limited(16 * 1024 * 1024 + 1)) catch |err| switch (err) {
         error.FileNotFound => download: {
             if (std.mem.eql(u8, args[5], "offline")) return error.AcrylicHelperUnavailableOffline;
-            var client = std.http.Client{ .allocator = allocator };
+            var client = std.http.Client{ .allocator = allocator, .io = io };
             defer client.deinit();
             const download_buffer = try allocator.alloc(u8, 16 * 1024 * 1024);
             var body: std.Io.Writer = .fixed(download_buffer);
@@ -37,27 +50,24 @@ pub fn main() !void {
             if (response.status != .ok) return error.AcrylicHelperDownloadFailed;
             const bytes = body.buffered();
             try assertHash(bytes, pin.sha256);
-            var output = try cache.atomicFile(package_name, .{ .write_buffer = &.{} });
-            defer output.deinit();
-            try output.file_writer.interface.writeAll(bytes);
-            try output.finish();
+            try writeAtomic(io, cache, package_name, bytes);
             break :download try allocator.dupe(u8, bytes);
         },
         else => return err,
     };
     try assertHash(package, pin.sha256);
     var token: [16]u8 = undefined;
-    std.crypto.random.bytes(&token);
+    try io.randomSecure(&token);
     const temporary_name = try std.fmt.allocPrint(allocator, "extract-{x}", .{token});
-    var temporary = try cache.makeOpenPath(temporary_name, .{});
+    var temporary = try cache.createDirPathOpen(io, temporary_name, .{});
     defer {
-        temporary.close();
-        cache.deleteTree(temporary_name) catch {};
+        temporary.close(io);
+        cache.deleteTree(io, temporary_name) catch {};
     }
-    const archive = try cache.openFile(package_name, .{});
-    defer archive.close();
+    const archive = try cache.openFile(io, package_name, .{});
+    defer archive.close(io);
     var input_buffer: [4096]u8 = undefined;
-    var reader = archive.reader(&input_buffer);
+    var reader = archive.reader(io, &input_buffer);
     var iterator = try std.zip.Iterator.init(&reader);
     var name_buffer: [1024]u8 = undefined;
     while (try iterator.next()) |file| {
@@ -68,20 +78,36 @@ pub fn main() !void {
         if (!std.mem.eql(u8, name, entry.entry)) continue;
         if (file.uncompressed_size > 16 * 1024 * 1024) return error.AcrylicHelperInvalidArchive;
         try file.extract(&reader, .{}, &name_buffer, temporary);
-        const dll = try temporary.readFileAlloc(allocator, entry.entry, 16 * 1024 * 1024);
+        const dll = try temporary.readFileAlloc(io, entry.entry, allocator, .limited(16 * 1024 * 1024 + 1));
         try assertHash(dll, entry.sha256);
-        var parent = try std.fs.cwd().makeOpenPath(std.fs.path.dirname(args[4]) orelse ".", .{});
-        defer parent.close();
-        var output = try parent.atomicFile(std.fs.path.basename(args[4]), .{ .write_buffer = &.{} });
-        defer output.deinit();
-        try output.file_writer.interface.writeAll(dll);
-        try output.finish();
+        var parent = try std.Io.Dir.cwd().createDirPathOpen(io, std.fs.path.dirname(args[4]) orelse ".", .{});
+        defer parent.close(io);
+        try writeAtomic(io, parent, std.fs.path.basename(args[4]), dll);
         return;
     }
     return error.AcrylicHelperEntryMissing;
+}
+fn writeAtomic(io: std.Io, directory: std.Io.Dir, name: []const u8, bytes: []const u8) !void {
+    var output = try directory.createFileAtomic(io, name, .{ .replace = true });
+    defer output.deinit(io);
+    var writer = output.file.writer(io, &.{});
+    try writer.interface.writeAll(bytes);
+    try writer.interface.flush();
+    try output.replace(io);
 }
 test "helper hashes reject changed payloads" {
     const hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     try assertHash("abc", hash);
     try std.testing.expectError(error.AcrylicHelperHashMismatch, assertHash("abd", hash));
+}
+
+test "helper publication atomically replaces an existing payload" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const io = std.testing.io;
+    try writeAtomic(io, temporary.dir, "helper.dll", "old payload");
+    try writeAtomic(io, temporary.dir, "helper.dll", "new payload");
+    const bytes = try temporary.dir.readFileAlloc(io, "helper.dll", std.testing.allocator, .limited(1024));
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings("new payload", bytes);
 }

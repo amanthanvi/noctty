@@ -1,3 +1,4 @@
+# Modified from kitty's shell integration by Ghostty (2025-12-02).
 # Based on (started as) a copy of Kitty's zsh integration. Kitty is
 # distributed under GPLv3, so this file is also distributed under GPLv3.
 # The license header is reproduced below:

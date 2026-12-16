@@ -102,6 +102,8 @@ const input = @import("../../input.zig");
 const installTerminfo = win32.installTerminfo;
 const installerRestartCommandLine = win32.installerRestartCommandLine;
 const internal_os = @import("../../os/main.zig");
+const editor_launch = internal_os.editor_launch;
+const global = @import("../../global.zig");
 const ipc_server = @import("ipc_server.zig");
 const isHighContrastActive = win32.isHighContrastActive;
 const isLaunchArgumentDiagnostic = win32.isLaunchArgumentDiagnostic;
@@ -212,12 +214,15 @@ const shouldUseIntegratedTitlebar = win32.shouldUseIntegratedTitlebar;
 const splitDirectionFromAction = win32.splitDirectionFromAction;
 const splitTreeEquivalent = win32.splitTreeEquivalent;
 const std = @import("std");
+const prefixed_path = @import("../win32_prefixed_path.zig");
+const win32_types = @import("../win32_types.zig");
 const suppressStartupLoaderErrorDialogs = win32.suppressStartupLoaderErrorDialogs;
 const surfaceActivationNeedsHostSync = win32.surfaceActivationNeedsHostSync;
 const surfaceFocusStateChanged = win32.surfaceFocusStateChanged;
 const surfaceFocusedActivationNeedsHostSync = win32.surfaceFocusedActivationNeedsHostSync;
 const surface_presentation = @import("surface_presentation.zig");
 const sys = @import("sys.zig");
+const wgl = @import("wgl.zig");
 const tabBarVisibleForConfig = win32.tabBarVisibleForConfig;
 const tabSeenByUser = win32.tabSeenByUser;
 const tabSeenWithForeground = win32.tabSeenWithForeground;
@@ -227,6 +232,7 @@ const tab_label = @import("tab_label.zig");
 const tab_tooltip_class_name = win32.tab_tooltip_class_name;
 const tabsCloseConfirmCount = win32.tabsCloseConfirmCount;
 const tabsCloseConfirmCountNoWait = win32.tabsCloseConfirmCountNoWait;
+const thread_role = @import("../../sync/thread_role.zig");
 const toastActivatorSink = win32.toastActivatorSink;
 const unixMillis = win32.unixMillis;
 const updateApplyConfirmAccept = win32.updateApplyConfirmAccept;
@@ -265,11 +271,30 @@ const win32_uia = @import("../win32_uia/mod.zig");
 const windowNewTabInsertIndex = win32.windowNewTabInsertIndex;
 const windowProc = win32.windowProc;
 const window_state = @import("window_state.zig");
+const window_start = @import("window_start.zig");
+const tab_drag = @import("tab_drag.zig");
 const windows = win32.windows;
 const windows_shell = @import("../../config/windows_shell.zig");
 const winrtToastActivationCallback = win32.winrtToastActivationCallback;
 const withoutAppWideArguments = win32.withoutAppWideArguments;
 const writePersistentFileAlloc = win32.writePersistentFileAlloc;
+
+/// The process's current directory, owned and not sentinel-terminated, as
+/// 0.15's `std.process.getCwdAlloc` returned it: 0.17's `currentPathAlloc`
+/// adds a sentinel that a `free` of the `[]u8` the callers keep (or mix with
+/// a `dupe`) would not count. The same `max_path_bytes` buffer std uses.
+fn currentDirAlloc(alloc: Allocator) ![]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try std.process.currentPath(global.io(), &buf);
+    return alloc.dupe(u8, buf[0..len]);
+}
+
+/// This process's command line from the PEB, as 0.15's `std.process.argsAlloc`
+/// read it (and `WinMain` builds `main`'s): `global.args()` is empty under
+/// test. Parse it with `toSlice` into an arena.
+fn processArgs() std.process.Args {
+    return .{ .vector = std.os.windows.peb().ProcessParameters.CommandLine.slice() };
+}
 
 // Test dependencies.
 const LRESULT = win32.LRESULT;
@@ -313,8 +338,6 @@ test "win32 safe mode reload keeps recovery without loading config" {
     try app.settingsReconcileDisk(&config, &config, false);
     try app.settingsReconcileDisk(&config, &config, true);
 }
-
-const releases_url = updatepkg.releases_url;
 
 const lifecycle_class_name = std.unicode.utf8ToUtf16LeStringLiteral("noctty.win32.lifecycle");
 
@@ -428,7 +451,7 @@ const InstallKind = enum {
         if (isPortableModeActive(alloc)) return .portable;
         const install_dir = currentInstallDir(alloc) catch return .other;
         defer alloc.free(install_dir);
-        return classify(false, internal_os.windows.isInstallerManagedInstallDir(install_dir));
+        return classify(false, internal_os.windows_ext.isInstallerManagedInstallDir(global.io(), install_dir));
     }
 
     test "only setup-managed and portable-marker copies stage an update" {
@@ -655,6 +678,19 @@ test "PKG32 tabClosedMessage falls back for layout-dependent physical and text o
     try std.testing.expectEqualStrings(fallback, tabClosedMessage(&set, .{}, &buf));
 }
 
+/// Test-only: the virtual key an IME reports for a VK_PROCESSKEY message
+/// (`ImmGetVirtualKey`), which no test can make an IME produce.
+pub var test_ime_original_key: ?u8 = null;
+
+/// Test-only: stands in for `ImmGetVirtualKey`, so a test can see which
+/// window the loop's lookup asks about and answer as an IME would.
+pub var test_imm_get_virtual_key: ?*const fn (HWND) UINT = null;
+
+fn immGetVirtualKey(hwnd: HWND) UINT {
+    if (@import("builtin").is_test) if (test_imm_get_virtual_key) |lookup| return lookup(hwnd);
+    return sys.ImmGetVirtualKey(hwnd);
+}
+
 pub const App = struct {
     pub const must_draw_from_app_thread = true;
     pub const renderer_pacing_clock = win32_power.renderer_clock;
@@ -695,9 +731,11 @@ pub const App = struct {
     theme_rebuilds: u32 = 0,
     system_theme_refresh: SystemThemeRefresh = .{},
     /// The system's own theme inputs at the last system theme message (or
-    /// at `init`): a failed blur-behind tries again only when they changed
-    /// (`reconfigureSystemTheme`). Unlike `system_theme_refresh`, no rebuild
-    /// of the app's own (a reload, a Settings preview) moves it.
+    /// at `init`): a failed blur-behind tries again only when they changed.
+    /// Set by `init` and `takeSystemInputs`, which a system theme message
+    /// runs (`reconfigureSystemTheme`, and `systemColorSetChanged` before a
+    /// light/dark reload). Unlike `system_theme_refresh`, no rebuild of the
+    /// app's own (a reload, a Settings preview) moves it.
     system_inputs: ?window_state.SystemInputs = null,
     hinstance: HINSTANCE,
     class_atom: ATOM = 0,
@@ -738,10 +776,16 @@ pub const App = struct {
         confirmed: bool,
     ) anyerror!void = null,
     /// Test-only stand-in for the open system clipboard behind a paste or an
-    /// OSC 52 read, so no test opens the real clipboard. The production
-    /// choice between its text and its files (`selectClipboardContents`)
-    /// still runs on what it offers.
-    test_clipboard_source: ?ClipboardSource = null,
+    /// OSC 52 read, so no test opens the real clipboard: in a test build a
+    /// read with no stand-in fails (`Surface.clipboardRequest`). The
+    /// production choice between its text and its files
+    /// (`selectClipboardContents`) still runs on what it offers.
+    test_clipboard_source: if (builtin.is_test) ?ClipboardSource else void = if (builtin.is_test) null else {},
+    /// Test-only stand-in for the system clipboard behind a write
+    /// (`Surface.writeClipboardText`, `writeClipboardHtml`): `html` is null
+    /// for a text write. A test build never opens the real clipboard there:
+    /// with no stand-in the write fails.
+    test_clipboard_write: if (builtin.is_test) ?*const fn (app: *App, html: ?[]const u8, plain: ?[]const u8) anyerror!void else void = if (builtin.is_test) null else {},
     /// Test-only interleaving seam for the focus revision race between a
     /// structural prepare and commit (a split undone, a tab closed again).
     /// `pane` is one whose focus the test moves.
@@ -753,7 +797,8 @@ pub const App = struct {
     /// unit test never launches a real handler.
     test_open_target: ?*const fn (app: *App, target: []const u8) anyerror!void = null,
     /// Stand-in for the remaining shell launchers; tests never launch OSK,
-    /// elevated windows or installers.
+    /// elevated windows, installers or `editor-command`'s editor (which it
+    /// gets once the editor's checks pass, with the exact argv).
     test_shell_request: ?*const fn (app: *App, request: *const DeferredOpen) anyerror!void = null,
     next_host_id: u32 = 1,
     /// Window activations so far, which orders `Host.activated`.
@@ -805,8 +850,48 @@ pub const App = struct {
     /// The never-shown top-level window that answers end-session messages
     /// (`createLifecycleWindow`); null if it could not be made.
     lifecycle_hwnd: ?HWND = null,
+    /// The label by the pointer while a tab is dragged out of its strip
+    /// (`showTabDragFeedback`), made at the first such drag.
+    tab_drag_preview_hwnd: ?HWND = null,
+    /// Esc ended a tab drag; its key-up is taken too, so no terminal sees a
+    /// release it never saw pressed.
+    tab_drag_escape_down: bool = false,
+    /// A tab left mid-drag while its button was down
+    /// (`Host.destroyTabButton`, `Host.prepareGiveTab`), or an only tab's
+    /// window move that did not start (`Host.beginOnlyTabWindowMove`): its
+    /// release, which can land in any window now that the capture is gone,
+    /// is taken by the pump (`takeHeldRelease`).
+    held_release_pending: bool = false,
+    /// The message the outer pump is dispatching now, or 0 while it waits
+    /// (`noteTabMoveWake`).
+    outer_dispatch_message: UINT = 0,
+    /// The thread timer that wakes the pump again for a waiting tab move a
+    /// nested loop took the wake of: one for the App, whichever windows the
+    /// wakes went to (`noteTabMoveWake`).
+    tab_move_wake_timer: ?UINT_PTR = null,
+    /// Tab moves asked of windows, in order, one per tab, run by the outer
+    /// message pump (`drainPendingTabMoves`), never from inside a handler or
+    /// a nested modal loop: a move can free the window it was asked of. As
+    /// many as there are tabs, since an `all:` binding queues each before the
+    /// pump runs any.
+    pending_tab_moves: std.ArrayListUnmanaged(PendingTabMove) = .empty,
+    /// The label's UIA element (`live_text`): it says what a drop does.
+    tab_drag_preview_uia_provider: ?*win32_uia.ChromeControlProvider = null,
+    /// What a drop does, as the label says it (`tabDragLabelAction`).
+    tab_drag_label_action: []const u8 = "",
+    /// The label's whole text, which its UIA element reads.
+    tab_drag_label_text: [256]u8 = undefined,
+    tab_drag_label_len: usize = 0,
+    tab_drag_preview_prev_proc: ?*const anyopaque = null,
     core_ticking: bool = false,
     quit_timer_id: ?UINT_PTR = null,
+    /// Above zero while an app-wide binding chain runs
+    /// (`holdLastWindowQuit`): a last-window quit then waits for the chain
+    /// to end, which may open a window again (`close_window>new_window`).
+    last_window_quit_holds: u32 = 0,
+    /// A last-window quit came while held; `releaseLastWindowQuit` decides
+    /// it again.
+    last_window_quit_pending: bool = false,
     terminal_handoff_idle_timer_id: ?UINT_PTR = null,
     terminal_handoff_server: ?*win32_terminal_handoff.Server = null,
     undo_prune_timer_id: ?UINT_PTR = null,
@@ -900,13 +985,25 @@ pub const App = struct {
     /// tree disposal happens once, after the native cascade completes.
     session_restore_rollback_host: ?*Host = null,
     windows_hidden: bool = false,
+    /// Physical keys pressed while a split divider drag held the mouse,
+    /// whose repeats and releases are swallowed too (`paneDividerDragKey`,
+    /// indexed by `paneDividerPhysicalKey`).
+    pane_divider_held_keys: std.StaticBitSet(768) = .empty,
+    /// For each held physical key, the virtual key that asks its state
+    /// (`reconcilePaneDividerHeldKeys`): VK_LSHIFT or VK_RSHIFT rather than
+    /// VK_SHIFT, and so on.
+    pane_divider_held_vks: [768]u8 = @splat(0),
     quick_terminal_keyboard_diagnostic_logged: bool = false,
     update_notice: ?UpdateNotice = null,
+    update_notice_revision: usize = 0,
     /// The host whose banner button started the running update action, so
     /// its feedback lands in the window the user is looking at. Set only for
     /// the length of that synchronous call (`Host.activateBannerButton`).
-    update_action_host: ?*Host = null,
+    update_action_host_id: ?u32 = null,
     update_auto_check_started: bool = false,
+    /// Committed config only. A theme preview loads a different set of
+    /// diagnostics and cannot grant permission to use the default feed.
+    update_config_incomplete: bool = false,
     /// Repeating thread timer that re-runs the automatic check in a process
     /// that stays open for days. See `update_recheck_interval_ms`.
     update_recheck_timer_id: ?UINT_PTR = null,
@@ -927,7 +1024,7 @@ pub const App = struct {
     /// are owned by `core_app.alloc` and freed in `App.deinit`. The
     /// palette's hint names the newest when the query is empty
     /// (`overlay_view.compose`, through `Host.overlayFacts`).
-    palette_mru: [5]?[:0]const u8 = .{null} ** 5,
+    palette_mru: [5]?[:0]const u8 = @splat(null),
     /// Singleton settings window. Lazily created by the `open_config`
     /// action; `App.terminate` destroys the HWND if still alive.
     settings_window: win32_settings.SettingsWindow = undefined,
@@ -986,6 +1083,14 @@ pub const App = struct {
     /// unavailable, in which case progress continues to render only in
     /// the window title/status text.
     taskbar_progress: ?win32_taskbar_progress.TaskbarProgress = null,
+    /// The desktop and taskbar that own all ready buttons.
+    taskbar_shell: ?win32_taskbar_progress.Shell = null,
+    /// The registered `TaskbarButtonCreated` message, which Explorer sends a
+    /// window once its taskbar button exists (after each show that makes
+    /// one, and after Explorer restarts). No `ITaskbarList3` call is made
+    /// for a window before it has had one (`Host.taskbar_button_ready`).
+    /// Zero leaves title-only progress: there is no readiness signal.
+    taskbar_button_created_msg: UINT = 0,
     /// Rate limit for program status (OSC 7501) notifications across all
     /// windows; each surface keeps its own last notification time too.
     program_status_notify: win32_program_status.NotifyLimiter = .{},
@@ -1080,16 +1185,21 @@ pub const App = struct {
     const DeferredOpen = union(enum) {
         target: []u8,
         text_editor: struct { path: []u8, from_settings: bool },
+        /// A file a link named with a line and column, for
+        /// `editor-command`'s editor (`openInEditor`).
+        editor: editor_launch.Launch,
         on_screen_keyboard,
-        /// Install or Apply, once it is confirmed: `applyStagedUpdate` reaches
-        /// `ShellExecuteW`, so it runs from the loop like the opens do.
-        apply_staged_update,
+        /// Install, once it is confirmed: for an installer copy
+        /// `applyStagedUpdate` reaches `ShellExecuteW`, so it runs from the
+        /// loop like the opens do.
+        apply_staged_update: usize,
         elevated_window: struct { parameters: [:0]u8, cwd: ?[]const u8 },
 
         fn deinit(self: DeferredOpen, alloc: Allocator) void {
             switch (self) {
                 .target => |target| alloc.free(target),
                 .text_editor => |request| alloc.free(request.path),
+                .editor => |launch| launch.deinit(alloc),
                 .elevated_window => |launch| {
                     alloc.free(launch.parameters);
                     if (launch.cwd) |cwd| alloc.free(cwd);
@@ -1155,6 +1265,7 @@ pub const App = struct {
             .startup_profile_picker = detectStartupProfilePicker(core_app.alloc),
             .explicit_startup_working_directory = detectExplicitStartupWorkingDirectory(core_app.alloc),
         };
+        self.update_config_incomplete = updateConfigIncomplete(&self.config);
         // Install before any host window exists, so the very first
         // SetWinEventHook registration already has somewhere to deliver.
         win32.cloak_event_app = self;
@@ -1174,7 +1285,7 @@ pub const App = struct {
         self.cli_visual_studio_profiles_arg = cliVisualStudioProfilesArg(core_app.alloc) catch null;
         self.cli_class = cliClass(core_app.alloc) catch null;
         // Snapshot the startup cwd for reload-time restoration.
-        self.startup_cwd = std.process.getCwdAlloc(core_app.alloc) catch null;
+        self.startup_cwd = currentDirAlloc(core_app.alloc) catch null;
         // AUMID registration MUST precede any HWND creation so
         // taskbar-grouping / toast attribution picks up our identity
         // on the first window. Both swallow failures (warn +
@@ -1284,10 +1395,13 @@ pub const App = struct {
         }
 
         self.initComApartment();
-        self.taskbar_progress = win32_taskbar_progress.TaskbarProgress.init() catch |err| blk: {
-            std.log.warn("taskbar progress init failed err={}; falling back to title-only progress", .{err});
-            break :blk null;
-        };
+        self.taskbar_button_created_msg = sys.RegisterWindowMessageW(std.unicode.utf8ToUtf16LeStringLiteral("TaskbarButtonCreated"));
+        if (self.taskbar_button_created_msg == 0) {
+            log.warn("RegisterWindowMessageW failed kind=TaskbarButtonCreated err={d}", .{sys.GetLastError()});
+        } else if (!builtin.is_test) {
+            self.taskbar_shell = win32_taskbar_progress.Shell.current();
+            _ = self.initTaskbarProgress();
+        }
         self.refreshSystemWheelSettings();
         self.refreshSystemScrollbarPreference();
         // The first system theme message compares with the theme the app
@@ -1314,6 +1428,7 @@ pub const App = struct {
             .saveAndReload = &settingsSaveAndReloadThunk,
             .configRevision = &settingsConfigRevisionThunk,
             .previewField = &settingsPreviewFieldThunk,
+            .endPreviews = &settingsEndPreviewsThunk,
             .notifyConflict = &settingsNotifyConflictThunk,
             .reconcileDisk = &settingsReconcileDiskThunk,
             .failureDetail = &settingsFailureDetailThunk,
@@ -1347,7 +1462,10 @@ pub const App = struct {
         self.shell_runtime = win32_shell.runtime.Runtime.init(core_app.alloc);
         self.shell_runtime_initialized = true;
 
-        self.syncStartupConfig();
+        // Commit the process-wide choice before any window can use WGL,
+        // even if the first image only arrives after a later config reload.
+        const startup = self.syncStartupConfig();
+        if (!builtin.is_test) wgl.configureAtStartup(startup.use_mesa);
         self.settings_open_trace = bench_trace.SettingsOpenTrace.init(core_app.alloc);
     }
 
@@ -1359,12 +1477,14 @@ pub const App = struct {
     /// its topology loops are empty. The command line's `launch-layout` is
     /// claimed first, because on a dark system that change drops it from the
     /// app config (`claimStartupLaunchLayout`). Nothing earlier in `init`
-    /// installs an app config.
-    fn syncStartupConfig(self: *App) void {
+    /// installs an app config. Take the driver from the installed config
+    /// after the sync, since the selected theme can supply it.
+    fn syncStartupConfig(self: *App) struct { use_mesa: bool } {
         self.claimStartupLaunchLayout();
         self.syncSystemColorScheme() catch |err| {
             log.warn("initial win32 color scheme sync failed err={}", .{err});
         };
+        return .{ .use_mesa = self.config.@"windows-opengl-driver" == .mesa };
     }
 
     /// Bring OLE and its STA apartment online for in-process COM consumers
@@ -1478,7 +1598,7 @@ pub const App = struct {
 
     pub fn run(self: *App) !void {
         try self.sanitizeCurrentDirectory();
-        const cwd = std.process.getCwdAlloc(self.core_app.alloc) catch null;
+        const cwd = currentDirAlloc(self.core_app.alloc) catch null;
         defer if (cwd) |v| self.core_app.alloc.free(v);
         if (cwd) |v| {
             log.debug("win32 current directory cwd={f}", .{internal_os.redact.bytes(v)});
@@ -1675,8 +1795,11 @@ pub const App = struct {
             // with no window procedure on the stack.
             if (try self.drainDeferredOpens()) break;
             if (try self.finishEndSessionClose()) break;
+            // Tab moves, with no window procedure on the stack.
+            self.drainPendingTabMoves();
             self.drainPendingHandoffs();
             self.applyPendingProfileDiscovery();
+            self.recoverLostUpdateCompletion();
 
             const result = sys.GetMessageW(&msg, null, 0, 0);
             if (result == -1) return lastError();
@@ -1692,17 +1815,7 @@ pub const App = struct {
                 }
                 if (self.terminal_handoff_idle_timer_id) |timer_id| {
                     if (msg.wParam == timer_id) {
-                        self.stopTerminalHandoffIdleTimer();
-                        self.drainPendingHandoffs();
-                        if (self.embedding_mode and self.registry.windows.items.len == 0) {
-                            if (self.exitEmbeddingServerIfIdle()) {
-                                log.info("terminal handoff server idle timeout", .{});
-                                self.running = false;
-                                sys.PostQuitMessage(0);
-                            } else {
-                                self.startTerminalHandoffIdleTimer();
-                            }
-                        }
+                        self.onTerminalHandoffIdleTimer();
                         continue;
                     }
                 }
@@ -1745,6 +1858,7 @@ pub const App = struct {
                         continue;
                     }
                 }
+                if (self.takeTabMoveWakeTick(&msg)) continue;
                 if (threadTimerFired(&msg, self.program_status_notify_timer_id)) {
                     self.flushProgramStatusNotifications();
                     continue;
@@ -1765,38 +1879,212 @@ pub const App = struct {
                 }
             }
 
-            if (msg.message == c.WM_HOTKEY) {
-                self.handleGlobalHotkey(@intCast(msg.wParam));
-                continue;
-            }
-
-            // The settings surface is a modeless native dialog. Route its
-            // keyboard messages through the system dialog manager so Tab,
-            // Shift+Tab, arrow-key radio navigation, and default buttons use
-            // standard Win32 accessibility semantics.
-            if (self.settings_window.hwnd) |settings_hwnd| {
-                // The dialog manager consumes Tab and the arrow keys here and
-                // never dispatches them to the control that gains focus, so
-                // the settings window learns about keyboard navigation from
-                // the pump, not from its controls.
-                self.settings_window.noteInputMessage(msg.hwnd, msg.message, msg.wParam);
-                // Ctrl+S is not a dialog-manager key; take it before the
-                // manager sees it. Tab and the arrows still go to the manager.
-                if (self.settings_window.handleAccelerator(msg.hwnd, msg.message, msg.wParam, msg.lParam)) {
+            switch (self.routeLoopMessage(&msg)) {
+                .taken => continue,
+                .taken_tick => {
                     try self.tickCoreApp();
                     continue;
-                }
-                if (sys.IsDialogMessageW(settings_hwnd, &msg) != 0) {
-                    try self.tickCoreApp();
-                    continue;
-                }
+                },
+                .dispatched => if (try self.finishLoopStep()) break,
             }
-
-            _ = sys.TranslateMessage(&msg);
-            _ = sys.DispatchMessageW(&msg);
-
-            if (try self.finishLoopStep()) break;
         }
+    }
+
+    pub const LoopRoute = enum {
+        /// Taken before translation; the loop goes on to the next message.
+        taken,
+        /// Taken before translation; the loop ticks the core first.
+        taken_tick,
+        /// Translated and dispatched.
+        dispatched,
+    };
+
+    /// What the loop does with a message once its thread timers had theirs:
+    /// global hotkeys, the keys of a split divider drag, a tab drag's Esc
+    /// and a tab's held release, the Settings window's dialog manager, and
+    /// otherwise `TranslateMessage` and
+    /// `DispatchMessageW`. Everything before translation sees the message
+    /// with its window (`msg.hwnd`), as an IME's key lookup needs.
+    pub fn routeLoopMessage(self: *App, msg: *MSG) LoopRoute {
+        if (msg.message == c.WM_HOTKEY) {
+            _ = self.takeGlobalHotkey(@intCast(msg.wParam));
+            return .taken;
+        }
+
+        if (self.paneDividerDragKeyFrom(msg.hwnd, msg.message, msg.wParam, msg.lParam)) return .taken_tick;
+
+        // A tab drag's Esc and a tab's held release, before any window sees
+        // them (tab tear-off).
+        if (self.cancelTabDragForKey(msg)) return .taken;
+        if (self.takeHeldRelease(msg)) return .taken;
+
+        // The settings surface is a modeless native dialog. Route its
+        // keyboard messages through the system dialog manager so Tab,
+        // Shift+Tab, arrow-key radio navigation, and default buttons use
+        // standard Win32 accessibility semantics.
+        if (self.settings_window.hwnd) |settings_hwnd| {
+            // The dialog manager consumes Tab and the arrow keys here and
+            // never dispatches them to the control that gains focus, so
+            // the settings window learns about keyboard navigation from
+            // the pump, not from its controls.
+            self.settings_window.noteInputMessage(msg.hwnd, msg.message, msg.wParam);
+            // Ctrl+S is not a dialog-manager key; take it before the
+            // manager sees it. Tab and the arrows still go to the manager.
+            if (self.settings_window.handleAccelerator(msg.hwnd, msg.message, msg.wParam, msg.lParam)) return .taken_tick;
+            if (sys.IsDialogMessageW(settings_hwnd, msg) != 0) return .taken_tick;
+        }
+
+        _ = sys.TranslateMessage(msg);
+        // A tab move's wake tells the outer pump's dispatch from a nested
+        // loop's by this (`noteTabMoveWake`).
+        self.outer_dispatch_message = msg.message;
+        _ = sys.DispatchMessageW(msg);
+        self.outer_dispatch_message = 0;
+        return .dispatched;
+    }
+
+    /// Keys while a split divider drag holds the mouse, taken in the loop
+    /// before `TranslateMessage`: Esc puts the split back
+    /// (`Host.cancelPaneDividerDrag`), and no key press reaches a terminal,
+    /// a keybinding or a control until the button goes up, also after Esc
+    /// or a double-click ended the drag early (`paneDividerDragHost`), so nothing
+    /// changes the panes under the drag and no Esc reaches the program.
+    /// A press is the drag's when it starts during the drag (lParam bit 30,
+    /// the previous key state, clear): its auto-repeats and its release are
+    /// swallowed with it, also after the drag, so a held Esc never reaches
+    /// the shell and no program sees a release without its press. A key
+    /// that was already down when the drag started is not the drag's: its
+    /// repeats during the drag reach nothing, but its release is delivered.
+    /// Returns whether the message was taken.
+    pub fn paneDividerDragKey(self: *App, message: UINT, wParam: WPARAM, lParam: LPARAM) bool {
+        return self.paneDividerDragKeyFrom(null, message, wParam, lParam);
+    }
+
+    /// `paneDividerDragKey` for a message of `hwnd`, which the loop passes
+    /// so an IME's key can be recorded by the key it took
+    /// (`keyMessageOriginalKey`).
+    pub fn paneDividerDragKeyFrom(self: *App, hwnd: ?HWND, message: UINT, wParam: WPARAM, lParam: LPARAM) bool {
+        // Owned by physical key: left and right Shift share VK_SHIFT, and
+        // the terminal tells them apart (and main from keypad Enter), so a
+        // virtual key would hand one key's release to the other.
+        const key = paneDividerPhysicalKey(wParam, lParam);
+        switch (message) {
+            c.WM_KEYDOWN, c.WM_SYSKEYDOWN => {
+                const repeat = (@as(usize, @bitCast(lParam)) >> 30) & 1 != 0;
+                if (self.pane_divider_held_keys.isSet(key)) {
+                    if (repeat) return true;
+                    // A fresh press of a key the drag held: its release
+                    // went elsewhere (a focus change); it is not held now.
+                    self.pane_divider_held_keys.unset(key);
+                }
+                const host = self.paneDividerDragHost() orelse return false;
+                if (repeat) return true;
+                self.pane_divider_held_keys.set(key);
+                const vk: u8 = @truncate(wParam);
+                const original = keyMessageOriginalKey(hwnd, vk, lParam);
+                self.pane_divider_held_vks[key] = paneDividerHeldVirtualKey(original, lParam);
+                if (isEscapeKey(vk, original, lParam)) host.cancelPaneDividerDrag();
+                return true;
+            },
+            c.WM_KEYUP, c.WM_SYSKEYUP => {
+                if (!self.pane_divider_held_keys.isSet(key)) return false;
+                self.pane_divider_held_keys.unset(key);
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// The app is active again (WM_ACTIVATEAPP): a key the drag held may
+    /// have gone up while another app had the keyboard, and its release
+    /// went there. Keys still down (`keyDown`, `GetAsyncKeyState` in the
+    /// app) stay the drag's, so their release is swallowed when it comes;
+    /// keys that are up are forgotten, so a press made later is the
+    /// terminal's. A key released and pressed again while noctty was
+    /// inactive is down either way and cannot be told from one held the
+    /// whole time: its repeats and release are still swallowed once.
+    /// Forgetting every key at deactivation instead let the release of a
+    /// key held across the switch reach a terminal without its press.
+    pub fn reconcilePaneDividerHeldKeys(self: *App, keyDown: *const fn (u8) bool) void {
+        var it = self.pane_divider_held_keys.iterator(.{});
+        while (it.next()) |key| {
+            if (!keyDown(self.pane_divider_held_vks[key])) self.pane_divider_held_keys.unset(key);
+        }
+    }
+
+    pub fn asyncKeyDown(vk: u8) bool {
+        return sys.GetAsyncKeyState(vk) < 0;
+    }
+
+    /// A key message's virtual key as the keyboard sent it. With an IME
+    /// composing, the message says VK_PROCESSKEY, whose state is never down,
+    /// so reconciling by it would forget the key and deliver its release;
+    /// `ImmGetVirtualKey` gives back the key the IME took while the message
+    /// is the current one (the loop calls this before `TranslateMessage`),
+    /// and the scan code is the fallback when it reports nothing. Shared by
+    /// the loop's key steps that act on a key while the mouse is held: a
+    /// split divider drag's keys and a tab drag's Esc (`cancelTabDragForKey`).
+    fn keyMessageOriginalKey(hwnd: ?HWND, vk: u8, lParam: LPARAM) u8 {
+        if (vk != c.VK_PROCESSKEY) return vk;
+        if (@import("builtin").is_test) if (test_ime_original_key) |key| return key;
+        if (hwnd) |window| {
+            const original: u8 = @truncate(immGetVirtualKey(window));
+            if (original != 0 and original != c.VK_PROCESSKEY) return original;
+        }
+        const bits: usize = @bitCast(lParam);
+        const scan: UINT = @intCast((bits >> 16) & 0xFF);
+        const extended: UINT = if ((bits >> 24) & 1 != 0) 0xE000 else 0;
+        const mapped: u8 = @truncate(sys.MapVirtualKeyW(scan | extended, 3)); // MAPVK_VSC_TO_VK_EX
+        return if (mapped != 0) mapped else vk;
+    }
+
+    /// The virtual key whose state says whether the physical key of a key
+    /// message is down: the sided one for Shift, Ctrl and Alt.
+    fn paneDividerHeldVirtualKey(vk: u8, lParam: LPARAM) u8 {
+        const bits: usize = @bitCast(lParam);
+        const scan = (bits >> 16) & 0xFF;
+        const extended = (bits >> 24) & 1 != 0;
+        return switch (vk) {
+            c.VK_SHIFT => if (scan == 0x36) c.VK_RSHIFT else c.VK_LSHIFT,
+            c.VK_CONTROL => if (extended) c.VK_RCONTROL else c.VK_LCONTROL,
+            c.VK_MENU => if (extended) c.VK_RMENU else c.VK_LMENU,
+            c.VK_PROCESSKEY => if (scan == escape_scan_code) c.VK_ESCAPE else vk,
+            else => vk,
+        };
+    }
+
+    /// A key message's physical key: its scan code and extended-key bit
+    /// (lParam bits 16-24), or, for a message with no scan code (an
+    /// injected VK_PACKET), 512 plus its virtual key.
+    fn paneDividerPhysicalKey(wParam: WPARAM, lParam: LPARAM) usize {
+        const scan = (@as(usize, @bitCast(lParam)) >> 16) & 0x1FF;
+        if (scan & 0xFF != 0) return scan;
+        return 512 + (wParam & 0xFF);
+    }
+
+    /// Esc's set-1 scan code, which a VK_PROCESSKEY message still carries.
+    const escape_scan_code = 0x01;
+
+    /// Whether a key message with virtual key `vk`, which resolved to
+    /// `original` (`keyMessageOriginalKey`), is Esc. With an IME composing,
+    /// Windows hands the window VK_PROCESSKEY for every key, Esc included.
+    /// Which key it was is the IME's: the key a layout puts on any scan
+    /// code, Esc included, and the scan code of Esc only when neither the
+    /// IME nor the layout says.
+    fn isEscapeKey(vk: u8, original: u8, lParam: LPARAM) bool {
+        if (vk == c.VK_ESCAPE) return true;
+        if (vk != c.VK_PROCESSKEY) return false;
+        return original == c.VK_ESCAPE or
+            (original == c.VK_PROCESSKEY and ((@as(usize, @bitCast(lParam)) >> 16) & 0xFF) == escape_scan_code);
+    }
+
+    /// The host whose divider gesture holds the mouse: a drag, or the
+    /// button of one that ended early (Esc, a double-click), until it goes up.
+    fn paneDividerDragHost(self: *App) ?*Host {
+        for (self.registry.hosts.items) |host| {
+            if (host.pane_divider_drag != null or host.pane_divider_button_held) return host;
+        }
+        return null;
     }
 
     /// What the message loop does after it dispatched a message: sync the
@@ -1828,6 +2116,9 @@ pub const App = struct {
         if (self.hasSessionWindows()) self.saveSessionAsItEnds();
         self.releaseSessionOwnership();
         self.destroyAllWindows();
+        self.releaseTabDragPreview();
+        self.pending_tab_moves.deinit(self.core_app.alloc);
+        killThreadTimer(&self.tab_move_wake_timer);
         if (!builtin.is_test) {
             const acrylic_native = @import("../win32_acrylic.zig");
             acrylic_native.shutdown();
@@ -1860,6 +2151,7 @@ pub const App = struct {
         // The window rolls its previews back as it goes, and the hosts and
         // windows a redraw walks are gone by now: nothing to show it to.
         self.settings_window.handle.previewField = null;
+        self.settings_window.handle.endPreviews = null;
         self.settings_window.deinit();
         self.dropSettingsPreview();
         const uia_disconnect_hr = win32_uia.disconnectAllProviders();
@@ -1874,10 +2166,7 @@ pub const App = struct {
             toast.deinit();
             self.winrt_toast = null;
         }
-        if (self.taskbar_progress) |*taskbar| {
-            taskbar.deinit();
-            self.taskbar_progress = null;
-        }
+        self.releaseTaskbarProgress();
         if (self.jump_list) |*jump_list| {
             jump_list.deinit();
             self.jump_list = null;
@@ -1961,14 +2250,32 @@ pub const App = struct {
         return self.localAppDataPath("startup-attempts.json");
     }
 
+    /// Test-only root directory for named layouts (`<root>\layouts\<name>.json`),
+    /// used while `localAppDataPathAlloc` returns null under `builtin.is_test`.
+    pub var test_named_layouts_root: ?[]const u8 = null;
+
+    const LayoutOverwritePolicy = enum {
+        replace,
+        confirm,
+    };
+
+    fn namedLayoutRootPath(self: *const App, sub_path: []const u8) ?[]u8 {
+        if (builtin.is_test) {
+            if (test_named_layouts_root) |root| {
+                return std.fs.path.join(self.core_app.alloc, &.{ root, sub_path }) catch null;
+            }
+        }
+        return self.localAppDataPath(sub_path);
+    }
+
     fn namedLayoutPath(self: *const App, name: []const u8) ![]u8 {
         const relative = try win32_layouts.relativePathAlloc(self.core_app.alloc, name);
         defer self.core_app.alloc.free(relative);
-        return self.localAppDataPath(relative) orelse error.LocalAppDataUnavailable;
+        return self.namedLayoutRootPath(relative) orelse error.LocalAppDataUnavailable;
     }
 
     pub fn namedLayoutsDirectoryPath(self: *const App) ?[]u8 {
-        return self.localAppDataPath("layouts");
+        return self.namedLayoutRootPath("layouts");
     }
 
     pub const sessionStateEnabled = session_module.sessionStateEnabled;
@@ -2333,21 +2640,55 @@ pub const App = struct {
 
     fn saveNamedLayout(self: *App, target: apprt.Target, name: []const u8) bool {
         const surface = self.registry.findSurfaceForTarget(target) orelse {
-            log.warn("named layout save has no target surface name={s}", .{name});
+            log.warn("named layout save has no target surface name={f}", .{internal_os.redact.bytes(name)});
             return false;
         };
         const host = surface.host orelse {
-            log.warn("named layout save target has no host name={s}", .{name});
+            log.warn("named layout save target has no host name={f}", .{internal_os.redact.bytes(name)});
             return false;
         };
+        return self.saveNamedLayoutForHost(host, host, name, .replace);
+    }
+
+    pub fn saveNamedLayoutFromPrompt(
+        self: *App,
+        source_host_id: u32,
+        prompt_host: *Host,
+        name: []const u8,
+    ) bool {
+        return self.saveNamedLayoutByHostId(source_host_id, prompt_host, name, .confirm);
+    }
+
+    fn saveNamedLayoutByHostId(
+        self: *App,
+        source_host_id: u32,
+        banner_host: *Host,
+        name: []const u8,
+        overwrite: LayoutOverwritePolicy,
+    ) bool {
+        const source_host = self.registry.findHostById(source_host_id) orelse {
+            log.warn("named layout save source host is gone host_id={d} name={f}", .{ source_host_id, internal_os.redact.bytes(name) });
+            banner_host.setBanner(.err, "Source window is no longer open.") catch {};
+            return false;
+        };
+        return self.saveNamedLayoutForHost(source_host, banner_host, name, overwrite);
+    }
+
+    fn saveNamedLayoutForHost(
+        self: *App,
+        source_host: *Host,
+        banner_host: *Host,
+        name: []const u8,
+        overwrite: LayoutOverwritePolicy,
+    ) bool {
         win32_layouts.validateName(name) catch |err| {
-            log.warn("named layout save rejected invalid name name={s} err={}", .{ name, err });
-            host.setBanner(.err, "Invalid layout name.") catch {};
+            log.warn("named layout save rejected invalid name name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            banner_host.setBanner(.err, "Invalid layout name.") catch {};
             return false;
         };
         const path = self.namedLayoutPath(name) catch |err| {
-            log.warn("named layout save path resolution failed name={s} err={}", .{ name, err });
-            host.setBanner(.err, "Layout path is unavailable.") catch {};
+            log.warn("named layout save path resolution failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            banner_host.setBanner(.err, "Layout path is unavailable.") catch {};
             return false;
         };
         defer self.core_app.alloc.free(path);
@@ -2359,20 +2700,20 @@ pub const App = struct {
         var no_scrollback_budget: usize = 0;
         const window = buildSessionWindow(
             arena.allocator(),
-            host,
+            source_host,
             .layout,
             0,
             &no_scrollback_budget,
         ) catch |err| {
-            log.warn("named layout save snapshot failed name={s} err={}", .{ name, err });
-            host.setBanner(.err, "Layout could not be saved.") catch {};
+            log.warn("named layout save snapshot failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            banner_host.setBanner(.err, "Layout could not be saved.") catch {};
             return false;
         };
         // Launch refuses documents above this cap, so refuse to write one.
         // Saving must not report success for a layout that can never open.
         win32_layouts.validateLaunchSize(window) catch |err| {
-            log.warn("named layout save rejected oversized window name={s} err={}", .{ name, err });
-            host.setBanner(.err, "Layout has too many tabs or panes.") catch {};
+            log.warn("named layout save rejected oversized window name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            banner_host.setBanner(.err, "Layout has too many tabs or panes.") catch {};
             return false;
         };
         const layout_windows = [_]win32_session_state.Window{window};
@@ -2380,26 +2721,113 @@ pub const App = struct {
             self.core_app.alloc,
             .{ .windows = &layout_windows },
         ) catch |err| {
-            log.warn("named layout save encode failed name={s} err={}", .{ name, err });
-            host.setBanner(.err, "Layout could not be saved.") catch {};
+            log.warn("named layout save encode failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            banner_host.setBanner(.err, "Layout could not be saved.") catch {};
             return false;
         };
         defer self.core_app.alloc.free(encoded);
         if (!namedLayoutEncodingFitsReadLimit(encoded.len)) {
             log.warn(
-                "named layout save rejected oversized encoding name={s} bytes={d}",
-                .{ name, encoded.len },
+                "named layout save rejected oversized encoding name={f} bytes={d}",
+                .{ internal_os.redact.bytes(name), encoded.len },
             );
-            host.setBanner(.err, "Layout data is too large.") catch {};
+            banner_host.setBanner(.err, "Layout data is too large.") catch {};
             return false;
         }
-        writePersistentFileAlloc(self.core_app.alloc, path, encoded) catch |err| {
-            log.warn("named layout save write failed name={s} path={s} err={}", .{ name, path, err });
-            host.setBanner(.err, "Layout could not be saved.") catch {};
+        switch (overwrite) {
+            .confirm => {
+                if (namedLayoutRegularFileExists(path)) {
+                    return self.askBeforeReplacingNamedLayout(banner_host, source_host.id, name);
+                }
+                writePersistentFileNoReplaceAlloc(self.core_app.alloc, path, encoded) catch |err| switch (err) {
+                    error.PathAlreadyExists => if (namedLayoutRegularFileExists(path)) {
+                        return self.askBeforeReplacingNamedLayout(banner_host, source_host.id, name);
+                    } else {
+                        log.warn("named layout save collided with non-file target name={f}", .{internal_os.redact.bytes(name)});
+                        banner_host.setBanner(.err, "Layout could not be saved.") catch {};
+                        return false;
+                    },
+                    else => {
+                        log.warn("named layout save write failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+                        banner_host.setBanner(.err, "Layout could not be saved.") catch {};
+                        return false;
+                    },
+                };
+            },
+            .replace => {
+                writePersistentFileAlloc(self.core_app.alloc, path, encoded) catch |err| {
+                    log.warn("named layout save write failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+                    banner_host.setBanner(.err, "Layout could not be saved.") catch {};
+                    return false;
+                };
+            },
+        }
+        banner_host.setBanner(.info, "Layout saved.") catch {};
+        return true;
+    }
+
+    fn namedLayoutRegularFileExists(path: []const u8) bool {
+        const stat = std.Io.Dir.cwd().statFile(global.io(), path, .{}) catch return false;
+        return stat.kind == .file;
+    }
+
+    fn writePersistentFileNoReplaceAlloc(alloc: Allocator, path: []const u8, data: []const u8) !void {
+        if (std.fs.path.dirname(path)) |dir| {
+            std.Io.Dir.cwd().createDirPath(global.io(), dir) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            };
+        }
+        const temporary_path = try std.fmt.allocPrint(
+            alloc,
+            "{s}.tmp-{x}-{x}",
+            .{ path, sys.GetCurrentProcessId(), unixMillis() },
+        );
+        defer alloc.free(temporary_path);
+        try win32_session_persistence.writeFileAtomicNoReplace(path, temporary_path, data);
+    }
+
+    fn askBeforeReplacingNamedLayout(
+        self: *App,
+        prompt_host: *Host,
+        source_host_id: u32,
+        name: []const u8,
+    ) bool {
+        const alloc = self.core_app.alloc;
+        const owned = alloc.dupe(u8, name) catch |err| {
+            log.warn("named layout overwrite confirm allocation failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            prompt_host.setBanner(.err, "Layout could not be saved.") catch {};
             return false;
         };
-        host.setBanner(.info, "Layout saved.") catch {};
+        var words: confirm_text.Words = .{};
+        defer words.deinit(alloc);
+        const prompt = words.replaceLayout(name);
+        prompt_host.showConfirm(
+            prompt,
+            &layoutReplaceConfirmAccept,
+            &layoutReplaceConfirmCancel,
+            prompt_host,
+        ) catch |err| {
+            alloc.free(owned);
+            log.warn("named layout overwrite confirm open failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
+            prompt_host.setBanner(.err, "Layout could not be saved.") catch {};
+            return false;
+        };
+        prompt_host.setPendingLayoutSave(source_host_id, owned);
         return true;
+    }
+
+    fn layoutReplaceConfirmAccept(userdata: ?*anyopaque) void {
+        const prompt_host: *Host = @ptrCast(@alignCast(userdata orelse return));
+        const pending = prompt_host.takePendingLayoutSave() orelse return;
+        const app = prompt_host.app;
+        defer app.core_app.alloc.free(pending.name);
+        _ = app.saveNamedLayoutByHostId(pending.source_host_id, prompt_host, pending.name, .replace);
+    }
+
+    fn layoutReplaceConfirmCancel(userdata: ?*anyopaque, _: ConfirmCancelReason) void {
+        const prompt_host: *Host = @ptrCast(@alignCast(userdata orelse return));
+        prompt_host.clearPendingLayoutSave();
     }
 
     fn namedLayoutEncodingFitsReadLimit(bytes: usize) bool {
@@ -2442,7 +2870,7 @@ pub const App = struct {
             .lpszClassName = name,
             .hIconSm = null,
         };
-        if (sys.RegisterClassExW(&wc) == 0 and windows.kernel32.GetLastError() != .CLASS_ALREADY_EXISTS)
+        if (sys.RegisterClassExW(&wc) == 0 and std.os.windows.GetLastError() != .CLASS_ALREADY_EXISTS)
             return lastError(); // ERROR_CLASS_ALREADY_EXISTS is expected in tests.
         const delivery = try AppDelivery.create();
         errdefer delivery.release();
@@ -2474,6 +2902,7 @@ pub const App = struct {
 
     pub fn closeMessageWindow(self: *App) void {
         const delivery = self.delivery orelse return;
+        delivery.update_cancelled.store(true, .release);
         delivery.close();
         while (delivery.pop()) |value| {
             var payload = value;
@@ -2525,8 +2954,8 @@ pub const App = struct {
             .lpszClassName = lifecycle_class_name,
             .hIconSm = null,
         };
-        if (sys.RegisterClassExW(&wc) == 0 and windows.kernel32.GetLastError() != .CLASS_ALREADY_EXISTS) {
-            log.warn("failed to register the lifecycle window class err={}", .{windows.kernel32.GetLastError()});
+        if (sys.RegisterClassExW(&wc) == 0 and std.os.windows.GetLastError() != .CLASS_ALREADY_EXISTS) {
+            log.warn("failed to register the lifecycle window class err={}", .{std.os.windows.GetLastError()});
             return;
         }
         const hwnd = sys.CreateWindowExW(
@@ -2543,7 +2972,7 @@ pub const App = struct {
             self.hinstance,
             null,
         ) orelse {
-            log.warn("failed to create the lifecycle window err={}", .{windows.kernel32.GetLastError()});
+            log.warn("failed to create the lifecycle window err={}", .{std.os.windows.GetLastError()});
             return;
         };
         setWindowData(hwnd, self);
@@ -2639,7 +3068,7 @@ pub const App = struct {
         // window can be created for either. Before the fix the first error
         // left `App.run`, and every existing window closed with it.
         for (0..2) |_| {
-            try std.testing.expect(core_app.mailbox.push(.{ .new_window = .{} }, .instant) != 0);
+            try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .new_window = .{} }, .instant) != 0);
         }
         try core_app.tick(&app);
         try std.testing.expectEqual(@as(usize, 2), Hook.calls);
@@ -2651,7 +3080,7 @@ pub const App = struct {
         try host.setBanner(.none, null);
         var detached = host.tabs.orderedRemove(0);
         detached.deinit();
-        try std.testing.expect(core_app.mailbox.push(.{ .new_window = .{} }, .instant) != 0);
+        try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .new_window = .{} }, .instant) != 0);
         try core_app.tick(&app);
         try std.testing.expectEqual(@as(usize, 3), Hook.calls);
         try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
@@ -2861,7 +3290,7 @@ pub const App = struct {
             }
 
             if (sys.RegisterHotKey(null, next_id, spec.modifiers, spec.vk) == 0) {
-                const err = windows.kernel32.GetLastError();
+                const err = std.os.windows.GetLastError();
                 log.warn("failed to register win32 global hotkey trigger={f} id={} mods=0x{x} vk=0x{x} err={} reason={s}", .{
                     entry.key_ptr.*,
                     next_id,
@@ -2883,6 +3312,78 @@ pub const App = struct {
         }
     }
 
+    /// Called by core around an app-wide binding chain
+    /// (`App.performAllChainedAction`): the last window can close part way
+    /// through (`close_window`), and with no delay configured
+    /// `startQuitTimer` would post WM_QUIT at once, so a `new_window` later
+    /// in the chain would open a window into a process that is ending. The
+    /// quit is decided again when the chain is done.
+    pub fn holdLastWindowQuit(self: *App) void {
+        self.last_window_quit_holds += 1;
+    }
+
+    pub fn releaseLastWindowQuit(self: *App) void {
+        std.debug.assert(self.last_window_quit_holds > 0);
+        self.last_window_quit_holds -= 1;
+        if (self.last_window_quit_holds > 0 or !self.last_window_quit_pending) return;
+        self.last_window_quit_pending = false;
+        // Decided as when the last window went: a window the chain opened
+        // keeps the process, and in embedding mode the handoff server's
+        // idleness is asked again.
+        self.afterLastWindow();
+    }
+
+    /// What the app does once its last terminal window is gone (a window's
+    /// teardown, `windowDestroyed`, or the end of a held chain): in
+    /// embedding mode it exits only if the terminal handoff server is idle,
+    /// else it quits as `quit-after-last-window-closed` says. Held while an
+    /// app-wide chain runs (`holdLastWindowQuit`).
+    pub fn afterLastWindow(self: *App) void {
+        // An open Settings window is a window too: in embedding mode an
+        // idle server would otherwise exit under it and lose its draft.
+        // Its close decides again (`settingsOnClosedThunk`).
+        if (self.hasLiveUiWindows() or !self.running) return;
+        if (self.last_window_quit_holds > 0) {
+            self.last_window_quit_pending = true;
+            return;
+        }
+        if (self.embedding_mode) {
+            if (self.exitEmbeddingServerIfIdle()) {
+                self.running = false;
+                self.postLastWindowQuit();
+            } else {
+                self.startTerminalHandoffIdleTimer();
+            }
+        } else {
+            self.startQuitTimer();
+        }
+    }
+
+    /// The terminal handoff idle timer: in embedding mode with no window
+    /// left, a Settings window included, the server exits once it is idle,
+    /// else the timer runs again. With Settings open it stops: Settings'
+    /// close decides (`afterLastWindow`), so a draft is never lost to it.
+    pub fn onTerminalHandoffIdleTimer(self: *App) void {
+        self.stopTerminalHandoffIdleTimer();
+        self.drainPendingHandoffs();
+        if (!self.embedding_mode or self.hasLiveUiWindows()) return;
+        if (self.exitEmbeddingServerIfIdle()) {
+            log.info("terminal handoff server idle timeout", .{});
+            self.running = false;
+            self.postLastWindowQuit();
+        } else {
+            self.startTerminalHandoffIdleTimer();
+        }
+    }
+
+    /// Posts WM_QUIT for a last-window quit, never to a test thread: there
+    /// the decision shows in `running`, which every caller clears first.
+    fn postLastWindowQuit(self: *App) void {
+        _ = self;
+        if (builtin.is_test) return;
+        sys.PostQuitMessage(0);
+    }
+
     fn registeredGlobalHotkeyForSpec(self: *const App, spec: GlobalHotkeySpec) ?RegisteredGlobalHotkey {
         for (self.global_hotkeys.items) |hotkey| {
             if (hotkeySpecEql(hotkey.spec, spec)) return hotkey;
@@ -2895,15 +3396,28 @@ pub const App = struct {
         self.wakeup();
     }
 
+    /// A `WM_HOTKEY` from the loop. While a split divider drag holds the
+    /// mouse it is dropped, as a key press is (`paneDividerDragKey`): a
+    /// global `new_split` or `resize_split` would change the panes under the
+    /// drag. Returns whether the hotkey ran.
+    pub fn takeGlobalHotkey(self: *App, id: i32) bool {
+        if (self.paneDividerDragHost() != null) return false;
+        self.handleGlobalHotkey(id);
+        return true;
+    }
+
     fn handleGlobalHotkey(self: *App, id: i32) void {
         for (self.global_hotkeys.items) |hotkey| {
             if (hotkey.id != id) continue;
 
-            switch (hotkey.binding.*) {
+            // The actions are borrowed from `self.config`, which a reload in
+            // the chain frees; `performAllChainedAction` runs them from its
+            // own copy. Nothing here reads the binding after the call.
+            const generic: input.Binding.Set.GenericLeaf = switch (hotkey.binding.*) {
                 .leader => unreachable,
-                .leaf => |*leaf| self.core_app.performAllChainedAction(self, leaf.generic().actionsSlice()),
-                .leaf_chained => |*leaf| self.core_app.performAllChainedAction(self, leaf.generic().actionsSlice()),
-            }
+                inline .leaf, .leaf_chained => |*leaf| leaf.generic(),
+            };
+            self.core_app.performAllChainedAction(self, generic.actionsSlice());
             return;
         }
     }
@@ -2914,8 +3428,34 @@ pub const App = struct {
         _ = delivery.wake(c.WM_WINHOSTTY_WAKE);
     }
 
+    fn updateConfigIncomplete(config: *const configpkg.Config) bool {
+        // A skipped line has no key. It could have disabled updates or
+        // selected a private feed. Ignore unrelated field diagnostics.
+        // Themes can supply update keys too. An include that failed
+        // path expansion is blanked by Path.expand. Empty input itself
+        // clears the list or is omitted by RepeatablePath.parseCLI.
+        if (settings_patch.unreadConfigFile(config) != null) return true;
+        for (config.@"config-file".value.items) |include| if (include.len() == 0) return true;
+        for (config._diagnostics.items()) |diag| {
+            if (std.mem.startsWith(u8, diag.key, "auto-update") or
+                std.mem.eql(u8, diag.key, "config-file") or
+                std.mem.eql(u8, diag.key, "theme") or
+                std.mem.startsWith(u8, diag.message, "line is longer than ") or
+                std.mem.startsWith(u8, diag.message, "error opening config-file ") or
+                (std.mem.startsWith(u8, diag.message, "config-file ") and
+                    std.mem.indexOf(u8, diag.message, ": not reading because file type is ") != null) or
+                // A missing named theme and an invalid relative theme
+                // path use a different diagnostic from an absolute path.
+                std.mem.startsWith(u8, diag.message, "theme \"") or
+                std.mem.startsWith(u8, diag.message, "failed to load theme ") or
+                std.mem.startsWith(u8, diag.message, "not reading theme from ")) return true;
+        }
+        return false;
+    }
+
     fn automaticUpdateChecksEnabled(self: *const App) bool {
-        return self.config.@"auto-update" != .off and
+        return !self.safe_mode and !self.update_config_incomplete and
+            self.config.@"auto-update" != .off and
             self.config.@"auto-update-channel" == .stable and
             self.ui_thread_id != 0;
     }
@@ -2923,6 +3463,9 @@ pub const App = struct {
     pub fn maybeScheduleAutomaticUpdateCheck(self: *App) void {
         if (self.update_auto_check_started) return;
         if (!self.automaticUpdateChecksEnabled()) return;
+        // A settings change may have cancelled the previous worker. Its
+        // completion or the pump's recovery path will retry the new policy.
+        if (self.delivery) |delivery| if (delivery.update_running.load(.acquire)) return;
 
         self.update_auto_check_started = true;
         self.runAutomaticUpdateCheck();
@@ -2949,7 +3492,7 @@ pub const App = struct {
         if (self.update_recheck_timer_id != null) return;
         const timer_id = sys.SetTimer(null, 0, update_recheck_interval_ms, null);
         if (timer_id == 0) {
-            log.warn("failed to start win32 update recheck timer err={}", .{windows.kernel32.GetLastError()});
+            log.warn("failed to start win32 update recheck timer err={}", .{std.os.windows.GetLastError()});
             return;
         }
         self.update_recheck_timer_id = timer_id;
@@ -2964,7 +3507,7 @@ pub const App = struct {
     /// left alone: the check would only re-verify it (and for a portable ZIP
     /// re-extract it) while the user may be about to press Install.
     fn updateRecheckWanted(self: *const App) bool {
-        if (self.update_notice) |notice| if (notice.staged) return false;
+        if (self.update_notice) |notice| if (notice.action == .install or notice.action == .cancel or notice.action == .cancelling) return false;
         return self.running and self.registry.windows.items.len > 0 and self.automaticUpdateChecksEnabled();
     }
 
@@ -3003,9 +3546,9 @@ pub const App = struct {
         try std.testing.expect(app.updateRecheckWanted());
         // A staged notice that is already up is left alone; an unstaged one
         // is not, since a newer release should replace it.
-        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", true);
+        app.update_notice = try UpdateNotice.init(std.testing.allocator, "1.3.200", "https://example.invalid/release", .install, "https://example.invalid/latest");
         try std.testing.expect(!app.updateRecheckWanted());
-        app.update_notice.?.staged = false;
+        app.update_notice.?.action = .download;
         try std.testing.expect(app.updateRecheckWanted());
         app.update_notice.?.deinit(std.testing.allocator);
         app.update_notice = null;
@@ -3061,6 +3604,76 @@ pub const App = struct {
         }
     }
 
+    test "update policy rejects skipped config input and invalid modes but allows unrelated problems" {
+        var config = try configpkg.Config.default(std.testing.allocator);
+        defer config.deinit();
+        const arena = config._arena.?.allocator();
+        try config._diagnostics.append(arena, .{ .key = "font-size", .message = "invalid value" });
+        try std.testing.expect(!updateConfigIncomplete(&config));
+        try config._diagnostics.append(arena, .{ .key = "auto-update", .message = "invalid value" });
+        try std.testing.expect(updateConfigIncomplete(&config));
+        var skipped = try configpkg.Config.default(std.testing.allocator);
+        defer skipped.deinit();
+        try skipped._diagnostics.append(skipped._arena.?.allocator(), .{ .message = "line is longer than 4094 bytes and was skipped" });
+        try std.testing.expect(updateConfigIncomplete(&skipped));
+    }
+
+    test "update checks require readable includes and themes" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        const alloc = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "policy");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "policy/updates", .data = "auto-update = off\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "broken-theme", .data = "\xff\xfe\x00\xd8" });
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+        defer alloc.free(root);
+        const path = try std.fs.path.join(alloc, &.{ root, "config.ghostty" });
+        defer alloc.free(path);
+        var directory = try configpkg.Config.default(alloc);
+        defer directory.deinit();
+        try std.testing.expectEqual(.@"error", directory.loadOptionalFile(alloc, root));
+        try std.testing.expect(updateConfigIncomplete(&directory));
+
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var session: TestSession = .{};
+        try session.init(.{ .core_app = &core_app, .app = &app });
+        defer session.deinit();
+        app.ui_thread_id = 1;
+        defer app.ui_thread_id = 0;
+        app.config.@"auto-update-channel" = .stable;
+        const Case = struct { line: []const u8 = "", absolute_theme: ?[]const u8 = null, incomplete: bool };
+        for ([_]Case{
+            .{ .line = "config-file = policy/updates", .incomplete = false },
+            .{ .line = "config-file = ?missing", .incomplete = false },
+            .{ .line = "config-file = missing", .incomplete = true },
+            .{ .line = "config-file = policy", .incomplete = true },
+            .{ .line = "config-file = \"updates-off.conf", .incomplete = true },
+            .{ .line = "theme = no-such-theme-update-policy", .incomplete = true },
+            .{ .line = "theme = relative/missing", .incomplete = true },
+            .{ .line = "theme = light=Corporate, dark=Corporate", .incomplete = true },
+            .{ .absolute_theme = "broken-theme", .incomplete = true },
+            .{ .absolute_theme = "missing-theme", .incomplete = true },
+        }) |case| {
+            const line = if (case.absolute_theme) |name|
+                try std.fmt.allocPrint(alloc, "theme = {s}\\{s}\n", .{ root, name })
+            else
+                try std.fmt.allocPrint(alloc, "{s}\n", .{case.line});
+            defer alloc.free(line);
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = line });
+            var config = try configpkg.Config.default(alloc);
+            defer config.deinit();
+            try config.loadFile(alloc, path);
+            try config.loadRecursiveFiles(alloc);
+            try config.finalize();
+            app.update_config_incomplete = updateConfigIncomplete(&config);
+            app.config.@"auto-update" = config.@"auto-update";
+            try std.testing.expectEqual(case.incomplete, app.update_config_incomplete);
+            try std.testing.expectEqual(!case.incomplete and config.@"auto-update" != .off, app.automaticUpdateChecksEnabled());
+        }
+    }
+
     test "the first automatic check arms the recheck timer once" {
         if (builtin.os.tag != .windows) return error.SkipZigTest;
 
@@ -3076,6 +3689,14 @@ pub const App = struct {
         app.ui_thread_id = 1;
         defer app.ui_thread_id = 0;
         defer app.stopUpdateRecheckTimer();
+        app.safe_mode = true;
+        app.maybeScheduleAutomaticUpdateCheck();
+        try std.testing.expect(!app.update_auto_check_started);
+        app.safe_mode = false;
+        app.update_config_incomplete = true;
+        app.maybeScheduleAutomaticUpdateCheck();
+        try std.testing.expect(!app.update_auto_check_started);
+        app.update_config_incomplete = false;
         app.maybeScheduleAutomaticUpdateCheck();
         try std.testing.expect(app.update_auto_check_started);
         const timer_id = app.update_recheck_timer_id.?;
@@ -3097,14 +3718,23 @@ pub const App = struct {
             force: bool,
             manual: bool,
             respect_dismissal: bool,
+            requested_version: ?[]const u8 = null,
+            host_id: ?u32 = null,
         },
     ) !void {
-        if (self.ui_thread_id == 0) return;
+        if (self.ui_thread_id == 0 or self.update_apply_queued or self.update_apply_in_flight) return;
+        if (self.safe_mode or self.update_config_incomplete) {
+            if (opts.manual) try self.showUpdateCheckInfo(opts.host_id, .err, if (self.safe_mode)
+                "Restart outside safe mode to check for updates."
+            else
+                "Update settings could not be read reliably. Fix the config problems and reload before checking.");
+            return;
+        }
 
         const delivery = self.delivery orelse return;
         const current = delivery.update_running.cmpxchgStrong(false, true, .acq_rel, .acquire);
         if (current != null) {
-            if (opts.manual) try self.showUpdateInfo(.info, "Update check already running.");
+            if (opts.manual) try self.showUpdateCheckInfo(opts.host_id, .info, "Update check already running.");
             return;
         }
         errdefer delivery.update_running.store(false, .release);
@@ -3112,18 +3742,27 @@ pub const App = struct {
         const request = try std.heap.page_allocator.create(UpdateCheckRequest);
         errdefer std.heap.page_allocator.destroy(request);
 
-        // The ignored-feed note has to come from the resolver, not from the
-        // config value alone: NOCTTY_UPDATE_FEED_URL is also a feed source
-        // and it is also dropped when it is not HTTPS.
-        const resolved_feed = try updatepkg.resolveReleaseFeed(
-            self.core_app.alloc,
+        delivery.update_cancelled.store(false, .release);
+        const worker_feed = updatepkg.resolveReleaseFeedUrl(
+            std.heap.page_allocator,
             self.config.@"auto-update-feed-url",
-        );
-        const release_feed_url = resolved_feed.url;
-        defer self.core_app.alloc.free(release_feed_url);
-        // Only a copy that can apply a staged update gets one downloaded.
-        // The notice for any other falls back to "Open Release".
-        const stage_kind = self.updateStageKind();
+        ) catch |err| {
+            if (opts.manual) try self.showUpdateCheckInfo(opts.host_id, .err, switch (err) {
+                error.InvalidConfiguredUpdateFeed => "Invalid update feed. Enter an HTTPS URL with a valid host and no credentials, query or fragment in Settings.",
+                error.InvalidEnvironmentUpdateFeed => "Invalid NOCTTY_UPDATE_FEED_URL. Use an HTTPS URL with a valid host and no credentials, query or fragment.",
+                else => "Unable to resolve the update feed.",
+            });
+            return err;
+        };
+        errdefer std.heap.page_allocator.free(worker_feed);
+        if (opts.requested_version != null and !std.mem.eql(u8, worker_feed, self.update_notice.?.feed_url)) {
+            // An environment override can change independently of a reload.
+            self.clearUpdateNotice();
+            try self.showUpdateCheckInfo(opts.host_id, .err, "The update feed changed. Check for updates again.");
+            return error.UpdateFeedChanged;
+        }
+        const requested = if (opts.requested_version) |version| try std.heap.page_allocator.dupe(u8, version) else null;
+        errdefer if (requested) |version| std.heap.page_allocator.free(version);
 
         // The detached worker must not borrow the core allocator's lifetime.
         // Page allocator storage and a retained channel remain valid after UI exit.
@@ -3131,8 +3770,6 @@ pub const App = struct {
         errdefer std.heap.page_allocator.free(state_path);
         const current_version_string = try std.heap.page_allocator.dupe(u8, build_config.version_string);
         errdefer std.heap.page_allocator.free(current_version_string);
-        const worker_feed = try std.heap.page_allocator.dupe(u8, release_feed_url);
-        errdefer std.heap.page_allocator.free(worker_feed);
 
         request.* = .{
             .alloc = std.heap.page_allocator,
@@ -3143,16 +3780,25 @@ pub const App = struct {
             .release_feed_url = worker_feed,
             .force = opts.force,
             .manual = opts.manual,
-            .ignored_feed_source = resolved_feed.ignored_non_https,
+            .host_id = opts.host_id,
+            .requested_version = requested,
+            .cancelled = &delivery.update_cancelled,
             .respect_dismissal = opts.respect_dismissal,
-            .download = stage_kind != null,
-            .staged_kind = stage_kind orelse .installer,
+            .download = requested != null or self.updateStageKind() != null,
+            .staged_kind = self.installKind().stagedKind(),
         };
 
         delivery.retain();
         errdefer delivery.release();
         const thread = try std.Thread.spawn(.{}, updateCheckThreadMain, .{request});
         thread.detach();
+        if (opts.requested_version) |version| {
+            // The worker owns the request now. A failed UI allocation must
+            // not unwind its storage or release its channel.
+            self.setUpdateNotice(version, self.update_notice.?.release_url.?, .cancel, self.update_notice.?.feed_url) catch |err| {
+                log.warn("failed to display update progress err={}", .{err});
+            };
+        }
     }
 
     /// Run the jump list's deferred startup profile discovery off the UI
@@ -3352,8 +3998,39 @@ pub const App = struct {
         self.handleProfileDiscovery(&completion);
     }
 
+    fn cancelUpdateCheck(self: *App) void {
+        if (self.delivery) |delivery| {
+            if (delivery.update_running.load(.acquire)) delivery.update_cancelled.store(true, .release);
+        }
+    }
+
+    fn resetUpdateChecks(self: *App) void {
+        self.cancelUpdateCheck();
+        self.stopUpdateRecheckTimer();
+        self.update_auto_check_started = false;
+        self.clearUpdateNotice();
+    }
+
+    fn recoverLostUpdateCompletion(self: *App) void {
+        const delivery = self.delivery orelse return;
+        if (!delivery.update_completion_lost.load(.acquire)) return;
+        // The UI may already have started a new check. Never reset its
+        // progress or start a second worker while its result is pending.
+        if (delivery.update_running.load(.acquire)) return;
+        delivery.update_completion_lost.store(false, .release);
+        self.finishInterruptedUpdate();
+    }
+
+    fn finishInterruptedUpdate(self: *App) void {
+        self.restoreDownloadNotice();
+        if (self.update_startup_ready and self.updateRecheckWanted()) self.maybeScheduleAutomaticUpdateCheck();
+    }
+
     pub fn handleUpdateCheckCompletion(self: *App, completion: *UpdateCheckCompletion) void {
-        if (self.delivery) |delivery| delivery.update_running.store(false, .release);
+        if (self.delivery) |delivery| {
+            delivery.update_running.store(false, .release);
+            if (delivery.update_cancelled.load(.acquire)) return self.finishInterruptedUpdate();
+        }
 
         // The old notice offers Install (staged installer from the old feed)
         // or Open Release (release URL from the old feed). Once the check
@@ -3361,31 +4038,164 @@ pub const App = struct {
         // the notice before anything below can raise a replacement.
         if (completion.clear_stale_notice) self.clearUpdateNotice();
 
-        if (completion.release) |release| {
-            self.setUpdateNotice(release.version_text, release.release_url, completion.staged) catch |err| {
+        if (completion.release) |*release| {
+            self.showCheckedRelease(completion, release) catch |err| {
                 log.warn("failed to surface update notice err={}", .{err});
             };
-        }
+        } else self.restoreDownloadNotice();
         if (completion.manual_message) |message| {
-            self.showUpdateInfo(completion.manual_kind, message) catch |err| {
+            self.showUpdateCheckInfo(completion.host_id, completion.manual_kind, message) catch |err| {
                 log.warn("failed to show updater status message err={}", .{err});
             };
         }
     }
 
-    fn setUpdateNotice(self: *App, version_text: []const u8, release_url: []const u8, staged: bool) !void {
-        if (self.update_notice) |*notice| {
-            if (ownedBytesEquals(notice.version_text, version_text) and
-                ownedBytesEquals(notice.release_url, release_url) and
-                notice.staged == staged)
-            {
-                return;
-            }
-            notice.deinit(self.core_app.alloc);
-            self.update_notice = null;
+    fn showCheckedRelease(self: *App, completion: *const UpdateCheckCompletion, release: *const updatepkg.Release) !void {
+        try self.setUpdateNotice(release.version_text, release.release_url, completion.action, completion.feed_url);
+
+        // A verified retry reports success through Install itself. The
+        // previous check error may cover even an unchanged notice.
+        if (!completion.manual or completion.action != .install or completion.manual_kind == .err) return;
+        const host = self.updateInfoHost(completion.host_id) orelse return;
+        if (host.update_check_error_revision == host.banner_revision) try host.setBanner(.none, null);
+    }
+
+    fn restoreDownloadNotice(self: *App) void {
+        const notice = self.update_notice orelse return;
+        if (notice.action != .cancel and notice.action != .cancelling) return;
+        self.setUpdateNotice(notice.version_text.?, notice.release_url.?, .download, notice.feed_url) catch self.clearUpdateNotice();
+    }
+
+    test "a lost update completion restores retry and rechecks the current policy once idle" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var surface: Surface = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .surfaces = &.{.{ .storage = &surface, .register = true }},
+        });
+        defer session.deinit();
+        const delivery = try AppDelivery.create();
+        defer delivery.release();
+        app.delivery = delivery;
+        defer app.delivery = null;
+        defer app.clearUpdateNotice();
+        defer app.stopUpdateRecheckTimer();
+        app.running = true;
+        app.ui_thread_id = 1;
+        defer app.ui_thread_id = 0;
+        app.update_startup_ready = true;
+        app.config.@"auto-update-channel" = .stable;
+        app.config.@"auto-update" = .off;
+        for ([_]UpdateNotice.Action{ .cancel, .cancelling }) |action| {
+            try app.setUpdateNotice("3.0.0", "https://mirror.invalid/notes", action, "https://mirror.invalid/latest");
+            delivery.update_running.store(true, .release);
+            delivery.update_completion_lost.store(true, .release);
+            app.recoverLostUpdateCompletion();
+            try std.testing.expectEqual(action, app.update_notice.?.action);
+            delivery.update_running.store(false, .release);
+            app.recoverLostUpdateCompletion();
+            try std.testing.expectEqual(UpdateNotice.Action.download, app.update_notice.?.action);
+            try std.testing.expect(!delivery.update_completion_lost.load(.acquire));
+            try std.testing.expect(app.update_recheck_timer_id == null);
         }
 
-        self.update_notice = try UpdateNotice.init(self.core_app.alloc, version_text, release_url, staged);
+        delivery.update_running.store(true, .release);
+        app.resetUpdateChecks();
+        app.config.@"auto-update" = .check;
+        // Force synchronous feed rejection so this test starts no network worker.
+        app.config.@"auto-update-feed-url" = "http://invalid";
+        app.maybeScheduleAutomaticUpdateCheck();
+        try std.testing.expect(!app.update_auto_check_started);
+        delivery.update_completion_lost.store(true, .release);
+        delivery.update_running.store(false, .release);
+        app.recoverLostUpdateCompletion();
+        try std.testing.expect(app.update_auto_check_started);
+        try std.testing.expect(app.update_recheck_timer_id != null);
+        try std.testing.expect(!delivery.update_running.load(.acquire));
+    }
+
+    test "Download cannot move an offer to a different feed" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var session: TestSession = .{};
+        try session.init(.{ .core_app = &core_app, .app = &app });
+        defer session.deinit();
+        const delivery = try AppDelivery.create();
+        defer delivery.release();
+        app.delivery = delivery;
+        defer app.delivery = null;
+        app.ui_thread_id = 1;
+        defer app.ui_thread_id = 0;
+        app.config.@"auto-update-channel" = .stable;
+        app.config.@"auto-update-feed-url" = "https://second.invalid/latest";
+        try app.setUpdateNotice("3.0.0", "https://first.invalid/notes", .download, "https://first.invalid/latest");
+        defer app.clearUpdateNotice();
+        try std.testing.expectError(error.UpdateFeedChanged, app.openUpdateNotice());
+        try std.testing.expect(app.update_notice == null);
+        try std.testing.expect(!delivery.update_running.load(.acquire));
+    }
+
+    test "cancelling Download or changing update settings discards the late Install action" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var session: TestSession = .{};
+        try session.init(.{ .core_app = &core_app, .app = &app });
+        defer session.deinit();
+        const delivery = try AppDelivery.create();
+        defer delivery.release();
+        app.delivery = delivery;
+        defer app.delivery = null;
+        defer app.clearUpdateNotice();
+        const version = "3.0.0";
+        const page = "https://mirror.invalid/notes";
+        var late: UpdateCheckCompletion = .{
+            .alloc = std.testing.allocator,
+            .release = .{ .version_text = @constCast(version), .release_url = @constCast(page) },
+            .action = .install,
+        };
+        for ([_]bool{ false, true }) |change_settings| {
+            try app.setUpdateNotice(version, page, .cancel, "https://mirror.invalid/latest");
+            delivery.update_running.store(true, .release);
+            delivery.update_cancelled.store(false, .release);
+            if (change_settings) {
+                app.config.@"auto-update" = .off;
+                app.resetUpdateChecks();
+            } else {
+                try app.openUpdateNotice();
+                try std.testing.expectEqual(UpdateNotice.Action.cancelling, app.update_notice.?.action);
+                try app.openUpdateNotice();
+                try std.testing.expectEqual(UpdateNotice.Action.cancelling, app.update_notice.?.action);
+            }
+            try std.testing.expect(delivery.update_cancelled.load(.acquire));
+            app.handleUpdateCheckCompletion(&late);
+            try std.testing.expect(!delivery.update_running.load(.acquire));
+            if (change_settings) {
+                try std.testing.expect(app.update_notice == null);
+                try std.testing.expect(app.update_recheck_timer_id == null);
+            } else {
+                try std.testing.expectEqual(UpdateNotice.Action.download, app.update_notice.?.action);
+                try std.testing.expectEqualStrings(page, app.update_notice.?.release_url.?);
+            }
+        }
+    }
+
+    fn setUpdateNotice(self: *App, version_text: []const u8, release_url: []const u8, action: UpdateNotice.Action, feed_url: []const u8) !void {
+        if (self.update_notice) |notice| {
+            if (ownedBytesEquals(notice.version_text, version_text) and
+                ownedBytesEquals(notice.release_url, release_url) and
+                std.mem.eql(u8, notice.feed_url, feed_url) and notice.action == action) return;
+        }
+        // A transition can borrow the old notice's version and release URL.
+        const replacement = try UpdateNotice.init(self.core_app.alloc, version_text, release_url, action, feed_url);
+        if (self.update_notice) |*notice| notice.deinit(self.core_app.alloc);
+        self.update_notice = replacement;
+        self.invalidateInstallConsent();
         // Announce it once: in the window the user is in, else the first.
         const foreground = sys.GetForegroundWindow();
         var announcer: ?*Host = if (self.registry.hosts.items.len > 0) self.registry.hosts.items[0] else null;
@@ -3395,31 +4205,52 @@ pub const App = struct {
         for (self.registry.hosts.items) |host| host.updateNoticeChanged(host == announcer);
     }
 
+    // Session-close consent belongs to the notice that prompted it. The
+    // prompt can outlive a config reload or a check in a second window.
+    fn invalidateInstallConsent(self: *App) void {
+        self.update_notice_revision +%= 1;
+        for (self.registry.hosts.items) |host| {
+            if (host.showsConfirm(&updateApplyConfirmAccept, self)) host.cancelConfirmIfOwnedBy(self);
+        }
+    }
+
     fn clearUpdateNotice(self: *App) void {
         if (self.update_notice) |*notice| {
             notice.deinit(self.core_app.alloc);
             self.update_notice = null;
+            self.invalidateInstallConsent();
             for (self.registry.hosts.items) |host| host.updateNoticeChanged(false);
         }
     }
 
     pub fn openUpdateNotice(self: *App) !void {
         const notice = self.update_notice orelse return;
-        if (notice.staged) {
-            if (!self.canApplyStagedUpdate()) {
-                if (isPortableModeActive(self.core_app.alloc)) {
-                    try self.showUpdateInfo(.err, updateApplyFailureMessage(error.NoStagedPortableInstall));
+        switch (notice.action) {
+            .open_release => try self.openUrl(notice.release_url.?),
+            .download => try self.scheduleUpdateCheck(.{
+                .force = true,
+                .manual = true,
+                .respect_dismissal = false,
+                .requested_version = notice.version_text.?,
+                .host_id = self.update_action_host_id,
+            }),
+            .cancel => {
+                self.cancelUpdateCheck();
+                if (self.delivery) |delivery| {
+                    if (delivery.update_running.load(.acquire))
+                        return self.setUpdateNotice(notice.version_text.?, notice.release_url.?, .cancelling, notice.feed_url);
+                }
+                self.restoreDownloadNotice();
+            },
+            .cancelling => {},
+            .install => {
+                if (!self.canApplyStagedUpdate()) {
+                    try self.showUpdateInfo(.err, updateApplyFailureMessage(error.NoStagedWindowsInstall));
                     return;
                 }
-                if (notice.release_url) |url| {
-                    try self.openUrl(url);
-                    return;
-                }
-            }
-            try self.requestApplyStagedUpdate();
-            return;
+                self.requestApplyStagedUpdate();
+            },
         }
-        try self.openUrl(notice.release_url.?);
     }
 
     /// A staged notice is recorded too, or it would come back at every launch.
@@ -3427,6 +4258,7 @@ pub const App = struct {
     /// manual check can offer it again without downloading.
     pub fn dismissUpdateNotice(self: *App) void {
         if (self.update_notice == null) return;
+        self.cancelUpdateCheck();
         const state_path = updatepkg.defaultStatePath(self.core_app.alloc) catch |err| {
             log.warn("failed to resolve updater state path err={}", .{err});
             self.clearUpdateNotice();
@@ -3439,7 +4271,7 @@ pub const App = struct {
     fn dismissUpdateNoticeAt(self: *App, state_path: []const u8) void {
         const notice = self.update_notice orelse return;
         if (notice.version_text) |version_text| {
-            updatepkg.recordDismissal(self.core_app.alloc, state_path, version_text) catch |err| {
+            updatepkg.recordDismissal(self.core_app.alloc, state_path, version_text, notice.feed_url) catch |err| {
                 log.warn("failed to record updater dismissal err={}", .{err});
             };
         }
@@ -3458,11 +4290,14 @@ pub const App = struct {
         const alloc = std.testing.allocator;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        const root = try tmp.dir.realpathAlloc(alloc, ".");
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
         defer alloc.free(root);
         const state_path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
         defer alloc.free(state_path);
+        const feed = "https://example.invalid/latest";
         var staged: updatepkg.State = .{
+            .release_feed_url = try alloc.dupe(u8, feed),
+            .last_seen_version = try alloc.dupe(u8, "1.3.200"),
             .staged_version = try alloc.dupe(u8, "1.3.200"),
             .staged_kind = .installer,
             .staged_installer_path = try alloc.dupe(u8, "setup.exe"),
@@ -3472,7 +4307,7 @@ pub const App = struct {
         try updatepkg.saveState(state_path, &staged);
 
         for ([_]bool{ true, false }) |is_staged| {
-            app.update_notice = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", is_staged);
+            app.update_notice = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", if (is_staged) .install else .download, feed);
             app.dismissUpdateNoticeAt(state_path);
             try std.testing.expectEqual(@as(?UpdateNotice, null), app.update_notice);
 
@@ -3486,6 +4321,12 @@ pub const App = struct {
 
     pub fn applyStagedUpdate(self: *App) !void {
         if (self.update_apply_in_flight) return;
+        if (self.delivery) |delivery| {
+            if (delivery.update_running.load(.acquire)) {
+                try self.showUpdateInfo(.info, "Wait for the update check to finish, then press Install again.");
+                return;
+            }
+        }
         self.update_apply_in_flight = true;
         errdefer self.update_apply_in_flight = false;
         const state_path = try updatepkg.defaultStatePath(self.core_app.alloc);
@@ -3503,6 +4344,13 @@ pub const App = struct {
         const expected_kind: updatepkg.portable_apply.StagedKind =
             if (isPortableModeActive(self.core_app.alloc)) .portable else .installer;
 
+        // Other copies share this staging directory. Never wait on the
+        // UI thread for another process to finish its download.
+        var stage_lock = updatepkg.tryLockStaging(self.core_app.alloc, state_path) catch |err| {
+            self.showUpdateApplyFailure(err);
+            return err;
+        };
+        defer stage_lock.close();
         var staged = updatepkg.verifyStagedWindowsInstall(
             self.core_app.alloc,
             state_path,
@@ -3513,6 +4361,15 @@ pub const App = struct {
             return err;
         };
         defer staged.deinit(self.core_app.alloc);
+        // Another process can stage a different version while the session
+        // confirmation is open. Consent belongs to the displayed release.
+        if (self.update_notice == null or self.update_notice.?.action != .install or
+            !std.mem.eql(u8, self.update_notice.?.feed_url, release_feed_url) or
+            !ownedBytesEquals(self.update_notice.?.version_text, staged.version_text))
+        {
+            self.showUpdateApplyFailure(error.UpdateStateChangedDuringStaging);
+            return error.UpdateStateChangedDuringStaging;
+        }
 
         const install_dir = currentInstallDir(self.core_app.alloc) catch |err| {
             self.showUpdateApplyFailure(err);
@@ -3521,7 +4378,7 @@ pub const App = struct {
         defer self.core_app.alloc.free(install_dir);
 
         if (staged.kind == .portable) {
-            updatepkg.recordPortableApplyPending(self.core_app.alloc, state_path, 0) catch |err| {
+            updatepkg.recordPortableApplyPending(self.core_app.alloc, state_path, release_feed_url, &staged) catch |err| {
                 self.showUpdateApplyFailure(err);
                 return err;
             };
@@ -3529,7 +4386,7 @@ pub const App = struct {
             return;
         }
 
-        if (!internal_os.windows.isInstallerManagedInstallDir(install_dir)) {
+        if (!internal_os.windows_ext.isInstallerManagedInstallDir(global.io(), install_dir)) {
             self.showUpdateApplyFailure(error.InvalidInstallPath);
             return error.InvalidInstallPath;
         }
@@ -3537,7 +4394,7 @@ pub const App = struct {
         const stage_dir = std.fs.path.dirname(staged.artifact_path) orelse return error.InvalidStagedInstallerPath;
         const log_path = try updatepkg.applyLogPathAlloc(self.core_app.alloc, staged.artifact_path);
         defer self.core_app.alloc.free(log_path);
-        try std.fs.cwd().makePath(std.fs.path.dirname(log_path).?);
+        try std.Io.Dir.cwd().createDirPath(global.io(), std.fs.path.dirname(log_path).?);
 
         const params = try buildInstallerApplyArgs(self.core_app.alloc, install_dir, log_path);
         defer self.core_app.alloc.free(params);
@@ -3570,7 +4427,7 @@ pub const App = struct {
         self.quitConfirmed();
     }
 
-    /// Say in the banner why Install or Apply could not go ahead.
+    /// Say in the banner why Install could not go ahead.
     fn showUpdateApplyFailure(self: *App, err: anyerror) void {
         self.showUpdateInfo(.err, updateApplyFailureMessage(err)) catch |banner_err| {
             log.warn("failed to show updater apply failure err={}", .{banner_err});
@@ -3613,26 +4470,74 @@ pub const App = struct {
         }
         const install_dir = currentInstallDir(self.core_app.alloc) catch return false;
         defer self.core_app.alloc.free(install_dir);
-        return internal_os.windows.isInstallerManagedInstallDir(install_dir) and
+        return internal_os.windows_ext.isInstallerManagedInstallDir(global.io(), install_dir) and
             updatepkg.hasStagedWindowsInstall(self.core_app.alloc, state_path, .installer);
     }
 
     /// Updater feedback in the banner. A failure is `.err`, so it stays
     /// until dismissed instead of counting down like an `.info` message.
     fn showUpdateInfo(self: *App, kind: HostBannerKind, message: []const u8) !void {
-        // The window whose button was pressed, else the primary one. A host
-        // with no tab (its last one detached for undo) still shows a banner.
-        // Opening the release can pump messages, so check that the pressing
-        // window is still open before using it.
-        const pressed_in: ?*Host = if (self.update_action_host) |pressed| for (self.registry.hosts.items) |live| {
-            if (live == pressed) break pressed;
-        } else null else null;
-        const host: ?*Host = pressed_in orelse blk: {
-            if (self.registry.primarySurface()) |surface| if (surface.host) |value| break :blk value;
-            break :blk if (self.registry.hosts.items.len > 0) self.registry.hosts.items[0] else null;
-        };
-        if (host) |value| return value.setBanner(kind, message);
+        if (self.updateInfoHost(self.update_action_host_id)) |host| return host.setBanner(kind, message);
         try showInfoMessage(.app, "noctty", message);
+    }
+
+    fn showUpdateCheckInfo(self: *App, host_id: ?u32, kind: HostBannerKind, message: []const u8) !void {
+        const host = self.updateInfoHost(host_id) orelse return showInfoMessage(.app, "noctty", message);
+        try host.setBanner(kind, message);
+        if (kind == .err) host.update_check_error_revision = host.banner_revision;
+    }
+
+    fn updateInfoHost(self: *App, host_id: ?u32) ?*Host {
+        // A check can finish after the initiating window has closed.
+        if (host_id) |id| if (self.registry.findHostById(id)) |host| return host;
+        if (self.registry.primarySurface()) |surface| if (surface.host) |host| return host;
+        return if (self.registry.hosts.items.len > 0) self.registry.hosts.items[0] else null;
+    }
+
+    test "manual update checks answer the invoking pane or empty window before the primary" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var first: Host = undefined;
+        var second: Host = undefined;
+        var empty: Host = undefined;
+        var a: Surface = undefined;
+        var b: Surface = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .hosts = &.{
+                .{ .storage = &first, .id = 1, .register = true },
+                .{ .storage = &second, .id = 2, .register = true },
+                .{ .storage = &empty, .id = 3, .register = true },
+            },
+            .surfaces = &.{
+                .{ .storage = &a, .host = &first, .register = true },
+                .{ .storage = &b, .host = &second, .register = true },
+            },
+            .tabs = &.{
+                .{ .host = &first, .surface = &a, .id = 1 },
+                .{ .host = &second, .surface = &b, .id = 2 },
+            },
+        });
+        defer session.deinit();
+        app.ui_thread_id = 1;
+        defer app.ui_thread_id = 0;
+        app.config.@"auto-update-channel" = .stable;
+        app.update_config_incomplete = true;
+        b.core().rt_app = &app;
+        b.core().app = &core_app;
+        try std.testing.expect(try b.core().performBindingAction(.check_for_updates));
+        try std.testing.expect(second.banner_text != null and first.banner_text == null);
+
+        app.empty_host_key_id = empty.id;
+        try std.testing.expect(try app.performAction(.app, .check_for_updates, {}));
+        try std.testing.expect(empty.banner_text != null and first.banner_text == null);
+        app.config.@"auto-update-channel" = .tip;
+        try std.testing.expect(try app.performAction(.app, .check_for_updates, {}));
+        try std.testing.expect(std.mem.startsWith(u8, empty.banner_text.?, "Choose the stable channel"));
+        try std.testing.expect(first.banner_text == null);
     }
 
     test "showUpdateInfo answers in the window whose banner button was pressed" {
@@ -3653,19 +4558,30 @@ pub const App = struct {
         });
         defer session.deinit();
 
-        app.update_action_host = &second;
+        app.update_action_host_id = second.id;
         try app.showUpdateInfo(.err, "Install failed.");
         try std.testing.expectEqual(@as(?[:0]const u8, null), first.banner_text);
         try std.testing.expectEqualStrings("Install failed.", second.banner_text.?);
 
+        // The synchronous click is over when the worker answers.
+        var completion: UpdateCheckCompletion = .{
+            .alloc = std.testing.allocator,
+            .host_id = app.update_action_host_id,
+            .manual_kind = .err,
+            .manual_message = @constCast("Download failed."),
+        };
+        app.update_action_host_id = null;
+        app.handleUpdateCheckCompletion(&completion);
+        try std.testing.expect(first.banner_text == null);
+        try std.testing.expectEqualStrings("Download failed.", second.banner_text.?);
+
         // A pressing window that has since closed is not used.
         _ = app.registry.hosts.swapRemove(1);
-        try app.showUpdateInfo(.err, "Still failed.");
-        try std.testing.expectEqualStrings("Still failed.", first.banner_text.?);
+        app.handleUpdateCheckCompletion(&completion);
+        try std.testing.expectEqualStrings("Download failed.", first.banner_text.?);
 
         // With no pressed window and no surface to find the primary window
         // by, the first window answers rather than only the log.
-        app.update_action_host = null;
         try app.showUpdateInfo(.info, "Up to date.");
         try std.testing.expectEqualStrings("Up to date.", first.banner_text.?);
     }
@@ -3696,6 +4612,10 @@ pub const App = struct {
             self.stopQuitTimer();
             return;
         }
+        if (self.last_window_quit_holds > 0) {
+            self.last_window_quit_pending = true;
+            return;
+        }
         if (!self.config.@"quit-after-last-window-closed") {
             self.stopQuitTimer();
             return;
@@ -3704,7 +4624,7 @@ pub const App = struct {
         const delay = self.config.@"quit-after-last-window-closed-delay" orelse {
             self.stopQuitTimer();
             self.running = false;
-            sys.PostQuitMessage(0);
+            self.postLastWindowQuit();
             return;
         };
 
@@ -3714,7 +4634,7 @@ pub const App = struct {
         if (timer_id == 0) {
             log.err("failed to start win32 quit timer delay_ms={} err={}", .{
                 delay_ms,
-                windows.kernel32.GetLastError(),
+                std.os.windows.GetLastError(),
             });
             return;
         }
@@ -3729,7 +4649,7 @@ pub const App = struct {
         self.stopTerminalHandoffIdleTimer();
         const timer_id = sys.SetTimer(null, 0, 5000, null);
         if (timer_id == 0) {
-            log.err("failed to start terminal handoff idle timer err={}", .{windows.kernel32.GetLastError()});
+            log.err("failed to start terminal handoff idle timer err={}", .{std.os.windows.GetLastError()});
             return;
         }
         self.terminal_handoff_idle_timer_id = timer_id;
@@ -3790,7 +4710,7 @@ pub const App = struct {
         self.stopRecoveryRetryTimer();
         const timer_id = sys.SetTimer(null, 0, recovery_ready_retry_delay_ms, null);
         if (timer_id == 0) {
-            log.warn("failed to start win32 recovery retry timer err={}", .{windows.kernel32.GetLastError()});
+            log.warn("failed to start win32 recovery retry timer err={}", .{std.os.windows.GetLastError()});
             return false;
         }
         self.recovery_retry_timer_id = timer_id;
@@ -3873,7 +4793,7 @@ pub const App = struct {
         );
         if (timer_id == 0) {
             log.warn("failed to start win32 undo prune timer err={}", .{
-                windows.kernel32.GetLastError(),
+                std.os.windows.GetLastError(),
             });
             return;
         }
@@ -4034,6 +4954,14 @@ pub const App = struct {
                 return layoutActionResult(self.saveNamedLayout(target, value.name));
             },
 
+            .prompt_save_layout => {
+                if (self.registry.findSurfaceForTarget(target)) |surface| {
+                    try surface.promptSaveLayout();
+                    return true;
+                }
+                return false;
+            },
+
             .new_window_elevated => {
                 const alloc = self.core_app.alloc;
                 const source = self.registry.findSurfaceForTarget(target);
@@ -4051,7 +4979,7 @@ pub const App = struct {
                     if (self.startup_cwd) |startup_cwd| {
                         if (startup_cwd.len > 0) break :cwd try alloc.dupe(u8, startup_cwd);
                     }
-                    break :cwd try std.process.getCwdAlloc(alloc);
+                    break :cwd try currentDirAlloc(alloc);
                 };
                 defer alloc.free(cwd);
 
@@ -4096,8 +5024,9 @@ pub const App = struct {
                         };
                 }
 
-                const process_argv = try std.process.argsAlloc(alloc);
-                defer std.process.argsFree(alloc, process_argv);
+                var args_arena: std.heap.ArenaAllocator = .init(alloc);
+                defer args_arena.deinit();
+                const process_argv = try processArgs().toSlice(args_arena.allocator());
                 const argv = try alloc.alloc([]const u8, process_argv.len);
                 defer alloc.free(argv);
                 for (process_argv, 0..) |arg, i| argv[i] = arg;
@@ -4158,7 +5087,13 @@ pub const App = struct {
             .config_change => {
                 switch (target) {
                     .app => {
+                        if (builtin.is_test and test_app_config_clone_fails) return error.OutOfMemory;
                         var config = try value.config.clone(self.core_app.alloc);
+                        const incomplete = updateConfigIncomplete(&config);
+                        const updates_changed = incomplete != self.update_config_incomplete or
+                            self.config.changed(&config, .@"auto-update") or
+                            self.config.changed(&config, .@"auto-update-channel") or
+                            self.config.changed(&config, .@"auto-update-feed-url");
                         // Profile lists are built from these keys, so a change to
                         // any of them drops every list the hosts and the jump
                         // list hold, as a new `ssh-config-hosts` does.
@@ -4181,11 +5116,16 @@ pub const App = struct {
                         forgetLaunchLayout(&config);
                         // Palette theme preview owns a reversible baseline
                         // around the app-global config. An external/settings
-                        // config change supersedes that transaction: dismiss
-                        // the palette first so it reverts and resets every
-                        // borrowed catalog before the incoming config replaces
-                        // the baseline. A later Escape can never resurrect the
+                        // config change supersedes that transaction: it ends
+                        // (`updateCoreConfig` ended it already, before core
+                        // gave the panes this config) with nothing shown of
+                        // the baseline, which every pane and window would
+                        // otherwise take after or before this config, and the
+                        // palette is dismissed so it resets every borrowed
+                        // catalog before the incoming config replaces the
+                        // baseline. A later Escape can never resurrect the
                         // stale pre-reload config.
+                        self.supersedePaletteThemePreviews();
                         for (self.registry.hosts.items) |host| {
                             if (host.overlay_mode == .command_palette) host.hideOverlay();
                         }
@@ -4230,13 +5170,26 @@ pub const App = struct {
                         // Every window has its apply, past one that fails:
                         // the theme left the opacity to this loop, so a
                         // window it skipped would show none of the reload.
-                        // The first failure is returned after it, so the
-                        // scrollbar refresh is still skipped.
+                        // Then every pane's scrollbar, past one that fails,
+                        // after a window's failure too: the refresh, still
+                        // after the window pass, does not need a window's
+                        // opacity to have applied. The config is
+                        // installed either way, so the steps after them run
+                        // (Settings hears of it), and the first failure, a
+                        // window's before a pane's, is returned last.
                         self.app_wide_windows_applied = true;
-                        try self.applyWindowsConfig(&self.config);
-                        for (self.registry.windows.items) |surface| try surface.refreshScrollbarWindow();
-                        // A reload that turns automatic checks on in a process
-                        // that started with them off (or on another channel).
+                        const windows_applied = self.applyWindowsConfig(&self.config);
+                        var scrollbars: @TypeOf(Surface.refreshScrollbarWindow(undefined)) = {};
+                        for (self.registry.windows.items) |surface| {
+                            surface.refreshScrollbarWindow() catch |err| {
+                                log.warn("win32 scrollbar refresh after a config change failed err={}", .{err});
+                                if (scrollbars) |_| scrollbars = err else |_| {}
+                            };
+                        }
+                        // Only a committed change can start or stop network
+                        // work. Drop actions based on the previous feed too.
+                        self.update_config_incomplete = incomplete;
+                        if (updates_changed) self.resetUpdateChecks();
                         if (self.registry.windows.items.len > 0 and self.update_startup_ready) self.maybeScheduleAutomaticUpdateCheck();
                         self.settings_window.externalConfigChanged(&self.config, self.config_revision);
                         self.refreshConfigProblems();
@@ -4245,6 +5198,8 @@ pub const App = struct {
                         } else {
                             self.stopQuitTimer();
                         }
+                        try windows_applied;
+                        try scrollbars;
                     },
                     .surface => |core_surface| {
                         const surface = self.registry.findSurfaceByCore(core_surface) orelse return false;
@@ -4256,6 +5211,11 @@ pub const App = struct {
                         // step, which applies it for every window once.
                         surface.takeRuntimeConfig(value.config);
                         surface.setTabBackground(value.config.background);
+                        // `progress-style` may have changed: whether the pane's
+                        // status reaches the button is in its config, which
+                        // core stored before this action. A no-op while the
+                        // window's attention is what it showed.
+                        if (surface.host) |host| host.syncTaskbarAttention();
                         if (!self.app_wide_config_change) if (surface.host) |host| if (host.activeSurface() == surface) try window_state.applyConfig(host, value.config);
                         try surface.refreshScrollbarWindow();
                     },
@@ -4375,6 +5335,18 @@ pub const App = struct {
                 return try self.moveTab(target, value);
             },
 
+            .move_tab_to_new_window => {
+                // From the message loop: the move reparents the terminal
+                // whose key binding asked for it, and shows a new window.
+                // The result is whether the move was accepted (queued), not
+                // whether it later succeeded: a move that fails then says
+                // so in a banner on its window (`runTabMove`).
+                const surface = self.registry.findSurfaceForTarget(target) orelse return false;
+                const found = Host.findTabForSurface(surface) orelse return false;
+                if (found.host.quick_terminal or found.host.tabs.items.len < 2) return false;
+                return self.requestTabMove(found.host, found.tab.id, .{ .new_window = null });
+            },
+
             .goto_tab => {
                 return try self.gotoTab(target, value);
             },
@@ -4489,6 +5461,9 @@ pub const App = struct {
             },
 
             .prompt_title => {
+                // Upstream 1.4's window-title prompt is not performed (see
+                // the not-performed arm below).
+                if (value == .window) return false;
                 if (self.registry.findSurfaceForTarget(target)) |surface| {
                     try surface.promptTitle(value);
                     return true;
@@ -4706,13 +5681,17 @@ pub const App = struct {
             },
 
             .check_for_updates => {
+                const host_id = switch (target) {
+                    .app => self.empty_host_key_id,
+                    .surface => |core| if (self.registry.findSurfaceByCore(core)) |source| source.host_id else null,
+                };
                 if (self.config.@"auto-update-channel" != .stable) {
-                    _ = try self.showHostBanner(target, .info, "Automatic prerelease update checks are not supported yet. Opening releases.");
-                    try self.openUrl(releases_url);
+                    try self.showUpdateCheckInfo(host_id, .info, "Choose the stable channel in Settings to check for updates.");
                     return true;
                 }
 
                 try self.scheduleUpdateCheck(.{
+                    .host_id = host_id,
                     .force = true,
                     .manual = true,
                     .respect_dismissal = false,
@@ -4721,7 +5700,7 @@ pub const App = struct {
             },
 
             .open_url => {
-                self.openLink(target, value.url) catch |err| {
+                self.openLink(target, value) catch |err| {
                     // A click that does nothing reads as a broken terminal.
                     if (err == error.OpenUrlRejected) {
                         _ = self.showHostBanner(target, .info, open_refused_banner) catch false;
@@ -4765,6 +5744,23 @@ pub const App = struct {
                 try self.showChildExited(target, value);
                 return true;
             },
+
+            // Upstream c4e1ab888's selection notification (adaptation C3,
+            // PLAN.md §6.5): Win32 reads the selection itself and has no
+            // listener until Phase 3 adds UIA selection events, so it is
+            // explicitly ignored. Surface.setSelection sends it with the
+            // renderer state mutex held: an arm here must neither take that
+            // mutex nor pump messages.
+            .selection_changed => return false,
+
+            // Upstream 1.4's actions the Win32 runtime does not perform, so
+            // they answer false (not performed): resize_window, which CSI 8 t
+            // sends (Win32 does nothing with it: lead ruling S5, carry-over
+            // L1); set_window_title, a window title override the Win32
+            // window has no counterpart of yet; and export_terminal_io, the
+            // inspector's Terminal IO export, which the Win32 inspector does
+            // not offer.
+            .resize_window, .set_window_title, .export_terminal_io => return false,
         }
     }
 
@@ -4802,6 +5798,17 @@ pub const App = struct {
                 if (forwarded) return true;
                 return try spawnWindowProcess(alloc, target, value);
             },
+
+            .toggle_quick_terminal => {
+                const elevated = try win32_elevation.isProcessElevated();
+                const pipe_name = try resolveIpcPipeNameForTarget(alloc, target, elevated);
+                defer alloc.free(pipe_name);
+                return ipc_server.sendToggleQuickTerminalIpc(alloc, pipe_name, elevated, response_timeout_ms);
+            },
+            // 1.4's IPC new_tab is GTK's D-Bus `+new-tab`. The fork's
+            // `+new-tab` is an automation verb over its own pipe
+            // (`cli/new_tab.zig`), so nothing on Windows sends this one.
+            .new_tab => return false,
         }
     }
 
@@ -4905,6 +5912,7 @@ pub const App = struct {
 
     pub fn performAutomationCommand(self: *App, command: apprt.ipc.AutomationCommand) !void {
         switch (command) {
+            .toggle_quick_terminal => _ = try self.performAction(.app, .toggle_quick_terminal, {}),
             .new_tab => |value| {
                 if (value.working_directory) |cwd| {
                     if (!automationWorkingDirectoryAllowed(cwd)) return error.AutomationPolicyRefused;
@@ -4964,15 +5972,17 @@ pub const App = struct {
                 if (!automationTextAllowed(value.text)) return error.AutomationPolicyRefused;
                 surface.noteProgramInput();
 
-                const text_z = try self.core_app.alloc.dupeZ(u8, value.text);
+                const text_z = try self.core_app.alloc.dupeSentinel(u8, value.text, 0);
                 defer self.core_app.alloc.free(text_z);
                 if (self.test_automation_paste) |paste| {
-                    paste(surface, .paste, text_z, false) catch |err| switch (err) {
+                    paste(surface, .{ .paste = .standard }, text_z, false) catch |err| switch (err) {
                         error.UnsafePaste => return error.AutomationPolicyRefused,
                         else => return err,
                     };
                 } else {
-                    surface.core().completeClipboardRequest(.paste, text_z, false) catch |err| switch (err) {
+                    surface.core().completeClipboardRequest(.{ .paste = .standard }, .{
+                        .contents = &.{.{ .mime = "text/plain", .data = text_z }},
+                    }) catch |err| switch (err) {
                         error.UnsafePaste => return error.AutomationPolicyRefused,
                         else => return err,
                     };
@@ -5134,7 +6144,7 @@ pub const App = struct {
         target: apprt.ipc.Target,
         value: apprt.ipc.Action.NewWindow,
     ) !bool {
-        const exe_path = try std.fs.selfExePathAlloc(alloc);
+        const exe_path = try std.process.executablePathAlloc(global.io(), alloc);
         defer alloc.free(exe_path);
 
         var argv: std.ArrayList([]const u8) = .empty;
@@ -5150,11 +6160,13 @@ pub const App = struct {
             for (arguments) |arg| try argv.append(alloc, arg);
         }
 
-        var child = std.process.Child.init(argv.items, alloc);
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Ignore;
-        child.stderr_behavior = .Ignore;
-        try internal_os.windows.spawnChildHoldingInheritLock(&child);
+        // Not waited on, as 0.15's `Child` was not.
+        _ = try internal_os.windows_ext.spawnChildHoldingInheritLock(global.io(), .{
+            .argv = argv.items,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
         return true;
     }
 
@@ -5276,7 +6288,7 @@ pub const App = struct {
 
         self.quick_select_class_atom = sys.RegisterClassExW(&wc);
         if (self.quick_select_class_atom == 0) {
-            return windows.unexpectedError(windows.kernel32.GetLastError());
+            return windows.unexpectedError(std.os.windows.GetLastError());
         }
     }
 
@@ -5292,9 +6304,9 @@ pub const App = struct {
         // surface returned, and a forwarded new window says it could not be
         // opened when this fails).
         const alloc = self.core_app.alloc;
-        const key = if (opts.launch.key) |value| try alloc.dupeZ(u8, value) else null;
+        const key = if (opts.launch.key) |value| try alloc.dupeSentinel(u8, value, 0) else null;
         errdefer if (key) |value| alloc.free(value);
-        const tab_title = if (opts.launch.title) |value| try alloc.dupeZ(u8, value) else null;
+        const tab_title = if (opts.launch.title) |value| try alloc.dupeSentinel(u8, value, 0) else null;
         errdefer if (tab_title) |value| alloc.free(value);
         const surface = if (self.test_create_window_surface) |hook|
             try hook(self, config, title, opts)
@@ -5875,6 +6887,7 @@ pub const App = struct {
             var shows: usize = 0;
 
             fn proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRESULT {
+                thread_role.assertWindowProc();
                 if (msg == c.WM_SHOWWINDOW and wp != 0) {
                     _ = sys.GetWindowTextW(hwnd, &caption, caption.len);
                     shows += 1;
@@ -5910,13 +6923,13 @@ pub const App = struct {
             // Real pipes and owned handles, but no process, COM or registry.
             var signal_read: windows.HANDLE = undefined;
             var signal_write: windows.HANDLE = undefined;
-            try std.testing.expect(internal_os.windows.exp.kernel32.CreatePipe(&signal_read, &signal_write, null, 0) != 0);
+            try std.testing.expect(internal_os.windows.exp.kernel32.CreatePipe(&signal_read, &signal_write, null, 0).toBool());
             defer _ = windows.CloseHandle(signal_read);
             const Dup = struct {
                 fn current() !windows.HANDLE {
                     var handle: windows.HANDLE = undefined;
                     const current_process = windows.GetCurrentProcess();
-                    if (windows.kernel32.DuplicateHandle(current_process, current_process, current_process, &handle, 0, windows.FALSE, windows.DUPLICATE_SAME_ACCESS) == 0) return lastError();
+                    if (sys.DuplicateHandle(current_process, current_process, current_process, &handle, 0, win32_types.FALSE, windows.DUPLICATE_SAME_ACCESS) == 0) return lastError();
                     return handle;
                 }
             };
@@ -5987,6 +7000,15 @@ pub const App = struct {
         try std.testing.expectEqual(@as(?i32, c.SW_SHOWMINNOACTIVE), InitialShow.minimized.showCommand());
     }
 
+    /// Settings ends every preview at once (a close, Discard): one end, the
+    /// theme before the opacity, so each window shows its opacity once, at
+    /// the saved value (`endSettingsPreview`). Public so the real-window test
+    /// fixtures (`test_support.zig`) hand Settings this one, not a copy.
+    pub fn settingsEndPreviewsThunk(ctx: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.endSettingsPreview();
+    }
+
     pub fn refreshSystemWheelSettings(self: *App) void {
         self.wheel_settings = .{
             .lines = readSystemWheelSetting(c.SPI_GETWHEELSCROLLLINES, self.wheel_settings.lines),
@@ -6003,15 +7025,49 @@ pub const App = struct {
         }
     }
 
+    /// A system theme message (`WM_THEMECHANGED`, `WM_SYSCOLORCHANGE`, a
+    /// `WM_SETTINGCHANGE` that can change the theme, "ImmersiveColorSet"
+    /// among them): the message's part (`reconfigureSystemTheme`) and the
+    /// light/dark reload (`syncSystemColorScheme`) as one change, whichever
+    /// message of a light/dark change arrives first, so each window applies
+    /// its opacity once, at the value it ends at. Where a reload follows, it
+    /// rebuilds the theme and applies every window, so the message's part
+    /// goes into it: the system's inputs are taken first, and where they
+    /// changed every failed blur-behind is unlatched, so the reload's apply
+    /// is its one try. The message after the reload then finds both
+    /// baselines current (it still rebuilds a missing resource), after a
+    /// reload that failed at a pane's step too (`updateCoreConfig` rebuilds
+    /// the theme then). Without a reload the message runs as before, then
+    /// the sync: where the light/dark state did not change, it changes
+    /// nothing (a pane's `colorSchemeCallback` and core's `colorSchemeEvent`
+    /// return at once on an unchanged scheme); in safe mode with a changed
+    /// one, they still move each pane's and core's light/dark state, and
+    /// only the reload core asks for does nothing (the `.reload_config` arm
+    /// returns in safe mode), as on the "ImmersiveColorSet" path before.
+    pub fn systemColorSetChanged(self: *App) void {
+        const scheme: configpkg.ConditionalState.Theme = if (isSystemDarkMode()) .dark else .light;
+        const reloads = !self.safe_mode and self.core_app.config_conditional_state.theme != scheme;
+        if (reloads) {
+            if (self.takeSystemInputs()) for (self.registry.hosts.items) |host| {
+                host.blur_behind_failed = false;
+            };
+        } else self.reconfigureSystemTheme();
+        self.syncSystemColorScheme() catch |err| {
+            log.warn("win32 color scheme sync failed err={}", .{err});
+        };
+        if (reloads) self.reconfigureSystemTheme();
+    }
+
     pub fn syncSystemColorScheme(self: *App) !void {
         const scheme: apprt.ColorScheme = if (isSystemDarkMode()) .dark else .light;
 
         // Surface state must change before the app-wide reload because
         // App.updateConfig applies each surface's own conditional state and
         // Termio reports mode 2031 only after installing that derived config.
-        for (self.registry.windows.items) |surface| {
+        // (A test pane with no core has no state to change.)
+        if (!(builtin.is_test and self.test_surface_init_stage != null)) for (self.registry.windows.items) |surface| {
             surface.core().colorSchemeCallback(scheme);
-        }
+        };
         try self.core_app.colorSchemeEvent(self, scheme);
     }
 
@@ -6021,11 +7077,31 @@ pub const App = struct {
     /// (`app_wide_config_change`), so each window applies its half once, in
     /// the app's step.
     ///
-    /// A pane's step that fails ends core's update before the app's, and the
-    /// panes left the windows to it: then every window still takes its half
-    /// of `config`, as the app's step would have had it, and the pane's
-    /// error is returned.
+    /// A pane's step that fails ends core's update before the app's, which
+    /// never installs `config`: the panes before the failing one took it,
+    /// the others kept what they had (a palette preview the update ended,
+    /// among them), and the panes left the windows to the app's step. And
+    /// core's light/dark state may have moved already (a light/dark reload
+    /// sets it first), while `app.config` is still in the state it was
+    /// installed in. Then the update ends as a soft reload of the config
+    /// the app keeps, in core's order, past a pane that fails: every pane
+    /// takes `app.config` in its own light/dark state, and the app's step
+    /// installs `app.config` replayed in the app's (its own config files
+    /// as last read, nothing of the failed update), so the panes, the
+    /// theme, Settings and every window, each once, agree on it, the arm
+    /// telling Settings past a window or pane that fails; any open palette
+    /// closes, as in every reload. A pane whose step fails again keeps what
+    /// that step did not reach (its scrollbar refresh, say). Where the arm
+    /// cannot take the config at all (its clone runs out of memory), every
+    /// palette still closes and the theme and every window show `app.config`
+    /// as it is, needing no other clone. The pane's error is returned.
+    /// The system theme message a light/dark reload runs after it
+    /// (`systemColorSetChanged`) finds the theme current and applies no
+    /// window again.
     pub fn updateCoreConfig(self: *App, config: *const configpkg.Config) !void {
+        // Before core reads `config`, which is the app config itself in a
+        // soft reload: the reload starts from the config a preview replaced.
+        self.supersedePaletteThemePreviews();
         const outer = self.app_wide_config_change;
         const outer_applied = self.app_wide_windows_applied;
         self.app_wide_config_change = true;
@@ -6035,27 +7111,79 @@ pub const App = struct {
             self.app_wide_windows_applied = outer_applied;
         }
         self.coreConfigUpdate(config) catch |err| {
-            if (!self.app_wide_windows_applied) {
-                // In the app's light/dark state, as core gives the app its
-                // config, or as it is if that fails, as core goes on then.
-                var shown_ = config.changeConditionalState(self.core_app.config_conditional_state) catch null;
-                defer if (shown_) |*shown| shown.deinit();
-                self.applyWindowsConfig(if (shown_) |*shown| shown else config) catch |window_err| {
-                    log.warn("win32 window config apply after a failed update failed err={}", .{window_err});
-                };
-            }
+            if (!self.app_wide_windows_applied) self.reloadKeptConfig();
             return err;
         };
+    }
+
+    /// The `.app` `config_change` arm's clone of the config fails in a test,
+    /// as it can when memory runs out.
+    pub var test_app_config_clone_fails = false;
+
+    /// `updateCoreConfig`'s end after an update that failed before the app's
+    /// step: core's order with `app.config`, logging a step that fails and
+    /// going on. Still inside the app-wide change, so each pane leaves its
+    /// window to the app's step.
+    fn reloadKeptConfig(self: *App) void {
+        for (self.registry.windows.items) |pane| {
+            self.updatePaneCoreConfig(pane, &self.config) catch |err| {
+                log.warn("win32 pane config restore after a failed update failed err={}", .{err});
+            };
+        }
+        // In the app's light/dark state, as core gives the app its config,
+        // or as it is if that fails, as core goes on then. The arm clones
+        // what it is given before it frees `app.config`.
+        var kept_ = self.config.changeConditionalState(self.core_app.config_conditional_state) catch null;
+        defer if (kept_) |*kept| kept.deinit();
+        _ = self.performAction(.app, .config_change, .{ .config = if (kept_) |*kept| kept else &self.config }) catch |err| {
+            log.warn("win32 app config restore after a failed update failed err={}", .{err});
+        };
+        // The arm ends before its window pass only where it could not take
+        // the config (its clone ran out of memory), and then nothing shows
+        // `app.config`: a palette preview the update ended stays on screen,
+        // with no preview left for its palette to revert. Then every
+        // palette still closes, and the theme and every window show
+        // `app.config` as it is, once (or, while a Settings preview is live,
+        // its previewed theme and opacity: `shownConfig`,
+        // `shownBackgroundOpacity`). None of it needs another config
+        // clone. A palette's mode, catalog and preview are reset without
+        // allocating; what may allocate (its layout and text, a theme
+        // resource rebuild) is best effort and goes on without it (not
+        // every such failure is logged: a configured title font that cannot
+        // be allocated falls back silently). Nothing shows the
+        // whole of it working with memory exhausted (the only allocation its
+        // test fails is the arm's clone). The panes' restore above goes
+        // through core, in each pane's light/dark state; this shows
+        // `app.config` in the light/dark state it was installed in, which a
+        // light/dark reload may already have moved past.
+        if (!self.app_wide_windows_applied) {
+            for (self.registry.hosts.items) |host| {
+                if (host.overlay_mode == .command_palette) host.hideOverlay();
+            }
+            self.reconfigureTheme(.caller_applies);
+            self.applyWindowsConfig(&self.config) catch |err| {
+                log.warn("win32 window config apply after a failed update failed err={}", .{err});
+            };
+        }
+    }
+
+    /// A reload replaces the app config: a palette's live theme preview
+    /// ends without being reverted on screen
+    /// (`Host.supersedePaletteThemePreview`), and the palette closes in the
+    /// `.app` `config_change` arm.
+    fn supersedePaletteThemePreviews(self: *App) void {
+        for (self.registry.hosts.items) |host| host.supersedePaletteThemePreview();
     }
 
     /// `updateCoreConfig` without its window pass after a failure.
     fn coreConfigUpdate(self: *App, config: *const configpkg.Config) !void {
         if (builtin.is_test and self.test_surface_init_stage != null) {
             // Core's order, for panes with no core: each pane, then the app
-            // (without the app's light/dark state, which core puts the
-            // config in first).
+            // in the app's light/dark state, as core puts it.
             for (self.core_app.surfaces.items) |pane| try self.updatePaneCoreConfig(pane, config);
-            _ = try self.performAction(.app, .config_change, .{ .config = config });
+            var applied_ = config.changeConditionalState(self.core_app.config_conditional_state) catch null;
+            defer if (applied_) |*applied| applied.deinit();
+            _ = try self.performAction(.app, .config_change, .{ .config = if (applied_) |*applied| applied else config });
             return;
         }
         try self.core_app.updateConfig(self, config);
@@ -6078,12 +7206,26 @@ pub const App = struct {
 
     /// Core's config update of `pane` alone (`Surface.updateConfig`), which
     /// ends in its `.surface` `config_change`.
-    pub fn updatePaneCoreConfig(self: *App, pane: *Surface, config: *const configpkg.Config) !void {
+    pub fn updatePaneCoreConfig(self: *App, pane: *Surface, config: *const configpkg.Config) anyerror!void {
         if (builtin.is_test and self.test_surface_init_stage != null) {
-            _ = try self.performAction(.{ .surface = pane.core() }, .config_change, .{ .config = config });
+            // In the pane's light/dark state, as core's `Surface.updateConfig`
+            // puts it; `syncSystemColorScheme` makes that the app's.
+            var applied_ = config.changeConditionalState(self.core_app.config_conditional_state) catch null;
+            defer if (applied_) |*applied| applied.deinit();
+            _ = try self.performAction(.{ .surface = pane.core() }, .config_change, .{ .config = if (applied_) |*applied| applied else config });
             return;
         }
         try pane.core().updateConfig(config);
+    }
+
+    /// Takes the system's own theme inputs as the baseline a system theme
+    /// message compares with (`system_inputs`), and returns whether they
+    /// changed since the last message took them.
+    fn takeSystemInputs(self: *App) bool {
+        const inputs = window_state.SystemInputs.capture();
+        defer self.system_inputs = inputs;
+        const last = self.system_inputs orelse return true;
+        return !std.meta.eql(last, inputs);
     }
 
     pub fn reconfigureSystemTheme(self: *App) void {
@@ -6107,9 +7249,7 @@ pub const App = struct {
         // preview between a system change and its message rebuilds with the
         // change, and the message then finds the snapshot as it left it.
         // Resources a message finds missing are GDI's, not DWM's.
-        const inputs = window_state.SystemInputs.capture();
-        const system_changed = if (self.system_inputs) |last| !std.meta.eql(last, inputs) else true;
-        self.system_inputs = inputs;
+        const system_changed = self.takeSystemInputs();
         if (rebuild) {
             self.reconfigureTheme(if (system_changed) .retry else .refresh);
         } else if (system_changed) {
@@ -6182,8 +7322,9 @@ pub const App = struct {
                 }
                 // High Contrast shows every window opaque, and a window that
                 // had blur-behind asserts it again across the theme change,
-                // after the frame write above, as after every style write
-                // that changes the frame.
+                // after the frame write above, as fullscreen and the
+                // decorations toggle do (not every frame write does: open
+                // item (d) of the OPACITY-640-FOLLOWUPS log entry).
                 switch (opacity) {
                     .retry => window_state.retryBackgroundOpacity(host),
                     .refresh => window_state.refreshBackgroundOpacity(host),
@@ -6293,16 +7434,18 @@ pub const App = struct {
     }
 
     /// Settings previews nothing any more: a save wrote every draft, or the
-    /// window closed. Normally nothing is left to end: a save's reload shows
-    /// no preview (`livePreviews` is empty while a save is in flight) and a
-    /// close rolls its previews back. A save without a reload (safe mode)
+    /// window rolled its previews back (a close, Discard: its `endPreviews`
+    /// hook, `settingsEndPreviewsThunk`, so a theme and an opacity reverted
+    /// together show each window once). A save's reload shows no preview
+    /// (`livePreviews` is empty while a save is in flight), so normally a
+    /// save leaves nothing to end; a save without a reload (safe mode)
     /// leaves the overlay, and the transaction ends its previews at a save
     /// without a rollback effect, so the windows go to the saved config here.
     pub fn endSettingsPreview(self: *App) void {
         var previous = self.settings_preview orelse return;
         self.settings_preview = null;
         defer previous.deinit();
-        var changed = std.EnumSet(win32_settings.PreviewEffect).initEmpty();
+        var changed = std.EnumSet(win32_settings.PreviewEffect).empty;
         for (std.enums.values(win32_settings.SettingField)) |field| {
             const effect = win32_settings.previewEffect(field);
             if (effect == .none) continue;
@@ -6314,7 +7457,7 @@ pub const App = struct {
         // every window, so the theme does not show the previewed opacity
         // first.
         comptime {
-            if (@intFromEnum(win32_settings.PreviewEffect.theme) > @intFromEnum(win32_settings.PreviewEffect.opacity)) {
+            if (@backingInt(win32_settings.PreviewEffect.theme) > @backingInt(win32_settings.PreviewEffect.opacity)) {
                 @compileError("endSettingsPreview ends the theme before the opacity: PreviewEffect must declare .theme before .opacity");
             }
         }
@@ -6385,8 +7528,8 @@ pub const App = struct {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
         core_app.alloc = failing.allocator();
         defer core_app.alloc = std.testing.allocator;
-        app.launcher_quick_slot_keys[0] = try std.testing.allocator.dupeZ(u8, "pwsh");
-        app.launcher_quick_slot_keys[1] = try std.testing.allocator.dupeZ(u8, "cmd");
+        app.launcher_quick_slot_keys[0] = try std.testing.allocator.dupeSentinel(u8, "pwsh", 0);
+        app.launcher_quick_slot_keys[1] = try std.testing.allocator.dupeSentinel(u8, "cmd", 0);
         defer for (app.launcher_quick_slot_keys) |value| {
             if (value) |key| std.testing.allocator.free(key);
         };
@@ -6455,7 +7598,7 @@ pub const App = struct {
     pub fn auditShellNativeMapping(self: *App, context: []const u8) void {
         if (!self.shell_runtime_initialized) return;
         self.validateShellNativeMapping() catch |err| {
-            if (comptime builtin.mode == .Debug) {
+            if (comptime builtin.mode == .debug) {
                 log.err("shell/native invariant failed context={s} err={}", .{ context, err });
                 return;
             }
@@ -6568,7 +7711,9 @@ pub const App = struct {
         var window_x: i32 = if (start.plan.position) |at| at.x else c.CW_USEDEFAULT;
         var window_y: i32 = if (start.plan.position) |at| at.y else c.CW_USEDEFAULT;
         const ex_style: u32 = acrylic: {
-            if (builtin.is_test or self.os_build < c.OS_BUILD_WIN11_22H2 or
+            // The probe loads System32 OpenGL. Never mix it with the startup-selected Mesa provider.
+            if (builtin.is_test or self.safe_mode or wgl.usingMesa() or win32.openGLUnavailable() or
+                self.os_build < c.OS_BUILD_WIN11_22H2 or
                 config.renderer != .opengl or !config.@"background-blur".win32BlurRequested()) break :acrylic 0;
             const acrylic_native = @import("../win32_acrylic.zig");
             var probe_x = window_x;
@@ -6607,6 +7752,14 @@ pub const App = struct {
             host,
         ) orelse return lastError();
         host.hwnd = hwnd;
+        // An elevated copy runs above Explorer's integrity level, and UIPI
+        // drops the message from Explorer unless the window lets it in;
+        // without it such a window would never count its button as made.
+        if (self.taskbar_button_created_msg != 0 and
+            sys.ChangeWindowMessageFilterEx(hwnd, self.taskbar_button_created_msg, c.MSGFLT_ALLOW, null) == 0)
+        {
+            log.warn("ChangeWindowMessageFilterEx failed kind=TaskbarButtonCreated err={d}", .{sys.GetLastError()});
+        }
         setWindowIcon(hwnd, self.hinstance);
         applyDwmThemeWithBuild(hwnd, &self.resolved_theme, self.shownConfig(), self.os_build);
         host.current_dpi = sys.GetDpiForWindow(hwnd);
@@ -6983,6 +8136,10 @@ pub const App = struct {
     /// leaves the ID retained by its window, which releases it when it
     /// closes. Nothing else names the ID by then.
     pub fn releaseRetainedShellPane(self: *App, pane_id: win32_shell.model.PaneId) void {
+        // Released already, with the window that kept it: a tab move took
+        // the window's last tab and the model removed the window with its
+        // retained panes before the history clear got here.
+        if (!self.shell_runtime.state.pane_ids.isCurrent(pane_id)) return;
         var prepared = self.shell_runtime.prepare(.{ .discard_detached_pane = pane_id }) catch |err| {
             log.warn("split redo disposal kept shell pane={d}:{d} err={}", .{ pane_id.index, pane_id.generation, err });
             return;
@@ -7026,21 +8183,160 @@ pub const App = struct {
         }
     }
 
-    pub fn syncTaskbarProgressForHost(self: *App, host_id: u32) void {
-        const taskbar = if (self.taskbar_progress) |*value| value else return;
-        const host = self.registry.findHostById(host_id) orelse return;
-        const hwnd = host.hwnd orelse return;
-        const report = if (self.registry.activeSurfaceForHost(host_id)) |surface|
-            surface.effectiveTaskbarProgress()
-        else
-            null;
-        const state_name = if (report) |value| @tagName(value.state) else "remove";
-        std.log.debug("taskbar progress sync host_id={d} state={s}", .{ host_id, state_name });
-        taskbar.apply(hwnd, report) catch |err| {
-            std.log.warn("taskbar progress sync failed host_id={d} err={}; disabling native taskbar progress", .{ host_id, err });
-            taskbar.deinit();
-            self.taskbar_progress = null;
+    fn initTaskbarProgress(self: *App) bool {
+        const replacement = win32_taskbar_progress.TaskbarProgress.init() catch |err| {
+            log.warn("taskbar progress init failed err={}", .{err});
+            return false;
         };
+        // A failed reconnect need not take a still-usable interface away
+        // from the other windows. Release only after obtaining its successor.
+        self.releaseTaskbarProgress();
+        self.taskbar_progress = replacement;
+        return true;
+    }
+
+    fn releaseTaskbarProgress(self: *App) void {
+        if (self.taskbar_progress) |*taskbar| taskbar.deinit();
+        self.taskbar_progress = null;
+    }
+
+    /// Check at both the notification and the point of use. TaskbarCreated
+    /// comes too late to cover the gap without Explorer, can race a button's
+    /// message and can also be broadcast for a DPI change.
+    fn refreshTaskbarShell(self: *App) bool {
+        const shell = win32_taskbar_progress.Shell.current();
+        if (!std.meta.eql(shell, self.taskbar_shell)) {
+            for (self.registry.hosts.items) |host| host.taskbarButtonLost();
+            if (self.taskbar_shell != null) self.releaseTaskbarProgress();
+            self.taskbar_shell = shell;
+        }
+        return shell != null;
+    }
+
+    pub fn taskbarButtonReady(self: *App, host: *Host) void {
+        if (self.taskbar_button_created_msg == 0 or !self.refreshTaskbarShell()) return;
+        host.taskbar_button_ready = true;
+
+        // Consume all outstanding requests in one attempt. A failed
+        // replacement leaves peers on their existing interface and timers.
+        var reconnect = self.taskbar_progress == null;
+        for (self.registry.hosts.items) |other| {
+            if (other.taskbar_reconnect) reconnect = true;
+            other.taskbar_reconnect = false;
+        }
+        if (reconnect and self.initTaskbarProgress()) {
+            self.replayTaskbarButtons(host);
+            return;
+        }
+        self.syncTaskbarButton(host, .{ .created = true, .reconnecting = reconnect });
+    }
+
+    /// Apply every ready window's report to a new interface. A failure
+    /// stays with its window (`reconnecting`), so one bad replay cannot
+    /// replace the interface again under its peers.
+    fn replayTaskbarButtons(self: *App, announcing: ?*Host) void {
+        // Walk by id, looking each window up in the live registry. `apply`
+        // can wait on Explorer, and a message sent to this thread meanwhile
+        // can close a window and free its host (`App.removeHost`), which
+        // also reorders the list: neither a captured slice nor an index
+        // survives that.
+        const announcing_id: ?u32 = if (announcing) |value| value.id else null;
+        var after: ?u32 = null;
+        while (self.registry.nextHostAfter(after)) |ready| {
+            after = ready.id;
+            if (ready.taskbar_button_ready) self.syncTaskbarButton(ready, .{
+                .created = announcing_id != null and ready.id == announcing_id.?,
+                .reconnecting = true,
+            });
+        }
+    }
+
+    pub fn syncTaskbarProgressForHost(self: *App, host_id: u32) void {
+        const host = self.registry.findHostById(host_id) orelse return;
+        self.syncTaskbarButton(host, .{});
+    }
+
+    fn syncTaskbarButton(self: *App, host: *Host, options: struct {
+        created: bool = false,
+        reconnecting: bool = false,
+    }) void {
+        // A window that is not shown has no taskbar button (a torn-off tab's
+        // window before its first show, a window `toggle_visibility` or a
+        // dismissed quick terminal hid). Nothing is worked out or
+        // recorded, so the sync that follows the show sees the difference:
+        // `activateSurface`, `Host.showAfterToggle`, the quick terminal's
+        // reopen. A minimized window counts as shown, as its button is the
+        // point; one with no HWND records without any COM call.
+        if (host.hwnd) |hwnd| if (sys.IsWindowVisible(hwnd) == 0) {
+            host.taskbarButtonLost();
+            return;
+        };
+        // What the window's other tabs ask of the button, whichever tab is
+        // in front. Recorded even without a taskbar to tell, so the check
+        // that follows a status change compares with what a sync last saw.
+        const attention = host.taskbarAttention();
+        const report = host.taskbarReportNow();
+        if (!std.meta.eql(report, host.taskbar_report)) host.stopTaskbarRetry();
+        host.taskbar_attention = attention;
+        host.taskbar_report = report;
+        const hwnd = host.hwnd orelse return;
+        // Until Explorer says the button exists, the shell asks for no
+        // `ITaskbarList3` call, and one may be lost. What is recorded above
+        // is applied when that message comes (`Host.taskbarButtonCreated`).
+        if (self.taskbar_button_created_msg == 0 or !host.taskbar_button_ready) return;
+        // An early successful post after re-show must not spend the clear
+        // owed to the real button. Ordinary syncs still skip empty updates.
+        if (report == null and !host.taskbar_button_shows and
+            !(options.created and host.taskbar_replay_clear)) return;
+        if (!self.refreshTaskbarShell() or !host.taskbar_button_ready) return;
+        // No interface: a shell replacement released it and its successor
+        // failed to start. Start one here, as any sync retries a failed
+        // apply, and on failure arm this host's bounded retry rather than
+        // wait for another button message, which may never come while
+        // every window stays open. A reconnecting sync has just tried, so
+        // it only arms the retry.
+        if (self.taskbar_progress == null) {
+            if (options.reconnecting or !self.initTaskbarProgress()) {
+                host.scheduleTaskbarRetry(false);
+                return;
+            }
+            // Every ready window needs the new interface, as after an
+            // announcement's reconnect: a peer whose report has not
+            // changed is not synced again, and its retries may be spent.
+            self.replayTaskbarButtons(null);
+            return;
+        }
+        const taskbar = &self.taskbar_progress.?;
+        const state_name = if (report) |value| @tagName(value.state) else "remove";
+        std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host.id, state_name, @tagName(attention) });
+        const host_id = host.id;
+        const applied = taskbar.apply(hwnd, report);
+        // `apply` can wait on Explorer, and a message sent to this thread
+        // meanwhile can close this window and free its host
+        // (`App.removeHost`). Find it again before recording the result.
+        const live = self.registry.findHostById(host_id) orelse return;
+        if (applied) {
+            live.taskbar_button_shows = report != null;
+            // A successful post does not settle an owed clear
+            // (`taskbar_replay_clear`): after a re-show it can come from a
+            // stale announcement and miss the replacement button. The clear
+            // stays owed to later announcements, where an extra one is
+            // harmless and a skipped one leaves old progress showing.
+            live.stopTaskbarRetry();
+        } else |err| {
+            // Keep a failed clear pending even when a previous post seemed
+            // to clear the old button. A value failure came after setting a
+            // visible state, so record the result of apply's rollback.
+            live.taskbar_button_shows = switch (err) {
+                error.SetProgressStateFailed => live.taskbar_button_shows or report == null,
+                error.SetProgressValueFailed => false,
+                error.ResetProgressStateFailed => true,
+            };
+            // A failed replay belongs to this host. It cannot request a
+            // second replacement of the interface we just tried to renew.
+            live.scheduleTaskbarRetry(!options.reconnecting);
+            log.warn("taskbar progress sync failed err={}", .{err});
+        }
     }
 
     /// A toast click with nothing to present (`initial-window = false`, or
@@ -7052,7 +8348,7 @@ pub const App = struct {
         // Before the startup windows exist the first of them takes it, and a
         // terminal handoff server's windows come only from handoffs.
         if (!self.startup_windows_opened or self.embedding_mode) return;
-        if (self.core_app.mailbox.push(.{ .new_window = .{} }, .instant) == 0)
+        if (self.core_app.mailbox.push(global.io(), .{ .new_window = .{} }, .instant) == 0)
             log.warn("toast activation: could not request a window", .{});
     }
 
@@ -7150,6 +8446,8 @@ pub const App = struct {
         found.host.syncSplitDim();
         self.commitShellSurfaceFocus(surface);
         runUiActionOrLog("input mode focus sync failed", found.host.refreshModeIndicator());
+        // The button follows the window's active pane, which this changed.
+        if (changed) self.syncTaskbarProgressForHost(found.host.id);
         return changed;
     }
 
@@ -7176,8 +8474,11 @@ pub const App = struct {
 
             // Clear stale hover/drag state that may reference the destroyed surface's tab button
             host.setHoveredButton(null);
+            if (host.tab_drag_index != null) self.endTabDragFeedback();
             host.tab_drag_index = null;
             host.tab_drag_active = false;
+            host.tab_drag_target = .stay;
+            host.tab_drag_origin_index = null;
             if (host.tab_drop_target_surface == surface) {
                 host.hideTabDropPreview();
             }
@@ -7291,18 +8592,7 @@ pub const App = struct {
             }
         }
 
-        if (self.registry.windows.items.len == 0 and self.running) {
-            if (self.embedding_mode) {
-                if (self.exitEmbeddingServerIfIdle()) {
-                    self.running = false;
-                    sys.PostQuitMessage(0);
-                } else {
-                    self.startTerminalHandoffIdleTimer();
-                }
-            } else {
-                self.startQuitTimer();
-            }
-        }
+        self.afterLastWindow();
     }
 
     fn gotoWindow(self: *App, target: apprt.Target, direction: apprt.action.GotoWindow) !bool {
@@ -7319,13 +8609,20 @@ pub const App = struct {
             }
         }
 
-        const next_idx = switch (direction) {
-            .next => (current_host_idx + 1) % host_ids.items.len,
-            .previous => (current_host_idx + host_ids.items.len - 1) % host_ids.items.len,
-        };
-        const next_surface = self.registry.activeSurfaceForHost(host_ids.items[next_idx]) orelse return false;
-        self.activateSurface(next_surface);
-        return true;
+        // A window with nothing to show (kept empty for its undo history,
+        // hidden after a tab move) is passed over.
+        const count = host_ids.items.len;
+        var step: usize = 1;
+        while (step < count) : (step += 1) {
+            const next_idx = switch (direction) {
+                .next => (current_host_idx + step) % count,
+                .previous => (current_host_idx + count - step) % count,
+            };
+            const next_surface = self.registry.activeSurfaceForHost(host_ids.items[next_idx]) orelse continue;
+            self.activateSurface(next_surface);
+            return true;
+        }
+        return false;
     }
 
     fn gotoSplitFallback(self: *App, target: apprt.Target, to: apprt.action.GotoSplit) !bool {
@@ -7634,6 +8931,971 @@ pub const App = struct {
         return true;
     }
 
+    /// Runs on the window `moveTabToWindow` makes for a torn-off tab, before
+    /// its first show: the shared fixtures give it the stand-in tab strip a
+    /// pane's init gives a new window (`WindowStartTestApp.stage`), since the
+    /// test executable cannot make the layered one.
+    pub var test_tear_off_window_created: ?*const fn (*Host) anyerror!void = null;
+
+    /// Runs while `moveTabToWindow` activates the moved tab in its window,
+    /// with the window holding its size (`Host.hold_initial_size`), for the
+    /// test of what a moved pane's font change does then.
+    pub var test_tab_move_activating: ?*const fn (*Host, *Surface) anyerror!void = null;
+
+    /// Runs before `moveTabToWindow`'s shell steps that can still fail after
+    /// a history clear (`.retry_prepare`) or before it (`.commit`), and
+    /// around the history clear after the commit (`.history`,
+    /// `.after_history`), for the tests that make them fail.
+    pub var test_tab_move_shell_step: ?*const fn (*App, TabMoveShellStep) void = null;
+    pub const TabMoveShellStep = enum { retry_prepare, commit, history, source_history_retired, after_history };
+    /// The posted tab-move wake fails, as with the window's queue full, for
+    /// the test of what wakes the pump then.
+    pub var test_tab_move_wake_post_fails = false;
+    /// The re-wake timer cannot be set either, for the test of a request
+    /// with no way to wake the pump.
+    pub var test_tab_move_wake_timer_fails = false;
+
+    pub const PendingTabMove = struct { host_id: u32, request: Host.TabMoveRequest };
+
+    /// How many moves wait for `host`'s tabs.
+    pub fn pendingTabMoveCount(self: *const App, host: *const Host) usize {
+        var count: usize = 0;
+        for (self.pending_tab_moves.items) |pending| {
+            if (pending.host_id == host.id) count += 1;
+        }
+        return count;
+    }
+
+    /// Where a tab leaving its window goes (`moveTabToWindow`).
+    pub const TabMoveDest = union(enum) {
+        /// A new window: where the tab was dropped, or (null, for
+        /// `move_tab_to_new_window`) a cascade step off the source.
+        new_window: ?window_start.Drop,
+        /// Another window of this process, at `index` in its tab strip.
+        host: struct { host: *Host, index: usize },
+    };
+
+    /// Asks `host` to move its tab `tab_id`, which the outer message pump
+    /// does (`drainPendingTabMoves`): a drag asks from the tab button's own
+    /// handler, whose button the move destroys (and with the window's last
+    /// tab the window), `move_tab_to_new_window` from the terminal's key
+    /// handling, and a nested modal loop (a menu, the system move loop) must
+    /// never run a move under the handler that opened it. Requests queue in
+    /// order, one per tab (a later one for the same tab replaces it), so an
+    /// `all:` binding moves each tab it reaches; the only tab still stays.
+    pub fn requestTabMove(self: *App, host: *Host, tab_id: u32, dest: Host.TabMoveRequest.Dest) bool {
+        const hwnd = host.hwnd orelse return false;
+        const existing: ?*PendingTabMove = for (self.pending_tab_moves.items) |*pending| {
+            if (pending.host_id == host.id and pending.request.tab_id == tab_id) break pending;
+        } else null;
+        // The request this one replaces, put back should it be refused.
+        const replaced: ?PendingTabMove = if (existing) |slot| slot.* else null;
+        const slot = existing orelse self.pending_tab_moves.addOne(self.core_app.alloc) catch {
+            log.warn("tab move declined: out of memory", .{});
+            return false;
+        };
+        slot.* = .{ .host_id = host.id, .request = .{ .tab_id = tab_id, .dest = dest } };
+        // A wake for the pump, which runs the queue before its next wait.
+        const posted = if (builtin.is_test and test_tab_move_wake_post_fails) false else sys.PostMessageW(hwnd, c.WM_WINHOSTTY_TAB_MOVE, 0, 0) != 0;
+        if (!posted) {
+            // A full queue: the re-wake thread timer, whose `WM_TIMER` the
+            // system makes when the queue has nothing else, wakes the pump
+            // instead (CodeRabbit r4512044883).
+            log.warn("tab move wake could not be posted err={}; the re-wake timer wakes the pump", .{std.os.windows.GetLastError()});
+            if (!self.armTabMoveWakeTimer()) {
+                // No way to wake the pump at all: the request is refused, not
+                // left to wait for unrelated input, and the queue is as it was
+                // (CodeRabbit r4516398777). Nothing else was armed for it: a
+                // drag ended before it asked.
+                if (replaced) |previous| slot.* = previous else _ = self.pending_tab_moves.pop();
+                log.warn("tab move refused: no wake and no re-wake timer", .{});
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// A tab move's wake reached a window. Dispatched by the outer pump
+    /// itself, its next turn runs the move. Taken by a nested loop instead (a
+    /// menu, the system move loop, a sent message's loop while the pump waits
+    /// in `GetMessage`), nothing would wake the pump once that loop ends: one
+    /// thread timer, whichever window the wake went to, keeps waking until
+    /// the outer pump retrieves a tick of it (a nested loop's dispatch drops
+    /// a thread timer's message) or the queue is empty.
+    pub fn noteTabMoveWake(self: *App, message: UINT) void {
+        if (self.pending_tab_moves.items.len == 0 or self.outer_dispatch_message == message) {
+            killThreadTimer(&self.tab_move_wake_timer);
+            return;
+        }
+        // A wake taken by a nested loop: should even the timer fail, the move
+        // waits for the pump's next message; nothing else can wake it then.
+        _ = self.armTabMoveWakeTimer();
+    }
+
+    /// The one re-wake thread timer, if it is not running; whether it runs.
+    fn armTabMoveWakeTimer(self: *App) bool {
+        if (self.tab_move_wake_timer != null) return true;
+        const id = if (builtin.is_test and test_tab_move_wake_timer_fails) 0 else sys.SetTimer(null, 0, 50, null);
+        if (id == 0) {
+            log.warn("tab move re-wake timer failed err={}", .{std.os.windows.GetLastError()});
+            return false;
+        }
+        self.tab_move_wake_timer = id;
+        return true;
+    }
+
+    /// The pump's step for the release of a press a tab that left mid-drag
+    /// held: taken wherever it lands, so no terminal in any window gets a
+    /// release it never saw pressed, nor a tab's X a click (CodeRabbit
+    /// r4510086531). The next press forgets it.
+    fn takeHeldRelease(self: *App, msg: *const MSG) bool {
+        switch (msg.message) {
+            c.WM_LBUTTONDOWN, c.WM_NCLBUTTONDOWN => {
+                self.held_release_pending = false;
+                return false;
+            },
+            c.WM_LBUTTONUP, c.WM_NCLBUTTONUP => {
+                if (!self.held_release_pending) return false;
+                self.held_release_pending = false;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// Runs in `releaseTabDragPreview` between the provider's detach and the
+    /// label window's destruction, for the test that watches a fixture's
+    /// teardown do both in that order, before the apartment goes.
+    pub var test_tab_drag_preview_released: ?*const fn (*App) void = null;
+
+    /// The tab drag's label and its UIA provider go, the provider first:
+    /// before the COM apartment does, at the App's end and a fixture's
+    /// (CodeRabbit r4512044918).
+    pub fn releaseTabDragPreview(self: *App) void {
+        win32.detachChromeControlProvider(self, &self.tab_drag_preview_uia_provider);
+        if (builtin.is_test) {
+            if (test_tab_drag_preview_released) |hook| hook(self);
+        }
+        const preview = self.tab_drag_preview_hwnd orelse return;
+        setWindowData(preview, null);
+        if (self.tab_drag_preview_prev_proc) |previous| _ = sys.SetWindowLongPtrW(preview, c.GWLP_WNDPROC, @bitCast(@intFromPtr(previous)));
+        self.tab_drag_preview_prev_proc = null;
+        _ = sys.DestroyWindow(preview);
+        self.tab_drag_preview_hwnd = null;
+    }
+
+    /// The outer pump retrieved a tick of the tab-move re-wake timer: it
+    /// stops, and the pump's next turn runs the moves (`drainPendingTabMoves`).
+    fn takeTabMoveWakeTick(self: *App, msg: *const MSG) bool {
+        if (!threadTimerFired(msg, self.tab_move_wake_timer)) return false;
+        killThreadTimer(&self.tab_move_wake_timer);
+        return true;
+    }
+
+    /// Runs every waiting tab move, from the outer message pump, with no
+    /// window procedure on the stack. A move can free the window it was asked
+    /// of, so the windows are found again for each request.
+    pub fn drainPendingTabMoves(self: *App) void {
+        // Each run takes one request off the queue and adds none, so this ends.
+        while (self.pending_tab_moves.items.len > 0) {
+            const pending = self.pending_tab_moves.orderedRemove(0);
+            // The window may have gone meanwhile (its last pane closed, or an
+            // earlier move emptied it).
+            const host = self.registry.findHostById(pending.host_id) orelse continue;
+            self.runTabMove(host, pending.request);
+        }
+        self.pending_tab_moves.clearAndFree(self.core_app.alloc);
+        // Nothing waits: no timer outlives the queue.
+        killThreadTimer(&self.tab_move_wake_timer);
+    }
+
+    /// One queued move.
+    fn runTabMove(self: *App, host: *Host, request: Host.TabMoveRequest) void {
+        // The tab may have closed meanwhile: nothing to move or to say.
+        const index = host.findTabIndexById(request.tab_id) orelse return;
+        const host_id = host.id;
+        const dest: TabMoveDest = switch (request.dest) {
+            .new_window => |drop| .{ .new_window = drop },
+            .window => |over| .{
+                .host = .{
+                    // The window it was to join is gone.
+                    .host = self.registry.findHostById(over.host_id) orelse {
+                        self.tabMoveDeclined(host_id, request.tab_id);
+                        return;
+                    },
+                    .index = over.index,
+                },
+            },
+        };
+        const moved = self.moveTabToWindow(host, index, dest) catch |err| {
+            log.warn("tab move failed err={}", .{err});
+            self.tabMoveDeclined(host_id, request.tab_id);
+            return;
+        };
+        if (!moved) self.tabMoveDeclined(host_id, request.tab_id);
+    }
+
+    /// An accepted tab move that did not happen: what asked for it (a drop,
+    /// a key binding, the action) returned long ago, so the window it was to
+    /// leave says so while the tab is still in it, as other window actions do
+    /// when they fail (CodeRabbit r4520679604; a declined one too, #703 M2:
+    /// the window it was to join gone, or refusing it at the last moment).
+    /// Every one says so, whatever left the tab alone in its window (another
+    /// queued move, a close): nothing about what asked for it is inferred,
+    /// and an `all:` binding's last tab, which cannot move, says so too
+    /// (#703 round 2, Sol; CodeRabbit r4536317953, r4536737315). A request
+    /// refused up front (a window's only tab) is never accepted and says
+    /// nothing.
+    fn tabMoveDeclined(self: *App, host_id: u32, tab_id: u32) void {
+        const source = self.registry.findHostById(host_id) orelse return;
+        // A window whose `WM_DESTROY` has run has no `hwnd` before it is
+        // removed (`revalidateTabMove`): nowhere to show it.
+        if (source.hwnd == null) return;
+        if (source.findTabIndexById(tab_id) == null) return;
+        source.setBanner(.err, "The tab could not be moved.") catch {};
+    }
+
+    /// Moves the tab at `index` of `source` into `dest` with its whole pane
+    /// tree: its terminals keep their processes, scrollback, titles, split
+    /// ratios and zoom, because the panes keep their windows and only change
+    /// parent (`Host.giveTab`). The window it joins shows it in front with
+    /// focus; the window it left keeps its other tabs and shows the tab
+    /// beside it, or closes when that was its last tab. Undo history goes in
+    /// both windows, as for a reorder (`moveTab`): its entries keep tab
+    /// indices and panes of the window they were made in. Everything that
+    /// can fail runs before anything moves, the shell model's commit last.
+    /// False when there is nothing to do: the quick terminal keeps its tabs,
+    /// a window's only tab is already alone, and only an ordinary window
+    /// with a tab takes one.
+    pub fn moveTabToWindow(self: *App, asked: *Host, index: usize, dest: TabMoveDest) !bool {
+        if (asked.quick_terminal or index >= asked.tabs.items.len) return false;
+        if (!moveTabAllowed(asked, switch (dest) {
+            .new_window => null,
+            .host => |to| to.host,
+        })) return false;
+        // The windows as the move holds them: found again by id, with every
+        // check above applied again and the destination's slot reserved
+        // again, after each step that runs window code (`revalidateTabMove`).
+        var source = asked;
+        const tab_id = source.tabs.items[index].id;
+        const source_id = source.id;
+        var insert: usize = switch (dest) {
+            .new_window => 0,
+            .host => |to| @min(to.index, to.host.tabs.items.len),
+        };
+
+        // A torn-off tab's window, hidden and already where it will show,
+        // and room for the tab: made before any undo history goes, so a
+        // failure here loses none.
+        // The window made for the tab, by id: the history clear's window code
+        // can remove it too (CodeRabbit r4512044895), so every cleanup finds
+        // it again first, an error's included.
+        var created: ?u32 = null;
+        errdefer self.discardCreatedHost(created);
+        var target: *Host = switch (dest) {
+            .new_window => |drop| target: {
+                const made = try self.createHost(default_title, &self.config, .{ .tear_off = .{ .source = source, .drop = drop } });
+                created = made.id;
+                if (builtin.is_test) {
+                    if (test_tear_off_window_created) |hook| try hook(made);
+                }
+                break :target made;
+            },
+            .host => |to| to.host,
+        };
+        // Making the window ran its window procedures, whose code can close
+        // the window the tab is leaving (council round 7, CodeRabbit review
+        // 5823245522): it is found again by id before anything reads it.
+        const target_id = target.id;
+        const to_new_window = dest == .new_window;
+        var at: usize = undefined;
+        {
+            // Not an error, so the errdefer does not run.
+            const now = (try self.revalidateTabMove(source_id, target_id, tab_id, to_new_window)) orelse {
+                self.discardCreatedHost(created);
+                return false;
+            };
+            source = now.source;
+            target = now.target;
+            at = now.at;
+        }
+        // What handing the tab over runs first is window code (the prompts
+        // it puts away, the drag it ends): before the model's commit, and
+        // both windows and the tab found again after it, so the commit is
+        // never followed by window code before the transfer, nor by a
+        // transfer that cannot happen (council round 8 M1).
+        source.prepareGiveTab(tab_id, target_id);
+        {
+            const now = (try self.revalidateTabMove(source_id, target_id, tab_id, to_new_window)) orelse {
+                self.discardCreatedHost(created);
+                return false;
+            };
+            source = now.source;
+            target = now.target;
+            at = now.at;
+        }
+        insert = @min(insert, target.tabs.items.len);
+
+        // The shell model's half. Undo history goes only once the model has
+        // the move: the commit comes first (a stale one is rebuilt by
+        // preparing again, which can run out of memory, with the history
+        // still whole), the history clear after it. One rule for every
+        // failure (TEAROFF-01): the model and the windows always agree, and
+        // no closed tab the model keeps for undo is left without its window.
+        // History that cannot be disposed stays with its window (below); it
+        // is given up only where the model needs it gone first: it refuses
+        // the move while a transfer in that history names the tab
+        // (`InvalidTransfer`), so then the history goes before a second
+        // prepare, which can still fail, and the move fails with it gone.
+        var history_cleared = false;
+        var shell_prepared: ?win32_shell.runtime.Prepared = null;
+        var shell_tab: ?win32_shell.model.TabId = null;
+        if (self.shell_runtime_initialized) {
+            shell_tab = source.tabs.items[at].shell_id orelse return error.ShellStateOutOfSync;
+            shell_prepared = self.shell_runtime.prepare(try moveTabIntent(shell_tab.?, if (to_new_window) null else target, insert)) catch |err| switch (err) {
+                error.InvalidTransfer => null,
+                else => return err,
+            };
+            if (shell_prepared == null) {
+                try self.clearMoveHistory(source_id, switch (dest) {
+                    .new_window => null,
+                    .host => target_id,
+                });
+                history_cleared = true;
+                if (builtin.is_test) {
+                    if (test_tab_move_shell_step) |hook| hook(self, .retry_prepare);
+                }
+                // The clear closed the windows that history kept, whose code
+                // can close a tab or a whole window: both windows and the tab
+                // are found again, and the move asked again of what is there
+                // now (Greptile r4510568134). Gone, it is a move with nothing
+                // to do.
+                const now = (try self.revalidateTabMove(source_id, target_id, tab_id, to_new_window)) orelse {
+                    self.discardCreatedHost(created);
+                    return false;
+                };
+                source = now.source;
+                target = now.target;
+                at = now.at;
+                insert = @min(insert, target.tabs.items.len);
+                shell_tab = source.tabs.items[at].shell_id orelse return error.ShellStateOutOfSync;
+                shell_prepared = try self.shell_runtime.prepare(try moveTabIntent(shell_tab.?, if (to_new_window) null else target, insert));
+            }
+        }
+        defer if (shell_prepared) |*prepared| prepared.deinit();
+
+        if (builtin.is_test) {
+            if (test_tab_move_shell_step) |hook| hook(self, .commit);
+        }
+        // Right before the commit, once more: the transfer after it uses the
+        // reserved slot and the windows as they are now, and must not fail
+        // (council round 9 M1).
+        {
+            const now = (try self.revalidateTabMove(source_id, target_id, tab_id, to_new_window)) orelse {
+                self.discardCreatedHost(created);
+                return false;
+            };
+            source = now.source;
+            target = now.target;
+            at = now.at;
+            insert = @min(insert, target.tabs.items.len);
+        }
+        if (shell_prepared) |*prepared| {
+            // A focus message between the prepare and here makes it stale:
+            // it is prepared again on what is current.
+            try prepared.commitRetryingStale(&self.shell_runtime);
+            if (created) |id| if (self.registry.findHostById(id)) |host| {
+                host.shell_id = self.shell_runtime.state.tabConst(shell_tab.?).?.window;
+            };
+        }
+        source.tabs.items[at].clearRedoHistory();
+        // The tab the destination showed starts a new branch too, as a
+        // reorder's two tabs do: its panes' local redo goes.
+        if (!to_new_window) if (target.activeTab()) |front| front.clearRedoHistory();
+
+        // Nothing fails from here on. The tab moves first, and nothing
+        // between the commit and here runs a window's code: disposing undo
+        // history closes windows, so the moving tab is never in flight then
+        // (CodeRabbit review 5822445361). That window code closing a tab is
+        // a defensive premise: no in-process path does today (UIA
+        // disconnects are deferred, the one WinEvent hook is out of context
+        // and watches cloaking only), but nothing here may rely on that.
+        const new_window = created != null;
+        created = null;
+        // In two steps: in one expression the slice is read before the
+        // transfer grows it.
+        const landed = source.giveTab(at, target, insert);
+        const moved_id = target.tabs.items[landed].id;
+
+        // Undo history goes in both windows, as for a reorder (`moveTab`):
+        // its entries keep tab indices and panes of their window. After the
+        // commit, which is then never stale from it, and after the transfer;
+        // each disposal commits its own release and finds its panes by
+        // identity, never by where the tab is. A disposal that cannot finish
+        // (out of memory in its model discard) leaves its entry, and the
+        // model the closed tab it names: both stay with their window, and
+        // the undo prune disposes them later.
+        if (builtin.is_test) {
+            if (test_tab_move_shell_step) |hook| hook(self, .history);
+        }
+        if (!history_cleared) self.retireMoveHistory(source_id, switch (dest) {
+            .new_window => null,
+            .host => target_id,
+        });
+        if (builtin.is_test) {
+            if (test_tab_move_shell_step) |hook| hook(self, .after_history);
+        }
+        // What that window code closed meanwhile, a tab or a whole window,
+        // closed as any close does, in the model too: both windows and the
+        // moved tab are found again by id.
+        const source_live = self.registry.findHostById(source_id) != null;
+        const target_live = self.registry.findHostById(target_id) != null;
+        const source_emptied = source_live and source.tabs.items.len == 0;
+        const target_emptied = target_live and target.tabs.items.len == 0;
+        if (source_emptied) self.forgetEmptiedShellWindow(source);
+        if (target_emptied) self.forgetEmptiedShellWindow(target);
+        const landed_now: ?usize = if (target_live) target.findTabIndexById(moved_id) else null;
+
+        // Showing the tab puts the target's DPI's font into its panes, and
+        // with `window-width`/`window-height` set the core then asks for its
+        // window's size again (`recomputeInitialSize`): not of this window.
+        // Let go at the end, before an emptied window is settled, which can
+        // free it (Greptile r4510568141).
+        if (target_live) target.hold_initial_size = true;
+        // The panes stay in a live tab throughout; toasts follow them to
+        // their new window.
+        self.notifications.panesChanged();
+        if (shell_prepared) |*prepared| self.applyShellEffects(prepared.effects(), .{ .focus = false });
+
+        if (source_live and !source_emptied) {
+            // The tab beside it comes to the front, without taking the
+            // keyboard from the window the tab went to.
+            window_state.refreshBackgroundOpacity(source);
+            // Window code too (council round 9 L1): found again first.
+            if (self.registry.findHostById(source_id)) |host| {
+                if (host.activeTab()) |front| if (front.focusedSurface()) |pane| self.activateSurfaceNoFocus(pane);
+            }
+            // Activation is window code: found again (council round 8 M1).
+            if (self.registry.findHostById(source_id)) |host| {
+                runUiActionOrLog("tab move source layout failed", host.layout());
+                // Its caption counts its tabs ("[2/2]"), and an activation that
+                // keeps the pane in front skips the chrome sync that says so.
+                runUiActionOrLog("tab move source chrome refresh failed", host.refreshChrome());
+                host.refreshSearchTimerState();
+            }
+        }
+        // The moved tab, shown and focused in its window, unless it closed
+        // while history was disposed.
+        if (landed_now != null) self.showMovedTab(target_id, moved_id, new_window);
+
+        // The end of the move, in one order, with no defer left to touch a
+        // window after one is freed: the size hold goes, then each window
+        // left with no tab settles, after the target took the foreground.
+        // Found again by id: what ran since (activation, the show) is window
+        // code too.
+        if (self.registry.findHostById(target_id)) |host| {
+            host.hold_initial_size = false;
+            if (target_emptied and host.tabs.items.len == 0) self.settleEmptiedHost(host);
+        }
+        if (source_emptied) if (self.registry.findHostById(source_id)) |host| {
+            if (host.tabs.items.len == 0) self.settleEmptiedHost(host);
+        };
+        self.auditShellNativeMapping("tab-move-window");
+        return true;
+    }
+
+    /// `move_tab_to_window` for `tab` into `target` at `insert`, or into a
+    /// new window (null).
+    fn moveTabIntent(tab: win32_shell.model.TabId, target: ?*const Host, insert: usize) !win32_shell.intent.Intent {
+        const window: ?win32_shell.model.WindowId = if (target) |host| host.shell_id orelse return error.ShellStateOutOfSync else null;
+        return .{ .move_tab_to_window = .{ .tab = tab, .window = window, .index = insert } };
+    }
+
+    /// Whether `source` may give a tab to `target`, an existing window, or
+    /// to a new one (null): never from the quick terminal or a window being
+    /// destroyed, a new window only from a window that keeps a tab, and an
+    /// existing one only if it is another ordinary window that has a tab.
+    fn moveTabAllowed(source: *const Host, target: ?*const Host) bool {
+        if (source.quick_terminal or source.hwnd == null) return false;
+        const to = target orelse return source.tabs.items.len >= 2;
+        return to != source and !to.quick_terminal and to.hwnd != null and to.tabs.items.len > 0;
+    }
+
+    const TabMoveCheck = struct { source: *Host, target: *Host, at: usize };
+
+    /// Where a tab move stands after window code ran, which can close or
+    /// change either window (council round 9 M1, L2): both windows and the
+    /// tab found again by id, every check `moveTabAllowed` makes applied
+    /// again (a window whose `WM_DESTROY` has run has no `hwnd` before it
+    /// is removed), and the destination's slot reserved again. Null: the
+    /// move has nothing left to do.
+    fn revalidateTabMove(self: *App, source_id: u32, target_id: u32, tab_id: u32, to_new_window: bool) !?TabMoveCheck {
+        const source = self.registry.findHostById(source_id) orelse return null;
+        const target = self.registry.findHostById(target_id) orelse return null;
+        if (to_new_window) {
+            if (!moveTabAllowed(source, null) or target.hwnd == null) return null;
+        } else if (!moveTabAllowed(source, target)) return null;
+        const at = source.findTabIndexById(tab_id) orelse return null;
+        try target.tabs.ensureUnusedCapacity(self.core_app.alloc, 1);
+        return .{ .source = source, .target = target, .at = at };
+    }
+
+    const MovedTab = struct { host: *Host, at: usize, pane: *Surface };
+
+    /// The moved tab `moved_id` in the window `target_id`, and its focused
+    /// pane, if all three still are.
+    fn findMovedTab(self: *App, target_id: u32, moved_id: u32) ?MovedTab {
+        const host = self.registry.findHostById(target_id) orelse return null;
+        const at = host.findTabIndexById(moved_id) orelse return null;
+        const pane = host.tabs.items[at].focusedSurface() orelse return null;
+        return .{ .host = host, .at = at, .pane = pane };
+    }
+
+    /// The tab a move put in the window `target_id`: shown in front, and in
+    /// a new window, what `Surface.init` does for the window it creates. The
+    /// window, the tab and its pane are found again by id after each step
+    /// that runs window code (the panes shown, the first show, activation),
+    /// since what ran can close any of them (council round 8 M1).
+    fn showMovedTab(self: *App, target_id: u32, moved_id: u32, new_window: bool) void {
+        var found = self.findMovedTab(target_id, moved_id) orelse return;
+        found.host.refreshTabStatus(found.at);
+        // A pane may wait out a search debounce, which the target's timer
+        // now ticks (the 2026-11-07 background-tab debounce entry in
+        // search-scrollbar.md).
+        found.host.refreshSearchTimerState();
+        // A D3D11 pane arriving fades the target whole (OPACITY-640).
+        window_state.refreshBackgroundOpacity(found.host);
+        found = self.findMovedTab(target_id, moved_id) orelse return;
+        if (new_window) {
+            // What `Surface.init` does for the window it creates: the panes
+            // shown, then the first show, then what the window takes after it.
+            found.host.active_tab = found.at;
+            found.host.prepareActiveTabVisibility(found.at);
+            found.host.showTabPanes(&found.host.tabs.items[found.at]);
+            found = self.findMovedTab(target_id, moved_id) orelse return;
+            const presents = window_state.advance(found.host, .before_show) catch |err| presents: {
+                log.warn("torn-off tab window first show failed err={}", .{err});
+                break :presents true;
+            };
+            found = self.findMovedTab(target_id, moved_id) orelse return;
+            if (presents) found.pane.presentWindow();
+            // Presenting focuses the pane: window code (council round 9 L1).
+            found = self.findMovedTab(target_id, moved_id) orelse return;
+            // Its live tab must not sit in a window nobody can reach.
+            if (found.host.hwnd) |hwnd| if (sys.IsWindowVisible(hwnd) == 0) {
+                _ = sys.ShowWindow(hwnd, c.SW_SHOW);
+                found = self.findMovedTab(target_id, moved_id) orelse return;
+                found.pane.presentWindow();
+            };
+            found = self.findMovedTab(target_id, moved_id) orelse return;
+            window_state.advance(found.host, .after_show) catch |err| {
+                log.warn("torn-off tab window start failed err={}", .{err});
+            };
+            found = self.findMovedTab(target_id, moved_id) orelse return;
+            // Hidden until now, the panes took the window's size before its
+            // DPI's font; each takes both again as one resize (the
+            // 2026-10-25 DPI-HIDDEN-TAB-BATCH-01 entry in window-frame.md).
+            found.host.applyDpiChangeToVisibleSurfaces();
+            found = self.findMovedTab(target_id, moved_id) orelse return;
+        }
+        if (builtin.is_test) {
+            if (test_tab_move_activating) |hook| hook(found.host, found.pane) catch |err| log.err("tab move test hook failed err={}", .{err});
+        }
+        self.activateSurface(found.pane);
+        found = self.findMovedTab(target_id, moved_id) orelse return;
+        var it = found.host.tabs.items[found.at].tree.iterator();
+        while (it.next()) |entry| entry.view.requestRepaint() catch |err| {
+            log.warn("moved pane repaint request failed err={}", .{err});
+        };
+    }
+
+    /// A window a tab move left with no tab: the model removed its window
+    /// with its last tab (`move_tab_to_window`), unless closed tabs it keeps
+    /// for undo hold it.
+    fn forgetEmptiedShellWindow(self: *App, host: *Host) void {
+        const id = host.shell_id orelse return;
+        if (!self.shell_runtime_initialized or self.shell_runtime.state.windowConst(id) == null) host.shell_id = null;
+    }
+
+    /// A window a tab move left with no tab goes, as the last pane's
+    /// teardown closes one (`windowDestroyed`), unless undo history it could
+    /// not dispose is left in it: the model then keeps its window for the
+    /// closed tabs that history names, and this side keeps it too, hidden,
+    /// until the undo prune disposes that history and closes it
+    /// (`destroy_after_structural_dispose`), as a window whose last tab
+    /// closed is kept. Nothing the user can reach is left in it, so a
+    /// `toggle_visibility` that hid it while the move waited does not show
+    /// it again either.
+    fn settleEmptiedHost(self: *App, host: *Host) void {
+        if (host.hasStructuralHistory()) {
+            host.destroy_after_structural_dispose = true;
+            host.hidden_by_toggle = false;
+            if (host.hwnd) |hwnd| _ = sys.ShowWindow(hwnd, c.SW_HIDE);
+            self.scheduleUndoPruneTimer();
+            return;
+        }
+        if (host.hwnd) |hwnd| _ = sys.DestroyWindow(hwnd);
+        self.removeHost(host);
+    }
+
+    /// After a tab move's commit: both windows' undo history goes, each
+    /// window's whether or not the other's could. What a disposal cannot
+    /// finish (out of memory in its model discard) stays whole, under a floor
+    /// that keeps it from ever replaying (`Host.history_floor`): its entries
+    /// keep tab indices and panes of the windows as they were before the
+    /// move. An undo or redo that reaches one disposes it instead.
+    ///
+    /// By window id, each window found again before its clear: a disposal
+    /// closes windows, whose code can close the other window (council round
+    /// 7 M1b). And both windows' history is held from replay before either
+    /// clear begins, not only after one fails: code a disposal in one window
+    /// runs could otherwise undo in the other and put a tab back at an index
+    /// from before the move (CodeRabbit review 5823245522). Like the rest of
+    /// that premise, defensive: no in-process path runs such code today.
+    fn retireMoveHistory(self: *App, source_id: u32, target_id: ?u32) void {
+        const floor = self.next_undo_sequence;
+        for ([_]?u32{ source_id, target_id }) |maybe| {
+            const id = maybe orelse continue;
+            const host = self.registry.findHostById(id) orelse continue;
+            host.history_floor = @max(host.history_floor, floor);
+        }
+        if (self.registry.findHostById(source_id)) |host| retireHostHistory(host);
+        if (builtin.is_test) {
+            if (test_tab_move_shell_step) |hook| hook(self, .source_history_retired);
+        }
+        if (target_id) |id| if (self.registry.findHostById(id)) |host| retireHostHistory(host);
+    }
+
+    fn retireHostHistory(host: *Host) void {
+        if (host.tryClearStructuralHistory(.normal)) return;
+        log.warn("tab move left undo history it could not dispose; it will not replay", .{});
+    }
+
+    /// Before the move, for the `InvalidTransfer` retry only: a failure here
+    /// aborts the move, so each window's history is still its own and the
+    /// destination's is left whole, not cleared for a move that does not
+    /// happen. After a commit, `retireMoveHistory` clears both.
+    /// By window id, as `retireMoveHistory`: the source's clear can close
+    /// the destination. A window gone is left to the caller, which finds
+    /// both again.
+    fn clearMoveHistory(self: *App, source_id: u32, target_id: ?u32) !void {
+        if (self.registry.findHostById(source_id)) |host| {
+            if (!host.tryClearStructuralHistory(.normal)) return error.HistoryDisposalDeferred;
+        }
+        if (target_id) |id| if (self.registry.findHostById(id)) |host| {
+            if (!host.tryClearStructuralHistory(.normal)) return error.HistoryDisposalDeferred;
+        };
+    }
+
+    /// The window `moveTabToWindow` made, by id (`created`), if it still is
+    /// one: discarded, as `discardUnusedHost` does.
+    fn discardCreatedHost(self: *App, created: ?u32) void {
+        const id = created orelse return;
+        if (self.registry.findHostById(id)) |host| self.discardUnusedHost(host);
+    }
+
+    /// A window `moveTabToWindow` made and could not use: still hidden,
+    /// without a tab and not in the shell model.
+    fn discardUnusedHost(self: *App, host: *Host) void {
+        host.shell_id = null;
+        if (host.hwnd) |hwnd| {
+            if (sys.DestroyWindow(hwnd) == 0) self.detachShellCompositorWindow(hwnd);
+        }
+        self.removeHost(host);
+    }
+
+    /// Whether a drag's pointer at `screen` lands on top-level window
+    /// `hwnd`: shown and under the point, not minimized, not click-through
+    /// (as the drag's own label is) and not cloaked (on another virtual
+    /// desktop, a suspended app), asked in that order, cheapest first.
+    fn takesDragPointer(hwnd: HWND, screen: POINT) bool {
+        if (sys.IsWindowVisible(hwnd) == 0) return false;
+        var rect: RECT = undefined;
+        if (sys.GetWindowRect(hwnd, &rect) == 0 or !pointInRect(screen, rect)) return false;
+        if (sys.IsIconic(hwnd) != 0) return false;
+        const ex_style: usize = @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWL_EXSTYLE));
+        const click_through: usize = c.WS_EX_LAYERED | c.WS_EX_TRANSPARENT;
+        if (ex_style & click_through == click_through) return false;
+        return !(win32_power.queryCloaked(hwnd) orelse false);
+    }
+
+    /// Another window of this process whose tab strip is under `screen`, and
+    /// where a tab dropped there goes. The topmost window under the point
+    /// decides, `skip` (the window being dragged from) aside: another
+    /// program's window there, another noctty process's included, takes no
+    /// tab (the drop opens a new window instead), and neither does this
+    /// process's quick terminal, a window kept empty for undo or a window
+    /// whose strip is hidden or not under the point.
+    /// `blocker` (the window a tab is dragged in) takes the point when it is
+    /// the topmost there, so a window under it takes no tab, while one over
+    /// it, an always-on-top window or one simply in front, does.
+    pub fn tabStripTargetAt(self: *App, screen: POINT, skip: ?HWND, blocker: ?HWND) ?tab_drag.Over {
+        var next = sys.GetTopWindow(null);
+        var guard: usize = 0;
+        while (next) |hwnd| : (next = sys.GetWindow(hwnd, c.GW_HWNDNEXT)) {
+            guard += 1;
+            if (guard > 4096) return null;
+            if (skip) |skipped| if (hwnd == skipped) continue;
+            if (self.tab_drag_preview_hwnd) |preview| if (hwnd == preview) continue;
+            if (!takesDragPointer(hwnd, screen)) continue;
+            if (blocker) |source| if (hwnd == source) return null;
+            const host = self.registry.findHostByHwnd(hwnd) orelse return null;
+            if (host.quick_terminal or host.tabs.items.len == 0) return null;
+            // A window DWM could not say is on this desktop takes no tab: it
+            // may be on another virtual desktop.
+            if (win32_power.queryCloaked(hwnd) == null) return null;
+            const strip = host.tabStripScreenRect() orelse return null;
+            if (!pointInRect(screen, strip)) return null;
+            return .{ .host_id = host.id, .index = host.tabInsertIndexAtScreenX(screen.x) };
+        }
+        return null;
+    }
+
+    fn pointInRect(point: POINT, rect: RECT) bool {
+        return point.x >= rect.left and point.x < rect.right and point.y >= rect.top and point.y < rect.bottom;
+    }
+
+    /// What a tab drag shows once it left its strip: the label by the
+    /// pointer saying what a drop does, and in the window a drop would join
+    /// the bar where the tab goes.
+    pub fn showTabDragFeedback(self: *App, source: *Host, drag_index: usize, target: tab_drag.Target, screen: POINT) void {
+        for (self.registry.hosts.items) |host| switch (target) {
+            .window => |over| if (over.host_id == host.id) host.showTabInsertMarker(over.index) else host.hideTabInsertMarker(),
+            else => host.hideTabInsertMarker(),
+        };
+        switch (target) {
+            .stay => self.hideTabDragPreview(),
+            .new_window => self.showTabDragPreview(source, drag_index, screen, "New window"),
+            .window => self.showTabDragPreview(source, drag_index, screen, "Move to this window"),
+        }
+    }
+
+    /// What the drag label says a drop does: "New window", "Move to this
+    /// window", or empty while no label shows.
+    pub fn tabDragLabelAction(self: *const App) []const u8 {
+        return self.tab_drag_label_action;
+    }
+
+    pub fn endTabDragFeedback(self: *App) void {
+        for (self.registry.hosts.items) |host| host.hideTabInsertMarker();
+        self.hideTabDragPreview();
+    }
+
+    fn hideTabDragPreview(self: *App) void {
+        // The next label says what a drop does again.
+        self.tab_drag_label_action = "";
+        const preview = self.tab_drag_preview_hwnd orelse return;
+        _ = sys.ShowWindow(preview, c.SW_HIDE);
+    }
+
+    fn tabDragLabelUiaName(ctx: *anyopaque, _: usize, buf: []u8) []const u8 {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        const len = @min(self.tab_drag_label_len, buf.len);
+        @memcpy(buf[0..len], self.tab_drag_label_text[0..len]);
+        return buf[0..len];
+    }
+
+    /// The label answers UIA with its live text element; the rest is the
+    /// STATIC's.
+    fn tabDragLabelProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+        thread_role.assertWindowProc();
+        const data: usize = @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWLP_USERDATA));
+        const app: ?*App = if (data == 0) null else @ptrFromInt(data);
+        if (app) |self| {
+            if (msg == c.WM_GETOBJECT) if (self.tab_drag_preview_uia_provider) |provider| {
+                if (win32_uia.returnChromeControlProvider(hwnd, wParam, lParam, provider)) |lr| return lr;
+            };
+            if (self.tab_drag_preview_prev_proc) |previous| return sys.CallWindowProcW(previous, hwnd, msg, wParam, lParam);
+        }
+        return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    /// The label by the pointer during a tab drag: what a drop does, and
+    /// the tab's title. A click-through, never-activated popup, so it takes
+    /// neither the pointer nor the keyboard (`takesDragPointer`).
+    fn showTabDragPreview(self: *App, source: *Host, drag_index: usize, screen: POINT, action: []const u8) void {
+        if (self.tab_drag_preview_hwnd == null) {
+            const ex_style: u32 = c.WS_EX_LAYERED | c.WS_EX_TRANSPARENT | c.WS_EX_TOOLWINDOW | c.WS_EX_NOACTIVATE | 0x00000008; // WS_EX_TOPMOST
+            self.tab_drag_preview_hwnd = sys.CreateWindowExW(
+                ex_style,
+                child_window.prompt_label_class,
+                std.unicode.utf8ToUtf16LeStringLiteral(""),
+                c.WS_POPUP | c.WS_BORDER | c.SS_CENTER | c.SS_CENTERIMAGE | c.SS_NOPREFIX | c.SS_ENDELLIPSIS,
+                0,
+                0,
+                1,
+                1,
+                null,
+                null,
+                self.hinstance,
+                null,
+            );
+            const preview = self.tab_drag_preview_hwnd orelse return;
+            _ = sys.SetLayeredWindowAttributes(preview, 0, 235, c.LWA_ALPHA);
+            // A UIA element of its own (accessibility.md 2026-04-16: every
+            // new widget gets a provider), live text, so a screen reader
+            // hears what a drop does when that changes.
+            setWindowData(preview, self);
+            const previous = sys.SetWindowLongPtrW(preview, c.GWLP_WNDPROC, @bitCast(@intFromPtr(&tabDragLabelProc)));
+            self.tab_drag_preview_prev_proc = if (previous == 0) null else @ptrFromInt(@as(usize, @bitCast(previous)));
+            if (self.com_initialized) {
+                self.tab_drag_preview_uia_provider = win32_uia.ChromeControlProvider.create(std.heap.page_allocator, preview, .{
+                    .ctx = @ptrCast(self),
+                    .role = .live_text,
+                    .name = &tabDragLabelUiaName,
+                    .use_com_threading = true,
+                }) catch |err| provider: {
+                    log.warn("tab drag label UIA provider unavailable err={}", .{err});
+                    break :provider null;
+                };
+            }
+        }
+        const preview = self.tab_drag_preview_hwnd orelse return;
+        var utf8: [256]u8 = undefined;
+        const title: []const u8 = title: {
+            if (drag_index >= source.tabs.items.len) break :title "";
+            const pane = source.tabs.items[drag_index].focusedSurface() orelse break :title "";
+            break :title pane.effectiveTitle() orelse "";
+        };
+        var cut = @min(title.len, 160);
+        while (cut > 0 and cut < title.len and (title[cut] & 0xC0) == 0x80) cut -= 1;
+        const text = std.fmt.bufPrint(&utf8, "{s}: {s}", .{ action, title[0..cut] }) catch action;
+        var utf16: [258]u16 = undefined;
+        const units = std.unicode.utf8ToUtf16Le(utf16[0 .. utf16.len - 1], text) catch
+            std.unicode.utf8ToUtf16Le(utf16[0 .. utf16.len - 1], action) catch 0;
+        utf16[units] = 0;
+        _ = sys.SetWindowTextW(preview, @ptrCast(&utf16));
+        const kept = @min(text.len, self.tab_drag_label_text.len);
+        @memcpy(self.tab_drag_label_text[0..kept], text[0..kept]);
+        self.tab_drag_label_len = kept;
+        if (source.chrome_font) |font| _ = sys.SendMessageW(preview, c.WM_SETFONT, @intFromPtr(font), 0);
+        _ = sys.SetWindowPos(
+            preview,
+            @ptrFromInt(@as(usize, @bitCast(@as(isize, -1)))), // HWND_TOPMOST
+            screen.x + source.scaled(16),
+            screen.y + source.scaled(20),
+            source.scaled(280),
+            source.scaled(30),
+            c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW,
+        );
+        _ = sys.InvalidateRect(preview, null, 1);
+        // Spoken when what a drop does changes, never per pointer move, and
+        // only once the label is on screen: a reader drops a live region
+        // whose element is offscreen (`IsOffscreen` while it is hidden), and
+        // the first label of a drag is shown here.
+        if (!std.mem.eql(u8, self.tab_drag_label_action, action)) {
+            self.tab_drag_label_action = action;
+            if (self.tab_drag_preview_uia_provider) |provider| {
+                if (builtin.is_test) test_tab_drag_label_shown_when_spoken = sys.IsWindowVisible(preview) != 0;
+                provider.raiseLiveRegionChanged();
+            }
+        }
+    }
+
+    /// Under test: whether the drag label was on screen when it last raised
+    /// its live region.
+    pub var test_tab_drag_label_shown_when_spoken: ?bool = null;
+
+    /// The window move its only tab started ended (`WM_EXITSIZEMOVE`): over
+    /// another window's tab strip, the tab joins it, and this window, now
+    /// empty, closes. A move that ended where it began (Esc, or no move)
+    /// does nothing.
+    pub fn finishOnlyTabWindowMove(self: *App, host: *Host, started: Host.OnlyTabMove) void {
+        const hwnd = host.hwnd orelse return;
+        if (host.tabs.items.len != 1) return;
+        var now: RECT = undefined;
+        if (sys.GetWindowRect(hwnd, &now) == 0) return;
+        var pointer: POINT = undefined;
+        if (sys.GetCursorPos(&pointer) == 0) return;
+        const over = self.tabStripTargetAt(pointer, hwnd, null);
+        const was = started.rect;
+        const start_size: tab_drag.Size = .{ .width = was.right - was.left, .height = was.bottom - was.top };
+        const end_size: tab_drag.Size = .{ .width = now.right - now.left, .height = now.bottom - now.top };
+        const end_dpi = sys.GetDpiForWindow(hwnd);
+        // The size it moved at, on the monitor it started on.
+        const kept = tab_drag.keptSize(started.moving orelse start_size, started.dpi, end_size, end_dpi, Host.scaledBy(12, end_dpi));
+        if (!tab_drag.windowMoveMerges(.{
+            .moved = now.left != was.left or now.top != was.top,
+            .resized = tab_drag.moveResized(start_size, started.moving, end_size),
+            .dpi_changed = end_dpi != started.dpi,
+            .zoomed = sys.IsZoomed(hwnd) != 0,
+            .arranged = tab_drag.snapped(windowArranged(hwnd), windowLooksSnapped(hwnd, now), kept, end_dpi != started.dpi),
+            .over_strip = over != null,
+        })) return;
+        _ = self.requestTabMove(host, host.tabs.items[0].id, .{ .window = over.? });
+    }
+
+    /// `tab_drag.looksSnapped` against the work area of the window's monitor,
+    /// with the frame's invisible border as slack.
+    fn windowLooksSnapped(hwnd: HWND, rect: RECT) bool {
+        const monitor = sys.MonitorFromWindow(hwnd, c.MONITOR_DEFAULTTONEAREST) orelse return false;
+        var info: sys.MONITORINFO = std.mem.zeroes(sys.MONITORINFO);
+        info.cbSize = @sizeOf(sys.MONITORINFO);
+        if (sys.GetMonitorInfoW(monitor, &info) == 0) return false;
+        const slack = Host.scaledBy(12, sys.GetDpiForWindow(hwnd));
+        return tab_drag.looksSnapped(
+            .{ .left = rect.left, .top = rect.top, .right = rect.right, .bottom = rect.bottom },
+            .{ .left = info.rcWork.left, .top = info.rcWork.top, .right = info.rcWork.right, .bottom = info.rcWork.bottom },
+            slack,
+        );
+    }
+
+    /// `IsWindowArranged`: the window is snapped. Windows 10 has it only in
+    /// later builds, and the target floor is older, so it is looked up; a
+    /// build without it says nothing, and a snap still shows as a resize.
+    /// Null where `user32` has no `IsWindowArranged`.
+    fn windowArranged(hwnd: HWND) ?bool {
+        const IsWindowArranged = *const fn (HWND) callconv(.winapi) BOOL;
+        const user32 = sys.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("user32.dll"));
+        const proc = sys.GetProcAddress(@ptrCast(user32), "IsWindowArranged") orelse return null;
+        const arranged: IsWindowArranged = @ptrCast(@alignCast(proc));
+        return arranged(hwnd) != 0;
+    }
+
+    /// Whether a window has a tab drag past its threshold.
+    fn anyTabDragActive(self: *const App) bool {
+        for (self.registry.hosts.items) |host| {
+            if (host.tab_drag_index != null and host.tab_drag_active) return true;
+        }
+        return false;
+    }
+
+    /// Esc during a tab drag ends it where it began (`Host.cancelTabDrag`).
+    /// The keyboard stays with the terminal during the drag, so the key is
+    /// taken here, before it reaches the terminal. With an IME composing,
+    /// Esc comes as VK_PROCESSKEY, its repeats and release too: resolved as
+    /// a split divider drag's keys are (`keyMessageOriginalKey`,
+    /// `isEscapeKey`; Greptile r4528340159).
+    fn cancelTabDragForKey(self: *App, msg: *const MSG) bool {
+        if (msg.message != c.WM_KEYDOWN and msg.message != c.WM_KEYUP) return false;
+        if (msg.wParam != c.VK_ESCAPE and msg.wParam != c.VK_PROCESSKEY) return false;
+        // With no drag and no Esc of one to finish, no key is the drag's:
+        // asked before the IME is, which every key it composes would cost
+        // otherwise (council round 12 L2).
+        if (!self.tab_drag_escape_down and !self.anyTabDragActive()) return false;
+        const vk: u8 = @truncate(msg.wParam);
+        if (!isEscapeKey(vk, keyMessageOriginalKey(msg.hwnd, vk, msg.lParam), msg.lParam)) return false;
+        if (msg.message == c.WM_KEYUP) {
+            if (!self.tab_drag_escape_down) return false;
+            self.tab_drag_escape_down = false;
+            return true;
+        }
+        // Esc held after it ended a drag repeats (lParam bit 30, "was down"):
+        // taken too, up to its key-up. A fresh press clears a key-up flag
+        // that focus loss left (its key-up never came).
+        const repeat = (@as(usize, @bitCast(msg.lParam)) & (1 << 30)) != 0;
+        if (repeat and self.tab_drag_escape_down) return true;
+        self.tab_drag_escape_down = false;
+        for (self.registry.hosts.items) |host| {
+            // A button merely pressed is not a drag yet: Esc is the terminal's.
+            if (host.tab_drag_index == null or !host.tab_drag_active) continue;
+            host.cancelTabDrag();
+            self.tab_drag_escape_down = true;
+            return true;
+        }
+        return false;
+    }
+
     pub const hideQuickTerminalHost = quick_terminal_host.hideQuickTerminalHost;
 
     pub const showQuickTerminalWindow = quick_terminal_host.showQuickTerminalWindow;
@@ -7656,11 +9918,11 @@ pub const App = struct {
     }
 
     /// `quit` and `close_all_windows` run from the message loop, through the
-    /// target's window. Core does not count either as a closing action
-    /// (`closingAction`) and goes on using the terminal whose key binding
-    /// asked for it, so destroying the windows from inside that call freed
-    /// the terminal under its own key handler: an access violation in
-    /// `endKeySequence` in Debug builds.
+    /// target's window. Core does not count either as an action that can
+    /// close its surface (`closesCaller`) and goes on using the terminal
+    /// whose key binding asked for it, so destroying the windows from inside
+    /// that call freed the terminal under its own key handler: an access
+    /// violation in `endKeySequence` in Debug builds.
     fn postQuit(self: *App, target: apprt.Target) void {
         // A quit from a terminal asks on its window. One from the app as a
         // whole (a global key, automation) asks on the focused window, if
@@ -7676,7 +9938,7 @@ pub const App = struct {
         if (post_host) |host| if (host.hwnd) |hwnd| {
             if (sys.PostMessageW(hwnd, c.WM_WINHOSTTY_QUIT, @intFromBool(near != null), 0) == 0) {
                 log.warn("quit declined: could not post it to the message loop err={}", .{
-                    windows.kernel32.GetLastError(),
+                    std.os.windows.GetLastError(),
                 });
             }
             return;
@@ -7698,16 +9960,18 @@ pub const App = struct {
         self.quitConfirmed();
     }
 
-    /// Install and Apply end every session the way a quit does, so they ask
-    /// the same way, in the same place. The answer queues `applyStagedUpdate`.
-    pub fn requestApplyStagedUpdate(self: *App) !void {
+    /// Install ends every session the way a quit does, for an installed or a
+    /// portable copy alike, so it asks the same way, in the same place. The
+    /// answer queues `applyStagedUpdate`.
+    pub fn requestApplyStagedUpdate(self: *App) void {
         // Before the prompt, so nobody is asked to close their sessions for an
         // install that then declines.
         if (self.settingsHoldInstall()) return;
-        if (!self.session_ending) {
-            if (self.askBeforeAppClose(.update, &updateApplyConfirmAccept, self.update_action_host)) return;
-        }
-        try self.queueApplyStagedUpdate();
+        if (self.session_ending) return;
+        // A click aimed at Cancel may still be queued when that button
+        // becomes Install. Only the separate confirmation can queue apply.
+        const near = if (self.update_action_host_id) |id| self.registry.findHostById(id) else null;
+        _ = self.askBeforeAppClose(.update, &updateApplyConfirmAccept, near);
     }
 
     /// Quit asks about unsaved Settings edits and resumes the quit once they
@@ -7725,22 +9989,24 @@ pub const App = struct {
         return true;
     }
 
-    /// `applyStagedUpdate` reaches `ShellExecuteW`, which dispatches window
-    /// messages (see `runDeferredOpens`), and the confirm's answer arrives
-    /// inside the overlay's own handlers, so the apply waits for the loop.
-    /// While one is queued or under way, asking again does nothing.
+    /// For an installer copy `applyStagedUpdate` reaches `ShellExecuteW`,
+    /// which dispatches window messages (see `runDeferredOpens`), and the
+    /// confirm's answer arrives inside the overlay's own handlers, so the
+    /// apply waits for the loop. While one is queued or under way, asking
+    /// again does nothing.
     pub fn queueApplyStagedUpdate(self: *App) !void {
         if (self.update_apply_queued or self.update_apply_in_flight) return;
-        try self.deferShellRequest(.apply_staged_update);
+        try self.deferShellRequest(.{ .apply_staged_update = self.update_notice_revision });
         self.update_apply_queued = true;
     }
 
     /// Where to ask, and about how many terminals, before an app-wide close
     /// that `on_accept` confirms: null when `confirm-close-surface` asks about
-    /// none. The prompt already open comes first, then `near_host`'s window,
-    /// then a shown window with such a terminal.
+    /// none, except that installs always ask. Prefer an existing prompt,
+    /// then the window the user chose, then a shown window.
     pub fn pendingCloseAsk(
         self: *App,
+        scope: CloseScope,
         on_accept: *const fn (userdata: ?*anyopaque) void,
         near_host: ?*Host,
     ) ?struct { count: usize, host: *Host } {
@@ -7754,7 +10020,11 @@ pub const App = struct {
             count += host_count;
             if (busy == null or (!busy.?.isShown() and host.isShown())) busy = host;
         }
-        if (count == 0) return null;
+        if (count == 0) {
+            if (scope != .update) return null;
+            const host = open orelse near_host orelse self.registry.nextHostAfter(null) orelse return null;
+            return .{ .count = 0, .host = host };
+        }
         var prompt_host = open orelse busy.?;
         if (open == null) if (near_host) |host| {
             if (host.tabs.items.len > 0) prompt_host = host;
@@ -7763,14 +10033,14 @@ pub const App = struct {
     }
 
     /// Raise the prompt `pendingCloseAsk` finds for an app-wide close that
-    /// `on_accept` resumes. False when no terminal needs asking about.
+    /// `on_accept` resumes. False when no prompt can be shown or is needed.
     fn askBeforeAppClose(
         self: *App,
         scope: CloseScope,
         on_accept: *const fn (userdata: ?*anyopaque) void,
         near_host: ?*Host,
     ) bool {
-        const ask = self.pendingCloseAsk(on_accept, near_host) orelse return false;
+        const ask = self.pendingCloseAsk(scope, on_accept, near_host) orelse return false;
         ask.host.askBeforeClosing(scope, ask.count, on_accept, self);
         return true;
     }
@@ -7823,7 +10093,7 @@ pub const App = struct {
     pub const rollbackSessionRestoreHost = session_module.rollbackSessionRestoreHost;
 
     fn sanitizeCurrentDirectory(self: *App) !void {
-        const cwd = std.process.getCwdAlloc(self.core_app.alloc) catch null;
+        const cwd = currentDirAlloc(self.core_app.alloc) catch null;
         defer if (cwd) |v| self.core_app.alloc.free(v);
 
         if (cwd) |v| {
@@ -7834,8 +10104,8 @@ pub const App = struct {
         }
 
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const profile = (try internal_os.windows.knownFolderPathUtf8(
-            &internal_os.windows.FOLDERID_Profile,
+        const profile = (try internal_os.windows_ext.knownFolderPathUtf8(
+            &internal_os.windows_ext.FOLDERID_Profile,
             &buf,
         )) orelse return error.NoHomeDir;
         const profile_w = try std.unicode.utf8ToUtf16LeAllocZ(self.core_app.alloc, profile);
@@ -7885,7 +10155,7 @@ pub const App = struct {
         if (self.core_app.first) beginOpenGLStartupDiagnostics();
 
         // GDI can load OPENGL32 by basename during pixel-format selection.
-        // Pin our System32 module first, under the startup dialog suppression.
+        // Pin our selected module first, under the startup dialog suppression.
         {
             var suppression = suppressStartupLoaderErrorDialogs();
             defer suppression.restore();
@@ -7903,25 +10173,25 @@ pub const App = struct {
                         value.len,
                     ) == 1 and value[0] == '1') {
                         // Exercise the real Windows loader's missing-module path.
-                        break :loaded windows.kernel32.LoadLibraryExW(
+                        break :loaded sys.LoadLibraryExW(
                             std.unicode.utf8ToUtf16LeStringLiteral("noctty-opengl32-missing-test.dll"),
                             null,
                             0x00000800, // LOAD_LIBRARY_SEARCH_SYSTEM32
                         ) != null;
                     }
                 }
-                break :loaded @import("wgl.zig").ensureLoaded();
+                break :loaded wgl.ensureLoaded();
             };
             if (!loaded) return windows.unexpectedError(recordOpenGLStartupLastError(.load_opengl32));
         }
 
         const hdc = sys.GetDC(hwnd) orelse {
-            recordOpenGLStartupWin32Failure(.get_dc, windows.kernel32.GetLastError());
+            recordOpenGLStartupWin32Failure(.get_dc, std.os.windows.GetLastError());
             return error.GetDCFailed;
         };
         errdefer _ = sys.ReleaseDC(hwnd, hdc);
 
-        const format_before = sys.GetPixelFormat(hdc);
+        const format_before = wgl.getPixelFormat(hdc);
         const plan = pixel_format.planPixelFormat(
             format_before,
             if (owned_format.*) |owned| owned.index else null,
@@ -7944,12 +10214,12 @@ pub const App = struct {
                     },
                 );
 
-                if (sys.SetPixelFormat(hdc, selection.pixel_format, &selection.descriptor) == 0)
+                if (wgl.setPixelFormat(hdc, selection.pixel_format, &selection.descriptor) == 0)
                     return windows.unexpectedError(recordOpenGLStartupLastError(.set_pixel_format));
                 pixel_format.validatePixelFormatSetTransition(
                     format_before,
                     selection.pixel_format,
-                    sys.GetPixelFormat(hdc),
+                    wgl.getPixelFormat(hdc),
                 ) catch |err| {
                     recordOpenGLStartupError(.set_pixel_format, err);
                     return err;
@@ -7979,7 +10249,7 @@ pub const App = struct {
     /// `error.Unexpected` with `windows.unexpectedError`, so a Debug build's
     /// stack dump still starts at the failing call.
     fn recordOpenGLStartupLastError(step: OpenGLStartupStep) windows.Win32Error {
-        const err = windows.kernel32.GetLastError();
+        const err = std.os.windows.GetLastError();
         recordOpenGLStartupWin32Failure(step, err);
         return err;
     }
@@ -8001,9 +10271,69 @@ pub const App = struct {
 
     /// `openUrl` for a link opened in a terminal, whose text the terminal's
     /// output chose: a scheme past the web and mail ones opens only once the
-    /// user confirms it in `target`'s window.
-    fn openLink(self: *App, target: apprt.Target, url: []const u8) !void {
-        return openWin32Target(self.core_app.alloc, LinkRequest{ .app = self, .target = target }, url, LinkRequest.open);
+    /// user confirms it in `target`'s window. A file the link names with a
+    /// line and column opens in `editor-command`'s editor when that is set
+    /// (`openInEditor`), at once, as any local file opens.
+    fn openLink(self: *App, target: apprt.Target, link: apprt.action.OpenUrl) !void {
+        if (try self.openInEditor(link)) return;
+        return openWin32Target(self.core_app.alloc, LinkRequest{ .app = self, .target = target }, link.url, LinkRequest.open);
+    }
+
+    /// Queues `editor-command`'s editor on the file `link` names, at the line
+    /// and column the link text named after it (`Surface.openLinkText`), for
+    /// the message loop to start (`startEditor`). False, having queued
+    /// nothing, for a link the editor does not take, which then opens as
+    /// before: no `editor-command`, no location, or no regular file the link
+    /// opener's gate passes (a folder, a program or script, a missing file,
+    /// a share).
+    fn openInEditor(self: *App, link: apprt.action.OpenUrl) !bool {
+        const editor = self.config.@"editor-command" orelse return false;
+        if (link.kind != .unknown) return false;
+        const location = link.location orelse return false;
+        const alloc = self.core_app.alloc;
+        const file = try editorFile(alloc, link.url) orelse return false;
+        const launch: editor_launch.Launch = launch: {
+            errdefer alloc.free(file);
+            const argv = try editor.expand(alloc, .{ .path = file, .line = location.line, .col = location.col });
+            break :launch .{ .file = file, .argv = argv };
+        };
+        errdefer launch.deinit(alloc);
+        try self.deferShellRequest(.{ .editor = launch });
+        return true;
+    }
+
+    /// The file `path` names, as the link opener's gate checks it, owned by
+    /// `alloc`, when it is a regular file the gate passes: drive-absolute,
+    /// local, no program or script, and not a folder. Null otherwise.
+    fn editorFile(alloc: Allocator, path: []const u8) !?[]u8 {
+        if (!isSafeLinkText(path) or !windows_shell.isDriveAbsolutePath(path)) return null;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const checked = try checkWin32LocalFile(arena.allocator(), path) orelse return null;
+        if (checked.kind != .file) return null;
+        return try alloc.dupe(u8, checked.path);
+    }
+
+    /// Starts the editor from the message loop, after checking its file
+    /// again, as a queued link is checked again, and its program, as the
+    /// config load checked it (`editor_command.checkProgram`). A failure
+    /// shows the link opener's banner; the log says only its kind.
+    fn startEditor(self: *App, request: *const DeferredOpen) !void {
+        const launch = &request.editor;
+        errdefer _ = self.showHostBanner(.app, .info, open_refused_banner) catch false;
+        const alloc = self.core_app.alloc;
+        const file = try editorFile(alloc, launch.file) orelse return error.OpenUrlRejected;
+        defer alloc.free(file);
+        if (!std.mem.eql(u8, file, launch.file)) return error.OpenUrlRejected;
+        configpkg.editor_command.checkProgram(alloc, launch.argv[0]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.OpenUrlRejected,
+        };
+        if (self.test_shell_request) |hook| return hook(self, request);
+        editor_launch.start(alloc, launch.argv) catch |err| {
+            log.warn("editor start failed err={} argv={f}", .{ err, internal_os.redact.argv(launch.argv) });
+            return err;
+        };
     }
 
     const LinkRequest = struct {
@@ -8026,7 +10356,7 @@ pub const App = struct {
         const alloc = surface.app.core_app.alloc;
         const owned = try alloc.dupe(u8, link);
         errdefer alloc.free(owned);
-        const handler = linkHandlerName(alloc, scheme, internal_os.windows.AssocQueryStringW);
+        const handler = linkHandlerName(alloc, scheme, internal_os.windows_ext.AssocQueryStringW);
         defer if (handler == .app) alloc.free(handler.app);
         var words: confirm_text.Words = .{};
         defer words.deinit(alloc);
@@ -8095,6 +10425,7 @@ pub const App = struct {
         // Checked again just before dispatch, as when URL opens ran in place.
         switch (request.*) {
             .target => |target| return openWin32Target(self.core_app.alloc, self, target, dispatchOpenTarget),
+            .editor => return self.startEditor(request),
             .text_editor => |editor| {
                 openWin32Target(self.core_app.alloc, self, editor.path, dispatchTextEditor) catch |err| {
                     if (editor.from_settings and self.settings_window.hwnd != null) {
@@ -8108,12 +10439,15 @@ pub const App = struct {
             },
             // Off the queue now, so a later answer queues again if this one
             // is held or fails.
-            .apply_staged_update => self.update_apply_queued = false,
+            .apply_staged_update => |revision| {
+                self.update_apply_queued = false;
+                if (revision != self.update_notice_revision) return;
+            },
             else => {},
         }
         if (self.test_shell_request) |hook| return hook(self, request);
         switch (request.*) {
-            .target, .text_editor => unreachable,
+            .target, .text_editor, .editor => unreachable,
             .apply_staged_update => {
                 if (self.settingsHoldInstall()) return;
                 try self.applyStagedUpdate();
@@ -8188,7 +10522,7 @@ pub const App = struct {
 
     fn dispatchOpenTarget(self: *App, target: []const u8) !void {
         if (self.test_open_target) |hook| return hook(self, target);
-        if (builtin.mode == .Debug and
+        if (builtin.mode == .debug and
             try recordOpenUrlForTest(self.core_app.alloc, target)) return;
 
         return shellExecuteOpenTarget(self, target);
@@ -8196,7 +10530,7 @@ pub const App = struct {
 
     fn dispatchTextEditor(self: *App, path: []const u8) !void {
         if (self.test_open_target) |hook| return hook(self, path);
-        if (builtin.mode == .Debug and
+        if (builtin.mode == .debug and
             try recordOpenUrlForTest(self.core_app.alloc, path)) return;
         try @import("../../os/windows_text_editor.zig").open(self.core_app.alloc, path);
     }
@@ -8321,8 +10655,8 @@ pub const App = struct {
         // the name its folder stores.
         var tmp = try internal_os.TempDir.init();
         defer tmp.deinit();
-        try tmp.dir.writeFile(.{ .sub_path = ".cmd", .data = "fixture" });
-        const script = try tmp.dir.realpathAlloc(std.testing.allocator, ".cmd");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".cmd", .data = "fixture" });
+        const script = try tmp.dir.realPathFileAlloc(std.testing.io, ".cmd", std.testing.allocator);
         defer std.testing.allocator.free(script);
         const alias = try test_short_path.of(std.testing.allocator, script);
         defer std.testing.allocator.free(alias);
@@ -8431,7 +10765,7 @@ pub const App = struct {
             try std.testing.expectEqualStrings(link, preview.text);
             // The body is the one for its scheme and what Windows says
             // opens it now: a machine's handler is no fixed answer.
-            const handler = linkHandlerName(alloc, scheme, internal_os.windows.AssocQueryStringW);
+            const handler = linkHandlerName(alloc, scheme, internal_os.windows_ext.AssocQueryStringW);
             defer if (handler == .app) alloc.free(handler.app);
             var words: confirm_text.Words = .{};
             defer words.deinit(alloc);
@@ -8501,6 +10835,183 @@ pub const App = struct {
         try std.testing.expect(try host.restoreClosedTabEntry(&entry.payload.close_tab));
     }
 
+    test "a file link with a line and column opens in editor-command's editor with the exact argv" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var host: Host = undefined;
+        var surface: Surface = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .hosts = &.{.{ .storage = &host, .register = true, .next_tab_id = 2 }},
+            .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+            .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+        });
+        defer session.deinit();
+        defer app.discardDeferredOpens();
+        const alloc = core_app.alloc;
+
+        const Hook = struct {
+            var starts: std.ArrayList([]const []const u8) = .empty;
+            var opens: usize = 0;
+            var fail_start = false;
+
+            fn start(_: *App, request: *const DeferredOpen) anyerror!void {
+                const argv = request.editor.argv;
+                const copy = try std.testing.allocator.alloc([]const u8, argv.len);
+                for (argv, copy) |arg, *out| out.* = try std.testing.allocator.dupe(u8, arg);
+                try starts.append(std.testing.allocator, copy);
+                if (fail_start) return error.TestStartFailed;
+            }
+
+            fn open(_: *App, _: []const u8) anyerror!void {
+                opens += 1;
+            }
+
+            fn reset() void {
+                for (starts.items) |argv| {
+                    for (argv) |arg| std.testing.allocator.free(arg);
+                    std.testing.allocator.free(argv);
+                }
+                starts.clearAndFree(std.testing.allocator);
+                opens = 0;
+                fail_start = false;
+            }
+
+            /// What Surface.openLinkText sends for link text in `pane`.
+            fn click(a: *App, pane: *Surface, kind: apprt.action.OpenUrl.Kind, url: []const u8, location: ?apprt.action.OpenUrl.Location) !bool {
+                return a.performAction(.{ .surface = pane.core() }, .open_url, .{ .kind = kind, .url = url, .location = location });
+            }
+        };
+        Hook.reset();
+        defer Hook.reset();
+        app.test_shell_request = &Hook.start;
+        app.test_open_target = &Hook.open;
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "src dir");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src dir/main 100%.zig", .data = "const x = 1;\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "run.cmd", .data = "@echo off\r\n" });
+        const exe = try configpkg.editor_command.testProgram(alloc, tmp.dir, "editor.exe");
+        defer alloc.free(exe);
+        const file = try tmp.dir.realPathFileAlloc(std.testing.io, "src dir/main 100%.zig", alloc);
+        defer alloc.free(file);
+        const folder = try tmp.dir.realPathFileAlloc(std.testing.io, "src dir", alloc);
+        defer alloc.free(folder);
+        const script = try tmp.dir.realPathFileAlloc(std.testing.io, "run.cmd", alloc);
+        defer alloc.free(script);
+        const missing = try std.fmt.allocPrint(alloc, "{s}.missing", .{file});
+        defer alloc.free(missing);
+        if (!windows_shell.isDriveAbsolutePath(file)) return error.SkipZigTest;
+
+        const template = try std.fmt.allocPrint(alloc, "editor-command = \"{s}\" -g {{path}}:{{line}}:{{col}} -n{{line}} {{path}}\n", .{exe});
+        defer alloc.free(template);
+        var reader: std.Io.Reader = .fixed(template);
+        try app.config.loadReader(alloc, &reader, "C:\\noctty-test\\config.ghostty");
+        try app.config.finalize();
+        try std.testing.expect(app.config.@"editor-command" != null);
+
+        // A theme switch while the editor is away still queues it. Dispatch
+        // must refuse it, without falling back to the system opener.
+        try tmp.dir.rename("editor.exe", tmp.dir, "away.exe", std.testing.io);
+        app.config._conditional_set.insert(.theme);
+        const dark = (try app.config.changeConditionalState(.{ .theme = .dark })) orelse return error.TestExpectedSwitch;
+        app.config.deinit();
+        app.config = dark;
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, file, .{ .line = 142, .col = 9 }));
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(@as(usize, 0), Hook.opens);
+        try std.testing.expectEqual(@as(usize, 0), Hook.starts.items.len);
+        try std.testing.expectEqualStrings(open_refused_banner, host.banner_text orelse return error.TestExpectedBanner);
+        try host.setBanner(.none, null);
+        // The next click can use the editor again without a reload.
+        try tmp.dir.rename("away.exe", tmp.dir, "editor.exe", std.testing.io);
+
+        // The click queues the editor, as it queues any local file, with no
+        // prompt; the message loop starts it once, with the exact argv: the
+        // path with its space and `%` is one argument.
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, file, .{ .line = 142, .col = 9 }));
+        try std.testing.expect(host.overlay_mode == .none);
+        try std.testing.expectEqual(@as(usize, 0), Hook.starts.items.len);
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expect(!app.runDeferredOpens());
+        try std.testing.expectEqual(@as(usize, 1), Hook.starts.items.len);
+        {
+            const located = try std.fmt.allocPrint(alloc, "{s}:142:9", .{file});
+            defer alloc.free(located);
+            const want: []const []const u8 = &.{ exe, "-g", located, "-n142", file };
+            const got = Hook.starts.items[0];
+            try std.testing.expectEqual(want.len, got.len);
+            for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+        }
+
+        // A line alone gives `{col}` 1.
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, file, .{ .line = 7 }));
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(@as(usize, 2), Hook.starts.items.len);
+        {
+            const located = try std.fmt.allocPrint(alloc, "{s}:7:1", .{file});
+            defer alloc.free(located);
+            try std.testing.expectEqualStrings(located, Hook.starts.items[1][2]);
+            try std.testing.expectEqualStrings("-n7", Hook.starts.items[1][3]);
+        }
+        try std.testing.expectEqual(@as(usize, 0), Hook.opens);
+
+        // What the editor does not take opens as before: no location, an
+        // OSC 8 target, a folder.
+        for ([_]struct { apprt.action.OpenUrl.Kind, []const u8, ?apprt.action.OpenUrl.Location }{
+            .{ .unknown, file, null },
+            .{ .osc8, file, .{ .line = 3 } },
+            .{ .unknown, folder, .{ .line = 3 } },
+        }) |case| {
+            const before = Hook.opens;
+            try std.testing.expect(try Hook.click(&app, &surface, case[0], case[1], case[2]));
+            try std.testing.expect(app.runDeferredOpens());
+            try std.testing.expectEqual(before + 1, Hook.opens);
+        }
+        // A script and a missing file are refused as before: the banner, and
+        // nothing queued.
+        for ([_][]const u8{ script, missing }) |target| {
+            try host.setBanner(.none, null);
+            try std.testing.expectError(error.OpenUrlRejected, Hook.click(&app, &surface, .unknown, target, .{ .line = 1 }));
+            try std.testing.expectEqualStrings(open_refused_banner, host.banner_text.?);
+            try std.testing.expectEqual(@as(usize, 0), app.deferred_opens.items.len);
+        }
+        try std.testing.expectEqual(@as(usize, 2), Hook.starts.items.len);
+
+        // The file is checked again before the start: one gone by then
+        // starts nothing, and the banner says so.
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "gone.zig", .data = "" });
+        const gone = try tmp.dir.realPathFileAlloc(std.testing.io, "gone.zig", alloc);
+        defer alloc.free(gone);
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, gone, .{ .line = 1 }));
+        try tmp.dir.deleteFile(std.testing.io, "gone.zig");
+        try host.setBanner(.none, null);
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqualStrings(open_refused_banner, host.banner_text.?);
+        try std.testing.expectEqual(@as(usize, 2), Hook.starts.items.len);
+
+        // A start that fails shows the same banner.
+        Hook.fail_start = true;
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, file, .{ .line = 1 }));
+        try host.setBanner(.none, null);
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(@as(usize, 3), Hook.starts.items.len);
+        try std.testing.expectEqualStrings(open_refused_banner, host.banner_text.?);
+        Hook.fail_start = false;
+
+        // Without editor-command the file opens as before.
+        app.config.@"editor-command" = null;
+        try std.testing.expect(try Hook.click(&app, &surface, .unknown, file, .{ .line = 142, .col = 9 }));
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(@as(usize, 4), Hook.opens);
+        try std.testing.expectEqual(@as(usize, 3), Hook.starts.items.len);
+    }
+
     test "a link asks first by the scheme before its first colon, in any case" {
         inline for (confirmed_link_schemes) |scheme| {
             try std.testing.expectEqualStrings(scheme, confirmedLinkScheme(scheme ++ ":x") orelse return error.TestExpectedScheme);
@@ -8525,9 +11036,9 @@ pub const App = struct {
         const Fake = struct {
             var reply: []const u16 = &.{};
             var reply_len: u32 = 0;
-            var hr: windows.HRESULT = 0;
+            var hr: win32_types.HRESULT = 0;
 
-            fn query(flags: u32, str: u32, assoc: [*:0]const u16, extra: ?[*:0]const u16, out: ?[*]u16, len: *u32) windows.HRESULT {
+            fn query(flags: u32, str: u32, assoc: [*:0]const u16, extra: ?[*:0]const u16, out: ?[*]u16, len: *u32) win32_types.HRESULT {
                 if (flags != (c.ASSOCF_NOTRUNCATE | c.ASSOCF_INIT_IGNOREUNKNOWN) or
                     str != c.ASSOCSTR_FRIENDLYAPPNAME or len.* != link_handler_name_cap or extra == null or
                     !std.mem.eql(u16, std.mem.span(assoc), std.unicode.utf8ToUtf16LeStringLiteral("ssh")) or
@@ -8539,7 +11050,7 @@ pub const App = struct {
         };
         const alloc = std.testing.allocator;
         const W = std.unicode.utf8ToUtf16LeStringLiteral;
-        for ([_]struct { []const u16, u32, windows.HRESULT, confirm_text.LinkHandler }{
+        for ([_]struct { []const u16, u32, win32_types.HRESULT, confirm_text.LinkHandler }{
             .{ W("PuTTY\x00"), 6, 0, .{ .app = "PuTTY" } },
             // No app is set (ERROR_NO_ASSOCIATION); S_FALSE names none.
             .{ W("PuTTY\x00"), 6, c.HRESULT_NO_ASSOCIATION, .none },
@@ -8609,7 +11120,7 @@ pub const App = struct {
         // Teardown owns pending payloads too; the testing allocator checks
         // both the successful dispatch and undispatched cleanup for leaks.
         {
-            const parameters = try std.testing.allocator.dupeZ(u8, "--test-pending");
+            const parameters = try std.testing.allocator.dupeSentinel(u8, "--test-pending", 0);
             errdefer std.testing.allocator.free(parameters);
             const cwd = try std.testing.allocator.dupe(u8, "C:\\pending");
             errdefer std.testing.allocator.free(cwd);
@@ -8657,7 +11168,7 @@ pub const App = struct {
         app.recovery_ready_resolved = true;
 
         // Nothing queued: no tick, so the mailbox message waits.
-        try std.testing.expect(core_app.mailbox.push(.{ .new_window = .{} }, .instant) != 0);
+        try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .new_window = .{} }, .instant) != 0);
         try std.testing.expect(!try app.drainDeferredOpens());
         try std.testing.expectEqual(@as(usize, 0), Hook.new_windows);
 
@@ -8725,9 +11236,13 @@ pub const App = struct {
         if (uri.user != null or uri.password != null or uri.port != null or
             uri.query != null or uri.fragment != null) return null;
 
-        if (uri.host) |_| {
-            var host_buf: [std.Uri.host_name_max]u8 = undefined;
-            const host = uri.getHost(&host_buf) catch return null;
+        if (uri.host) |component| {
+            // 0.15's `Uri.getHost`: the raw host, unvalidated, in its
+            // 255-byte `host_name_max` buffer. Zig 0.17's replacement,
+            // `Io.net.HostName.fromUri`, also refuses an empty host, which
+            // `file:///C:/...` has and this check admits.
+            var host_buf: [255]u8 = undefined;
+            const host = component.toRaw(&host_buf) catch return null;
             if (host.len != 0 and !std.ascii.eqlIgnoreCase(host, "localhost")) return null;
         }
 
@@ -8756,6 +11271,20 @@ pub const App = struct {
     }
 
     fn prepareWin32LocalFile(alloc: Allocator, path: []const u8) !?[]const u8 {
+        const checked = try checkWin32LocalFile(alloc, path) orelse return null;
+        return checked.path;
+    }
+
+    /// A local path `checkWin32LocalFile` passed: the path to dispatch, and
+    /// what its handle says it is.
+    const CheckedLocalFile = struct {
+        path: []const u8,
+        kind: std.Io.File.Kind,
+    };
+
+    /// The checks `prepareWin32LocalFile` makes, which also say whether the
+    /// target is a folder or a file (`editorFile` takes only a file).
+    fn checkWin32LocalFile(alloc: Allocator, path: []const u8) !?CheckedLocalFile {
         if (!isSafeLinkText(path) or
             !windows_shell.isDriveAbsolutePath(path) or
             isWin32UncOrDevicePath(path)) return null;
@@ -8784,8 +11313,8 @@ pub const App = struct {
         const file = found.file;
         // The exact dispatched path had to exist for that open. Query its
         // handle: reopening the path here could follow a swapped junction.
-        const stat = file.stat() catch return null;
-        if (stat.kind == .directory) return normalized;
+        const stat = file.stat(global.io()) catch return null;
+        if (stat.kind == .directory) return .{ .path = normalized, .kind = stat.kind };
         // The open also takes a name's 8.3 alias (`CMD~1` for `.cmd`,
         // `PAYLOA~1.LIB` for `payload.library-ms`), which the shell namespace
         // types by its long name: screen that name too.
@@ -8798,13 +11327,14 @@ pub const App = struct {
             // A file opened without its data (the spelled name has an
             // extension) cannot be read here, and is refused.
             var magic: [2]u8 = undefined;
-            const count = file.readAll(&magic) catch return null;
+            // From offset 0 of the just-opened handle, as 0.15's `readAll`.
+            const count = file.readPositionalAll(global.io(), &magic, 0) catch return null;
             if (count >= 2 and std.mem.eql(u8, &magic, "MZ")) return null;
         }
         for ([_][]const u8{ extension, long_extension }) |screened| {
             if (screened.len != 0 and try isDangerousHandlerExtension(alloc, screened)) return null;
         }
-        return normalized;
+        return .{ .path = normalized, .kind = stat.kind };
     }
 
     /// Windows associates even a leading-dot basename (".cmd"). Zig's
@@ -9083,11 +11613,15 @@ pub const App = struct {
         // would put it in that state again, reading the theme again,
         // unchecked, and a theme that had become unreadable in between would
         // be installed partly read. It updates each terminal and then the
-        // app, so one that fails may have applied part of the reload
-        // (`SavedPartlyApplied`).
+        // app (`SavedPartlyApplied` either way): a terminal's step that
+        // fails leaves the running settings as they were (`updateCoreConfig`
+        // reloads the app config in place), and a failure in the app's step
+        // after the install leaves only the failing window's apply or pane's
+        // scrollbar refresh undone (the step goes on past it and runs its
+        // tail before it returns the failure).
         postWriteStep(.apply);
         self.updateCoreConfig(applied) catch |err| {
-            log.warn("settings save: saved, but applying the reload failed partway; the running settings may be partly updated err={}", .{err});
+            log.warn("settings save: saved, but applying the reload failed; the running settings are the previous ones, or partly updated after a late failure err={}", .{err});
             return error.SavedPartlyApplied;
         };
         // The reload read the file again, so what is wrong in it is news.
@@ -9207,7 +11741,7 @@ pub const App = struct {
         };
         defer disk.deinit();
         detail.clear(alloc);
-        _ = try settingsDiskVerdict(alloc, detail, original, pending, &disk, state, .initEmpty());
+        _ = try settingsDiskVerdict(alloc, detail, original, pending, &disk, state, .empty);
         // Each reading in the app's state first: switching it reads the
         // selected theme again, and that read is what the removal is decided
         // from, so it is the one whose problems count. A reading already in
@@ -9329,7 +11863,7 @@ pub const App = struct {
             defer if (self.before) |path| self.alloc.free(path);
             if (!self.moved) return;
             const cwd = self.before orelse return;
-            std.process.changeCurDir(cwd) catch |err| {
+            std.process.setCurrentPath(global.io(), cwd) catch |err| {
                 std.log.warn("config load: couldn't restore sanitized cwd path={f} err={}", .{ internal_os.redact.bytes(cwd), err });
             };
         }
@@ -9338,11 +11872,11 @@ pub const App = struct {
     fn enterStartupCwd(self: *const App) StartupCwd {
         var scope: StartupCwd = .{
             .alloc = self.core_app.alloc,
-            .before = std.process.getCwdAlloc(self.core_app.alloc) catch null,
+            .before = currentDirAlloc(self.core_app.alloc) catch null,
             .moved = false,
         };
         if (self.startup_cwd) |cwd| {
-            if (std.process.changeCurDir(cwd)) |_| {
+            if (std.process.setCurrentPath(global.io(), cwd)) |_| {
                 scope.moved = true;
             } else |err| {
                 std.log.warn("config load: couldn't restore startup cwd path={f} err={}", .{ internal_os.redact.bytes(cwd), err });
@@ -9363,12 +11897,12 @@ pub const App = struct {
         const alloc = std.testing.allocator;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.makeDir("launch");
-        try tmp.dir.makeDir("sanitized");
-        try tmp.dir.writeFile(.{ .sub_path = "launch/custom.conf", .data = "font-size = 17\n" });
-        const launch = try tmp.dir.realpathAlloc(alloc, "launch");
+        try tmp.dir.createDir(std.testing.io, "launch", .default_dir);
+        try tmp.dir.createDir(std.testing.io, "sanitized", .default_dir);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "launch/custom.conf", .data = "font-size = 17\n" });
+        const launch = try tmp.dir.realPathFileAlloc(std.testing.io, "launch", alloc);
         defer alloc.free(launch);
-        const sanitized = try tmp.dir.realpathAlloc(alloc, "sanitized");
+        const sanitized = try tmp.dir.realPathFileAlloc(std.testing.io, "sanitized", alloc);
         defer alloc.free(sanitized);
         const missing = try std.fs.path.join(alloc, &.{ launch, "deleted" });
         defer alloc.free(missing);
@@ -9376,12 +11910,12 @@ pub const App = struct {
         // The test borrows the process cwd. It goes back before the
         // temporary directory, which Windows cannot delete while it is the
         // cwd, is cleaned up.
-        const original_cwd = try std.process.getCwdAlloc(alloc);
+        const original_cwd = try std.process.currentPathAlloc(std.testing.io, alloc);
         defer alloc.free(original_cwd);
-        defer std.process.changeCurDir(original_cwd) catch |err| {
+        defer std.process.setCurrentPath(std.testing.io, original_cwd) catch |err| {
             std.debug.panic("could not restore the test's cwd err={}", .{err});
         };
-        try std.process.changeCurDir(sanitized);
+        try std.process.setCurrentPath(std.testing.io, sanitized);
         defer app.startup_cwd = null;
 
         const Cases = struct {
@@ -9400,7 +11934,7 @@ pub const App = struct {
                 };
                 try config.loadIter(load_alloc, &args);
                 var base_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const base = try std.fs.cwd().realpath(".", &base_buf);
+                const base = base_buf[0..try std.Io.Dir.cwd().realPathFile(std.testing.io, ".", &base_buf)];
                 try std.testing.expectEqualStrings(expected_cwd, base);
                 try config.@"config-file".expand(config._arena.?.allocator(), base, &config._diagnostics);
                 try config.loadRecursiveFiles(load_alloc);
@@ -9424,7 +11958,7 @@ pub const App = struct {
             defer config.deinit();
             try std.testing.expectEqual(@as(f32, 17), config.@"font-size");
         }
-        const after = try std.process.getCwdAlloc(alloc);
+        const after = try std.process.currentPathAlloc(std.testing.io, alloc);
         defer alloc.free(after);
         try std.testing.expectEqualStrings(sanitized, after);
 
@@ -9437,15 +11971,15 @@ pub const App = struct {
             defer config.deinit();
             try std.testing.expectEqual(@as(f32, 12), config.@"font-size");
         }
-        try std.testing.expectError(error.FileNotFound, std.fs.accessAbsolute(missing, .{}));
-        const after_missing = try std.process.getCwdAlloc(alloc);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, missing, .{}));
+        const after_missing = try std.process.currentPathAlloc(std.testing.io, alloc);
         defer alloc.free(after_missing);
         try std.testing.expectEqualStrings(sanitized, after_missing);
 
         // A failure inside the scope still puts the sanitized cwd back.
         app.startup_cwd = launch;
         try std.testing.expectError(error.TestInjectedLoadFailure, Cases.failInside(&app));
-        const after_failure = try std.process.getCwdAlloc(alloc);
+        const after_failure = try std.process.currentPathAlloc(std.testing.io, alloc);
         defer alloc.free(after_failure);
         try std.testing.expectEqualStrings(sanitized, after_failure);
     }
@@ -9560,8 +12094,8 @@ pub const App = struct {
         const alloc = std.testing.allocator;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = "profile-command = py: python.exe\n" });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "profile-command = py: python.exe\n" });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         var held = try configpkg.Config.default(alloc);
         defer held.deinit();
@@ -9603,16 +12137,16 @@ pub const App = struct {
         const alloc = std.testing.allocator;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "\n" });
-        const light = try tmp.dir.realpathAlloc(alloc, "light");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "\n" });
+        const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
         defer alloc.free(light);
-        const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+        const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
         defer alloc.free(dark);
         const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nprofile-command = py: python.exe\n", .{ light, dark });
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         const load = struct {
             fn config(a: Allocator, file: []const u8) !configpkg.Config {
@@ -9634,8 +12168,8 @@ pub const App = struct {
         defer pending.deinit();
         try pending.@"profile-command".parseCLI(pending._arena.?.allocator(), "py:");
         // The dark theme defines `py` now.
-        try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "profile-command = py: python.exe -X dark\n" });
-        const before = try tmp.dir.readFileAlloc(alloc, "config", 1 << 16);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "profile-command = py: python.exe -X dark\n" });
+        const before = try tmp.dir.readFileAlloc(std.testing.io, "config", alloc, .limited(1 << 16));
         defer alloc.free(before);
         var detail: win32_settings.FailureDetail = .{};
         defer detail.clear(alloc);
@@ -9649,8 +12183,8 @@ pub const App = struct {
         // cannot be put in its place; std's `.lock` is the byte-range lock
         // that does this.
         {
-            var lock = try tmp.dir.openFile("dark", .{ .mode = .read_write, .lock = .exclusive });
-            defer lock.close();
+            var lock = try tmp.dir.openFile(std.testing.io, "dark", .{ .mode = .read_write, .lock = .exclusive });
+            defer lock.close(std.testing.io);
             const fresh = try load(alloc, path);
             try std.testing.expectError(error.FileUnopenable, App.settingsProfileEditsFromDisk(arena.allocator(), alloc, &detail, fresh, &held, dark_state, &held, &pending, path, null));
             const expected = try std.fmt.allocPrint(alloc, "the theme file {s}", .{dark});
@@ -9658,7 +12192,7 @@ pub const App = struct {
             try std.testing.expect(std.mem.eql(u8, expected, detail.text.?));
         }
         // Nothing was written.
-        const after = try tmp.dir.readFileAlloc(alloc, "config", 1 << 16);
+        const after = try tmp.dir.readFileAlloc(std.testing.io, "config", alloc, .limited(1 << 16));
         defer alloc.free(after);
         try std.testing.expect(std.mem.eql(u8, before, after));
         // Read whole: the dark theme's `py` keeps the tombstone.
@@ -9680,10 +12214,10 @@ pub const App = struct {
         threadlocal var hook_append: bool = false;
         /// A file the other program holds locked from then on.
         threadlocal var lock_path: []const u8 = "";
-        threadlocal var lock: ?std.fs.File = null;
+        threadlocal var lock: ?std.Io.File = null;
         /// A lock taken while a read is under way (`lockDuringRead`), let go
         /// before the next load.
-        threadlocal var brief_lock: ?std.fs.File = null;
+        threadlocal var brief_lock: ?std.Io.File = null;
         /// What happens to the load after the write (`starveNext` or
         /// `failNext`, set as `hook` is; `starvedLoad`): it is read whole and
         /// from then on its allocator has no memory, so a light/dark switch
@@ -9739,7 +12273,7 @@ pub const App = struct {
         };
 
         fn load(alloc: Allocator) anyerror!configpkg.Config {
-            if (brief_lock) |file| file.close();
+            if (brief_lock) |file| file.close(std.testing.io);
             brief_lock = null;
             var cfg = try configpkg.Config.default(alloc);
             errdefer cfg.deinit();
@@ -9752,12 +12286,16 @@ pub const App = struct {
         fn hook() void {
             save_target.test_before_compare = null;
             if (hook_path.len != 0) {
-                const file = (if (hook_append) std.fs.openFileAbsolute(hook_path, .{ .mode = .read_write }) else std.fs.createFileAbsolute(hook_path, .{})) catch return;
-                defer file.close();
-                if (hook_append) file.seekFromEnd(0) catch return;
-                file.writeAll(hook_text) catch return;
+                const io = std.testing.io;
+                const file = (if (hook_append) std.Io.Dir.openFileAbsolute(io, hook_path, .{ .mode = .read_write }) else std.Io.Dir.createFileAbsolute(io, hook_path, .{})) catch return;
+                defer file.close(io);
+                // 0.15's seekFromEnd(0) and writeAll: a streaming writer
+                // seeked to the end (0.17's File has no seek of its own).
+                var writer = file.writerStreaming(io, &.{});
+                if (hook_append) writer.seekTo(file.length(io) catch return) catch return;
+                writer.interface.writeAll(hook_text) catch return;
             }
-            if (lock_path.len != 0) lock = std.fs.openFileAbsolute(lock_path, .{ .mode = .read_write, .lock = .exclusive }) catch null;
+            if (lock_path.len != 0) lock = std.Io.Dir.openFileAbsolute(std.testing.io, lock_path, .{ .mode = .read_write, .lock = .exclusive }) catch null;
         }
 
         fn starveNext() void {
@@ -9797,7 +12335,7 @@ pub const App = struct {
 
         fn lockDuringRead() void {
             save_target.test_during_read = null;
-            brief_lock = std.fs.openFileAbsolute(lock_path, .{ .mode = .read_write, .lock = .exclusive }) catch null;
+            brief_lock = std.Io.Dir.openFileAbsolute(std.testing.io, lock_path, .{ .mode = .read_write, .lock = .exclusive }) catch null;
         }
 
         fn begin(app: *App, target: []const u8) !void {
@@ -9816,7 +12354,7 @@ pub const App = struct {
             save_target.test_before_compare = null;
             save_target.test_during_read = null;
             settings_patch.test_config_load = null;
-            if (brief_lock) |file| file.close();
+            if (brief_lock) |file| file.close(std.testing.io);
             brief_lock = null;
             starve = .none;
             fail_next = null;
@@ -9827,14 +12365,15 @@ pub const App = struct {
             hook_text = "";
             hook_append = false;
             lock_path = "";
-            if (lock) |file| file.close();
+            if (lock) |file| file.close(std.testing.io);
             lock = null;
         }
 
         fn read(path: []const u8) ![]u8 {
-            const file = try std.fs.openFileAbsolute(path, .{});
-            defer file.close();
-            return file.readToEndAlloc(std.testing.allocator, 1 << 20);
+            const file = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{});
+            defer file.close(std.testing.io);
+            var reader = file.readerStreaming(std.testing.io, &.{});
+            return reader.interface.allocRemaining(std.testing.allocator, .limited(1 << 20));
         }
     };
 
@@ -9850,8 +12389,8 @@ pub const App = struct {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const path = blk: {
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 12\n" });
-            break :blk try tmp.dir.realpathAlloc(alloc, "config");
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 12\n" });
+            break :blk try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         };
         defer alloc.free(path);
         SaveTest.files = &.{path};
@@ -9860,7 +12399,7 @@ pub const App = struct {
 
         const Case = enum { between, before_write };
         for ([_]Case{ .between, .before_write }) |case| {
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 12\n" });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 12\n" });
             {
                 var loaded = try SaveTest.load(alloc);
                 defer loaded.deinit();
@@ -9876,7 +12415,7 @@ pub const App = struct {
             // Another program sets the same setting: between the check and
             // the save, or as the save is about to put its bytes in place.
             switch (case) {
-                .between => try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 20\n" }),
+                .between => try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 20\n" }),
                 .before_write => {
                     SaveTest.hook_path = path;
                     SaveTest.hook_text = "font-size = 20\n";
@@ -9894,7 +12433,7 @@ pub const App = struct {
 
         // An edit to another setting is kept: the file is checked again, and
         // the save goes on top of it.
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 12\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 12\n" });
         {
             var loaded = try SaveTest.load(alloc);
             defer loaded.deinit();
@@ -9915,7 +12454,7 @@ pub const App = struct {
         defer alloc.free(after);
         try std.testing.expectEqualStrings("font-size = 15\ncopy-on-select = true\n", after);
         try std.testing.expectEqual(@as(f32, 15), app.config.@"font-size");
-        try std.testing.expect(app.config.@"copy-on-select" == .true);
+        try std.testing.expect(app.config.@"copy-on-select" == .clipboard);
     }
 
     test "win32 settings save checking the file again stops on a profile field another program changed, and saves over one it did not" {
@@ -9930,8 +12469,8 @@ pub const App = struct {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const raw = "font-size = 12\nprofile-command = py: python.exe\nprofile-command = node: node.exe\n";
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = raw });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = raw });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -9943,7 +12482,7 @@ pub const App = struct {
             // Another profile's: saved over, the other edit kept.
             .{ .other = "font-size = 12\nprofile-command = py: python.exe\nprofile-command = node: node.exe --inspect\n", .refused = false },
         }) |case| {
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = raw });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = raw });
             {
                 var loaded = try SaveTest.load(alloc);
                 defer loaded.deinit();
@@ -9988,20 +12527,20 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "lower.conf", .data = "# a file loaded first\n" });
-        const lower = try tmp.dir.realpathAlloc(alloc, "lower.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lower.conf", .data = "# a file loaded first\n" });
+        const lower = try tmp.dir.realPathFileAlloc(std.testing.io, "lower.conf", alloc);
         defer alloc.free(lower);
         const raw = "font-size = 12\nprofile-command = py: python.exe\nprofile-env = py: Path=C:\\bin\n";
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = raw });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = raw });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{ lower, path };
         try SaveTest.begin(&app, path);
         defer SaveTest.end(&app);
         const Case = enum { same_field, lower_label, renamed_variable };
         for ([_]Case{ .same_field, .lower_label, .renamed_variable }) |case| {
-            try tmp.dir.writeFile(.{ .sub_path = "lower.conf", .data = "# a file loaded first\n" });
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = raw });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lower.conf", .data = "# a file loaded first\n" });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = raw });
             {
                 var loaded = try SaveTest.load(alloc);
                 defer loaded.deinit();
@@ -10020,9 +12559,9 @@ pub const App = struct {
             try app.settingsReconcileDisk(&pending, &original, true);
             // Before Save, another program edits the files.
             switch (case) {
-                .same_field => try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 12\nprofile-command = py: python.exe -O\nprofile-env = py: Path=C:\\bin\n" }),
-                .lower_label => try tmp.dir.writeFile(.{ .sub_path = "lower.conf", .data = "profile-name = py: Python\nprofile-env = py: MODE=1\n" }),
-                .renamed_variable => try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 12\nprofile-command = py: python.exe\nprofile-env = py: PATH=C:\\bin\n" }),
+                .same_field => try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 12\nprofile-command = py: python.exe -O\nprofile-env = py: Path=C:\\bin\n" }),
+                .lower_label => try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lower.conf", .data = "profile-name = py: Python\nprofile-env = py: MODE=1\n" }),
+                .renamed_variable => try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 12\nprofile-command = py: python.exe\nprofile-env = py: PATH=C:\\bin\n" }),
             }
             const before = try SaveTest.read(path);
             defer alloc.free(before);
@@ -10066,13 +12605,13 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "profile-command = py: python.exe\n" });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "profile-command = py: python.exe\n" });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "font-size = 12\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -10086,8 +12625,8 @@ pub const App = struct {
         // layers again: `py` is missing from that reading, which is the
         // file's doing, not another program's edit of `py`.
         {
-            var lock = try tmp.dir.openFile("more.conf", .{ .mode = .read_write, .lock = .exclusive });
-            defer lock.close();
+            var lock = try tmp.dir.openFile(std.testing.io, "more.conf", .{ .mode = .read_write, .lock = .exclusive });
+            defer lock.close(std.testing.io);
             try std.testing.expectError(error.FileUnopenable, app.settingsSaveAndReload(&pending, &original));
         }
         const expected = try std.fmt.allocPrint(alloc, "the included file {s}", .{more});
@@ -10110,8 +12649,8 @@ pub const App = struct {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const raw = "profile-command = py: python.exe\n";
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = raw });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = raw });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         // Recovery: the running config is the recovery one, not the file.
         app.safe_mode = true;
@@ -10149,8 +12688,8 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 12\n" });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 12\n" });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         // Recovery: the running config is the recovery one, not the file.
         app.safe_mode = true;
@@ -10198,8 +12737,8 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 12\n" });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 12\n" });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -10218,7 +12757,7 @@ pub const App = struct {
         defer alloc.free(expected);
         try std.testing.expect(std.mem.eql(u8, expected, app.settings_failure_detail.text orelse return error.TestExpectedDetail));
         // The check stopped before its load, which would have let go.
-        if (SaveTest.brief_lock) |file| file.close();
+        if (SaveTest.brief_lock) |file| file.close(std.testing.io);
         SaveTest.brief_lock = null;
         const after = try SaveTest.read(path);
         defer alloc.free(after);
@@ -10236,13 +12775,13 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "copy-on-select = true\n" });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "copy-on-select = true\n" });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "font-size = 12\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -10260,7 +12799,7 @@ pub const App = struct {
         save_target.test_before_compare = SaveTest.hook;
         try std.testing.expectError(error.SavedButUnread, app.settingsSaveAndReload(&pending, &original));
         try std.testing.expectEqual(@as(f32, 12), app.config.@"font-size");
-        try std.testing.expect(app.config.@"copy-on-select" == .true);
+        try std.testing.expect(app.config.@"copy-on-select" == .clipboard);
         const expected = try std.fmt.allocPrint(alloc, "the included file {s}", .{more});
         defer alloc.free(expected);
         try std.testing.expect(std.mem.eql(u8, expected, app.settings_failure_detail.text orelse return error.TestExpectedDetail));
@@ -10278,16 +12817,16 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "copy-on-select = true\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "picked", .data = "font-size = 20\n" });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "copy-on-select = true\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "picked", .data = "font-size = 20\n" });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
-        const picked = try tmp.dir.realpathAlloc(alloc, "picked");
+        const picked = try tmp.dir.realPathFileAlloc(std.testing.io, "picked", alloc);
         defer alloc.free(picked);
         const text = try std.fmt.allocPrint(alloc, "font-size = 12\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -10302,7 +12841,7 @@ pub const App = struct {
         defer alloc.free(after);
         try std.testing.expect(std.mem.indexOf(u8, after, picked) != null);
         // the running settings kept, and the window says why.
-        try std.testing.expect(app.config.@"copy-on-select" == .true);
+        try std.testing.expect(app.config.@"copy-on-select" == .clipboard);
         try std.testing.expectEqualStrings("Theme saved, but a config file could not be read whole. Reload the configuration once it can be read.", host.banner_text orelse return error.TestExpectedBanner);
     }
 
@@ -10318,26 +12857,26 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "picked", .data = "font-size = 20\n" });
-        const light = try tmp.dir.realpathAlloc(alloc, "light");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "picked", .data = "font-size = 20\n" });
+        const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
         defer alloc.free(light);
-        const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+        const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
         defer alloc.free(dark);
-        const picked = try tmp.dir.realpathAlloc(alloc, "picked");
+        const picked = try tmp.dir.realPathFileAlloc(std.testing.io, "picked", alloc);
         defer alloc.free(picked);
         // An include names a light/dark pair, so the reload after the pick has
         // a switch to make; the app runs dark.
         const more_text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\n", .{ light, dark });
         defer alloc.free(more_text);
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = more_text });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = more_text });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "font-size = 12\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         app.core_app.config_conditional_state = .{ .theme = .dark };
         SaveTest.files = &.{path};
@@ -10371,13 +12910,13 @@ pub const App = struct {
         defer tmp.cleanup();
         // The include overrides `font-size`, so a save of it has a masked
         // setting to name; `cursor-style` is overridden by nothing.
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "font-size = 20\n" });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "font-size = 20\n" });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "font-size = 12\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -10390,7 +12929,7 @@ pub const App = struct {
         defer app.core_app.alloc = real;
         const Case = enum { masked_check, apply };
         for ([_]Case{ .masked_check, .apply }) |case| {
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
             SaveTest.fail_next = &fail_next;
             settings_patch.test_config_load = SaveTest.starvedLoad;
             save_target.test_before_compare = SaveTest.failAppNext;
@@ -10438,23 +12977,23 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "picked", .data = "font-size = 20\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "other", .data = "font-size = 14\n" });
-        const picked = try tmp.dir.realpathAlloc(alloc, "picked");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "picked", .data = "font-size = 20\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "other", .data = "font-size = 14\n" });
+        const picked = try tmp.dir.realPathFileAlloc(std.testing.io, "picked", alloc);
         defer alloc.free(picked);
-        const other = try tmp.dir.realpathAlloc(alloc, "other");
+        const other = try tmp.dir.realPathFileAlloc(std.testing.io, "other", alloc);
         defer alloc.free(other);
         // An include names another theme, so the pick is overridden and the
         // check after the write has a setting to name.
         const more_text = try std.fmt.allocPrint(alloc, "theme = {s}\n", .{other});
         defer alloc.free(more_text);
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = more_text });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = more_text });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "font-size = 12\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -10489,12 +13028,12 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "picked", .data = "font-size = 20\n" });
-        const picked = try tmp.dir.realpathAlloc(alloc, "picked");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "picked", .data = "font-size = 20\n" });
+        const picked = try tmp.dir.realPathFileAlloc(std.testing.io, "picked", alloc);
         defer alloc.free(picked);
         const text = "font-size = 12\n";
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -10511,7 +13050,7 @@ pub const App = struct {
             SaveTest.lock_path = path;
             save_target.test_before_compare = SaveTest.hook;
             try host.commitPaletteTheme(picked);
-            if (SaveTest.lock) |file| file.close();
+            if (SaveTest.lock) |file| file.close(std.testing.io);
             SaveTest.lock = null;
             SaveTest.lock_path = "";
             // Rolled back: the config from before the pick (and its preview)
@@ -10544,11 +13083,11 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "picked", .data = "font-size = 20\n" });
-        const picked = try tmp.dir.realpathAlloc(alloc, "picked");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "picked", .data = "font-size = 20\n" });
+        const picked = try tmp.dir.realPathFileAlloc(std.testing.io, "picked", alloc);
         defer alloc.free(picked);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 12\n" });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 12\n" });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -10581,13 +13120,13 @@ pub const App = struct {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         // The include overrides `font-size` and py's label.
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "font-size = 20\nprofile-name = py: Other\n" });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "font-size = 20\nprofile-name = py: Other\n" });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "font-size = 12\nprofile-command = py: python.exe\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -10600,7 +13139,7 @@ pub const App = struct {
         defer app.core_app.alloc = real;
         const Case = enum { report, describe, apply };
         for ([_]Case{ .report, .describe, .apply }) |case| {
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
             SaveTest.fail_next = &fail_next;
             SaveTest.fail_step = switch (case) {
                 .report => .report,
@@ -10631,7 +13170,7 @@ pub const App = struct {
                 },
             }
             const result = settingsSaveAndReloadThunk(&app, &pending, &original, &.of(&original));
-            if (SaveTest.lock) |file| file.close();
+            if (SaveTest.lock) |file| file.close(std.testing.io);
             SaveTest.lock = null;
             SaveTest.lock_path = "";
             try std.testing.expect(!fail_next.armed);
@@ -10666,22 +13205,22 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "picked", .data = "font-size = 20\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "other", .data = "font-size = 14\n" });
-        const picked = try tmp.dir.realpathAlloc(alloc, "picked");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "picked", .data = "font-size = 20\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "other", .data = "font-size = 14\n" });
+        const picked = try tmp.dir.realPathFileAlloc(std.testing.io, "picked", alloc);
         defer alloc.free(picked);
-        const other = try tmp.dir.realpathAlloc(alloc, "other");
+        const other = try tmp.dir.realPathFileAlloc(std.testing.io, "other", alloc);
         defer alloc.free(other);
         const more_text = try std.fmt.allocPrint(alloc, "theme = {s}\n", .{other});
         defer alloc.free(more_text);
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "\n" });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "\n" });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "font-size = 12\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
         const path = blk: {
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-            break :blk try tmp.dir.realpathAlloc(alloc, "config");
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+            break :blk try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         };
         defer alloc.free(path);
         SaveTest.files = &.{path};
@@ -10693,9 +13232,9 @@ pub const App = struct {
         defer app.core_app.alloc = real;
         const Case = enum { plain, masked };
         for ([_]Case{ .plain, .masked }) |case| {
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
             // The include names another theme, so it masks the pick.
-            try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = if (case == .masked) more_text else "\n" });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = if (case == .masked) more_text else "\n" });
             // The app runs the files as they are now, so the pick's check
             // finds no change on disk.
             {
@@ -10729,15 +13268,15 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "copy-on-select = true\n" });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "copy-on-select = true\n" });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const Case = enum { ordinary, profile };
         for ([_]Case{ .ordinary, .profile }) |case| {
             const text = try std.fmt.allocPrint(alloc, "font-size = 12\nprofile-command = py: python.exe\nconfig-file = {s}\n", .{more});
             defer alloc.free(text);
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-            const path = try tmp.dir.realpathAlloc(alloc, "config");
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+            const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
             defer alloc.free(path);
             SaveTest.files = &.{path};
             try SaveTest.begin(&app, path);
@@ -10775,7 +13314,7 @@ pub const App = struct {
             // but the partial reload is not applied: the running settings,
             // the include's among them, stay as they were.
             try std.testing.expectEqual(@as(f32, 12), app.config.@"font-size");
-            try std.testing.expect(app.config.@"copy-on-select" == .true);
+            try std.testing.expect(app.config.@"copy-on-select" == .clipboard);
             try std.testing.expect(app.config.@"profile-name".get("py") == null);
             // And the status names the file.
             const expected = try std.fmt.allocPrint(alloc, "the included file {s}", .{more});
@@ -10795,16 +13334,16 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "# light\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "default-profile = pwsh.exe\n" });
-        const light = try tmp.dir.realpathAlloc(alloc, "light");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "# light\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "default-profile = pwsh.exe\n" });
+        const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
         defer alloc.free(light);
-        const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+        const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
         defer alloc.free(dark);
         const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\ndefault-profile = cmd.exe\n", .{ light, dark });
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         // The app runs dark.
         core_app.config_conditional_state = .{ .theme = .dark };
@@ -10824,7 +13363,7 @@ pub const App = struct {
         // In the light state nothing overrides it.
         app.settings_masked_keys.clear(alloc);
         core_app.config_conditional_state = .{};
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
         {
             var loaded = try SaveTest.load(alloc);
             defer loaded.deinit();
@@ -10852,11 +13391,11 @@ pub const App = struct {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         // A file loaded first orders and hides profiles of its own.
-        try tmp.dir.writeFile(.{ .sub_path = "lower.conf", .data = "profile-order = cmd.exe\nprofile-hidden = pwsh.exe\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = "profile-command = py: python.exe\n" });
-        const lower = try tmp.dir.realpathAlloc(alloc, "lower.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lower.conf", .data = "profile-order = cmd.exe\nprofile-hidden = pwsh.exe\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "profile-command = py: python.exe\n" });
+        const lower = try tmp.dir.realPathFileAlloc(std.testing.io, "lower.conf", alloc);
         defer alloc.free(lower);
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{ lower, path };
         try SaveTest.begin(&app, path);
@@ -10909,13 +13448,13 @@ pub const App = struct {
         // lists while it sets one (`settings_patch.listsForeign`), so here it
         // comes to clear the order and give one of its own only while the
         // save runs, after that check.
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "# nothing yet\n" });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "# nothing yet\n" });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "profile-command = py: python.exe\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -10937,8 +13476,8 @@ pub const App = struct {
         // Another program hides a profile while Settings has the page's
         // visibility changed: nothing is saved, and the status names the key.
         // The include sets no list again.
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "# nothing yet\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "# nothing yet\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
         {
             var loaded = try SaveTest.load(alloc);
             defer loaded.deinit();
@@ -10951,7 +13490,7 @@ pub const App = struct {
         try settings_profiles.setHidden(&pending, &.{"pwsh.exe"});
         const changed = try std.fmt.allocPrint(alloc, "{s}profile-hidden = wsl\n", .{text});
         defer alloc.free(changed);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = changed });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = changed });
         try std.testing.expectError(error.ProfileChanged, app.settingsSaveAndReload(&pending, &original));
         try std.testing.expectEqualStrings("profile-hidden", app.settings_failure_detail.text orelse return error.TestExpectedDetail);
         const after = try SaveTest.read(path);
@@ -10975,12 +13514,12 @@ pub const App = struct {
         // An include, read after the file, comes to hide PowerShell by its
         // alias while the save runs (Settings refuses to change the lists
         // while a later file sets one, `settings_patch.listsForeign`).
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "# nothing yet\n" });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "# nothing yet\n" });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "profile-command = py: python.exe\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
-        const path = try tmp.dir.realpathAlloc(alloc, ".");
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
         defer alloc.free(path);
         const config_path = try std.fs.path.join(alloc, &.{ path, "config" });
         defer alloc.free(config_path);
@@ -10995,8 +13534,8 @@ pub const App = struct {
         defer _ = app.registry.detachHost(&host);
         const Case = enum { whole, partial, none };
         for ([_]Case{ .whole, .partial, .none }) |case| {
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-            try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "# nothing yet\n" });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "# nothing yet\n" });
             SaveTest.files = &.{config_path};
             try SaveTest.begin(&app, config_path);
             defer SaveTest.end(&app);
@@ -11044,16 +13583,16 @@ pub const App = struct {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         // The dark theme labels py; the light one gives nothing.
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "# light\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "profile-name = py: Python (dark)\n" });
-        const light = try tmp.dir.realpathAlloc(alloc, "light");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "# light\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "profile-name = py: Python (dark)\n" });
+        const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
         defer alloc.free(light);
-        const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+        const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
         defer alloc.free(dark);
         const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nprofile-command = py: python.exe\n", .{ light, dark });
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -11098,10 +13637,10 @@ pub const App = struct {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         // A file read first defines py and orders the profiles.
-        try tmp.dir.writeFile(.{ .sub_path = "lower.conf", .data = "profile-command = py: python.exe\nprofile-order = cmd.exe\n" });
-        const lower = try tmp.dir.realpathAlloc(alloc, "lower.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lower.conf", .data = "profile-command = py: python.exe\nprofile-order = cmd.exe\n" });
+        const lower = try tmp.dir.realPathFileAlloc(std.testing.io, "lower.conf", alloc);
         defer alloc.free(lower);
-        const dir = try tmp.dir.realpathAlloc(alloc, ".");
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
         defer alloc.free(dir);
         const path = try std.fs.path.join(alloc, &.{ dir, "config" });
         defer alloc.free(path);
@@ -11127,10 +13666,10 @@ pub const App = struct {
         Layers.target_path = path;
         const Target = enum { empty, comments, missing };
         for ([_]Target{ .empty, .comments, .missing }) |target| {
-            tmp.dir.deleteFile("config") catch {};
+            tmp.dir.deleteFile(std.testing.io, "config") catch {};
             switch (target) {
-                .empty => try tmp.dir.writeFile(.{ .sub_path = "config", .data = "" }),
-                .comments => try tmp.dir.writeFile(.{ .sub_path = "config", .data = "# Settings saves here\n" }),
+                .empty => try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "" }),
+                .comments => try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "# Settings saves here\n" }),
                 .missing => {},
             }
             SaveTest.files = if (target == .comments) &.{ lower, path } else &.{lower};
@@ -11164,13 +13703,13 @@ pub const App = struct {
         // The file Settings saves to includes one that orders the profiles
         // and then clears `config-file` (Terra's case): it still loads after
         // the file, and would override a saved order on every launch.
-        try tmp.dir.writeFile(.{ .sub_path = "later.conf", .data = "profile-order =\nprofile-order = cmd.exe\nconfig-file =\n" });
-        const later = try tmp.dir.realpathAlloc(alloc, "later.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "later.conf", .data = "profile-order =\nprofile-order = cmd.exe\nconfig-file =\n" });
+        const later = try tmp.dir.realPathFileAlloc(std.testing.io, "later.conf", alloc);
         defer alloc.free(later);
         const text = try std.fmt.allocPrint(alloc, "profile-command = py: python.exe\nconfig-file = {s}\n", .{later});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -11199,8 +13738,8 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = "profile-command = py: python.exe\nprofile-hidden = cmd.exe\n" });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "profile-command = py: python.exe\nprofile-hidden = cmd.exe\n" });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -11212,12 +13751,12 @@ pub const App = struct {
         try settings_profiles.setOrder(&pending, &.{ "user:py", "pwsh.exe" });
         // Since the page was built, the file has come to include one that
         // orders the profiles.
-        try tmp.dir.writeFile(.{ .sub_path = "later.conf", .data = "profile-order = cmd.exe\n" });
-        const later = try tmp.dir.realpathAlloc(alloc, "later.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "later.conf", .data = "profile-order = cmd.exe\n" });
+        const later = try tmp.dir.realPathFileAlloc(std.testing.io, "later.conf", alloc);
         defer alloc.free(later);
         const text = try std.fmt.allocPrint(alloc, "profile-command = py: python.exe\nprofile-hidden = cmd.exe\nconfig-file = {s}\n", .{later});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
         try std.testing.expectError(error.ProfileListsForeign, app.settingsSaveAndReload(&pending, &original));
         try std.testing.expectEqualStrings(settings_patch.ListsForeign.later_file.text(), app.settings_failure_detail.text orelse return error.TestExpectedDetail);
         const after = try SaveTest.read(path);
@@ -11240,13 +13779,13 @@ pub const App = struct {
         defer tmp.cleanup();
         // An include, read after the file, comes to hide `dev` by its bare
         // id while the save runs.
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "# nothing yet\n" });
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "# nothing yet\n" });
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "profile-command = py: python.exe\nconfig-file = {s}\n", .{more});
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -11291,12 +13830,12 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "lower.conf", .data = "# a file loaded first\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lower.conf", .data = "# a file loaded first\n" });
         const text = "profile-command = py: python.exe\n";
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const lower = try tmp.dir.realpathAlloc(alloc, "lower.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const lower = try tmp.dir.realPathFileAlloc(std.testing.io, "lower.conf", alloc);
         defer alloc.free(lower);
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{ lower, path };
         try SaveTest.begin(&app, path);
@@ -11311,7 +13850,7 @@ pub const App = struct {
         try std.testing.expect(pending.@"profile-hidden".equal(original.@"profile-hidden"));
         // Before Save, another program hides PowerShell in the lower file.
         const hides = "profile-hidden = pwsh.exe\n";
-        try tmp.dir.writeFile(.{ .sub_path = "lower.conf", .data = hides });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lower.conf", .data = hides });
         try std.testing.expectError(error.ProfileChanged, app.settingsSaveAndReload(&pending, &original));
         try std.testing.expectEqualStrings("profile-hidden", app.settings_failure_detail.text orelse return error.TestExpectedDetail);
         // Nothing is written: both files are as they were left.
@@ -11334,11 +13873,11 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "lower.conf", .data = "# a file loaded first\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 12\nprofile-command = py: python.exe\n" });
-        const lower = try tmp.dir.realpathAlloc(alloc, "lower.conf");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lower.conf", .data = "# a file loaded first\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 12\nprofile-command = py: python.exe\n" });
+        const lower = try tmp.dir.realPathFileAlloc(std.testing.io, "lower.conf", alloc);
         defer alloc.free(lower);
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{ lower, path };
         try SaveTest.begin(&app, path);
@@ -11352,7 +13891,7 @@ pub const App = struct {
         try pending.@"profile-command".parseCLI(pending._arena.?.allocator(), "py:");
         // While Settings is open, the file loaded first gains `py`, with no
         // reload.
-        try tmp.dir.writeFile(.{ .sub_path = "lower.conf", .data = "profile-command = py: other.exe\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lower.conf", .data = "profile-command = py: other.exe\n" });
         try app.settingsSaveAndReload(&pending, &original);
         // Deleting the line would bring `py` back from the lower file: the
         // save read the layers again and wrote a tombstone.
@@ -11367,14 +13906,14 @@ pub const App = struct {
         const alloc = std.testing.allocator;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "old-dark", .data = "profile-command = py: python.exe -X dark\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "new-dark", .data = "\n" });
-        const light = try tmp.dir.realpathAlloc(alloc, "light");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "old-dark", .data = "profile-command = py: python.exe -X dark\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "new-dark", .data = "\n" });
+        const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
         defer alloc.free(light);
-        const old_dark = try tmp.dir.realpathAlloc(alloc, "old-dark");
+        const old_dark = try tmp.dir.realPathFileAlloc(std.testing.io, "old-dark", alloc);
         defer alloc.free(old_dark);
-        const new_dark = try tmp.dir.realpathAlloc(alloc, "new-dark");
+        const new_dark = try tmp.dir.realPathFileAlloc(std.testing.io, "new-dark", alloc);
         defer alloc.free(new_dark);
         const load = struct {
             fn config(a: Allocator, file: []const u8) !configpkg.Config {
@@ -11390,8 +13929,8 @@ pub const App = struct {
         // defines `py`; the draft removes `py`.
         const held_text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nprofile-command = py: python.exe\n", .{ light, old_dark });
         defer alloc.free(held_text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = held_text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = held_text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         var held = try load(alloc, path);
         defer held.deinit();
@@ -11402,8 +13941,8 @@ pub const App = struct {
         // UTF-16 that does not decode. The app runs dark.
         const fresh_text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nprofile-command = py: python.exe\n", .{ light, new_dark });
         defer alloc.free(fresh_text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = fresh_text });
-        try tmp.dir.writeFile(.{ .sub_path = "old-dark", .data = "\xff\xfe\x00\xd8a\x00" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = fresh_text });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "old-dark", .data = "\xff\xfe\x00\xd8a\x00" });
         var detail: win32_settings.FailureDetail = .{};
         defer detail.clear(alloc);
         var arena: std.heap.ArenaAllocator = .init(alloc);
@@ -11417,7 +13956,7 @@ pub const App = struct {
         defer alloc.free(expected);
         try std.testing.expect(std.mem.eql(u8, expected, detail.text orelse return error.TestExpectedDetail));
         // The file is as it was.
-        const after = try tmp.dir.readFileAlloc(alloc, "config", 1 << 16);
+        const after = try tmp.dir.readFileAlloc(std.testing.io, "config", alloc, .limited(1 << 16));
         defer alloc.free(after);
         try std.testing.expect(std.mem.eql(u8, fresh_text, after));
     }
@@ -11433,21 +13972,21 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "old-dark", .data = "profile-command = py: python.exe -X dark\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "new-dark", .data = "\n" });
-        const light = try tmp.dir.realpathAlloc(alloc, "light");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "old-dark", .data = "profile-command = py: python.exe -X dark\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "new-dark", .data = "\n" });
+        const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
         defer alloc.free(light);
-        const old_dark = try tmp.dir.realpathAlloc(alloc, "old-dark");
+        const old_dark = try tmp.dir.realPathFileAlloc(std.testing.io, "old-dark", alloc);
         defer alloc.free(old_dark);
-        const new_dark = try tmp.dir.realpathAlloc(alloc, "new-dark");
+        const new_dark = try tmp.dir.realPathFileAlloc(std.testing.io, "new-dark", alloc);
         defer alloc.free(new_dark);
         // The config as the app last read it (light), naming the old dark
         // theme, which defines `py`; the draft removes `py`.
         const held_text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nprofile-command = py: python.exe\n", .{ light, old_dark });
         defer alloc.free(held_text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = held_text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = held_text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         SaveTest.files = &.{path};
         try SaveTest.begin(&app, path);
@@ -11463,8 +14002,8 @@ pub const App = struct {
         app.core_app.config_conditional_state = .{ .theme = .dark };
         const fresh_text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nprofile-command = py: python.exe\n", .{ light, new_dark });
         defer alloc.free(fresh_text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = fresh_text });
-        try tmp.dir.writeFile(.{ .sub_path = "old-dark", .data = "\xff\xfe\x00\xd8a\x00" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = fresh_text });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "old-dark", .data = "\xff\xfe\x00\xd8a\x00" });
         // A removal decided from the held config read dark could delete the
         // line where the old theme still defines `py`: the save stops and
         // names that theme.
@@ -11489,16 +14028,16 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "\n" });
-        const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "\n" });
+        const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
         defer alloc.free(dark);
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "\n" });
-        const light = try tmp.dir.realpathAlloc(alloc, "light");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "\n" });
+        const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
         defer alloc.free(light);
         const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nfont-size = 12\n", .{ light, dark });
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         app.core_app.config_conditional_state = .{ .theme = .dark };
         SaveTest.files = &.{path};
@@ -11509,15 +14048,15 @@ pub const App = struct {
             // The light theme, which the app does not apply, cannot be read:
             // UTF-16 that does not decode, or held by another program with no
             // sharing. The dark theme reads whole.
-            try tmp.dir.writeFile(.{ .sub_path = "light", .data = switch (case) {
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = switch (case) {
                 .undecodable => "\xff\xfe\x00\xd8a\x00",
                 .unopenable => "\n",
             } });
             var held: ?std.os.windows.HANDLE = null;
             defer if (held) |handle| std.os.windows.CloseHandle(handle);
             if (case == .unopenable) {
-                const wide = try std.os.windows.sliceToPrefixedFileW(null, light);
-                const handle = std.os.windows.kernel32.CreateFileW(wide.span().ptr, std.os.windows.GENERIC_READ, 0, null, std.os.windows.OPEN_EXISTING, 0, null);
+                const wide = try prefixed_path.sliceToPrefixedFileW(light);
+                const handle = sys.CreateFileW(wide.span().ptr, win32_types.GENERIC_READ, 0, null, win32_types.OPEN_EXISTING, 0, null);
                 if (handle == std.os.windows.INVALID_HANDLE_VALUE) return error.CouldNotHoldFile;
                 held = handle;
             }
@@ -11548,16 +14087,16 @@ pub const App = struct {
         defer testFreeConfigProblems(&app, alloc);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "\n" });
-        const light = try tmp.dir.realpathAlloc(alloc, "light");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "\n" });
+        const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
         defer alloc.free(light);
-        const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+        const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
         defer alloc.free(dark);
         const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nfont-size = 12\n", .{ light, dark });
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         app.core_app.config_conditional_state = .{ .theme = .dark };
         SaveTest.files = &.{path};
@@ -11565,7 +14104,7 @@ pub const App = struct {
         defer SaveTest.end(&app);
         const Case = enum { switch_fails, read_fails };
         for ([_]Case{ .switch_fails, .read_fails }, [_]f32{ 15, 16 }) |case, size| {
-            try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
             // The reload after the write is read whole, and from then on its
             // allocator has no memory, so the switch to the dark state
             // fails; or the reload cannot be read at all.
@@ -11603,14 +14142,14 @@ pub const App = struct {
         const alloc = std.testing.allocator;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "old-light", .data = "\xff\xfe\x00\xd8a\x00" });
-        try tmp.dir.writeFile(.{ .sub_path = "new-light", .data = "\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "\n" });
-        const old_light = try tmp.dir.realpathAlloc(alloc, "old-light");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "old-light", .data = "\xff\xfe\x00\xd8a\x00" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "new-light", .data = "\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "\n" });
+        const old_light = try tmp.dir.realPathFileAlloc(std.testing.io, "old-light", alloc);
         defer alloc.free(old_light);
-        const new_light = try tmp.dir.realpathAlloc(alloc, "new-light");
+        const new_light = try tmp.dir.realPathFileAlloc(std.testing.io, "new-light", alloc);
         defer alloc.free(new_light);
-        const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+        const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
         defer alloc.free(dark);
         const load = struct {
             fn config(a: Allocator, file: []const u8) !configpkg.Config {
@@ -11627,8 +14166,8 @@ pub const App = struct {
         // missing from it. The draft removes `py`.
         const held_text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nprofile-command = py: python.exe\n", .{ old_light, dark });
         defer alloc.free(held_text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = held_text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = held_text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         var held = try load(alloc, path);
         defer held.deinit();
@@ -11639,7 +14178,7 @@ pub const App = struct {
         // Since then the file names a readable light theme.
         const fresh_text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nprofile-command = py: python.exe\n", .{ new_light, dark });
         defer alloc.free(fresh_text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = fresh_text });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = fresh_text });
         var detail: win32_settings.FailureDetail = .{};
         defer detail.clear(alloc);
         var arena: std.heap.ArenaAllocator = .init(alloc);
@@ -11662,21 +14201,21 @@ pub const App = struct {
         const alloc = std.testing.allocator;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "\n" });
-        try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "\n" });
         // The include, as the app last read it: UTF-16 that does not decode,
         // so whatever it defined is missing from that reading.
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "\xff\xfe\x00\xd8a\x00" });
-        const light = try tmp.dir.realpathAlloc(alloc, "light");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "\xff\xfe\x00\xd8a\x00" });
+        const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
         defer alloc.free(light);
-        const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+        const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
         defer alloc.free(dark);
-        const more = try tmp.dir.realpathAlloc(alloc, "more.conf");
+        const more = try tmp.dir.realPathFileAlloc(std.testing.io, "more.conf", alloc);
         defer alloc.free(more);
         const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\nprofile-command = py: python.exe\nconfig-file = {s}\n", .{ light, dark, more });
         defer alloc.free(text);
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-        const path = try tmp.dir.realpathAlloc(alloc, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
         defer alloc.free(path);
         const load = struct {
             fn config(a: Allocator, file: []const u8) !configpkg.Config {
@@ -11697,7 +14236,7 @@ pub const App = struct {
         defer live.deinit();
         try std.testing.expect(live._undecodable_file == null);
         // Since then the include decodes, and names nothing.
-        try tmp.dir.writeFile(.{ .sub_path = "more.conf", .data = "# repaired\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "more.conf", .data = "# repaired\n" });
         const Case = enum { switched_here, switched_live };
         for ([_]Case{ .switched_here, .switched_live }) |case| {
             // The held config: the light reading, switched to dark here; or
@@ -11757,8 +14296,8 @@ pub const App = struct {
         app.test_open_target = &Hook.open;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = "font-size = 12\n" });
-        const path = try tmp.dir.realpathAlloc(std.testing.allocator, "config");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "font-size = 12\n" });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", std.testing.allocator);
         defer std.testing.allocator.free(path);
         app.cli_config_override_path = path;
         defer app.cli_config_override_path = null;
@@ -11782,7 +14321,7 @@ pub const App = struct {
         // A queued document replaced by a PE must fail the same gate used by
         // the old URL path, before even reaching the test shell hook.
         try app.openConfigInEditor();
-        try tmp.dir.writeFile(.{ .sub_path = "config", .data = "MZ\x00\x00" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "MZ\x00\x00" });
         try std.testing.expect(app.runDeferredOpens());
         try std.testing.expectEqual(@as(usize, 2), Hook.calls);
         try std.testing.expectError(error.OpenUrlRejected, app.openConfigInEditor());
@@ -11813,8 +14352,8 @@ pub const App = struct {
                 }
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
-                try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "font-size = 12\n" });
-                const path = try tmp.dir.realpathAlloc(std.testing.allocator, "config.ghostty");
+                try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "font-size = 12\n" });
+                const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", std.testing.allocator);
                 defer std.testing.allocator.free(path);
                 app.cli_config_override_path = path;
                 defer app.cli_config_override_path = null;
@@ -11867,8 +14406,8 @@ pub const App = struct {
                 }
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
-                try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "font-size = 12\n" });
-                const path = try tmp.dir.realpathAlloc(std.testing.allocator, "config.ghostty");
+                try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "font-size = 12\n" });
+                const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", std.testing.allocator);
                 defer std.testing.allocator.free(path);
                 app.cli_config_override_path = path;
                 defer app.cli_config_override_path = null;
@@ -11880,11 +14419,11 @@ pub const App = struct {
                 };
                 Hook.calls = 0;
                 app.test_open_target = &Hook.open;
-                const dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+                const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
                 defer std.testing.allocator.free(dir);
                 const trace_path = try std.fs.path.join(std.testing.allocator, &.{ dir, "settings-open.jsonl" });
                 defer std.testing.allocator.free(trace_path);
-                app.settings_open_trace = .{ .file = try std.fs.createFileAbsolute(trace_path, .{ .exclusive = true }) };
+                app.settings_open_trace = .{ .file = try std.Io.Dir.createFileAbsolute(std.testing.io, trace_path, .{ .exclusive = true }) };
                 defer app.settings_open_trace.deinit();
 
                 // open_config creates the window and writes its steps.
@@ -11898,7 +14437,7 @@ pub const App = struct {
                 try app.openConfig();
                 try std.testing.expectEqual(@as(usize, 0), Hook.calls);
 
-                const data = try tmp.dir.readFileAlloc(std.testing.allocator, "settings-open.jsonl", 64 * 1024);
+                const data = try tmp.dir.readFileAlloc(std.testing.io, "settings-open.jsonl", std.testing.allocator, .limited(64 * 1024));
                 defer std.testing.allocator.free(data);
                 try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, data, "\"stage\":\"settings_open_ok\""));
                 try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, data, "\"stage\":\"create_begin\""));
@@ -12085,13 +14624,18 @@ pub const App = struct {
     }
 
     /// The window `host` is, as a toast from it names it. Every host but the
-    /// quick terminal counts, a window kept empty for undo included.
+    /// quick terminal counts, a window kept empty for undo included, but not
+    /// one a tab move left hidden only until its undo history is disposed
+    /// (`destroy_after_structural_dispose` with no tab): no window the user
+    /// sees, so the one they do is no "window 2" (CodeRabbit review
+    /// 5822644219). A toast from that one names no window number.
     fn notificationWindow(self: *const App, host: *const Host) notifications.Window {
         if (host.quick_terminal) return .quick_terminal;
         var open: u32 = 0;
         var number: ?u32 = null;
         for (self.registry.hosts.items) |item| {
             if (item.quick_terminal) continue;
+            if (item.destroy_after_structural_dispose and item.tabs.items.len == 0) continue;
             open += 1;
             if (item == host) number = open;
         }
@@ -12354,7 +14898,7 @@ pub const App = struct {
         if (self.program_status_notify_timer_id != null) return;
         const timer_id = sys.SetTimer(null, 0, 1000, null);
         if (timer_id == 0) {
-            log.warn("failed to start program status notification timer err={}", .{windows.kernel32.GetLastError()});
+            log.warn("failed to start program status notification timer err={}", .{std.os.windows.GetLastError()});
             return;
         }
         self.program_status_notify_timer_id = timer_id;
@@ -12802,6 +15346,79 @@ test "PKG-39 a Settings preview is shown without reaching the config terminals a
     try std.testing.expectEqual(rebuilds + 1, app.theme_rebuilds);
 }
 
+test "PKG-39 App.terminate takes both Settings preview hooks away before the window rolls its previews back, with both previews live" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            const core = try CoreApp.create(std.testing.allocator);
+            defer core.destroy();
+            var app: App = undefined;
+            try app.init(core, .{ .safe_mode = true });
+            const hinstance = app.hinstance;
+            defer {
+                _ = sys.UnregisterClassW(host_class_name, hinstance);
+                _ = sys.UnregisterClassW(palette_list_class_name, hinstance);
+                _ = sys.UnregisterClassW(scrollbar_class_name, hinstance);
+            }
+            const settings_class = std.unicode.utf8ToUtf16LeStringLiteral("noctty.win32.settings");
+            const viewport_class = std.unicode.utf8ToUtf16LeStringLiteral("noctty.win32.settings.viewport");
+            defer {
+                _ = sys.UnregisterClassW(settings_class, hinstance);
+                _ = sys.UnregisterClassW(viewport_class, hinstance);
+            }
+            // A step below that fails, the skip included, still tears the
+            // app down, before its window classes go; the end of the test
+            // terminates it once.
+            var terminated = false;
+            errdefer if (!terminated) app.terminate();
+            if (!app.com_initialized) return error.SkipZigTest;
+            try std.testing.expect(app.settings_window.handle.previewField != null);
+            try std.testing.expect(app.settings_window.handle.endPreviews != null);
+
+            // Settings open with an opacity and a theme preview, made through
+            // its own controls, so its rollback has both to end.
+            app.settings_window.handle.deferUiaDisconnect = null;
+            try app.settings_window.open();
+            _ = sys.SetWindowTextW(app.settings_window.fields.edit_bg_opacity.?, std.unicode.utf8ToUtf16LeStringLiteral("0.5"));
+            const combo = app.settings_window.fields.combo_window_theme.?;
+            const field_model = @import("../win32_settings_fields.zig");
+            const cb_setcursel = 0x014E;
+            const cbn_selchange = 1;
+            _ = sys.SendMessageW(combo, cb_setcursel, field_model.Combo(.window_theme).toIndex(.light), 0);
+            const id: usize = @intCast(sys.GetDlgCtrlID(combo));
+            _ = sys.SendMessageW(app.settings_window.hwnd.?, c.WM_COMMAND, id | (@as(usize, cbn_selchange) << 16), @bitCast(@intFromPtr(combo)));
+            try std.testing.expectEqual(@as(f64, 0.5), app.shownConfig().@"background-opacity");
+            try std.testing.expect(app.shownConfig().@"window-theme" == .light);
+
+            // `settings_window.deinit` rolls the previews back after the
+            // hosts and windows a redraw walks are freed: neither a field's
+            // revert nor the end of them all may reach the app. The hooks
+            // count instead of reaching it, so a hook left in place shows as
+            // a call, not as a redraw over freed hosts.
+            const Calls = struct {
+                var preview_field: usize = 0;
+                var end_previews: usize = 0;
+                fn previewField(_: *anyopaque, _: win32_settings.SettingField, _: win32_settings.SettingValue) void {
+                    preview_field += 1;
+                }
+                fn endPreviews(_: *anyopaque) void {
+                    end_previews += 1;
+                }
+            };
+            Calls.preview_field = 0;
+            Calls.end_previews = 0;
+            app.settings_window.handle.previewField = &Calls.previewField;
+            app.settings_window.handle.endPreviews = &Calls.endPreviews;
+            terminated = true;
+            app.terminate();
+            try std.testing.expectEqual(@as(usize, 0), Calls.preview_field);
+            try std.testing.expectEqual(@as(usize, 0), Calls.end_previews);
+            try std.testing.expect(app.settings_window.handle.previewField == null);
+            try std.testing.expect(app.settings_window.handle.endPreviews == null);
+        }
+    }.body);
+}
+
 test "win32 a DPI change holds the terminal grid from WM_GETDPISCALEDSIZE to WM_DPICHANGED" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const core = try CoreApp.create(std.testing.allocator);
@@ -12854,8 +15471,9 @@ const ComStart = enum {
     }
 
     fn ofProcess(alloc: std.mem.Allocator) ComStart {
-        const argv = std.process.argsAlloc(alloc) catch return .none;
-        defer std.process.argsFree(alloc, argv);
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const argv = processArgs().toSlice(arena.allocator()) catch return .none;
         return ofArgs(argv);
     }
 };
@@ -12865,17 +15483,17 @@ const ComStart = enum {
 /// nothing and look at no update stage, so no test makes the test runner
 /// restartable or reads the user's profile.
 const RestartApi = struct {
-    register: *const fn (?LPCWSTR, DWORD) callconv(.winapi) windows.HRESULT =
+    register: *const fn (?LPCWSTR, DWORD) callconv(.winapi) win32_types.HRESULT =
         if (builtin.is_test) &inertRegisterRestart else &sys.RegisterApplicationRestart,
-    unregister: *const fn () callconv(.winapi) windows.HRESULT =
+    unregister: *const fn () callconv(.winapi) win32_types.HRESULT =
         if (builtin.is_test) &inertUnregisterRestart else &sys.UnregisterApplicationRestart,
     installer_apply_running: *const fn (Allocator) bool =
         if (builtin.is_test) &inertApplyRunning else &stagedInstallerRunning,
 
-    fn inertRegisterRestart(_: ?LPCWSTR, _: DWORD) callconv(.winapi) windows.HRESULT {
+    fn inertRegisterRestart(_: ?LPCWSTR, _: DWORD) callconv(.winapi) win32_types.HRESULT {
         return 0;
     }
-    fn inertUnregisterRestart() callconv(.winapi) windows.HRESULT {
+    fn inertUnregisterRestart() callconv(.winapi) win32_types.HRESULT {
         return 0;
     }
     fn inertApplyRunning(_: Allocator) bool {
@@ -12895,7 +15513,7 @@ test "-ToastActivated is a launch argument, not a config diagnostic" {
     const command_line = "--font-size=13 -ToastActivated -Embedding";
     var cfg = try configpkg.Config.default(alloc);
     defer cfg.deinit();
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(alloc, command_line);
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(alloc, command_line);
     defer iter.deinit();
     try cli_args.parse(configpkg.Config, alloc, &cfg, &iter);
     try std.testing.expect(cfg._diagnostics.empty());
@@ -12951,6 +15569,14 @@ test "win32 the confirmed install is queued for the message loop and asked once"
     try std.testing.expect(!app.runDeferredOpens());
     try std.testing.expectEqual(@as(usize, 1), Hook.applies);
 
+    // Replacing the notice between consent and dispatch invalidates it.
+    updateApplyConfirmAccept(&app);
+    try app.setUpdateNotice("1.3.201", "https://example.invalid/release", .install, "https://example.invalid/latest");
+    defer app.clearUpdateNotice();
+    try std.testing.expect(app.runDeferredOpens());
+    try std.testing.expect(!app.update_apply_queued);
+    try std.testing.expectEqual(@as(usize, 1), Hook.applies);
+
     // One that was dispatched but not completed (held, or failed) can be asked
     // for again; one under way cannot.
     updateApplyConfirmAccept(&app);
@@ -12975,6 +15601,45 @@ test "win32 runtime can initialize config" {
     try std.testing.expect(@intFromPtr(app.hinstance) != 0);
     // A test's App never holds the real toast notifier.
     try std.testing.expect(app.winrt_toast == null);
+}
+
+test "win32 startup selects the OpenGL driver from the synchronized theme" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mesa", .data = "windows-opengl-driver = mesa\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "system", .data = "windows-opengl-driver = system\n" });
+    const mesa = try tmp.dir.realPathFileAlloc(std.testing.io, "mesa", alloc);
+    defer alloc.free(mesa);
+    const system = try tmp.dir.realPathFileAlloc(std.testing.io, "system", alloc);
+    defer alloc.free(system);
+
+    // Begin on the other branch, regardless of the machine's theme. Swap
+    // the two files so the sync must both enable and disable Mesa.
+    const dark = isSystemDarkMode();
+    for ([_]bool{ true, false }) |want_mesa| {
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var session: TestSession = .{};
+        try session.init(.{ .core_app = &core_app, .app = &app });
+        defer session.deinit();
+        defer testFreeConfigProblems(&app, alloc);
+        defer app.releaseStartupLaunchLayout();
+        core_app.config_conditional_state.theme = if (dark) .light else .dark;
+        app.config._conditional_state.theme = core_app.config_conditional_state.theme;
+        const dark_mesa = dark == want_mesa;
+        const arg = try std.fmt.allocPrint(alloc, "--theme=light:{s},dark:{s}", .{
+            if (dark_mesa) system else mesa,
+            if (dark_mesa) mesa else system,
+        });
+        defer alloc.free(arg);
+        try testLoadStartupArgv(&app, &.{arg});
+        try std.testing.expectEqual(!want_mesa, app.config.@"windows-opengl-driver" == .mesa);
+        const startup = app.syncStartupConfig();
+        try std.testing.expectEqual(want_mesa, startup.use_mesa);
+        try std.testing.expectEqual(want_mesa, app.config.@"windows-opengl-driver" == .mesa);
+    }
 }
 
 test "win32 a command-line launch-layout outlasts the color-scheme sync that ends init" {
@@ -13011,7 +15676,7 @@ test "win32 a command-line launch-layout outlasts the color-scheme sync that end
         app.config._conditional_state.theme = start;
         const revision = app.config_revision;
         // What `init` ends with.
-        app.syncStartupConfig();
+        _ = app.syncStartupConfig();
         // When it changed, it reloaded, and the `.app` config change installed
         // a new config: the replay's, which carries the new state, when it
         // was conditional.
@@ -13082,6 +15747,12 @@ test "win32 an OpenGL retry on a window reuses the pixel format it set" {
     var app: App = undefined;
     try app.init(core, .{});
     defer app.terminate();
+    // `createGLContext` starts the process-wide OpenGL startup diagnostics
+    // (the core app is still `first`), and nothing here ends them. Left on,
+    // a later test in this process that fails an OpenGL start on purpose
+    // ("failed context preparation preserves the previous GL dispatch")
+    // logs an error and fails.
+    defer gl_startup.clearOpenGLStartupFailure();
 
     const hwnd = try createTestHostWindow();
     defer _ = sys.DestroyWindow(hwnd);
@@ -13122,25 +15793,25 @@ test "win32 runtime leaves the real profile alone when a test starts it" {
     }
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const fake_local = try tmp.dir.realpathAlloc(alloc, ".");
+    const fake_local = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(fake_local);
 
     // Point LOCALAPPDATA at an empty directory for the length of this test,
     // then put the real value back.
     const saved: ?[:0]u8 = saved: {
-        const value = std.process.getEnvVarOwned(alloc, "LOCALAPPDATA") catch |err| switch (err) {
-            error.EnvironmentVariableNotFound => break :saved null,
+        const value = std.testing.environ.getAlloc(alloc, "LOCALAPPDATA") catch |err| switch (err) {
+            error.EnvironmentVariableMissing => break :saved null,
             else => return err,
         };
         defer alloc.free(value);
-        break :saved try alloc.dupeZ(u8, value);
+        break :saved try alloc.dupeSentinel(u8, value, 0);
     };
     defer if (saved) |value| alloc.free(value);
     defer _ = if (saved) |value|
         internal_os.setenv("LOCALAPPDATA", value)
     else
         internal_os.unsetenv("LOCALAPPDATA");
-    const fake_z = try alloc.dupeZ(u8, fake_local);
+    const fake_z = try alloc.dupeSentinel(u8, fake_local, 0);
     defer alloc.free(fake_z);
     try std.testing.expectEqual(@as(c_int, 0), internal_os.setenv("LOCALAPPDATA", fake_z));
 
@@ -13156,19 +15827,167 @@ test "win32 runtime leaves the real profile alone when a test starts it" {
     // unfinished launch in it, which is how repeated test runs put the
     // developer's next real launch into safe mode, and replaced the
     // installed PowerShell integration script with the one under test.
-    var data_dir = tmp.dir.openDir(build_config.data_dir_name, .{}) catch |err| switch (err) {
+    var data_dir = tmp.dir.openDir(std.testing.io, build_config.data_dir_name, .{}) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
-    defer data_dir.close();
+    defer data_dir.close(std.testing.io);
     try std.testing.expectError(
         error.FileNotFound,
-        data_dir.access("startup-attempts.json", .{}),
+        data_dir.access(std.testing.io, "startup-attempts.json", .{}),
     );
     try std.testing.expectError(
         error.FileNotFound,
-        data_dir.access("shell-integration", .{}),
+        data_dir.access(std.testing.io, "shell-integration", .{}),
     );
+}
+
+/// A scratch per-user config home that a loader without the test build's
+/// guard (`config_file_load.test_config_root`) would read: `XDG_CONFIG_HOME`,
+/// which wins over `LOCALAPPDATA`, points at it until `deinit` puts the
+/// earlier value back. Null when portable mode is on, since a loader without
+/// the guard then reads beside the executable, which no variable steers.
+const TestConfigHomeEnv = struct {
+    tmp: std.testing.TmpDir,
+    /// Sentinel-terminated, as 0.17's realPathFileAlloc allocates it.
+    path: [:0]u8,
+    saved: ?[:0]u8,
+
+    fn init(alloc: Allocator) !?TestConfigHomeEnv {
+        if (try internal_os.xdg.portableRoot(alloc)) |root| {
+            alloc.free(root);
+            return null;
+        }
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+        errdefer alloc.free(path);
+        const saved: ?[:0]u8 = saved: {
+            const value = std.testing.environ.getAlloc(alloc, "XDG_CONFIG_HOME") catch |err| switch (err) {
+                error.EnvironmentVariableMissing => break :saved null,
+                else => return err,
+            };
+            defer alloc.free(value);
+            break :saved try alloc.dupeSentinel(u8, value, 0);
+        };
+        errdefer if (saved) |value| alloc.free(value);
+        const path_z = try alloc.dupeSentinel(u8, path, 0);
+        defer alloc.free(path_z);
+        if (internal_os.setenv("XDG_CONFIG_HOME", path_z) != 0) return error.TestSetEnvFailed;
+        return .{ .tmp = tmp, .path = path, .saved = saved };
+    }
+
+    fn deinit(self: *TestConfigHomeEnv, alloc: Allocator) void {
+        if (self.saved) |value| {
+            _ = internal_os.setenv("XDG_CONFIG_HOME", value);
+            alloc.free(value);
+        } else _ = internal_os.unsetenv("XDG_CONFIG_HOME");
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    const config_path = build_config.data_dir_name ++ "/config.ghostty";
+    const probe_title = "test-config-guard-probe";
+
+    /// Fails, naming `route`, when `config` carries the probe file's title.
+    fn expectProbeUnread(config: *const configpkg.Config, route: []const u8) !void {
+        const title = config.title orelse return;
+        std.debug.print("{s} read a default config file: title = {s}\n", .{ route, title });
+        return error.TestDefaultConfigLoaded;
+    }
+
+    /// Fails, naming `route`, when a config template is now in this home.
+    fn expectNoTemplate(self: *const TestConfigHomeEnv, route: []const u8) !void {
+        self.tmp.dir.access(std.testing.io, config_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        std.debug.print("{s} wrote a config template\n", .{route});
+        return error.TestConfigTemplateWritten;
+    }
+};
+
+test "win32 a test-built App reads no default config file, wherever the environment points" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Without the guard a portable copy reads beside the executable, which
+    // this test cannot steer, so it could not fail there. Skip rather than
+    // pass without checking anything.
+    var env = (try TestConfigHomeEnv.init(alloc)) orelse return error.SkipZigTest;
+    defer env.deinit(alloc);
+    try env.tmp.dir.createDirPath(std.testing.io, build_config.data_dir_name);
+    try env.tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = TestConfigHomeEnv.config_path,
+        .data = "title = " ++ TestConfigHomeEnv.probe_title ++ "\n",
+    });
+
+    // `App.init`, as "win32 runtime can initialize config" runs it.
+    {
+        var core = try CoreApp.create(alloc);
+        defer core.destroy();
+        var app: App = undefined;
+        try app.init(core, .{});
+        defer app.terminate();
+        try TestConfigHomeEnv.expectProbeUnread(&app.config, "App.init");
+    }
+    // `Config.load`, which a hard `reload_config` and a Settings save's
+    // reload (`loadConfigAtStartupCwd`) run too.
+    {
+        var config = try configpkg.Config.load(alloc);
+        defer config.deinit();
+        try TestConfigHomeEnv.expectProbeUnread(&config, "Config.load");
+    }
+    // The palette's theme preview (`Host.loadPaletteThemeConfig`).
+    {
+        var config = try configpkg.Config.default(alloc);
+        defer config.deinit();
+        try config.loadDefaultFiles(alloc);
+        try TestConfigHomeEnv.expectProbeUnread(&config, "loadDefaultFiles");
+    }
+
+    // The positive control: as the config home a test names, the same file
+    // is read.
+    config_file_load.test_config_root = env.path;
+    defer config_file_load.test_config_root = null;
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    try config.loadDefaultFiles(alloc);
+    try std.testing.expectEqualStrings(TestConfigHomeEnv.probe_title, config.title orelse "");
+}
+
+test "win32 a test-built App writes no config template, wherever the environment points" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Skipped in portable mode for the reason the test above gives.
+    var env = (try TestConfigHomeEnv.init(alloc)) orelse return error.SkipZigTest;
+    defer env.deinit(alloc);
+
+    // No config file anywhere in the home the environment names, which is
+    // when a launch writes the template.
+    {
+        var core = try CoreApp.create(alloc);
+        defer core.destroy();
+        var app: App = undefined;
+        try app.init(core, .{});
+        defer app.terminate();
+    }
+    try env.expectNoTemplate("App.init");
+    {
+        var config = try configpkg.Config.load(alloc);
+        defer config.deinit();
+    }
+    try env.expectNoTemplate("Config.load");
+
+    // The positive control: as the config home a test names, it gets the
+    // template.
+    config_file_load.test_config_root = env.path;
+    defer config_file_load.test_config_root = null;
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    try config.loadDefaultFiles(alloc);
+    const template = try env.tmp.dir.readFileAlloc(std.testing.io, TestConfigHomeEnv.config_path, alloc, .limited(1 << 16));
+    defer alloc.free(template);
+    try std.testing.expect(std.mem.indexOf(u8, template, "# This is the configuration file for noctty.") != null);
 }
 
 test "win32 named layout encoding uses the persistence read limit" {
@@ -13260,11 +16079,11 @@ test "security regression win32 link opener allows local junctions without PATHE
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.makeDir("target");
-    try tmp.dir.writeFile(.{ .sub_path = "target/safe.txt", .data = "safe" });
-    try tmp.dir.writeFile(.{ .sub_path = "target/probe.cmd", .data = "@exit /b 0\r\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "target/binary", .data = "MZ\x00\x00" });
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    try tmp.dir.createDir(std.testing.io, "target", .default_dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target/safe.txt", .data = "safe" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target/probe.cmd", .data = "@exit /b 0\r\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target/binary", .data = "MZ\x00\x00" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
     const target = try std.fs.path.join(alloc, &.{ root, "target" });
     defer alloc.free(target);
@@ -13272,18 +16091,18 @@ test "security regression win32 link opener allows local junctions without PATHE
     defer alloc.free(junction);
     // Junction creation needs no symlink privilege or developer mode. Windows
     // need not live in C:\Windows, so take cmd.exe from SystemRoot.
-    const system_root = try std.process.getEnvVarOwned(alloc, "SystemRoot");
+    const system_root = try std.testing.environ.getAlloc(alloc, "SystemRoot");
     defer alloc.free(system_root);
     const cmd_exe = try std.fs.path.join(alloc, &.{ system_root, "System32", "cmd.exe" });
     defer alloc.free(cmd_exe);
-    const result = try std.process.Child.run(.{ .allocator = alloc, .argv = &.{ cmd_exe, "/d", "/c", "mklink", "/J", junction, target } });
+    const result = try std.process.run(alloc, std.testing.io, .{ .argv = &.{ cmd_exe, "/d", "/c", "mklink", "/J", junction, target } });
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, result.term);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
     // Remove just our junction before tmpDir cleanup, never its target contents.
-    defer tmp.dir.deleteDir("junction") catch {};
-    var writer = try tmp.dir.createFile("target/active.log", .{ .read = true });
-    defer writer.close();
+    defer tmp.dir.deleteDir(std.testing.io, "junction") catch {};
+    var writer = try tmp.dir.createFile(std.testing.io, "target/active.log", .{ .read = true });
+    defer writer.close(std.testing.io);
     const active = try std.fs.path.join(alloc, &.{ junction, "active.log" });
     defer alloc.free(active);
     try std.testing.expect(try App.isAllowedWin32OpenTarget(alloc, active));
@@ -13305,10 +16124,10 @@ test "win32 link opener opens the Windows path of an MSYS2 link, never the text 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.makePath("conf.d");
-    try tmp.dir.writeFile(.{ .sub_path = "conf.d/config.fish", .data = "" });
-    try tmp.dir.writeFile(.{ .sub_path = "conf.d/run.cmd", .data = "@exit /b 0\r\n" });
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    try tmp.dir.createDirPath(std.testing.io, "conf.d");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "conf.d/config.fish", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "conf.d/run.cmd", .data = "@exit /b 0\r\n" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
     if (!windows_shell.isDriveAbsolutePath(root)) return error.SkipZigTest;
 
@@ -13325,8 +16144,8 @@ test "win32 link opener opens the Windows path of an MSYS2 link, never the text 
             const text = try internal_os.local_path.testMsysPath(alloc, prefix, windows_path);
             defer alloc.free(text);
             const mapped = try internal_os.local_path.linkTarget(alloc, text, .{ .wsl = false }) orelse return error.TestUnexpectedResult;
-            defer alloc.free(mapped);
-            try std.testing.expectEqual(case.allowed, try App.isAllowedWin32OpenTarget(alloc, mapped));
+            defer mapped.deinit(alloc);
+            try std.testing.expectEqual(case.allowed, try App.isAllowedWin32OpenTarget(alloc, mapped.path));
             // What a Ctrl+click handed the opener before #514.
             try std.testing.expect(!try App.isAllowedWin32OpenTarget(alloc, text));
         }
@@ -13334,11 +16153,11 @@ test "win32 link opener opens the Windows path of an MSYS2 link, never the text 
 
     // A letter that is no drive here is refused without a lookup.
     for ("BHJKMNOPQRSTUVWY") |letter| {
-        if (internal_os.windows.driveTypeForLetter(letter) != internal_os.windows.DRIVE_NO_ROOT_DIR) continue;
+        if (internal_os.windows_ext.driveTypeForLetter(letter) != internal_os.windows_ext.DRIVE_NO_ROOT_DIR) continue;
         const text = [_]u8{ '/', std.ascii.toLower(letter), '/', 'x' };
         const mapped = try internal_os.local_path.linkTarget(alloc, &text, .{ .wsl = false }) orelse return error.TestUnexpectedResult;
-        defer alloc.free(mapped);
-        try std.testing.expect(!try App.isAllowedWin32OpenTarget(alloc, mapped));
+        defer mapped.deinit(alloc);
+        try std.testing.expect(!try App.isAllowedWin32OpenTarget(alloc, mapped.path));
         break;
     }
 }
@@ -13348,20 +16167,20 @@ test "security regression win32 link opener allows local symlinks" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "safe.txt", .data = "safe" });
-    const target = try tmp.dir.realpathAlloc(alloc, "safe.txt");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "safe.txt", .data = "safe" });
+    const target = try tmp.dir.realPathFileAlloc(std.testing.io, "safe.txt", alloc);
     defer alloc.free(target);
-    tmp.dir.symLink(target, "absolute.txt", .{}) catch |err| switch (err) {
+    tmp.dir.symLink(std.testing.io, target, "absolute.txt", .{}) catch |err| switch (err) {
         error.AccessDenied => return error.SkipZigTest,
         else => return err,
     };
-    try tmp.dir.symLink("safe.txt", "relative.txt", .{});
-    try tmp.dir.makeDir("directory");
-    try tmp.dir.writeFile(.{ .sub_path = "directory/safe.txt", .data = "safe" });
-    try tmp.dir.symLink("directory", "folder", .{ .is_directory = true });
-    try tmp.dir.symLink("cycle-b.txt", "cycle-a.txt", .{});
-    try tmp.dir.symLink("cycle-a.txt", "cycle-b.txt", .{});
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    try tmp.dir.symLink(std.testing.io, "safe.txt", "relative.txt", .{});
+    try tmp.dir.createDir(std.testing.io, "directory", .default_dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "directory/safe.txt", .data = "safe" });
+    try tmp.dir.symLink(std.testing.io, "directory", "folder", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, "cycle-b.txt", "cycle-a.txt", .{});
+    try tmp.dir.symLink(std.testing.io, "cycle-a.txt", "cycle-b.txt", .{});
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
     for ([_][]const u8{ "absolute.txt", "relative.txt", "folder/safe.txt", "folder" }) |name| {
         const path = try std.fs.path.join(alloc, &.{ root, name });
@@ -13378,15 +16197,15 @@ test "security regression win32 link opener refuses UNC symlinks and local chain
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    tmp.dir.symLink("\\\\noctty-invalid-host.invalid\\share\\safe.txt", "network.txt", .{}) catch |err| switch (err) {
+    tmp.dir.symLink(std.testing.io, "\\\\noctty-invalid-host.invalid\\share\\safe.txt", "network.txt", .{}) catch |err| switch (err) {
         error.AccessDenied => return error.SkipZigTest,
         else => return err,
     };
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
     const network = try std.fs.path.join(alloc, &.{ root, "network.txt" });
     defer alloc.free(network);
-    try tmp.dir.symLink(network, "chain.txt", .{});
+    try tmp.dir.symLink(std.testing.io, network, "chain.txt", .{});
     for ([_][]const u8{ "network.txt", "chain.txt" }) |name| {
         const path = try std.fs.path.join(alloc, &.{ root, name });
         defer alloc.free(path);
@@ -13421,12 +16240,12 @@ test "security regression win32 link opener allows known schemes and safe local 
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "a b.txt", .data = "ordinary document" });
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "a b.txt");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a b.txt", .data = "ordinary document" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a b.txt", std.testing.allocator);
     defer std.testing.allocator.free(path);
     try std.testing.expect(try App.isAllowedWin32OpenTarget(std.testing.allocator, path));
-    try tmp.dir.makeDir("directory");
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    try tmp.dir.createDir(std.testing.io, "directory", .default_dir);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     for ([_][]const u8{ "./a b.txt", "directory/../a b.txt" }) |relative| {
         const navigation = try std.fs.path.join(std.testing.allocator, &.{ root, relative });
@@ -13443,11 +16262,11 @@ test "security regression win32 link opener rejects PATHEXT siblings and path al
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "probe.cmd", .data = "@exit /b 0\r\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "safe.txt", .data = "safe" });
-    try tmp.dir.makeDir("directory");
-    try tmp.dir.writeFile(.{ .sub_path = "directory/safe.txt", .data = "safe" });
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "probe.cmd", .data = "@exit /b 0\r\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "safe.txt", .data = "safe" });
+    try tmp.dir.createDir(std.testing.io, "directory", .default_dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "directory/safe.txt", .data = "safe" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
     for ([_][]const u8{ "probe", "safe.txt.", "safe.txt ", "probe.cmd.", "probe.cmd ", "directory./safe.txt", "directory /safe.txt", "directory./../safe.txt" }) |name| {
         const path = try std.fs.path.join(alloc, &.{ root, name });
@@ -13466,12 +16285,12 @@ test "security regression win32 link opener preserves directories and extensionl
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.makeDir("directory.exe");
-    try tmp.dir.writeFile(.{ .sub_path = "README", .data = "plain text" });
-    try tmp.dir.writeFile(.{ .sub_path = "empty", .data = "" });
-    try tmp.dir.writeFile(.{ .sub_path = "binary", .data = "MZ\x00\x00" });
+    try tmp.dir.createDir(std.testing.io, "directory.exe", .default_dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "README", .data = "plain text" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "binary", .data = "MZ\x00\x00" });
     for ([_][]const u8{ "directory.exe", "README", "empty", "binary" }) |name| {
-        const path = try tmp.dir.realpathAlloc(alloc, name);
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, name, alloc);
         defer alloc.free(path);
         try std.testing.expectEqual(!std.mem.eql(u8, name, "binary"), try App.isAllowedWin32OpenTarget(alloc, path));
     }
@@ -13490,16 +16309,16 @@ test "security regression win32 link opener rejects dangerous handler files" {
     }) |extension| {
         const name = try std.fmt.allocPrint(alloc, "dangerous.{s}", .{extension});
         defer alloc.free(name);
-        try tmp.dir.writeFile(.{ .sub_path = name, .data = "fixture" });
-        const path = try tmp.dir.realpathAlloc(alloc, name);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "fixture" });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, name, alloc);
         defer alloc.free(path);
         try std.testing.expect(!try App.isAllowedWin32OpenTarget(alloc, path));
     }
     // Windows treats the whole leading-dot basename as its extension, unlike
     // std.fs.path.extension, which is intended to preserve Unix dotfiles.
     for ([_][]const u8{ ".cmd", ".rdp", ".exe", ".lnk", ".ps1" }) |name| {
-        try tmp.dir.writeFile(.{ .sub_path = name, .data = "fixture" });
-        const path = try tmp.dir.realpathAlloc(alloc, name);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "fixture" });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, name, alloc);
         defer alloc.free(path);
         try std.testing.expect(!try App.isAllowedWin32OpenTarget(alloc, path));
         std.mem.replaceScalar(u8, path, '\\', '/');
@@ -13512,7 +16331,7 @@ test "security regression win32 link opener rejects dangerous handler files" {
 /// For tests: `long` as GetShortPathNameW spells it, every component that has
 /// an 8.3 alias shortened (the parent folders too).
 const test_short_path = struct {
-    extern "kernel32" fn GetShortPathNameW(long: [*:0]const u16, short: [*]u16, len: u32) callconv(.winapi) u32;
+    const GetShortPathNameW = sys.GetShortPathNameW;
 
     fn of(alloc: Allocator, long: []const u8) ![]u8 {
         const long_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, long);
@@ -13555,8 +16374,8 @@ test "security regression win32 link opener screens the long name behind an 8.3 
         .{ .name = "photo.jpeg", .allowed = true },
         .{ .name = ".gitignore", .allowed = true },
     }) |case| {
-        try tmp.dir.writeFile(.{ .sub_path = case.name, .data = "fixture" });
-        const long = try tmp.dir.realpathAlloc(alloc, case.name);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = case.name, .data = "fixture" });
+        const long = try tmp.dir.realPathFileAlloc(std.testing.io, case.name, alloc);
         defer alloc.free(long);
         const short = try test_short_path.of(alloc, long);
         defer alloc.free(short);
@@ -13579,10 +16398,10 @@ test "security regression win32 link opener screens normalized navigation target
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "probe.cmd", .data = "@exit /b 0\r\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "binary", .data = "MZ\x00\x00" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "probe.cmd", .data = "@exit /b 0\r\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "binary", .data = "MZ\x00\x00" });
     for ([_][]const u8{ "probe.cmd", "binary" }) |name| {
-        const path = try tmp.dir.realpathAlloc(alloc, name);
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, name, alloc);
         defer alloc.free(path);
         const navigation = try std.fmt.allocPrint(alloc, "{s}\\.", .{path});
         defer alloc.free(navigation);
@@ -13645,9 +16464,9 @@ test "security regression win32 link opener refuses a hidden control decoded fro
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     // Shown as "invoicetxt.doc"; the control file differs by one character.
-    try tmp.dir.writeFile(.{ .sub_path = "invoice\u{202E}cod.txt", .data = "text" });
-    try tmp.dir.writeFile(.{ .sub_path = "invoice\u{6587}cod.txt", .data = "text" });
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "invoice\u{202E}cod.txt", .data = "text" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "invoice\u{6587}cod.txt", .data = "text" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
     for ([_]struct { []const u8, bool }{
         .{ "%E2%80%AE", false },
@@ -13698,10 +16517,10 @@ test "security regression win32 link opener dispatches the exact decoded file UR
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "a b%.txt", .data = "document" });
-    const path = try tmp.dir.realpathAlloc(alloc, "a b%.txt");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a b%.txt", .data = "document" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "a b%.txt", alloc);
     defer alloc.free(path);
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
     std.mem.replaceScalar(u8, root, '\\', '/');
     const uri = try std.fmt.allocPrint(alloc, "file://localhost/{s}/a%20b%25.txt", .{root});
@@ -13736,14 +16555,14 @@ test "security regression win32 link opener dispatches the exact decoded file UR
 
 test "security regression win32 link opener PATHEXT live probe on hidden desktop" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
-    const enabled = std.process.getEnvVarOwned(std.testing.allocator, "NOCTTY_RUN_LINK_PATHEXT_PROBE") catch return error.SkipZigTest;
+    const enabled = std.testing.environ.getAlloc(std.testing.allocator, "NOCTTY_RUN_LINK_PATHEXT_PROBE") catch return error.SkipZigTest;
     defer std.testing.allocator.free(enabled);
     if (!std.mem.eql(u8, enabled, "1")) return error.SkipZigTest;
 
     const Probe = struct {
-        extern "user32" fn CreateDesktopW(name: [*:0]const u16, device: ?*anyopaque, mode: ?*anyopaque, flags: u32, access: u32, attributes: ?*anyopaque) callconv(.winapi) ?*anyopaque;
-        extern "user32" fn SetThreadDesktop(desktop: *anyopaque) callconv(.winapi) BOOL;
-        extern "user32" fn CloseDesktop(desktop: *anyopaque) callconv(.winapi) BOOL;
+        const CreateDesktopW = sys.CreateDesktopW;
+        const SetThreadDesktop = sys.SetThreadDesktop;
+        const CloseDesktop = sys.CloseDesktop;
 
         calls: usize = 0,
         fn dispatch(self: *@This(), target: []const u8) !void {
@@ -13758,18 +16577,18 @@ test "security regression win32 link opener PATHEXT live probe on hidden desktop
         }
         /// Waits up to five seconds for `probe.cmd` to write its marker, then
         /// removes it for the next check.
-        fn expectMarker(dir: std.fs.Dir) !void {
+        fn expectMarker(dir: std.Io.Dir) !void {
             var seen = false;
             for (0..100) |_| {
-                dir.access("marker", .{}) catch {
-                    std.Thread.sleep(50 * std.time.ns_per_ms);
+                dir.access(std.testing.io, "marker", .{}) catch {
+                    std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch {};
                     continue;
                 };
                 seen = true;
                 break;
             }
             try std.testing.expect(seen);
-            try dir.deleteFile("marker");
+            try dir.deleteFile(std.testing.io, "marker");
         }
         fn run(desktop: *anyopaque, result: *anyerror!void) void {
             result.* = body(desktop);
@@ -13781,8 +16600,8 @@ test "security regression win32 link opener PATHEXT live probe on hidden desktop
             defer tmp.cleanup();
             // This is the only executable supplied to ShellExecute: a harmless
             // marker command inside this test's own temporary directory.
-            try tmp.dir.writeFile(.{ .sub_path = "probe.cmd", .data = "@echo off\r\necho ran>\"%~dp0marker\"\r\nexit /b 0\r\n" });
-            const root = try tmp.dir.realpathAlloc(alloc, ".");
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "probe.cmd", .data = "@echo off\r\necho ran>\"%~dp0marker\"\r\nexit /b 0\r\n" });
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
             defer alloc.free(root);
             const path = try std.fs.path.join(alloc, &.{ root, "probe" });
             defer alloc.free(path);
@@ -13795,7 +16614,7 @@ test "security regression win32 link opener PATHEXT live probe on hidden desktop
                 var probe: @This() = .{};
                 try std.testing.expectError(error.OpenUrlRejected, App.openWin32Target(alloc, &probe, path, dispatch));
                 try std.testing.expectEqual(@as(usize, 0), probe.calls);
-                try std.testing.expectError(error.FileNotFound, tmp.dir.access("marker", .{}));
+                try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "marker", .{}));
             }
             const uri = try std.fmt.allocPrint(alloc, "file:///{s}", .{path});
             defer alloc.free(uri);
@@ -13804,9 +16623,9 @@ test "security regression win32 link opener PATHEXT live probe on hidden desktop
             var probe: @This() = .{};
             try std.testing.expectError(error.OpenUrlRejected, App.openWin32Target(alloc, &probe, uri, dispatch));
             try std.testing.expectEqual(@as(usize, 0), probe.calls);
-            try std.testing.expectError(error.FileNotFound, tmp.dir.access("marker", .{}));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "marker", .{}));
 
-            try tmp.dir.copyFile("probe.cmd", tmp.dir, ".cmd", .{});
+            try tmp.dir.copyFile("probe.cmd", tmp.dir, ".cmd", std.testing.io, .{});
             const dotfile = try std.fs.path.join(alloc, &.{ root, ".cmd" });
             defer alloc.free(dotfile);
             try shell(dotfile);
@@ -13818,7 +16637,7 @@ test "security regression win32 link opener PATHEXT live probe on hidden desktop
             defer alloc.free(dotfile_uri);
             try std.testing.expectError(error.OpenUrlRejected, App.openWin32Target(alloc, &probe, dotfile_uri, dispatch));
             try std.testing.expectEqual(@as(usize, 0), probe.calls);
-            try std.testing.expectError(error.FileNotFound, tmp.dir.access("marker", .{}));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "marker", .{}));
         }
     };
     const name = try std.fmt.allocPrint(std.testing.allocator, "noctty-link-probe-{}", .{windows.GetCurrentProcessId()});
@@ -13833,14 +16652,14 @@ test "security regression win32 link opener PATHEXT live probe on hidden desktop
     try result;
     // A successful filtered build is not proof this named test ran. The
     // wrapper supplies a fresh receipt path and requires this final sentinel.
-    const receipt_path = try std.process.getEnvVarOwned(std.testing.allocator, "NOCTTY_LINK_PATHEXT_PROBE_RECEIPT");
+    const receipt_path = try std.testing.environ.getAlloc(std.testing.allocator, "NOCTTY_LINK_PATHEXT_PROBE_RECEIPT");
     defer std.testing.allocator.free(receipt_path);
     if (!windows_shell.isSafeWindowsPath(receipt_path) or
         !windows_shell.isDriveAbsolutePath(receipt_path) or
         internal_os.path.isNetworkOrDevicePath(receipt_path)) return error.UnsafeProbeReceiptPath;
-    const receipt = try std.fs.createFileAbsolute(receipt_path, .{ .exclusive = true });
-    defer receipt.close();
-    try receipt.writeAll("NOCTTY_LINK_PATHEXT_PROBE_COMPLETE\n");
+    const receipt = try std.Io.Dir.createFileAbsolute(std.testing.io, receipt_path, .{ .exclusive = true });
+    defer receipt.close(std.testing.io);
+    try receipt.writeStreamingAll(std.testing.io, "NOCTTY_LINK_PATHEXT_PROBE_COMPLETE\n");
 }
 
 test "win32 recovery ready marker keeps retrying transient write failures" {
@@ -14090,4 +16909,3744 @@ test "win32 gotoSplitFallback maps only previous and next" {
     try std.testing.expect(App.gotoSplitFallbackDirection(.next) != null);
     try std.testing.expect(App.gotoSplitFallbackDirection(.left) == null);
     try std.testing.expect(App.gotoSplitFallbackDirection(.right) == null);
+}
+
+/// A window of tabs for the tab move tests: the first window, then a tab
+/// per entry of `more`, each split right when its entry is true, each
+/// activated as the app activates what it opens.
+const TabMoveFixture = struct {
+    fixture: *win32.WindowStartTestApp,
+
+    fn window(self: TabMoveFixture, tabs: usize, split_second: bool) !*Host {
+        const app = &self.fixture.app;
+        try app.createWindow(default_title);
+        const first = self.fixture.newest();
+        const host = first.host.?;
+        var i: usize = 1;
+        while (i < tabs) : (i += 1) {
+            const tab = try app.createWindowSurface(&app.config, default_title, .{ .host_id = host.id });
+            app.activateSurface(tab);
+            if (i == 1 and split_second) {
+                const found = Host.findTabForSurface(tab).?;
+                const split = try app.createWindowSurface(&app.config, default_title, .{
+                    .host_id = host.id,
+                    .tab_id = found.tab.id,
+                    .clone_state_from = tab,
+                    .split_direction = .right,
+                });
+                app.activateSurface(split);
+            }
+        }
+        return host;
+    }
+
+    /// The posted move, run as the message loop would run it.
+    fn runPosted(host: *Host) void {
+        var msg: MSG = undefined;
+        if (host.hwnd) |hwnd| _ = sys.PeekMessageW(&msg, hwnd, c.WM_WINHOSTTY_TAB_MOVE, c.WM_WINHOSTTY_TAB_MOVE, c.PM_REMOVE);
+        host.app.drainPendingTabMoves();
+    }
+};
+
+/// The index of `host`'s split tab (two leaves), the one the divider-hover
+/// test moves.
+fn testSplitTabIndex(host: *Host) ?usize {
+    for (host.tabs.items, 0..) |*tab, i| {
+        if (tab.leafCount() == 2) return i;
+    }
+    return null;
+}
+
+test "win32 a split tab moved to another window and back does not bring back the divider hover cached before the move" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            // A, then B split into B1 | B2, in front.
+            const source = try setup.window(2, true);
+            const target = try setup.window(1, false);
+            _ = source.activateTabIndex(1);
+            const moving = &source.tabs.items[1];
+            try std.testing.expectEqual(@as(usize, 2), moving.leafCount());
+            const old_id = moving.id;
+            const generation = moving.tree.generation;
+
+            // With no cursor position (a private desktop), WM_SETCURSOR goes
+            // by the divider the host's last WM_MOUSEMOVE was over: cached
+            // for B's tree, it shows (the control).
+            source.test_pane_divider_no_cursor_pos = true;
+            source.pane_divider_hover = .{ .layout = .horizontal, .tab_id = old_id, .generation = generation };
+            const set_cursor: LPARAM = c.HTCLIENT | (c.WM_MOUSEMOVE << 16);
+            try std.testing.expect(source.handlePaneDividerMessage(c.WM_SETCURSOR, @intFromPtr(source.hwnd.?), set_cursor));
+
+            // B goes to the other window and comes back through the move
+            // itself (`App.moveTabToWindow`), with its tree.
+            try std.testing.expect(try app.moveTabToWindow(source, source.findTabIndexById(old_id).?, .{ .host = .{ .host = target, .index = target.tabs.items.len } }));
+            try app.validateShellNativeMapping();
+            const there = testSplitTabIndex(target) orelse return error.TestTabNotMoved;
+            try std.testing.expect(try app.moveTabToWindow(target, there, .{ .host = .{ .host = source, .index = source.tabs.items.len } }));
+            try app.validateShellNativeMapping();
+            const back = testSplitTabIndex(source) orelse return error.TestTabNotMoved;
+            // The move shows it in front, and the hover cached before the
+            // move is still there for the check below to refuse.
+            try std.testing.expectEqual(back, source.active_tab);
+            try std.testing.expect(source.pane_divider_hover != null);
+            const returned = &source.tabs.items[back];
+
+            // The same tree, so the same generation, under a new id: the
+            // hover cached before the move must not show for it (Sol,
+            // council round 2 on #702).
+            try std.testing.expectEqual(generation, returned.tree.generation);
+            try std.testing.expect(returned.id != old_id);
+            try std.testing.expectEqual(@as(usize, 2), returned.leafCount());
+            try std.testing.expect(!source.handlePaneDividerMessage(c.WM_SETCURSOR, @intFromPtr(source.hwnd.?), set_cursor));
+        }
+    }.body);
+}
+
+test "win32 a tab torn off into a new window keeps its panes, split, zoom and windows, and the window it left fronts its neighbour" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            // A, B (split into B1 | B2, zoomed on B2, ratio 0.3), C.
+            const source = try setup.window(3, true);
+            try std.testing.expectEqual(@as(usize, 3), source.tabs.items.len);
+            const tab_a = source.tabs.items[0].focusedSurface().?;
+            const tab_c = source.tabs.items[2].focusedSurface().?;
+            const moving = &source.tabs.items[1];
+            try std.testing.expectEqual(@as(usize, 2), moving.leafCount());
+            var leaves: [2]*Surface = undefined;
+            var it = moving.tree.iterator();
+            var n: usize = 0;
+            while (it.next()) |entry| : (n += 1) leaves[n] = entry.view;
+            const panes = [_]HWND{ leaves[0].hwnd.?, leaves[1].hwnd.? };
+            // A ratio of its own, set as a drag of the divider leaves it.
+            switch (@constCast(moving.tree.nodes)[0]) {
+                .split => |*split| split.ratio = 0.3,
+                .leaf => return error.TestExpectedSplit,
+            }
+            moving.tree.zoom(moving.findHandle(leaves[1]).?);
+            moving.focused = moving.findHandle(leaves[1]).?;
+            const shell_tab = moving.shell_id.?;
+            _ = source.activateTabIndex(1);
+            try app.validateShellNativeMapping();
+
+            try std.testing.expect(try app.moveTabToWindow(source, 1, .{ .new_window = null }));
+
+            // A new window, in front, holding B: the same panes and windows,
+            // split as they were, zoomed as they were.
+            try std.testing.expectEqual(@as(usize, 2), app.registry.hosts.items.len);
+            const target = leaves[0].host.?;
+            try std.testing.expect(target != source);
+            try std.testing.expectEqual(target, leaves[1].host.?);
+            try std.testing.expectEqual(@as(usize, 1), target.tabs.items.len);
+            const moved = &target.tabs.items[0];
+            try std.testing.expect(moved.shell_id.?.eql(shell_tab));
+            try std.testing.expect(moved.findHandle(leaves[0]) != null and moved.findHandle(leaves[1]) != null);
+            switch (moved.tree.nodes[0]) {
+                .split => |split| try std.testing.expectApproxEqAbs(@as(f32, 0.3), @as(f32, split.ratio), 0.01),
+                .leaf => return error.TestExpectedSplit,
+            }
+            try std.testing.expectEqual(moved.findHandle(leaves[1]), moved.tree.zoomed);
+            try std.testing.expectEqual(leaves[1], moved.focusedSurface().?);
+            for (panes, leaves) |pane, leaf| {
+                try std.testing.expectEqual(pane, leaf.hwnd.?);
+                try std.testing.expectEqual(target.hwnd.?, sys.GetParent(pane).?);
+                try std.testing.expectEqual(target.id, leaf.host_id);
+            }
+            try std.testing.expect(sys.IsWindowVisible(target.hwnd.?) != 0);
+            // Zoomed: only the zoomed pane shows.
+            try std.testing.expect(leaves[1].window_visible);
+            try std.testing.expect(!leaves[0].window_visible);
+            // It took nothing of the config's maximize or fullscreen.
+            try std.testing.expect(!target.top_level.isFullscreen());
+            try std.testing.expect(sys.IsZoomed(target.hwnd.?) == 0);
+
+            // The source keeps A and C, and C, beside B, is in front.
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try std.testing.expectEqual(tab_a, source.tabs.items[0].focusedSurface().?);
+            try std.testing.expectEqual(tab_c, source.tabs.items[1].focusedSurface().?);
+            try std.testing.expectEqual(@as(usize, 1), source.active_tab);
+            try std.testing.expect(tab_c.window_visible);
+            try app.validateShellNativeMapping();
+
+            // The session sees two windows: the source with two tabs, the
+            // new one with B's two panes.
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const state = try app.buildSessionState(arena.allocator(), 0);
+            try std.testing.expectEqual(@as(usize, 2), state.windows.len);
+            var tabs_seen: usize = 0;
+            for (state.windows) |saved| tabs_seen += saved.tabs.len;
+            try std.testing.expectEqual(@as(usize, 3), tabs_seen);
+        }
+    }.body);
+}
+
+test "win32 a tab moved into another window lands at its place in front, and the window it emptied closes" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const lone_host = try setup.window(1, false);
+            const lone = lone_host.activeSurface().?;
+            const lone_hwnd = lone.hwnd.?;
+            const target = try setup.window(2, false);
+            const x = target.tabs.items[0].focusedSurface().?;
+            const y = target.tabs.items[1].focusedSurface().?;
+            const lone_host_id = lone_host.id;
+
+            // Not into the window it is in, and a tab drop never into the
+            // quick terminal.
+            try std.testing.expect(!try app.moveTabToWindow(lone_host, 0, .{ .host = .{ .host = lone_host, .index = 0 } }));
+            // An only tab is already alone in its window.
+            try std.testing.expect(!try app.moveTabToWindow(lone_host, 0, .{ .new_window = null }));
+
+            try std.testing.expect(try app.moveTabToWindow(lone_host, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            try std.testing.expect(app.registry.findHostById(lone_host_id) == null);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try std.testing.expectEqual(@as(usize, 3), target.tabs.items.len);
+            try std.testing.expectEqual(x, target.tabs.items[0].focusedSurface().?);
+            try std.testing.expectEqual(lone, target.tabs.items[1].focusedSurface().?);
+            try std.testing.expectEqual(y, target.tabs.items[2].focusedSurface().?);
+            try std.testing.expectEqual(@as(usize, 1), target.active_tab);
+            try std.testing.expectEqual(target, lone.host.?);
+            try std.testing.expectEqual(lone_hwnd, lone.hwnd.?);
+            try std.testing.expectEqual(target.hwnd.?, sys.GetParent(lone_hwnd).?);
+            try std.testing.expect(lone.window_visible);
+            try std.testing.expect(!x.window_visible and !y.window_visible);
+            // Tab ids are the window's own: no two alike.
+            try std.testing.expect(target.tabs.items[0].id != target.tabs.items[1].id and
+                target.tabs.items[1].id != target.tabs.items[2].id and target.tabs.items[0].id != target.tabs.items[2].id);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 moving a tab clears both windows' undo history, so an undo after it brings nothing back" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            const target = try setup.window(2, false);
+            // A closed tab in each window waits in undo history. The move
+            // disposes them, and `destroy` unregisters only a surface whose
+            // core it stopped (`WindowStartTestApp.closeWindow`).
+            fixture.core_app.deleteSurface(source.tabs.items[0].focusedSurface().?);
+            fixture.core_app.deleteSurface(target.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(source, 0));
+            try std.testing.expect(try app.closeTabUndoable(target, 0));
+            try std.testing.expect(source.hasStructuralHistory());
+            try std.testing.expect(target.hasStructuralHistory());
+            const windows_before = app.registry.windows.items.len;
+
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 0 } }));
+            // The closed tabs' terminals end now, as at their undo timeout.
+            try std.testing.expect(!source.hasStructuralHistory());
+            try std.testing.expect(!target.hasStructuralHistory());
+            try std.testing.expectEqual(windows_before - 2, app.registry.windows.items.len);
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 2), target.tabs.items.len);
+            // Undo has nothing structural to replay in either window.
+            try std.testing.expect(source.peekStructuralUndo() == null and target.peekStructuralUndo() == null);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 move_tab_to_new_window moves the tab from the message loop, and does nothing for an only tab" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const lone_host = try setup.window(1, false);
+            const lone = lone_host.activeSurface().?;
+            try std.testing.expect(!try app.performAction(.{ .surface = lone.core() }, .move_tab_to_new_window, {}));
+            try std.testing.expect(app.pendingTabMoveCount(lone_host) == 0);
+
+            const source = try setup.window(2, false);
+            // A window the fixture made after the first is a `CW_USEDEFAULT`
+            // 1280x800, which on a small CI screen fills the work area, so a
+            // cascade step had no room and the new window sat on its source
+            // (CI run 42542639547). Put it where there is room to step.
+            const monitor = sys.MonitorFromWindow(source.hwnd.?, c.MONITOR_DEFAULTTONEAREST) orelse return error.TestNoMonitor;
+            var info: sys.MONITORINFO = std.mem.zeroes(sys.MONITORINFO);
+            info.cbSize = @sizeOf(sys.MONITORINFO);
+            try std.testing.expect(sys.GetMonitorInfoW(monitor, &info) != 0);
+            const work = info.rcWork;
+            try std.testing.expect(sys.SetWindowPos(source.hwnd.?, null, work.left + 100, work.top + 80, 480, 320, c.SWP_NOZORDER | c.SWP_NOACTIVATE) != 0);
+            const front = source.activeSurface().?;
+            try std.testing.expect(try app.performAction(.{ .surface = front.core() }, .move_tab_to_new_window, {}));
+            // Nothing moves inside the key binding's call.
+            try std.testing.expectEqual(source, front.host.?);
+            try std.testing.expect(app.pendingTabMoveCount(source) != 0);
+            TabMoveFixture.runPosted(source);
+            try std.testing.expect(app.pendingTabMoveCount(source) == 0);
+            try std.testing.expect(front.host.? != source);
+            try std.testing.expectEqual(@as(usize, 3), app.registry.hosts.items.len);
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), front.host.?.tabs.items.len);
+            // One cascade step off its source, at its size, as a new window
+            // from it.
+            var source_rect: RECT = undefined;
+            var moved_rect: RECT = undefined;
+            try std.testing.expect(sys.GetWindowRect(source.hwnd.?, &source_rect) != 0);
+            try std.testing.expect(sys.GetWindowRect(front.host.?.hwnd.?, &moved_rect) != 0);
+            const step = window_start.cascadeStep(sys.GetDpiForWindow(source.hwnd.?));
+            try std.testing.expectEqual(source_rect.left + step, moved_rect.left);
+            try std.testing.expectEqual(source_rect.top + step, moved_rect.top);
+            try std.testing.expectEqual(source_rect.right - source_rect.left, moved_rect.right - moved_rect.left);
+            try std.testing.expectEqual(source_rect.bottom - source_rect.top, moved_rect.bottom - moved_rect.top);
+            try app.validateShellNativeMapping();
+
+            // A request whose tab has gone does nothing.
+            _ = app.requestTabMove(source, 999, .{ .new_window = null });
+            app.drainPendingTabMoves();
+            try std.testing.expectEqual(@as(usize, 3), app.registry.hosts.items.len);
+        }
+    }.body);
+}
+
+test "win32 a tab dragged out of its window tears off where it is dropped, and Esc ends a drag where it began" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn post(button: HWND, msg: UINT, x: i32, y: i32) void {
+            const lx: u32 = @as(u16, @bitCast(@as(i16, @truncate(x))));
+            const ly: u32 = @as(u16, @bitCast(@as(i16, @truncate(y))));
+            _ = sys.SendMessageW(button, msg, if (msg == c.WM_LBUTTONUP) 0 else 1, @bitCast(@as(usize, (ly << 16) | lx)));
+        }
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            try source.layout();
+            const dragged = source.tabs.items[1].focusedSurface().?;
+            const button = source.tabs.items[1].button_hwnd orelse return error.TestNoTabButton;
+            var client: RECT = undefined;
+            try std.testing.expect(sys.GetClientRect(source.hwnd.?, &client) != 0);
+
+            // Esc: down on tab 2, out past the bottom of the window, Esc.
+            post(button, c.WM_LBUTTONDOWN, 20, 10);
+            post(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            try std.testing.expect(source.tab_drag_target == .new_window);
+            const escape: MSG = .{ .hwnd = dragged.hwnd.?, .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE, .lParam = 0, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(app.cancelTabDragForKey(&escape));
+            try std.testing.expect(source.tab_drag_index == null);
+            try std.testing.expect(source.tab_drag_target == .stay);
+            post(button, c.WM_LBUTTONUP, 20, client.bottom + 200);
+            try std.testing.expect(app.pendingTabMoveCount(source) == 0);
+            try std.testing.expectEqual(@as(usize, 3), source.tabs.items.len);
+            try std.testing.expectEqual(source, dragged.host.?);
+            // Esc with no drag is the terminal's.
+            try std.testing.expect(!app.cancelTabDragForKey(&escape));
+
+            // The same drag, released: a new window under the pointer.
+            post(button, c.WM_LBUTTONDOWN, 20, 10);
+            post(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            try std.testing.expect(source.tab_drag_target == .new_window);
+            post(button, c.WM_LBUTTONUP, 20, client.bottom + 200);
+            try std.testing.expect(app.pendingTabMoveCount(source) != 0);
+            var drop_at: POINT = .{ .x = 20, .y = client.bottom + 200 };
+            _ = sys.ClientToScreen(button, &drop_at);
+            TabMoveFixture.runPosted(source);
+            const target = dragged.host.?;
+            try std.testing.expect(target != source);
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            var placed: RECT = undefined;
+            try std.testing.expect(sys.GetWindowRect(target.hwnd.?, &placed) != 0);
+            // Under the pointer, unless the work area pushed it in.
+            const monitor = sys.MonitorFromPoint(drop_at, c.MONITOR_DEFAULTTONEAREST).?;
+            var info: sys.MONITORINFO = std.mem.zeroes(sys.MONITORINFO);
+            info.cbSize = @sizeOf(sys.MONITORINFO);
+            try std.testing.expect(sys.GetMonitorInfoW(monitor, &info) != 0);
+            if (drop_at.y + 1 < info.rcWork.bottom) {
+                try std.testing.expect(placed.left <= drop_at.x and drop_at.x < placed.right);
+                try std.testing.expect(placed.top <= drop_at.y and drop_at.y < placed.bottom);
+            }
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a tab dragged onto another window's strip moves there at the pointer, with a bar showing where" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn post(button: HWND, msg: UINT, x: i32, y: i32) void {
+            const lx: u32 = @as(u16, @bitCast(@as(i16, @truncate(x))));
+            const ly: u32 = @as(u16, @bitCast(@as(i16, @truncate(y))));
+            _ = sys.SendMessageW(button, msg, if (msg == c.WM_LBUTTONUP) 0 else 1, @bitCast(@as(usize, (ly << 16) | lx)));
+        }
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(2, false);
+            // Side by side, so neither covers the other's strip.
+            var source_rect: RECT = undefined;
+            try std.testing.expect(sys.GetWindowRect(source.hwnd.?, &source_rect) != 0);
+            _ = sys.SetWindowPos(target.hwnd.?, null, source_rect.right + 40, source_rect.top, 640, 480, c.SWP_NOZORDER | c.SWP_NOACTIVATE);
+            try source.layout();
+            try target.layout();
+            const dragged = source.tabs.items[0].focusedSurface().?;
+            const button = source.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const strip = target.tabStripScreenRect() orelse return error.TestNoTabStrip;
+            // Left of the target's first tab's middle: it goes first.
+            const at: POINT = .{ .x = strip.left + 4, .y = strip.top + @divTrunc(strip.bottom - strip.top, 2) };
+            var local = at;
+            _ = sys.ScreenToClient(button, &local);
+
+            post(button, c.WM_LBUTTONDOWN, 20, 10);
+            post(button, c.WM_MOUSEMOVE, local.x, local.y);
+            switch (source.tab_drag_target) {
+                .window => |over| {
+                    try std.testing.expectEqual(target.id, over.host_id);
+                    try std.testing.expectEqual(@as(usize, 0), over.index);
+                },
+                else => return error.TestExpectedWindowTarget,
+            }
+            try std.testing.expect(target.tab_insert_marker_hwnd != null);
+            try std.testing.expect(sys.IsWindowVisible(target.tab_insert_marker_hwnd.?) != 0);
+            post(button, c.WM_LBUTTONUP, local.x, local.y);
+            // The bar goes with the drag.
+            try std.testing.expect(sys.IsWindowVisible(target.tab_insert_marker_hwnd.?) == 0);
+            TabMoveFixture.runPosted(source);
+            try std.testing.expectEqual(target, dragged.host.?);
+            try std.testing.expectEqual(dragged, target.tabs.items[0].focusedSurface().?);
+            try std.testing.expectEqual(@as(usize, 3), target.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+fn testWindowData(hwnd: HWND) usize {
+    return @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWLP_USERDATA));
+}
+
+test "win32 a moved pane's search bar answers to its new window, and no child of it names the window it left" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        var freed: usize = 0;
+        var named_freed: usize = 0;
+
+        fn visit(child: HWND, _: LPARAM) callconv(.winapi) BOOL {
+            if (testWindowData(child) == freed) named_freed += 1;
+            return 1;
+        }
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const first = try setup.window(2, false);
+            const target = try setup.window(2, false);
+            // The search bar is made before the tab moves.
+            const pane = first.activeSurface().?;
+            try pane.ensureSearchBarControls();
+            const edit = pane.search_bar_edit_hwnd.?;
+            const buttons = [_]HWND{
+                pane.search_bar_prev_hwnd.?, pane.search_bar_next_hwnd.?, pane.search_bar_regex_hwnd.?,
+                pane.search_bar_case_hwnd.?, pane.search_bar_word_hwnd.?, pane.search_bar_close_hwnd.?,
+            };
+            const frame = pane.search_bar_bg_hwnd.?;
+            const chip = pane.search_bar_results_hwnd.?;
+            try std.testing.expectEqual(@intFromPtr(first), testWindowData(edit));
+
+            // A tear-off: the controls answer to the new window.
+            try std.testing.expect(try app.moveTabToWindow(first, first.active_tab, .{ .new_window = null }));
+            const source = pane.host.?;
+            try std.testing.expect(source != first);
+            try std.testing.expectEqual(@intFromPtr(source), testWindowData(edit));
+            for (buttons) |button| try std.testing.expectEqual(@intFromPtr(source), testWindowData(button));
+            try std.testing.expectEqual(pane, source.searchControlSurface(edit).?);
+            // The frame and the results chip name the pane, which moved with them.
+            try std.testing.expectEqual(@intFromPtr(pane), testWindowData(frame));
+            try std.testing.expectEqual(@intFromPtr(pane), testWindowData(chip));
+
+            // Then the torn-off window's only tab joins the other window,
+            // and the torn-off window is freed.
+            freed = @intFromPtr(source);
+            named_freed = 0;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 0 } }));
+            try std.testing.expectEqual(target, pane.host.?);
+            try std.testing.expectEqual(@intFromPtr(pane), testWindowData(frame));
+            try std.testing.expectEqual(@intFromPtr(pane), testWindowData(chip));
+            // The edit and the buttons find their pane through their window.
+            try std.testing.expectEqual(@intFromPtr(target), testWindowData(edit));
+            for (buttons) |button| try std.testing.expectEqual(@intFromPtr(target), testWindowData(button));
+            try std.testing.expectEqual(pane, target.searchControlSurface(edit).?);
+            for (buttons) |button| try std.testing.expectEqual(pane, target.searchControlSurface(button).?);
+            // Nothing in the window names the freed one.
+            _ = sys.EnumChildWindows(target.hwnd.?, &visit, 0);
+            try std.testing.expectEqual(@as(usize, 0), named_freed);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a tab dragged over another window on top of its own goes to the one on top" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn post(button: HWND, msg: UINT, x: i32, y: i32) void {
+            const lx: u32 = @as(u16, @bitCast(@as(i16, @truncate(x))));
+            const ly: u32 = @as(u16, @bitCast(@as(i16, @truncate(y))));
+            _ = sys.SendMessageW(button, msg, if (msg == c.WM_LBUTTONUP) 0 else 1, @bitCast(@as(usize, (ly << 16) | lx)));
+        }
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(2, false);
+            var source_rect: RECT = undefined;
+            try std.testing.expect(sys.GetWindowRect(source.hwnd.?, &source_rect) != 0);
+            // The target over the middle of the source, above it (an
+            // always-on-top window, or simply one in front).
+            _ = sys.SetWindowPos(target.hwnd.?, @ptrFromInt(@as(usize, @bitCast(@as(isize, -1)))), source_rect.left + 120, source_rect.top + 160, 420, 260, c.SWP_NOACTIVATE);
+            try source.layout();
+            try target.layout();
+            const button = source.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const strip = target.tabStripScreenRect() orelse return error.TestNoTabStrip;
+            const at: POINT = .{ .x = strip.left + 4, .y = strip.top + @divTrunc(strip.bottom - strip.top, 2) };
+            var local = at;
+            _ = sys.ScreenToClient(button, &local);
+
+            post(button, c.WM_LBUTTONDOWN, 20, 10);
+            post(button, c.WM_MOUSEMOVE, local.x, local.y);
+            switch (source.tab_drag_target) {
+                .window => |over| try std.testing.expectEqual(target.id, over.host_id),
+                else => return error.TestExpectedWindowTarget,
+            }
+            // The source over the target instead: the source covers that
+            // strip, and the drag stays where it is.
+            _ = sys.SetWindowPos(target.hwnd.?, @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))), 0, 0, 0, 0, c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE);
+            _ = sys.SetWindowPos(target.hwnd.?, source.hwnd.?, 0, 0, 0, 0, c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE);
+            post(button, c.WM_MOUSEMOVE, local.x + 1, local.y);
+            try std.testing.expect(source.tab_drag_target != .window);
+            post(button, c.WM_LBUTTONUP, local.x + 1, local.y);
+        }
+    }.body);
+}
+
+test "win32 a torn-off window keeps its size while its moved pane's font changes" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        var before: RECT = undefined;
+        var after: RECT = undefined;
+        var ran = false;
+
+        /// What the core does as the moved pane takes the new window's DPI
+        /// with `window-width`/`window-height` set: an `initial_size` from
+        /// its new font (`Surface.recomputeInitialSize`).
+        fn activating(host: *Host, pane: *Surface) anyerror!void {
+            ran = true;
+            if (sys.GetWindowRect(host.hwnd.?, &before) == 0) return error.TestNoRect;
+            _ = try pane.app.performAction(.{ .surface = pane.core() }, .initial_size, .{ .width = 300, .height = 200 });
+            if (sys.GetWindowRect(host.hwnd.?, &after) == 0) return error.TestNoRect;
+        }
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const pane = source.activeSurface().?;
+            ran = false;
+            App.test_tab_move_activating = &activating;
+            defer App.test_tab_move_activating = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 1, .{ .new_window = null }));
+            try std.testing.expect(ran);
+            try std.testing.expectEqualDeep(before, after);
+            // The size is still the pane's, for `reset_window_size`.
+            try std.testing.expectEqual(@as(u32, 300), pane.metrics.default_client_size.?.width);
+            // After the move it resizes its window again, as any pane does.
+            var resized: RECT = undefined;
+            _ = try app.performAction(.{ .surface = pane.core() }, .initial_size, .{ .width = 320, .height = 220 });
+            try std.testing.expect(sys.GetWindowRect(pane.host.?.hwnd.?, &resized) != 0);
+            try std.testing.expect(!std.meta.eql(resized, after));
+        }
+    }.body);
+}
+
+test "win32 a tab drag's label is a live UIA element that speaks when what a drop does changes, and the insert bar is decorative" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn post(button: HWND, msg: UINT, x: i32, y: i32) void {
+            const lx: u32 = @as(u16, @bitCast(@as(i16, @truncate(x))));
+            const ly: u32 = @as(u16, @bitCast(@as(i16, @truncate(y))));
+            _ = sys.SendMessageW(button, msg, if (msg == c.WM_LBUTTONUP) 0 else 1, @bitCast(@as(usize, (ly << 16) | lx)));
+        }
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(2, false);
+            var source_rect: RECT = undefined;
+            try std.testing.expect(sys.GetWindowRect(source.hwnd.?, &source_rect) != 0);
+            _ = sys.SetWindowPos(target.hwnd.?, null, source_rect.right + 40, source_rect.top, 640, 480, c.SWP_NOZORDER | c.SWP_NOACTIVATE);
+            try source.layout();
+            try target.layout();
+            const button = source.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const strip = target.tabStripScreenRect() orelse return error.TestNoTabStrip;
+            var on_strip: POINT = .{ .x = strip.left + 4, .y = strip.top + @divTrunc(strip.bottom - strip.top, 2) };
+            _ = sys.ScreenToClient(button, &on_strip);
+            var client: RECT = undefined;
+            try std.testing.expect(sys.GetClientRect(source.hwnd.?, &client) != 0);
+
+            const spoken = win32_uia.events.testing_live_regions;
+            App.test_tab_drag_label_shown_when_spoken = null;
+            defer App.test_tab_drag_label_shown_when_spoken = null;
+            post(button, c.WM_LBUTTONDOWN, 20, 10);
+            // Out of the window: "New window", said once however far it goes,
+            // and said with the label, made just now, already on screen.
+            post(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            try std.testing.expectEqual(@as(?bool, true), App.test_tab_drag_label_shown_when_spoken);
+            post(button, c.WM_MOUSEMOVE, 24, client.bottom + 210);
+            post(button, c.WM_MOUSEMOVE, 28, client.bottom + 220);
+            try std.testing.expectEqual(spoken + 1, win32_uia.events.testing_live_regions);
+            try std.testing.expect(app.tab_drag_preview_uia_provider != null);
+            try std.testing.expectEqualStrings("New window", app.tabDragLabelAction());
+            // Over the other window's strip: "Move to this window", once.
+            post(button, c.WM_MOUSEMOVE, on_strip.x, on_strip.y);
+            post(button, c.WM_MOUSEMOVE, on_strip.x + 1, on_strip.y);
+            try std.testing.expectEqual(spoken + 2, win32_uia.events.testing_live_regions);
+            try std.testing.expectEqualStrings("Move to this window", app.tabDragLabelAction());
+            try std.testing.expect(target.tab_insert_marker_uia_provider != null);
+            // Back inside the window the label hides; out again, it is said
+            // again, shown again first.
+            App.test_tab_drag_label_shown_when_spoken = null;
+            post(button, c.WM_MOUSEMOVE, 20, 10);
+            try std.testing.expectEqual(spoken + 2, win32_uia.events.testing_live_regions);
+            post(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            try std.testing.expectEqual(spoken + 3, win32_uia.events.testing_live_regions);
+            try std.testing.expectEqual(@as(?bool, true), App.test_tab_drag_label_shown_when_spoken);
+            post(button, c.WM_LBUTTONUP, 20, 10);
+            TabMoveFixture.runPosted(source);
+        }
+    }.body);
+}
+
+fn testPostTabMouse(button: HWND, msg: UINT, x: i32, y: i32) void {
+    const lx: u32 = @as(u16, @bitCast(@as(i16, @truncate(x))));
+    const ly: u32 = @as(u16, @bitCast(@as(i16, @truncate(y))));
+    _ = sys.SendMessageW(button, msg, if (msg == c.WM_LBUTTONUP) 0 else 1, @bitCast(@as(usize, (ly << 16) | lx)));
+}
+
+/// The middle of tab `index`'s button, in `from`'s client coordinates.
+fn testTabMiddleIn(host: *Host, index: usize, from: HWND) !POINT {
+    var rect: RECT = undefined;
+    if (sys.GetWindowRect(host.tabs.items[index].button_hwnd orelse return error.TestNoTabButton, &rect) == 0) return error.TestNoRect;
+    var at: POINT = .{ .x = rect.left + @divTrunc(rect.right - rect.left, 2), .y = rect.top + @divTrunc(rect.bottom - rect.top, 2) };
+    _ = sys.ScreenToClient(from, &at);
+    return at;
+}
+
+test "win32 Esc during a tab drag puts back a reorder made on the way, takes its key-up, and swallows the release" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const first = host.tabs.items[0].focusedSurface().?;
+            const second = host.tabs.items[1].focusedSurface().?;
+            const third = host.tabs.items[2].focusedSurface().?;
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const over_third = try testTabMiddleIn(host, 2, button);
+
+            // Along the strip onto the third tab: the first moves there.
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, over_third.x, over_third.y);
+            try std.testing.expectEqual(first, host.tabs.items[2].focusedSurface().?);
+            try std.testing.expectEqual(@as(?usize, 2), host.tab_drag_index);
+
+            const down: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE, .lParam = 1, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            const up: MSG = .{ .hwnd = button, .message = c.WM_KEYUP, .wParam = c.VK_ESCAPE, .lParam = @bitCast(@as(usize, 0xC0000001)), .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(app.cancelTabDragForKey(&down));
+            // The order it had.
+            try std.testing.expectEqual(first, host.tabs.items[0].focusedSurface().?);
+            try std.testing.expectEqual(second, host.tabs.items[1].focusedSurface().?);
+            try std.testing.expectEqual(third, host.tabs.items[2].focusedSurface().?);
+            // Its key-up is taken once; a later one is the terminal's.
+            try std.testing.expect(app.cancelTabDragForKey(&up));
+            try std.testing.expect(!app.cancelTabDragForKey(&up));
+            // The release over the third tab neither reorders nor activates.
+            const active = host.active_tab;
+            try std.testing.expect(host.tab_drag_cancelled);
+            testPostTabMouse(button, c.WM_LBUTTONUP, over_third.x, over_third.y);
+            try std.testing.expect(!host.tab_drag_cancelled);
+            try std.testing.expectEqual(active, host.active_tab);
+            try std.testing.expectEqual(first, host.tabs.items[0].focusedSurface().?);
+
+            // A key-up that never came does not take the next Esc's: that
+            // Esc (no drag) is the terminal's, and so is its key-up.
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, over_third.x, over_third.y);
+            try std.testing.expect(app.cancelTabDragForKey(&down));
+            testPostTabMouse(button, c.WM_LBUTTONUP, over_third.x, over_third.y);
+            try std.testing.expect(!app.cancelTabDragForKey(&down));
+            try std.testing.expect(!app.cancelTabDragForKey(&up));
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a refused reorder during a tab drag leaves the drag on the tab it is on" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const first = host.tabs.items[0].focusedSurface().?;
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const over_second = try testTabMiddleIn(host, 1, button);
+            // Every reorder is refused (each real refusal logs an error,
+            // which fails a test, so the seam refuses quietly).
+            Host.test_swap_refused = true;
+            defer Host.test_swap_refused = false;
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, over_second.x, over_second.y);
+            try std.testing.expectEqual(first, host.tabs.items[0].focusedSurface().?);
+            try std.testing.expectEqual(@as(?usize, 0), host.tab_drag_index);
+            const down: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE, .lParam = 1, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(app.cancelTabDragForKey(&down));
+            testPostTabMouse(button, c.WM_LBUTTONUP, over_second.x, over_second.y);
+        }
+    }.body);
+}
+
+test "win32 a title prompt about the tab in front closes when that tab moves away" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            // The front tab's rename prompt, then the tab leaves.
+            try host.showOverlay(.tab_title, "renamed");
+            try std.testing.expect(host.overlay_mode == .tab_title);
+            try std.testing.expect(try app.moveTabToWindow(host, host.active_tab, .{ .new_window = null }));
+            try std.testing.expect(host.overlay_mode == .none);
+            // A tab behind the front one leaves the prompt alone.
+            try host.showOverlay(.tab_title, "renamed");
+            const behind: usize = if (host.active_tab == 0) 1 else 0;
+            try std.testing.expect(try app.moveTabToWindow(host, behind, .{ .new_window = null }));
+            try std.testing.expect(host.overlay_mode == .tab_title);
+            host.hideOverlay();
+        }
+    }.body);
+}
+
+test "win32 the tab insert bar is subclassed once, however often its UIA element fails to be made" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(2, false);
+            try host.layout();
+            // No COM, so no UIA element: twice.
+            const com = app.com_initialized;
+            app.com_initialized = false;
+            defer app.com_initialized = com;
+            host.showTabInsertMarker(0);
+            host.showTabInsertMarker(1);
+            try std.testing.expect(host.tab_insert_marker_uia_provider == null);
+            const marker = host.tab_insert_marker_hwnd orelse return error.TestNoMarker;
+            const proc: usize = @bitCast(sys.GetWindowLongPtrW(marker, c.GWLP_WNDPROC));
+            // Its previous procedure is the STATIC's, never itself, so a
+            // forwarded message returns.
+            try std.testing.expect(host.tab_insert_marker_prev_proc != null);
+            try std.testing.expect(@intFromPtr(host.tab_insert_marker_prev_proc.?) != proc);
+            _ = sys.SendMessageW(marker, 0x000E, 0, 0);
+            // With COM back, the element is made on the next show, the
+            // subclass untouched.
+            app.com_initialized = com;
+            host.showTabInsertMarker(0);
+            try std.testing.expect(host.tab_insert_marker_uia_provider != null);
+            try std.testing.expectEqual(proc, @as(usize, @bitCast(sys.GetWindowLongPtrW(marker, c.GWLP_WNDPROC))));
+            _ = sys.SendMessageW(marker, 0x000E, 0, 0);
+            host.hideTabInsertMarker();
+        }
+    }.body);
+}
+
+fn testWindowTitle(hwnd: HWND, buf: *[256]u8) []const u8 {
+    var wide: [256]u16 = undefined;
+    const len: usize = @intCast(@max(0, sys.GetWindowTextW(hwnd, &wide, wide.len)));
+    const n = std.unicode.utf16LeToUtf8(buf, wide[0..len]) catch 0;
+    return buf[0..n];
+}
+
+test "win32 a tab move a nested message loop dispatches waits for the outer pump" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const lone = try setup.window(1, false);
+            const pane = lone.activeSurface().?;
+            const target = try setup.window(2, false);
+            // An only tab's merge waits, and a menu or the system move loop
+            // pumps messages, the move's wake among them, while the handler
+            // that opened it still holds `lone`.
+            try std.testing.expect(app.requestTabMove(lone, lone.tabs.items[0].id, .{ .window = .{ .host_id = target.id, .index = 0 } }));
+            var msg: MSG = undefined;
+            while (sys.PeekMessageW(&msg, null, 0, 0, c.PM_REMOVE) != 0) {
+                _ = sys.TranslateMessage(&msg);
+                _ = sys.DispatchMessageW(&msg);
+            }
+            // Nothing moved, and the window is still whole.
+            try std.testing.expectEqual(lone, pane.host.?);
+            try std.testing.expectEqual(@as(usize, 1), app.pendingTabMoveCount(lone));
+            // The outer pump runs it.
+            app.drainPendingTabMoves();
+            try std.testing.expectEqual(target, pane.host.?);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 an all: move_tab_to_new_window moves every tab it reaches but the last" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            const panes = [_]*Surface{ source.tabs.items[0].focusedSurface().?, source.tabs.items[1].focusedSurface().?, source.tabs.items[2].focusedSurface().? };
+            // What `all:` does: the action for every surface.
+            for (panes) |pane| _ = try app.performAction(.{ .surface = pane.core() }, .move_tab_to_new_window, {});
+            try std.testing.expectEqual(@as(usize, 3), app.pendingTabMoveCount(source));
+            app.drainPendingTabMoves();
+            // Two moved, each into a window of its own; the last stays.
+            try std.testing.expectEqual(@as(usize, 3), app.registry.hosts.items.len);
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try std.testing.expect(panes[0].host.? != source and panes[1].host.? != source and panes[0].host.? != panes[1].host.?);
+            try std.testing.expectEqual(source, panes[2].host.?);
+            // The last tab could not move, and its window says so.
+            try std.testing.expectEqual(HostBannerKind.err, source.banner_kind);
+            try std.testing.expectEqualStrings("The tab could not be moved.", source.banner_text.?);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a tab move whose window cannot be made keeps both windows' undo history" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn fails(_: *Host) anyerror!void {
+            return error.TestWindowCreateFailed;
+        }
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            // The closed tab stays in history after this test, so its stand-in
+            // core is unregistered as `closeWindow` would.
+            fixture.core_app.deleteSurface(source.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(source, 0));
+            try std.testing.expect(source.hasStructuralHistory());
+            const hook = App.test_tear_off_window_created;
+            App.test_tear_off_window_created = &fails;
+            defer App.test_tear_off_window_created = hook;
+            try std.testing.expectError(error.TestWindowCreateFailed, app.moveTabToWindow(source, 0, .{ .new_window = null }));
+            // Nothing moved, no window is left over, and the closed tab can
+            // still come back.
+            try std.testing.expect(source.hasStructuralHistory());
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 moving a tab behind the front one recounts the window's caption" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            try std.testing.expectEqual(@as(usize, 2), source.active_tab);
+            var buf: [256]u8 = undefined;
+            try std.testing.expect(std.mem.startsWith(u8, testWindowTitle(source.hwnd.?, &buf), "[3/3]"));
+            // A tab behind the front one leaves; the front pane stays in front.
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .new_window = null }));
+            try std.testing.expect(std.mem.startsWith(u8, testWindowTitle(source.hwnd.?, &buf), "[2/2]"));
+        }
+    }.body);
+}
+
+test "win32 a held Esc that ended a tab drag is taken until it comes up" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            var client: RECT = undefined;
+            try std.testing.expect(sys.GetClientRect(host.hwnd.?, &client) != 0);
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            const down: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE, .lParam = 1, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            const held: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE, .lParam = @bitCast(@as(usize, 0x40000001)), .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            const up: MSG = .{ .hwnd = button, .message = c.WM_KEYUP, .wParam = c.VK_ESCAPE, .lParam = @bitCast(@as(usize, 0xC0000001)), .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(app.cancelTabDragForKey(&down));
+            // Its repeats and its key-up are taken...
+            try std.testing.expect(app.cancelTabDragForKey(&held));
+            try std.testing.expect(app.cancelTabDragForKey(&held));
+            try std.testing.expect(app.cancelTabDragForKey(&up));
+            // ...and the next press, held or not, is the terminal's.
+            try std.testing.expect(!app.cancelTabDragForKey(&down));
+            try std.testing.expect(!app.cancelTabDragForKey(&held));
+            try std.testing.expect(!app.cancelTabDragForKey(&up));
+            testPostTabMouse(button, c.WM_LBUTTONUP, 20, client.bottom + 200);
+            try std.testing.expectEqual(@as(usize, 0), app.pendingTabMoveCount(host));
+        }
+    }.body);
+}
+
+test "win32 an Esc an IME hands over as VK_PROCESSKEY cancels a tab drag, and its release is taken (Greptile r4528340159)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn imeSaysNothing(_: HWND) UINT {
+            return 0;
+        }
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            var client: RECT = undefined;
+            try std.testing.expect(sys.GetClientRect(host.hwnd.?, &client) != 0);
+            // Esc's scan code is 0x01; an IME composing reports VK_PROCESSKEY.
+            const down: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_PROCESSKEY, .lParam = 0x00010001, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            const held: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_PROCESSKEY, .lParam = @bitCast(@as(usize, 0x40010001)), .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            const up: MSG = .{ .hwnd = button, .message = c.WM_KEYUP, .wParam = c.VK_PROCESSKEY, .lParam = @bitCast(@as(usize, 0xC0010001)), .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            // 'A' (scan 0x1E), also taken by the IME.
+            const letter: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_PROCESSKEY, .lParam = 0x001E0001, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            // The IME says which key it took: Esc. Then it says nothing, and
+            // the layout's key for the scan code decides.
+            for ([_]?u8{ c.VK_ESCAPE, null }) |says| {
+                test_ime_original_key = says;
+                test_imm_get_virtual_key = if (says == null) &imeSaysNothing else null;
+                defer test_ime_original_key = null;
+                defer test_imm_get_virtual_key = null;
+                testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+                testPostTabMouse(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+                try std.testing.expect(host.tab_drag_active);
+                // Another key the IME took is not Esc: the drag goes on.
+                if (says == null) try std.testing.expect(!app.cancelTabDragForKey(&letter));
+                try std.testing.expect(host.tab_drag_active);
+                // Esc ends the drag; its repeats and its release are taken.
+                try std.testing.expect(app.cancelTabDragForKey(&down));
+                try std.testing.expect(!host.tab_drag_active);
+                try std.testing.expect(app.cancelTabDragForKey(&held));
+                try std.testing.expect(app.cancelTabDragForKey(&up));
+                try std.testing.expect(!app.cancelTabDragForKey(&up));
+                // The release below the window tears nothing off.
+                testPostTabMouse(button, c.WM_LBUTTONUP, 20, client.bottom + 200);
+                try std.testing.expectEqual(@as(usize, 0), app.pendingTabMoveCount(host));
+                try std.testing.expectEqual(@as(usize, 3), host.tabs.items.len);
+            }
+        }
+    }.body);
+}
+
+test "win32 a key an IME composes asks the IME nothing when no tab drag is on (council round 12 L2)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        var asked: usize = 0;
+        fn imeCounts(_: HWND) UINT {
+            asked += 1;
+            return c.VK_ESCAPE;
+        }
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            var client: RECT = undefined;
+            try std.testing.expect(sys.GetClientRect(host.hwnd.?, &client) != 0);
+            test_imm_get_virtual_key = &imeCounts;
+            defer test_imm_get_virtual_key = null;
+            asked = 0;
+            const down: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_PROCESSKEY, .lParam = 0x00010001, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            const up: MSG = .{ .hwnd = button, .message = c.WM_KEYUP, .wParam = c.VK_PROCESSKEY, .lParam = @bitCast(@as(usize, 0xC0010001)), .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            // No drag: the composed key is the terminal's, and the IME is
+            // not asked about it.
+            try std.testing.expect(!app.cancelTabDragForKey(&down));
+            try std.testing.expect(!app.cancelTabDragForKey(&up));
+            try std.testing.expectEqual(@as(usize, 0), asked);
+            // A press alone is no drag yet: still not asked.
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            try std.testing.expect(!app.cancelTabDragForKey(&down));
+            try std.testing.expectEqual(@as(usize, 0), asked);
+            // A drag: asked, and its Esc ends it; its release is asked about
+            // and taken.
+            testPostTabMouse(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            try std.testing.expect(app.cancelTabDragForKey(&down));
+            try std.testing.expect(!host.tab_drag_active);
+            try std.testing.expect(app.cancelTabDragForKey(&up));
+            try std.testing.expectEqual(@as(usize, 2), asked);
+            testPostTabMouse(button, c.WM_LBUTTONUP, 20, client.bottom + 200);
+            try std.testing.expectEqual(@as(usize, 0), app.pendingTabMoveCount(host));
+        }
+    }.body);
+}
+
+test "win32 a tab drag follows its own tab when a key binding changes the strip during it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(4, false);
+            try host.layout();
+            // Drag the third tab (C), out of the window.
+            const dragged = host.tabs.items[2].focusedSurface().?;
+            const before_it = host.tabs.items[3].focusedSurface().?;
+            const button = host.tabs.items[2].button_hwnd orelse return error.TestNoTabButton;
+            var client: RECT = undefined;
+            try std.testing.expect(sys.GetClientRect(host.hwnd.?, &client) != 0);
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            // Meanwhile a key binding moves the first tab to a new window and
+            // `move_tab` moves the last one to the front.
+            try std.testing.expect(try app.moveTabToWindow(host, 0, .{ .new_window = null }));
+            try std.testing.expect(try app.moveTab(.{ .surface = host.tabs.items[2].focusedSurface().?.core() }, .{ .amount = -2 }));
+            // Esc puts C back before the tab it was before, D.
+            const down: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE, .lParam = 1, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(app.cancelTabDragForKey(&down));
+            testPostTabMouse(button, c.WM_LBUTTONUP, 20, client.bottom + 200);
+            const at = Host.findTabForSurface(dragged).?.index;
+            try std.testing.expectEqual(before_it, host.tabs.items[at + 1].focusedSurface().?);
+            // A new drag of C, dropped outside: C tears off, not the tab now
+            // at C's old index.
+            const at_now = Host.findTabForSurface(dragged).?.index;
+            const button_now = host.tabs.items[at_now].button_hwnd.?;
+            testPostTabMouse(button_now, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button_now, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            try std.testing.expect(try app.moveTabToWindow(host, if (at_now == 0) 1 else 0, .{ .new_window = null }));
+            testPostTabMouse(button_now, c.WM_LBUTTONUP, 20, client.bottom + 200);
+            app.drainPendingTabMoves();
+            try std.testing.expect(dragged.host.? != host);
+            try std.testing.expectEqual(@as(usize, 1), host.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a tab drop goes where the windows are at its release" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(2, false);
+            var source_rect: RECT = undefined;
+            try std.testing.expect(sys.GetWindowRect(source.hwnd.?, &source_rect) != 0);
+            _ = sys.SetWindowPos(target.hwnd.?, null, source_rect.right + 40, source_rect.top, 640, 480, c.SWP_NOZORDER | c.SWP_NOACTIVATE);
+            try source.layout();
+            try target.layout();
+            const dragged = source.tabs.items[0].focusedSurface().?;
+            const button = source.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const strip = target.tabStripScreenRect() orelse return error.TestNoTabStrip;
+            var at: POINT = .{ .x = strip.left + 4, .y = strip.top + @divTrunc(strip.bottom - strip.top, 2) };
+            _ = sys.ScreenToClient(button, &at);
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, at.x, at.y);
+            try std.testing.expect(source.tab_drag_target == .window);
+            // The target window moves away before the release, with no
+            // pointer move in between.
+            _ = sys.SetWindowPos(target.hwnd.?, null, source_rect.right + 1400, source_rect.top + 600, 640, 480, c.SWP_NOZORDER | c.SWP_NOACTIVATE);
+            testPostTabMouse(button, c.WM_LBUTTONUP, at.x, at.y);
+            app.drainPendingTabMoves();
+            // Nothing is under the release but the desktop: a new window.
+            try std.testing.expect(dragged.host.? != source);
+            try std.testing.expect(dragged.host.? != target);
+            try std.testing.expectEqual(@as(usize, 2), target.tabs.items.len);
+        }
+    }.body);
+}
+
+test "win32 an all: move_tab_to_new_window in a window of 18 tabs moves every one but the last" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(18, false);
+            try std.testing.expectEqual(@as(usize, 18), source.tabs.items.len);
+            var panes: [18]*Surface = undefined;
+            for (source.tabs.items, 0..) |*tab, i| panes[i] = tab.focusedSurface().?;
+            for (panes) |pane| _ = try app.performAction(.{ .surface = pane.core() }, .move_tab_to_new_window, {});
+            app.drainPendingTabMoves();
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 18), app.registry.hosts.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a dragged tab that leaves its window by a key binding ends the drag and its feedback" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const front = host.active_tab;
+            const button = host.tabs.items[front].button_hwnd orelse return error.TestNoTabButton;
+            var client: RECT = undefined;
+            try std.testing.expect(sys.GetClientRect(host.hwnd.?, &client) != 0);
+            // Dragged out of the window: the label is up.
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            try std.testing.expect(app.tab_drag_preview_hwnd != null and sys.IsWindowVisible(app.tab_drag_preview_hwnd.?) != 0);
+            // `move_tab_to_new_window` moves the dragged tab meanwhile.
+            try std.testing.expect(try app.moveTabToWindow(host, front, .{ .new_window = null }));
+            // The drag is over: no label, no drag state, and the next Esc is
+            // the terminal's.
+            try std.testing.expect(host.tab_drag_index == null);
+            try std.testing.expect(!host.tab_drag_active);
+            try std.testing.expect(sys.IsWindowVisible(app.tab_drag_preview_hwnd.?) == 0);
+            const down: MSG = .{ .hwnd = host.hwnd.?, .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE, .lParam = 1, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(!app.cancelTabDragForKey(&down));
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+fn testAcceptNothing(_: ?*anyopaque) void {}
+
+test "win32 a close prompt counting a window's terminals goes when a tab joins or leaves that window" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            const target = try setup.window(2, false);
+            // "Close this window?" counting its two terminals, and "Close
+            // the other tabs?" in the source.
+            target.askBeforeClosing(.window, 2, &testAcceptNothing, @ptrCast(target));
+            try std.testing.expect(target.confirm_payload != null);
+            source.askBeforeClosing(.other_tabs, 2, &testAcceptNothing, @ptrCast(source));
+            try std.testing.expect(source.confirm_payload != null);
+            // A tab with a terminal of its own arrives: neither count holds.
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 0 } }));
+            try std.testing.expect(target.confirm_payload == null);
+            try std.testing.expect(source.confirm_payload == null);
+            // Another kind of prompt (here the quit prompt, which counts every
+            // window's terminals alike) stays.
+            target.askBeforeClosing(.app, 4, &testAcceptNothing, @ptrCast(target));
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 0 } }));
+            try std.testing.expect(target.confirm_payload != null);
+            target.hideOverlay();
+        }
+    }.body);
+}
+
+test "win32 Esc whose put-back reorder is refused leaves the strip and the shell model in step" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const first = host.tabs.items[0].focusedSurface().?;
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const over_third = try testTabMiddleIn(host, 2, button);
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, over_third.x, over_third.y);
+            try std.testing.expectEqual(first, host.tabs.items[2].focusedSurface().?);
+            // The put-back is refused: the tab stays where the drag left it,
+            // natively and in the model alike.
+            Host.test_swap_refused = true;
+            defer Host.test_swap_refused = false;
+            const down: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE, .lParam = 1, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(app.cancelTabDragForKey(&down));
+            testPostTabMouse(button, c.WM_LBUTTONUP, over_third.x, over_third.y);
+            try std.testing.expectEqual(first, host.tabs.items[2].focusedSurface().?);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+test "win32 a tab move whose wake a nested loop took wakes the pump again until the pump itself sees it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            try std.testing.expect(app.requestTabMove(source, source.tabs.items[1].id, .{ .new_window = null }));
+            // A menu's loop, inside `GetMessage` (the pump dispatches nothing),
+            // takes the wake: a timer keeps waking.
+            app.outer_dispatch_message = 0;
+            var msg: MSG = undefined;
+            while (sys.PeekMessageW(&msg, null, c.WM_WINHOSTTY_TAB_MOVE, c.WM_WINHOSTTY_TAB_MOVE, c.PM_REMOVE) != 0) {
+                _ = sys.DispatchMessageW(&msg);
+            }
+            try std.testing.expect(app.tab_move_wake_timer != null);
+            // A second wake a nested loop takes starts no second timer.
+            const timer = app.tab_move_wake_timer;
+            try std.testing.expect(app.requestTabMove(source, source.tabs.items[0].id, .{ .new_window = null }));
+            testNestedLoopTakesTabMoveWakes(app);
+            try std.testing.expectEqual(timer, app.tab_move_wake_timer);
+            // With nothing else posted, the timer's own tick reaches the
+            // pump, which takes it (`takeTabMoveWakeTick`) and runs the moves
+            // on its next turn.
+            const until = sys.GetTickCount64() + 1000;
+            const ticked = tick: while (sys.GetTickCount64() < until) {
+                while (sys.PeekMessageW(&msg, null, c.WM_TIMER, c.WM_TIMER, c.PM_REMOVE) != 0) {
+                    if (app.takeTabMoveWakeTick(&msg)) break :tick true;
+                    _ = sys.DispatchMessageW(&msg);
+                }
+                std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+            } else false;
+            try std.testing.expect(ticked);
+            try std.testing.expect(app.tab_move_wake_timer == null);
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            app.drainPendingTabMoves();
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 0), app.pending_tab_moves.items.len);
+        }
+    }.body);
+}
+
+test "win32 a hover over a tab with no button down starts no drag, the only tab's window move least of all" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(1, false);
+            try host.layout();
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            // Drag state left behind with no capture and no button down.
+            host.tab_drag_index = 0;
+            host.tab_drag_active = true;
+            host.tab_drag_tab_id = host.tabs.items[0].id;
+            try std.testing.expect(sys.GetCapture() == null);
+            _ = sys.SendMessageW(button, c.WM_MOUSEMOVE, 0, @bitCast(@as(usize, (200 << 16) | 20)));
+            try std.testing.expect(host.only_tab_window_move == null);
+            try std.testing.expect(host.tab_drag_index == null);
+            // No system move was asked for either.
+            var msg: MSG = undefined;
+            try std.testing.expect(sys.PeekMessageW(&msg, host.hwnd.?, c.WM_SYSCOMMAND, c.WM_SYSCOMMAND, c.PM_REMOVE) == 0);
+        }
+    }.body);
+}
+
+test "win32 an only tab's window move that cannot start swallows the release it leaves behind (CodeRabbit r4528360855)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(1, false);
+            try host.layout();
+            const pane = host.activeSurface().?;
+            // A fullscreen window does not move: the move returns early.
+            try std.testing.expect(try window_state.perform(host, pane, .toggle_fullscreen, .native));
+            defer _ = window_state.perform(host, pane, .toggle_fullscreen, .native) catch false;
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            try std.testing.expect(!app.held_release_pending);
+            // The only tab dragged with the button down, past the threshold.
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, 20, 200);
+            var msg: MSG = undefined;
+            try std.testing.expect(sys.PeekMessageW(&msg, host.hwnd.?, c.WM_SYSCOMMAND, c.WM_SYSCOMMAND, c.PM_REMOVE) == 0);
+            try std.testing.expect(host.only_tab_window_move == null);
+            try std.testing.expect(sys.GetCapture() == null);
+            // Its release, over the terminal, is taken; the next one is not.
+            const pane_hwnd = pane.hwnd orelse return error.TestNoPane;
+            const up: MSG = .{ .hwnd = pane_hwnd, .message = c.WM_LBUTTONUP, .wParam = 0, .lParam = 0x00100010, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(app.takeHeldRelease(&up));
+            try std.testing.expect(!app.takeHeldRelease(&up));
+            // A move with the button already up arms nothing: its release
+            // has been made.
+            host.beginOnlyTabWindowMove(.{ .x = 20, .y = 200 }, false);
+            try std.testing.expect(!app.held_release_pending);
+            try std.testing.expect(!app.takeHeldRelease(&up));
+        }
+    }.body);
+}
+
+const TestShellStepFailure = struct {
+    var failing: std.testing.FailingAllocator = undefined;
+    var kept: std.mem.Allocator = undefined;
+    var step_wanted: App.TabMoveShellStep = .commit;
+    var refocus: ?win32_shell.model.PaneId = null;
+
+    /// Makes the shell model's next allocation fail at `step_wanted`; at the
+    /// commit, a focus change first makes the prepared move stale, so the
+    /// commit prepares again.
+    fn hook(app: *App, step: App.TabMoveShellStep) void {
+        if (step != step_wanted) return;
+        if (refocus) |pane| _ = app.shell_runtime.focusPane(pane) catch {};
+        kept = app.shell_runtime.state.allocator;
+        failing = std.testing.FailingAllocator.init(kept, .{ .fail_index = 0 });
+        app.shell_runtime.state.allocator = failing.allocator();
+    }
+
+    fn restore(app: *App) void {
+        app.shell_runtime.state.allocator = kept;
+    }
+};
+
+test "win32 a tab move whose stale commit runs out of memory keeps both windows' undo history" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            fixture.core_app.deleteSurface(source.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(source, 0));
+            try std.testing.expect(source.hasStructuralHistory());
+            // A focus change makes the prepared move stale at its commit, and
+            // preparing it again runs out of memory.
+            const front = source.activeSurface().?;
+            const other = source.tabs.items[0].focusedSurface().?;
+            TestShellStepFailure.step_wanted = .commit;
+            TestShellStepFailure.refocus = other.shell_id.?;
+            App.test_tab_move_shell_step = &TestShellStepFailure.hook;
+            defer App.test_tab_move_shell_step = null;
+            const moved = app.moveTabToWindow(source, source.active_tab, .{ .new_window = null });
+            TestShellStepFailure.restore(app);
+            try std.testing.expectError(error.OutOfMemory, moved);
+            // Nothing moved, the new window is gone, and the closed tab can
+            // still come back.
+            try std.testing.expect(source.hasStructuralHistory());
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            // The focus change the hook made is put back for the audit.
+            _ = try app.shell_runtime.focusPane(front.shell_id.?);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a tab move a transfer in undo history names keeps it gone if its second prepare runs out of memory (TEAROFF-01)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            // The first tab dragged into a split of the front one: a transfer
+            // in undo history names the front tab.
+            host.tab_drop_operation = .split_right;
+            host.tab_drop_target_surface = host.tabs.items[2].focusedSurface().?;
+            try std.testing.expect(host.commitTabDropSplit(0));
+            try std.testing.expect(host.hasStructuralHistory());
+            TestShellStepFailure.step_wanted = .retry_prepare;
+            TestShellStepFailure.refocus = null;
+            App.test_tab_move_shell_step = &TestShellStepFailure.hook;
+            const moved = app.moveTabToWindow(host, host.active_tab, .{ .new_window = null });
+            TestShellStepFailure.restore(app);
+            App.test_tab_move_shell_step = null;
+            // The residual case: the model refuses the move while the
+            // transfer names the tab, so the history went first, and the
+            // move failed after it. Nothing moved and no window is left.
+            try std.testing.expectError(error.OutOfMemory, moved);
+            try std.testing.expect(!host.hasStructuralHistory());
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try app.validateShellNativeMapping();
+            // With memory, the same move goes through.
+            try std.testing.expect(try app.moveTabToWindow(host, host.active_tab, .{ .new_window = null }));
+            try std.testing.expectEqual(@as(usize, 2), app.registry.hosts.items.len);
+        }
+    }.body);
+}
+
+test "win32 a queued tab move that fails says so in a banner on its window (CodeRabbit r4520679604)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            // A transfer in undo history names the front tab, so the move
+            // prepares twice, and the second prepare runs out of memory.
+            host.tab_drop_operation = .split_right;
+            host.tab_drop_target_surface = host.tabs.items[2].focusedSurface().?;
+            try std.testing.expect(host.commitTabDropSplit(0));
+            const front = host.tabs.items[host.active_tab].id;
+            TestShellStepFailure.step_wanted = .retry_prepare;
+            TestShellStepFailure.refocus = null;
+            App.test_tab_move_shell_step = &TestShellStepFailure.hook;
+            defer App.test_tab_move_shell_step = null;
+            // The request is accepted; the move fails when the pump runs it.
+            try std.testing.expect(app.requestTabMove(host, front, .{ .new_window = null }));
+            TabMoveFixture.runPosted(host);
+            TestShellStepFailure.restore(app);
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(host.findTabIndexById(front) != null);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+            try std.testing.expectEqualStrings("The tab could not be moved.", host.banner_text.?);
+        }
+    }.body);
+}
+
+test "win32 a queued tab move whose destination is gone or refuses it says so in a banner, an all: binding's last tab too (#703 M2)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            const target = try setup.window(1, false);
+            // The window the tab was to join is gone by the time the move
+            // runs (an id no window has).
+            const first = source.tabs.items[0].id;
+            try std.testing.expect(app.requestTabMove(source, first, .{ .window = .{ .host_id = 0xFFFF_FFF0, .index = 0 } }));
+            TabMoveFixture.runPosted(source);
+            try std.testing.expect(source.findTabIndexById(first) != null);
+            try std.testing.expectEqual(HostBannerKind.err, source.banner_kind);
+            try std.testing.expectEqualStrings("The tab could not be moved.", source.banner_text.?);
+            try source.setBanner(.none, null);
+            // The window it was to join refuses it at the last moment: its
+            // `WM_DESTROY` has taken its `hwnd` before the commit.
+            // Its window, saved before the hook can take it and put back on
+            // every path: a move that fails before the commit leaves `kept`
+            // null, and a window the teardown never destroys keeps its class
+            // registered (CodeRabbit r4542471146).
+            const target_window = target.hwnd;
+            defer target.hwnd = target_window;
+            TestTargetLosesWindow.target = target;
+            TestTargetLosesWindow.kept = null;
+            App.test_tab_move_shell_step = &TestTargetLosesWindow.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(app.requestTabMove(source, first, .{ .window = .{ .host_id = target.id, .index = 1 } }));
+            TabMoveFixture.runPosted(source);
+            App.test_tab_move_shell_step = null;
+            try std.testing.expectEqual(target_window, TestTargetLosesWindow.kept);
+            target.hwnd = target_window;
+            try std.testing.expect(source.findTabIndexById(first) != null);
+            try std.testing.expectEqual(@as(usize, 1), target.tabs.items.len);
+            try std.testing.expectEqual(HostBannerKind.err, source.banner_kind);
+            try std.testing.expectEqualStrings("The tab could not be moved.", source.banner_text.?);
+            try source.setBanner(.none, null);
+            // An `all:` binding asked a new window for each of a window's two
+            // tabs: the first goes, the second is then the only one and stays,
+            // and its window says it could not move.
+            const pair = try setup.window(2, false);
+            const a = pair.tabs.items[0].id;
+            const b = pair.tabs.items[1].id;
+            try std.testing.expect(app.requestTabMove(pair, a, .{ .new_window = null }));
+            try std.testing.expect(app.requestTabMove(pair, b, .{ .new_window = null }));
+            TabMoveFixture.runPosted(pair);
+            try std.testing.expect(pair.findTabIndexById(a) == null);
+            try std.testing.expect(pair.findTabIndexById(b) != null);
+            try std.testing.expectEqual(HostBannerKind.err, pair.banner_kind);
+            try std.testing.expectEqualStrings("The tab could not be moved.", pair.banner_text.?);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a queued tab move left with one tab by a close says so (#703 round 2)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(2, false);
+            // A chain: `move_tab_to_new_window` is accepted for the second
+            // tab, then `close_tab:other` closes the first before the queue
+            // drains, so the move finds the tab alone and is declined.
+            const moving = host.tabs.items[1].id;
+            try std.testing.expect(app.requestTabMove(host, moving, .{ .new_window = null }));
+            const other = host.tabs.items[0].focusedSurface().?;
+            fixture.core_app.deleteSurface(other);
+            try std.testing.expect(host.closeTabInPlace(0));
+            try std.testing.expectEqual(@as(usize, 1), host.tabs.items.len);
+            TabMoveFixture.runPosted(host);
+            try std.testing.expect(host.findTabIndexById(moving) != null);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+            try std.testing.expectEqualStrings("The tab could not be moved.", host.banner_text.?);
+            try host.setBanner(.none, null);
+            // A dragged tear-off: dropped with the window's other tab still
+            // there, which then closes before the queued move runs.
+            const second = try setup.window(2, false);
+            try second.layout();
+            const dragged = second.tabs.items[1].id;
+            const button = second.tabs.items[1].button_hwnd orelse return error.TestNoTabButton;
+            const drop = second.tearOffDrop(.{ .x = 600, .y = 400 }, button) orelse return error.TestNoDrop;
+            try std.testing.expect(app.requestTabMove(second, dragged, .{ .new_window = drop }));
+            const left_behind = second.tabs.items[0].focusedSurface().?;
+            fixture.core_app.deleteSurface(left_behind);
+            try std.testing.expect(second.closeTabInPlace(0));
+            TabMoveFixture.runPosted(second);
+            try std.testing.expect(second.findTabIndexById(dragged) != null);
+            try std.testing.expectEqual(HostBannerKind.err, second.banner_kind);
+            try std.testing.expectEqualStrings("The tab could not be moved.", second.banner_text.?);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 two queued tab moves whose window loses its third tab: the move left alone says so (CodeRabbit r4536317953)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            // Moves asked for the first two tabs, then the third closes
+            // before the queue drains: the first moves, and the second finds
+            // its tab alone. Not an `all:` binding's last tab: its window had
+            // a tab no move was asked for.
+            const first = host.tabs.items[0].id;
+            const second = host.tabs.items[1].id;
+            try std.testing.expect(app.requestTabMove(host, first, .{ .new_window = null }));
+            try std.testing.expect(app.requestTabMove(host, second, .{ .new_window = null }));
+            const third = host.tabs.items[2].focusedSurface().?;
+            fixture.core_app.deleteSurface(third);
+            try std.testing.expect(host.closeTabInPlace(2));
+            TabMoveFixture.runPosted(host);
+            try std.testing.expect(host.findTabIndexById(first) == null);
+            try std.testing.expect(host.findTabIndexById(second) != null);
+            try std.testing.expectEqual(@as(usize, 2), app.registry.hosts.items.len);
+            try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+            try std.testing.expectEqualStrings("The tab could not be moved.", host.banner_text.?);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a drop's queued move, then move_tab_to_new_window for the other tab: the move left alone says so (CodeRabbit r4536737315)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            // A drop asks the first tab into the other window; before the
+            // queue drains, a key binding asks a new window for the second.
+            // The first moves, and the second finds its tab alone.
+            const dropped = host.tabs.items[0].id;
+            const pane = host.tabs.items[1].focusedSurface().?;
+            try std.testing.expect(app.requestTabMove(host, dropped, .{ .window = .{ .host_id = target.id, .index = 1 } }));
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .move_tab_to_new_window, {}));
+            TabMoveFixture.runPosted(host);
+            try std.testing.expectEqual(@as(usize, 2), target.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), host.tabs.items.len);
+            try std.testing.expectEqual(host, pane.host.?);
+            try std.testing.expectEqual(@as(usize, 2), app.registry.hosts.items.len);
+            try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+            try std.testing.expectEqualStrings("The tab could not be moved.", host.banner_text.?);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+/// The grab offset a drop of tab 1 at a fixed point would get now.
+fn testTearOffGrab(host: *Host) !POINT {
+    const button = host.tabs.items[1].button_hwnd orelse return error.TestNoTabButton;
+    host.tab_drag_grab = .{ .x = 20, .y = 10 };
+    const drop = host.tearOffDrop(.{ .x = 600, .y = 400 }, button) orelse return error.TestNoDrop;
+    return drop.grab;
+}
+
+test "win32 a torn-off tab's grab offset is the restored window's, from a maximized or fullscreen source (Greptile r4520680639)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const Mode = enum { integrated, stock, undecorated };
+    for ([_]Mode{ .integrated, .stock, .undecorated }) |mode| {
+        const Body = struct {
+            var which: Mode = undefined;
+            fn body() !void {
+                var fixture: win32.WindowStartTestApp = .{};
+                try fixture.init();
+                defer fixture.deinit();
+                const app = &fixture.app;
+                app.shell_runtime_initialized = true;
+                // Windows 11: tabs flush with the top when maximized or
+                // fullscreen, and a 0 px caption row without decorations
+                // (#703, Opus M1).
+                app.os_build = c.OS_BUILD_WIN11_21H2;
+                app.use_integrated_titlebar = which == .integrated;
+                const setup: TabMoveFixture = .{ .fixture = &fixture };
+                const host = try setup.window(2, false);
+                const hwnd = host.hwnd.?;
+                const pane = host.activeSurface().?;
+                if (which == .undecorated) try std.testing.expect(try window_state.perform(host, pane, .toggle_window_decorations, {}));
+                try host.layout();
+                try std.testing.expect(!host.tabsFlushWithTop());
+                // Restored: the offset is where this window's own frame and
+                // tab row put the tab.
+                const restored = try testTearOffGrab(host);
+                var window_rect: RECT = undefined;
+                _ = sys.GetWindowRect(hwnd, &window_rect);
+                var origin: POINT = .{ .x = 0, .y = 0 };
+                _ = sys.ClientToScreen(hwnd, &origin);
+                const placement = @import("chrome_layout.zig").tabButtonPlacement(host.tabBarHeight(), host.current_dpi, false);
+                try std.testing.expectEqual(origin.x - window_rect.left + 20, restored.x);
+                try std.testing.expectEqual(origin.y - window_rect.top + placement.top + 10, restored.y);
+                // Maximized, and fullscreen: the same, since the new window
+                // opens restored, though this one's tabs are flush with its
+                // top now (but a stock caption's, maximized).
+                _ = sys.ShowWindow(hwnd, c.SW_MAXIMIZE);
+                try host.layout();
+                try std.testing.expectEqual(which != .stock, host.tabsFlushWithTop());
+                try std.testing.expectEqual(restored, try testTearOffGrab(host));
+                _ = sys.ShowWindow(hwnd, c.SW_RESTORE);
+                try std.testing.expect(try window_state.perform(host, pane, .toggle_fullscreen, .native));
+                try host.layout();
+                try std.testing.expect(host.tabsFlushWithTop());
+                const fullscreen = try testTearOffGrab(host);
+                try std.testing.expect(try window_state.perform(host, pane, .toggle_fullscreen, .native));
+                try std.testing.expectEqual(restored, fullscreen);
+            }
+        };
+        Body.which = mode;
+        try runOnHiddenDesktop(Body.body);
+    }
+}
+
+test "win32 a tab torn off onto a monitor of another DPI lands under the pointer, its frame taken at that DPI (#703 M1)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const Mode = enum { integrated, stock, undecorated };
+    for ([_]Mode{ .integrated, .stock, .undecorated }) |mode| {
+        const Body = struct {
+            var which: Mode = undefined;
+            fn body() !void {
+                var fixture: win32.WindowStartTestApp = .{};
+                try fixture.init();
+                defer fixture.deinit();
+                const app = &fixture.app;
+                app.shell_runtime_initialized = true;
+                app.use_integrated_titlebar = which == .integrated;
+                const setup: TabMoveFixture = .{ .fixture = &fixture };
+                const host = try setup.window(2, false);
+                if (which == .undecorated) host.top_level.decorations_visible = false;
+                const hwnd = host.hwnd.?;
+                const button = host.tabs.items[1].button_hwnd orelse return error.TestNoTabButton;
+                host.tab_drag_grab = .{ .x = 30, .y = 15 };
+                const work: RECT = .{ .left = -5000, .top = -5000, .right = 10000, .bottom = 10000 };
+                const at: POINT = .{ .x = 2000, .y = 1000 };
+                for ([_][2]u32{ .{ 96, 192 }, .{ 192, 96 }, .{ 96, 144 }, .{ 144, 96 } }) |pair| {
+                    const from = pair[0];
+                    const to = pair[1];
+                    host.current_dpi = from;
+                    const drop = host.tearOffDropOn(at, button, work, to) orelse return error.TestNoDrop;
+                    // Where the pointer must sit in the new window: its frame
+                    // and tab row at the DPI it opens at, and the point the
+                    // tab was held at, scaled.
+                    const keeps_frame = window_start.undecoratedKeepsFrame(app.os_build, host.quick_terminal);
+                    const framed = host.top_level.decorations_visible or keeps_frame;
+                    const ex_style: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWL_EXSTYLE))));
+                    var frame: RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+                    try std.testing.expect(sys.AdjustWindowRectExForDpi(&frame, window_start.hostStyle(framed, false), 0, ex_style, to) != 0);
+                    const client_top = host.usingIntegratedTitlebar() or (keeps_frame and !host.top_level.decorations_visible);
+                    const want_x = -frame.left + Host.scaleByDpi(30, to, from);
+                    const want_y = (if (client_top) 0 else -frame.top) + Host.scaledBy(3, to) + Host.scaleByDpi(15, to, from);
+                    // The window, placed: the pointer at that point in it.
+                    const source: window_start.Snapshot = .{
+                        .state = .{},
+                        .rect = .{ .left = 100, .top = 100, .right = 1100, .bottom = 700 },
+                        .monitor = .{ .id = 1, .info = .{ .cbSize = @sizeOf(sys.MONITORINFO), .rcMonitor = work, .rcWork = work, .dwFlags = 0 }, .dpi = from },
+                    };
+                    const corners: []const POINT = &.{};
+                    const p = window_start.plan(.tear_off, .{}, .{}, &source, .activate, app.os_build);
+                    const placed = window_start.placeTearOff(&p, .of(&corners), drop);
+                    try std.testing.expectEqual(at.x - want_x, placed.rect.left);
+                    try std.testing.expectEqual(at.y - want_y, placed.rect.top);
+                }
+            }
+        };
+        Body.which = mode;
+        try runOnHiddenDesktop(Body.body);
+    }
+}
+
+const TestMonitor = struct { work: RECT, dpi: u32 };
+
+/// Drop points in `work` where a `width` x `height` window, with the pointer
+/// `grab` from its top-left, fits whole, so nothing moves it to fit
+/// (`fitRectInWork`): the middle of that range and its bottom-right end, the
+/// window against the work area's bottom and right edges. Null when the
+/// window cannot fit at all (Greptile r4532749495: a short display has no
+/// room below its middle).
+fn testTearOffDropPoints(work: RECT, width: i32, height: i32, grab: POINT) ?[2]POINT {
+    const lo: POINT = .{ .x = work.left + grab.x, .y = work.top + grab.y };
+    const hi: POINT = .{ .x = work.right - (width - grab.x) - 1, .y = work.bottom - (height - grab.y) - 1 };
+    if (hi.x < lo.x or hi.y < lo.y) return null;
+    return .{ .{ .x = @divTrunc(lo.x + hi.x, 2), .y = @divTrunc(lo.y + hi.y, 2) }, hi };
+}
+
+fn testWindowFits(work: RECT, at: POINT, width: i32, height: i32, grab: POINT) bool {
+    const left = at.x - grab.x;
+    const top = at.y - grab.y;
+    return left >= work.left and top >= work.top and left + width <= work.right and top + height <= work.bottom;
+}
+
+test "win32 the drained-drop test's drop points keep the window whole on a 1024x768 display, and skip a window too big for it (Greptile r4532749495)" {
+    // 1024x768 less a 40 px taskbar, the CI runner's likely display; a
+    // 640x480 restored window, the pointer 30,58 into it.
+    const work: RECT = .{ .left = 0, .top = 0, .right = 1024, .bottom = 728 };
+    const grab: POINT = .{ .x = 30, .y = 58 };
+    // The work area's middle leaves no room below: the trap.
+    try std.testing.expect(!testWindowFits(work, .{ .x = 512, .y = 364 }, 640, 480, grab));
+    const points = testTearOffDropPoints(work, 640, 480, grab).?;
+    for (points) |at| try std.testing.expect(testWindowFits(work, at, 640, 480, grab));
+    // The bottom-right point puts the window 1 px inside both edges.
+    try std.testing.expectEqual(@as(i32, 1024 - 640 + 30 - 1), points[1].x);
+    try std.testing.expectEqual(@as(i32, 728 - 480 + 58 - 1), points[1].y);
+    // A window as wide or as tall as the work area cannot fit: skipped.
+    try std.testing.expect(testTearOffDropPoints(work, 1024, 480, grab) == null);
+    try std.testing.expect(testTearOffDropPoints(work, 640, 728, grab) == null);
+    // A monitor that is not at the origin.
+    const side: RECT = .{ .left = 3840, .top = 471, .right = 5760, .bottom = 1503 };
+    for (testTearOffDropPoints(side, 1034, 600, grab).?) |at| try std.testing.expect(testWindowFits(side, at, 1034, 600, grab));
+}
+
+/// The monitors there are (up to eight), each with its work area and DPI.
+fn testMonitorList(out: *[8]TestMonitor) usize {
+    const Search = struct {
+        list: *[8]TestMonitor,
+        len: usize = 0,
+        fn each(monitor: sys.HMONITOR, _: win32.HDC, _: *RECT, data: LPARAM) callconv(.winapi) BOOL {
+            const self: *@This() = @ptrFromInt(@as(usize, @bitCast(data)));
+            if (self.len == self.list.len) return 0;
+            var info: sys.MONITORINFO = std.mem.zeroes(sys.MONITORINFO);
+            info.cbSize = @sizeOf(sys.MONITORINFO);
+            if (sys.GetMonitorInfoW(monitor, &info) == 0) return 1;
+            var dpi_x: u32 = 0;
+            var dpi_y: u32 = 0;
+            if (sys.GetDpiForMonitor(monitor, 0, &dpi_x, &dpi_y) < 0) return 1;
+            self.list[self.len] = .{ .work = info.rcWork, .dpi = dpi_x };
+            self.len += 1;
+            return 1;
+        }
+    };
+    var search: Search = .{ .list = out };
+    _ = sys.EnumDisplayMonitors(null, null, Search.each, @as(LPARAM, @bitCast(@intFromPtr(&search))));
+    return search.len;
+}
+
+test "win32 a tab dropped from a maximized or fullscreen window opens restored with the drop point in its tab, on this monitor and on one of another DPI (#703 Opus M2, Sol M1)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    // The test binary is DPI-unaware: it would read every monitor at the
+    // system DPI (window-frame.md, the 2026-09-24 window-decoration entry,
+    // trap 5). Per-monitor aware here and on the window's thread.
+    const previous_dpi = sys.SetThreadDpiAwarenessContext(-4);
+    defer _ = sys.SetThreadDpiAwarenessContext(previous_dpi);
+    var monitors: [8]TestMonitor = undefined;
+    const count = testMonitorList(&monitors);
+    if (count == 0) return error.SkipZigTest;
+    // The source's monitor and the drop's: the same one, and, where there
+    // is one, a monitor of another DPI each way.
+    var pairs: [3][2]usize = undefined;
+    var pair_count: usize = 1;
+    pairs[0] = .{ 0, 0 };
+    for (monitors[1..count], 1..) |m, i| if (m.dpi != monitors[0].dpi) {
+        pairs[1] = .{ 0, i };
+        pairs[2] = .{ i, 0 };
+        pair_count = 3;
+        break;
+    };
+    if (pair_count == 1) std.log.warn("no monitor of another DPI here: the same-DPI drop alone", .{});
+    const Source = enum { maximized, fullscreen };
+    for ([_]bool{ true, false }) |integrated| for ([_]Source{ .maximized, .fullscreen }) |state| for (pairs[0..pair_count]) |pair| {
+        const Body = struct {
+            var source_state: Source = undefined;
+            var titlebar: bool = undefined;
+            var from: TestMonitor = undefined;
+            var to: TestMonitor = undefined;
+            fn body() !void {
+                const thread_dpi = sys.SetThreadDpiAwarenessContext(-4);
+                defer _ = sys.SetThreadDpiAwarenessContext(thread_dpi);
+                var fixture: win32.WindowStartTestApp = .{};
+                try fixture.init();
+                defer fixture.deinit();
+                const app = &fixture.app;
+                app.shell_runtime_initialized = true;
+                app.os_build = c.OS_BUILD_WIN11_21H2;
+                app.use_integrated_titlebar = titlebar;
+                const setup: TabMoveFixture = .{ .fixture = &fixture };
+                // Three tabs: two are dropped, and the window keeps one.
+                const host = try setup.window(3, false);
+                const hwnd = host.hwnd.?;
+                const pane = host.activeSurface().?;
+                // On the source's monitor at 400x300, small enough for a small
+                // display, then maximized or fullscreen there.
+                _ = sys.SetWindowPos(hwnd, null, from.work.left + 80, from.work.top + 80, 400, 300, c.SWP_NOZORDER | c.SWP_NOACTIVATE);
+                try host.layout();
+                // Its restored size: what a torn-off tab's window opens at,
+                // scaled to the drop's DPI (`placeTearOff`).
+                var restored: RECT = undefined;
+                try std.testing.expect(sys.GetWindowRect(hwnd, &restored) != 0);
+                switch (source_state) {
+                    .maximized => _ = sys.ShowWindow(hwnd, c.SW_MAXIMIZE),
+                    .fullscreen => try std.testing.expect(try window_state.perform(host, pane, .toggle_fullscreen, .native)),
+                }
+                try host.layout();
+                try std.testing.expectEqual(titlebar or source_state == .fullscreen, host.tabsFlushWithTop());
+                const from_dpi = host.current_dpi;
+                try std.testing.expectEqual(from.dpi, from_dpi);
+                // A tab held 30,15 into its button. Where it lands in the new
+                // window (`grab`) depends only on the drop monitor's DPI, so a
+                // first drop in the middle of that monitor gives it.
+                host.tab_drag_grab = .{ .x = 30, .y = 15 };
+                const middle: POINT = .{ .x = @divTrunc(to.work.left + to.work.right, 2), .y = @divTrunc(to.work.top + to.work.bottom, 2) };
+                const probe_button = host.tabs.items[1].button_hwnd orelse return error.TestNoTabButton;
+                const grab = (host.tearOffDrop(middle, probe_button) orelse return error.TestNoDrop).grab;
+                // The drop points where the whole new window fits the work
+                // area, so nothing moves it to fit (`fitRectInWork`; a short
+                // display has no room below its middle, Greptile r4532749495):
+                // the middle of that range, and its bottom-right end, the
+                // window against the work area's bottom and right edges.
+                const width = Host.scaleByDpi(restored.right - restored.left, to.dpi, from_dpi);
+                const height = Host.scaleByDpi(restored.bottom - restored.top, to.dpi, from_dpi);
+                const points = testTearOffDropPoints(to.work, width, height, grab) orelse {
+                    std.log.warn("drop monitor's work area is {d}x{d}, too small for a {d}x{d} window: case skipped", .{ to.work.right - to.work.left, to.work.bottom - to.work.top, width, height });
+                    if (source_state == .fullscreen) _ = try window_state.perform(host, pane, .toggle_fullscreen, .native);
+                    return;
+                };
+                for (points) |at| {
+                    const moving = host.tabs.items[1].id;
+                    const button = host.tabs.items[1].button_hwnd orelse return error.TestNoTabButton;
+                    var before: [8]*Host = undefined;
+                    const before_count = app.registry.hosts.items.len;
+                    @memcpy(before[0..before_count], app.registry.hosts.items);
+                    const drop = host.tearOffDrop(at, button) orelse return error.TestNoDrop;
+                    try std.testing.expect(app.requestTabMove(host, moving, .{ .new_window = drop }));
+                    TabMoveFixture.runPosted(host);
+                    // The new window: restored, at the drop's DPI, its tab
+                    // under the pointer where the tab was held.
+                    var made: ?*Host = null;
+                    for (app.registry.hosts.items) |other| {
+                        if (std.mem.indexOfScalar(*Host, before[0..before_count], other) == null) made = other;
+                    }
+                    const target = made orelse return error.TestNoNewWindow;
+                    try std.testing.expectEqual(@as(usize, 1), target.tabs.items.len);
+                    // A move that happened says nothing.
+                    try std.testing.expectEqual(HostBannerKind.none, host.banner_kind);
+                    try std.testing.expectEqual(HostBannerKind.none, target.banner_kind);
+                    try std.testing.expect(sys.IsZoomed(target.hwnd.?) == 0);
+                    try std.testing.expect(!target.top_level.isFullscreen());
+                    try std.testing.expectEqual(to.dpi, target.current_dpi);
+                    var opened: RECT = undefined;
+                    try std.testing.expect(sys.GetWindowRect(target.hwnd.?, &opened) != 0);
+                    try std.testing.expect(opened.left >= to.work.left and opened.top >= to.work.top and opened.right <= to.work.right and opened.bottom <= to.work.bottom);
+                    try target.layout();
+                    const tab_button = target.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+                    var rect: RECT = undefined;
+                    try std.testing.expect(sys.GetWindowRect(tab_button, &rect) != 0);
+                    try std.testing.expect(at.x >= rect.left and at.x < rect.right and at.y >= rect.top and at.y < rect.bottom);
+                    const want_x = Host.scaleByDpi(30, to.dpi, from_dpi);
+                    const want_y = Host.scaleByDpi(15, to.dpi, from_dpi);
+                    // Exactly: the frame at the drop's DPI, not scaled to it
+                    // (a stock frame is 8,31 at 96 DPI and 11,45 at 144).
+                    try std.testing.expectEqual(want_x, at.x - rect.left);
+                    try std.testing.expectEqual(want_y, at.y - rect.top);
+                }
+                if (source_state == .fullscreen) _ = try window_state.perform(host, pane, .toggle_fullscreen, .native);
+            }
+        };
+        Body.source_state = state;
+        Body.titlebar = integrated;
+        Body.from = monitors[pair[0]];
+        Body.to = monitors[pair[1]];
+        try runOnHiddenDesktop(Body.body);
+    };
+}
+
+/// What a nested loop does with the tab-move wakes it takes: dispatches them
+/// with the outer pump out of the way.
+fn testNestedLoopTakesTabMoveWakes(app: *App) void {
+    const outer = app.outer_dispatch_message;
+    app.outer_dispatch_message = 0;
+    defer app.outer_dispatch_message = outer;
+    var msg: MSG = undefined;
+    while (sys.PeekMessageW(&msg, null, c.WM_WINHOSTTY_TAB_MOVE, c.WM_WINHOSTTY_TAB_MOVE, c.PM_REMOVE) != 0) {
+        _ = sys.DispatchMessageW(&msg);
+    }
+}
+
+test "win32 tab-move wakes a nested loop took from two windows leave nothing waking the app once both moves ran" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const first = try setup.window(2, false);
+            const second = try setup.window(2, false);
+            // A menu's loop takes the wake of a move asked of each window.
+            try std.testing.expect(app.requestTabMove(first, first.tabs.items[1].id, .{ .new_window = null }));
+            testNestedLoopTakesTabMoveWakes(app);
+            try std.testing.expect(app.requestTabMove(second, second.tabs.items[1].id, .{ .new_window = null }));
+            testNestedLoopTakesTabMoveWakes(app);
+            const timer = app.tab_move_wake_timer;
+            try std.testing.expect(timer != null);
+            // The pump's next turn runs both.
+            app.drainPendingTabMoves();
+            try std.testing.expect(app.tab_move_wake_timer == null);
+            try std.testing.expectEqual(@as(usize, 1), first.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), second.tabs.items.len);
+            // Then nothing wakes the app for them any more: the one move
+            // timer is gone (round 4 had one per window, and the first kept
+            // firing, 8 times in this wait). Other timers go on.
+            var fired: usize = 0;
+            const until = sys.GetTickCount64() + 250;
+            var msg: MSG = undefined;
+            while (sys.GetTickCount64() < until) {
+                while (sys.PeekMessageW(&msg, null, c.WM_TIMER, c.WM_TIMER, c.PM_REMOVE) != 0) {
+                    if (@intFromPtr(msg.hwnd) == 0 and msg.wParam == timer.?) {
+                        fired += 1;
+                        continue;
+                    }
+                    _ = sys.DispatchMessageW(&msg);
+                }
+                std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch {};
+            }
+            try std.testing.expectEqual(@as(usize, 0), fired);
+        }
+    }.body);
+}
+
+const TestHistoryDisposalFailure = struct {
+    var failing: std.testing.FailingAllocator = undefined;
+    var kept: std.mem.Allocator = undefined;
+    var armed = false;
+
+    /// The history clear after a tab move's commit runs with every model
+    /// allocation failing: the first, the clone `discard_detached_tab`'s
+    /// prepare makes, fails it.
+    fn hook(app: *App, step: App.TabMoveShellStep) void {
+        switch (step) {
+            .history => {
+                kept = app.shell_runtime.state.allocator;
+                failing = std.testing.FailingAllocator.init(kept, .{ .fail_index = 0 });
+                app.shell_runtime.state.allocator = failing.allocator();
+                armed = true;
+            },
+            .after_history => if (armed) {
+                app.shell_runtime.state.allocator = kept;
+                armed = false;
+            },
+            else => {},
+        }
+    }
+};
+
+test "win32 a tab move that empties its window keeps the window, hidden, while undo history it could not dispose names a closed tab (TEAROFF-01)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            // A closed tab kept for undo: the model keeps the source's window
+            // for it when its live tab leaves.
+            fixture.core_app.deleteSurface(source.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(source, 0));
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            const window = source.shell_id.?;
+            // Its live tab joins the other window, and disposing the closed
+            // one after the commit runs out of memory.
+            App.test_tab_move_shell_step = &TestHistoryDisposalFailure.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(TestHistoryDisposalFailure.failing.has_induced_failure);
+            try std.testing.expectEqual(@as(usize, 2), target.tabs.items.len);
+            // The source stays, empty and hidden, with the history and its
+            // model window: nothing the model keeps is left without a window.
+            try std.testing.expectEqual(@as(usize, 2), app.registry.hosts.items.len);
+            try std.testing.expectEqual(@as(usize, 0), source.tabs.items.len);
+            try std.testing.expect(source.hasStructuralHistory());
+            try std.testing.expect(source.destroy_after_structural_dispose);
+            try std.testing.expect(sys.IsWindowVisible(source.hwnd.?) == 0);
+            try std.testing.expect(source.shell_id != null and source.shell_id.?.eql(window));
+            try std.testing.expect(app.shell_runtime.state.windowConst(window) != null);
+            try app.validateShellNativeMapping();
+            // The undo prune disposes the history, and the window goes with
+            // the model's.
+            _ = app.pruneUndoHistoryBefore(std.math.maxInt(u64));
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try std.testing.expect(app.shell_runtime.state.windowConst(window) == null);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a close X click works after Esc ended a drag whose tab a key binding then moved away (council round 4 L1)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const dragged = host.tabs.items[0].id;
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const over_second = try testTabMiddleIn(host, 1, button);
+            // A drag, Esc with the button still down, then a key binding
+            // moves the dragged tab away before the release.
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, over_second.x, over_second.y);
+            const esc: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE, .lParam = 1, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(app.cancelTabDragForKey(&esc));
+            try std.testing.expect(try app.moveTabToWindow(host, host.findTabIndexById(dragged).?, .{ .new_window = null }));
+            // The held button's release is still coming, and is swallowed.
+            try std.testing.expect(host.tab_drag_cancelled);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+            // The next click on a close X in that window closes its tab.
+            const closing = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            var rect: RECT = undefined;
+            _ = sys.GetClientRect(closing, &rect);
+            const x = rect.right - 4;
+            const y = @divTrunc(rect.bottom, 2);
+            fixture.core_app.deleteSurface(host.tabs.items[0].focusedSurface().?);
+            testPostTabMouse(closing, c.WM_LBUTTONDOWN, x, y);
+            testPostTabMouse(closing, c.WM_LBUTTONUP, x, y);
+            try std.testing.expectEqual(@as(usize, 1), host.tabs.items.len);
+        }
+    }.body);
+}
+
+test "win32 an only tab merged into another window while its window keeps a closed tab for undo takes both windows' history with it (council round 4)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            fixture.core_app.deleteSurface(source.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(source, 0));
+            const window = source.shell_id.?;
+            // With memory, the clear disposes the closed tab, the model's
+            // window goes with its last retained tab, and so does the native
+            // one: the path the commit-before-history order reshaped.
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try std.testing.expectEqual(@as(usize, 2), target.tabs.items.len);
+            try std.testing.expect(app.shell_runtime.state.windowConst(window) == null);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a window a tab move keeps hidden for its undo history stays hidden through the toggle_visibility that hid it while the move waited" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            fixture.core_app.deleteSurface(source.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(source, 0));
+            // `toggle_visibility` hides it while its live tab's merge waits.
+            try std.testing.expect(sys.IsWindowVisible(source.hwnd.?) != 0);
+            source.hideForToggle();
+            try std.testing.expect(source.hidden_by_toggle);
+            // The merge runs, and disposing the closed tab runs out of memory:
+            // the source stays, empty and hidden, for its history.
+            App.test_tab_move_shell_step = &TestHistoryDisposalFailure.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(source.destroy_after_structural_dispose);
+            // It is not the toggle's to show again.
+            try std.testing.expect(!source.hidden_by_toggle);
+            try source.showAfterToggle();
+            try std.testing.expect(sys.IsWindowVisible(source.hwnd.?) == 0);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 undo history a tab move could not dispose never replays, in the window the tab left or the one it joined (CodeRabbit review 5821962511)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            const target = try setup.window(2, false);
+            // A closed tab kept for undo in each window.
+            fixture.core_app.deleteSurface(source.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(source, 0));
+            fixture.core_app.deleteSurface(target.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(target, 0));
+            // A tab joins the other window, and every disposal after the
+            // commit runs out of memory: both windows keep their entries.
+            App.test_tab_move_shell_step = &TestHistoryDisposalFailure.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(source.hasStructuralHistory());
+            try std.testing.expect(target.hasStructuralHistory());
+            // Neither replays: they keep tab indices and panes of the windows
+            // as they were. An undo disposes them instead.
+            try std.testing.expect((try target.applyLatestStructuralUndo()) == null);
+            try std.testing.expectEqual(@as(usize, 2), target.tabs.items.len);
+            try std.testing.expect(!target.hasStructuralHistory());
+            try std.testing.expect((try source.applyLatestStructuralUndo()) == null);
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try std.testing.expect(!source.hasStructuralHistory());
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+/// The held button's release, landing on tab `index`'s close X with no press
+/// there: what a release after the dragged tab left does.
+fn testReleaseOnCloseX(host: *Host, index: usize) !void {
+    const button = host.tabs.items[index].button_hwnd orelse return error.TestNoTabButton;
+    var rect: RECT = undefined;
+    _ = sys.GetClientRect(button, &rect);
+    testPostTabMouse(button, c.WM_LBUTTONUP, rect.right - 4, @divTrunc(rect.bottom, 2));
+}
+
+test "win32 the held button's release closes nothing when the dragged tab left mid-drag (council round 5 M1)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const Case = enum { esc_then_key_move, key_move, closed };
+    for ([_]Case{ .esc_then_key_move, .key_move, .closed }) |case| try runOnHiddenDesktopWith(case);
+}
+
+fn runOnHiddenDesktopWith(case: anytype) !void {
+    const Body = struct {
+        var which: @TypeOf(case) = undefined;
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const dragged = host.tabs.items[0].id;
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const over_second = try testTabMiddleIn(host, 1, button);
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, over_second.x, over_second.y);
+            // The tab leaves while the button is still down.
+            switch (which) {
+                .esc_then_key_move => {
+                    const esc: MSG = .{ .hwnd = button, .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE, .lParam = 1, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+                    try std.testing.expect(app.cancelTabDragForKey(&esc));
+                    try std.testing.expect(try app.moveTabToWindow(host, host.findTabIndexById(dragged).?, .{ .new_window = null }));
+                },
+                .key_move => try std.testing.expect(try app.moveTabToWindow(host, host.findTabIndexById(dragged).?, .{ .new_window = null })),
+                .closed => {
+                    const at = host.findTabIndexById(dragged).?;
+                    fixture.core_app.deleteSurface(host.tabs.items[at].focusedSurface().?);
+                    try std.testing.expect(host.closeTabInPlace(at));
+                },
+            }
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+            // Its release, over another tab's X, closes nothing.
+            try testReleaseOnCloseX(host, 0);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    };
+    Body.which = case;
+    try runOnHiddenDesktop(Body.body);
+}
+
+test "win32 a close X release closes its tab only after a press on that X (council round 5 M1)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            // A release whose press began elsewhere (another window, outside
+            // noctty): nothing.
+            try testReleaseOnCloseX(host, 0);
+            try std.testing.expectEqual(@as(usize, 3), host.tabs.items.len);
+            // A press on one tab's X and its release on another's: nothing.
+            const first = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            var rect: RECT = undefined;
+            _ = sys.GetClientRect(first, &rect);
+            testPostTabMouse(first, c.WM_LBUTTONDOWN, rect.right - 4, @divTrunc(rect.bottom, 2));
+            try testReleaseOnCloseX(host, 1);
+            try std.testing.expectEqual(@as(usize, 3), host.tabs.items.len);
+            // A press and its release on the same X closes that tab.
+            fixture.core_app.deleteSurface(host.tabs.items[0].focusedSurface().?);
+            testPostTabMouse(first, c.WM_LBUTTONDOWN, rect.right - 4, @divTrunc(rect.bottom, 2));
+            testPostTabMouse(first, c.WM_LBUTTONUP, rect.right - 4, @divTrunc(rect.bottom, 2));
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+        }
+    }.body);
+}
+
+const TestCloseMovingTab = struct {
+    var surface: ?*Surface = null;
+    var closed = false;
+
+    /// While undo history is disposed, window code closes the moving tab,
+    /// wherever it is then: what a WinEvent or UIA hook run by a disposal's
+    /// window teardown could do.
+    fn hook(_: *App, step: App.TabMoveShellStep) void {
+        if (step != .history) return;
+        const pane = surface orelse return;
+        surface = null;
+        const host = pane.host orelse return;
+        for (host.tabs.items, 0..) |*tab, i| if (tab.findHandle(pane) != null) {
+            closed = host.closeTabInPlace(i);
+            return;
+        };
+    }
+};
+
+test "win32 a tab move whose moving tab closes while undo history is disposed finishes with the model and the windows in step (CodeRabbit review 5822445361)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            const target = try setup.window(1, false);
+            const moving = source.tabs.items[0].focusedSurface().?;
+            fixture.core_app.deleteSurface(moving);
+            TestCloseMovingTab.surface = moving;
+            TestCloseMovingTab.closed = false;
+            App.test_tab_move_shell_step = &TestCloseMovingTab.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(TestCloseMovingTab.closed);
+            // It closed where it had landed, as any close does: the target
+            // keeps its own tab, the source its other two.
+            try std.testing.expectEqual(@as(usize, 1), target.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a close X press whose capture another window took closes nothing on its release (CodeRabbit r4510086520)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const first = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            var rect: RECT = undefined;
+            _ = sys.GetClientRect(first, &rect);
+            testPostTabMouse(first, c.WM_LBUTTONDOWN, rect.right - 4, @divTrunc(rect.bottom, 2));
+            // Another window takes the capture and lets it go, and the
+            // release comes back over the same X.
+            _ = sys.SendMessageW(first, c.WM_CAPTURECHANGED, 0, @bitCast(@intFromPtr(host.hwnd.?)));
+            testPostTabMouse(first, c.WM_LBUTTONUP, rect.right - 4, @divTrunc(rect.bottom, 2));
+            try std.testing.expectEqual(@as(usize, 3), host.tabs.items.len);
+        }
+    }.body);
+}
+
+test "win32 window cycling passes over a window kept empty for its undo history (CodeRabbit review 5822445361)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            const third = try setup.window(1, false);
+            const fourth = try setup.window(1, false);
+            fixture.core_app.deleteSurface(source.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(source, 0));
+            App.test_tab_move_shell_step = &TestHistoryDisposalFailure.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(source.destroy_after_structural_dispose);
+            // The windows in order: the kept source (nothing to show), the
+            // target, the third, the fourth. Each step lands on the window
+            // after or before, the source passed over.
+            const Step = struct { from: *Host, direction: apprt.action.GotoWindow, to: *Host };
+            for ([_]Step{
+                .{ .from = fourth, .direction = .next, .to = target },
+                .{ .from = target, .direction = .previous, .to = fourth },
+                .{ .from = target, .direction = .next, .to = third },
+                .{ .from = third, .direction = .previous, .to = target },
+                .{ .from = third, .direction = .next, .to = fourth },
+            }) |step| {
+                try std.testing.expect(try app.gotoWindow(.{ .surface = step.from.activeSurface().?.core() }, step.direction));
+                // The keyboard is in the window it landed on.
+                try std.testing.expectEqual(step.to.activeSurface().?.hwnd, sys.GetFocus());
+            }
+        }
+    }.body);
+}
+
+test "win32 the held release of a tab moved mid-drag is taken in whatever window it lands, once (CodeRabbit r4510086531)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const dragged = host.tabs.items[0].focusedSurface().?;
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const over_second = try testTabMiddleIn(host, 1, button);
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, over_second.x, over_second.y);
+            // The dragged tab moves away by a key binding: its window is
+            // another one now, and the release lands on its terminal there.
+            const at = for (host.tabs.items, 0..) |*tab, i| {
+                if (tab.findHandle(dragged) != null) break i;
+            } else return error.TestNoDraggedTab;
+            try std.testing.expect(try app.moveTabToWindow(host, at, .{ .new_window = null }));
+            try std.testing.expect(app.held_release_pending);
+            const pane_hwnd = dragged.hwnd orelse return error.TestNoPaneWindow;
+            const up: MSG = .{ .hwnd = pane_hwnd, .message = c.WM_LBUTTONUP, .wParam = 0, .lParam = 0, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(app.takeHeldRelease(&up));
+            // Once: the next release is the terminal's.
+            try std.testing.expect(!app.takeHeldRelease(&up));
+            // A press forgets one that never came.
+            app.held_release_pending = true;
+            const down: MSG = .{ .hwnd = pane_hwnd, .message = c.WM_LBUTTONDOWN, .wParam = 1, .lParam = 0, .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expect(!app.takeHeldRelease(&down));
+            try std.testing.expect(!app.takeHeldRelease(&up));
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a caption Close release closes the window only after a press on Close (council round 6 L2)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            app.use_integrated_titlebar = true;
+            const host = try setup.window(2, false);
+            try std.testing.expect(host.usingIntegratedTitlebar());
+            const hwnd = host.hwnd.?;
+            // A release over Close whose press was not this window's (a tab
+            // that left mid-drag held it, or it began elsewhere): nothing.
+            _ = sys.SendMessageW(hwnd, c.WM_NCLBUTTONUP, @bitCast(@as(isize, c.HTCLOSE)), 0);
+            try std.testing.expect(sys.IsWindow(hwnd) != 0);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            // A press elsewhere on the caption and a release over Close:
+            // nothing either.
+            _ = sys.SendMessageW(hwnd, c.WM_NCLBUTTONDOWN, @bitCast(@as(isize, c.HTCAPTION)), 0);
+            _ = sys.SendMessageW(hwnd, c.WM_NCLBUTTONUP, @bitCast(@as(isize, c.HTCLOSE)), 0);
+            try std.testing.expect(sys.IsWindow(hwnd) != 0);
+        }
+    }.body);
+}
+
+test "win32 the held button's release closes nothing when the dragged tab's pane is destroyed mid-drag (council round 6 L5)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const dragged = host.tabs.items[0].focusedSurface().?;
+            const button = host.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            const over_second = try testTabMiddleIn(host, 1, button);
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, over_second.x, over_second.y);
+            // Its shell exits: the pane closes as an exited one does
+            // (`requestClose`), its window goes, and `windowDestroyed` takes
+            // the tab with it.
+            fixture.core_app.deleteSurface(dragged);
+            dragged.close(false);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+            try std.testing.expect(app.held_release_pending);
+            // Its release, over another tab's X, closes nothing.
+            try testReleaseOnCloseX(host, 0);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a toast leaves a window kept only for its undo history's disposal out of the windows it counts (CodeRabbit review 5822644219)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            fixture.core_app.deleteSurface(source.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(source, 0));
+            App.test_tab_move_shell_step = &TestHistoryDisposalFailure.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(source.destroy_after_structural_dispose);
+            // The target is the one window open: no "window 2" for it.
+            try std.testing.expectEqual(
+                notifications.Window{ .ordinary = .{ .number = 1, .open = 1 } },
+                app.notificationWindow(target),
+            );
+            // The hidden one is no window a toast names.
+            try std.testing.expectEqual(
+                notifications.Window{ .ordinary = .{ .number = null, .open = 1 } },
+                app.notificationWindow(source),
+            );
+        }
+    }.body);
+}
+
+test "win32 a redo from before a tab move whose history clear failed is disposed, never replayed (CodeRabbit review 5822644219)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            // The first tab dragged into a split of the third, then undone:
+            // a redo of that transfer waits.
+            const unrelated = host.tabs.items[1].focusedSurface().?;
+            host.tab_drop_operation = .split_right;
+            host.tab_drop_target_surface = host.tabs.items[2].focusedSurface().?;
+            try std.testing.expect(host.commitTabDropSplit(0));
+            try std.testing.expect((try host.applyLatestStructuralUndo()) != null);
+            try std.testing.expectEqual(@as(usize, 3), host.tabs.items.len);
+            try std.testing.expect(host.peekStructuralRedo() != null);
+            // A tab the transfer does not name moves to a new window, and
+            // disposing the history after the commit runs out of memory.
+            const at = for (host.tabs.items, 0..) |*tab, i| {
+                if (tab.findHandle(unrelated) != null) break i;
+            } else return error.TestNoUnrelatedTab;
+            App.test_tab_move_shell_step = &TestHistoryDisposalFailure.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(host, at, .{ .new_window = null }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(host.peekStructuralRedo() != null);
+            // The redo is from before the move: disposed, not replayed.
+            try std.testing.expect((try host.applyLatestStructuralRedo()) == null);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+            try std.testing.expect(host.peekStructuralRedo() == null);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+const TestCloseEarlierTab = struct {
+    var host: ?*Host = null;
+    var core: ?*CoreApp = null;
+
+    /// While the history a transfer kept is cleared for the move's second
+    /// prepare, window code closes the source's first tab, before the
+    /// moving one.
+    fn hook(_: *App, step: App.TabMoveShellStep) void {
+        if (step != .retry_prepare) return;
+        const source = host orelse return;
+        host = null;
+        core.?.deleteSurface(source.tabs.items[0].focusedSurface().?);
+        _ = source.closeTabInPlace(0);
+    }
+};
+
+test "win32 a tab move whose history clear closes an earlier tab moves the tab it was asked to (Greptile r4510568134)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(4, false);
+            // The first tab dragged into a split of the third: a transfer in
+            // undo history names the split tab, which then moves, so the
+            // model asks for that history to go first.
+            const split_pane = source.tabs.items[2].focusedSurface().?;
+            // A drop splits the tab in front.
+            try std.testing.expect(source.activateTabIndex(2));
+            source.tab_drop_operation = .split_right;
+            source.tab_drop_target_surface = split_pane;
+            try std.testing.expect(source.commitTabDropSplit(0));
+            const at = for (source.tabs.items, 0..) |*tab, i| {
+                if (tab.findHandle(split_pane) != null) break i;
+            } else return error.TestNoSplitTab;
+            try std.testing.expectEqual(@as(usize, 1), at);
+            TestCloseEarlierTab.host = source;
+            TestCloseEarlierTab.core = &fixture.core_app;
+            App.test_tab_move_shell_step = &TestCloseEarlierTab.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, at, .{ .new_window = null }));
+            App.test_tab_move_shell_step = null;
+            // The split tab is the one in the new window, and the source
+            // keeps the other.
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try std.testing.expect(source.tabs.items[0].findHandle(split_pane) == null);
+            const torn = app.registry.hosts.items[app.registry.hosts.items.len - 1];
+            try std.testing.expect(torn != source);
+            try std.testing.expectEqual(@as(usize, 1), torn.tabs.items.len);
+            try std.testing.expect(torn.tabs.items[0].findHandle(split_pane) != null);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+const TestEmptyTarget = struct {
+    var target: ?*Host = null;
+    var core: ?*CoreApp = null;
+
+    /// While undo history is disposed, window code closes every tab of the
+    /// window the tab joined, the moved one included.
+    fn hook(_: *App, step: App.TabMoveShellStep) void {
+        if (step != .history) return;
+        const host = target orelse return;
+        target = null;
+        while (host.tabs.items.len > 0) {
+            core.?.deleteSurface(host.tabs.items[0].focusedSurface().?);
+            if (!host.closeTabInPlace(0)) return;
+        }
+    }
+};
+
+test "win32 a tab move whose destination empties while history is disposed writes nothing to it once it is gone (Greptile r4510568141)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            const target_id = target.id;
+            TestEmptyTarget.target = target;
+            TestEmptyTarget.core = &fixture.core_app;
+            App.test_tab_move_shell_step = &TestEmptyTarget.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            // The emptied destination went with its history; the source
+            // keeps its other tab.
+            try std.testing.expect(app.registry.findHostById(target_id) == null);
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+const TestExitTargetPanes = struct {
+    var target: ?*Host = null;
+    var core: ?*CoreApp = null;
+
+    /// While undo history is disposed, every pane of the window the tab
+    /// joined closes as an exited shell's does (`Surface.close`), and
+    /// `windowDestroyed` frees that window.
+    fn hook(_: *App, step: App.TabMoveShellStep) void {
+        if (step != .history) return;
+        const host = target orelse return;
+        target = null;
+        // The last pane's close frees the window: nothing reads it after.
+        const app = host.app;
+        const id = host.id;
+        while (app.registry.findHostById(id)) |live| {
+            if (live.tabs.items.len == 0) return;
+            const before = live.tabs.items.len;
+            const pane = live.tabs.items[0].focusedSurface().?;
+            core.?.deleteSurface(pane);
+            pane.close(false);
+            const after = app.registry.findHostById(id) orelse return;
+            if (after.tabs.items.len >= before) return;
+        }
+    }
+};
+
+test "win32 a tab move whose destination's panes all exit while history is disposed clears no history through the freed window (council round 7 M1b)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            const target_id = target.id;
+            TestExitTargetPanes.target = target;
+            TestExitTargetPanes.core = &fixture.core_app;
+            App.test_tab_move_shell_step = &TestExitTargetPanes.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(app.registry.findHostById(target_id) == null);
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+const TestUndoInTargetMidRetire = struct {
+    var target: ?*Host = null;
+    var replayed: ?[]const u8 = null;
+    var ran = false;
+
+    /// Between the two windows' history clears, window code runs an undo in
+    /// the window the tab joined: what a hook during the source's disposal
+    /// could do.
+    fn hook(_: *App, step: App.TabMoveShellStep) void {
+        if (step != .source_history_retired) return;
+        const host = target orelse return;
+        target = null;
+        ran = true;
+        replayed = host.applyLatestStructuralUndo() catch null;
+    }
+};
+
+test "win32 an undo in the destination while the source's history is retired replays nothing from before the move (CodeRabbit review 5823245522)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(2, false);
+            // A closed tab kept for undo in the destination, from before the
+            // move.
+            fixture.core_app.deleteSurface(target.tabs.items[0].focusedSurface().?);
+            try std.testing.expect(try app.closeTabUndoable(target, 0));
+            try std.testing.expectEqual(@as(usize, 1), target.tabs.items.len);
+            TestUndoInTargetMidRetire.target = target;
+            TestUndoInTargetMidRetire.replayed = null;
+            TestUndoInTargetMidRetire.ran = false;
+            App.test_tab_move_shell_step = &TestUndoInTargetMidRetire.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(TestUndoInTargetMidRetire.ran);
+            // The closed tab did not come back at its index from before.
+            try std.testing.expect(TestUndoInTargetMidRetire.replayed == null);
+            try std.testing.expectEqual(@as(usize, 2), target.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+const TestCloseSourceWhileWindowIsMade = struct {
+    var source: ?*Host = null;
+    var core: ?*CoreApp = null;
+    var stage: ?*const fn (*Host) anyerror!void = null;
+
+    /// Making the torn-off tab's window runs window procedures; there, every
+    /// pane of the window the tab is leaving exits, and that window goes.
+    fn hook(created: *Host) anyerror!void {
+        if (stage) |original| try original(created);
+        const host = source orelse return;
+        source = null;
+        const id = host.id;
+        while (created.app.registry.findHostById(id)) |live| {
+            if (live.tabs.items.len == 0) return;
+            const pane = live.tabs.items[0].focusedSurface().?;
+            core.?.deleteSurface(pane);
+            pane.close(false);
+        }
+    }
+};
+
+test "win32 a tab move whose source goes while its window is made does nothing, through no freed window (council round 7 pointer audit)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const source_id = source.id;
+            TestCloseSourceWhileWindowIsMade.source = source;
+            TestCloseSourceWhileWindowIsMade.core = &fixture.core_app;
+            TestCloseSourceWhileWindowIsMade.stage = App.test_tear_off_window_created;
+            const original = App.test_tear_off_window_created;
+            App.test_tear_off_window_created = &TestCloseSourceWhileWindowIsMade.hook;
+            defer App.test_tear_off_window_created = original;
+            try std.testing.expect(!(try app.moveTabToWindow(source, 0, .{ .new_window = null })));
+            App.test_tear_off_window_created = original;
+            try std.testing.expect(app.registry.findHostById(source_id) == null);
+            // The window made for the move is gone too.
+            try std.testing.expectEqual(@as(usize, 0), app.registry.hosts.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+/// A client point of `host` over its caption Close button, found by hit
+/// testing along the caption row from the right.
+fn testCaptionClosePoint(host: *Host) !POINT {
+    const hwnd = host.hwnd orelse return error.TestNoWindow;
+    var client: RECT = undefined;
+    _ = sys.GetClientRect(hwnd, &client);
+    var x: i32 = client.right - 1;
+    while (x > client.right - 400) : (x -= 4) {
+        var at: POINT = .{ .x = x, .y = 8 };
+        _ = sys.ClientToScreen(hwnd, &at);
+        const lx: u32 = @as(u16, @bitCast(@as(i16, @truncate(at.x))));
+        const ly: u32 = @as(u16, @bitCast(@as(i16, @truncate(at.y))));
+        const ht = sys.SendMessageW(hwnd, c.WM_NCHITTEST, 0, @bitCast(@as(usize, (ly << 16) | lx)));
+        if (ht == c.HTCLOSE) return .{ .x = x, .y = 8 };
+    }
+    return error.TestNoCloseButton;
+}
+
+fn testClientMouse(hwnd: HWND, msg: UINT, at: POINT) void {
+    const lx: u32 = @as(u16, @bitCast(@as(i16, @truncate(at.x))));
+    const ly: u32 = @as(u16, @bitCast(@as(i16, @truncate(at.y))));
+    _ = sys.SendMessageW(hwnd, msg, 0, @bitCast(@as(usize, (ly << 16) | lx)));
+}
+
+test "win32 a caption Close press closes the window on its release over Close, after the pointer left and came back (council round 7 L1, CodeRabbit review 5823245522)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            app.use_integrated_titlebar = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(2, false);
+            try std.testing.expect(host.usingIntegratedTitlebar());
+            const hwnd = host.hwnd.?;
+            const close_at = try testCaptionClosePoint(host);
+            // Its panes leave the core first, as a closing window's are torn
+            // down, so a close at any step below tears down as the window's
+            // own does, and the test fails on an assertion, not in teardown
+            // (council round 8 L2).
+            for (host.tabs.items) |*tab| fixture.core_app.deleteSurface(tab.focusedSurface().?);
+            // A press on Close and its release elsewhere on the caption, or a
+            // press whose capture another window took: the window stays.
+            _ = sys.SendMessageW(hwnd, c.WM_NCLBUTTONDOWN, @bitCast(@as(isize, c.HTCLOSE)), 0);
+            testClientMouse(hwnd, c.WM_LBUTTONUP, .{ .x = close_at.x - 300, .y = 8 });
+            try std.testing.expect(sys.IsWindow(hwnd) != 0);
+            _ = sys.SendMessageW(hwnd, c.WM_NCLBUTTONDOWN, @bitCast(@as(isize, c.HTCLOSE)), 0);
+            _ = sys.SendMessageW(hwnd, c.WM_CAPTURECHANGED, 0, 0);
+            _ = sys.SendMessageW(hwnd, c.WM_NCLBUTTONUP, @bitCast(@as(isize, c.HTCLOSE)), 0);
+            try std.testing.expect(sys.IsWindow(hwnd) != 0);
+            // A press on Close, the pointer off the frame and back, and the
+            // release over Close: the window closes, as a stock caption
+            // button's does.
+            _ = sys.SendMessageW(hwnd, c.WM_NCLBUTTONDOWN, @bitCast(@as(isize, c.HTCLOSE)), 0);
+            _ = sys.SendMessageW(hwnd, c.WM_NCMOUSELEAVE, 0, 0);
+            testClientMouse(hwnd, c.WM_LBUTTONUP, close_at);
+            if (sys.IsWindow(hwnd) != 0) {
+                // Not closed: closed here, so the teardown is a closed
+                // window's, and the failure is this assertion's.
+                _ = sys.DestroyWindow(hwnd);
+                return error.TestExpectedTheWindowClosed;
+            }
+        }
+    }.body);
+}
+
+const TestRemoveCreatedHost = struct {
+    var source_id: u32 = 0;
+    var removed = false;
+
+    /// While the history a transfer kept is cleared for the move's second
+    /// prepare, a teardown removes the window made for the tab.
+    fn hook(app: *App, step: App.TabMoveShellStep) void {
+        if (step != .retry_prepare) return;
+        for (app.registry.hosts.items) |host| if (host.id != source_id) {
+            if (host.hwnd) |hwnd| _ = sys.DestroyWindow(hwnd);
+            app.removeHost(host);
+            removed = true;
+            return;
+        };
+    }
+};
+
+test "win32 a tab move whose new window goes while history is cleared reads no freed window (CodeRabbit r4512044895)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            // A transfer in undo history names the front tab, which moves:
+            // the model asks for that history to go first.
+            source.tab_drop_operation = .split_right;
+            source.tab_drop_target_surface = source.tabs.items[2].focusedSurface().?;
+            try std.testing.expect(source.commitTabDropSplit(0));
+            TestRemoveCreatedHost.source_id = source.id;
+            TestRemoveCreatedHost.removed = false;
+            App.test_tab_move_shell_step = &TestRemoveCreatedHost.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(!(try app.moveTabToWindow(source, source.active_tab, .{ .new_window = null })));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(TestRemoveCreatedHost.removed);
+            // Nothing moved, and only the source is left.
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a tab move whose wake cannot be posted is woken by the re-wake timer (CodeRabbit r4512044883)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            // The window's queue is full: the posted wake fails.
+            App.test_tab_move_wake_post_fails = true;
+            defer App.test_tab_move_wake_post_fails = false;
+            try std.testing.expect(app.requestTabMove(source, source.tabs.items[1].id, .{ .new_window = null }));
+            try std.testing.expect(app.tab_move_wake_timer != null);
+            // The timer's own tick reaches the pump, which runs the move.
+            const until = sys.GetTickCount64() + 1000;
+            var msg: MSG = undefined;
+            const ticked = tick: while (sys.GetTickCount64() < until) {
+                while (sys.PeekMessageW(&msg, null, c.WM_TIMER, c.WM_TIMER, c.PM_REMOVE) != 0) {
+                    if (app.takeTabMoveWakeTick(&msg)) break :tick true;
+                    _ = sys.DispatchMessageW(&msg);
+                }
+                std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+            } else false;
+            try std.testing.expect(ticked);
+            app.drainPendingTabMoves();
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+        }
+    }.body);
+}
+
+extern "ole32" fn CoGetApartmentType(apt_type: *i32, qualifier: *i32) callconv(.winapi) i32;
+
+const TestWatchPreviewRelease = struct {
+    var label: ?HWND = null;
+    var ran = false;
+    var provider_gone = false;
+    var label_alive = false;
+    var apartment_alive = false;
+
+    /// What the release finds between its two steps: the provider detached,
+    /// the label window not yet destroyed, the apartment still there.
+    fn hook(app: *App) void {
+        ran = true;
+        provider_gone = app.tab_drag_preview_uia_provider == null;
+        label_alive = if (label) |hwnd| sys.IsWindow(hwnd) != 0 else false;
+        var apt: i32 = 0;
+        var qualifier: i32 = 0;
+        apartment_alive = CoGetApartmentType(&apt, &qualifier) == 0;
+    }
+};
+
+test "win32 a fixture's teardown lets go of the drag label's UIA provider, then its window, while the apartment is still there (CodeRabbit r4512044918, review 5830642608)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            var torn_down = false;
+            defer if (!torn_down) fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(3, false);
+            try host.layout();
+            const button = host.tabs.items[host.active_tab].button_hwnd orelse return error.TestNoTabButton;
+            var client: RECT = undefined;
+            try std.testing.expect(sys.GetClientRect(host.hwnd.?, &client) != 0);
+            // A drag out of the window shows the label; UIA asks it for its
+            // provider, which the app makes then.
+            testPostTabMouse(button, c.WM_LBUTTONDOWN, 20, 10);
+            testPostTabMouse(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            testPostTabMouse(button, c.WM_LBUTTONUP, 20, 10);
+            const label = app.tab_drag_preview_hwnd orelse return error.TestNoDragLabel;
+            _ = sys.SendMessageW(label, c.WM_GETOBJECT, 0, win32_uia.UiaRootObjectId);
+            try std.testing.expect(app.tab_drag_preview_uia_provider != null);
+            TestWatchPreviewRelease.label = label;
+            TestWatchPreviewRelease.ran = false;
+            App.test_tab_drag_preview_released = &TestWatchPreviewRelease.hook;
+            defer App.test_tab_drag_preview_released = null;
+            // The fixture's own teardown, nothing released before it.
+            torn_down = true;
+            fixture.deinit();
+            try std.testing.expect(TestWatchPreviewRelease.ran);
+            try std.testing.expect(TestWatchPreviewRelease.provider_gone);
+            try std.testing.expect(TestWatchPreviewRelease.label_alive);
+            try std.testing.expect(TestWatchPreviewRelease.apartment_alive);
+            try std.testing.expect(sys.IsWindow(label) == 0);
+        }
+    }.body);
+}
+
+const TestTargetGoesMidHandover = struct {
+    var target_id: u32 = 0;
+    var core: ?*CoreApp = null;
+    var at: Host.GiveTabStep = .after_source_prompts;
+    var fired = false;
+
+    /// Where handing the tab over has just run window code (a prompt's
+    /// cancel), every pane of the window the tab is to join exits, as an
+    /// exited shell's does, and that window goes (council round 8 M1).
+    fn hook(host: *Host, step: Host.GiveTabStep) void {
+        if (step != at or fired) return;
+        fired = true;
+        const app = host.app;
+        while (app.registry.findHostById(target_id)) |live| {
+            if (live.tabs.items.len == 0) return;
+            const before = live.tabs.items.len;
+            const pane = live.tabs.items[0].focusedSurface().?;
+            core.?.deleteSurface(pane);
+            pane.close(false);
+            const after = app.registry.findHostById(target_id) orelse return;
+            if (after.tabs.items.len >= before) return;
+        }
+    }
+};
+
+fn testTargetGoesMidHandover(step: Host.GiveTabStep) !void {
+    const Body = struct {
+        var which: Host.GiveTabStep = undefined;
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            TestTargetGoesMidHandover.target_id = target.id;
+            TestTargetGoesMidHandover.core = &fixture.core_app;
+            TestTargetGoesMidHandover.at = which;
+            TestTargetGoesMidHandover.fired = false;
+            Host.test_give_tab_step = &TestTargetGoesMidHandover.hook;
+            defer Host.test_give_tab_step = null;
+            const moved = try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } });
+            Host.test_give_tab_step = null;
+            try std.testing.expect(TestTargetGoesMidHandover.fired);
+            // The window the tab was to join went before the move: nothing
+            // moved, the source keeps both tabs, and the model agrees.
+            try std.testing.expect(!moved);
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    };
+    Body.which = step;
+    try runOnHiddenDesktop(Body.body);
+}
+
+test "win32 a tab move whose destination goes while the source's prompts are put away reads no freed window (council round 8 M1, probe A)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try testTargetGoesMidHandover(.after_source_prompts);
+}
+
+test "win32 a tab move whose destination goes while its own prompts are put away moves nothing, the model too (council round 8 M1, probe B)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try testTargetGoesMidHandover(.after_target_prompts);
+}
+
+test "win32 a held caption Close looks pressed only while the pointer is over it (council round 8 L1)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            app.use_integrated_titlebar = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(2, false);
+            const hwnd = host.hwnd.?;
+            const close_at = try testCaptionClosePoint(host);
+            _ = sys.SendMessageW(hwnd, c.WM_NCLBUTTONDOWN, @bitCast(@as(isize, c.HTCLOSE)), 0);
+            try std.testing.expect(host.caption_pressed == .close);
+            // Off Close, still held: not pressed. Back over it: pressed.
+            testClientMouse(hwnd, c.WM_MOUSEMOVE, .{ .x = close_at.x - 300, .y = 8 });
+            try std.testing.expect(host.caption_pressed == .none);
+            try std.testing.expect(host.caption_close_held);
+            testClientMouse(hwnd, c.WM_MOUSEMOVE, close_at);
+            try std.testing.expect(host.caption_pressed == .close);
+            // Released elsewhere: the window stays, and the hold is over.
+            testClientMouse(hwnd, c.WM_LBUTTONUP, .{ .x = close_at.x - 300, .y = 8 });
+            try std.testing.expect(sys.IsWindow(hwnd) != 0);
+            try std.testing.expect(!host.caption_close_held);
+            try std.testing.expect(host.caption_pressed == .none);
+        }
+    }.body);
+}
+
+test "win32 a caption Close press whose release comes as a non-client one lets go of the pointer (council round 8 L1)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            app.use_integrated_titlebar = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const host = try setup.window(2, false);
+            const hwnd = host.hwnd.?;
+            _ = sys.SendMessageW(hwnd, c.WM_NCLBUTTONDOWN, @bitCast(@as(isize, c.HTCLOSE)), 0);
+            try std.testing.expect(host.caption_close_held);
+            _ = sys.SendMessageW(hwnd, c.WM_NCLBUTTONUP, @bitCast(@as(isize, c.HTCAPTION)), 0);
+            // The hold is over and the capture let go, so the next click in
+            // the window is its own.
+            try std.testing.expect(!host.caption_close_held);
+            try std.testing.expect(sys.GetCapture() != hwnd);
+            try std.testing.expect(sys.IsWindow(hwnd) != 0);
+        }
+    }.body);
+}
+
+test "win32 a tab move with no way to wake the pump is refused, and the queue stays as it was (CodeRabbit r4516398777)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            const first = source.tabs.items[1].id;
+            const second = source.tabs.items[2].id;
+            // A move asked while the pump could be woken.
+            try std.testing.expect(app.requestTabMove(source, first, .{ .new_window = null }));
+            try std.testing.expectEqual(@as(usize, 1), app.pending_tab_moves.items.len);
+            // Then neither the wake nor the re-wake timer can be had.
+            App.test_tab_move_wake_post_fails = true;
+            App.test_tab_move_wake_timer_fails = true;
+            defer App.test_tab_move_wake_post_fails = false;
+            defer App.test_tab_move_wake_timer_fails = false;
+            // Asking again for the same tab is refused and keeps the move it
+            // would have replaced; asking for another tab is refused and
+            // queues nothing; no timer is left armed.
+            try std.testing.expect(!app.requestTabMove(source, first, .{ .window = .{ .host_id = source.id, .index = 0 } }));
+            try std.testing.expect(!app.requestTabMove(source, second, .{ .new_window = null }));
+            try std.testing.expectEqual(@as(usize, 1), app.pending_tab_moves.items.len);
+            try std.testing.expectEqual(first, app.pending_tab_moves.items[0].request.tab_id);
+            try std.testing.expect(app.pending_tab_moves.items[0].request.dest == .new_window);
+            try std.testing.expect(app.tab_move_wake_timer == null);
+            // The kept move runs as it was asked.
+            App.test_tab_move_wake_post_fails = false;
+            App.test_tab_move_wake_timer_fails = false;
+            app.drainPendingTabMoves();
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try std.testing.expect(source.findTabIndexById(second) != null);
+            try std.testing.expect(source.findTabIndexById(first) == null);
+        }
+    }.body);
+}
+
+const TestFillTarget = struct {
+    var target: ?*Host = null;
+    var added = false;
+
+    /// While the history a transfer kept is cleared for the move's second
+    /// prepare, window code adds a tab to the window the tab is to join, and
+    /// its list is left full: the slot the move reserved is gone (council
+    /// round 9 M1, probe C).
+    fn hook(app: *App, step: App.TabMoveShellStep) void {
+        if (step != .retry_prepare) return;
+        const host = target orelse return;
+        target = null;
+        // As window code that adds a tab does: made, then brought forward.
+        const tab = app.createWindowSurface(&app.config, default_title, .{ .host_id = host.id }) catch return;
+        app.activateSurface(tab);
+        host.tabs.shrinkAndFree(app.core_app.alloc, host.tabs.items.len);
+        added = true;
+    }
+};
+
+test "win32 a tab move whose destination fills while history is cleared reserves its slot again before the commit (council round 9 M1, probe C)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            const target = try setup.window(1, false);
+            // A transfer in undo history names the front tab, which moves:
+            // the model asks for that history to go first.
+            source.tab_drop_operation = .split_right;
+            source.tab_drop_target_surface = source.tabs.items[2].focusedSurface().?;
+            try std.testing.expect(source.commitTabDropSplit(0));
+            TestFillTarget.target = target;
+            TestFillTarget.added = false;
+            App.test_tab_move_shell_step = &TestFillTarget.hook;
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, source.active_tab, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(TestFillTarget.added);
+            // The tab joined the window's other two.
+            try std.testing.expectEqual(@as(usize, 3), target.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+const TestTargetLosesWindow = struct {
+    var target: ?*Host = null;
+    var kept: ?HWND = null;
+
+    /// Right before the commit, the window the tab is to join is between its
+    /// `WM_DESTROY`, which takes its `hwnd`, and its removal (council round 9
+    /// L2).
+    fn hook(_: *App, step: App.TabMoveShellStep) void {
+        if (step != .commit) return;
+        const host = target orelse return;
+        target = null;
+        kept = host.hwnd;
+        host.hwnd = null;
+    }
+};
+
+test "win32 a tab move whose destination loses its window before the commit moves nothing (council round 9 L2)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            // Its window, saved before the hook can take it and put back on
+            // every path: a move that fails before the commit leaves `kept`
+            // null, and a window the teardown never destroys keeps its class
+            // registered (CodeRabbit r4542471146).
+            const target_window = target.hwnd;
+            defer target.hwnd = target_window;
+            TestTargetLosesWindow.target = target;
+            TestTargetLosesWindow.kept = null;
+            App.test_tab_move_shell_step = &TestTargetLosesWindow.hook;
+            defer App.test_tab_move_shell_step = null;
+            const moved = app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } });
+            App.test_tab_move_shell_step = null;
+            try std.testing.expectEqual(target_window, TestTargetLosesWindow.kept);
+            target.hwnd = target_window;
+            try std.testing.expect(!(try moved));
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), target.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+const TestLoopKeyKind = enum { press, repeat, release };
+
+fn testLoopKeyMsg(hwnd: HWND, message: UINT, vk: WPARAM, scan: u8, kind: TestLoopKeyKind) MSG {
+    var bits: usize = 1 | (@as(usize, scan) << 16);
+    switch (kind) {
+        .press => {},
+        .repeat => bits |= 1 << 30,
+        .release => bits |= (1 << 30) | (1 << 31),
+    }
+    return .{ .hwnd = hwnd, .message = message, .wParam = vk, .lParam = @bitCast(bits), .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+}
+
+fn testMouseLParam(x: i32, y: i32) LPARAM {
+    const lx: u32 = @as(u16, @bitCast(@as(i16, @truncate(x))));
+    const ly: u32 = @as(u16, @bitCast(@as(i16, @truncate(y))));
+    return @bitCast(@as(usize, (ly << 16) | lx));
+}
+
+test "win32 the loop routes a tab drag's Esc and held release, and a divider drag's Esc is the divider's (council round 11 L1)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn post(button: HWND, msg: UINT, x: i32, y: i32) void {
+            _ = sys.SendMessageW(button, msg, if (msg == c.WM_LBUTTONUP) 0 else 1, testMouseLParam(x, y));
+        }
+
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const dummy = sys.CreateWindowExW(0, std.unicode.utf8ToUtf16LeStringLiteral("STATIC"), std.unicode.utf8ToUtf16LeStringLiteral(""), c.WS_POPUP, 0, 0, 10, 10, null, null, sys.GetModuleHandleW(null), null) orelse return error.TestNoWindow;
+            defer _ = sys.DestroyWindow(dummy);
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, true);
+            try source.layout();
+            const button = source.tabs.items[0].button_hwnd orelse return error.TestNoTabButton;
+            var client: RECT = undefined;
+            try std.testing.expect(sys.GetClientRect(source.hwnd.?, &client) != 0);
+
+            // 1. A tab drag: Esc through the loop's routing ends it, and its
+            // repeat and release are the drag's too.
+            post(button, c.WM_LBUTTONDOWN, 20, 10);
+            post(button, c.WM_MOUSEMOVE, 20, client.bottom + 200);
+            try std.testing.expect(source.tab_drag_index != null and source.tab_drag_active);
+            var esc_down = testLoopKeyMsg(dummy, c.WM_KEYDOWN, c.VK_ESCAPE, 0x01, .press);
+            try std.testing.expectEqual(App.LoopRoute.taken, app.routeLoopMessage(&esc_down));
+            try std.testing.expect(source.tab_drag_index == null);
+            var esc_repeat = testLoopKeyMsg(dummy, c.WM_KEYDOWN, c.VK_ESCAPE, 0x01, .repeat);
+            try std.testing.expectEqual(App.LoopRoute.taken, app.routeLoopMessage(&esc_repeat));
+            var esc_up = testLoopKeyMsg(dummy, c.WM_KEYUP, c.VK_ESCAPE, 0x01, .release);
+            try std.testing.expectEqual(App.LoopRoute.taken, app.routeLoopMessage(&esc_up));
+            try std.testing.expect(!app.tab_drag_escape_down);
+            post(button, c.WM_LBUTTONUP, 20, client.bottom + 200);
+
+            // 2. A held release through the loop: taken, and gone after.
+            app.held_release_pending = true;
+            var up: MSG = .{ .hwnd = source.hwnd.?, .message = c.WM_LBUTTONUP, .wParam = 0, .lParam = testMouseLParam(5, 5), .time = 0, .pt = .{ .x = 0, .y = 0 }, .lPrivate = 0 };
+            try std.testing.expectEqual(App.LoopRoute.taken, app.routeLoopMessage(&up));
+            try std.testing.expect(!app.held_release_pending);
+
+            // 3. A divider drag on the split tab: Esc is the divider's (it
+            // puts the split back), not the tab drag's, and its release
+            // stays the divider's.
+            _ = source.activateTabIndex(1);
+            const content: RECT = .{ .left = 0, .top = 0, .right = 800, .bottom = 600 };
+            source.test_pane_divider_content = content;
+            defer source.test_pane_divider_content = null;
+            const split_tab = &source.tabs.items[1];
+            const start = split_tab.tree.nodes[0].split.ratio;
+            try std.testing.expect(source.beginPaneDividerDrag(content, .{ .x = 400, .y = 300 }, 1000));
+            source.dragPaneDivider(content, .{ .x = 200, .y = 300 });
+            try std.testing.expect(source.tabs.items[1].tree.nodes[0].split.ratio != start);
+            esc_down = testLoopKeyMsg(dummy, c.WM_KEYDOWN, c.VK_ESCAPE, 0x01, .press);
+            try std.testing.expectEqual(App.LoopRoute.taken_tick, app.routeLoopMessage(&esc_down));
+            try std.testing.expect(source.pane_divider_drag == null);
+            try std.testing.expect(!app.tab_drag_escape_down);
+            try std.testing.expectEqual(start, source.tabs.items[1].tree.nodes[0].split.ratio);
+            esc_up = testLoopKeyMsg(dummy, c.WM_KEYUP, c.VK_ESCAPE, 0x01, .release);
+            try std.testing.expectEqual(App.LoopRoute.taken_tick, app.routeLoopMessage(&esc_up));
+            // The divider's button goes up.
+            _ = win32.hostWindowProc(source.hwnd.?, c.WM_LBUTTONUP, 0, testMouseLParam(200, 300));
+            try std.testing.expect(!source.pane_divider_button_held);
+        }
+    }.body);
+}
+
+test "win32 a tab automation moves out mid divider drag takes its ratio as it was, and the source keeps the button to its release (council round 11 L2)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const dummy = sys.CreateWindowExW(0, std.unicode.utf8ToUtf16LeStringLiteral("STATIC"), std.unicode.utf8ToUtf16LeStringLiteral(""), c.WS_POPUP, 0, 0, 10, 10, null, null, sys.GetModuleHandleW(null), null) orelse return error.TestNoWindow;
+            defer _ = sys.DestroyWindow(dummy);
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, true);
+            _ = source.activateTabIndex(1);
+            try source.layout();
+            const moving = &source.tabs.items[1];
+            var leaves: [2]*Surface = undefined;
+            var it = moving.tree.iterator();
+            var n: usize = 0;
+            while (it.next()) |entry| : (n += 1) leaves[n] = entry.view;
+            const content: RECT = .{ .left = 0, .top = 0, .right = 800, .bottom = 600 };
+            source.test_pane_divider_content = content;
+            defer source.test_pane_divider_content = null;
+            const start = moving.tree.nodes[0].split.ratio;
+            try std.testing.expect(source.beginPaneDividerDrag(content, .{ .x = 400, .y = 300 }, 1000));
+            source.dragPaneDivider(content, .{ .x = 200, .y = 300 });
+            try std.testing.expect(moving.tree.nodes[0].split.ratio != start);
+
+            // Automation (perform_action) moves that tab to a new window.
+            _ = try app.performAction(.{ .surface = leaves[0].core() }, .move_tab_to_new_window, {});
+            TabMoveFixture.runPosted(source);
+            const target = leaves[0].host.?;
+            try std.testing.expect(target != source);
+            // The drag ended as Esc ends it, before the move: the tab goes
+            // with the ratio it had, and no drag is left for a tab the
+            // source no longer has.
+            try std.testing.expectEqual(start, target.tabs.items[0].tree.nodes[0].split.ratio);
+            try std.testing.expect(source.pane_divider_drag == null);
+            // The button stays the source's until it goes up: its keys are
+            // the drag's meanwhile, and its release reaches no terminal.
+            try std.testing.expect(source.pane_divider_button_held);
+            var z = testLoopKeyMsg(dummy, c.WM_KEYDOWN, 'Z', 0x2C, .press);
+            try std.testing.expectEqual(App.LoopRoute.taken_tick, app.routeLoopMessage(&z));
+            var z_up = testLoopKeyMsg(dummy, c.WM_KEYUP, 'Z', 0x2C, .release);
+            try std.testing.expectEqual(App.LoopRoute.taken_tick, app.routeLoopMessage(&z_up));
+            _ = win32.hostWindowProc(source.hwnd.?, c.WM_MOUSEMOVE, c.MK_LBUTTON, testMouseLParam(100, 300));
+            try std.testing.expect(source.pane_divider_drag == null);
+            try std.testing.expectEqual(start, target.tabs.items[0].tree.nodes[0].split.ratio);
+            _ = win32.hostWindowProc(source.hwnd.?, c.WM_LBUTTONUP, 0, testMouseLParam(100, 300));
+            try std.testing.expect(!source.pane_divider_button_held);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+const TestCommitWindowCode = struct {
+    const Action = enum { fill_target, close_tab, source_loses_window };
+    var action: Action = .fill_target;
+    var host: ?*Host = null;
+    /// For `close_tab`: a pane of the tab that closes.
+    var pane: ?*Surface = null;
+    var kept: ?HWND = null;
+    var done = false;
+
+    /// Right before the commit, on the path with no retry, window code
+    /// changes what the move checked (council round 10 L2, Opus's probes):
+    /// it adds a tab to the window the tab is to join and leaves its list
+    /// full, closes a tab of the window the tab leaves, or takes that
+    /// window's `hwnd`, as its `WM_DESTROY` does before its removal.
+    fn hook(app: *App, step: App.TabMoveShellStep) void {
+        if (step != .commit) return;
+        const to = host orelse return;
+        host = null;
+        switch (action) {
+            .fill_target => {
+                const tab = app.createWindowSurface(&app.config, default_title, .{ .host_id = to.id }) catch return;
+                app.activateSurface(tab);
+                to.tabs.shrinkAndFree(app.core_app.alloc, to.tabs.items.len);
+                done = true;
+            },
+            .close_tab => {
+                const closing = pane orelse return;
+                for (to.tabs.items, 0..) |*tab, i| if (tab.findHandle(closing) != null) {
+                    done = to.closeTabInPlace(i);
+                    return;
+                };
+            },
+            .source_loses_window => {
+                kept = to.hwnd;
+                to.hwnd = null;
+                done = true;
+            },
+        }
+    }
+
+    fn arm(what: Action, on: *Host, closing: ?*Surface) void {
+        action = what;
+        host = on;
+        pane = closing;
+        kept = null;
+        done = false;
+        App.test_tab_move_shell_step = &hook;
+    }
+};
+
+test "win32 a tab move whose destination fills right before the commit reserves its slot again (council round 10 L2, probe G)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            // No transfer in undo history: the move prepares once.
+            try std.testing.expect(!source.hasStructuralHistory());
+            TestCommitWindowCode.arm(.fill_target, target, null);
+            defer App.test_tab_move_shell_step = null;
+            try std.testing.expect(try app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } }));
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(TestCommitWindowCode.done);
+            // The tab joined the window's other two.
+            try std.testing.expectEqual(@as(usize, 3), target.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a tab torn off a window that drops to one tab right before the commit moves nothing (council round 10 L2)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const moving = source.tabs.items[1].id;
+            const other = source.tabs.items[0].focusedSurface().?;
+            fixture.core_app.deleteSurface(other);
+            TestCommitWindowCode.arm(.close_tab, source, other);
+            defer App.test_tab_move_shell_step = null;
+            const moved = app.moveTabToWindow(source, 1, .{ .new_window = null });
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(TestCommitWindowCode.done);
+            // A new window from the only tab is no move: nothing moved, and
+            // the window made for it is gone.
+            try std.testing.expect(!(try moved));
+            try std.testing.expectEqual(@as(usize, 1), source.tabs.items.len);
+            try std.testing.expect(source.findTabIndexById(moving) != null);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a tab move whose moving tab closes right before the commit moves nothing (council round 10 L2)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(3, false);
+            const moving = source.tabs.items[1].focusedSurface().?;
+            fixture.core_app.deleteSurface(moving);
+            TestCommitWindowCode.arm(.close_tab, source, moving);
+            defer App.test_tab_move_shell_step = null;
+            const moved = app.moveTabToWindow(source, 1, .{ .new_window = null });
+            App.test_tab_move_shell_step = null;
+            try std.testing.expect(TestCommitWindowCode.done);
+            try std.testing.expect(!(try moved));
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.registry.hosts.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a tab move whose source loses its window right before the commit moves nothing (council round 10 L2)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            // Its window, saved before the hook can take it and put back on
+            // every path: a move that fails before the commit leaves `kept`
+            // null, and a window the teardown never destroys keeps its class
+            // registered (CodeRabbit r4542471146).
+            const source_window = source.hwnd;
+            defer source.hwnd = source_window;
+            TestCommitWindowCode.arm(.source_loses_window, source, null);
+            defer App.test_tab_move_shell_step = null;
+            const moved = app.moveTabToWindow(source, 0, .{ .host = .{ .host = target, .index = 1 } });
+            App.test_tab_move_shell_step = null;
+            try std.testing.expectEqual(source_window, TestCommitWindowCode.kept);
+            source.hwnd = source_window;
+            try std.testing.expect(TestCommitWindowCode.done);
+            try std.testing.expect(!(try moved));
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), target.tabs.items.len);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
+}
+
+test "win32 a queued tab move whose source loses its window right before the commit shows no banner there (#703 round 3, Opus)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.shell_runtime_initialized = true;
+            const setup: TabMoveFixture = .{ .fixture = &fixture };
+            const source = try setup.window(2, false);
+            const target = try setup.window(1, false);
+            // Queued as a drop asks it; the source's `WM_DESTROY` takes its
+            // `hwnd` right before the commit, so the move is declined with
+            // nowhere to say so (`App.tabMoveDeclined`'s guard).
+            const moving = source.tabs.items[0].id;
+            try std.testing.expect(app.requestTabMove(source, moving, .{ .window = .{ .host_id = target.id, .index = 1 } }));
+            // Its window, saved before the hook can take it and put back on
+            // every path: a move that fails before the commit leaves `kept`
+            // null, and a window the teardown never destroys keeps its class
+            // registered (CodeRabbit r4542471146).
+            const source_window = source.hwnd;
+            defer source.hwnd = source_window;
+            TestCommitWindowCode.arm(.source_loses_window, source, null);
+            defer App.test_tab_move_shell_step = null;
+            TabMoveFixture.runPosted(source);
+            App.test_tab_move_shell_step = null;
+            try std.testing.expectEqual(source_window, TestCommitWindowCode.kept);
+            source.hwnd = source_window;
+            try std.testing.expect(TestCommitWindowCode.done);
+            try std.testing.expect(source.findTabIndexById(moving) != null);
+            try std.testing.expectEqual(@as(usize, 2), source.tabs.items.len);
+            try std.testing.expectEqual(@as(usize, 1), target.tabs.items.len);
+            try std.testing.expectEqual(HostBannerKind.none, source.banner_kind);
+            try app.validateShellNativeMapping();
+        }
+    }.body);
 }

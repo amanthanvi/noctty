@@ -2,7 +2,10 @@ const colorpkg = @This();
 
 const std = @import("std");
 const lib = @import("lib.zig");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
 const assert = @import("../quirks.zig").inlineAssert;
+const fraction = @import("fraction.zig");
 const x11_color = @import("x11_color.zig");
 
 /// The default palette.
@@ -12,7 +15,7 @@ pub const default: Palette = default: {
     // Named values
     var i: u8 = 0;
     while (i < 16) : (i += 1) {
-        result[i] = Name.default(@enumFromInt(i)) catch unreachable;
+        result[i] = Name.default(@fromBackingInt(i)) catch unreachable;
     }
 
     // Cube
@@ -48,14 +51,138 @@ pub const default: Palette = default: {
 /// Palette is the 256 color palette.
 pub const Palette = [256]RGB;
 
+/// A parsed palette entry from Ghostty's config "N=COLOR" syntax.
+pub const PaletteEntry = struct {
+    index: u8,
+    color: RGB,
+};
+
+/// Parse a palette entry in Ghostty config syntax: "N=COLOR" where N is
+/// a palette index 0-255 (decimal, or 0x/0o/0b-prefixed per Zig's
+/// parseInt base-0 rules) and COLOR is anything RGB.parse accepts.
+/// Whitespace (spaces/tabs) around N and COLOR is ignored.
+pub fn parsePaletteEntry(value: []const u8) error{ InvalidFormat, Overflow }!PaletteEntry {
+    const eql_idx = std.mem.indexOfScalar(u8, value, '=') orelse
+        return error.InvalidFormat;
+    const index = std.fmt.parseInt(
+        u8,
+        std.mem.trim(u8, value[0..eql_idx], " \t"),
+        0,
+    ) catch |err| switch (err) {
+        error.Overflow => return error.Overflow,
+        error.InvalidCharacter => return error.InvalidFormat,
+    };
+    const rgb = try RGB.parse(value[eql_idx + 1 ..]);
+    return .{ .index = index, .color = rgb };
+}
+
+test "parsePaletteEntry" {
+    const testing = std.testing;
+
+    {
+        const entry = try parsePaletteEntry("0=#AABBCC");
+        try testing.expectEqual(@as(u8, 0), entry.index);
+        try testing.expectEqual(RGB{ .r = 170, .g = 187, .b = 204 }, entry.color);
+    }
+    {
+        const entry = try parsePaletteEntry("0b1=#014589");
+        try testing.expectEqual(@as(u8, 1), entry.index);
+        try testing.expectEqual(RGB{ .r = 1, .g = 69, .b = 137 }, entry.color);
+    }
+    {
+        const entry = try parsePaletteEntry("0o7=#234567");
+        try testing.expectEqual(@as(u8, 7), entry.index);
+        try testing.expectEqual(RGB{ .r = 35, .g = 69, .b = 103 }, entry.color);
+    }
+    {
+        const entry = try parsePaletteEntry("0xF=#ABCDEF");
+        try testing.expectEqual(@as(u8, 15), entry.index);
+        try testing.expectEqual(RGB{ .r = 171, .g = 205, .b = 239 }, entry.color);
+    }
+    {
+        const entry = try parsePaletteEntry("0 =  #AABBCC");
+        try testing.expectEqual(@as(u8, 0), entry.index);
+        try testing.expectEqual(RGB{ .r = 170, .g = 187, .b = 204 }, entry.color);
+    }
+    {
+        const entry = try parsePaletteEntry(" 1= #DDEEFF    ");
+        try testing.expectEqual(@as(u8, 1), entry.index);
+        try testing.expectEqual(RGB{ .r = 221, .g = 238, .b = 255 }, entry.color);
+    }
+    {
+        const entry = try parsePaletteEntry("  2  =  #123456 ");
+        try testing.expectEqual(@as(u8, 2), entry.index);
+        try testing.expectEqual(RGB{ .r = 18, .g = 52, .b = 86 }, entry.color);
+    }
+    {
+        const entry = try parsePaletteEntry("1=black");
+        try testing.expectEqual(@as(u8, 1), entry.index);
+        try testing.expectEqual(RGB{ .r = 0, .g = 0, .b = 0 }, entry.color);
+    }
+
+    try testing.expectError(error.InvalidFormat, parsePaletteEntry(" "));
+    try testing.expectError(error.InvalidFormat, parsePaletteEntry("a"));
+    try testing.expectError(error.Overflow, parsePaletteEntry("256=#AABBCC"));
+    try testing.expectError(error.InvalidFormat, parsePaletteEntry("1=notacolor"));
+}
+
 /// C-compatible palette type using the extern RGB struct.
 pub const PaletteC = [256]RGB.C;
 
 /// Convert a Palette to a PaletteC.
 pub fn paletteCval(palette: *const Palette) PaletteC {
     var result: PaletteC = undefined;
-    for (&result, palette) |*dst, src| dst.* = src.cval();
+    paletteCvalSlice(palette[0..], result[0..]);
     return result;
+}
+
+/// Convert a slice of palette entries to their C representation.
+/// Asserts that both slices are the same length.
+pub fn paletteCvalSlice(src: []const RGB, dst: []RGB.C) void {
+    assert(src.len == dst.len);
+
+    var i: usize = 0;
+
+    // For CPUs that are LE, we can do some clever byte shuffling
+    // with vectorization to do a 4-to-3 conversion.
+    if (comptime builtin.target.cpu.arch.endian() == .little) {
+        // Process 4 entries at a time: one 16-byte load, one byte
+        // shuffle dropping the padding byte of each entry, and one
+        // 16-byte store. The store intentionally overlaps the next
+        // group by 4 (garbage) bytes so that it stays a single
+        // vector store; the loop bound guarantees the overlap stays
+        // in bounds and every overlapped byte is rewritten by the
+        // next iteration or the scalar tail.
+        //
+        // Note the input load is a memory-level reinterpretation
+        // (pointer cast) because a value-level @bitCast of packed
+        // structs operates on the 24-bit value bits, not the 4-byte
+        // in-memory representation.
+        const V = @Vector(16, u8);
+        const dst_bytes: [*]u8 = @ptrCast(dst.ptr);
+        while (i + 6 <= src.len) : (i += 4) {
+            // All intermediaries have to also go through a Vector type
+            // to ensure LLVM lowers as vectorized ops. In Zig 0.16 the
+            // LLVM auto-vectorizer is disabled so this is required.
+            const in: V = @as(*align(4) const V, @ptrCast(src[i..][0..4])).*;
+            const out: V = @shuffle(u8, in, undefined, [16]i32{
+                0,  1,  2,
+                4,  5,  6,
+                8,  9,  10,
+                12, 13, 14,
+
+                // Overflow we don't care about
+                3,  7,  11,
+                15,
+            });
+
+            // Scary looking but safe, mapping a byte pointer to the full
+            // vector type (hence align 1).
+            @as(*align(1) V, @ptrCast(dst_bytes[i * 3 ..][0..16])).* = out;
+        }
+    }
+
+    for (src[i..], dst[i..]) |entry, *out| out.* = entry.cval();
 }
 
 /// Convert a PaletteC to a Palette.
@@ -66,7 +193,7 @@ pub fn paletteZval(palette: *const PaletteC) Palette {
 }
 
 /// Mask that can be used to set which palette indexes were set.
-pub const PaletteMask = std.StaticBitSet(@typeInfo(Palette).array.len);
+pub const PaletteMask = std.bit_set.Static(@typeInfo(Palette).array.len);
 
 /// Generate the 256-color palette from the user's base16 theme colors,
 /// terminal background, and terminal foreground.
@@ -197,22 +324,37 @@ pub const DynamicPalette = struct {
     /// The current palette including any user modifications.
     current: Palette,
 
-    /// The original/default palette values.
-    original: Palette,
+    /// The original/default palette values. This points at the shared
+    /// built-in default palette unless a different default was given
+    /// (see `changeDefault`), in which case it points at an
+    /// allocator-owned copy that `deinit` frees. Sharing the built-in
+    /// default saves a full palette copy for every terminal.
+    original: *const Palette,
 
     /// A bitset where each bit represents whether the corresponding
     /// palette index has been modified from its default value.
     mask: PaletteMask,
 
-    pub const default: DynamicPalette = .init(colorpkg.default);
+    /// A dynamic palette using the built-in default palette. This owns
+    /// no memory, but `deinit` is still safe to call on it.
+    pub const default: DynamicPalette = .{
+        .current = colorpkg.default,
+        .original = &colorpkg.default,
+        .mask = .empty,
+    };
 
-    /// Initialize a dynamic palette with a default palette.
-    pub fn init(def: Palette) DynamicPalette {
-        return .{
-            .current = def,
-            .original = def,
-            .mask = .initEmpty(),
-        };
+    /// Initialize a dynamic palette with a default palette. The result
+    /// must be released with `deinit`. No memory is allocated if `def`
+    /// is the built-in default palette.
+    pub fn init(alloc: Allocator, def: Palette) Allocator.Error!DynamicPalette {
+        var result: DynamicPalette = .default;
+        try result.changeDefault(alloc, def);
+        return result;
+    }
+
+    pub fn deinit(self: *DynamicPalette, alloc: Allocator) void {
+        if (self.ownedOriginal()) |owned| alloc.destroy(owned);
+        self.* = undefined;
     }
 
     /// Set a custom color at the given palette index.
@@ -229,16 +371,46 @@ pub const DynamicPalette = struct {
 
     /// Reset all colors to their original values.
     pub fn resetAll(self: *DynamicPalette) void {
-        self.* = .init(self.original);
+        self.current = self.original.*;
+        self.mask = .empty;
     }
 
     /// Change the default palette, but preserve the changed values.
-    pub fn changeDefault(self: *DynamicPalette, def: Palette) void {
-        self.original = def;
+    ///
+    /// The built-in default palette is shared rather than copied, so
+    /// changing back to it releases any owned copy (see `resetDefault`).
+    /// Any other default is copied into memory owned by this palette,
+    /// allocated on the first change and reused after that. On allocation
+    /// failure nothing changes.
+    pub fn changeDefault(
+        self: *DynamicPalette,
+        alloc: Allocator,
+        def: Palette,
+    ) Allocator.Error!void {
+        if (std.meta.eql(def, colorpkg.default)) return self.resetDefault(alloc);
 
+        const owned = self.ownedOriginal() orelse try alloc.create(Palette);
+        owned.* = def;
+        self.original = owned;
+        self.applyDefault(def);
+    }
+
+    /// Change the default palette back to the built-in default palette,
+    /// preserving the changed values. This releases any owned copy and
+    /// never allocates, so it is safe to use as the fallback when
+    /// `changeDefault` fails.
+    pub fn resetDefault(self: *DynamicPalette, alloc: Allocator) void {
+        if (self.ownedOriginal()) |owned| alloc.destroy(owned);
+        self.original = &colorpkg.default;
+        self.applyDefault(colorpkg.default);
+    }
+
+    /// Rebuild the current palette from a new default, preserving the
+    /// changed values.
+    fn applyDefault(self: *DynamicPalette, def: Palette) void {
         // Fast path, the palette is usually not changed.
         if (self.mask.count() == 0) {
-            self.current = self.original;
+            self.current = def;
             return;
         }
 
@@ -248,6 +420,16 @@ pub const DynamicPalette = struct {
         var it = self.mask.iterator(.{});
         while (it.next()) |idx| current[idx] = self.current[idx];
         self.current = current;
+    }
+
+    /// The allocator-owned copy of the original palette, or null if the
+    /// original is the shared built-in default.
+    fn ownedOriginal(self: *const DynamicPalette) ?*Palette {
+        if (self.original == &colorpkg.default) return null;
+
+        // Only the shared built-in default is ever const; anything else
+        // is a copy that we allocated ourselves.
+        return @constCast(self.original);
     }
 };
 
@@ -306,7 +488,7 @@ pub const Name = enum(u8) {
     pub const C = u8;
 
     pub fn cval(self: Name) C {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 
     /// Default colors for tagged values.
@@ -351,7 +533,7 @@ pub const Special = enum(u3) {
         // number of colors (e.g., 88 or 256) to these codes in an
         // OSC 4  control" - xterm ctlseqs
         const max = @typeInfo(Palette).array.len;
-        return @as(u16, @intCast(@intFromEnum(self))) + max;
+        return @as(u16, @intCast(@backingInt(self))) + max;
     }
 
     test "osc4" {
@@ -389,10 +571,7 @@ pub const Dynamic = enum(u5) {
     /// "Each successive parameter changes the next color in the list.  The
     /// value of Ps tells the starting point in the list."
     pub fn next(self: Dynamic) ?Dynamic {
-        return std.meta.intToEnum(
-            Dynamic,
-            @intFromEnum(self) + 1,
-        ) catch null;
+        return std.enums.fromInt(Dynamic, @backingInt(self) + 1);
     }
 
     test "next" {
@@ -440,6 +619,24 @@ pub const RGB = packed struct(u24) {
 
     pub fn eql(self: RGB, other: RGB) bool {
         return self.r == other.r and self.g == other.g and self.b == other.b;
+    }
+
+    pub fn encodeRgb8(self: RGB, writer: *std.Io.Writer) !void {
+        try writer.print(
+            "rgb:{x:0>2}/{x:0>2}/{x:0>2}",
+            .{ self.r, self.g, self.b },
+        );
+    }
+
+    pub fn encodeRgb16(self: RGB, writer: *std.Io.Writer) !void {
+        try writer.print(
+            "rgb:{x:0>4}/{x:0>4}/{x:0>4}",
+            .{
+                @as(u16, self.r) * 257,
+                @as(u16, self.g) * 257,
+                @as(u16, self.b) * 257,
+            },
+        );
     }
 
     /// Calculates the contrast ratio between two colors. The contrast
@@ -502,14 +699,10 @@ pub const RGB = packed struct(u24) {
     ///
     /// The value should be between 0.0 and 1.0, inclusive.
     fn fromIntensity(value: []const u8) error{InvalidFormat}!u8 {
-        const i = std.fmt.parseFloat(f64, value) catch {
+        const i = fraction.parse(value) orelse {
             @branchHint(.cold);
             return error.InvalidFormat;
         };
-        if (i < 0.0 or i > 1.0) {
-            @branchHint(.cold);
-            return error.InvalidFormat;
-        }
 
         return @intFromFloat(i * std.math.maxInt(u8));
     }
@@ -542,6 +735,8 @@ pub const RGB = packed struct(u24) {
 
     /// Parse a color specification.
     ///
+    /// Leading and trailing spaces and tabs are ignored.
+    ///
     /// Any of the following forms are accepted:
     ///
     /// 1. rgb:<red>/<green>/<blue>
@@ -555,38 +750,42 @@ pub const RGB = packed struct(u24) {
     ///    where <red>, <green>, and <blue> are floating point values between
     ///    0.0 and 1.0 (inclusive).
     ///
-    /// 3. #rgb, #rrggbb, #rrrgggbbb #rrrrggggbbbb
+    /// 3. #rgb, #rrggbb, rgb, rrggbb, #rrrgggbbb, #rrrrggggbbbb
     ///
-    ///    where `r`, `g`, and `b` are a single hexadecimal digit.
-    ///    These specify a color with 4, 8, 12, and 16 bits of precision
-    ///    per color channel.
+    ///    where `r`, `g`, and `b` are hexadecimal digits. The forms with
+    ///    a leading # specify a color with 4, 8, 12, and 16 bits of
+    ///    precision per color channel. The forms without a leading # are
+    ///    accepted for compatibility with Ghostty config/theme color values.
+    ///
+    /// 4. X11 color names
     pub fn parse(value: []const u8) error{InvalidFormat}!RGB {
-        if (value.len == 0) {
+        const input = std.mem.trim(u8, value, " \t");
+        if (input.len == 0) {
             @branchHint(.cold);
             return error.InvalidFormat;
         }
 
-        if (value[0] == '#') {
-            switch (value.len) {
+        if (input[0] == '#') {
+            switch (input.len) {
                 4 => return RGB{
-                    .r = try RGB.fromHex(value[1..2]),
-                    .g = try RGB.fromHex(value[2..3]),
-                    .b = try RGB.fromHex(value[3..4]),
+                    .r = try RGB.fromHex(input[1..2]),
+                    .g = try RGB.fromHex(input[2..3]),
+                    .b = try RGB.fromHex(input[3..4]),
                 },
                 7 => return RGB{
-                    .r = try RGB.fromHex(value[1..3]),
-                    .g = try RGB.fromHex(value[3..5]),
-                    .b = try RGB.fromHex(value[5..7]),
+                    .r = try RGB.fromHex(input[1..3]),
+                    .g = try RGB.fromHex(input[3..5]),
+                    .b = try RGB.fromHex(input[5..7]),
                 },
                 10 => return RGB{
-                    .r = try RGB.fromHex(value[1..4]),
-                    .g = try RGB.fromHex(value[4..7]),
-                    .b = try RGB.fromHex(value[7..10]),
+                    .r = try RGB.fromHex(input[1..4]),
+                    .g = try RGB.fromHex(input[4..7]),
+                    .b = try RGB.fromHex(input[7..10]),
                 },
                 13 => return RGB{
-                    .r = try RGB.fromHex(value[1..5]),
-                    .g = try RGB.fromHex(value[5..9]),
-                    .b = try RGB.fromHex(value[9..13]),
+                    .r = try RGB.fromHex(input[1..5]),
+                    .g = try RGB.fromHex(input[5..9]),
+                    .b = try RGB.fromHex(input[9..13]),
                 },
 
                 else => {
@@ -596,28 +795,41 @@ pub const RGB = packed struct(u24) {
             }
         }
 
-        // Check for X11 named colors. We allow whitespace around the edges
-        // of the color because Kitty allows whitespace. This is not part of
-        // any spec I could find.
-        if (x11_color.map.get(std.mem.trim(u8, value, " "))) |rgb| return .{
+        // Check for X11 named colors. We allow whitespace around the edges.
+        // The X11 table keeps its own RGB type, so copy the channels.
+        if (x11_color.map.get(input)) |rgb| return .{
             .r = rgb.r,
             .g = rgb.g,
             .b = rgb.b,
         };
 
-        if (value.len < "rgb:a/a/a".len or !std.mem.eql(u8, value[0..3], "rgb")) {
+        switch (input.len) {
+            3 => return RGB{
+                .r = try RGB.fromHex(input[0..1]),
+                .g = try RGB.fromHex(input[1..2]),
+                .b = try RGB.fromHex(input[2..3]),
+            },
+            6 => return RGB{
+                .r = try RGB.fromHex(input[0..2]),
+                .g = try RGB.fromHex(input[2..4]),
+                .b = try RGB.fromHex(input[4..6]),
+            },
+            else => {},
+        }
+
+        if (input.len < "rgb:a/a/a".len or !std.mem.eql(u8, input[0..3], "rgb")) {
             @branchHint(.cold);
             return error.InvalidFormat;
         }
 
         var i: usize = 3;
 
-        const use_intensity = if (value[i] == 'i') blk: {
+        const use_intensity = if (input[i] == 'i') blk: {
             i += 1;
             break :blk true;
         } else false;
 
-        if (value[i] != ':') {
+        if (input[i] != ':') {
             @branchHint(.cold);
             return error.InvalidFormat;
         }
@@ -625,8 +837,8 @@ pub const RGB = packed struct(u24) {
         i += 1;
 
         const r = r: {
-            const slice = if (std.mem.indexOfScalarPos(u8, value, i, '/')) |end|
-                value[i..end]
+            const slice = if (std.mem.indexOfScalarPos(u8, input, i, '/')) |end|
+                input[i..end]
             else {
                 @branchHint(.cold);
                 return error.InvalidFormat;
@@ -641,8 +853,8 @@ pub const RGB = packed struct(u24) {
         };
 
         const g = g: {
-            const slice = if (std.mem.indexOfScalarPos(u8, value, i, '/')) |end|
-                value[i..end]
+            const slice = if (std.mem.indexOfScalarPos(u8, input, i, '/')) |end|
+                input[i..end]
             else {
                 @branchHint(.cold);
                 return error.InvalidFormat;
@@ -657,9 +869,9 @@ pub const RGB = packed struct(u24) {
         };
 
         const b = if (use_intensity)
-            try RGB.fromIntensity(value[i..])
+            try RGB.fromIntensity(input[i..])
         else
-            try RGB.fromHex(value[i..]);
+            try RGB.fromHex(input[i..]);
 
         return RGB{
             .r = r,
@@ -770,7 +982,7 @@ test "palette: default" {
     // Safety check
     var i: u8 = 0;
     while (i < 16) : (i += 1) {
-        try testing.expectEqual(Name.default(@as(Name, @enumFromInt(i))), default[i]);
+        try testing.expectEqual(Name.default(@as(Name, @fromBackingInt(i))), default[i]);
     }
 }
 
@@ -785,6 +997,11 @@ test "RGB.parse" {
     try testing.expectEqual(RGB{ .r = 255, .g = 255, .b = 255 }, try RGB.parse("#fffffffff"));
     try testing.expectEqual(RGB{ .r = 255, .g = 255, .b = 255 }, try RGB.parse("#ffffffffffff"));
     try testing.expectEqual(RGB{ .r = 255, .g = 0, .b = 16 }, try RGB.parse("#ff0010"));
+    try testing.expectEqual(RGB{ .r = 10, .g = 11, .b = 12 }, try RGB.parse("0A0B0C"));
+    try testing.expectEqual(RGB{ .r = 255, .g = 255, .b = 255 }, try RGB.parse("FFFFFF"));
+    try testing.expectEqual(RGB{ .r = 255, .g = 255, .b = 255 }, try RGB.parse("FFF"));
+    try testing.expectEqual(RGB{ .r = 51, .g = 68, .b = 85 }, try RGB.parse("#345"));
+    try testing.expectEqual(RGB{ .r = 170, .g = 187, .b = 204 }, try RGB.parse(" #AABBCC   "));
 
     try testing.expectEqual(RGB{ .r = 0, .g = 0, .b = 0 }, try RGB.parse("black"));
     try testing.expectEqual(RGB{ .r = 255, .g = 0, .b = 0 }, try RGB.parse("red"));
@@ -795,8 +1012,11 @@ test "RGB.parse" {
     try testing.expectEqual(RGB{ .r = 124, .g = 252, .b = 0 }, try RGB.parse("LawnGreen"));
     try testing.expectEqual(RGB{ .r = 0, .g = 250, .b = 154 }, try RGB.parse("medium spring green"));
     try testing.expectEqual(RGB{ .r = 34, .g = 139, .b = 34 }, try RGB.parse(" Forest Green "));
+    try testing.expectEqual(RGB{ .r = 34, .g = 139, .b = 34 }, try RGB.parse("\tForestGreen\t"));
 
     // Invalid format
+    try testing.expectError(error.InvalidFormat, RGB.parse(""));
+    try testing.expectError(error.InvalidFormat, RGB.parse("  "));
     try testing.expectError(error.InvalidFormat, RGB.parse("rgb;"));
     try testing.expectError(error.InvalidFormat, RGB.parse("rgb:"));
     try testing.expectError(error.InvalidFormat, RGB.parse(":a/a/a"));
@@ -812,6 +1032,9 @@ test "RGB.parse" {
     try testing.expectError(error.InvalidFormat, RGB.parse("#ffff"));
     try testing.expectError(error.InvalidFormat, RGB.parse("#fffff"));
     try testing.expectError(error.InvalidFormat, RGB.parse("#gggggg"));
+    try testing.expectError(error.InvalidFormat, RGB.parse("#12345"));
+    try testing.expectError(error.InvalidFormat, RGB.parse("12345"));
+    try testing.expectError(error.InvalidFormat, RGB.parse("nosuchcolor"));
 }
 
 test "RGB.parse rejects digit separators" {
@@ -820,19 +1043,34 @@ test "RGB.parse rejects digit separators" {
     try testing.expectError(error.InvalidFormat, RGB.parse("#f_f000000"));
 }
 
+test "RGB: encode" {
+    const rgb: RGB = .{ .r = 0x01, .g = 0x23, .b = 0xff };
+
+    var buf: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try rgb.encodeRgb8(&writer);
+    try std.testing.expectEqualStrings("rgb:01/23/ff", writer.buffered());
+
+    writer = .fixed(&buf);
+    try rgb.encodeRgb16(&writer);
+    try std.testing.expectEqualStrings("rgb:0101/2323/ffff", writer.buffered());
+}
+
 test "DynamicPalette: init" {
     const testing = std.testing;
 
-    var p: DynamicPalette = .init(default);
+    var p: DynamicPalette = .default;
+    defer p.deinit(testing.allocator);
     try testing.expectEqual(default, p.current);
-    try testing.expectEqual(default, p.original);
+    try testing.expectEqual(default, p.original.*);
+    try testing.expectEqual(&default, p.original);
     try testing.expectEqual(@as(usize, 0), p.mask.count());
 }
 
 test "DynamicPalette: set" {
     const testing = std.testing;
 
-    var p: DynamicPalette = .init(default);
+    var p: DynamicPalette = .default;
     const new_color = RGB{ .r = 255, .g = 0, .b = 0 };
 
     p.set(0, new_color);
@@ -846,7 +1084,7 @@ test "DynamicPalette: set" {
 test "DynamicPalette: reset" {
     const testing = std.testing;
 
-    var p: DynamicPalette = .init(default);
+    var p: DynamicPalette = .default;
     const new_color = RGB{ .r = 255, .g = 0, .b = 0 };
 
     p.set(0, new_color);
@@ -861,7 +1099,7 @@ test "DynamicPalette: reset" {
 test "DynamicPalette: resetAll" {
     const testing = std.testing;
 
-    var p: DynamicPalette = .init(default);
+    var p: DynamicPalette = .default;
     const new_color = RGB{ .r = 255, .g = 0, .b = 0 };
 
     p.set(0, new_color);
@@ -871,27 +1109,79 @@ test "DynamicPalette: resetAll" {
 
     p.resetAll();
     try testing.expectEqual(default, p.current);
-    try testing.expectEqual(default, p.original);
+    try testing.expectEqual(default, p.original.*);
     try testing.expectEqual(@as(usize, 0), p.mask.count());
 }
 
 test "DynamicPalette: changeDefault with no changes" {
     const testing = std.testing;
 
-    var p: DynamicPalette = .init(default);
+    var p: DynamicPalette = .default;
+    defer p.deinit(testing.allocator);
     var new_palette = default;
     new_palette[0] = RGB{ .r = 100, .g = 100, .b = 100 };
 
-    p.changeDefault(new_palette);
-    try testing.expectEqual(new_palette, p.original);
+    try p.changeDefault(testing.allocator, new_palette);
+    try testing.expectEqual(new_palette, p.original.*);
     try testing.expectEqual(new_palette, p.current);
     try testing.expectEqual(@as(usize, 0), p.mask.count());
+}
+
+test "DynamicPalette: changeDefault shares the built-in default" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var new_palette = default;
+    new_palette[0] = RGB{ .r = 100, .g = 100, .b = 100 };
+
+    // A custom default is an owned copy.
+    var p: DynamicPalette = try .init(alloc, new_palette);
+    defer p.deinit(alloc);
+    try testing.expect(p.original != &default);
+    try testing.expectEqual(new_palette, p.original.*);
+
+    // Changing the custom default reuses the copy.
+    const owned = p.original;
+    new_palette[1] = RGB{ .r = 101, .g = 101, .b = 101 };
+    try p.changeDefault(alloc, new_palette);
+    try testing.expectEqual(owned, p.original);
+    try testing.expectEqual(new_palette, p.original.*);
+
+    // Changing back to the built-in default releases the copy (the
+    // testing allocator would report the leak) and shares it again.
+    try p.changeDefault(alloc, default);
+    try testing.expectEqual(&default, p.original);
+    try testing.expectEqual(default, p.current);
+
+    // resetDefault does the same directly, preserving changed values,
+    // and never allocates.
+    try p.changeDefault(alloc, new_palette);
+    p.set(2, RGB{ .r = 1, .g = 2, .b = 3 });
+    var reset_failing: std.testing.FailingAllocator = .init(alloc, .{
+        .fail_index = 0,
+    });
+    p.resetDefault(reset_failing.allocator());
+    try testing.expect(!reset_failing.has_induced_failure);
+    try testing.expectEqual(&default, p.original);
+    try testing.expectEqual(default[0], p.current[0]);
+    try testing.expectEqual(RGB{ .r = 1, .g = 2, .b = 3 }, p.current[2]);
+    try testing.expect(p.mask.isSet(2));
+
+    // The built-in default never allocates.
+    var failing: std.testing.FailingAllocator = .init(alloc, .{
+        .fail_index = 0,
+    });
+    var q: DynamicPalette = try .init(failing.allocator(), default);
+    defer q.deinit(failing.allocator());
+    try testing.expectEqual(&default, q.original);
+    try testing.expect(!failing.has_induced_failure);
 }
 
 test "DynamicPalette: changeDefault preserves changes" {
     const testing = std.testing;
 
-    var p: DynamicPalette = .init(default);
+    var p: DynamicPalette = .default;
+    defer p.deinit(testing.allocator);
     const custom_color = RGB{ .r = 255, .g = 0, .b = 0 };
 
     p.set(5, custom_color);
@@ -901,9 +1191,9 @@ test "DynamicPalette: changeDefault preserves changes" {
     new_palette[0] = RGB{ .r = 100, .g = 100, .b = 100 };
     new_palette[5] = RGB{ .r = 50, .g = 50, .b = 50 };
 
-    p.changeDefault(new_palette);
+    try p.changeDefault(testing.allocator, new_palette);
 
-    try testing.expectEqual(new_palette, p.original);
+    try testing.expectEqual(new_palette, p.original.*);
     try testing.expectEqual(new_palette[0], p.current[0]);
     try testing.expectEqual(custom_color, p.current[5]);
     try testing.expect(p.mask.isSet(5));
@@ -913,7 +1203,8 @@ test "DynamicPalette: changeDefault preserves changes" {
 test "DynamicPalette: changeDefault with multiple changes" {
     const testing = std.testing;
 
-    var p: DynamicPalette = .init(default);
+    var p: DynamicPalette = .default;
+    defer p.deinit(testing.allocator);
     const red = RGB{ .r = 255, .g = 0, .b = 0 };
     const green = RGB{ .r = 0, .g = 255, .b = 0 };
     const blue = RGB{ .r = 0, .g = 0, .b = 255 };
@@ -926,7 +1217,7 @@ test "DynamicPalette: changeDefault with multiple changes" {
     new_palette[0] = RGB{ .r = 50, .g = 50, .b = 50 };
     new_palette[1] = RGB{ .r = 60, .g = 60, .b = 60 };
 
-    p.changeDefault(new_palette);
+    try p.changeDefault(testing.allocator, new_palette);
 
     try testing.expectEqual(new_palette[0], p.current[0]);
     try testing.expectEqual(red, p.current[1]);
@@ -975,7 +1266,7 @@ test "generate256Color: base16 preserved" {
 
     const bg = RGB{ .r = 0, .g = 0, .b = 0 };
     const fg = RGB{ .r = 255, .g = 255, .b = 255 };
-    const palette = generate256Color(default, .initEmpty(), bg, fg, false);
+    const palette = generate256Color(default, .empty, bg, fg, false);
 
     // The first 16 colors (base16) must remain unchanged.
     for (0..16) |i| {
@@ -988,7 +1279,7 @@ test "generate256Color: cube corners match base colors" {
 
     const bg = RGB{ .r = 0, .g = 0, .b = 0 };
     const fg = RGB{ .r = 255, .g = 255, .b = 255 };
-    const palette = generate256Color(default, .initEmpty(), bg, fg, false);
+    const palette = generate256Color(default, .empty, bg, fg, false);
 
     // Index 16 is cube (0,0,0) which should equal bg.
     try testing.expectEqual(bg, palette[16]);
@@ -1004,13 +1295,13 @@ test "generate256Color: cube corners black/white with harmonious=false" {
     const white = RGB{ .r = 255, .g = 255, .b = 255 };
 
     // Dark theme: bg=black, fg=white.
-    const dark = generate256Color(default, .initEmpty(), black, white, false);
+    const dark = generate256Color(default, .empty, black, white, false);
     try testing.expectEqual(black, dark[16]);
     try testing.expectEqual(white, dark[231]);
 
     // Light theme: bg=white, fg=black. The bg/red swap ensures
     // the cube still runs from black (16) to white (231).
-    const light = generate256Color(default, .initEmpty(), white, black, false);
+    const light = generate256Color(default, .empty, white, black, false);
     try testing.expectEqual(black, light[16]);
     try testing.expectEqual(white, light[231]);
 }
@@ -1023,7 +1314,7 @@ test "generate256Color: light theme cube corners with harmonious=true" {
 
     // harmonious=true skips the bg/fg swap, so the cube preserves the
     // original orientation: (0,0,0)=bg=white, (5,5,5)=fg=black.
-    const palette = generate256Color(default, .initEmpty(), white, black, true);
+    const palette = generate256Color(default, .empty, white, black, true);
     try testing.expectEqual(white, palette[16]);
     try testing.expectEqual(black, palette[231]);
 }
@@ -1033,7 +1324,7 @@ test "generate256Color: grayscale ramp monotonic luminance" {
 
     const bg = RGB{ .r = 0, .g = 0, .b = 0 };
     const fg = RGB{ .r = 255, .g = 255, .b = 255 };
-    const palette = generate256Color(default, .initEmpty(), bg, fg, false);
+    const palette = generate256Color(default, .empty, bg, fg, false);
 
     // The grayscale ramp (232–255) should have monotonically increasing
     // luminance from near-black to near-white.
@@ -1052,7 +1343,7 @@ test "generate256Color: skip mask preserves original colors" {
     const fg = RGB{ .r = 255, .g = 255, .b = 255 };
 
     // Mark a few indices as skipped; they should keep their base value.
-    var skip: PaletteMask = .initEmpty();
+    var skip: PaletteMask = .empty;
     skip.set(20);
     skip.set(100);
     skip.set(240);
@@ -1073,8 +1364,8 @@ test "generate256Color: dark theme harmonious has no effect" {
     // the output because the inversion is only relevant for light themes.
     const bg = RGB{ .r = 0, .g = 0, .b = 0 };
     const fg = RGB{ .r = 255, .g = 255, .b = 255 };
-    const normal = generate256Color(default, .initEmpty(), bg, fg, false);
-    const harmonious = generate256Color(default, .initEmpty(), bg, fg, true);
+    const normal = generate256Color(default, .empty, bg, fg, false);
+    const harmonious = generate256Color(default, .empty, bg, fg, true);
 
     for (16..256) |i| {
         try testing.expectEqual(normal[i], harmonious[i]);
@@ -1088,8 +1379,8 @@ test "generate256Color: light theme harmonious skips inversion" {
     // bg/red swap, producing different cube colors than harmonious=false.
     const bg = RGB{ .r = 255, .g = 255, .b = 255 };
     const fg = RGB{ .r = 0, .g = 0, .b = 0 };
-    const inverted = generate256Color(default, .initEmpty(), bg, fg, false);
-    const harmonious = generate256Color(default, .initEmpty(), bg, fg, true);
+    const inverted = generate256Color(default, .empty, bg, fg, false);
+    const harmonious = generate256Color(default, .empty, bg, fg, true);
 
     // Cube origin (0,0,0) at index 16: without harmonious, bg and red are
     // swapped so it becomes the red base; with harmonious it stays as bg.
@@ -1112,7 +1403,7 @@ test "generate256Color: light theme harmonious grayscale ramp" {
 
     // harmonious=false swaps bg/fg, so the ramp runs black→white (increasing).
     {
-        const palette = generate256Color(default, .initEmpty(), bg, fg, false);
+        const palette = generate256Color(default, .empty, bg, fg, false);
         var prev_lum: f64 = 0.0;
         for (232..256) |i| {
             const lum = palette[i].luminance();
@@ -1123,7 +1414,7 @@ test "generate256Color: light theme harmonious grayscale ramp" {
 
     // harmonious=true keeps original order, so the ramp runs white→black (decreasing).
     {
-        const palette = generate256Color(default, .initEmpty(), bg, fg, true);
+        const palette = generate256Color(default, .empty, bg, fg, true);
         var prev_lum: f64 = 1.0;
         for (232..256) |i| {
             const lum = palette[i].luminance();
@@ -1153,5 +1444,37 @@ test "LAB.toRgb" {
         try testing.expectEqual(expected.r, actual.r);
         try testing.expectEqual(expected.g, actual.g);
         try testing.expectEqual(expected.b, actual.b);
+    }
+}
+
+test paletteCvalSlice {
+    const testing = std.testing;
+
+    // Every length from empty through a full palette, so that the
+    // vectorized groups, the overlapping store bound, and the scalar
+    // tail are all exercised at their edges.
+    var src: Palette = undefined;
+    for (&src, 0..) |*rgb, i| rgb.* = .{
+        .r = @intCast(i % 256),
+        .g = @intCast((i * 7 + 1) % 256),
+        .b = @intCast((i * 13 + 2) % 256),
+    };
+
+    var dst: PaletteC = undefined;
+    for (0..src.len + 1) |len| {
+        // Poison the destination so unwritten bytes are detected.
+        @memset(std.mem.asBytes(&dst), 0xAA);
+
+        paletteCvalSlice(src[0..len], dst[0..len]);
+        for (src[0..len], dst[0..len]) |rgb, c| {
+            try testing.expectEqual(rgb.r, c.r);
+            try testing.expectEqual(rgb.g, c.g);
+            try testing.expectEqual(rgb.b, c.b);
+        }
+
+        // Nothing beyond the requested length may be written.
+        for (std.mem.asBytes(&dst)[len * 3 ..]) |b| {
+            try testing.expectEqual(@as(u8, 0xAA), b);
+        }
     }
 }

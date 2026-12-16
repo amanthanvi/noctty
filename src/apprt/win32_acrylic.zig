@@ -29,7 +29,7 @@ const Runtime = struct {
         defer _ = c.FreeLibrary(module);
         var api: Runtime = undefined;
         const names = .{ "RoInitialize", "RoUninitialize", "WindowsCreateString", "WindowsDeleteString", "RoGetActivationFactory" };
-        inline for (std.meta.fields(Runtime), names) |field, name| @field(api, field.name) = try gpu.load(field.type, module, name);
+        inline for (@typeInfo(Runtime).@"struct".field_names, names) |field, name| @field(api, field) = try gpu.load(@FieldType(Runtime, field), module, name);
         try gpu.pin(module);
         return api;
     }
@@ -39,7 +39,6 @@ var manager: ?*anyopaque = null;
 var transparent_background: ?*const fn (bool) callconv(.c) i32 = null;
 var revision: u64 = 0;
 var configure_message: u32 = 0;
-var probe_result: ?i32 = null;
 var presenting = false;
 
 fn hstring(text: []const u16) gpu.Error!?*anyopaque {
@@ -407,14 +406,15 @@ const Chrome = struct {
         defer release(bytes);
         var destination: ?[*]u8 = null;
         try check(bytes.vtbl.Buffer(bytes, &destination));
-        if (raster != self.raster or width != self.width or height != self.height) {
-            self.upload_pending = true;
-            return;
-        }
         const capacity = try query(abi.Buffer, buffer.?);
         defer release(capacity);
         var length: u32 = 0;
         try check(capacity.vtbl.get_Capacity(capacity, &length));
+        // Every WinRT call above can reenter size() and replace the DIB.
+        if (raster != self.raster or width != self.width or height != self.height) {
+            self.upload_pending = true;
+            return;
+        }
         const count = @as(usize, @intCast(width)) * @as(usize, @intCast(height)) * 4;
         if (length < count) return gpu.failed(0x8000000b);
         @memcpy(destination.?[0..count], self.bits.?[0..count]);
@@ -430,7 +430,6 @@ const Pane = struct {
     dc: HDC,
     gl: ?*anyopaque,
     revision: u64 = 0,
-    material_revision: u64 = 0,
     placed: c.RECT = std.mem.zeroes(c.RECT),
     placed_valid: bool = false,
     placed_shown: bool = false,
@@ -463,7 +462,8 @@ const Pane = struct {
         self.closing = true;
         const old_dc = if (gpu.gl) |api| api.dc() else null;
         const old_gl = if (gpu.gl) |api| api.context() else null;
-        const current = if (gpu.gl) |api| old_gl == self.gl or api.current(self.dc, self.gl) != 0 else false;
+        const already_current = old_gl == self.gl and old_dc == self.dc;
+        const current = if (gpu.gl) |api| already_current or api.current(self.dc, self.gl) != 0 else false;
         var hr: i32 = 0;
         if (gpu.gl != null) {
             if (current) self.frame.reset() catch |err| {
@@ -475,7 +475,7 @@ const Pane = struct {
         self.detach() catch |err| {
             hr = gpu.result(err);
         };
-        if (current and old_gl != self.gl) if (gpu.gl.?.current(old_dc, old_gl) == 0) {
+        if (current and !already_current) if (gpu.gl.?.current(old_dc, old_gl) == 0) {
             hr = gpu.result(gpu.lastError());
         };
         return hr;
@@ -499,6 +499,9 @@ const Pane = struct {
     }
     fn layout(self: *Pane) Error!void {
         if (self.closing) return gpu.failed(0x80004004);
+        // SetParent moves the HWND, not the XAML tree. Keep the old grid
+        // hidden until the first presentation in the new window.
+        if (self.canvas != canvasOf(rootOf(self.window))) return;
         const root = self.root orelse return;
         var r: c.RECT = undefined;
         if (c.GetClientRect(self.window, &r) == 0) return;
@@ -563,6 +566,11 @@ const Pane = struct {
         self.revision = host.revision;
     }
 };
+fn canvasOf(root: ?HWND) ?*anyopaque {
+    const host = getHost(root) orelse return null;
+    const chrome = host.chrome orelse return null;
+    return chrome.canvas;
+}
 fn getPane(hwnd: HWND) ?*Pane {
     return @ptrCast(@alignCast(c.GetPropW(hwnd, pane_property)));
 }
@@ -629,8 +637,6 @@ fn configureHost(hwnd: HWND) void {
         clearComposition(hwnd);
         if (getHost(hwnd)) |current| recoverLater(hwnd, current, hr);
     };
-    var backdrop: i32 = 1;
-    _ = c.DwmSetWindowAttribute(hwnd, 38, &backdrop, @sizeOf(i32));
     _ = c.RedrawWindow(hwnd, null, null, c.RDW_INVALIDATE | c.RDW_ALLCHILDREN);
 }
 fn configureChrome(hwnd: HWND, expected: u64) Error!void {
@@ -680,7 +686,7 @@ fn hostProc(raw: c.HWND, msg: u32, wp: usize, lp: isize, _: usize, _: usize) cal
     return c.DefSubclassProc(hwnd, msg, wp, lp);
 }
 pub fn apply(hwnd: HWND, enabled: bool, dark: bool, color: u32, tint: f32, luminosity: f32) i32 {
-    if (!composesHost(hwnd)) return if (!enabled) 0 else if (probe_result != null and probe_result.? < 0) probe_result.? else @bitCast(@as(u32, 0x800705bb));
+    if (!composesHost(hwnd)) return @bitCast(@as(u32, 0x800705bb));
     var host = getHost(hwnd) orelse blk: {
         const value = alloc.create(Host) catch return @bitCast(@as(u32, 0x8007000e));
         value.* = .{};
@@ -707,9 +713,11 @@ pub fn apply(hwnd: HWND, enabled: bool, dark: bool, color: u32, tint: f32, lumin
     host.failure = 0;
     host.reported = false;
     host.retry_delay = 250;
-    var backdrop: i32 = 1;
-    _ = c.DwmSetWindowAttribute(hwnd, 38, &backdrop, @sizeOf(i32));
-    queueConfiguration(hwnd, host) catch |err| return gpu.result(err);
+    queueConfiguration(hwnd, host) catch |err| {
+        const hr = gpu.result(err);
+        recoverLater(hwnd, host, hr);
+        return hr;
+    };
     return 0;
 }
 pub fn composesHost(hwnd: HWND) bool {
@@ -754,6 +762,15 @@ pub fn present(hwnd: HWND, vsync: bool) i32 {
     presenting = true;
     defer presenting = false;
     const root = rootOf(hwnd) orelse return pending;
+    // Do not call WinRT from Host.giveTab: it can pump messages while
+    // neither tab list owns the pane. Detach here, even for a WGL target.
+    if (getPane(hwnd)) |pane| {
+        if (pane.canvas != canvasOf(root)) {
+            const hr = releasePane(hwnd);
+            if (hr < 0) return hr;
+            if (rootOf(hwnd) != root) return pending;
+        }
+    }
     const host = getHost(root) orelse return if (composesHost(hwnd)) @bitCast(@as(u32, 0x80004005)) else 1;
     if (host.failure < 0 and !host.reported) {
         host.reported = true;
@@ -817,11 +834,6 @@ fn presentPane(hwnd: HWND, config: Host, vsync: bool) Error!i32 {
         host.reported = false;
         host.retry_delay = 250;
     }
-    if (hr == 0 and pane.material_revision != config.revision) {
-        var backdrop: i32 = 1;
-        _ = c.DwmSetWindowAttribute(rootOf(hwnd), 38, &backdrop, @sizeOf(i32));
-        pane.material_revision = config.revision;
-    }
     return hr;
 }
 pub fn shutdown() void {
@@ -833,9 +845,7 @@ pub fn shutdown() void {
     runtime.?.uninitialize();
 }
 pub fn probe(x: *i32, y: *i32, width: i32, height: i32, style: u32) i32 {
-    const hr = probeChecked(x, y, width, height, style) catch |err| gpu.result(err);
-    probe_result = hr;
-    return hr;
+    return probeChecked(x, y, width, height, style) catch |err| gpu.result(err);
 }
 fn probeChecked(x: *i32, y: *i32, width: i32, height: i32, style: u32) Error!i32 {
     try ensureXaml();
@@ -872,9 +882,18 @@ fn probeChecked(x: *i32, y: *i32, width: i32, height: i32, style: u32) Error!i32
     var frame: gpu.Frame = .{};
     defer frame.releaseD3D();
     var hr: i32 = 0;
-    frame.init(null, 1, 1) catch |err| {
-        hr = gpu.result(err);
-    };
+    // Match the renderer's OpenGL 4.3 floor, not just the interop extension.
+    var major: i32 = 0;
+    var minor: i32 = 0;
+    api.integer(0x821b, &major); // GL_MAJOR_VERSION
+    api.integer(0x821c, &minor); // GL_MINOR_VERSION
+    if (major < 4 or (major == 4 and minor < 3)) {
+        hr = @bitCast(@as(u32, 0x80004001));
+    } else {
+        frame.init(null, 1, 1) catch |err| {
+            hr = gpu.result(err);
+        };
+    }
     finishProbe(&frame, old_dc, old_gl) catch |err| {
         hr = gpu.result(err);
     };
@@ -884,6 +903,7 @@ fn probeChecked(x: *i32, y: *i32, width: i32, height: i32, style: u32) Error!i32
 
 test {
     _ = abi;
+    std.testing.refAllDecls(@This());
 }
 
 fn finishProbe(frame: *gpu.Frame, dc: HDC, context: ?*anyopaque) gpu.Error!void {
@@ -903,7 +923,7 @@ const NativeTest = struct {
         }
         exercise() catch |err| {
             std.debug.print("Acrylic native failure: {s}, HRESULT=0x{x}\n", .{ @errorName(err), @as(u32, @bitCast(gpu.result(err))) });
-            if (@errorReturnTrace()) |trace| std.debug.dumpStackTrace(trace.*);
+            if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
             outcome.* = err;
         };
     }
@@ -1020,8 +1040,10 @@ const NativeTest = struct {
     }
 };
 test "Acrylic native scene on a private desktop" {
-    if (!std.process.hasEnvVarConstant("NOCTTY_ACRYLIC_NATIVE_TEST")) return error.SkipZigTest;
-    const name = try std.fmt.allocPrintSentinel(std.testing.allocator, "noctty-acrylic-{x}", .{std.crypto.random.int(u64)}, 0);
+    if (!std.testing.environ.containsConstant("NOCTTY_ACRYLIC_NATIVE_TEST")) return error.SkipZigTest;
+    var random: u64 = undefined;
+    std.testing.io.random(std.mem.asBytes(&random));
+    const name = try std.fmt.allocPrintSentinel(std.testing.allocator, "noctty-acrylic-{x}", .{random}, 0);
     defer std.testing.allocator.free(name);
     const name_w = try std.unicode.utf8ToUtf16LeAllocZ(std.testing.allocator, name);
     defer std.testing.allocator.free(name_w);
@@ -1082,29 +1104,69 @@ const AppTest = struct {
         if (c.ReadProcessMemory(process, @ptrFromInt(pointer + offset), @ptrCast(&value), @sizeOf(T), &size) == 0 or size != @sizeOf(T)) return error.FixtureMemoryReadFailed;
         return value;
     }
+    fn key(pane: c.HWND, vk: usize) void {
+        _ = c.PostMessageW(pane, c.WM_KEYDOWN, vk, 1);
+        _ = c.PostMessageW(pane, c.WM_KEYUP, vk, @bitCast(@as(usize, 0xc0000001)));
+    }
+
+    fn checkTearOff(process: c.HANDLE, window: c.HWND, first: c.HWND) !void {
+        key(first, c.VK_F8);
+        const second = for (0..100) |_| {
+            c.Sleep(50);
+            var child = c.GetWindow(window, c.GW_CHILD);
+            while (child != null) : (child = c.GetWindow(child, c.GW_HWNDNEXT)) {
+                if (child != first and c.GetPropW(child, pane_property) != null and c.IsWindowVisible(child) != 0) break;
+            }
+            if (child != null) break child;
+        } else return error.FixtureSecondPaneMissing;
+        key(second, c.VK_F9);
+        for (0..100) |_| {
+            c.Sleep(50);
+            const target = c.GetParent(second) orelse continue;
+            if (target == window) continue;
+            const host = c.GetPropW(target, host_property) orelse continue;
+            const scene = try read(?*Chrome, process, @intFromPtr(host), @offsetOf(Host, "chrome")) orelse continue;
+            const canvas = try read(?*anyopaque, process, @intFromPtr(scene), @offsetOf(Chrome, "canvas")) orelse continue;
+            const pane = c.GetPropW(second, pane_property) orelse continue;
+            if (try read(?*anyopaque, process, @intFromPtr(pane), @offsetOf(Pane, "canvas")) != canvas) continue;
+            _ = c.PostMessageW(target, c.WM_CLOSE, 0, 0);
+            std.debug.print("actual noctty: torn-off pane joined the destination canvas\n", .{});
+            return;
+        }
+        return error.FixtureTearOffCanvasMissing;
+    }
+
     fn exercise(bin: []const u8, opacity: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
         var temporary = std.testing.tmpDir(.{});
         defer temporary.cleanup();
-        const folder = try temporary.dir.realpathAlloc(allocator, ".");
+        const io = std.testing.io;
+        const folder = try temporary.dir.realPathFileAlloc(io, ".", allocator);
         for ([_][]const u8{ "noctty.exe", "TerminalThemeHelpers.dll", "conpty.dll", "OpenConsole.exe" }) |name| {
             const path = try std.fs.path.join(allocator, &.{ bin, name });
-            try std.fs.cwd().copyFile(path, temporary.dir, name, .{});
+            try std.Io.Dir.cwd().copyFile(path, temporary.dir, name, io, .{});
         }
-        try temporary.dir.writeFile(.{ .sub_path = "noctty.portable", .data = "" });
-        const config_text = try std.fmt.allocPrint(allocator, "renderer = opengl\nbackground-opacity = {s}\nbackground-blur = true\nwindow-save-state = never\nsingle-instance = false\nauto-update = off\ncommand = cmd.exe /D\nconfirm-close-surface = false\nclass = io.github.adams.noctty.zig-acrylic-test\nkeybind = f7=toggle_command_palette\n", .{opacity});
-        try temporary.dir.writeFile(.{ .sub_path = "config.ghostty", .data = config_text });
-        try temporary.dir.makePath("local");
-        try temporary.dir.makePath("roaming");
-        var env = try std.process.getEnvMap(allocator);
+        try temporary.dir.writeFile(io, .{ .sub_path = "noctty.portable", .data = "" });
+        var system: [32768]u16 = undefined;
+        const system_len = c.GetSystemDirectoryW(&system, system.len);
+        if (system_len == 0 or system_len >= system.len) return gpu.failed(0x80070057);
+        const system_path = try std.unicode.utf16LeToUtf8Alloc(allocator, system[0..system_len]);
+        const shell = try std.fs.path.join(allocator, &.{ system_path, "cmd.exe" });
+        const config_text = try std.fmt.allocPrint(allocator, "renderer = opengl\nbackground-opacity = {s}\nbackground-blur = true\nwindow-save-state = never\nsingle-instance = false\nauto-update = off\ncommand = direct:\"{s}\" /D\nclipboard-read = deny\nclipboard-write = deny\ncopy-on-select = false\nconfirm-close-surface = false\nclass = io.github.adams.noctty.zig-acrylic-test\nkeybind = f7=toggle_command_palette\nkeybind = f8=new_tab\nkeybind = f9=move_tab_to_new_window\n", .{ opacity, shell });
+        try temporary.dir.writeFile(io, .{ .sub_path = "config.ghostty", .data = config_text });
+        try temporary.dir.createDirPath(io, "local");
+        try temporary.dir.createDirPath(io, "roaming");
+        var env = try std.testing.environ.createMap(allocator);
         defer env.deinit();
         try env.put("LOCALAPPDATA", try std.fs.path.join(allocator, &.{ folder, "local" }));
         try env.put("APPDATA", try std.fs.path.join(allocator, &.{ folder, "roaming" }));
         try env.put("GHOSTTY_RESOURCES_DIR", try std.fs.path.resolve(allocator, &.{ bin, "..", "share", "ghostty" }));
-        const environment = try std.process.createWindowsEnvBlock(allocator, &env);
-        const name = try std.fmt.allocPrint(allocator, "noctty-zig-acrylic-app-{x}", .{std.crypto.random.int(u64)});
+        const environment = try env.createWindowsBlock(allocator, .{});
+        var random: u64 = undefined;
+        io.random(std.mem.asBytes(&random));
+        const name = try std.fmt.allocPrint(allocator, "noctty-zig-acrylic-app-{x}", .{random});
         const desktop = c.CreateDesktopW(try std.unicode.utf8ToUtf16LeAllocZ(allocator, name), null, null, 0, c.GENERIC_ALL, null) orelse return gpu.lastError();
         defer _ = c.CloseDesktop(desktop);
         const desktop_path = try std.unicode.utf8ToUtf16LeAllocZ(allocator, try std.fmt.allocPrint(allocator, "WinSta0\\{s}", .{name}));
@@ -1121,7 +1183,7 @@ const AppTest = struct {
         var process: c.PROCESS_INFORMATION = undefined;
         const clipboard = c.GetClipboardSequenceNumber();
         defer std.debug.assert(clipboard == c.GetClipboardSequenceNumber());
-        if (c.CreateProcessW(try std.unicode.utf8ToUtf16LeAllocZ(allocator, exe), try std.unicode.utf8ToUtf16LeAllocZ(allocator, command), null, null, 0, c.CREATE_NO_WINDOW | c.CREATE_SUSPENDED | c.CREATE_UNICODE_ENVIRONMENT, environment.ptr, try std.unicode.utf8ToUtf16LeAllocZ(allocator, folder), &startup, &process) == 0) return gpu.lastError();
+        if (c.CreateProcessW(try std.unicode.utf8ToUtf16LeAllocZ(allocator, exe), try std.unicode.utf8ToUtf16LeAllocZ(allocator, command), null, null, 0, c.CREATE_NO_WINDOW | c.CREATE_SUSPENDED | c.CREATE_UNICODE_ENVIRONMENT, @ptrCast(@constCast(environment.slice.ptr)), try std.unicode.utf8ToUtf16LeAllocZ(allocator, folder), &startup, &process) == 0) return gpu.lastError();
         defer _ = c.CloseHandle(process.hProcess);
         defer _ = c.CloseHandle(process.hThread);
         if (c.AssignProcessToJobObject(job, process.hProcess) == 0) {
@@ -1176,18 +1238,23 @@ const AppTest = struct {
         }
         try std.testing.expectEqual(samples, opaque_count);
         try std.testing.expect(ink > 5 and ink < samples / 2);
+        // XAML can also parent a hidden Windows.UI.Core.CoreWindow here.
+        // Count content bridges, and verify the one we see owns this scene.
+        const scene = try read(c.HWND, process.hProcess, address, @offsetOf(Chrome, "window"));
         var islands: usize = 0;
         var child = c.GetWindow(window, c.GW_CHILD);
-        while (child != null) : (child = c.GetWindow(child, c.GW_HWNDNEXT)) if (classIs(child, "Windows.UI.", true)) {
+        while (child != null) : (child = c.GetWindow(child, c.GW_HWNDNEXT)) {
+            if (!classIs(child, "Windows.UI.Composition.DesktopWindowContentBridge", false)) continue;
+            try std.testing.expect(child == scene and c.IsWindowVisible(child) != 0);
             islands += 1;
-        };
+        }
         try std.testing.expectEqual(@as(usize, 1), islands);
         // The palette materializes a native EDIT after native composition began.
         var pane = c.GetWindow(window, c.GW_CHILD);
         while (pane != null) : (pane = c.GetWindow(pane, c.GW_HWNDNEXT)) if (classIs(pane, "noctty.win32", false) and c.IsWindowVisible(pane) != 0) break;
         if (pane == null) return error.FixturePaneMissing;
-        _ = c.PostMessageW(pane, c.WM_KEYDOWN, c.VK_F7, 1);
-        _ = c.PostMessageW(pane, c.WM_KEYUP, c.VK_F7, @bitCast(@as(usize, 0xc0000001)));
+        if (std.mem.eql(u8, opacity, "0.65")) try checkTearOff(process.hProcess, window, pane);
+        key(pane, c.VK_F7);
         var edit: c.HWND = null;
         attempts = 0;
         while (attempts < 40 and edit == null) : (attempts += 1) {
@@ -1204,8 +1271,8 @@ const AppTest = struct {
     }
 };
 test "Acrylic actual application chrome and lazy controls" {
-    const bin = std.process.getEnvVarOwned(std.testing.allocator, "NOCTTY_ACRYLIC_TEST_APP") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => return error.SkipZigTest,
+    const bin = std.testing.environ.getAlloc(std.testing.allocator, "NOCTTY_ACRYLIC_TEST_APP") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => return err,
     };
     defer std.testing.allocator.free(bin);
@@ -1249,4 +1316,93 @@ test "Acrylic pane teardown never unregisters GL objects in another context" {
     Mock.registrations = 0;
     try std.testing.expectEqual(@as(i32, @bitCast(@as(u32, 0x80070006))), pane.close());
     try std.testing.expectEqual(@as(usize, 0), Mock.registrations);
+}
+
+test "Acrylic pane teardown restores a different DC on the same context" {
+    const Mock = struct {
+        var bound: HDC = null;
+        var bindings: usize = 0;
+        fn context() callconv(.winapi) ?*anyopaque {
+            return @ptrFromInt(3);
+        }
+        fn dc() callconv(.winapi) HDC {
+            return bound;
+        }
+        fn current(next: HDC, gl: ?*anyopaque) callconv(.winapi) i32 {
+            std.debug.assert(gl == context());
+            bound = next;
+            bindings += 1;
+            return 1;
+        }
+    };
+    const previous = gpu.gl;
+    defer gpu.gl = previous;
+    var fake: gpu.GL = undefined;
+    fake.context = Mock.context;
+    fake.dc = Mock.dc;
+    fake.current = Mock.current;
+    gpu.gl = fake;
+    Mock.bound = @ptrFromInt(7);
+    Mock.bindings = 0;
+    const pane = try alloc.create(Pane);
+    pane.* = .{ .window = @ptrFromInt(1), .dc = @ptrFromInt(2), .gl = Mock.context() };
+    defer pane.drop();
+    try std.testing.expectEqual(@as(i32, 0), pane.close());
+    try std.testing.expectEqual(@as(usize, 2), Mock.bindings);
+    try std.testing.expectEqual(@as(HDC, @ptrFromInt(7)), Mock.bound);
+}
+
+test "Acrylic chrome upload rejects a resize during the final buffer call" {
+    const Mock = struct {
+        var chrome: *Chrome = undefined;
+        var destination: [8]u8 = undefined;
+        var invalidations: usize = 0;
+        var raster: abi.IWriteableBitmap = .{ .vtbl = &raster_vtbl };
+        var buffer: abi.Buffer = .{ .vtbl = &buffer_vtbl };
+        var bytes: abi.BufferByteAccess = .{ .vtbl = &bytes_vtbl };
+        const unknown: abi.UnknownVtbl = .{ .QueryInterface = queryInterface, .AddRef = ref, .Release = ref };
+        const raster_vtbl: abi.IWriteableBitmap.VTable = .{
+            .base = .{ .unknown = unknown, .reserved = undefined },
+            .get_PixelBuffer = pixelBuffer,
+            .Invalidate = invalidate,
+        };
+        const buffer_vtbl: abi.Buffer.VTable = .{
+            .base = .{ .unknown = unknown, .reserved = undefined },
+            .get_Capacity = capacity,
+        };
+        const bytes_vtbl: abi.BufferByteAccess.VTable = .{ .base = unknown, .Buffer = data };
+        fn ref(_: *anyopaque) callconv(.winapi) u32 {
+            return 1;
+        }
+        fn queryInterface(self: *anyopaque, iid: *const abi.GUID, out: *?*anyopaque) callconv(.winapi) i32 {
+            out.* = if (self == @as(*anyopaque, @ptrCast(&raster))) @ptrCast(&raster) else if (std.mem.eql(u8, std.mem.asBytes(iid), std.mem.asBytes(&abi.BufferByteAccess.iid))) @ptrCast(&bytes) else @ptrCast(&buffer);
+            return 0;
+        }
+        fn pixelBuffer(_: *anyopaque, out: *?*anyopaque) callconv(.winapi) i32 {
+            out.* = @ptrCast(&buffer);
+            return 0;
+        }
+        fn data(_: *anyopaque, out: *?[*]u8) callconv(.winapi) i32 {
+            out.* = &destination;
+            return 0;
+        }
+        fn capacity(_: *anyopaque, out: *u32) callconv(.winapi) i32 {
+            // Model a nested size() that replaces the source DIB.
+            chrome.width = 1;
+            out.* = destination.len;
+            return 0;
+        }
+        fn invalidate(_: *anyopaque) callconv(.winapi) i32 {
+            invalidations += 1;
+            return 0;
+        }
+    };
+    var source: [8]u8 = @splat(0x55);
+    var chrome: Chrome = .{ .host = @ptrFromInt(1), .width = 2, .height = 1, .bits = &source, .raster = @ptrCast(&Mock.raster) };
+    Mock.chrome = &chrome;
+    Mock.destination = @splat(0xaa);
+    Mock.invalidations = 0;
+    try chrome.present();
+    try std.testing.expectEqual(@as(usize, 0), Mock.invalidations);
+    try std.testing.expectEqualSlices(u8, &@as([8]u8, @splat(0xaa)), &Mock.destination);
 }

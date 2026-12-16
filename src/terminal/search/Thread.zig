@@ -11,10 +11,12 @@
 pub const Thread = @This();
 
 const std = @import("std");
+const global = @import("../../global.zig");
 const builtin = @import("builtin");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
-const Mutex = std.Thread.Mutex;
+const StateMutex = @import("../../sync/state_mutex.zig").StateMutex;
+const thread_role = @import("../../sync/thread_role.zig");
 const xev = @import("../../global.zig").xev;
 const internal_os = @import("../../os/main.zig");
 const BlockingQueue = @import("../../datastruct/main.zig").BlockingQueue;
@@ -155,6 +157,11 @@ pub fn deinit(self: *Thread) void {
 
 /// The main entrypoint for the thread.
 pub fn threadMain(self: *Thread) void {
+    // The search thread's role, for the renderer-state mutex its
+    // QuerySearch takes (PLAN.md §2.7 RQ5).
+    const role = thread_role.enter(.search);
+    defer role.exit();
+
     // Call child function so we can use errors...
     self.threadMain_() catch |err| {
         // In the future, we should expose this on the thread struct.
@@ -207,7 +214,7 @@ fn threadMain_(self: *Thread) !void {
     while (true) {
         // If our loop is canceled then we drain our messages and quit.
         if (self.loop.stopped()) {
-            while (self.mailbox.pop()) |message| {
+            while (self.mailbox.pop(global.io())) |message| {
                 log.debug("mailbox message ignored during shutdown={}", .{message});
             }
 
@@ -259,7 +266,7 @@ pub fn send(self: *Thread, msg: Message) void {
     self.notify();
 
     // Search messages may transfer ownership or required state.
-    _ = self.mailbox.push(msg, .{ .forever = {} });
+    _ = self.mailbox.push(global.io(), msg, .{ .forever = {} });
 
     self.notify();
 }
@@ -272,7 +279,7 @@ fn notify(self: *Thread) void {
 
 /// Drain the mailbox.
 fn drainMailbox(self: *Thread) void {
-    while (self.mailbox.pop()) |message| {
+    while (self.mailbox.pop(global.io())) |message| {
         log.debug("mailbox message={}", .{message});
         switch (message) {
             .change_query => |v| {
@@ -395,7 +402,7 @@ fn refreshCallback(
 
 pub const Options = struct {
     /// Mutex that must be held while reading/writing the terminal.
-    mutex: *Mutex,
+    mutex: *StateMutex,
 
     /// The terminal data to search.
     terminal: *Terminal,
@@ -482,7 +489,7 @@ pub const Event = union(enum) {
 
 const TestUserData = struct {
     const Self = @This();
-    reset: std.Thread.ResetEvent = .{},
+    reset: std.Io.Event = .unset,
     events_seen: std.atomic.Value(u32) = .init(0),
     total: usize = 0,
     viewport: []FlattenedHighlight = &.{},
@@ -497,10 +504,10 @@ const TestUserData = struct {
     fn callback(event: Event, generation: u64, userdata: ?*anyopaque) void {
         _ = generation;
         const ud: *Self = @ptrCast(@alignCast(userdata.?));
-        _ = ud.events_seen.fetchOr(@as(u32, 1) << @intFromEnum(std.meta.activeTag(event)), .release);
+        _ = ud.events_seen.fetchOr(@as(u32, 1) << @backingInt(std.meta.activeTag(event)), .release);
         switch (event) {
             .quit, .invalid_query, .selected_match => {},
-            .complete => ud.reset.set(),
+            .complete => ud.reset.set(testing.io),
             .total_matches => |v| ud.total = v,
             .viewport_matches => |v| {
                 for (ud.viewport) |*hl| hl.deinit(testing.allocator);
@@ -523,9 +530,15 @@ const TestUserData = struct {
 };
 
 test {
+    // The test thread owns the search thread as the app thread does: its
+    // deinit stops the QuerySearch, which locks. The worker's threadMain
+    // enters .search itself.
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
     const alloc = testing.allocator;
-    var mutex: std.Thread.Mutex = .{};
-    var t: Terminal = try .init(alloc, .{ .cols = 20, .rows = 2 });
+    var mutex: StateMutex = .{};
+    var t: Terminal = try .init(std.testing.io, alloc, .{ .cols = 20, .rows = 2 });
     defer t.deinit(alloc);
 
     var stream = t.vtStream();
@@ -554,7 +567,7 @@ test {
         }
     };
     var worker: Worker = .{ .thread = &thread };
-    var timer = try std.time.Timer.start();
+    const timer: std.Io.Timestamp = .now(testing.io, .awake);
     {
         const os_thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
         // In particular, a timed-out wait must not free the mailbox, IOCP
@@ -570,6 +583,7 @@ test {
 
         // Start our search.
         _ = thread.mailbox.push(
+            testing.io,
             .{ .change_query = .{
                 .generation = 1,
                 .options = .{},
@@ -582,17 +596,17 @@ test {
         // Wait for the .complete callback, not a scheduling performance target.
         // The generous timeout only guards against a hung search. Atomic
         // observations diagnose failure without racing the worker's callbacks.
-        ud.reset.timedWait(30 * std.time.ns_per_s) catch |err| {
+        ud.reset.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }) catch |err| {
             std.debug.print("search-test wait failed err={} elapsed_ns={d} started={} exited={} events:", .{
                 err,
-                timer.read(),
+                timer.untilNow(testing.io, .awake).toNanoseconds(),
                 worker.started.load(.acquire),
                 worker.exited.load(.acquire),
             });
             const seen = ud.events_seen.load(.acquire);
-            inline for (std.meta.fields(Event)) |field| {
-                if (seen & (@as(u32, 1) << @intFromEnum(@field(std.meta.Tag(Event), field.name))) != 0) {
-                    std.debug.print(" {s}", .{field.name});
+            inline for (@typeInfo(Event).@"union".field_names) |field_name| {
+                if (seen & (@as(u32, 1) << @backingInt(@field(std.meta.Tag(Event), field_name))) != 0) {
+                    std.debug.print(" {s}", .{field_name});
                 }
             }
             std.debug.print("\n", .{});
@@ -624,10 +638,13 @@ test "search refresh timer requires active visible focused search" {
     try testing.expect(!shouldRunRefreshTimer(.busy, false, true));
     try testing.expect(!shouldRunRefreshTimer(.busy, true, false));
 
-    // A step that leaves no search stops the polling.
+    // A step that leaves no search stops the polling. The test thread
+    // applies the steps as the search thread does.
+    const role = thread_role.fixture(.search);
+    defer role.exit();
     const alloc = testing.allocator;
-    var mutex: std.Thread.Mutex = .{};
-    var t: Terminal = try .init(alloc, .{ .cols = 20, .rows = 2 });
+    var mutex: StateMutex = .{};
+    var t: Terminal = try .init(std.testing.io, alloc, .{ .cols = 20, .rows = 2 });
     defer t.deinit(alloc);
 
     var stream = t.vtStream();
@@ -657,9 +674,12 @@ const OrderUserData = struct {
 };
 
 test "a clear sends the total first and the selection last" {
+    // The test thread applies the queries as the search thread does.
+    const role = thread_role.fixture(.search);
+    defer role.exit();
     const alloc = testing.allocator;
-    var mutex: std.Thread.Mutex = .{};
-    var t: Terminal = try .init(alloc, .{ .cols = 20, .rows = 2 });
+    var mutex: StateMutex = .{};
+    var t: Terminal = try .init(std.testing.io, alloc, .{ .cols = 20, .rows = 2 });
     defer t.deinit(alloc);
 
     var stream = t.vtStream();
@@ -687,9 +707,12 @@ test "a clear sends the total first and the selection last" {
 }
 
 test "a query that runs out of memory does not stop the mailbox drain" {
+    // The test thread drains the mailbox as the search thread does.
+    const role = thread_role.fixture(.search);
+    defer role.exit();
     const alloc = testing.allocator;
-    var mutex: std.Thread.Mutex = .{};
-    var t: Terminal = try .init(alloc, .{ .cols = 20, .rows = 2 });
+    var mutex: StateMutex = .{};
+    var t: Terminal = try .init(std.testing.io, alloc, .{ .cols = 20, .rows = 2 });
     defer t.deinit(alloc);
 
     var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = std.math.maxInt(usize) });
@@ -697,12 +720,12 @@ test "a query that runs out of memory does not stop the mailbox drain" {
     defer thread.deinit();
 
     failing.fail_index = failing.alloc_index;
-    _ = thread.mailbox.push(.{ .change_query = .{
+    _ = thread.mailbox.push(testing.io, .{ .change_query = .{
         .generation = 1,
         .options = .{},
         .req = try .init(alloc, @as([]const u8, "world")),
     } }, .forever);
-    _ = thread.mailbox.push(.{ .visible = false }, .forever);
+    _ = thread.mailbox.push(testing.io, .{ .visible = false }, .forever);
     thread.drainMailbox();
     try testing.expect(failing.has_induced_failure);
     try testing.expect(!thread.visible);

@@ -1,223 +1,172 @@
-# Move release signing to Azure Artifact Signing
+# Azure Artifact Signing for Windows releases
 
-[ADR 0006](adr/0006-code-signing-certificate-decision.md) chose Azure Artifact
-Signing so that Windows shows the maintainer's verified name instead of an
-untrusted self-signed publisher. The release workflow already contains the
-signing path, but it is dormant: it does nothing until the `release`
-environment defines the variables in step 9, and until then every release is
-signed exactly as before, with the self-signed PFX.
+Azure Artifact Signing is the official release signer. The **Release** build
+authenticates with GitHub OIDC in the `release` environment. Microsoft's
+service holds the private key. The [signing policy](code-signing-policy.md)
+covers who can authorize a release and what gets signed.
 
-The steps are in the order they must happen. Steps 1 to 7 and 9 to 11 are
-yours, in the Azure portal and with `gh`. Step 8 is a pull request. Nothing
-here creates or stores a secret: the release job signs as its own GitHub OIDC
-identity, and every value you put in GitHub is an ordinary variable.
+The self-signed [v1.4.102](https://github.com/amanthanvi/noctty/releases/tag/v1.4.102)
+overlap release taught the updater to recognize the Azure profile. Its
+published files retain their original signatures. Older installations that
+missed v1.4.102 may need a [verified manual install](verify-release.md).
 
-What it costs: the Basic plan is $9.99 a month for 5,000 signatures. A release
-signs about 20 files, so the plan covers far more releases than this project
-makes. Billing starts when the signing account is created (step 3) and is not
-pro-rated. Identity validation takes from minutes to several business days.
+## Release environment
 
-What it does not do: it does not remove the SmartScreen warning on day one.
-Reputation builds per signing identity over weeks of clean installs, and EV
-certificates no longer skip that
-([Microsoft](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)).
+Set these four GitHub Actions variables on `release`.
 
-## 1. Prepare the Azure subscription and billing account
+| Variable                                    | Value                                                                    |
+| ------------------------------------------- | ------------------------------------------------------------------------ |
+| `ARTIFACT_SIGNING_ENDPOINT`                 | The account's regional `https://<region>.codesigning.azure.net` endpoint |
+| `ARTIFACT_SIGNING_ACCOUNT_NAME`             | Artifact Signing account                                                 |
+| `ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME` | Public Trust certificate profile                                         |
+| `WINDOWS_CODESIGN_TIMESTAMP_URL`            | `http://timestamp.acs.microsoft.com`                                     |
 
-Microsoft's requirements for an individual, as of 2026-10-16
-([quickstart](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)):
+Store the Entra directory ID in `ARTIFACT_SIGNING_TENANT_ID` and application
+ID in `ARTIFACT_SIGNING_CLIENT_ID` as **environment secrets** on `release`.
+This masks both identifiers in public logs. Neither grants access. The
+release job authenticates through OIDC and needs no Azure client secret.
 
-- you live in the United States or Canada;
-- the subscription is paid (pay-as-you-go); free, trial and sponsored
-  subscriptions are refused
-  ([FAQ](https://learn.microsoft.com/en-us/azure/artifact-signing/faq));
-- the billing account behind it has Account Type **Individual**, and its legal
-  name and sold-to address match the government photo ID you will show in
-  step 4. The city, state and country from that address appear in the
-  certificate; the street address and email do not.
+Keep the legacy PFX and password isolated as recovery secrets. Release
+and Release Readiness leave them unused. Supplying a PFX or the self-signed
+trust switch alongside Azure settings makes the signing scripts reject the
+configuration. Daily leaf renewal makes a PFX lifetime check inapplicable.
 
-Check and correct the billing account under **Cost Management + Billing**
-before you start: the validation form copies it and cannot be edited.
+## Before a release
 
-## 2. Register the resource provider
+1. Run **Release Readiness** on `main`. Set `version` to the exact version
+   in the committed release copy, omitting `v`. For example, use `1.4.102`
+   while the copy points to v1.4.102. A configuration check requires no
+   version bump, tag or release.
+2. Confirm preflight reports `Azure Artifact Signing (GitHub OIDC)`, the
+   intended account, profile and regional endpoint, and the Microsoft
+   timestamp URL. It checks the configuration and the updater's two Azure
+   allowlists. It signs nothing. To exercise live federation, use the
+   separate probe below.
+3. For an authorized new release, follow the
+   [release runbook](../PACKAGING.md#release-runbook). During packaging,
+   `scripts/package-windows.ps1` checks the pinned SHA-512 of
+   `Microsoft.ArtifactSigning.Client`, requests a fresh OIDC token for each
+   `signtool /dlib` call, and removes the token file afterwards. The client
+   uses workload identity exclusively. Each signature needs an RFC 3161
+   SHA-256 timestamp, Windows trust and both publisher pins.
+4. After publication, follow [Verify a release](verify-release.md) from the
+   release tag. Supply `-ManifestSha256` with the digest from the original
+   Release run summary. Check that the verifier reports the expected PCA
+   digest and subscriber EKU across x64 and ARM64. Different leaf
+   certificates can represent the same profile. SmartScreen reputation is
+   independent of Authenticode trust.
 
-Azure portal, **Subscriptions**, your subscription, **Resource providers**:
-register **Microsoft.CodeSigning**.
+## Test GitHub OIDC without publishing
 
-## 3. Create the signing account
+[Run 49456233339](https://github.com/amanthanvi/noctty/actions/runs/49456233339)
+at `54f625bd8` signed a fixed PowerShell comment, verified Windows trust,
+the timestamp and both publisher pins, then required `HashMismatch` after
+changing a byte. The probe never executes the script, uploads it or builds
+a release. Verify published assets separately.
 
-Search for **Artifact Signing Accounts**, then **Create**:
+For a fresh test, use **Actions → Azure signing probe**.
 
-- a new resource group, for example `noctty-signing`;
-- an account name, 3 to 24 letters and digits, globally unique, for example
-  `nocttysigning`;
-- a region; note its endpoint, for example East US is
-  `https://eus.codesigning.azure.net` (the full table is in the quickstart);
-- pricing tier **Basic**.
+1. Review the fixed endpoint, account and profile in
+   [signing-probe.yml](../.github/workflows/signing-probe.yml). This workflow
+   has its own targets. Changing the production variables alone leaves the
+   probe pointed at its existing profile.
+2. Temporarily supply the corresponding Entra identifiers as masked
+   `SIGNING_PROBE_TENANT_ID` and `SIGNING_PROBE_CLIENT_ID` secrets on
+   `release`. GitHub OIDC provides authentication.
+3. Dispatch once on `main`. Each dispatch requests one real signature.
+   Confirm the signing step ran and passed. A skipped job provides no
+   evidence. Only a fresh dispatch can run the job again.
+4. Remove **only the two temporary probe secrets** after the test, including
+   on failure. Leave production settings and recovery secrets intact.
 
-## 4. Validate your identity
+## Maintaining the signing identity
 
-On the new account, **Access control (IAM)**, give yourself the **Artifact
-Signing Identity Verifier** role. Then **Identity validations**, choose
-**Individual**, **New identity**, **Public**, select the billing account, check
-the certificate subject preview, and **Create**.
+Routine releases reuse the existing account, certificate profile and
+federation. Follow these steps when provisioning or replacing them. For
+a change to a live profile, plan the
+[overlap release](signing-rotation-runbook.md) before changing any target.
 
-When the status turns to **Action Required**, open the request, follow the
-link, and complete the Verified ID flow on your phone: the verifier scans your
-photo ID, then you add the credential to Microsoft Authenticator and share it
-with Artifact Signing. The status turns to **Completed** a few minutes after
-that. If it asks for more documents, you get three upload attempts.
+### 1. Check eligibility and billing
 
-## 5. Create the certificate profile
+Follow the [Azure quickstart](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)
+and [FAQ](https://learn.microsoft.com/en-us/azure/artifact-signing/faq).
+For individual validation, confirm eligibility, the paid subscription and
+the billing account's legal name and address before starting. Check the
+public certificate subject preview.
 
-On the account, **Certificate profiles**, **Create**, **Public Trust**. Give it
-a name (5 to 100 letters and digits, for example `noctty`) and select your
-completed identity validation.
+### 2. Register the resource provider
 
-Keep this profile. Its custom EKU (`1.3.6.1.4.1.311.97.` followed by numbers
-unique to the profile) is what installed copies of noctty will trust, and
-deleting and recreating the profile gives a new EKU that they will not.
+Register `Microsoft.CodeSigning` under the subscription's **Resource
+providers**.
 
-## 6. Let the release job sign
+### 3. Create the signing account
 
-Microsoft Entra ID, **App registrations**, **New registration**: name it
-`noctty-release-signing`, single tenant, no redirect URI. From its overview,
-note the **Application (client) ID** and the **Directory (tenant) ID**.
+Create an Artifact Signing account on the Basic tier. Record the account's
+region and matching signing endpoint. See
+[ADR 0006](adr/0006-code-signing-certificate-decision.md) for the selection.
 
-In the app, **Certificates & secrets**, **Federated credentials**, **Add
-credential**:
+### 4. Validate and renew the identity
 
-- scenario **GitHub Actions deploying Azure resources**;
-- organization `amanthanvi`, repository `noctty`;
-- entity type **Environment**, environment name `release`;
-- name `noctty-release`.
+Use the **Artifact Signing Identity Verifier** role and complete a public
+individual identity validation. Track its expiry and
+[renew it](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-renew-identity-validation)
+within Microsoft's renewal window.
 
-The subject must read `repo:amanthanvi/noctty:environment:release` and the
-audience `api://AzureADTokenExchange`. Do not create a client secret: the
-federated credential is the only way in, and only a job running in the
-`release` environment of this repository can use it.
+### 5. Keep the Public Trust certificate profile
 
-On the certificate profile from step 5, **Access control (IAM)**, **Add role
-assignment**, role **Artifact Signing Certificate Profile Signer**, member the
-`noctty-release-signing` app.
+Associate the profile with the validated identity. Preserve the profile
+through renewals. Deleting and recreating it changes the custom subscriber
+EKU, even under the same name.
 
-## 7. Read the profile's EKU
+### 6. Bind the release job to the profile
 
-Installed copies of noctty have to learn the EKU before any release is signed
-with it (step 8), so read it once from a signature. On your own machine, give
-yourself the **Artifact Signing Certificate Profile Signer** role on the
-profile as well, then in PowerShell 7:
+Use a single-tenant Entra application with a federated credential. Restrict
+the issuer to `https://token.actions.githubusercontent.com` and the
+audience to `api://AzureADTokenExchange`. This repository uses immutable
+subjects. Match GitHub's exact subject, including the numeric owner and
+repository IDs, in the form
+`repo:amanthanvi@<owner-id>/noctty@<repo-id>:environment:release`.
+Do not use a wildcard or add a client secret.
 
-This needs the Azure CLI (`az`), the Windows SDK's `signtool.exe`
-(10.0.22621.755 or newer) and the .NET 8 runtime or newer. It uses the same
-pinned client as the release job:
+Grant the app **Artifact Signing Certificate Profile Signer** on the
+intended profile. The signing job needs `id-token: write`. Protect access
+to the `release` environment and review workflow changes that can request
+this identity.
 
-```powershell
-az login
-$work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "noctty-eku-$(Get-Random)")
-$package = Join-Path $work "client.nupkg"
-Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/1.0.146/microsoft.artifactsigning.client.1.0.146.nupkg" -OutFile $package
-if ([Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes($package))) -cne "/G0hG/VDIS6psW23b5t1V/ORIgn0PVAOtGj9w+hkPmAuI4pempfwlW50E2GtHscnz9+5Qz3hbC4mcb7ej2Yn1A==") { throw "client hash mismatch" }
-[IO.Compression.ZipFile]::ExtractToDirectory($package, (Join-Path $work "client"))
-@{
-    Endpoint = "https://eus.codesigning.azure.net"
-    CodeSigningAccountName = "nocttysigning"
-    CertificateProfileName = "noctty"
-} | ConvertTo-Json | Set-Content (Join-Path $work "metadata.json")
-Set-Content (Join-Path $work "probe.ps1") "'noctty EKU probe'"
-$signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
-& $signtool.FullName sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib (Join-Path $work "client\bin\x64\Azure.CodeSigning.Dlib.dll") /dmdf (Join-Path $work "metadata.json") (Join-Path $work "probe.ps1")
-(Get-AuthenticodeSignature (Join-Path $work "probe.ps1")).SignerCertificate.EnhancedKeyUsageList
-```
+### 7. Establish the profile's pins
 
-Use your own endpoint, account and profile names. The list shows the code
-signing EKU (`1.3.6.1.5.5.7.3.3`), `1.3.6.1.4.1.311.97.1.0`, and one longer
-`1.3.6.1.4.1.311.97.` value: that longer one is the profile's EKU. Remove the
-signer role from yourself afterwards; the release job does not need it. The
-EKU is not a secret.
+Obtain an inert, timestamped test signature from the intended profile using
+Microsoft's [signing integration](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations).
+Keep the signed file for verification without executing it. Confirm the
+subscriber EKU and the Microsoft policy CA independently before updating
+the allowlists. The [rotation runbook](signing-rotation-runbook.md)
+describes the checks for an incoming profile or CA.
 
-## 8. Ship the trust rule in a release signed by the current key
+### 8. Ship any new trust rule under the existing identity
 
-This is a pull request, not configuration. The in-app updater and
-`Assert-ReleaseSignature` trust only the pinned leaf key today, and an
-Artifact Signing leaf changes every day, so they have to learn ADR 0006's rule:
-the issuing PCA plus the profile EKU from step 7, declared in
-`src/update/github_releases.zig` as `pinned_publisher_artifact_signing_ekus`.
-Release preflight refuses Artifact Signing until that declaration exists.
+Ship the incoming pins alongside the current pins in an overlap release
+signed by the current identity. Allow time for installer and portable
+updates before switching profiles. This step was completed for the
+self-signed to Azure transition in v1.4.102. For subsequent rotations,
+follow the [rotation runbook](signing-rotation-runbook.md).
 
-The same change has to cover every other check that assumes one leaf
-certificate:
+## Recovery
 
-- `Assert-ReleaseSignature` in `scripts/signing-trust.ps1`, which
-  `scripts/release-verify-artifacts.ps1` runs before publishing and
-  `scripts/verify-published-release.ps1` runs after;
-- `scripts/verify-published-release.ps1` itself, which requires every file of
-  a release to share one thumbprint and one public key. A release whose
-  signing crosses Artifact Signing's daily renewal carries two leaves from the
-  same profile, and that check would fail after the release is already on
-  GitHub, before Scoop and WinGet. For Artifact Signing it has to require one
-  PCA and one profile EKU instead, and keep the one-leaf rule for PFX
-  releases;
-- the contracts in `test/windows/flagship/contracts` that pin those checks,
-  with a case for two leaves from one profile (accepted) and one for a
-  different profile (rejected).
+Stop a release on any signing, timestamp or identity failure. Check
+federation, role scope, endpoint, identity validity and timestamp service.
+During an Azure profile rotation, restore the previous Azure settings only
+while that profile remains trustworthy and its pins are still accepted.
+Repeat readiness and verify the actual signing identity before publishing.
 
-Release that change with the `release` environment untouched, so the self-signed
-key signs it and every installed copy accepts it. Give it time to reach
-installs before step 9: the updater checks at most once a day, and copies that
-never update in place have to reinstall by hand. This is the overlap step of
-[the rotation runbook](signing-rotation-runbook.md).
+Keep both legacy recovery secrets intact until the maintainer explicitly
+approves retirement. There is no automatic fallback. A return to the
+legacy signer would require a reviewed change to the version policy in
+`Get-ReleaseSigningPolicy` and the workflows. Both release verifiers
+require Azure for versions after v1.4.102, even with legacy trust enabled.
+Restore PFX wiring and compatible preflight, timestamp and self-signed
+trust settings together. Keep the two signing modes separate. Recheck
+the certificate, updater pin and readiness before attempting a new release.
 
-## 9. Switch the `release` environment
-
-```powershell
-$repo = "amanthanvi/noctty"
-gh variable set ARTIFACT_SIGNING_ENDPOINT --repo $repo --env release --body "https://eus.codesigning.azure.net"
-gh variable set ARTIFACT_SIGNING_ACCOUNT_NAME --repo $repo --env release --body "nocttysigning"
-gh variable set ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME --repo $repo --env release --body "noctty"
-gh variable set ARTIFACT_SIGNING_TENANT_ID --repo $repo --env release --body "<directory (tenant) ID from step 6>"
-gh variable set ARTIFACT_SIGNING_CLIENT_ID --repo $repo --env release --body "<application (client) ID from step 6>"
-gh variable set WINDOWS_CODESIGN_TIMESTAMP_URL --repo $repo --env release --body "http://timestamp.acs.microsoft.com"
-gh variable delete WINDOWS_CODESIGN_TRUST_SELF_SIGNED --repo $repo --env release
-gh secret delete WINDOWS_CODESIGN_PFX_BASE64 --repo $repo --env release
-gh secret delete WINDOWS_CODESIGN_PFX_PASSWORD --repo $repo --env release
-```
-
-Keep the PFX itself, offline, until the old pin is retired (step 7 of the
-rotation runbook): it is how you would roll back.
-
-Preflight fails closed on any half state. With only some of the five variables
-set it names the missing ones; with a PFX secret or the self-signed switch
-still present it names the one to delete; with an endpoint that is not a
-regional `*.codesigning.azure.net` address it refuses it; and without step 8
-it says the updater does not accept Artifact Signing yet.
-
-## 10. Check before releasing
-
-Run **Release readiness** (Actions, `release-readiness.yml`, **Run workflow**)
-for the next version. Its preflight must print:
-
-```
-Signing source:          Azure Artifact Signing (GitHub OIDC)
-Signing account:         nocttysigning / noctty
-Timestamp URL:           http://timestamp.acs.microsoft.com
-```
-
-## 11. Release
-
-Tag as usual. Each packaging step downloads Microsoft.ArtifactSigning.Client
-1.0.146 from nuget.org and refuses it unless its SHA-512 matches the pinned
-value. It signs every file through `signtool /dlib` with a fresh OIDC token per
-file, deletes the token after each call, and fails if a signature is not valid
-or carries no RFC 3161 timestamp.
-
-Afterwards, `scripts\verify-published-release.ps1 -Version <version>` and the
-Windows file properties (**Digital Signatures**) should both show your name as
-the signer.
-
-## Rolling back
-
-Set `WINDOWS_CODESIGN_PFX_BASE64`, `WINDOWS_CODESIGN_PFX_PASSWORD` and
-`WINDOWS_CODESIGN_TRUST_SELF_SIGNED` again as they were, delete the five
-`ARTIFACT_SIGNING_*` variables, and release. That works for as long as the
-self-signed pin is still in the updater's allowlist.
+Keep existing releases and tags intact. Use the original publishing run
+and manifest digest for [publication recovery](../PACKAGING.md#release-runbook).
+For suspected compromise, follow the [signing policy](code-signing-policy.md).

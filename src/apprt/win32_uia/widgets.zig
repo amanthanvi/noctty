@@ -24,6 +24,7 @@ const constants = @import("constants.zig");
 const events = @import("events.zig");
 const terminal_text = @import("text.zig");
 const win32_consts = @import("../win32/consts.zig");
+const thread_role = @import("../../sync/thread_role.zig");
 
 /// Private tab-button message. It carries a stable tab ID, never a pointer.
 pub const tab_close_message: u32 = 0x8000 + 16;
@@ -1707,7 +1708,7 @@ pub const SettingsControlProvider = struct {
     fn requestAction(self: *SettingsControlProvider, action: Action, index: isize) com.HRESULT {
         if (!self.available()) return com.UIA_E_ELEMENTNOTAVAILABLE;
         var result: usize = 0;
-        if (SendMessageTimeoutW(self.hwnd, action_message, @intFromEnum(action), index, SMTO_BLOCK | SMTO_ABORTIFHUNG, settings_selection_timeout_ms, &result) == 0)
+        if (SendMessageTimeoutW(self.hwnd, action_message, @backingInt(action), index, SMTO_BLOCK | SMTO_ABORTIFHUNG, settings_selection_timeout_ms, &result) == 0)
             return com.UIA_E_ELEMENTNOTAVAILABLE;
         if (result == action_success) return com.S_OK;
         if (result == 0) return com.UIA_E_ELEMENTNOTAVAILABLE;
@@ -1720,7 +1721,7 @@ pub const SettingsControlProvider = struct {
     pub fn handleAction(self: *SettingsControlProvider, raw_action: usize, index: isize) com.HRESULT {
         if (!self.available()) return com.UIA_E_ELEMENTNOTAVAILABLE;
         if (IsWindowEnabled(self.hwnd) == 0) return com.UIA_E_ELEMENTNOTENABLED;
-        const action = std.meta.intToEnum(Action, raw_action) catch return com.E_INVALIDARG;
+        const action = std.enums.fromInt(Action, raw_action) orelse return com.E_INVALIDARG;
         const parent = GetParent(self.hwnd) orelse return com.UIA_E_ELEMENTNOTAVAILABLE;
         switch (action) {
             .toggle => {
@@ -1851,6 +1852,15 @@ pub fn returnSettingsControlProvider(
     return com.UiaReturnRawElementProvider(hwnd, wParam, lParam, &provider.base);
 }
 
+/// The `Io` of this file's mutex waits and wakes. `std.Io.Mutex`'s
+/// `lockUncancelable` and `unlock` reach only `futexWaitUncancelable` and
+/// `futexWake`, which `std.Io.Threaded` runs on the OS futex whatever the
+/// instance, so the single-threaded instance keeps 0.15's Io-free locking
+/// with no cancelation point (as `sync/state_mutex.zig`'s `innerIo`).
+fn mutexIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
 /// Selection container for the settings window's native section radio buttons.
 /// The section providers retain this object; it only borrows their pointers while
 /// attached, so teardown cannot form a COM reference cycle.
@@ -1862,7 +1872,7 @@ pub const SettingsSectionGroupProvider = struct {
     refcount: std.atomic.Value(u32),
     alloc: std.mem.Allocator,
     hwnd: com.HWND,
-    sections_mutex: std.Thread.Mutex,
+    sections_mutex: std.Io.Mutex,
     sections: [settings_section_count]?*SettingsSectionProvider,
     selected_index: std.atomic.Value(u8),
     detached: std.atomic.Value(bool),
@@ -1895,8 +1905,8 @@ pub const SettingsSectionGroupProvider = struct {
             .refcount = std.atomic.Value(u32).init(1),
             .alloc = alloc,
             .hwnd = hwnd,
-            .sections_mutex = .{},
-            .sections = [_]?*SettingsSectionProvider{null} ** settings_section_count,
+            .sections_mutex = .init,
+            .sections = @as([settings_section_count]?*SettingsSectionProvider, @splat(null)),
             .selected_index = .init(std.math.maxInt(u8)),
             .detached = std.atomic.Value(bool).init(false),
             .disconnected = std.atomic.Value(bool).init(false),
@@ -1905,8 +1915,8 @@ pub const SettingsSectionGroupProvider = struct {
     }
 
     pub fn setSection(self: *SettingsSectionGroupProvider, index: usize, section: *SettingsSectionProvider) void {
-        self.sections_mutex.lock();
-        defer self.sections_mutex.unlock();
+        self.sections_mutex.lockUncancelable(mutexIo());
+        defer self.sections_mutex.unlock(mutexIo());
         if (index < self.sections.len) self.sections[index] = section;
     }
 
@@ -1917,9 +1927,9 @@ pub const SettingsSectionGroupProvider = struct {
     pub fn detach(self: *SettingsSectionGroupProvider) void {
         self.detached.store(true, .release);
         self.selected_index.store(std.math.maxInt(u8), .release);
-        self.sections_mutex.lock();
-        defer self.sections_mutex.unlock();
-        self.sections = [_]?*SettingsSectionProvider{null} ** settings_section_count;
+        self.sections_mutex.lockUncancelable(mutexIo());
+        defer self.sections_mutex.unlock(mutexIo());
+        self.sections = @as([settings_section_count]?*SettingsSectionProvider, @splat(null));
     }
 
     pub fn disconnect(self: *SettingsSectionGroupProvider) com.HRESULT {
@@ -2037,9 +2047,9 @@ pub const SettingsSectionGroupProvider = struct {
         out.* = null;
         if (!self.available()) return com.UIA_E_ELEMENTNOTAVAILABLE;
         var selected: ?*SettingsSectionProvider = null;
-        self.sections_mutex.lock();
+        self.sections_mutex.lockUncancelable(mutexIo());
         if (self.detached.load(.acquire)) {
-            self.sections_mutex.unlock();
+            self.sections_mutex.unlock(mutexIo());
             return com.UIA_E_ELEMENTNOTAVAILABLE;
         }
         const selected_index: usize = @intCast(self.selected_index.load(.acquire));
@@ -2047,7 +2057,7 @@ pub const SettingsSectionGroupProvider = struct {
             selected = self.sections[selected_index];
             if (selected) |section| _ = SettingsSectionProvider.AddRef(&section.base);
         }
-        self.sections_mutex.unlock();
+        self.sections_mutex.unlock(mutexIo());
         defer {
             if (selected) |section| _ = SettingsSectionProvider.Release(&section.base);
         }
@@ -2134,7 +2144,7 @@ pub const SettingsSectionProvider = struct {
     container: *SettingsSectionGroupProvider,
     detached: std.atomic.Value(bool),
     disconnected: std.atomic.Value(bool),
-    marker: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(SettingsSectionMarker.none)),
+    marker: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(SettingsSectionMarker.none)),
     /// How many rows the Settings search found on this section's page, or
     /// `no_search` while nothing is searched for.
     search_count: std.atomic.Value(i32) = std.atomic.Value(i32).init(no_search),
@@ -2207,12 +2217,12 @@ pub const SettingsSectionProvider = struct {
     }
 
     pub fn markerState(self: *const SettingsSectionProvider) SettingsSectionMarker {
-        return @enumFromInt(self.marker.load(.acquire));
+        return @fromBackingInt(@intCast(self.marker.load(.acquire)));
     }
 
     /// Say what the section holds; a change is announced as a new `ItemStatus`.
     pub fn setMarker(self: *SettingsSectionProvider, marker: SettingsSectionMarker) void {
-        if (self.marker.swap(@intFromEnum(marker), .acq_rel) == @intFromEnum(marker)) return;
+        if (self.marker.swap(@backingInt(marker), .acq_rel) == @backingInt(marker)) return;
         if (!self.available()) return;
         events.raiseCurrentStringPropertyChanged(&self.base, constants.UIA_ItemStatusPropertyId);
     }
@@ -2448,6 +2458,8 @@ pub const ChromeControlState = struct {
     selection_container: ?*const fn (*anyopaque) ?*ChromeControlProvider = null,
     close_bounds: ?*const fn (*anyopaque, usize) ?com.UiaRect = null,
     close_invoke: ?*const fn (*anyopaque, usize) bool = null,
+    /// For buttons whose action can change before a posted click is delivered.
+    button_invoke: ?*const fn (*anyopaque, usize) bool = null,
     toggled: ?*const fn (*anyopaque, usize) bool = null,
     range_value: ?*const fn (*anyopaque) ChromeRangeValue = null,
     /// Overrides the role's default keyboard focusability, for a control
@@ -2949,6 +2961,9 @@ pub const ChromeControlProvider = struct {
         const self = fromInvoke(p);
         if (!self.available()) return com.UIA_E_ELEMENTNOTAVAILABLE;
         if (self.state.role != .button) return com.UIA_E_INVALIDOPERATION;
+        if (self.state.button_invoke) |invoke| {
+            return if (invoke(self.state.ctx, self.state.tag)) com.S_OK else com.UIA_E_ELEMENTNOTAVAILABLE;
+        }
         return postButtonClicked(self.hwnd);
     }
 
@@ -7702,7 +7717,7 @@ test "PKG71 held range rectangles follow scrolling wheel motion and current metr
         cell_height: f64 = 16,
         origin_x: f64 = 4,
         origin_y: f64 = 6,
-        numbering: terminal_text.RowNumbering = .{ .active_key = 0, .page_serial_min = 1, .first_page_serial = 1, .rows = 3, .columns = 10 },
+        numbering: terminal_text.RowNumbering = .{ .active_key = 0, .page_serial_epoch = 1, .first_page_serial = 1, .rows = 3, .columns = 10 },
         available: bool = true,
         snapshot_calls: usize = 0,
         fn name(_: *anyopaque, _: []u8) []const u8 {
@@ -7797,7 +7812,7 @@ test "PKG71 held range rectangles follow scrolling wheel motion and current metr
         switch (cause) {
             0 => ctx.available = false,
             1 => ctx.numbering.active_key += 1,
-            2 => ctx.numbering.page_serial_min += 1,
+            2 => ctx.numbering.page_serial_epoch += 1,
             3 => ctx.numbering.first_page_serial += 1,
             4 => ctx.numbering.rows += 1,
             5 => ctx.numbering.columns += 1,
@@ -7829,7 +7844,7 @@ test "PKG71 held range rectangles follow scrolling wheel motion and current metr
     // rather than only synthesizing a changed provenance field above.
     const terminal = @import("../../terminal/main.zig");
     for (0..5) |path| {
-        var t = try terminal.Terminal.init(std.testing.allocator, .{ .cols = 10, .rows = 3 });
+        var t = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{ .cols = 10, .rows = 3 });
         defer t.deinit(std.testing.allocator);
         if (path < 3) _ = try t.switchScreen(.alternate);
         try t.printString("a\r\nb\r\nc");
@@ -7868,6 +7883,104 @@ test "PKG71 held range rectangles follow scrolling wheel motion and current metr
         try std.testing.expectEqual(com.S_OK, com.SafeArrayGetUBound(rects.?, 1, &upper));
         try std.testing.expectEqual(@as(i32, -1), upper);
     }
+}
+
+test "PKG71 scrollback-erase rejects held overlapping geometry" {
+    try @import("../win32/host.zig").Host.runOnPrivateDesktop(struct {
+        fn run() !void {
+            const win32 = @import("../win32/sys.zig");
+            const terminal = @import("../../terminal/main.zig");
+            const alloc = std.testing.allocator;
+            const hwnd = win32.CreateWindowExW(0, std.unicode.utf8ToUtf16LeStringLiteral("STATIC"), std.unicode.utf8ToUtf16LeStringLiteral(""), 0, 0, 0, 100, 100, null, null, null, null) orelse return error.TestWindowCreationFailed;
+            defer _ = win32.DestroyWindow(hwnd);
+
+            const Hook = struct {
+                term: *terminal.Terminal,
+                live: ?TerminalViewportGeometry = null,
+
+                fn name(_: *anyopaque, _: []u8) []const u8 {
+                    return "terminal";
+                }
+                fn value(_: *anyopaque, allocator: std.mem.Allocator) ![]u8 {
+                    return allocator.dupe(u8, "terminal");
+                }
+                fn focused(_: *anyopaque) bool {
+                    return true;
+                }
+                fn capture(ctx: *anyopaque, allocator: std.mem.Allocator) !TerminalSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ctx));
+                    const doc = try terminal_text.snapshotTerminalAccessiblePlainText(allocator, self.term);
+                    const live: TerminalViewportGeometry = .{
+                        .row_numbering = doc.row_numbering.?,
+                        .viewport_y = doc.viewport_y,
+                        .cell_width = 8,
+                        .cell_height = 16,
+                        .origin_x = 0,
+                        .origin_y = 0,
+                    };
+                    self.live = live;
+                    return .{
+                        .document_text = doc.text,
+                        .visible_range = doc.visible_range,
+                        .geometry = .{
+                            .viewport_y = doc.viewport_y,
+                            .document_window = doc.document_window,
+                            .row_numbering = doc.row_numbering,
+                            .cell_for_byte = doc.cell_for_byte,
+                            .viewport_rows = doc.viewport_rows,
+                            .viewport_columns = doc.viewport_columns,
+                            .cell_width = live.cell_width,
+                            .cell_height = live.cell_height,
+                            .origin_x = live.origin_x,
+                            .origin_y = live.origin_y,
+                        },
+                    };
+                }
+                fn viewport(ctx: *anyopaque) !?TerminalViewportGeometry {
+                    const self: *@This() = @ptrCast(@alignCast(ctx));
+                    return self.live;
+                }
+                fn rectangleCount(range: *com.ITextRangeProvider) !i32 {
+                    var rects: ?*com.SAFEARRAY = null;
+                    try std.testing.expectEqual(com.S_OK, range.vtbl.GetBoundingRectangles(range, &rects));
+                    try std.testing.expect(rects != null);
+                    defer _ = com.SafeArrayDestroy(rects.?);
+                    var upper: i32 = 0;
+                    try std.testing.expectEqual(com.S_OK, com.SafeArrayGetUBound(rects.?, 1, &upper));
+                    return @divExact(upper + 1, 4);
+                }
+            };
+            var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 10, .rows = 3, .max_scrollback_bytes = 100_000 });
+            defer t.deinit(alloc);
+            try t.printString("a\nb\nc\nd");
+            var ctx = Hook{ .term = &t };
+            const provider = try TerminalProvider.create(alloc, hwnd, .{
+                .ctx = &ctx,
+                .name = Hook.name,
+                .value = Hook.value,
+                .focused = Hook.focused,
+                .snapshot = Hook.capture,
+                .current_viewport = Hook.viewport,
+            });
+            defer _ = TerminalProvider.Release(&provider.base);
+
+            var held: ?*com.ITextRangeProvider = null;
+            try std.testing.expectEqual(com.S_OK, TerminalProvider.get_DocumentRange(&provider.text_iface, &held));
+            defer _ = held.?.vtbl.Release(held.?);
+            try std.testing.expectEqual(@as(usize, 1), ctx.live.?.viewport_y);
+            try std.testing.expectEqual(@as(i32, 3), try Hook.rectangleCount(held.?));
+
+            t.eraseDisplay(.scrollback, false);
+            var fresh: ?*com.ITextRangeProvider = null;
+            try std.testing.expectEqual(com.S_OK, TerminalProvider.get_DocumentRange(&provider.text_iface, &fresh));
+            defer _ = fresh.?.vtbl.Release(fresh.?);
+            try std.testing.expectEqual(@as(usize, 0), ctx.live.?.viewport_y);
+            // Both reads use this one available viewport. The held document
+            // still covers absolute rows 0–2, so it cannot clip away entirely.
+            try std.testing.expectEqual(@as(i32, 3), try Hook.rectangleCount(fresh.?));
+            try std.testing.expectEqual(@as(i32, 0), try Hook.rectangleCount(held.?));
+        }
+    }.run);
 }
 
 test "PKG71 ScrollIntoView dispatches frozen endpoint and alignment without selecting" {
@@ -8664,6 +8777,7 @@ test "settings provider behavior invoke dispatch is asynchronous and source pres
             wparam: com.WPARAM,
             lparam: com.LPARAM,
         ) callconv(.winapi) com.LRESULT {
+            thread_role.assertWindowProc();
             if (message == WM_COMMAND) {
                 command_calls += 1;
                 last_wparam = wparam;
@@ -8790,6 +8904,7 @@ test "settings provider behavior selection dispatch is synchronous and postcondi
             wparam: com.WPARAM,
             lparam: com.LPARAM,
         ) callconv(.winapi) com.LRESULT {
+            thread_role.assertWindowProc();
             if (message == WM_COMMAND) {
                 command_calls += 1;
                 last_wparam = wparam;
@@ -8974,6 +9089,7 @@ test "settings provider behavior selection dispatch is bounded for a hung owner 
             wparam: com.WPARAM,
             lparam: com.LPARAM,
         ) callconv(.winapi) com.LRESULT {
+            thread_role.assertWindowProc();
             const self = active orelse return win32.DefWindowProcW(hwnd, message, wparam, lparam);
             if (message == WM_COMMAND) {
                 _ = self.command_calls.fetchAdd(1, .acq_rel);

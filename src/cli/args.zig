@@ -4,7 +4,6 @@ const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const diags = @import("diagnostics.zig");
-const os_args = @import("../os/args.zig");
 const Diagnostic = diags.Diagnostic;
 const DiagnosticList = diags.DiagnosticList;
 const CommaSplitter = @import("CommaSplitter.zig");
@@ -37,6 +36,14 @@ pub const Error = error{
     ProfileNoProgram,
     ProfileEnvNoName,
     ProfileNotUtf8,
+    /// A refused `editor-command` (`src/config/editor_command.zig`
+    /// `Error`). The message says why without quoting the value.
+    EditorCommandText,
+    EditorProgramNotAbsolute,
+    EditorProgramNotExe,
+    EditorProgramRefused,
+    EditorProgramMissing,
+    EditorPlaceholders,
 };
 
 /// Parse the command line arguments from iter into dst.
@@ -152,7 +159,7 @@ pub fn parse(
 
             // Add our diagnostic
             try dst._diagnostics.append(arena_alloc, .{
-                .key = try arena_alloc.dupeZ(u8, arg),
+                .key = try arena_alloc.dupeSentinel(u8, arg, 0),
                 .message = "invalid field",
                 .location = try diags.Location.fromIter(iter, arena_alloc),
             });
@@ -171,6 +178,7 @@ pub fn parse(
             break :value null;
         };
 
+        var problem: ?Diagnostic = null;
         parseIntoField(T, arena_alloc, dst, key, value) catch |err| err: {
             // If we get an error parsing a field, then we try to fall
             // back to compatibility handlers if able.
@@ -209,8 +217,14 @@ pub fn parse(
                 error.ProfileEnvNoName,
                 error.ProfileNotUtf8,
                 => |e| try formatProfileProblem(arena_alloc, key, value orelse "", e),
-                else => try std.fmt.allocPrintSentinel(
-                    arena_alloc,
+                error.EditorCommandText,
+                error.EditorProgramNotAbsolute,
+                error.EditorProgramNotExe,
+                error.EditorProgramRefused,
+                error.EditorProgramMissing,
+                error.EditorPlaceholders,
+                => |e| editorCommandProblem(e),
+                else => try arena_alloc.printSentinel(
                     "unknown error {}",
                     .{err},
                     0,
@@ -218,12 +232,15 @@ pub fn parse(
             };
 
             // Add our diagnostic
-            try dst._diagnostics.append(arena_alloc, .{
-                .key = try arena_alloc.dupeZ(u8, key),
+            const diag: Diagnostic = .{
+                .key = try arena_alloc.dupeSentinel(u8, key, 0),
                 .message = message,
                 .location = try diags.Location.fromIter(iter, arena_alloc),
-            });
+            };
+            try dst._diagnostics.append(arena_alloc, diag);
+            problem = diag;
         };
+        if (@hasDecl(T, "parsedFieldHook")) try dst.parsedFieldHook(arena_alloc, key, problem);
     }
 }
 
@@ -373,6 +390,29 @@ fn formatProfileProblem(
     };
 }
 
+/// The message for a refused `editor-command`, which quotes nothing of the
+/// value.
+fn editorCommandProblem(err: anyerror) [:0]const u8 {
+    // What a value that lost its outer quotes (`LineIterator.next`) is
+    // refused as, a quoted program then split at its first space or joined
+    // to its arguments, also says why.
+    const lost_quotes = "; a value that starts and ends with a double quote loses that pair when it is read, " ++
+        "so it needs one more pair around it";
+    return switch (err) {
+        error.EditorCommandText => "holds a control or invisible character, or is not UTF-8",
+        error.EditorProgramNotAbsolute => "the program must be its full path on a local drive, such as " ++
+            "\"C:\\Program Files\\Microsoft VS Code\\Code.exe\"; PATH is not searched",
+        error.EditorProgramNotExe => "the program must be a Windows program (.exe), not a .cmd, .bat or .ps1 " ++
+            "script (for VS Code, name Code.exe, not code)" ++ lost_quotes,
+        error.EditorProgramRefused => "the program would run the file it is given (a shell, a script host, an " ++
+            "interpreter or a Scoop shim); name an editor",
+        error.EditorProgramMissing => "the program was not found on a local drive as written" ++ lost_quotes,
+        error.EditorPlaceholders => "the arguments need {path}; only {path}, {line} and {col} are filled in, " ++
+            "and only in the arguments" ++ lost_quotes,
+        else => unreachable,
+    };
+}
+
 fn formatValues(
     comptime T: type,
     key: []const u8,
@@ -380,14 +420,14 @@ fn formatValues(
 ) std.Io.Writer.Error!void {
     @setEvalBranchQuota(2000);
     const typeinfo = @typeInfo(T);
-    inline for (typeinfo.@"struct".fields) |f| {
-        if (std.mem.eql(u8, key, f.name)) {
-            switch (@typeInfo(f.type)) {
+    inline for (typeinfo.@"struct".field_names, typeinfo.@"struct".field_types) |f, f_type| {
+        if (std.mem.eql(u8, key, f)) {
+            switch (@typeInfo(f_type)) {
                 .@"enum" => |e| {
                     try writer.print(", valid values are: ", .{});
-                    inline for (e.fields, 0..) |field, i| {
+                    inline for (e.field_names, 0..) |field, i| {
                         if (i != 0) try writer.print(", ", .{});
-                        try writer.print("{s}", .{field.name});
+                        try writer.print("{s}", .{field});
                     }
                 },
                 else => {},
@@ -417,14 +457,14 @@ pub fn parseIntoField(
     const info = @typeInfo(T);
     assert(info == .@"struct");
 
-    inline for (info.@"struct".fields) |field| {
-        if (field.name[0] != '_' and mem.eql(u8, field.name, key)) {
+    inline for (info.@"struct".field_names, info.@"struct".field_types, info.@"struct".field_attrs) |field, field_type, field_attrs| {
+        if (field[0] != '_' and mem.eql(u8, field, key)) {
             // For optional fields, we just treat it as the child type.
             // This lets optional fields default to null but get set by
             // the CLI.
-            const Field = switch (@typeInfo(field.type)) {
+            const Field = switch (@typeInfo(field_type)) {
                 .optional => |opt| opt.child,
-                else => field.type,
+                else => field_type,
             };
             const fieldInfo = @typeInfo(Field);
             const canHaveDecls = fieldInfo == .@"struct" or
@@ -437,12 +477,11 @@ pub fn parseIntoField(
                 if (v.len != 0) break :default;
                 // Set default value if possible.
                 if (canHaveDecls and @hasDecl(Field, "init")) {
-                    try @field(dst, field.name).init(alloc);
+                    try @field(dst, field).init(alloc);
                     return;
                 }
-                const raw = field.default_value_ptr orelse break :default;
-                const ptr: *const field.type = @ptrCast(@alignCast(raw));
-                @field(dst, field.name) = ptr.*;
+                const default = field_attrs.defaultValue(field_type) orelse break :default;
+                @field(dst, field) = default;
                 return;
             }
 
@@ -451,21 +490,21 @@ pub fn parseIntoField(
             if (canHaveDecls) {
                 if (@hasDecl(Field, "parseCLI")) {
                     const fnInfo = @typeInfo(@TypeOf(Field.parseCLI)).@"fn";
-                    switch (fnInfo.params.len) {
+                    switch (fnInfo.param_types.len) {
                         // 1 arg = (input) => output
-                        1 => @field(dst, field.name) = try Field.parseCLI(value),
+                        1 => @field(dst, field) = try Field.parseCLI(value),
 
                         // 2 arg = (self, input) => void
-                        2 => switch (@typeInfo(field.type)) {
+                        2 => switch (@typeInfo(field_type)) {
                             .@"struct",
                             .@"union",
                             .@"enum",
-                            => try @field(dst, field.name).parseCLI(value),
+                            => try @field(dst, field).parseCLI(value),
 
                             // If the field is optional and set, then we use
                             // the pointer value directly into it. If its not
                             // set we need to create a new instance.
-                            .optional => if (@field(dst, field.name)) |*v| {
+                            .optional => if (@field(dst, field)) |*v| {
                                 try v.parseCLI(value);
                             } else {
                                 // Note: you cannot do @field(dst, name) = undefined
@@ -473,25 +512,25 @@ pub fn parseIntoField(
                                 // in ReleaseFast modes.
                                 var tmp: Field = undefined;
                                 try tmp.parseCLI(value);
-                                @field(dst, field.name) = tmp;
+                                @field(dst, field) = tmp;
                             },
 
                             else => @compileError("unexpected field type"),
                         },
 
                         // 3 arg = (self, alloc, input) => void
-                        3 => switch (@typeInfo(field.type)) {
+                        3 => switch (@typeInfo(field_type)) {
                             .@"struct",
                             .@"union",
                             .@"enum",
-                            => try @field(dst, field.name).parseCLI(alloc, value),
+                            => try @field(dst, field).parseCLI(alloc, value),
 
-                            .optional => if (@field(dst, field.name)) |*v| {
+                            .optional => if (@field(dst, field)) |*v| {
                                 try v.parseCLI(alloc, value);
                             } else {
                                 var tmp: Field = undefined;
                                 try tmp.parseCLI(alloc, value);
-                                @field(dst, field.name) = tmp;
+                                @field(dst, field) = tmp;
                             },
 
                             else => @compileError("unexpected field type"),
@@ -505,7 +544,7 @@ pub fn parseIntoField(
             }
 
             // No parseCLI, magic the value based on the type
-            @field(dst, field.name) = switch (Field) {
+            @field(dst, field) = switch (Field) {
                 []const u8 => value: {
                     const slice = value orelse return error.ValueRequired;
                     const buf = try alloc.alloc(u8, slice.len);
@@ -591,35 +630,43 @@ pub fn parseTaggedUnion(comptime T: type, alloc: Allocator, v: []const u8) !T {
     const value = if (colon_idx < v.len) v[colon_idx + 1 ..] else "";
 
     // Find the field in the union that matches the tag.
-    inline for (info.fields) |field| {
-        if (mem.eql(u8, field.name, tag_str)) {
+    inline for (info.field_names, info.field_types) |field_name, field_type| {
+        if (mem.eql(u8, field_name, tag_str)) {
             // Special case void types where we don't need a value.
-            if (field.type == void) {
+            if (field_type == void) {
                 if (value.len > 0) return error.InvalidValue;
-                return @unionInit(T, field.name, {});
+                return @unionInit(T, field_name, {});
             }
+
+            // noctty: the tag alone, with no colon, takes the default of a
+            // type that declares one, as `Binding.Action.parse` does for a
+            // keybind, so a `command-palette-entry` action reads as a
+            // keybind's (its documentation says the syntax is the same).
+            // Ghostty 1.4 gave `open_config` such a parameter, and without
+            // this a 1.3 `action:open_config` entry stops loading.
+            if (colon_idx == v.len) switch (@typeInfo(field_type)) {
+                .@"struct", .@"union", .@"enum" => if (@hasDecl(field_type, "default")) {
+                    return @unionInit(T, field_name, @field(field_type, "default"));
+                },
+                else => {},
+            };
 
             // We need to create a struct that looks like this union field.
             // This lets us use parseIntoField as if its a dedicated struct.
-            const Target = @Type(.{ .@"struct" = .{
-                .layout = .auto,
-                .fields = &.{.{
-                    .name = field.name,
-                    .type = field.type,
-                    .default_value_ptr = null,
-                    .is_comptime = false,
-                    .alignment = @alignOf(field.type),
-                }},
-                .decls = &.{},
-                .is_tuple = false,
-            } });
+            const Target = @Struct(
+                .auto,
+                null,
+                &.{field_name},
+                &.{field_type},
+                &.{.{ .@"align" = @alignOf(field_type) }},
+            );
 
             // Parse the value into the struct
             var t: Target = undefined;
-            try parseIntoField(Target, alloc, &t, field.name, value);
+            try parseIntoField(Target, alloc, &t, field_name, value);
 
             // Build our union
-            return @unionInit(T, field.name, @field(t, field.name));
+            return @unionInit(T, field_name, @field(t, field_name));
         }
     }
 
@@ -651,8 +698,8 @@ pub fn parseAutoStruct(
 
     // Keep track of which fields were set so we can error if a required
     // field was not set.
-    const FieldSet = std.StaticBitSet(info.fields.len);
-    var fields_set: FieldSet = .initEmpty();
+    const FieldSet = std.bit_set.Static(info.field_names.len);
+    var fields_set: FieldSet = .empty;
 
     // We split each value by "," allowing for quoting and escaping.
     var iter: CommaSplitter = .init(v);
@@ -683,8 +730,8 @@ pub fn parseAutoStruct(
             break :value value;
         };
 
-        inline for (info.fields, 0..) |field, i| {
-            if (std.mem.eql(u8, field.name, key)) {
+        inline for (info.field_names, 0..) |field, i| {
+            if (std.mem.eql(u8, field, key)) {
                 try parseIntoField(T, alloc, &result, key, value);
                 fields_set.set(i);
                 continue :loop;
@@ -696,18 +743,16 @@ pub fn parseAutoStruct(
     }
 
     // Ensure all required fields are set
-    inline for (info.fields, 0..) |field, i| {
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |field, field_type, field_attrs, i| {
         if (!fields_set.isSet(i)) {
-            @field(result, field.name) = default: {
+            @field(result, field) = default: {
                 // If we're given a default value then we inherit those.
                 // Otherwise we use the default values as specified by the
                 // struct.
                 if (default_) |default| {
-                    break :default @field(default, field.name);
+                    break :default @field(default, field);
                 } else {
-                    const default_ptr = field.default_value_ptr orelse return error.InvalidValue;
-                    const typed_ptr: *const field.type = @ptrCast(@alignCast(default_ptr));
-                    break :default typed_ptr.*;
+                    break :default field_attrs.defaultValue(field_type) orelse return error.InvalidValue;
                 }
             };
         }
@@ -726,9 +771,9 @@ pub fn parsePackedStruct(comptime T: type, v: []const u8) !T {
     // turn on or off all of the struct's fields.
     bools: {
         const b = parseBool(v) catch break :bools;
-        inline for (info.fields) |field| {
-            assert(field.type == bool);
-            @field(result, field.name) = b;
+        inline for (info.field_names, info.field_types) |field, field_type| {
+            assert(field_type == bool);
+            @field(result, field) = b;
         }
         return result;
     }
@@ -748,10 +793,10 @@ pub fn parsePackedStruct(comptime T: type, v: []const u8) !T {
             }
         };
 
-        inline for (info.fields) |field| {
-            assert(field.type == bool);
-            if (std.mem.eql(u8, field.name, part)) {
-                @field(result, field.name) = value;
+        inline for (info.field_names, info.field_types) |field, field_type| {
+            assert(field_type == bool);
+            if (std.mem.eql(u8, field, part)) {
+                @field(result, field) = value;
                 continue :loop;
             }
         }
@@ -789,7 +834,7 @@ test "parse: simple" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a=42 --b --b-f=false",
     );
@@ -801,7 +846,7 @@ test "parse: simple" {
     try testing.expect(!data.@"b-f");
 
     // Reparsing works
-    var iter2 = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter2 = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a=84",
     );
@@ -823,7 +868,7 @@ test "parse: quoted value" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a=\"42\" --b=\"hello!\"",
     );
@@ -843,7 +888,7 @@ test "parse: empty value resets to default" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a= --b=",
     );
@@ -862,7 +907,7 @@ test "parse: positional arguments are invalid" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a=84 what",
     );
@@ -886,7 +931,7 @@ test "parse: diagnostic tracking" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--what --a=42",
     );
@@ -970,7 +1015,7 @@ test "parse: compatibility handler" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a=yuh",
     );
@@ -996,7 +1041,7 @@ test "parse: compatibility renamed" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--old=true --b=true",
     );
@@ -1431,6 +1476,41 @@ test "parseIntoField: tagged union missing tag" {
     );
 }
 
+test "parseIntoField: tagged union tag alone takes its type's default" {
+    const testing = std.testing;
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const Mode = enum {
+        one,
+        two,
+        pub const default: @This() = .two;
+    };
+    var data: struct {
+        value: union(enum) {
+            a: Mode,
+            b: enum { x, y },
+        } = undefined,
+    } = .{};
+
+    // The tag alone takes the declared default, as a keybind action does.
+    try parseIntoField(@TypeOf(data), alloc, &data, "value", "a");
+    try testing.expectEqual(Mode.two, data.value.a);
+    try parseIntoField(@TypeOf(data), alloc, &data, "value", "a:one");
+    try testing.expectEqual(Mode.one, data.value.a);
+    // A colon with nothing after it names no value, as for a keybind.
+    try testing.expectError(
+        error.InvalidValue,
+        parseIntoField(@TypeOf(data), alloc, &data, "value", "a:"),
+    );
+    // A type with no default still needs its value.
+    try testing.expectError(
+        error.InvalidValue,
+        parseIntoField(@TypeOf(data), alloc, &data, "value", "b"),
+    );
+}
+
 /// An iterator that considers its location to be CLI args. It
 /// iterates through an underlying iterator and increments a counter
 /// to track the current CLI arg index.
@@ -1485,8 +1565,11 @@ pub fn ArgsIterator(comptime Iterator: type) type {
 }
 
 /// Create an args iterator for the process args. This will skip argv0.
-pub fn argsIterator(alloc_gpa: Allocator) os_args.ArgIterator.InitError!ArgsIterator(os_args.ArgIterator) {
-    var iter = try os_args.iterator(alloc_gpa);
+pub fn argsIterator(
+    alloc_gpa: Allocator,
+    args: std.process.Args,
+) std.process.Args.Iterator.InitError!ArgsIterator(std.process.Args.Iterator) {
+    var iter: std.process.Args.Iterator = try .initAllocator(args, alloc_gpa);
     errdefer iter.deinit();
     _ = iter.next(); // skip argv0
     return .{ .iterator = iter };
@@ -1495,7 +1578,7 @@ pub fn argsIterator(alloc_gpa: Allocator) os_args.ArgIterator.InitError!ArgsIter
 test "ArgsIterator" {
     const testing = std.testing;
 
-    const child = try std.process.ArgIteratorGeneral(.{}).init(
+    const child = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--what +list-things --a=42",
     );
@@ -1512,7 +1595,7 @@ test "ArgsIterator" {
 test "ArgsIterator preserves plus-prefixed values after literal delimiter" {
     const testing = std.testing;
 
-    const child = try std.process.ArgIteratorGeneral(.{}).init(
+    const child = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "+send-text --surface-id=42 -- +focus",
     );
@@ -1574,7 +1657,11 @@ pub const LineIterator = struct {
 
     /// This is the buffer where we store the current entry that
     /// is formatted to be compatible with the parse function.
-    entry: [MAX_LINE_SIZE + 1]u8 = [_]u8{ '-', '-' } ++ ([_]u8{0} ** (MAX_LINE_SIZE - 1)),
+    entry: [MAX_LINE_SIZE + 1]u8 = entry: {
+        var buf: [MAX_LINE_SIZE + 1]u8 = @splat(0);
+        @memcpy(buf[0..2], "--");
+        break :entry buf;
+    },
 
     /// Whether reading the input failed (`error.ReadFailed`) before its end.
     /// `next` stops there as at the end, as it always has, so what came after
@@ -1855,9 +1942,9 @@ test "LineIterator skips a line longer than its buffer and reads on" {
     // 4094 bytes fits, also with a CRLF line ending; 4095 does not, with
     // either ending; neither does a line whose last character, a three-byte
     // one, crosses the limit.
-    const fits = "a=" ++ "x" ** (max - 2);
-    const over = "b=" ++ "y" ** (max - 1);
-    const utf8 = "c=" ++ "z" ** (max - 3) ++ "\xe2\x82\xac";
+    const fits = "a=" ++ &@as([max - 2]u8, @splat('x'));
+    const over = "b=" ++ &@as([max - 1]u8, @splat('y'));
+    const utf8 = "c=" ++ &@as([max - 3]u8, @splat('z')) ++ "\xe2\x82\xac";
     const text = fits ++ "\n" ++ over ++ "\n" ++ "d=1\n" ++ utf8 ++ "\n" ++ "e=2\n" ++
         fits ++ "\r\n" ++ over ++ "\r\n" ++ "f=3\r\n" ++ over;
     // Through a small read buffer, as a config file is read.
@@ -1891,13 +1978,13 @@ test "LineIterator reads a line at 4095 bytes only when it ends in a CR, skips o
     // Each line as the reader holds it: its bytes before the LF, every CR
     // included.
     const cases = [_]Case{
-        .{ .line = "a=" ++ "x" ** (max - 2), .read = true },
-        .{ .line = "a=" ++ "x" ** (max - 1), .read = false },
-        .{ .line = "a=" ++ "x" ** (max - 2) ++ "\r", .read = true },
-        .{ .line = "a=" ++ "x" ** (max - 3) ++ "\r\r", .read = true },
-        .{ .line = "a=" ++ "x" ** (max - 2) ++ "\r\r", .read = false },
-        .{ .line = "a=" ++ "x" ** (max - 1) ++ "\r", .read = false },
-        .{ .line = "a=" ++ "x" ** max ++ "\r\r", .read = false },
+        .{ .line = "a=" ++ &@as([max - 2]u8, @splat('x')), .read = true },
+        .{ .line = "a=" ++ &@as([max - 1]u8, @splat('x')), .read = false },
+        .{ .line = "a=" ++ &@as([max - 2]u8, @splat('x')) ++ "\r", .read = true },
+        .{ .line = "a=" ++ &@as([max - 3]u8, @splat('x')) ++ "\r\r", .read = true },
+        .{ .line = "a=" ++ &@as([max - 2]u8, @splat('x')) ++ "\r\r", .read = false },
+        .{ .line = "a=" ++ &@as([max - 1]u8, @splat('x')) ++ "\r", .read = false },
+        .{ .line = "a=" ++ &@as([max]u8, @splat('x')) ++ "\r\r", .read = false },
     };
     for (cases) |case| {
         try testing.expectEqual(case.read, LineIterator.takes(case.line));
@@ -1973,7 +2060,7 @@ test "parse reports a skipped line with its place and keeps the rest" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    const text = "a=1\nb=" ++ "x" ** LineIterator.max_line_len ++ "\nb=2\n";
+    const text = "a=1\nb=" ++ &@as([LineIterator.max_line_len]u8, @splat('x')) ++ "\nb=2\n";
     var f: std.Io.Reader = .fixed(text);
     var iter: LineIterator = .{ .r = &f, .filepath = "C:\\cfg" };
     try parse(@TypeOf(data), testing.allocator, &data, &iter);

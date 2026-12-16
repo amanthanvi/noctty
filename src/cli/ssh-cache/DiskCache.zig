@@ -10,20 +10,13 @@ const Allocator = std.mem.Allocator;
 const internal_os = @import("../../os/main.zig");
 const xdg = internal_os.xdg;
 const Entry = @import("Entry.zig");
+const global = @import("../../global.zig");
 
 // 512KB - sufficient for approximately 10k entries
 const MAX_CACHE_SIZE = 512 * 1024;
 
 /// Path to a file where the cache is stored.
 path: []const u8,
-
-pub const DefaultPathError = Allocator.Error || error{
-    /// The general error that is returned for any filesystem error
-    /// that may have resulted in the XDG lookup failing.
-    XdgLookupFailed,
-};
-
-pub const Error = error{ CacheIsLocked, HostnameIsInvalid };
 
 /// Returns the default path for the cache for a given program.
 ///
@@ -33,9 +26,16 @@ pub const Error = error{ CacheIsLocked, HostnameIsInvalid };
 pub fn defaultPath(
     alloc: Allocator,
     program: []const u8,
-) DefaultPathError![]const u8 {
+) ![]const u8 {
+    var environ_map = global.environMap() catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.XdgLookupFailed,
+    };
+    defer environ_map.deinit();
     const state_dir: []const u8 = xdg.state(
+        global.io(),
         alloc,
+        &environ_map,
         .{ .subdir = program },
     ) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -49,54 +49,55 @@ pub fn defaultPath(
 /// This removes the cache file from disk, effectively clearing all cached
 /// SSH terminfo entries.
 pub fn clear(self: DiskCache) !void {
-    std.fs.cwd().deleteFile(self.path) catch |err| switch (err) {
+    std.Io.Dir.cwd().deleteFile(global.io(), self.path) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
 }
 
-pub const AddResult = enum { added, updated };
-
-pub const AddError = std.fs.Dir.MakeError ||
-    std.fs.Dir.StatFileError ||
-    std.fs.File.OpenError ||
-    std.fs.File.ChmodError ||
-    std.io.Reader.LimitedAllocError ||
-    FixupPermissionsError ||
-    ReadEntriesError ||
-    WriteCacheFileError ||
-    Error;
-
-/// Add or update a hostname entry in the cache.
-/// Returns AddResult.added for new entries or AddResult.updated for existing ones.
+/// Add or update an entry in the cache, recording `timestamp` (Unix seconds).
 /// The cache file is created if it doesn't exist with secure permissions (0600).
 pub fn add(
     self: DiskCache,
     alloc: Allocator,
-    hostname: []const u8,
-) AddError!AddResult {
-    if (!isValidCacheKey(hostname)) return error.HostnameIsInvalid;
+    key: []const u8,
+    version: []const u8,
+    timestamp: i64,
+) !void {
+    if (!isValidCacheKey(key)) return error.InvalidCacheKey;
 
     // Create cache directory if needed
+    // Zig 0.17's `createDirPath` does not follow a link it finds on the way
+    // (0.15's `makePath` did), so an existing folder, a link to one included,
+    // is opened first and created only when it is missing.
     if (std.fs.path.dirname(self.path)) |dir| {
-        std.fs.cwd().makePath(dir) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return err,
-        };
+        if (std.Io.Dir.cwd().openDir(global.io(), dir, .{ .follow_symlinks = true })) |existing| {
+            existing.close(global.io());
+        } else |open_err| switch (open_err) {
+            error.FileNotFound => std.Io.Dir.cwd().createDirPath(global.io(), dir) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            },
+            else => return open_err,
+        }
     }
 
     // Open or create cache file with secure permissions
-    const file = std.fs.createFileAbsolute(self.path, .{
+    const file = std.Io.Dir.createFileAbsolute(global.io(), self.path, .{
         .read = true,
         .truncate = false,
-        .mode = 0o600,
+        .permissions = if (builtin.target.os.tag != .windows and std.posix.mode_t != u0)
+            .fromMode(0o600)
+        else
+            .default_file,
     }) catch |err| switch (err) {
         error.PathAlreadyExists => blk: {
-            const existing_file = try std.fs.openFileAbsolute(
+            const existing_file = try std.Io.Dir.openFileAbsolute(
+                global.io(),
                 self.path,
                 .{ .mode = .read_write },
             );
-            errdefer existing_file.close();
+            errdefer existing_file.close(global.io());
             try fixupPermissions(existing_file);
             break :blk existing_file;
         },
@@ -107,13 +108,16 @@ pub fn add(
     // and this one mutually exclusive, so the handle is closed exactly once on
     // every platform and every exit path.
     var file_open = true;
-    defer if (file_open) file.close();
+    defer if (file_open) file.close(global.io());
 
     // Lock
     // Causes a compile failure in the Zig std library on Windows, see:
     // https://github.com/ziglang/zig/issues/18430
-    if (comptime builtin.os.tag != .windows) _ = file.tryLock(.exclusive) catch return error.CacheIsLocked;
-    defer if (comptime builtin.os.tag != .windows) file.unlock();
+    if (comptime builtin.target.os.tag != .windows) _ = file.tryLock(
+        global.io(),
+        .exclusive,
+    ) catch return error.CacheLocked;
+    defer if (comptime builtin.target.os.tag != .windows) file.unlock(global.io());
 
     var entries = try readEntries(alloc, file);
     defer deinitEntries(alloc, &entries);
@@ -122,29 +126,29 @@ pub fn add(
     // new entry, dupe both strings up front so a failed allocation never
     // leaves a half-built slot (borrowed key, undefined value) for the
     // `deinitEntries` defer to walk.
-    const result: AddResult = if (entries.getPtr(hostname)) |existing| update: {
-        existing.timestamp = std.time.timestamp();
-        break :update .updated;
-    } else add: {
-        const hostname_copy = try alloc.dupe(u8, hostname);
-        errdefer alloc.free(hostname_copy);
-        const terminfo_copy = try alloc.dupe(u8, "xterm-ghostty");
-        errdefer alloc.free(terminfo_copy);
+    if (entries.getPtr(key)) |existing| {
+        existing.timestamp = timestamp;
+        const version_copy = try alloc.dupe(u8, version);
+        alloc.free(existing.terminfo_version);
+        existing.terminfo_version = version_copy;
+    } else {
+        const key_copy = try alloc.dupe(u8, key);
+        errdefer alloc.free(key_copy);
+        const version_copy = try alloc.dupe(u8, version);
+        errdefer alloc.free(version_copy);
 
-        try entries.put(hostname_copy, .{
-            .hostname = hostname_copy,
-            .timestamp = std.time.timestamp(),
-            .terminfo_version = terminfo_copy,
+        try entries.put(key_copy, .{
+            .hostname = key_copy,
+            .timestamp = timestamp,
+            .terminfo_version = version_copy,
         });
-        break :add .added;
-    };
+    }
 
     if (comptime release_before_rename) {
-        file.close();
+        file.close(global.io());
         file_open = false;
     }
-    try self.writeCacheFile(entries, null);
-    return result;
+    try self.writeCacheFile(entries);
 }
 
 /// Whether the open handle on the cache file must be released before
@@ -166,27 +170,22 @@ pub fn add(
 /// to outlive the rename or a concurrent writer could clobber the new file.
 const release_before_rename = builtin.os.tag == .windows;
 
-pub const RemoveError = std.fs.File.OpenError ||
-    FixupPermissionsError ||
-    ReadEntriesError ||
-    WriteCacheFileError ||
-    Error;
-
-/// Remove a hostname entry from the cache.
-/// No error is returned if the hostname doesn't exist or the cache file is missing.
+/// Remove an entry from the cache. Returns true if an entry was removed,
+/// false if the key wasn't present (or the cache file is missing).
 pub fn remove(
     self: DiskCache,
     alloc: Allocator,
-    hostname: []const u8,
-) RemoveError!void {
-    if (!isValidCacheKey(hostname)) return error.HostnameIsInvalid;
+    key: []const u8,
+) !bool {
+    if (!isValidCacheKey(key)) return error.InvalidCacheKey;
 
     // Open our file
-    const file = std.fs.openFileAbsolute(
+    const file = std.Io.Dir.openFileAbsolute(
+        global.io(),
         self.path,
         .{ .mode = .read_write },
     ) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return false,
         else => return err,
     };
     // On Windows this handle is also closed before `writeCacheFile` renames
@@ -194,83 +193,139 @@ pub fn remove(
     // and this one mutually exclusive, so the handle is closed exactly once on
     // every platform and every exit path.
     var file_open = true;
-    defer if (file_open) file.close();
+    defer if (file_open) file.close(global.io());
     try fixupPermissions(file);
 
     // Lock
     // Causes a compile failure in the Zig std library on Windows, see:
     // https://github.com/ziglang/zig/issues/18430
-    if (comptime builtin.os.tag != .windows) _ = file.tryLock(.exclusive) catch return error.CacheIsLocked;
-    defer if (comptime builtin.os.tag != .windows) file.unlock();
+    if (comptime builtin.target.os.tag != .windows) _ = file.tryLock(
+        global.io(),
+        .exclusive,
+    ) catch return error.CacheLocked;
+    defer if (comptime builtin.target.os.tag != .windows) file.unlock(global.io());
 
     // Read existing entries
     var entries = try readEntries(alloc, file);
     defer deinitEntries(alloc, &entries);
 
     // Remove the entry if it exists and ensure we free the memory
-    if (entries.fetchRemove(hostname)) |kv| {
+    const removed = if (entries.fetchRemove(key)) |kv| removed: {
+        assert(kv.key.ptr == kv.value.hostname.ptr);
+        alloc.free(kv.value.hostname);
+        alloc.free(kv.value.terminfo_version);
+        break :removed true;
+    } else false;
+
+    if (comptime release_before_rename) {
+        file.close(global.io());
+        file_open = false;
+    }
+    try self.writeCacheFile(entries);
+    return removed;
+}
+
+/// Remove all entries older than `max_age_s` seconds and return how many
+/// were pruned. Returns zero (and nothing written) if the cache file is
+/// missing.
+pub fn prune(
+    self: DiskCache,
+    alloc: Allocator,
+    max_age_s: u64,
+) !usize {
+    const file = std.Io.Dir.openFileAbsolute(
+        global.io(),
+        self.path,
+        .{ .mode = .read_write },
+    ) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    // On Windows this handle is also closed before `writeCacheFile` renames
+    // over it; see `release_before_rename`. `file_open` keeps that early close
+    // and this one mutually exclusive, so the handle is closed exactly once on
+    // every platform and every exit path.
+    var file_open = true;
+    defer if (file_open) file.close(global.io());
+    try fixupPermissions(file);
+
+    // Lock
+    // Causes a compile failure in the Zig std library on Windows, see:
+    // https://github.com/ziglang/zig/issues/18430
+    if (comptime builtin.target.os.tag != .windows) _ = file.tryLock(
+        global.io(),
+        .exclusive,
+    ) catch return error.CacheLocked;
+    defer if (comptime builtin.target.os.tag != .windows) file.unlock(global.io());
+
+    // Read existing entries
+    var entries = try readEntries(alloc, file);
+    defer deinitEntries(alloc, &entries);
+
+    // Drop expired entries from the map, then persist what remains.
+    const now = std.Io.Timestamp.now(global.io(), .real).toSeconds();
+    var expired: std.ArrayList([]const u8) = .empty;
+    defer expired.deinit(alloc);
+    var iter = entries.iterator();
+    while (iter.next()) |kv| {
+        const age_s = now -| kv.value_ptr.timestamp;
+        if (age_s > max_age_s) try expired.append(alloc, kv.key_ptr.*);
+    }
+    for (expired.items) |key| {
+        const kv = entries.fetchRemove(key).?;
         assert(kv.key.ptr == kv.value.hostname.ptr);
         alloc.free(kv.value.hostname);
         alloc.free(kv.value.terminfo_version);
     }
 
     if (comptime release_before_rename) {
-        file.close();
+        file.close(global.io());
         file_open = false;
     }
-    try self.writeCacheFile(entries, null);
+    try self.writeCacheFile(entries);
+    return expired.items.len;
 }
 
-pub const ContainsError = std.fs.File.OpenError ||
-    ReadEntriesError ||
-    error{HostnameIsInvalid};
-
-/// Check if a hostname exists in the cache.
-/// Returns false if the cache file doesn't exist.
+/// Check if a key with `version` exists in the cache.
+/// Returns false if the cache file doesn't exist or the version doesn't match.
 pub fn contains(
     self: DiskCache,
     alloc: Allocator,
-    hostname: []const u8,
-) ContainsError!bool {
-    if (!isValidCacheKey(hostname)) return error.HostnameIsInvalid;
+    key: []const u8,
+    version: []const u8,
+) !bool {
+    if (!isValidCacheKey(key)) return error.InvalidCacheKey;
 
     // Open our file
-    const file = std.fs.openFileAbsolute(
+    const file = std.Io.Dir.openFileAbsolute(
+        global.io(),
         self.path,
-        .{},
+        .{ .allow_directory = false },
     ) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
-    defer file.close();
+    defer file.close(global.io());
 
     // Read existing entries
     var entries = try readEntries(alloc, file);
     defer deinitEntries(alloc, &entries);
 
-    return entries.contains(hostname);
+    const entry = entries.get(key) orelse return false;
+    return std.mem.eql(u8, entry.terminfo_version, version);
 }
 
-pub const FixupPermissionsError = (std.fs.File.StatError || std.fs.File.ChmodError);
-
-fn fixupPermissions(file: std.fs.File) FixupPermissionsError!void {
+fn fixupPermissions(file: std.Io.File) !void {
     // Windows does not support chmod
-    if (comptime builtin.os.tag == .windows) return;
+    if (comptime builtin.target.os.tag == .windows) return;
 
     // Ensure file has correct permissions (readable/writable by
     // owner only)
-    const stat = try file.stat();
-    if (stat.mode & 0o777 != 0o600) {
-        try file.chmod(0o600);
+    const stat = try file.stat(global.io());
+    if (stat.permissions.toMode() & 0o777 != 0o600) {
+        try file.setPermissions(global.io(), .fromMode(0o600));
     }
 }
-
-pub const WriteCacheFileError = std.fs.Dir.OpenError ||
-    std.fs.AtomicFile.InitError ||
-    std.fs.AtomicFile.FlushError ||
-    std.fs.AtomicFile.FinishError ||
-    Entry.FormatError ||
-    error{InvalidCachePath};
 
 /// Rewrite the cache file from `entries`, atomically replacing whatever is at
 /// `self.path`.
@@ -280,29 +335,31 @@ pub const WriteCacheFileError = std.fs.Dir.OpenError ||
 fn writeCacheFile(
     self: DiskCache,
     entries: std.StringHashMap(Entry),
-    expire_days: ?u32,
-) WriteCacheFileError!void {
+) !void {
     const cache_dir = std.fs.path.dirname(self.path) orelse return error.InvalidCachePath;
     const cache_basename = std.fs.path.basename(self.path);
 
-    var dir = try std.fs.cwd().openDir(cache_dir, .{});
-    defer dir.close();
+    var dir = try std.Io.Dir.cwd().openDir(global.io(), cache_dir, .{});
+    defer dir.close(global.io());
 
     var buf: [1024]u8 = undefined;
-    var atomic_file = try dir.atomicFile(cache_basename, .{
-        .mode = 0o600,
-        .write_buffer = &buf,
+    var atomic_file = try dir.createFileAtomic(global.io(), cache_basename, .{
+        .permissions = if (builtin.target.os.tag != .windows and std.posix.mode_t != u0)
+            .fromMode(0o600)
+        else
+            .default_file,
+        .replace = true,
     });
-    defer atomic_file.deinit();
+    defer atomic_file.deinit(global.io());
+    var file_writer = atomic_file.file.writer(global.io(), &buf);
 
     var iter = entries.iterator();
     while (iter.next()) |kv| {
-        // Only write non-expired entries
-        if (kv.value_ptr.isExpired(expire_days)) continue;
-        try kv.value_ptr.format(&atomic_file.file_writer.interface);
+        try kv.value_ptr.format(&file_writer.interface);
     }
 
-    try atomic_file.finish();
+    try file_writer.flush();
+    try atomic_file.replace(global.io());
 }
 
 /// List all entries in the cache.
@@ -313,14 +370,15 @@ pub fn list(
     alloc: Allocator,
 ) !std.StringHashMap(Entry) {
     // Open our file
-    const file = std.fs.openFileAbsolute(
+    const file = std.Io.Dir.openFileAbsolute(
+        global.io(),
         self.path,
-        .{},
+        .{ .allow_directory = false },
     ) catch |err| switch (err) {
         error.FileNotFound => return .init(alloc),
         else => return err,
     };
-    defer file.close();
+    defer file.close(global.io());
     return readEntries(alloc, file);
 }
 
@@ -341,13 +399,11 @@ pub fn deinitEntries(
     entries.deinit();
 }
 
-pub const ReadEntriesError = std.mem.Allocator.Error || std.io.Reader.LimitedAllocError;
-
 fn readEntries(
     alloc: Allocator,
-    file: std.fs.File,
-) ReadEntriesError!std.StringHashMap(Entry) {
-    var reader = file.reader(&.{});
+    file: std.Io.File,
+) !std.StringHashMap(Entry) {
+    var reader = file.reader(global.io(), &.{});
     const content = try reader.interface.allocRemaining(
         alloc,
         .limited(MAX_CACHE_SIZE),
@@ -406,18 +462,78 @@ fn readEntries(
     return entries;
 }
 
-// Supports both standalone hostnames and user@hostname format
-fn isValidCacheKey(key: []const u8) bool {
+/// Whether an error from a cache operation reflects a problem with the cache
+/// itself. A destination we can't key on and a lock held by another process
+/// both leave the cache healthy, so neither is worth reporting.
+pub fn isFailure(err: anyerror) bool {
+    return switch (err) {
+        error.InvalidCacheKey, error.CacheLocked => false,
+        else => true,
+    };
+}
+
+// Supports both standalone hostnames and user@hostname format, each with an
+// optional `:port` suffix (`[addr]:port` for IPv6 addresses).
+pub fn isValidCacheKey(key: []const u8) bool {
     if (key.len == 0) return false;
 
     // Check for user@hostname format
     if (std.mem.indexOfScalar(u8, key, '@')) |at_pos| {
         const user = key[0..at_pos];
         const hostname = key[at_pos + 1 ..];
-        return isValidUser(user) and isValidHost(hostname);
+        return isValidUser(user) and isValidHostPort(hostname);
     }
 
-    return isValidHost(key);
+    return isValidHostPort(key);
+}
+
+/// A host with an optional port, split apart.
+pub const HostPort = struct {
+    host: []const u8,
+    port: ?[]const u8 = null,
+};
+
+/// Split `host`, `host:port` or `[ipv6]:port` into its host and port. A
+/// bare IPv6 address (more than one colon, no brackets) has no port. The
+/// parts are not validated.
+pub fn splitHostPort(s: []const u8) HostPort {
+    if (s.len > 0 and s[0] == '[') {
+        if (std.mem.indexOf(u8, s, "]:")) |close| return .{
+            .host = s[1..close],
+            .port = s[close + 2 ..],
+        };
+        return .{ .host = s };
+    }
+
+    if (std.mem.indexOfScalar(u8, s, ':')) |colon| {
+        if (std.mem.indexOfScalarPos(u8, s, colon + 1, ':') == null) return .{
+            .host = s[0..colon],
+            .port = s[colon + 1 ..],
+        };
+    }
+
+    return .{ .host = s };
+}
+
+fn isValidHostPort(s: []const u8) bool {
+    const hp = splitHostPort(s);
+    const port = hp.port orelse return isValidHost(hp.host);
+
+    // Only IPv6 addresses are bracketed, and only when they carry a port.
+    const bracketed = s[0] == '[';
+    const ip6 = std.mem.indexOfScalar(u8, hp.host, ':') != null;
+    if (bracketed != ip6) return false;
+
+    return isValidHost(hp.host) and isValidPort(port);
+}
+
+fn isValidPort(port: []const u8) bool {
+    // Digits only and no leading zero (which also rules out port 0), so
+    // `host:22` and `host:022` can't become distinct keys.
+    if (port.len == 0 or port[0] == '0') return false;
+    for (port) |c| if (!std.ascii.isDigit(c)) return false;
+    _ = std.fmt.parseInt(u16, port, 10) catch return false;
+    return true;
 }
 
 // Checks if a host is a valid hostname or IP address
@@ -431,7 +547,7 @@ fn isValidHost(host: []const u8) bool {
     // We also accept valid IP addresses. In practice, IPv4 addresses are also
     // considered valid hostnames due to their overlapping syntax, so we can
     // simplify this check to be IPv6-specific.
-    if (std.net.Address.parseIp6(host, 0)) |_| {
+    if (std.Io.net.IpAddress.parseIp6(host, 0)) |_| {
         return true;
     } else |_| {
         return false;
@@ -467,12 +583,12 @@ test "disk cache clear" {
     defer tmp.cleanup();
     var buf: [4096]u8 = undefined;
     {
-        var file = try tmp.dir.createFile("cache", .{});
-        defer file.close();
-        var file_writer = file.writer(&buf);
+        var file = try tmp.dir.createFile(testing.io, "cache", .{});
+        defer file.close(testing.io);
+        var file_writer = file.writer(testing.io, &buf);
         try file_writer.interface.writeAll("HELLO!");
     }
-    const path = try tmp.dir.realpathAlloc(alloc, "cache");
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "cache", alloc);
     defer alloc.free(path);
 
     // Setup our cache
@@ -482,7 +598,7 @@ test "disk cache clear" {
     // Verify the file is gone
     try testing.expectError(
         error.FileNotFound,
-        tmp.dir.openFile("cache", .{}),
+        tmp.dir.openFile(testing.io, "cache", .{}),
     );
 }
 
@@ -495,43 +611,38 @@ test "disk cache operations" {
     defer tmp.cleanup();
     var buf: [4096]u8 = undefined;
     {
-        var file = try tmp.dir.createFile("cache", .{});
-        defer file.close();
-        var file_writer = file.writer(&buf);
+        var file = try tmp.dir.createFile(testing.io, "cache", .{});
+        defer file.close(testing.io);
+        var file_writer = file.writer(testing.io, &buf);
         const writer = &file_writer.interface;
         try writer.writeAll("HELLO!");
         try writer.flush();
     }
-    const path = try tmp.dir.realpathAlloc(alloc, "cache");
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "cache", alloc);
     defer alloc.free(path);
 
-    // Setup our cache
+    // Setup our cache. Adding the same key twice exercises both the new
+    // and existing-entry paths.
     const cache: DiskCache = .{ .path = path };
-    try testing.expectEqual(
-        AddResult.added,
-        try cache.add(alloc, "example.com"),
-    );
-    try testing.expectEqual(
-        AddResult.updated,
-        try cache.add(alloc, "example.com"),
-    );
-    try testing.expect(
-        try cache.contains(alloc, "example.com"),
-    );
+    try cache.add(alloc, "example.com", "v1", std.Io.Timestamp.now(testing.io, .real).toSeconds());
+    try testing.expect(!try cache.contains(alloc, "example.com", "v2"));
+    try cache.add(alloc, "example.com", "v2", std.Io.Timestamp.now(testing.io, .real).toSeconds());
+    try testing.expect(try cache.contains(alloc, "example.com", "v2"));
 
     // List
     var entries = try cache.list(alloc);
-    deinitEntries(alloc, &entries);
+    defer deinitEntries(alloc, &entries);
+    try testing.expectEqualStrings(
+        "v2",
+        entries.get("example.com").?.terminfo_version,
+    );
 
-    // Remove
-    try cache.remove(alloc, "example.com");
-    try testing.expect(
-        !(try cache.contains(alloc, "example.com")),
-    );
-    try testing.expectEqual(
-        AddResult.added,
-        try cache.add(alloc, "example.com"),
-    );
+    // Remove reports that it removed the entry, and a second remove of the
+    // same key reports nothing to remove.
+    try testing.expect(try cache.remove(alloc, "example.com"));
+    try testing.expect(!try cache.remove(alloc, "example.com"));
+    try testing.expect(!(try cache.contains(alloc, "example.com", "v2")));
+    try cache.add(alloc, "example.com", "v2", std.Io.Timestamp.now(testing.io, .real).toSeconds());
 }
 
 test "disk cache cleans up temp files" {
@@ -541,28 +652,80 @@ test "disk cache cleans up temp files" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(alloc, ".");
+    const tmp_path = try tmp.dir.realPathFileAlloc(testing.io, ".", alloc);
     defer alloc.free(tmp_path);
     const cache_path = try std.fs.path.join(alloc, &.{ tmp_path, "cache" });
     defer alloc.free(cache_path);
 
     const cache: DiskCache = .{ .path = cache_path };
-    try testing.expectEqual(AddResult.added, try cache.add(alloc, "example.com"));
-    try testing.expectEqual(AddResult.added, try cache.add(alloc, "example.org"));
+    try cache.add(alloc, "example.com", "v1", std.Io.Timestamp.now(testing.io, .real).toSeconds());
+    try cache.add(alloc, "example.org", "v1", std.Io.Timestamp.now(testing.io, .real).toSeconds());
 
     // Verify only the cache file exists and no temp files left behind
     var count: usize = 0;
     var iter = tmp.dir.iterate();
-    while (try iter.next()) |entry| {
+    while (try iter.next(testing.io)) |entry| {
         count += 1;
         try testing.expectEqualStrings("cache", entry.name);
     }
     try testing.expectEqual(1, count);
 }
 
+test "disk cache prune" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const cache_path = try std.fs.path.join(alloc, &.{ tmp_path, "cache" });
+    defer alloc.free(cache_path);
+
+    const cache: DiskCache = .{ .path = cache_path };
+
+    // Back-date one entry an hour old and one 100 days old.
+    const day = std.time.s_per_day;
+    const hour = std.time.s_per_hour;
+    const now = std.Io.Timestamp.now(testing.io, .real).toSeconds();
+    try cache.add(alloc, "recent.com", "v1", now - hour);
+    try cache.add(alloc, "old.com", "v1", now - 100 * day);
+
+    // Prune entries older than 90 days: only old.com goes.
+    try testing.expectEqual(@as(usize, 1), try cache.prune(alloc, 90 * day));
+    try testing.expect(try cache.contains(alloc, "recent.com", "v1"));
+    try testing.expect(!try cache.contains(alloc, "old.com", "v1"));
+
+    // Pruning again removes nothing.
+    try testing.expectEqual(@as(usize, 0), try cache.prune(alloc, 90 * day));
+
+    // Sub-day granularity: a 30-minute max age prunes the hour-old entry.
+    try testing.expectEqual(@as(usize, 1), try cache.prune(alloc, 30 * std.time.s_per_min));
+    try testing.expect(!try cache.contains(alloc, "recent.com", "v1"));
+}
+
+test "disk cache prune missing file" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
+    const cache_path = try std.fs.path.join(alloc, &.{ tmp_path, "cache" });
+    defer alloc.free(cache_path);
+
+    const cache: DiskCache = .{ .path = cache_path };
+    try testing.expectEqual(@as(usize, 0), try cache.prune(alloc, 30));
+}
+
 test "disk cache reads duplicate keys" {
     const testing = std.testing;
     const alloc = testing.allocator;
+    const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -571,16 +734,16 @@ test "disk cache reads duplicate keys" {
     // key with the updated entry and ensure (via testing.allocator) that
     // we don't double-free or leak.
     {
-        var file = try tmp.dir.createFile("cache", .{});
-        defer file.close();
+        var file = try tmp.dir.createFile(io, "cache", .{});
+        defer file.close(io);
         var buf: [256]u8 = undefined;
-        var file_writer = file.writer(&buf);
+        var file_writer = file.writer(io, &buf);
         try file_writer.interface.writeAll(
             "example.com|100|xterm-ghostty\nexample.com|200|xterm-newer\n",
         );
         try file_writer.interface.flush();
     }
-    const path = try tmp.dir.realpathAlloc(alloc, "cache");
+    const path = try tmp.dir.realPathFileAlloc(io, "cache", alloc);
     defer alloc.free(path);
 
     const cache: DiskCache = .{ .path = path };
@@ -602,10 +765,10 @@ test "disk cache reads survive allocation failure" {
     // Exercise a populated cache containing a duplicate key to ensure
     // that we hit all of the possible allocation behaviors below.
     {
-        var file = try tmp.dir.createFile("cache", .{});
-        defer file.close();
+        var file = try tmp.dir.createFile(testing.io, "cache", .{});
+        defer file.close(testing.io);
         var buf: [256]u8 = undefined;
-        var file_writer = file.writer(&buf);
+        var file_writer = file.writer(testing.io, &buf);
         try file_writer.interface.writeAll(
             "a.com|100|xterm-ghostty\n" ++
                 "b.com|100|xterm-ghostty\n" ++
@@ -614,7 +777,7 @@ test "disk cache reads survive allocation failure" {
         );
         try file_writer.interface.flush();
     }
-    const path = try tmp.dir.realpathAlloc(testing.allocator, "cache");
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "cache", testing.allocator);
     defer testing.allocator.free(path);
 
     const cache: DiskCache = .{ .path = path };
@@ -647,7 +810,7 @@ test "disk cache add survives allocation failure" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const tmp_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const tmp_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
     defer testing.allocator.free(tmp_path);
     const path = try std.fs.path.join(testing.allocator, &.{ tmp_path, "cache" });
     defer testing.allocator.free(path);
@@ -660,19 +823,28 @@ test "disk cache add survives allocation failure" {
     // from a clean cache file.
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
-        std.fs.cwd().deleteFile(path) catch {};
+        std.Io.Dir.cwd().deleteFile(testing.io, path) catch {};
         var failing = std.testing.FailingAllocator.init(
             testing.allocator,
             .{ .fail_index = fail_index },
         );
         const alloc = failing.allocator();
 
-        if (cache.add(alloc, "user@example.com")) |_| {
+        if (cache.add(alloc, "user@example.com", "v1", 100)) |_| {
             if (!failing.has_induced_failure) break;
         } else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
         }
     }
+}
+
+test isFailure {
+    const testing = std.testing;
+
+    try testing.expect(!isFailure(error.InvalidCacheKey));
+    try testing.expect(!isFailure(error.CacheLocked));
+    try testing.expect(isFailure(error.AccessDenied));
+    try testing.expect(isFailure(error.IsDir));
 }
 
 test isValidHost {
@@ -722,7 +894,28 @@ test isValidUser {
     try testing.expect(!isValidUser("user@example"));
     try testing.expect(!isValidUser("user:group"));
     try testing.expect(!isValidUser("user\nname"));
-    try testing.expect(!isValidUser("a" ** 65)); // too long
+    const loooong: [65]u8 = @splat('a');
+    try testing.expect(!isValidUser(&loooong)); // too long
+}
+
+test splitHostPort {
+    const testing = std.testing;
+
+    const plain = splitHostPort("example.com");
+    try testing.expectEqualStrings("example.com", plain.host);
+    try testing.expect(plain.port == null);
+
+    const with_port = splitHostPort("example.com:2222");
+    try testing.expectEqualStrings("example.com", with_port.host);
+    try testing.expectEqualStrings("2222", with_port.port.?);
+
+    const ip6 = splitHostPort("2001:db8::1");
+    try testing.expectEqualStrings("2001:db8::1", ip6.host);
+    try testing.expect(ip6.port == null);
+
+    const ip6_port = splitHostPort("[2001:db8::1]:2222");
+    try testing.expectEqualStrings("2001:db8::1", ip6_port.host);
+    try testing.expectEqualStrings("2222", ip6_port.port.?);
 }
 
 test isValidCacheKey {
@@ -736,6 +929,23 @@ test isValidCacheKey {
     try testing.expect(isValidCacheKey("user@example.com"));
     try testing.expect(isValidCacheKey("user@192.168.1.1"));
     try testing.expect(isValidCacheKey("user@::1"));
+    try testing.expect(isValidCacheKey("example.com:2222"));
+    try testing.expect(isValidCacheKey("user@example.com:2222"));
+    try testing.expect(isValidCacheKey("user@192.168.1.1:65535"));
+    try testing.expect(isValidCacheKey("user@[::1]:2222"));
+    try testing.expect(isValidCacheKey("[2001:db8::1]:22"));
+
+    // Invalid ports
+    try testing.expect(!isValidCacheKey("user@example.com:"));
+    try testing.expect(!isValidCacheKey("user@example.com:0"));
+    try testing.expect(!isValidCacheKey("user@example.com:022"));
+    try testing.expect(!isValidCacheKey("user@example.com:00"));
+    try testing.expect(!isValidCacheKey("user@example.com:65536"));
+    try testing.expect(!isValidCacheKey("user@example.com:+22"));
+    try testing.expect(!isValidCacheKey("user@example.com:ssh"));
+    try testing.expect(!isValidCacheKey("user@[::1]"));
+    try testing.expect(!isValidCacheKey("user@[::1]:"));
+    try testing.expect(!isValidCacheKey("user@[example.com]:22"));
 
     // Invalid
     try testing.expect(!isValidCacheKey(""));

@@ -21,6 +21,15 @@ allowed at most four channel levels of difference, one percent differing
 pixels, and 0.1 percent of pixels over two levels. Recovery and physical-size
 restoration must reproduce each backend's original frame exactly.
 
+The full run includes an OpenGL Kitty animation case. Use
+`-KittyAnimationOnly` to run it alone. The child transmits a red image and
+two frames, composes blue over green, deletes the blue source, places the
+image and loops. With the cursor hidden and the child silent, offscreen
+readbacks must show red, blue and red again without a redraw request.
+The child then stops playback and edits the root to green. Samples over
+the next 1.5 seconds must stay green. This case needs an OpenGL 4.3 driver
+and is excluded from `-WarpOnly`.
+
 Coverage includes device reconstruction, allocation/Present/creation/library
 failure escalation, resize, synthetic DPI scaling, minimized visibility,
 idle occlusion probes, tabs/splits and pane closure, streaming output under
@@ -180,9 +189,12 @@ Streaming during 80 alternating live resizes per binary also kept advancing:
 These are one sequential comparison on a shared host, including snapshot work;
 they show continued progress and bounded UI response, without a speedup claim.
 
-The maintainer runs `Invoke-VisibleD3D11Check.ps1 -Binary <production exe>` on
-their own desktop for palette, paste preview/Allow/Cancel, scrollbar, quick-select,
+The visible check is optional: no change or release requires it (the maintainer's
+decision, 2026-11-22), and the offscreen readback above, the hidden-desktop GUI
+suite and multi-agent review are the evidence. When the maintainer chooses to run
+it, `Invoke-VisibleD3D11Check.ps1 -Binary <production exe>` runs on their own
+desktop for palette, paste preview/Allow/Cancel, scrollbar, quick-select,
 opacity, and Kitty-to-GL presentation. It records individual pass/fail/skip ratings
 and offers an optional cropped screen capture per step. `-PrepareOnly` performs
 staging without launching; agents must use that switch. A skipped visible step
-stays incomplete, and readback is never substituted for displayed content.
+stays unrated, and readback is never reported as displayed content.

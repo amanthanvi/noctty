@@ -4,7 +4,7 @@
   callPackage,
   git,
   pkg-config,
-  zig_0_15,
+  zig_0_17,
   revision ? "dirty",
   optimize ? "Debug",
   simd ? true,
@@ -34,12 +34,18 @@ stdenv.mkDerivation (finalAttrs: {
     );
   };
 
-  deps = callPackage ../build.zig.zon.nix {name = "ghostty-cache-${finalAttrs.version}";};
+  # The flake's Zig 0.17.1 runs the packages' `zig fetch`. Passed explicitly:
+  # the locked nixpkgs has no Zig 0.17, so `callPackage` would find no
+  # `zig_0_17` of its own.
+  deps = callPackage ../build.zig.zon.nix {
+    name = "ghostty-cache-${finalAttrs.version}";
+    inherit zig_0_17;
+  };
 
   nativeBuildInputs = [
     git
     pkg-config
-    zig_0_15
+    zig_0_17
   ];
 
   buildInputs = [];
@@ -75,11 +81,13 @@ stdenv.mkDerivation (finalAttrs: {
   postFixup = ''
     substituteInPlace "$dev/share/pkgconfig/libghostty-vt.pc" \
       --replace "$out" "$dev"
+    substituteInPlace "$dev/share/pkgconfig/libghostty-vt-static.pc" \
+      --replace-fail "$out" "$dev"
   '';
 
   meta = {
     homepage = "https://github.com/amanthanvi/noctty";
     license = lib.licenses.mit;
-    platforms = zig_0_15.meta.platforms;
+    platforms = zig_0_17.meta.platforms;
   };
 })

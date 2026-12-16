@@ -21,11 +21,13 @@ const builtin = @import("builtin");
 const assert = @import("quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
-const global_state = &@import("global.zig").state;
+const global = @import("global.zig");
 const oni = @import("oniguruma");
+const simd = @import("simd/main.zig");
 const crash = @import("crash/main.zig");
 const unicode = @import("unicode/main.zig");
 const rendererpkg = @import("renderer.zig");
+const thread_role = @import("sync/thread_role.zig");
 const termio = @import("termio.zig");
 const font = @import("font/main.zig");
 const Command = @import("Command.zig");
@@ -83,6 +85,12 @@ pub fn noteBenchmarkIoThreadStarted(self: *Surface) void {
 /// otherwise somewhat arbitrary.
 pub const min_window_width_cells: u32 = 10;
 pub const min_window_height_cells: u32 = 4;
+
+/// Minimum size in cells that the running program can resize the window
+/// to (CSI 8 t). This is larger than the minimum window size so that a
+/// program can't shrink the window to hide its output.
+const min_resize_width_cells: u32 = 40;
+const min_resize_height_cells: u32 = 10;
 
 /// The maximum number of key tables that can be active at any
 /// given time. `activate_key_table` calls after this are ignored.
@@ -247,7 +255,7 @@ readonly: bool = false,
 /// precision timestamp. It does not necessarily need to correspond to the
 /// actual time, but we must be able to compare two subsequent timestamps to get
 /// the wall clock time that has elapsed between timestamps.
-command_timer: ?std.time.Instant = null,
+command_timer: ?std.Io.Timestamp = null,
 
 /// Last terminal progress report, retained so re-enabling progress-style
 /// can restore the current native progress surface without waiting for
@@ -260,7 +268,7 @@ search_generation: std.atomic.Value(u64) = .init(0),
 search_query_options: terminal.search.QueryOptions = .{},
 
 /// Used to rate limit BEL handling.
-last_bell_time: ?std.time.Instant = null,
+last_bell_time: ?std.Io.Timestamp = null,
 
 /// The effect of an input event. This can be used by callers to take
 /// the appropriate action after an input event. For example, key
@@ -317,15 +325,21 @@ test "Surface: ending a search does not wait for room in a full app mailbox" {
     // `endSearch`, `setSearchQuery("")` and `deinit` all end with.
     const testing = std.testing;
     const alloc = testing.allocator;
+    const io = testing.io;
 
-    var t: terminal.Terminal = try .init(alloc, .{ .cols = 20, .rows = 4 });
+    // The test thread is the app thread that owns the search (PLAN.md §2.7
+    // RQ8); the search thread's threadMain enters .search itself.
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    var t: terminal.Terminal = try .init(io, alloc, .{ .cols = 20, .rows = 4 });
     defer t.deinit(alloc);
     {
         var stream = t.vtStream();
         defer stream.deinit();
         stream.nextSlice("needle\r\nneedle\r\nneedle");
     }
-    var mutex: std.Thread.Mutex = .{};
+    var mutex: rendererpkg.StateMutex = .{};
 
     // Only the fields that starting a search, its event callback and the
     // app wakeup read are set; the rest is zeroed so that a new read of an
@@ -358,42 +372,52 @@ test "Surface: ending a search does not wait for room in a full app mailbox" {
     // busy panes would. The search's first event (the total) takes it, and
     // the next, the viewport matches with their arena, waits for room; the
     // testing allocator then checks that dropping it freed the arena.
-    while (app.mailbox.push(.quit, .instant) > 0) {}
-    app.mailbox.pop().?.deinit(alloc);
-    defer while (app.mailbox.pop()) |message| message.deinit(alloc);
+    while (app.mailbox.push(io, .quit, .instant) > 0) {}
+    app.mailbox.pop(io).?.deinit(alloc);
+    defer while (app.mailbox.pop(io)) |message| message.deinit(alloc);
 
     // Start a search; its first results wait for room in the mailbox.
     try testing.expect(try surface.setSearchQuery("needle", .{}));
     var search_waited = false;
-    var waiting = try std.time.Timer.start();
-    while (waiting.read() < 10 * std.time.ns_per_s) {
-        app.mailbox.mutex.lock();
+    const waiting: std.Io.Timestamp = .now(io, .awake);
+    while (waiting.untilNow(io, .awake).toNanoseconds() < 10 * std.time.ns_per_s) {
+        app.mailbox.mutex.lockUncancelable(io);
         search_waited = app.mailbox.not_full_waiters > 0;
-        app.mailbox.mutex.unlock();
+        app.mailbox.mutex.unlock(io);
         if (search_waited) break;
-        std.Thread.sleep(std.time.ns_per_ms);
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     }
 
     // End the search on another thread, as the app thread would.
     const Ender = struct {
-        fn run(search: *Search, done: *std.Thread.ResetEvent) void {
+        fn run(search: *Search, done: *std.Io.Event) void {
+            // As the app thread: the search's deinit stops its QuerySearch,
+            // which locks (PLAN.md §2.7 RQ9, §19.5).
+            const app_thread = thread_role.enter(.ui);
+            defer app_thread.exit();
             search.deinit();
-            done.set();
+            done.set(std.testing.io);
         }
     };
-    var done: std.Thread.ResetEvent = .{};
+    var done: std.Io.Event = .unset;
     const ender = std.Thread.spawn(.{}, Ender.run, .{ &surface.search.?, &done }) catch |err| {
-        while (app.mailbox.pop()) |message| message.deinit(alloc);
+        while (app.mailbox.pop(io)) |message| message.deinit(alloc);
         surface.search.?.deinit();
         surface.search = null;
         return err;
     };
-    const ended = if (done.timedWait(10 * std.time.ns_per_s)) |_| true else |_| false;
+    const ended = if (done.waitTimeout(io, .{ .duration = .{
+        .raw = .fromSeconds(10),
+        .clock = .awake,
+    } })) |_| true else |_| false;
     if (!ended) {
         // Make room so the search thread, and with it the join, can finish.
         while (true) {
-            while (app.mailbox.pop()) |message| message.deinit(alloc);
-            done.timedWait(std.time.ns_per_ms) catch continue;
+            while (app.mailbox.pop(io)) |message| message.deinit(alloc);
+            done.waitTimeout(io, .{ .duration = .{
+                .raw = .fromMilliseconds(1),
+                .clock = .awake,
+            } }) catch continue;
             break;
         }
     }
@@ -435,7 +459,7 @@ const Mouse = struct {
     /// The left click time was the last time the left click was done. This
     /// is always set on the first left click.
     left_click_count: u8 = 0,
-    left_click_time: std.time.Instant = undefined,
+    left_click_time: std.Io.Timestamp = undefined,
 
     /// The last x/y sent for mouse reports.
     event_point: ?terminal.point.Coordinate = null,
@@ -467,7 +491,7 @@ const Mouse = struct {
     }
 
     /// Return the left-click pin only if it still belongs to the active screen.
-    fn activeLeftClickPin(self: *const Mouse, screens: *const terminal.ScreenSet) ?*terminal.Pin {
+    pub fn activeLeftClickPin(self: *const Mouse, screens: *const terminal.ScreenSet) ?*terminal.Pin {
         const pin = self.left_click_pin orelse return null;
         if (self.left_click_screen != screens.active_key) return null;
         _ = self.leftClickPageList(screens) orelse return null;
@@ -478,7 +502,7 @@ const Mouse = struct {
 test "Surface: a left-click pin does not outlive its screen" {
     const testing = std.testing;
     const alloc = testing.allocator;
-    var t: terminal.Terminal = try .init(alloc, .{ .cols = 10, .rows = 5 });
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 10, .rows = 5 });
     defer t.deinit(alloc);
 
     // Click on the alternate screen.
@@ -587,7 +611,7 @@ test "keyboard keeps its sequence state when a leader key cannot be queued" {
     }
 
     // The request outgrows the inline buffer, so it owns an allocation.
-    const req = try termio.Message.WriteReq.init(testing.allocator, "x" ** 64);
+    const req = try termio.Message.WriteReq.init(testing.allocator, &@as([64]u8, @splat('x')));
     try testing.expect(req == .alloc);
     var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
     try testing.expectError(
@@ -600,7 +624,7 @@ test "keyboard keeps its sequence state when a leader key cannot be queued" {
     try keyboard.enterSequence(
         testing.allocator,
         &set,
-        try termio.Message.WriteReq.init(testing.allocator, "y" ** 64),
+        try termio.Message.WriteReq.init(testing.allocator, &@as([64]u8, @splat('y'))),
     );
     try testing.expectEqual(&set, keyboard.sequence_set.?);
     try testing.expectEqual(@as(usize, 1), keyboard.sequence_queued.items.len);
@@ -669,6 +693,7 @@ const DerivedConfig = struct {
     app_notifications: configpkg.Config.AppNotifications,
     copy_on_select: configpkg.CopyOnSelect,
     right_click_action: configpkg.RightClickAction,
+    middle_click_action: configpkg.MiddleClickAction,
     confirm_close_surface: configpkg.ConfirmCloseSurface,
     cursor_click_to_move: bool,
     desktop_notifications: bool,
@@ -696,6 +721,7 @@ const DerivedConfig = struct {
     window_width: u32,
     title: ?[:0]const u8,
     title_report: bool,
+    vt_window_resize_allowed: bool,
     links: []DerivedConfig.Link,
     link_osc8: bool,
     link_previews: configpkg.LinkPreviews,
@@ -736,6 +762,7 @@ const DerivedConfig = struct {
             .app_notifications = config.@"app-notifications",
             .copy_on_select = config.@"copy-on-select",
             .right_click_action = config.@"right-click-action",
+            .middle_click_action = config.@"middle-click-action",
             .confirm_close_surface = config.@"confirm-close-surface",
             .cursor_click_to_move = config.@"cursor-click-to-move",
             .desktop_notifications = config.@"desktop-notifications",
@@ -763,8 +790,9 @@ const DerivedConfig = struct {
             .window_width = config.@"window-width",
             // Copied: `config` is not owned past this call. It is a
             // conditional-state clone, or a reload config the caller frees.
-            .title = if (config.title) |title| try alloc.dupeZ(u8, title) else null,
+            .title = if (config.title) |title| try alloc.dupeSentinel(u8, title, 0) else null,
             .title_report = config.@"title-report",
+            .vt_window_resize_allowed = config.@"vt-window-resize-allowed",
             .links = links,
             .link_osc8 = config.@"link-osc8",
             .link_previews = config.@"link-previews",
@@ -855,7 +883,7 @@ const DerivedConfig = struct {
         var source = try configpkg.Config.default(testing.allocator);
         var source_alive = true;
         defer if (source_alive) source.deinit();
-        const title = try source._arena.?.allocator().dupeZ(u8, "pinned title");
+        const title = try source._arena.?.allocator().dupeSentinel(u8, "pinned title", 0);
         source.title = title;
 
         var derived = try DerivedConfig.init(testing.allocator, &source);
@@ -958,8 +986,8 @@ pub fn init(
     // The font size we desire along with the DPI determined for the surface
     const font_size: font.face.DesiredSize = .{
         .points = config.@"font-size",
-        .xdpi = @intFromFloat(x_dpi),
-        .ydpi = @intFromFloat(y_dpi),
+        .xdpi = @intFromFloat(@round(x_dpi)),
+        .ydpi = @intFromFloat(@round(y_dpi)),
     };
 
     // Setup our font group. This will reuse an existing font group if
@@ -998,6 +1026,14 @@ pub fn init(
         break :size size;
     };
 
+    // Initialize the render device if it hasn't been initialized already
+    const render_device = app.device orelse device: {
+        const device_options = try rt_surface.renderDeviceOptions();
+        const device: *rendererpkg.Device = try .init(alloc, device_options);
+        app.device = device;
+        break :device device;
+    };
+
     // Create our terminal grid with the initial size
     const app_mailbox: App.Mailbox = .{ .rt_app = rt_app, .mailbox = &app.mailbox };
     var renderer_impl = renderer: {
@@ -1007,6 +1043,7 @@ pub fn init(
         errdefer renderer_config.deinit();
 
         break :renderer try Renderer.init(alloc, .{
+            .device = render_device,
             .config = renderer_config,
             .font_grid = font_grid,
             .size = size,
@@ -1017,20 +1054,22 @@ pub fn init(
     };
     // The renderer's GL objects belong to this surface's context, which a
     // later step (`finalizeSurfaceInit`, the renderer thread) can leave
-    // un-current. Rebind it before deleting them, and abandon them if that
-    // fails, as `deinit` does: deletes without it would hit another pane's
-    // objects or no context at all.
+    // un-current. Rebind it before deleting them, and abandon them to the
+    // context's deletion if that fails, as `deinit` does: deletes without it
+    // would hit another pane's objects or no context at all. The renderer's
+    // memory is freed either way.
     errdefer if (renderer_impl.prepareSurfaceDeinit(rt_surface)) |_| {
         renderer_impl.deinit();
     } else |err| {
-        log.err("abandoning renderer resources after a failed surface init err={}", .{err});
+        log.err("abandoning renderer GPU objects to the context's deletion after a failed surface init err={}", .{err});
+        renderer_impl.deinitAbandoningGpuObjects();
     };
     if (comptime @hasDecl(apprt.Surface, "noteBenchmarkMemoryStage")) {
         rt_surface.noteBenchmarkMemoryStage(.renderer_initialized, null);
     }
 
     // The mutex used to protect our renderer state.
-    const mutex = try alloc.create(std.Thread.Mutex);
+    const mutex = try alloc.create(rendererpkg.StateMutex);
     mutex.* = .{};
     errdefer alloc.destroy(mutex);
 
@@ -1053,7 +1092,11 @@ pub fn init(
     self.* = .{
         .id = id: {
             while (true) {
-                const candidate = std.crypto.random.int(u64);
+                const candidate = candidate: {
+                    const rng_impl: std.Random.IoSource = .{ .io = global.io() };
+                    const rng = rng_impl.interface();
+                    break :candidate rng.int(u64);
+                };
                 if (candidate == 0) continue;
                 break :id candidate;
             }
@@ -1103,25 +1146,31 @@ pub fn init(
     // This separate block ({}) is important because our errdefers must
     // be scoped here to be valid.
     {
-        var env = rt_surface.defaultTermioEnv() catch |err| env: {
-            // If an error occurs, we don't want to block surface startup.
-            log.warn("error getting env map for surface err={}", .{err});
-            break :env internal_os.getEnvMap(alloc) catch
-                std.process.EnvMap.init(alloc);
+        // Exec.init takes ownership of the env even if it fails, so the
+        // errdefer for it must not reach past the call.
+        var env = termio_env: {
+            var env = rt_surface.defaultTermioEnv() catch |err| env: {
+                // If an error occurs, we don't want to block surface startup.
+                log.warn("error getting env map for surface err={}", .{err});
+                break :env global.environMap() catch std.process.Environ.Map.init(alloc);
+            };
+            errdefer env.deinit();
+
+            // don't leak GHOSTTY_LOG to any subprocesses
+            _ = env.orderedRemove("GHOSTTY_LOG");
+
+            var buf: [18]u8 = undefined;
+            try env.put(
+                "GHOSTTY_SURFACE_ID",
+                std.mem.print(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
+            );
+
+            break :termio_env env;
         };
         // `Exec.init` takes `env`, also when it fails, and its `deinit`
         // frees it, so this errdefer must not outlive the hand-off.
         var env_owned = true;
         errdefer if (env_owned) env.deinit();
-
-        // don't leak GHOSTTY_LOG to any subprocesses
-        env.remove("GHOSTTY_LOG");
-
-        var buf: [18]u8 = undefined;
-        try env.put(
-            "GHOSTTY_SURFACE_ID",
-            std.fmt.bufPrint(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
-        );
 
         // Initialize our IO backend
         const exec_config: termio.Exec.Config = .{
@@ -1134,6 +1183,7 @@ pub fn init(
                 null,
             .env = env,
             .env_override = config.env,
+            .inject_pwd = config.@"inject-pwd",
             .shell_integration = config.@"shell-integration",
             .shell_integration_features = config.@"shell-integration-features",
             .utf8_console = config.@"utf8-console",
@@ -1150,7 +1200,7 @@ pub fn init(
             .cursor_blink = config.@"cursor-style-blink",
             .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
             .working_directory_home = if (config.@"working-directory") |wd| wd == .home else false,
-            .resources_dir = global_state.resources_dir.host(),
+            .resources_dir = global.resourcesDir().host(),
             .term = config.term,
             .rt_pre_exec_info = .init(config),
             .rt_post_fork_info = .init(config),
@@ -1238,7 +1288,7 @@ pub fn init(
     // This must happen before the IO thread starts. The exec backend opens the
     // PTY at thread startup, and TUI applications can query the size
     // immediately after launch.
-    self.recomputeInitialSize(.skip) catch |err| {
+    self.recomputeInitialSize(.skip, true) catch |err| {
         // We don't treat this as a fatal error because not setting
         // an initial size shouldn't stop our terminal from working.
         log.warn("unable to set initial window size: {}", .{err});
@@ -1254,7 +1304,7 @@ pub fn init(
         rendererpkg.Thread.threadMain,
         .{&self.renderer_thread},
     );
-    self.renderer_thr.setName("renderer") catch {};
+    self.renderer_thr.setName(global.io(), "renderer") catch {};
     if (comptime @hasDecl(apprt.Surface, "noteBenchmarkRendererThreadSpawned")) {
         rt_surface.noteBenchmarkRendererThreadSpawned(self.id);
     }
@@ -1275,7 +1325,7 @@ pub fn init(
         termio.Thread.threadMain,
         .{ &self.io_thread, &self.io },
     );
-    self.io_thr.setName("io") catch {};
+    self.io_thr.setName(global.io(), "io") catch {};
 
     // Both threads are running and only `deinit` stops them in order, so
     // nothing below may fail. A title the runtime cannot take is not worth
@@ -1340,9 +1390,10 @@ pub fn deinit(self: *Surface) void {
             log.err("error preparing renderer surface deinit err={}", .{err});
             // Deleting GL resources with no current context (or another
             // pane's context) is unsafe. Keep the rest of Surface teardown
-            // running, but deliberately abandon the renderer-owned resources
-            // in this exceptional path; destroying the WGL context later is
-            // safer than issuing deletes against the wrong share group.
+            // running, and leave the renderer's GL objects to the WGL
+            // context's deletion (the apprt's `releaseGL`, after this),
+            // which frees them since no context shares its objects. The
+            // renderer's memory is still freed.
             renderer_deinit_safe = false;
         };
     }
@@ -1353,7 +1404,8 @@ pub fn deinit(self: *Surface) void {
     if (renderer_deinit_safe) {
         self.renderer.deinit();
     } else {
-        log.err("abandoning renderer resources after surface context rebind failure", .{});
+        log.err("abandoning renderer GPU objects to the context's deletion after surface context rebind failure", .{});
+        self.renderer.deinitAbandoningGpuObjects();
     }
     self.io_thread.deinit();
     self.io.deinit();
@@ -1377,7 +1429,7 @@ pub fn deinit(self: *Surface) void {
     self.alloc.destroy(self.renderer_state.mutex);
     self.config.deinit();
 
-    log.info("surface closed addr={x}", .{@intFromPtr(self)});
+    log.info("surface closed id={x}", .{self.id});
 }
 
 /// Close this surface. This will trigger the runtime to start the
@@ -1442,29 +1494,217 @@ fn queueIo(
     self.io.queueMessage(msg, mutex);
 }
 
-test "queueIo frees allocated writes in readonly mode" {
-    const testing = std.testing;
+/// The relock tests' surface (PLAN.md §2.7 acceptance test 7, §19.6): only
+/// what `queueIo`, the termio mailbox and the IO thread's drain read is set,
+/// the rest zeroed. Its termio mailbox is full, with a `.focused` message
+/// ahead, whose handler (`Termio.focusGained`) takes the renderer-state mutex
+/// on its first line. Each test starts the IO thread itself, a thread of
+/// its own that enters `.termio` and runs `drain` (PLAN.md §2.7 RQ9: the
+/// role is entered in test code, and the spawn is test code, no thread entry).
+const RelockSurface = struct {
+    surface: *Surface,
+    term: terminal.Terminal,
+    mutex: rendererpkg.StateMutex = .{},
+    hook: termio.Thread.DrainHook = .{},
+    io_thread: ?std.Thread = null,
+    io_error: ?anyerror = null,
 
-    const surface = try testing.allocator.create(Surface);
-    defer testing.allocator.destroy(surface);
-    surface.readonly = true;
+    /// `self` holds pointers into itself, so it must not move after this.
+    fn init(self: *RelockSurface, alloc: Allocator) !void {
+        const surface = try alloc.create(Surface);
+        errdefer alloc.destroy(surface);
+        @memset(std.mem.asBytes(surface), 0);
+        self.* = .{ .surface = surface, .term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 4 }) };
+        errdefer self.term.deinit(alloc);
+        surface.renderer_state.mutex = &self.mutex;
+        surface.renderer_state.terminal = &self.term;
+        surface.io.renderer_state = &surface.renderer_state;
+        surface.io.mailbox = try termio.Mailbox.initSPSC(alloc);
+        const queue = surface.io.mailbox.spsc.queue;
+        _ = queue.push(std.testing.io, .{ .focused = true }, .{ .instant = {} });
+        while (queue.push(std.testing.io, .{ .linefeed_mode = false }, .{ .instant = {} }) > 0) {}
+    }
 
-    // queueIo must free allocated writes in read-only mode.
-    const data = try testing.allocator.dupe(u8, "\x1b]lGhostty\x1b\\");
-    surface.queueIo(.{ .write_alloc = .{
-        .alloc = testing.allocator,
-        .data = data,
-    } }, .unlocked);
+    fn deinit(self: *RelockSurface, alloc: Allocator) void {
+        if (self.io_thread) |thread| thread.join();
+        self.surface.io.mailbox.deinit(alloc);
+        self.term.deinit(alloc);
+        alloc.destroy(self.surface);
+    }
+
+    fn joinIoThread(self: *RelockSurface) !void {
+        if (self.io_thread) |thread| thread.join();
+        self.io_thread = null;
+        if (self.io_error) |err| return err;
+    }
+
+    /// The IO thread's drain, on a thread that has entered `.termio`. Its
+    /// hook waits for the mutex until a sender drops it, so the test holds
+    /// the mutex before it starts the thread.
+    fn drain(self: *RelockSurface) void {
+        termio.Thread.drainForTest(&self.surface.io.mailbox, &self.surface.renderer_state, &self.hook) catch |err| {
+            self.io_error = err;
+            // Make room, so a waiting sender does not wait forever.
+            const queue = self.surface.io.mailbox.spsc.queue;
+            while (queue.pop(std.testing.io)) |message| message.deinit();
+        };
+    }
+};
+
+/// A pair the relock test expects in this process's recorder: its key as
+/// the compare gives it (the file under the source root and the function's
+/// bare name) and its role.
+const RecordedPair = struct {
+    key: []const u8,
+    role: thread_role.Role,
+};
+
+/// Fails unless this process's recorder holds each of `pairs` (PLAN.md §2.7
+/// acceptance test 7): a recorded site named against this exe's own PDB as
+/// `symbolise.zig` names a dump's (the function holding the call, by its
+/// file and bare name), with the pair's role. A build whose tests check no
+/// names (RQ16, `symbolise.names_checked`: an architecture outside
+/// `symbolise.names_attributed`'s) checks each role alone.
+/// With the layer off nothing is recorded, so nothing is checked.
+fn expectRecordedPairs(pairs: []const RecordedPair) !void {
+    if (comptime thread_role.layer == .off) return;
+    const recorder = @import("sync/recorder.zig");
+    const symbolise = @import("sync/symbolise.zig");
+    const dump = @import("sync/dump.zig");
+    const alloc = std.testing.allocator;
+
+    var session: ?symbolise.Session = null;
+    defer if (session) |*s| s.close();
+    var root: []u8 = &.{};
+    defer alloc.free(root);
+    if (symbolise.names_checked) {
+        const own = dump.selfModule() orelse return error.NoModule;
+        const pdb = own.pdb orelse return error.SkipZigTest; // a stripped build has no PDB
+        session = try symbolise.Session.openSelf(alloc);
+        const loaded = session.?.loaded() orelse return error.PdbNotLoaded;
+        if (!loaded.matches(pdb)) return error.PdbNotLoaded;
+        root = try session.?.sourceRoot(alloc);
+    }
+
+    for (pairs) |pair| {
+        const tag = @backingInt(std.meta.activeTag(pair.role));
+        const held = for (recorder.process.slots) |*slot| {
+            switch (slot.state.load(.acquire)) {
+                .ready, .written => {},
+                else => continue,
+            }
+            if (slot.tag != tag) continue;
+            const s = if (session) |*s| s else break true;
+            // The call instruction, as the symbolise mode names a site.
+            const location = (try s.locateSite(alloc, slot.site - 1, symbolise.wrapper_skip)) orelse continue;
+            defer location.deinit(alloc);
+            const file = try symbolise.keyFile(alloc, location.file, root);
+            defer alloc.free(file);
+            if (pair.key.len == file.len + 1 + location.name.len and
+                std.mem.startsWith(u8, pair.key, file) and pair.key[file.len] == ':' and
+                std.mem.endsWith(u8, pair.key, location.name)) break true;
+        } else false;
+        if (!held) {
+            std.debug.print("relock test: the recorder holds no ({s}, {f})\n", .{ pair.key, pair.role });
+            return error.PairNotRecorded;
+        }
+    }
 }
 
-test "Mouse.click_state holds every button" {
-    var mouse: Mouse = .{};
-    inline for (@typeInfo(input.MouseButton).@"enum".fields) |field| {
-        mouse.click_state[@intCast(field.value)] = .press;
+test "Surface: queueIo(.locked) into a full termio mailbox lets the IO thread take the lock and takes it back (UI relock test)" {
+    // PLAN.md §2.7 acceptance test 7 and RQ3, §19.6. The test holds the
+    // renderer-state mutex itself and queues one message more than the
+    // mailbox holds, as a `.locked` caller of queueIo does (the lead's 1A.2
+    // decision 10: maybePromptClick locks for itself at the fork head and
+    // asserts its caller's lock on stone-1a, so neither tree's test goes
+    // through it). send drops the mutex, waits for room and takes it back;
+    // the IO thread's drain takes the mutex inside that window (its hook),
+    // and focusGained takes it for the `.focused` message ahead.
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+
+    // queueIo runs on the app thread (PLAN.md §2.7 RQ8).
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    var f: RelockSurface = undefined;
+    try f.init(alloc);
+    defer f.deinit(alloc);
+
+    const IoThread = struct {
+        fn main(relock: *RelockSurface) void {
+            // The IO thread's role, as its `threadMain` enters it (RQ9).
+            const io_role = thread_role.enter(.termio);
+            defer io_role.exit();
+            relock.drain();
+        }
+    };
+
+    f.mutex.lockUncancelable();
+    f.io_thread = std.Thread.spawn(.{}, IoThread.main, .{&f}) catch |err| {
+        f.mutex.unlock();
+        return err;
+    };
+    f.surface.queueIo(.{ .linefeed_mode = false }, .locked);
+    // send's relock took the mutex back through the wrapper (PN2).
+    f.mutex.assertHeld();
+    const drains = f.hook.count.load(.acquire);
+    f.mutex.unlock();
+    try f.joinIoThread();
+    try std.testing.expect(drains >= 1);
+
+    try expectRecordedPairs(&.{
+        .{ .key = "src/termio/mailbox.zig:send", .role = .ui },
+        .{ .key = "src/termio/Thread.zig:drainMailbox", .role = .termio },
+        .{ .key = "src/termio/Termio.zig:focusGained", .role = .termio },
+    });
+}
+
+test "isolated: a raw relock in place of send's leaves assertHeld() to panic with PN2 (UI relock test)" {
+    // The UI relock test's negative variant (PLAN.md §2.7 acceptance test 7,
+    // RQ15, §19.6), in an isolated child: the same surface and IO thread,
+    // and send's full-queue path written out (termio/mailbox.zig) with its
+    // relock raw, the inner mutex taken past the wrapper's owner, so
+    // assertHeld() must panic.
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    if (thread_role.layer == .off) return error.SkipZigTest;
+    const isolated = @import("sync/isolated.zig");
+    if (isolated.inChild()) {
+        const alloc = std.testing.allocator;
+        const role = thread_role.fixture(.ui);
+        defer role.exit();
+        var f: RelockSurface = undefined;
+        try f.init(alloc);
+        defer f.deinit(alloc);
+        const queue = f.surface.io.mailbox.spsc.queue;
+        const raw: *std.Io.Mutex = &f.mutex.inner;
+        const IoThread = struct {
+            fn main(relock: *RelockSurface) void {
+                const io_role = thread_role.enter(.termio);
+                defer io_role.exit();
+                relock.drain();
+            }
+        };
+
+        f.mutex.lockUncancelable();
+        f.io_thread = std.Thread.spawn(.{}, IoThread.main, .{&f}) catch |err| {
+            f.mutex.unlock();
+            return err;
+        };
+        const msg: termio.Message = .{ .linefeed_mode = false };
+        const full = queue.push(std.testing.io, msg, .{ .instant = {} }) == 0;
+        f.mutex.unlock();
+        if (full) _ = queue.push(std.testing.io, msg, .{ .forever = {} });
+        raw.lockUncancelable(std.testing.io);
+        f.mutex.assertHeld();
+        // Not reached when assertHeld panics; otherwise the IO thread's
+        // focusGained must get the mutex before the deinit's join.
+        raw.unlock(std.testing.io);
+        if (!full) return error.MailboxNotFull;
+        return;
     }
-    for (mouse.click_state) |state| {
-        try std.testing.expectEqual(.press, state);
-    }
+    try isolated.expectPanic(@src(), "thread-role layer: PN2 assertHeld() on a thread that does not hold " ++
+        "the renderer-state mutex (role ui)");
 }
 
 /// Whether a key event that wrote to the pty counts as typing for the
@@ -1537,8 +1777,8 @@ fn noteSubmittedInput(
 }
 
 fn markInputSubmitted(self: *Surface, mutex: termio.Termio.MutexState, lines: u32) void {
-    if (mutex == .unlocked) self.renderer_state.mutex.lock();
-    defer if (mutex == .unlocked) self.renderer_state.mutex.unlock();
+    if (mutex == .unlocked) self.renderer_state.lockDemand();
+    defer if (mutex == .unlocked) self.renderer_state.unlockDemand();
     self.io.terminal.screens.active.semanticPromptLinesSubmitted(lines);
 }
 
@@ -1608,7 +1848,7 @@ pub fn activateInspector(self: *Surface) !void {
 
     // Put the inspector onto the render state
     {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
         assert(self.renderer_state.inspector == null);
         self.renderer_state.inspector = self.inspector;
@@ -1619,13 +1859,26 @@ pub fn activateInspector(self: *Surface) !void {
     self.queueIo(.{ .inspector = true }, .unlocked);
 }
 
+/// Report to the renderer how well the apprt can present the frames
+/// the renderer exports. See `renderer.Health` and the renderer's
+/// `presentation_health` state for the semantics.
+pub fn reportPresentationHealth(self: *Surface, health: rendererpkg.Health) void {
+    _ = self.renderer_thread.mailbox.push(
+        global.io(),
+        .{ .presentation_health = health },
+        .forever,
+    );
+    self.renderer_thread.wakeup.notify() catch |err|
+        log.warn("failed to wake up renderer err={}", .{err});
+}
+
 /// Deactivate the inspector and stop collecting any information.
 pub fn deactivateInspector(self: *Surface) void {
     const insp = self.inspector orelse return;
 
     // Remove the inspector from the render state
     {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
         assert(self.renderer_state.inspector != null);
         self.renderer_state.inspector = null;
@@ -1670,12 +1923,189 @@ fn confirmQuitAnswer(self: *Surface, comptime wait: bool) ?bool {
         .false => false,
         .true => true: {
             if (wait) {
-                self.renderer_state.mutex.lock();
+                self.renderer_state.mutex.lockUncancelable();
             } else if (!self.renderer_state.mutex.tryLock()) return null;
             defer self.renderer_state.mutex.unlock();
             break :true !self.io.terminal.cursorIsAtPrompt();
         },
     };
+}
+
+/// A core surface that holds only what `hasSelection` and
+/// `confirmQuitAnswer` read, for the thread-role layer's isolated children:
+/// the rest is zeroed, so a read of an unset pointer faults instead of
+/// reading garbage.
+const RoleSiteSurface = struct {
+    surface: *Surface,
+    mutex: rendererpkg.StateMutex = .{},
+
+    fn init(self: *RoleSiteSurface) !void {
+        const alloc = std.testing.allocator;
+        self.surface = try alloc.create(Surface);
+        errdefer alloc.destroy(self.surface);
+        @memset(std.mem.asBytes(self.surface), 0);
+        self.surface.io.terminal = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
+        self.surface.renderer_state.mutex = &self.mutex;
+        self.surface.renderer_state.terminal = &self.surface.io.terminal;
+    }
+
+    fn deinit(self: *RoleSiteSurface) void {
+        const alloc = std.testing.allocator;
+        self.surface.io.terminal.deinit(alloc);
+        alloc.destroy(self.surface);
+    }
+};
+
+fn expectKeyDemandPairs(
+    src: std.builtin.SourceLocation,
+    expected: []const struct { key: []const u8, count: usize },
+) !void {
+    const testing = std.testing;
+    const isolated = @import("sync/isolated.zig");
+    var child = try isolated.run(src, .own);
+    defer child.deinit();
+    try testing.expect(!child.timed_out);
+    try testing.expectEqual(isolated.exit_passed, child.exit_code);
+
+    const raw = try child.dir.?.read();
+    defer testing.allocator.free(raw);
+    var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+    _ = lines.next(); // header
+    var count: usize = 0;
+    while (lines.next()) |line| : (count += 1) {
+        try testing.expect(std.mem.endsWith(u8, line, " demand ui"));
+    }
+    var total: usize = 0;
+    for (expected) |site| total += site.count;
+    try testing.expectEqual(total, count);
+
+    if (@import("sync/symbolise.zig").names_checked) {
+        var result = try isolated.compareChild(&child);
+        defer result.deinit();
+        try testing.expect(result.report.passed());
+        try testing.expectEqual(@as(usize, 1), result.dumps.len);
+        for (expected) |site| {
+            try testing.expectEqual(site.count, std.mem.count(u8, result.dumps[0].text, site.key));
+        }
+    }
+}
+
+test "isolated: surface key demand records every key callback acquisition from .ui" {
+    if (thread_role.layer == .off) return error.SkipZigTest;
+    if (@import("sync/isolated.zig").inChild()) {
+        const role = thread_role.fixture(.ui);
+        defer role.exit();
+        var fixture: RoleSiteSurface = .{ .surface = undefined };
+        try fixture.init();
+        defer fixture.deinit();
+        const surface = fixture.surface;
+        var runtime: apprt.runtime.Surface = .{ .app = undefined, .cursor_pos = .{ .x = -1, .y = -1 } };
+        surface.rt_surface = &runtime;
+        surface.alloc = std.testing.allocator;
+        surface.config.keybind = .{};
+        surface.config.key_remaps = .empty;
+        surface.config.vt_kam_allowed = true;
+        surface.size = .{
+            .screen = .{ .width = 100, .height = 30 },
+            .cell = .{ .width = 10, .height = 10 },
+            .padding = .{},
+        };
+        // Exercise the KAM read, modifier and hover update, encoder read
+        // and post-encode typing path without writing to a child process.
+        surface.readonly = true;
+        try std.testing.expectEqual(.consumed, try surface.keyCallback(.{
+            .key = .key_a,
+            .mods = .{ .shift = true },
+            .utf8 = "A",
+        }));
+        try std.testing.expectEqual(@as(u32, 5), surface.renderer_state.handoff_gen.load(.monotonic));
+        return;
+    }
+    try expectKeyDemandPairs(@src(), &.{
+        .{ .key = "src/Surface.zig:keyCallback ui\n", .count = 3 },
+        .{ .key = "src/Surface.zig:encodeKeyOpts ui\n", .count = 1 },
+        .{ .key = "src/Surface.zig:modsChanged ui\n", .count = 1 },
+    });
+}
+
+test "isolated: surface key demand records preedit, IME position and input submissions from .ui" {
+    if (thread_role.layer == .off) return error.SkipZigTest;
+    if (@import("sync/isolated.zig").inChild()) {
+        const role = thread_role.fixture(.ui);
+        defer role.exit();
+        var fixture: RoleSiteSurface = .{ .surface = undefined };
+        try fixture.init();
+        defer fixture.deinit();
+        const surface = fixture.surface;
+        var runtime: apprt.runtime.Surface = .{ .app = undefined };
+        surface.rt_surface = &runtime;
+        surface.renderer_thread.wakeup = try @TypeOf(surface.renderer_thread.wakeup).init();
+        defer surface.renderer_thread.wakeup.deinit();
+
+        try surface.preeditCaretCallback(null, null, null);
+        _ = surface.imePoint();
+        surface.markInputSubmitted(.unlocked, 1);
+        try std.testing.expectEqual(@as(u32, 3), surface.renderer_state.handoff_gen.load(.monotonic));
+        return;
+    }
+    try expectKeyDemandPairs(@src(), &.{
+        .{ .key = "src/Surface.zig:preeditCaretCallback ui\n", .count = 1 },
+        .{ .key = "src/Surface.zig:imePoint ui\n", .count = 1 },
+        .{ .key = "src/Surface.zig:markInputSubmitted ui\n", .count = 1 },
+    });
+}
+
+test "isolated: a UI-only site driven from a .termio thread is recorded, and its compare fails one PAIR-OUTSIDE-TABLE (acceptance test 4)" {
+    if (thread_role.layer == .off) return error.SkipZigTest;
+    const isolated = @import("sync/isolated.zig");
+    if (isolated.inChild()) {
+        var fixture: RoleSiteSurface = .{ .surface = undefined };
+        try fixture.init();
+        defer fixture.deinit();
+        const TermioThread = struct {
+            selected: bool = true,
+
+            /// The termio thread, which hasSelection's row (UI only) does
+            /// not list, asks a UI-only question.
+            fn askSelection(self: *@This(), surface: *const Surface) void {
+                const role = thread_role.enter(.termio);
+                defer role.exit();
+                self.selected = surface.hasSelection();
+            }
+        };
+        var termio_thread: TermioThread = .{};
+        const thread = try std.Thread.spawn(.{}, TermioThread.askSelection, .{ &termio_thread, fixture.surface });
+        thread.join();
+        try std.testing.expect(!termio_thread.selected);
+        return;
+    }
+    // The site is a production function, so the pair is in its row's file.
+    try isolated.expectOffTable(@src(), .{ .function = "src/Surface.zig:hasSelection", .role = "termio" });
+}
+
+test "isolated: the compare names both instantiations of confirmQuitAnswer (acceptance test 10)" {
+    if (thread_role.layer == .off) return error.SkipZigTest;
+    const isolated = @import("sync/isolated.zig");
+    // RQ16: names only (see isolated.zig's site-shape test).
+    if (!@import("sync/symbolise.zig").names_checked) return error.SkipZigTest;
+    if (isolated.inChild()) {
+        // The app thread asks whether a close needs confirming.
+        const role = thread_role.fixture(.ui);
+        defer role.exit();
+        var fixture: RoleSiteSurface = .{ .surface = undefined };
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.surface.config.confirm_close_surface = .true;
+        // The waiting form locks; the no-wait form tries, and gets it.
+        _ = fixture.surface.needsConfirmQuit();
+        try std.testing.expect(fixture.surface.needsConfirmQuitNoWait() != null);
+        return;
+    }
+    // Each instantiation is its own symbol (`confirmQuitAnswer__anon_N`),
+    // which the compare matches to the row with the suffix stripped.
+    try isolated.expectShapes(@src(), "src/Surface.zig:", &.{
+        .{ .name = "confirmQuitAnswer", .lines = 2, .instantiated = true },
+    }, "ui");
 }
 
 /// Called from the app thread to handle mailbox messages to our specific
@@ -1716,8 +2146,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
 
             const title: ?[:0]const u8 = self.rt_surface.getTitle();
             const data = switch (style) {
-                .csi_21_t => try std.fmt.allocPrint(
-                    self.alloc,
+                .csi_21_t => try self.alloc.print(
                     "\x1b]l{s}\x1b\\",
                     .{title orelse ""},
                 ),
@@ -1734,6 +2163,8 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             }, .unlocked);
         },
 
+        .resize_window => |size| try self.resizeWindow(size),
+
         .color_change => |change| color_change: {
             // Notify our apprt, but don't send a mode 2031 DSR report
             // because VT sequences were used to change the color.
@@ -1742,7 +2173,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
                 .color_change,
                 .{
                     .kind = switch (change.target) {
-                        .palette => |v| @enumFromInt(v),
+                        .palette => |v| @fromBackingInt(v),
                         .dynamic => |dyn| switch (dyn) {
                             .foreground => .foreground,
                             .background => .background,
@@ -1778,6 +2209,10 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             _ = try self.startClipboardRequest(.standard, .{ .osc_52_read = clipboard });
         },
 
+        .kitty_clipboard_read => |req| try self.kittyClipboardRead(req),
+
+        .kitty_clipboard_write => |req| try self.kittyClipboardWrite(req),
+
         .clipboard_write => |w| switch (w.req) {
             .small => |v| try self.clipboardWrite(v.data[0..v.len], w.clipboard_type),
             .stable => |v| try self.clipboardWrite(v, w.clipboard_type),
@@ -1790,9 +2225,10 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         .pwd_change => |w| {
             defer w.deinit();
 
-            var stack = std.heap.stackFallback(256, self.alloc);
-            const alloc = stack.get();
-            const str = try alloc.dupeZ(u8, w.slice());
+            var stack_buf: [256]u8 = undefined;
+            var stack: std.heap.BufferFirstAllocator = .init(&stack_buf, self.alloc);
+            const alloc = stack.allocator();
+            const str = try alloc.dupeSentinel(u8, w.slice(), 0);
             defer alloc.free(str);
 
             _ = try self.rt_app.performAction(
@@ -1817,6 +2253,8 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             try self.showDesktopNotification(title, body);
         },
 
+        .redraw => self.redraw(),
+
         .renderer_health => |health| self.updateRendererHealth(health),
 
         .scrollbar => |scrollbar| self.updateScrollbar(scrollbar),
@@ -1826,9 +2264,9 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         .password_input => |v| try self.passwordInput(v),
 
         .ring_bell => bell: {
-            const now = std.time.Instant.now() catch unreachable;
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
             if (self.last_bell_time) |last| {
-                if (now.since(last) < 100 * std.time.ns_per_ms) break :bell;
+                if (last.durationTo(now).toMilliseconds() < 100) break :bell;
             }
             self.last_bell_time = now;
             _ = self.rt_app.performAction(
@@ -1870,15 +2308,22 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         },
 
         .start_command => {
-            self.command_timer = try .now();
+            self.command_timer = .now(global.io(), .awake);
         },
 
         .stop_command => |v| timer: {
-            const end: std.time.Instant = try .now();
+            const end: std.Io.Timestamp = .now(global.io(), .awake);
             const start = self.command_timer orelse break :timer;
             self.command_timer = null;
+            const duration_raw = start.durationTo(end).nanoseconds;
+            assert(duration_raw >= 0 and duration_raw <= std.math.maxInt(u64));
 
-            const duration: Duration = .{ .duration = end.since(start) };
+            const duration: Duration = .{
+                .duration = @as(
+                    u64,
+                    @intCast(std.math.clamp(start.durationTo(end).nanoseconds, 0, std.math.maxInt(u64))),
+                ),
+            };
             log.debug("command took {f}", .{duration});
 
             _ = self.rt_app.performAction(
@@ -1965,7 +2410,7 @@ fn selectionScrollTick(self: *Surface) !void {
     const delta: isize = if (pos.y < 0) -1 else 1;
 
     // We need our locked state for the remainder
-    self.renderer_state.mutex.lock();
+    self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
     const t: *terminal.Terminal = self.renderer_state.terminal;
 
@@ -2009,7 +2454,7 @@ fn childExited(self: *Surface, info: apprt.surface.Message.ChildExited) void {
     // mode still set, a modifier press or a key release would encode and
     // close it. The program that asked for them is gone.
     {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
         const t: *terminal.Terminal = self.renderer_state.terminal;
         t.modes.set(.disable_keyboard, false);
@@ -2076,7 +2521,7 @@ fn childExited(self: *Surface, info: apprt.surface.Message.ChildExited) void {
 
         // If the native GUI can't be shown, display a text message in the
         // terminal.
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
         const t: *terminal.Terminal = self.renderer_state.terminal;
         t.carriageReturn();
@@ -2120,9 +2565,9 @@ fn childExitedAbnormally(
     const command = try std.mem.join(alloc, " ", switch (self.io.backend) {
         .exec => |*exec| exec.subprocess.args,
     });
-    const runtime_str = try std.fmt.allocPrint(alloc, "{d} ms", .{info.runtime_ms});
+    const runtime_str = try alloc.print("{d} ms", .{info.runtime_ms});
 
-    self.renderer_state.mutex.lock();
+    self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
     const t: *terminal.Terminal = self.renderer_state.terminal;
 
@@ -2185,7 +2630,7 @@ fn childExitedAbnormally(
 /// Called when the terminal detects there is a password input prompt.
 fn passwordInput(self: *Surface, v: bool) !void {
     {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
 
         // If our password input state is unchanged then we don't
@@ -2390,25 +2835,25 @@ fn modsChanged(self: *Surface, mods: input.Mods) void {
         // We also need to update the renderer so it knows if it should
         // highlight links. Additionally, mark the screen as dirty so
         // that the highlight state of all links is properly updated.
-        const redraw = redraw: {
-            self.renderer_state.mutex.lock();
-            defer self.renderer_state.mutex.unlock();
+        const links_redraw = links_redraw: {
+            self.renderer_state.lockDemand();
+            defer self.renderer_state.unlockDemand();
             self.renderer_state.mouse.mods = self.mouseModsWithCapture(self.mouse.mods);
 
             // A frame no link can change would present for every Shift or
             // Ctrl press, ahead of the character it types.
             if (!modsChangeIsDrawn(self.renderer_state.mouse.point, self.config.links)) {
-                break :redraw false;
+                break :links_redraw false;
             }
 
             // We use the clear screen dirty flag to force a rebuild of all
             // rows because changing mouse mods can affect the highlight state
             // of a link.
             self.renderer_state.terminal.flags.dirty.clear = true;
-            break :redraw true;
+            break :links_redraw true;
         };
 
-        if (redraw) self.queueRender() catch |err| {
+        if (links_redraw) self.queueRender() catch |err| {
             // Not a big deal if this fails.
             log.warn("failed to notify renderer of mods change err={}", .{err});
         };
@@ -2476,7 +2921,7 @@ fn mouseRefreshLinks(
         // highlight links until the mouse is unclicked. This follows
         // standard macOS and Linux behavior where a click and drag cancels
         // mouse actions.
-        const left_idx = @intFromEnum(input.MouseButton.left);
+        const left_idx = @backingInt(input.MouseButton.left);
         if (self.mouse.click_state[left_idx] == .press) click: {
             const pin = self.mouse.activeLeftClickPin(&self.io.terminal.screens) orelse break :click;
             const click_pt = self.io.terminal.screens.active.pages.pointFromPin(
@@ -2511,7 +2956,7 @@ fn mouseRefreshLinks(
                     break :link .{ null, false };
                 };
                 break :link .{
-                    .{ .url = try alloc.dupeZ(u8, uri) },
+                    .{ .url = try alloc.dupeSentinel(u8, uri, 0) },
                     self.config.link_previews != .false,
                 };
             },
@@ -2597,6 +3042,30 @@ fn updateScrollbar(self: *Surface, scrollbar: terminal.Scrollbar) void {
     };
 }
 
+/// Called when the render thread has pushed a new frame.
+/// Notifies the apprt to redraw this surface.
+fn redraw(self: *Surface) void {
+    _ = self.rt_app.performAction(
+        .{ .surface = self },
+        .render,
+        {},
+    ) catch |err| {
+        log.warn("failed to notify app of frame present err={}", .{err});
+    };
+}
+
+/// This should be called anytime `config_conditional_state` changes
+/// so that the apprt can reload the configuration.
+fn notifyConfigConditionalState(self: *Surface) void {
+    _ = self.rt_app.performAction(
+        .{ .surface = self },
+        .reload_config,
+        .{ .soft = true },
+    ) catch |err| {
+        log.warn("failed to notify app of config state change err={}", .{err});
+    };
+}
+
 /// Update our configuration at runtime. This can be called by the apprt
 /// to set a surface-specific configuration that differs from the app
 /// or other surfaces.
@@ -2679,7 +3148,7 @@ pub fn updateConfig(
         var size = self.font_size;
         size.points = std.math.clamp(config.@"font-size", 1.0, 255.0);
         break :font_size size;
-    });
+    }, .automatic);
 
     {
         // We need to store our configs in a heap-allocated pointer so that
@@ -2773,7 +3242,7 @@ const InitialSizeError = error{
 /// Recalculate the initial size of the window based on the
 /// configuration and invoke the apprt `initial_size` action if
 /// necessary.
-fn recomputeInitialSize(self: *Surface, io_mode: ResizeIoMode) InitialSizeError!void {
+fn recomputeInitialSize(self: *Surface, io_mode: ResizeIoMode, resize_window: bool) InitialSizeError!void {
     // Both width and height must be set for this to work, as
     // documented on the config options.
     if (self.config.window_height <= 0 or
@@ -2806,8 +3275,9 @@ fn recomputeInitialSize(self: *Surface, io_mode: ResizeIoMode) InitialSizeError!
     _ = self.rt_app.performAction(
         .{ .surface = self },
         .initial_size,
-        .{ .width = final_width, .height = final_height },
+        .{ .width = final_width, .height = final_height, .resize_window = resize_window },
     ) catch return error.AppActionFailed;
+    if (!resize_window) return;
 
     const surface_size = self.rt_surface.getSize() catch
         return error.SurfaceSizeUnavailable;
@@ -2818,6 +3288,41 @@ fn recomputeInitialSize(self: *Surface, io_mode: ResizeIoMode) InitialSizeError!
     if (!self.size.screen.equals(screen_size)) {
         self.resizeWithIoMode(screen_size, io_mode) catch return error.AppActionFailed;
     }
+}
+
+/// Handle a request from the running program (CSI 8 t) to resize the
+/// window to the given grid size.
+fn resizeWindow(
+    self: *Surface,
+    size: terminal.StreamAction.ResizeWindow,
+) !void {
+    if (!self.config.vt_window_resize_allowed) {
+        log.info("resize_window requested, but disabled via config", .{});
+        return;
+    }
+
+    // Our cell size and padding are in pixels but the apprt expects
+    // points. We use the configured padding rather than the current
+    // padding since balanced padding depends on the size.
+    const scale = try self.rt_surface.getContentScale();
+    const padding = self.config.scaledPadding(
+        scale.x * font.face.default_dpi,
+        scale.y * font.face.default_dpi,
+    );
+    const width: f32 = @floatFromInt(@max(size.columns, min_resize_width_cells) *
+        self.size.cell.width + padding.left + padding.right);
+    const height: f32 = @floatFromInt(@max(size.rows, min_resize_height_cells) *
+        self.size.cell.height + padding.top + padding.bottom);
+
+    // A zero dimension is passed through so the apprt keeps it as is.
+    _ = try self.rt_app.performAction(
+        .{ .surface = self },
+        .resize_window,
+        .{
+            .width = if (size.columns > 0) @intFromFloat(@ceil(width / scale.x)) else 0,
+            .height = if (size.rows > 0) @intFromFloat(@ceil(height / scale.y)) else 0,
+        },
+    );
 }
 
 /// Represents text read from the terminal and some metadata about it
@@ -2865,7 +3370,7 @@ pub fn dumpText(
     alloc: Allocator,
     sel: terminal.Selection,
 ) !Text {
-    self.renderer_state.mutex.lock();
+    self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
     return try self.dumpTextLocked(alloc, sel);
 }
@@ -2998,14 +3503,14 @@ pub fn missingFontFamilies(self: *const Surface) []const [:0]const u8 {
 
 /// Returns true if the terminal has a selection.
 pub fn hasSelection(self: *const Surface) bool {
-    self.renderer_state.mutex.lock();
+    self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
     return self.io.terminal.screens.active.selection != null;
 }
 
 /// Returns the selected text. This is allocated.
 pub fn selectionString(self: *Surface, alloc: Allocator) !?[:0]const u8 {
-    self.renderer_state.mutex.lock();
+    self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
     const sel = self.io.terminal.screens.active.selection orelse return null;
     return try self.io.terminal.screens.active.selectionString(alloc, .{
@@ -3021,22 +3526,27 @@ pub fn pwd(
     self: *const Surface,
     alloc: Allocator,
 ) Allocator.Error!?[]const u8 {
-    self.renderer_state.mutex.lock();
+    self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
     const terminal_pwd = self.io.terminal.getPwd() orelse return null;
     return try alloc.dupe(u8, terminal_pwd);
 }
 
 /// Opens the text of a link or a path the user picked. A file the text names
-/// is opened by its resolved path; anything else goes to the opener as
-/// written, which refuses what it must.
+/// is opened by its resolved path, with the line and column the text named
+/// after it (`apprt.action.OpenUrl.location`); anything else goes to the
+/// opener as written, which refuses what it must.
 ///
 /// Must be called without the renderer state mutex held (see
 /// `resolvePathForOpening`).
 pub fn openLinkText(self: *Surface, text: []const u8) !void {
-    const resolved_path = try self.resolvePathForOpening(text);
-    defer if (resolved_path) |p| self.alloc.free(p);
-    try self.openUrl(.{ .kind = .unknown, .url = resolved_path orelse text });
+    const link = try self.resolvePathForOpening(text);
+    defer if (link) |found| found.deinit(self.alloc);
+    try self.openUrl(.{
+        .kind = .unknown,
+        .url = if (link) |found| found.path else text,
+        .location = if (link) |found| found.location else null,
+    });
 }
 
 /// The path to open for link text, when that is not the text itself
@@ -3048,7 +3558,7 @@ pub fn openLinkText(self: *Surface, text: []const u8) !void {
 fn resolvePathForOpening(
     self: *Surface,
     path: []const u8,
-) Allocator.Error!?[]const u8 {
+) Allocator.Error!?internal_os.local_path.Link {
     const terminal_pwd: ?[]const u8 = if (std.fs.path.isAbsolute(path))
         null
     else
@@ -3062,11 +3572,11 @@ fn resolvePathForOpening(
 
     const base = terminal_pwd orelse return null;
     const resolved = try std.fs.path.resolve(self.alloc, &.{ base, path });
-    std.fs.accessAbsolute(resolved, .{}) catch {
+    std.Io.Dir.accessAbsolute(global.io(), resolved, .{}) catch {
         self.alloc.free(resolved);
         return null;
     };
-    return resolved;
+    return .{ .path = resolved };
 }
 
 /// Whether this pane runs WSL, as its launch command says
@@ -3077,14 +3587,23 @@ pub fn launchesWsl(self: *const Surface) bool {
     };
 }
 
+/// The distribution named by `-d`/`--distribution` in this pane's `wsl.exe`
+/// launch command, or null when the pane is not WSL or its distribution is
+/// implicit (`termio.Exec.wslDistro`).
+pub fn wslDistro(self: *const Surface) ?[]const u8 {
+    return switch (self.io.backend) {
+        .exec => |*exec| exec.wslDistro(),
+    };
+}
+
 test "only a pane that is not WSL reads /c/x as C:\\x (#514)" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "a.txt", .data = "" });
-    const file = try tmp.dir.realpathAlloc(alloc, "a.txt");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "" });
+    const file = try tmp.dir.realPathFileAlloc(std.testing.io, "a.txt", alloc);
     defer alloc.free(file);
     if (!configpkg.windows_shell.isDriveAbsolutePath(file)) return error.SkipZigTest;
     const text = try internal_os.local_path.testMsysPath(alloc, "", file);
@@ -3098,24 +3617,78 @@ test "only a pane that is not WSL reads /c/x as C:\\x (#514)" {
     surface.io.backend = .{ .exec = undefined };
 
     surface.io.backend.exec.subprocess.wsl_launch = false;
-    const got = try surface.resolvePathForOpening(text);
-    defer if (got) |p| alloc.free(p);
-    try std.testing.expect(got != null);
-    try std.testing.expect(std.ascii.eqlIgnoreCase(file, got.?));
+    const got = try surface.resolvePathForOpening(text) orelse return error.TestExpectedLink;
+    defer got.deinit(alloc);
+    try std.testing.expect(std.ascii.eqlIgnoreCase(file, got.path));
 
     // In WSL `/c/x` is a Linux path: left to the opener as written, as before.
     surface.io.backend.exec.subprocess.wsl_launch = true;
     try std.testing.expect(try surface.resolvePathForOpening(text) == null);
 }
 
+test "link text hands the opener the file and the line and column it named" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "main.zig", .data = "" });
+    const file = try tmp.dir.realPathFileAlloc(std.testing.io, "main.zig", alloc);
+    defer alloc.free(file);
+    if (!configpkg.windows_shell.isDriveAbsolutePath(file)) return error.SkipZigTest;
+
+    const Hook = struct {
+        var url_buf: [1024]u8 = undefined;
+        var url_len: usize = 0;
+        var location: ?internal_os.local_path.Location = null;
+        var count: usize = 0;
+
+        fn open(_: *Surface, action: apprt.action.OpenUrl) anyerror!void {
+            count += 1;
+            if (action.url.len > url_buf.len) return error.TestUrlTooLong;
+            @memcpy(url_buf[0..action.url.len], action.url);
+            url_len = action.url.len;
+            location = action.location;
+        }
+    };
+    Hook.count = 0;
+    test_open_url = &Hook.open;
+    defer test_open_url = null;
+
+    // Absolute text never reads the pwd, so the surface needs only its
+    // allocator and its launch.
+    const surface = try alloc.create(Surface);
+    defer alloc.destroy(surface);
+    surface.alloc = alloc;
+    surface.io.backend = .{ .exec = undefined };
+    surface.io.backend.exec.subprocess.wsl_launch = false;
+
+    const located = try std.fmt.allocPrint(alloc, "{s}:142:9", .{file});
+    defer alloc.free(located);
+    try surface.openLinkText(located);
+    try std.testing.expectEqual(@as(usize, 1), Hook.count);
+    try std.testing.expectEqualStrings(file, Hook.url_buf[0..Hook.url_len]);
+    try std.testing.expectEqualDeep(@as(?internal_os.local_path.Location, .{ .line = 142, .col = 9 }), Hook.location);
+
+    // Text with no location, or that names no file, carries none.
+    const missing = try std.fmt.allocPrint(alloc, "{s}.missing:3", .{file});
+    defer alloc.free(missing);
+    for ([_][]const u8{ file, missing }) |text| {
+        try surface.openLinkText(text);
+        try std.testing.expectEqualStrings(text, Hook.url_buf[0..Hook.url_len]);
+        try std.testing.expect(Hook.location == null);
+    }
+    try std.testing.expectEqual(@as(usize, 3), Hook.count);
+}
+
 /// Returns the x/y coordinate of where the IME (Input Method Editor)
 /// keyboard should be rendered.
-pub fn imePoint(self: *const Surface) apprt.IMEPos {
+pub fn imePoint(self: *Surface) apprt.IMEPos {
     // Our sizes are all scaled so we need to send the unscaled values back.
     const content_scale = self.rt_surface.getContentScale() catch .{ .x = 1, .y = 1 };
 
-    self.renderer_state.mutex.lock();
-    defer self.renderer_state.mutex.unlock();
+    self.renderer_state.lockDemand();
+    defer self.renderer_state.unlockDemand();
     // TODO: need to handle when scrolling and the cursor is not
     // in the visible portion of the screen.
     const cursor = self.renderer_state.terminal.screens.active.cursor;
@@ -3250,34 +3823,18 @@ fn clipboardWrite(self: *const Surface, data: []const u8, loc: apprt.Clipboard) 
         return;
     }
 
-    const dec = std.base64.standard.Decoder;
-
-    // Build buffer
-    const size = dec.calcSizeForSlice(data) catch |err| switch (err) {
-        error.InvalidPadding => {
-            log.info("application sent invalid base64 data for OSC 52", .{});
-            return;
-        },
-
-        // Should not be reachable but don't want to risk it.
-        else => return,
-    };
-    var buf = try self.alloc.allocSentinel(u8, size, 0);
+    // Decode with the SIMD decoder, strict per the Kitty clipboard
+    // spec that also governs OSC 52 base64 handling: a request with
+    // characters outside the base64 alphabet is discarded entirely
+    // (never partially decoded), while a missing-padding tail is
+    // tolerated since OSC 52 has no way to report errors.
+    var buf = try self.alloc.allocSentinel(u8, simd.base64.maxLen(data), 0);
     defer self.alloc.free(buf);
-    buf[buf.len] = 0;
-
-    // Decode
-    dec.decode(buf, data) catch |err| switch (err) {
-        // Ignore this. It is possible to actually have valid data and
-        // get this error, so we allow it.
-        error.InvalidPadding => {},
-
-        else => {
-            log.info("application sent invalid base64 data for OSC 52", .{});
-            return;
-        },
+    const decoded = simd.base64.decodeStrict(data, buf, .optional) catch {
+        log.info("application sent invalid base64 data for OSC 52", .{});
+        return;
     };
-    assert(buf[buf.len] == 0);
+    buf[decoded.len] = 0;
 
     // When clipboard-write is "ask" a prompt is displayed to the user asking
     // them to confirm the clipboard access. Each app runtime handles this
@@ -3286,7 +3843,7 @@ fn clipboardWrite(self: *const Surface, data: []const u8, loc: apprt.Clipboard) 
     const backing = self.osc52ClipboardBacking(loc);
     self.rt_surface.setClipboard(backing, &.{.{
         .mime = "text/plain",
-        .data = buf,
+        .data = buf[0..decoded.len :0],
     }}, confirm) catch |err| {
         log.err("error setting clipboard string err={}", .{err});
         return;
@@ -3426,40 +3983,69 @@ fn copySelectionToClipboards(
     return copied;
 }
 
-/// Set the selection contents.
+/// Set the active selection and notify the apprt on a genuine state
+/// transition. All selection mutations route through here rather than
+/// `screen.select` directly so the notification fires consistently. To
+/// also copy per `copy_on_select`, use `setSelectionAndCopy`.
 ///
 /// This must be called with the renderer mutex held.
 fn setSelection(self: *Surface, sel_: ?terminal.Selection) !void {
+    // Compute the transition before `select` below, which untracks (frees)
+    // the previous selection's tracked pins; reading them after would be a
+    // use-after-free.
+    const prev_ = self.io.terminal.screens.active.selection;
+    const changed = changed: {
+        const prev = prev_ orelse break :changed sel_ != null;
+        const sel = sel_ orelse break :changed true;
+        break :changed !sel.eql(prev);
+    };
+
     try self.io.terminal.screens.active.select(sel_);
 
-    // If copy on select is false then exit early.
-    if (self.config.copy_on_select == .false) return;
+    if (changed) {
+        _ = self.rt_app.performAction(
+            .{ .surface = self },
+            .selection_changed,
+            {},
+        ) catch |err| {
+            log.warn("apprt failed selection_changed notification err={}", .{err});
+        };
+    }
+}
 
-    // Set our selection clipboard. If the selection is cleared we do not
-    // clear the clipboard.
-    const sel = sel_ orelse return;
+/// Set a selection and, per `copy_on_select`, copy it to the clipboard.
+/// For committing selection gestures (mouse release, select-all binding).
+///
+/// This must be called with the renderer mutex held.
+fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
+    try self.setSelection(sel);
 
     switch (self.config.copy_on_select) {
-        .false => unreachable, // handled above with an early exit
+        .none => {},
 
-        // Both standard and selection clipboards are set.
-        .clipboard => {
+        // The selection clipboard is set if supported, otherwise nothing is copied.
+        .primary => {
             _ = try self.copySelectionToClipboards(
                 sel,
-                &.{ .standard, .selection },
+                &.{.selection},
                 .mixed,
             );
         },
 
-        // The selection clipboard is set if supported, otherwise the standard.
-        .true => {
-            const clipboard: apprt.Clipboard = if (self.rt_surface.supportsClipboard(.selection))
-                .selection
-            else
-                .standard;
+        // Only the standard clipboard is set.
+        .clipboard => {
             _ = try self.copySelectionToClipboards(
                 sel,
-                &.{clipboard},
+                &.{.standard},
+                .mixed,
+            );
+        },
+
+        // Both standard and selection clipboards are set.
+        .both => {
+            _ = try self.copySelectionToClipboards(
+                sel,
+                &.{ .standard, .selection },
                 .mixed,
             );
         },
@@ -3495,6 +4081,10 @@ test "Surface: typing redraws only what it changed on screen" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
+    // Typing runs on the app thread (PLAN.md §2.7 RQ8).
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
     // Only what dropping the selection, scrolling, a mods change and queueing
     // a render read is set; the rest is zeroed so that a new read of an unset
     // pointer faults instead of reading garbage.
@@ -3505,14 +4095,14 @@ test "Surface: typing redraws only what it changed on screen" {
     defer alloc.destroy(rt_surface);
     @memset(std.mem.asBytes(rt_surface), 0);
     surface.rt_surface = rt_surface;
-    surface.config.copy_on_select = .false;
+    surface.config.copy_on_select = .none;
     surface.config.selection_clear_on_typing = true;
     surface.config.scroll_to_bottom = .{ .keystroke = true };
     surface.renderer_thread.wakeup = try @TypeOf(surface.renderer_thread.wakeup).init();
     defer surface.renderer_thread.wakeup.deinit();
-    surface.io.terminal = try .init(alloc, .{ .cols = 10, .rows = 3 });
+    surface.io.terminal = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
     defer surface.io.terminal.deinit(alloc);
-    var mutex: std.Thread.Mutex = .{};
+    var mutex: rendererpkg.StateMutex = .{};
     surface.renderer_state.mutex = &mutex;
     surface.renderer_state.terminal = &surface.io.terminal;
     const t = &surface.io.terminal;
@@ -3656,8 +4246,8 @@ test "Surface: resizes inside a batch reach termio once, with the final size and
 
     // Outside a batch a resize goes straight to termio.
     try surface.resizeWithIoMode(.{ .width = 300, .height = 200 }, .queue);
-    try testing.expectEqual(@as(u32, 300), queue.pop().?.resize.screen.width);
-    try testing.expect(queue.pop() == null);
+    try testing.expectEqual(@as(u32, 300), queue.pop(testing.io).?.resize.screen.width);
+    try testing.expect(queue.pop(testing.io) == null);
 
     // A DPI change: the size in the old cells, the new cells, the new size.
     surface.beginResizeBatch();
@@ -3666,13 +4256,13 @@ test "Surface: resizes inside a batch reach termio once, with the final size and
     surface.size.cell = .{ .width = 14, .height = 31 };
     try surface.resizeWithIoMode(.{ .width = 500, .height = 310 }, .queue);
     surface.endResizeBatch();
-    try testing.expect(queue.pop() == null);
+    try testing.expect(queue.pop(testing.io) == null);
     surface.endResizeBatch();
-    const size = queue.pop().?.resize;
+    const size = queue.pop(testing.io).?.resize;
     try testing.expectEqual(@as(u32, 500), size.screen.width);
     try testing.expectEqual(@as(u32, 310), size.screen.height);
     try testing.expectEqual(@as(u32, 14), size.cell.width);
-    try testing.expect(queue.pop() == null);
+    try testing.expect(queue.pop(testing.io) == null);
 }
 
 /// Hold the terminal's resizes until `endResizeBatch`, which sends one with
@@ -3695,17 +4285,15 @@ fn queueResize(self: *Surface) void {
 
 /// Change the cell size for the terminal grid. This can happen as
 /// a result of changing the font size at runtime.
-fn setCellSize(self: *Surface, size: rendererpkg.CellSize) void {
-    // Update our cell size within our size struct
-    self.size.cell = size;
-    self.balancePaddingIfNeeded();
+fn setCellSize(self: *Surface, next: rendererpkg.Size, resize_window: bool) void {
+    self.size = next;
     self.syncBenchmarkMemoryGeometry();
 
     // Notify the terminal
     self.queueResize();
 
     // Update our terminal default size if necessary.
-    self.recomputeInitialSize(.queue) catch |err| {
+    self.recomputeInitialSize(.queue, resize_window) catch |err| {
         // We don't treat this as a fatal error because not setting
         // an initial size shouldn't stop our terminal from working.
         log.warn("unable to recompute initial window size: {}", .{err});
@@ -3716,16 +4304,24 @@ fn setCellSize(self: *Surface, size: rendererpkg.CellSize) void {
     _ = self.rt_app.performAction(
         .{ .surface = self },
         .cell_size,
-        .{ .width = size.width, .height = size.height },
+        .{ .width = next.cell.width, .height = next.cell.height },
     ) catch |err| {
         log.warn("unable to notify the window of the new cell size: {}", .{err});
     };
 }
 
-/// Change the font size.
-///
+const FontChange = enum { automatic, zoom, reset };
+
+/// After a resize at 430,686 cells, input to a WSL pane took up to
+/// 47 seconds. Budget 256K cells for interactive zoom. Smaller panes
+/// can still reach 1 pt and an already oversized grid can shrink.
+fn exceedsZoomLimit(current: rendererpkg.GridSize, next: rendererpkg.GridSize) bool {
+    const cells = @as(u64, next.columns) * next.rows;
+    return cells > 256 * 1024 and cells > @as(u64, current.columns) * current.rows;
+}
+
 /// This can only be called from the main thread.
-pub fn setFontSize(self: *Surface, size: font.face.DesiredSize) !void {
+fn setFontSize(self: *Surface, size: font.face.DesiredSize, change: FontChange) !void {
     log.debug("set font size size={}", .{size.points});
 
     // We need to build up a new font stack for this font size.
@@ -3735,11 +4331,21 @@ pub fn setFontSize(self: *Surface, size: font.face.DesiredSize) !void {
     );
     errdefer self.app.font_grid_set.deref(font_grid_key);
 
-    // Set our cell size
-    self.setCellSize(.{
+    var next = self.size;
+    next.cell = .{
         .width = font_grid.metrics.cell_width,
         .height = font_grid.metrics.cell_height,
-    });
+    };
+    self.balancePaddingIfNeeded(&next);
+    if (change != .automatic and exceedsZoomLimit(self.size.grid(), next.grid())) {
+        self.app.font_grid_set.deref(font_grid_key);
+        return;
+    }
+
+    // Manual changes update the reset target without reapplying startup
+    // dimensions to a window the user may have resized.
+    self.setCellSize(next, change == .automatic);
+    if (change != .automatic) self.font_size_adjusted = change == .zoom;
 
     // Only record the new DPI once the fallible font update succeeds.
     // Otherwise contentScaleCallback would skip a retry after a failure.
@@ -3776,6 +4382,25 @@ fn queueRender(self: *Surface) !void {
     try self.renderer_thread.wakeup.notify();
 }
 
+/// Called by the apprt when the surface's display is realized.
+/// Notifies the renderer so it can begin rendering.
+/// Safe to call from the main thread.
+pub fn displayRealized(self: *Surface) !void {
+    try self.renderer.displayRealized();
+}
+
+/// Called by the apprt when the surface's display is unrealized (the surface
+/// is being destroyed or reparented). Safe to call from the main thread.
+pub fn displayUnrealized(self: *Surface) void {
+    self.renderer.displayUnrealized();
+
+    // Wake the render thread so it notices `display_realized` is now false
+    // and releases GPU resources (swap chain and shaders).
+    self.renderer_thread.wakeup.notify() catch |err| {
+        log.warn("failed to notify renderer thread of unrealize err={}", .{err});
+    };
+}
+
 pub fn sizeCallback(self: *Surface, size: apprt.SurfaceSize) !void {
     // Crash metadata in case we crash in here
     crash.sentry.thread_state = self.crashThreadState();
@@ -3810,7 +4435,7 @@ const ResizeIoMode = enum {
 fn resizeWithIoMode(self: *Surface, size: rendererpkg.ScreenSize, io_mode: ResizeIoMode) !void {
     // Save our screen size
     self.size.screen = size;
-    self.balancePaddingIfNeeded();
+    self.balancePaddingIfNeeded(&self.size);
     self.syncBenchmarkMemoryGeometry();
 
     // Recalculate our grid size. Because Ghostty supports fluid resizing,
@@ -3833,12 +4458,12 @@ fn resizeWithIoMode(self: *Surface, size: rendererpkg.ScreenSize, io_mode: Resiz
 }
 
 /// Recalculate the balanced padding if needed.
-fn balancePaddingIfNeeded(self: *Surface) void {
+fn balancePaddingIfNeeded(self: *Surface, size: *rendererpkg.Size) void {
     if (self.config.window_padding_balance == .false) return;
     const content_scale = try self.rt_surface.getContentScale();
     const x_dpi = content_scale.x * font.face.default_dpi;
     const y_dpi = content_scale.y * font.face.default_dpi;
-    self.size.balancePadding(self.config.scaledPadding(x_dpi, y_dpi), self.config.window_padding_balance);
+    size.balancePadding(self.config.scaledPadding(x_dpi, y_dpi), self.config.window_padding_balance);
 }
 
 /// Called to set the preedit state for character input. Preedit is used
@@ -3875,8 +4500,8 @@ pub fn preeditCaretCallback(
     crash.sentry.thread_state = self.crashThreadState();
     defer crash.sentry.thread_state = null;
 
-    self.renderer_state.mutex.lock();
-    defer self.renderer_state.mutex.unlock();
+    self.renderer_state.lockDemand();
+    defer self.renderer_state.unlockDemand();
 
     // We clear our selection when ANY OF:
     // 1. We have an existing preedit
@@ -3923,7 +4548,7 @@ fn preeditFromText(
     var it = view.iterator();
 
     const Codepoint = rendererpkg.State.Preedit.Codepoint;
-    var codepoints: std.ArrayListUnmanaged(Codepoint) = .{};
+    var codepoints: std.ArrayListUnmanaged(Codepoint) = .empty;
     defer codepoints.deinit(alloc);
     // Kept codepoints before the caret and before each end of the target.
     var kept_before_caret: usize = 0;
@@ -4238,8 +4863,8 @@ pub fn keyCallback(
     }
     // If we allow KAM and KAM is enabled then we do nothing.
     if (self.config.vt_kam_allowed) {
-        self.renderer_state.mutex.lock();
-        defer self.renderer_state.mutex.unlock();
+        self.renderer_state.lockDemand();
+        defer self.renderer_state.unlockDemand();
         if (self.io.terminal.modes.get(.disable_keyboard)) return .consumed;
     }
 
@@ -4270,8 +4895,8 @@ pub fn keyCallback(
         {
             // Refresh our link state
             const pos = self.rt_surface.getCursorPos() catch break :mouse_mods;
-            self.renderer_state.mutex.lock();
-            defer self.renderer_state.mutex.unlock();
+            self.renderer_state.lockDemand();
+            defer self.renderer_state.unlockDemand();
             self.mouseRefreshLinks(
                 pos,
                 self.posToViewport(pos.x, pos.y),
@@ -4376,8 +5001,8 @@ pub fn keyCallback(
     // some data to send to the pty, then we move the viewport down to the
     // bottom. We also clear the selection for any key other then modifiers.
     if (keyWriteIsTyping(event)) {
-        self.renderer_state.mutex.lock();
-        defer self.renderer_state.mutex.unlock();
+        self.renderer_state.lockDemand();
+        defer self.renderer_state.unlockDemand();
         try self.dropSelectionAndScrollForTyping(event.key == .escape);
     }
 
@@ -4429,6 +5054,7 @@ fn maybeHandleBinding(
     }
 
     // Find an entry in the keybind set that matches our event.
+    var pop_once_table = false;
     const entry: input.Binding.Set.Entry = entry: {
         // Handle key sequences first.
         if (self.keyboard.sequence_set) |set| {
@@ -4474,9 +5100,14 @@ fn maybeHandleBinding(
                     // Note: we may want to change the semantics here to
                     // remove this table no matter where it is in the stack,
                     // maybe.
-                    if (table.once and i == 0) _ = try self.performBindingAction(
-                        .deactivate_key_table,
-                    );
+                    //
+                    // Deactivated below, once the binding's actions are
+                    // copied (`dispatchLeaf`), or once a leader key's
+                    // sequence is set up (`startLeader`), so a failed copy
+                    // or setup leaves the table up.
+                    // (A press has already dropped its own consumed-press
+                    // entry and retained release above.)
+                    pop_once_table = table.once and i == 0;
 
                     break :entry v;
                 }
@@ -4491,14 +5122,13 @@ fn maybeHandleBinding(
     // Determine if this entry has an action or if its a leader key.
     const leaf: input.Binding.Set.GenericLeaf = switch (entry.value_ptr.*) {
         .leader => |set| {
-            // Setup the next set we'll look at, storing this event so that we
-            // can drain and encode on invalid. We don't need to cap this
-            // because it is naturally capped by the config validation.
-            try self.keyboard.enterSequence(
-                self.alloc,
-                set,
-                try self.encodeKey(event, insp_ev),
-            );
+            // Set up the sequence, then deactivate a one-shot table
+            // (`startLeader`), so a failed setup leaves the table up.
+            try startLeader(self, LeaderSequence{
+                .set = set,
+                .event = event,
+                .insp_ev = insp_ev,
+            }, pop_once_table);
 
             // Start or continue our key sequence
             _ = self.rt_app.performAction(
@@ -4518,76 +5148,35 @@ fn maybeHandleBinding(
         inline .leaf, .leaf_chained => |leaf| leaf.generic(),
     };
 
-    // consumed determines if the input is consumed or if we continue
-    // encoding the key (if we have a key to encode).
-    const consumed = consumed: {
-        // If the consumed flag is explicitly set, then we are consumed.
-        if (leaf.flags.consumed) break :consumed true;
-
-        // If the global or all flag is set, we always consume.
-        if (leaf.flags.global or leaf.flags.all) break :consumed true;
-
-        break :consumed false;
-    };
-
-    // We have an action, so at this point we're handling SOMETHING so
-    // we reset the last trigger to null. We only set this if we actually
-    // perform an action (below)
-    self.keyboard.last_trigger = null;
-
-    // An action also always resets the sequence set.
-    self.keyboard.sequence_set = null;
-
-    // Setup our actions
-    const actions = leaf.actionsSlice();
-
-    // Attempt to perform the action
-    log.debug("key event binding flags={} action={any}", .{
-        leaf.flags,
-        actions,
-    });
-    const performed = performed: {
-        // If this is a global or all action, then we perform it on
-        // the app and it applies to every surface.
-        if (leaf.flags.global or leaf.flags.all) {
-            self.app.performAllChainedAction(
-                self.rt_app,
-                actions,
-            );
-
-            // "All" actions are always performed since they are global.
-            break :performed true;
-        }
-
-        // Perform each action. We are performed if ANY of the chained
-        // actions perform.
-        var performed: bool = false;
-        for (actions) |action| {
-            if (self.performBindingAction(action)) |v| {
-                performed = performed or v;
-            } else |err| {
-                log.info(
-                    "key binding action failed action={t} err={}",
-                    .{ action, err },
-                );
-            }
-        }
-
-        break :performed performed;
-    };
-
-    if (performed) {
-        // If we performed an action and it was a closing action,
-        // our "self" pointer is not safe to use anymore so we need to
-        // just exit immediately.
-        for (actions) |action| if (closingAction(action)) {
+    // Setup and perform our actions (`dispatchLeaf`). They run from a
+    // copy in this arena, not from the binding storage, which an action
+    // can free while the chain still runs. The arena outlives `self`
+    // safely: it holds only the allocator, which belongs to the app.
+    var actions_arena: std.heap.ArenaAllocator = .init(self.alloc);
+    defer actions_arena.deinit();
+    const dispatch = switch (try dispatchLeaf(
+        self,
+        actions_arena.allocator(),
+        leaf,
+        pop_once_table,
+    )) {
+        // A closing action ran, so our "self" pointer is not safe to
+        // use anymore and we need to just exit immediately.
+        .closed => {
             log.debug("key binding is a closing binding, halting key event processing", .{});
             return .closed;
-        };
+        },
+        .done => |done| done,
+    };
+    // The actions that ran: the chain ends at an action that closed the
+    // surface or left it, or after an undo or redo that detached it
+    // (`mayDetachCaller`), so the ones after it count for nothing below.
+    const actions = dispatch.reached;
 
+    switch (dispatch.outcome) {
         // If our action was "ignore" then we return the special input
         // effect of "ignored".
-        for (actions) |action| if (action == .ignore) {
+        .ignored => {
             // If we're in a sequence, clear it.
             self.endKeySequence(.drop, .retain);
 
@@ -4604,54 +5193,55 @@ fn maybeHandleBinding(
             }
 
             return .ignored;
-        };
+        },
+
+        // If we have the performable flag and the action was not performed,
+        // then we act as though a binding didn't exist.
+        .unbound => {
+            // If we're in a sequence, we treat this as if we pressed a key
+            // that doesn't exist in the sequence. Reset our sequence and flush
+            // any queued events.
+            self.endKeySequence(.flush, .retain);
+
+            return null;
+        },
+
+        // If we consume this event, then we are done. If we don't consume
+        // it, we processed the action but we still want to process our
+        // encodings, too.
+        .consumed => {
+            // If we had queued events, we deinit them since we consumed
+            self.endKeySequence(.drop, .retain);
+
+            // Store our last trigger so we don't encode the release event
+            const identity = KeyPressIdentity.fromEvent(event);
+            self.keyboard.last_trigger = identity;
+            if (event.action == .press) {
+                try self.keyboard.rememberConsumedPress(self.alloc, identity);
+            }
+
+            if (insp_ev) |ev| {
+                // Only the names: the actions' payloads are in this call's
+                // arena, which goes on return.
+                ev.binding = bindingTags(self.alloc, actions) catch |err| binding: {
+                    log.warn(
+                        "error allocating binding action for inspector err={}",
+                        .{err},
+                    );
+                    break :binding &.{};
+                };
+            }
+            return .consumed;
+        },
+
+        // If we didn't perform OR we didn't consume, then we want to
+        // encode any queued events for a sequence.
+        .encode => {
+            self.endKeySequence(.flush, .retain);
+
+            return null;
+        },
     }
-
-    // If we have the performable flag and the action was not performed,
-    // then we act as though a binding didn't exist.
-    if (leaf.flags.performable and !performed) {
-        // If we're in a sequence, we treat this as if we pressed a key
-        // that doesn't exist in the sequence. Reset our sequence and flush
-        // any queued events.
-        self.endKeySequence(.flush, .retain);
-
-        return null;
-    }
-
-    // If we consume this event, then we are done. If we don't consume
-    // it, we processed the action but we still want to process our
-    // encodings, too.
-    if (consumed) {
-        // If we had queued events, we deinit them since we consumed
-        self.endKeySequence(.drop, .retain);
-
-        // Store our last trigger so we don't encode the release event
-        const identity = KeyPressIdentity.fromEvent(event);
-        self.keyboard.last_trigger = identity;
-        if (event.action == .press) {
-            try self.keyboard.rememberConsumedPress(self.alloc, identity);
-        }
-
-        if (insp_ev) |ev| {
-            ev.binding = self.alloc.dupe(
-                input.Binding.Action,
-                actions,
-            ) catch |err| binding: {
-                log.warn(
-                    "error allocating binding action for inspector err={}",
-                    .{err},
-                );
-                break :binding &.{};
-            };
-        }
-        return .consumed;
-    }
-
-    // If we didn't perform OR we didn't consume, then we want to
-    // encode any queued events for a sequence.
-    self.endKeySequence(.flush, .retain);
-
-    return null;
 }
 
 fn copyModeStartPin(
@@ -4664,10 +5254,10 @@ fn copyModeStartPin(
 
 test "copy mode starts at a visible cursor or the viewport edge" {
     const testing = std.testing;
-    var screen = try terminal.Screen.init(testing.allocator, .{
+    var screen = try terminal.Screen.init(testing.io, testing.allocator, .{
         .cols = 8,
         .rows = 4,
-        .max_scrollback = 0,
+        .max_scrollback_bytes = 0,
     });
     defer screen.deinit();
     try screen.testWriteString("one\ntwo\nthree");
@@ -4845,7 +5435,7 @@ test "copy mode remains active while a duplicate table is still stacked" {
 fn finishCopyMode(self: *Surface) !void {
     if (!self.copy_mode_active) return;
     self.copy_mode_active = false;
-    self.renderer_state.mutex.lock();
+    self.renderer_state.mutex.lockUncancelable();
     const screens = &self.io.terminal.screens;
     if (self.copy_mode_screen) |key| {
         if (screens.get(key)) |screen| screen.clearSelection();
@@ -4886,7 +5476,7 @@ fn startCopyMode(self: *Surface) anyerror!bool {
     if (self.copy_mode_active) return false;
     if (self.config.keybind.tables.getPtr(copy_mode_table_name) == null) return false;
 
-    self.renderer_state.mutex.lock();
+    self.renderer_state.mutex.lockUncancelable();
     const screens = &self.io.terminal.screens;
     const copy_screen_key = screens.active_key;
     const screen: *terminal.Screen = screens.active;
@@ -4903,7 +5493,7 @@ fn startCopyMode(self: *Surface) anyerror!bool {
     self.copy_mode_screen = copy_screen_key;
     self.renderer_state.mutex.unlock();
     errdefer {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         if (self.io.terminal.screens.get(copy_screen_key)) |copy_screen| {
             copy_screen.clearSelection();
         }
@@ -5149,9 +5739,9 @@ fn encodeKey(
     return write_req;
 }
 
-fn encodeKeyOpts(self: *const Surface) input.key_encode.Options {
-    self.renderer_state.mutex.lock();
-    defer self.renderer_state.mutex.unlock();
+fn encodeKeyOpts(self: *Surface) input.key_encode.Options {
+    self.renderer_state.lockDemand();
+    defer self.renderer_state.unlockDemand();
     const t = &self.io.terminal;
     var opts: input.key_encode.Options = .fromTerminal(t);
     opts.windows_legacy = builtin.os.tag == .windows;
@@ -5182,6 +5772,15 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
     if (self.visible == visible) return;
     self.visible = visible;
 
+    // Update the terminal state for synchronous queries, then notify the IO
+    // thread so it can emit a mode 2033 report when enabled (termio gates
+    // the mode, which cannot be set while 2033 is unavailable:
+    // `termio.StreamHandler.report_visibility_available`).
+    self.renderer_state.mutex.lockUncancelable();
+    const report = termio.Termio.occlusionReport(&self.io.terminal, visible);
+    self.renderer_state.mutex.unlock();
+    if (report) |message| self.queueIo(message, .unlocked);
+
     self.renderer_thread.send(.{
         .visible = visible,
     });
@@ -5196,6 +5795,11 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
 /// Host visibility, independent of the active tab or renderer occlusion.
 pub fn ptyVisibilityCallback(self: *Surface, visible: bool) void {
     self.queueIo(.{ .pty_visibility = visible }, .unlocked);
+}
+
+/// The surface's tab moved to another top-level window, `owner`.
+pub fn ptyOwnerCallback(self: *Surface, owner: *anyopaque) void {
+    self.queueIo(.{ .pty_owner = @intFromPtr(owner) }, .unlocked);
 }
 
 pub fn focusCallback(self: *Surface, focused: bool) !void {
@@ -5301,7 +5905,7 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
 
     // Update the focus state and notify the terminal
     {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         self.io.terminal.flags.focused = focused;
         self.renderer_state.mutex.unlock();
         self.queueIo(.{ .focused = focused }, .unlocked);
@@ -5465,7 +6069,7 @@ pub fn scrollCallback(
     // log.info("SCROLL: delta_y={} delta_x={}", .{ y.delta, x.delta });
 
     {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
 
         // If we have an active mouse reporting mode, clear the selection.
@@ -5561,8 +6165,8 @@ pub fn contentScaleCallback(self: *Surface, content_scale: apprt.ContentScale) !
     // Update our font size which is dependent on the DPI
     const size = size: {
         var size = self.font_size;
-        size.xdpi = @intFromFloat(x_dpi);
-        size.ydpi = @intFromFloat(y_dpi);
+        size.xdpi = @intFromFloat(@round(x_dpi));
+        size.ydpi = @intFromFloat(@round(y_dpi));
         break :size size;
     };
 
@@ -5582,7 +6186,7 @@ pub fn contentScaleCallback(self: *Surface, content_scale: apprt.ContentScale) !
         self.size.padding = self.config.scaledPadding(x_dpi, y_dpi);
     }
 
-    self.setFontSize(size) catch |err| {
+    self.setFontSize(size, .automatic) catch |err| {
         self.size.padding = previous_padding;
         return err;
     };
@@ -5597,6 +6201,12 @@ pub fn contentScaleCallback(self: *Surface, content_scale: apprt.ContentScale) !
 fn isMouseReporting(self: *const Surface) bool {
     return self.config.mouse_reporting and
         self.io.terminal.flags.mouse_event != .none;
+}
+
+pub fn mouseReportingActive(self: *Surface) bool {
+    self.renderer_state.mutex.lockUncancelable();
+    defer self.renderer_state.mutex.unlock();
+    return self.isMouseReporting();
 }
 
 fn mouseReport(
@@ -5674,7 +6284,7 @@ fn mouseShiftCapture(self: *const Surface, lock: bool) bool {
         .false, .true => {},
     }
 
-    if (lock) self.renderer_state.mutex.lock();
+    if (lock) self.renderer_state.mutex.lockUncancelable();
     defer if (lock) self.renderer_state.mutex.unlock();
 
     // If the terminal explicitly requests it then we always allow it
@@ -5696,7 +6306,7 @@ fn mouseShiftCapture(self: *const Surface, lock: bool) bool {
 /// Returns true if the mouse is currently captured by the terminal
 /// (i.e. reporting events).
 pub fn mouseCaptured(self: *Surface) bool {
-    self.renderer_state.mutex.lock();
+    self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
     return self.io.terminal.flags.mouse_event != .none;
 }
@@ -5722,7 +6332,7 @@ pub fn mouseButtonCallback(
     }
 
     // Always record our latest mouse state
-    self.mouse.click_state[@intCast(@intFromEnum(button))] = action;
+    self.mouse.click_state[@intCast(@backingInt(button))] = action;
 
     // Always show the mouse again if it is hidden
     if (self.mouse.hidden) self.showMouse();
@@ -5753,20 +6363,13 @@ pub fn mouseButtonCallback(
 
             // If we are within the interval that the click would register
             // an increment then we do not extend the selection.
-            if (std.time.Instant.now()) |now| {
-                const since = now.since(self.mouse.left_click_time);
-                if (since <= self.config.mouse_interval) {
+            {
+                const since = self.mouse.left_click_time.untilNow(global.io(), .awake);
+                if (since.toNanoseconds() <= self.config.mouse_interval) {
                     // Click interval very short, we may be increasing
                     // click counts so we don't extend the selection.
                     break :extend_selection;
                 }
-            } else |err| {
-                // This is a weird behavior, I think either behavior is actually
-                // fine. This failure should be exceptionally rare anyways.
-                // My thinking here is that we can't be sure if we should extend
-                // the selection or not so we just don't.
-                log.warn("failed to get time, not extending selection err={}", .{err});
-                break :extend_selection;
             }
 
             const pos = try self.rt_surface.getCursorPos();
@@ -5776,56 +6379,86 @@ pub fn mouseButtonCallback(
     }
 
     if (button == .left and action == .release) {
-        // Stop selection scrolling when releasing the left mouse button
-        // but only when selection scrolling is active.
-        if (self.selection_scroll_active) {
-            self.queueIo(
-                .{ .selection_scroll = false },
-                .unlocked,
-            );
-        }
-
-        // The selection clipboard is only updated for left-click drag when
-        // the left button is released. This is to avoid the clipboard
-        // being updated on every mouse move which would be noisy.
-        if (self.config.copy_on_select != .false) {
-            self.renderer_state.mutex.lock();
+        // The renderer state mutex is held across the whole release
+        // (upstream 33f155880). A link under the pointer is only resolved
+        // and copied under it (`linkAtLocked`) and opened after the unlock
+        // (`processLinks`): the mutex is not recursive, and the opener must
+        // not run under it (PKG-23).
+        const link: ?OpenLink = released: {
+            self.renderer_state.mutex.lockUncancelable();
             defer self.renderer_state.mutex.unlock();
-            const prev_ = self.io.terminal.screens.active.selection;
-            if (prev_) |prev| {
-                try self.setSelection(terminal.Selection.init(
-                    prev.start(),
-                    prev.end(),
-                    prev.rectangle,
-                ));
-            }
-        }
 
-        // Handle link clicking. We want to do this before we do mouse
-        // reporting or any other mouse handling because a successfully
-        // clicked link will swallow the event.
-        if (self.mouse.over_link) {
-            const pos = try self.rt_surface.getCursorPos();
-            if (self.processLinks(pos)) |processed| {
-                if (processed) return true;
+            // Stop selection scrolling when releasing the left mouse button
+            // but only when selection scrolling is active.
+            if (self.selection_scroll_active) {
+                self.queueIo(
+                    .{ .selection_scroll = false },
+                    .locked,
+                );
+            }
+
+            // The selection clipboard is only updated for left-click drag when
+            // the left button is released. This is to avoid the clipboard
+            // being updated on every mouse move which would be noisy.
+            if (self.config.copy_on_select != .none) {
+                const prev_ = self.io.terminal.screens.active.selection;
+                if (prev_) |prev| {
+                    try self.setSelectionAndCopy(terminal.Selection.init(
+                        prev.start(),
+                        prev.end(),
+                        prev.rectangle,
+                    ));
+                }
+            }
+
+            // Handle link clicking. We want to do this before we do mouse
+            // reporting or any other mouse handling because a successfully
+            // clicked link will swallow the event.
+            if (self.mouse.over_link) {
+                // We are holding the renderer lock, but this should just be
+                // a cached value.
+                const pos = try self.rt_surface.getCursorPos();
+                if (self.linkAtLocked(pos)) |found| {
+                    if (found) |copied| break :released copied;
+                } else |err| {
+                    log.warn("error processing links err={}", .{err});
+                }
+            }
+
+            // Handle prompt clicking. If we released our mouse on a prompt
+            // and we support some kind of click events, then we need to
+            // move to it.
+            if (self.maybePromptClick()) |handled| {
+                if (handled) return true;
+            } else |err| {
+                log.warn("error processing prompt click err={}", .{err});
+            }
+            break :released null;
+        };
+
+        if (link) |copied| {
+            defer copied.deinit(self.alloc);
+            if (self.processLinks(copied)) |_| {
+                return true;
             } else |err| {
                 log.warn("error processing links err={}", .{err});
             }
-        }
 
-        // Handle prompt clicking. If we released our mouse on a prompt
-        // and we support some kind of click events, then we need to
-        // move to it.
-        if (self.maybePromptClick()) |handled| {
-            if (handled) return true;
-        } else |err| {
-            log.warn("error processing prompt click err={}", .{err});
+            // A link that did not open leaves the release to a prompt click,
+            // as it did when the link was opened under the release's lock.
+            self.renderer_state.mutex.lockUncancelable();
+            defer self.renderer_state.mutex.unlock();
+            if (self.maybePromptClick()) |handled| {
+                if (handled) return true;
+            } else |err| {
+                log.warn("error processing prompt click err={}", .{err});
+            }
         }
     }
 
     // Report mouse events if enabled
     {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
         if (self.isMouseReporting()) report: {
             // If we have shift-pressed and we aren't allowed to capture it,
@@ -5879,7 +6512,7 @@ pub fn mouseButtonCallback(
     // For left button clicks we always record some information for
     // selection/highlighting purposes.
     if (button == .left and action == .press) click: {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
         const t: *terminal.Terminal = self.renderer_state.terminal;
         const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
@@ -5930,12 +6563,13 @@ pub fn mouseButtonCallback(
         self.mouse.left_click_ypos = pos.y;
 
         // Setup our click counter and timer
-        if (std.time.Instant.now()) |now| {
+        {
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
             // If we have mouse clicks, then we check if the time elapsed
             // is less than and our interval and if so, increase the count.
             if (self.mouse.left_click_count > 0) {
-                const since = now.since(self.mouse.left_click_time);
-                if (since > self.config.mouse_interval) {
+                const since = self.mouse.left_click_time.durationTo(now);
+                if (since.toNanoseconds() > self.config.mouse_interval) {
                     self.mouse.left_click_count = 0;
                 }
             }
@@ -5945,27 +6579,24 @@ pub fn mouseButtonCallback(
 
             // We only support up to triple-clicks.
             if (self.mouse.left_click_count > 3) self.mouse.left_click_count = 1;
-        } else |err| {
-            self.mouse.left_click_count = 1;
-            log.err("error reading time, mouse multi-click won't work err={}", .{err});
         }
 
-        // In all cases below, we set the selection directly rather than use
-        // `setSelection` because we want to avoid copying the selection
-        // to the selection clipboard. For left mouse clicks we only set
-        // the clipboard on release.
+        // In all cases below we use `setSelection`, not
+        // `setSelectionAndCopy`, to avoid copying the selection to the
+        // selection clipboard. For left mouse clicks we only set the
+        // clipboard on release.
         switch (self.mouse.left_click_count) {
             // Single click
             1 => {
                 if (self.copy_mode_active) {
-                    try self.io.terminal.screens.active.select(
+                    try self.setSelection(
                         terminal.Selection.init(pin.*, pin.*, false),
                     );
                     self.copy_mode_screen = self.io.terminal.screens.active_key;
                     try self.queueRender();
                 } else if (self.io.terminal.screens.active.selection != null) {
                     // Outside copy mode a single click clears selection.
-                    try self.io.terminal.screens.active.select(null);
+                    try self.setSelection(null);
                     try self.queueRender();
                 }
             },
@@ -5989,7 +6620,7 @@ pub fn mouseButtonCallback(
                     break :sel self.io.terminal.screens.active.selectWord(pin.*, self.config.selection_word_chars);
                 };
                 if (sel_) |sel| {
-                    try self.io.terminal.screens.active.select(sel);
+                    try self.setSelection(sel);
                     if (self.copy_mode_active) {
                         self.copy_mode_screen = self.io.terminal.screens.active_key;
                     }
@@ -6004,7 +6635,7 @@ pub fn mouseButtonCallback(
                 else
                     self.io.terminal.screens.active.selectLine(.{ .pin = pin.* });
                 if (sel_) |sel| {
-                    try self.io.terminal.screens.active.select(sel);
+                    try self.setSelection(sel);
                     if (self.copy_mode_active) {
                         self.copy_mode_screen = self.io.terminal.screens.active_key;
                     }
@@ -6017,14 +6648,28 @@ pub fn mouseButtonCallback(
         }
     }
 
-    // Middle-click pastes from our selection clipboard
-    if (button == .middle and action == .press) {
-        const clipboard: apprt.Clipboard = if (self.rt_surface.supportsClipboard(.selection))
-            .selection
-        else
-            .standard;
-        _ = try self.startClipboardRequest(clipboard, .{ .paste = {} });
-    }
+    // Middle-click paste source follows copy-on-select: when copy-on-select
+    // targets the selection clipboard, middle-click reads from it; when
+    // copy-on-select targets the system clipboard, middle-click reads from
+    // that instead. Falls back to the standard clipboard on platforms that
+    // do not support the selection clipboard. `clipboard-paste` always reads
+    // the system clipboard.
+    if (button == .middle and action == .press) switch (self.config.middle_click_action) {
+        .ignore => {},
+        .@"clipboard-paste" => {
+            _ = try self.startClipboardRequest(.standard, .{ .paste = .standard });
+        },
+        .@"primary-paste" => {
+            const clipboard: apprt.Clipboard = switch (self.config.copy_on_select) {
+                .clipboard => .standard,
+                .both, .primary, .none => if (self.rt_surface.supportsClipboard(.selection))
+                    .selection
+                else
+                    .standard,
+            };
+            _ = try self.startClipboardRequest(clipboard, .{ .paste = clipboard });
+        },
+    };
 
     // Right-click down selects word for context menus. If the apprt
     // doesn't implement context menus this can be a bit weird but they
@@ -6032,7 +6677,7 @@ pub fn mouseButtonCallback(
     // want to be careful in the future we can add a function to apprts
     // that let's us know.
     if (button == .right and action == .press) sel: {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
 
         // Get our viewport pin
@@ -6068,13 +6713,13 @@ pub fn mouseButtonCallback(
                 // If there is a link at this position, we want to
                 // select the link. Otherwise, select the word.
                 if (try self.linkAtPos(pos)) |link| {
-                    try self.setSelection(link.selection);
+                    try self.setSelectionAndCopy(link.selection);
                 } else {
                     const sel = screen.selectWord(
                         pin,
                         self.config.selection_word_chars,
                     ) orelse break :sel;
-                    try self.setSelection(sel);
+                    try self.setSelectionAndCopy(sel);
                 }
                 if (self.copy_mode_active) {
                     self.copy_mode_screen = self.io.terminal.screens.active_key;
@@ -6110,8 +6755,8 @@ pub fn mouseButtonCallback(
                 // Pasting can trigger a lock grab in complete clipboard
                 // request so we need to unlock.
                 self.renderer_state.mutex.unlock();
-                defer self.renderer_state.mutex.lock();
-                _ = try self.startClipboardRequest(.standard, .paste);
+                defer self.renderer_state.mutex.lockUncancelable();
+                _ = try self.startClipboardRequest(.standard, .{ .paste = .standard });
 
                 // We don't need to clear selection because we didn't have
                 // one to begin with.
@@ -6125,8 +6770,8 @@ pub fn mouseButtonCallback(
                 // Pasting can trigger a lock grab in complete clipboard
                 // request so we need to unlock.
                 self.renderer_state.mutex.unlock();
-                defer self.renderer_state.mutex.lock();
-                _ = try self.startClipboardRequest(.standard, .paste);
+                defer self.renderer_state.mutex.lockUncancelable();
+                _ = try self.startClipboardRequest(.standard, .{ .paste = .standard });
             },
         }
 
@@ -6137,9 +6782,9 @@ pub fn mouseButtonCallback(
     return false;
 }
 
+/// Requires the renderer state mutex is held.
 fn maybePromptClick(self: *Surface) !bool {
-    self.renderer_state.mutex.lock();
-    defer self.renderer_state.mutex.unlock();
+    self.renderer_state.mutex.assertHeld();
     const t: *terminal.Terminal = self.renderer_state.terminal;
     const screen: *terminal.Screen = t.screens.active;
 
@@ -6223,7 +6868,7 @@ fn maybePromptClick(self: *Surface) !bool {
                 },
             };
             var data: termio.Message.WriteReq.Small.Array = undefined;
-            const resp = try std.fmt.bufPrint(
+            const resp = try std.mem.print(
                 &data,
                 "\x1B[<0;{d};{d}M",
                 .{ pos_vp.x + 1, y },
@@ -6280,14 +6925,18 @@ test "Surface: the release of a press reported to a program is not a prompt clic
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    var t: terminal.Terminal = try .init(alloc, .{ .cols = 20, .rows = 4 });
+    // A click runs on the app thread (PLAN.md §2.7 RQ8).
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    var t: terminal.Terminal = try .init(std.testing.io, alloc, .{ .cols = 20, .rows = 4 });
     defer t.deinit(alloc);
     {
         var stream = t.vtStream();
         defer stream.deinit();
         stream.nextSlice("\x1b]133;A;cl=line\x07> \x1b]133;B\x07hello");
     }
-    var mutex: std.Thread.Mutex = .{};
+    var mutex: rendererpkg.StateMutex = .{};
 
     // Only the fields a prompt click reads are set; the rest is zeroed.
     const rt_surface = try alloc.create(apprt.runtime.Surface);
@@ -6309,12 +6958,368 @@ test "Surface: the release of a press reported to a program is not a prompt clic
     // thread is needed.
     surface.readonly = true;
 
+    // maybePromptClick requires the renderer state mutex held.
+    mutex.lockUncancelable();
+    defer mutex.unlock();
+
     // Reporting a press zeroes the click count: its release is reported too.
     try testing.expect(!try surface.maybePromptClick());
 
     // An unreported click at the prompt moves the cursor.
     surface.mouse.left_click_count = 1;
     try testing.expect(try surface.maybePromptClick());
+}
+
+/// A Surface for the mouse tests below, zeroed but for what a click or a
+/// drag reads: the terminal (40x6 cells of 10x20 px) and its renderer state
+/// mutex, a default derived config with its links, the cursor position the
+/// Win32 surface caches, an apprt that only `setSelection`'s
+/// `selection_changed` reaches (Win32 ignores it), and `readonly`, so a
+/// prompt click's arrow keys are dropped instead of queued for an IO
+/// thread. Nothing may reach the clipboard: a test that selects text keeps
+/// copy-on-select off.
+const TestMouseSurface = struct {
+    alloc: Allocator,
+    mutex: rendererpkg.StateMutex,
+    config: configpkg.Config,
+    derived: DerivedConfig,
+    rt_app: *apprt.runtime.App,
+    rt_surface: *apprt.runtime.Surface,
+    surface: *Surface,
+
+    fn create(
+        alloc: Allocator,
+        copy_on_select: configpkg.CopyOnSelect,
+        vt: []const u8,
+    ) !*TestMouseSurface {
+        if (comptime !@hasField(apprt.runtime.Surface, "cursor_pos")) return error.SkipZigTest;
+
+        const self = try alloc.create(TestMouseSurface);
+        errdefer alloc.destroy(self);
+        self.alloc = alloc;
+        self.mutex = .{};
+        self.config = try configpkg.Config.default(alloc);
+        errdefer self.config.deinit();
+        self.derived = try DerivedConfig.init(alloc, &self.config);
+        errdefer self.derived.deinit();
+        self.rt_app = try alloc.create(apprt.runtime.App);
+        errdefer alloc.destroy(self.rt_app);
+        @memset(std.mem.asBytes(self.rt_app), 0);
+        self.rt_surface = try alloc.create(apprt.runtime.Surface);
+        errdefer alloc.destroy(self.rt_surface);
+        @memset(std.mem.asBytes(self.rt_surface), 0);
+        self.surface = try alloc.create(Surface);
+        errdefer alloc.destroy(self.surface);
+        @memset(std.mem.asBytes(self.surface), 0);
+
+        const surface = self.surface;
+        surface.alloc = alloc;
+        surface.rt_app = self.rt_app;
+        surface.rt_surface = self.rt_surface;
+        surface.renderer_state.mutex = &self.mutex;
+        surface.config = self.derived;
+        surface.config.copy_on_select = copy_on_select;
+        surface.config.link_osc8 = true;
+        surface.config.cursor_click_to_move = true;
+        surface.readonly = true;
+        surface.size = .{
+            .screen = .{ .width = 400, .height = 120 },
+            .cell = .{ .width = 10, .height = 20 },
+            .padding = .{},
+        };
+        surface.io.terminal = try .init(std.testing.io, alloc, .{ .cols = 40, .rows = 6 });
+        errdefer surface.io.terminal.deinit(alloc);
+        surface.renderer_state.terminal = &surface.io.terminal;
+        var stream = surface.io.terminal.vtStream();
+        defer stream.deinit();
+        stream.nextSlice(vt);
+        return self;
+    }
+
+    fn destroy(self: *TestMouseSurface) void {
+        const alloc = self.alloc;
+        self.surface.io.terminal.deinit(alloc);
+        alloc.destroy(self.surface);
+        alloc.destroy(self.rt_surface);
+        alloc.destroy(self.rt_app);
+        self.derived.deinit();
+        self.config.deinit();
+        alloc.destroy(self);
+    }
+
+    /// Puts the pointer over the middle of cell (`x`, `y`) and returns
+    /// where it is.
+    fn at(self: *TestMouseSurface, x: u16, y: u16) apprt.CursorPos {
+        self.rt_surface.cursor_pos = .{
+            .x = @as(f32, @floatFromInt(x)) * 10 + 5,
+            .y = @as(f32, @floatFromInt(y)) * 20 + 10,
+        };
+        return self.rt_surface.cursor_pos;
+    }
+
+    /// Presses and releases the left button over cell (`x`, `y`) on a
+    /// worker thread and waits 5 s for it. A click that does not finish
+    /// panics, naming the test, and does not return: an error would run
+    /// the test's cleanup, which would free the mutex the stuck worker
+    /// waits on.
+    fn click(self: *TestMouseSurface, comptime name: []const u8, x: u16, y: u16) !bool {
+        _ = self.at(x, y);
+        var job: Click = .{ .surface = self.surface };
+        const thread = try std.Thread.spawn(.{}, Click.run, .{&job});
+        job.done.waitTimeout(std.testing.io, .{ .duration = .{
+            .raw = .fromSeconds(5),
+            .clock = .awake,
+        } }) catch @panic(name ++ ": deadlock");
+        thread.join();
+        return job.result;
+    }
+
+    const Click = struct {
+        surface: *Surface,
+        done: std.Io.Event = .unset,
+        result: anyerror!bool = false,
+
+        fn run(job: *Click) void {
+            defer job.done.set(std.testing.io);
+            // As the app thread: a click's callbacks take the renderer
+            // state mutex, and the stand-in opener tries it (PLAN.md §2.7
+            // RQ9, §19.5).
+            const app_thread = thread_role.enter(.ui);
+            defer app_thread.exit();
+            const surface = job.surface;
+            if (surface.mouseButtonCallback(.press, .left, surface.mouse.mods)) |_| {} else |err| {
+                job.result = err;
+                return;
+            }
+            job.result = surface.mouseButtonCallback(.release, .left, surface.mouse.mods);
+        }
+    };
+};
+
+/// Stands in for the apprt's opener in the left release tests: it records
+/// what it was asked to open, and whether its caller held the renderer
+/// state mutex.
+const TestLinkOpener = struct {
+    var count: usize = 0;
+    var held: bool = false;
+    var kind: apprt.action.OpenUrl.Kind = .unknown;
+    var url_buf: [64]u8 = undefined;
+    var url_len: usize = 0;
+
+    /// When set, every open is recorded and then refused, as the Win32
+    /// opener refuses a target its gate does not pass.
+    var refuse: bool = false;
+
+    fn install() void {
+        count = 0;
+        held = false;
+        url_len = 0;
+        refuse = false;
+        test_open_url = &open;
+    }
+
+    fn uninstall() void {
+        test_open_url = null;
+    }
+
+    fn open(surface: *Surface, action: apprt.action.OpenUrl) anyerror!void {
+        // The mutex is not recursive, so its holder cannot take it again;
+        // nothing else takes it while a test click runs.
+        const mutex = surface.renderer_state.mutex;
+        if (mutex.tryLock()) mutex.unlock() else held = true;
+        count += 1;
+        kind = action.kind;
+        url_len = @min(action.url.len, url_buf.len);
+        @memcpy(url_buf[0..url_len], action.url[0..url_len]);
+        if (refuse) return error.TestOpenRefused;
+    }
+
+    fn url() []const u8 {
+        return url_buf[0..url_len];
+    }
+};
+
+/// A left release over an OSC 8 link and over link text: the release holds
+/// the renderer state mutex (upstream 33f155880), the link is copied under
+/// it and opened after it.
+fn testLeftReleaseOverLink(comptime name: []const u8, copy_on_select: configpkg.CopyOnSelect) !void {
+    const testing = std.testing;
+    const fixture = try TestMouseSurface.create(
+        testing.allocator,
+        copy_on_select,
+        "\x1b]8;;https://example.com/osc8\x1b\\click here\x1b]8;;\x1b\\\r\n" ++
+            "see https://example.com/text",
+    );
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    surface.mouse.mods = input.ctrlOrSuper(.{});
+    TestLinkOpener.install();
+    defer TestLinkOpener.uninstall();
+
+    // An OSC 8 URI is page memory: it opens from a copy.
+    surface.mouse.over_link = true;
+    try testing.expect(try fixture.click(name, 2, 0));
+    try testing.expectEqual(1, TestLinkOpener.count);
+    try testing.expect(!TestLinkOpener.held);
+    try testing.expectEqual(apprt.action.OpenUrl.Kind.osc8, TestLinkOpener.kind);
+    try testing.expectEqualStrings("https://example.com/osc8", TestLinkOpener.url());
+
+    // Link text takes the mutex again to read the pwd before it opens.
+    surface.mouse.over_link = true;
+    try testing.expect(try fixture.click(name, 8, 1));
+    try testing.expectEqual(2, TestLinkOpener.count);
+    try testing.expect(!TestLinkOpener.held);
+    try testing.expectEqual(apprt.action.OpenUrl.Kind.unknown, TestLinkOpener.kind);
+    try testing.expectEqualStrings("https://example.com/text", TestLinkOpener.url());
+}
+
+/// A left release at the prompt moves the cursor under the release's own
+/// hold of the renderer state mutex, and opens nothing.
+fn testLeftReleaseAtPrompt(comptime name: []const u8, copy_on_select: configpkg.CopyOnSelect) !void {
+    const testing = std.testing;
+    const fixture = try TestMouseSurface.create(
+        testing.allocator,
+        copy_on_select,
+        "\x1b]133;A;cl=line\x07> \x1b]133;B\x07hello",
+    );
+    defer fixture.destroy();
+    TestLinkOpener.install();
+    defer TestLinkOpener.uninstall();
+
+    try testing.expect(try fixture.click(name, 4, 0));
+    try testing.expectEqual(0, TestLinkOpener.count);
+}
+
+test "Surface: a left release over a link opens it after the renderer lock" {
+    try testLeftReleaseOverLink("Surface: a left release over a link opens it after the renderer lock", .none);
+}
+
+test "Surface: a left release over a link with copy-on-select opens it after the renderer lock" {
+    try testLeftReleaseOverLink("Surface: a left release over a link with copy-on-select opens it after the renderer lock", .clipboard);
+}
+
+test "Surface: a left release at a prompt is a prompt click under the renderer lock" {
+    try testLeftReleaseAtPrompt("Surface: a left release at a prompt is a prompt click under the renderer lock", .none);
+}
+
+test "Surface: a left release at a prompt with copy-on-select is a prompt click under the renderer lock" {
+    try testLeftReleaseAtPrompt("Surface: a left release at a prompt with copy-on-select is a prompt click under the renderer lock", .clipboard);
+}
+
+test "Surface: a left release over a refused link in a prompt is a prompt click under a second lock" {
+    // Copy-on-select stays off: this click selects nothing, and a test
+    // must not reach the clipboard.
+    const testing = std.testing;
+    const fixture = try TestMouseSurface.create(
+        testing.allocator,
+        .none,
+        "\x1b]133;A;cl=line\x07> \x1b]133;B\x07open https://example.com/x",
+    );
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    surface.mouse.mods = input.ctrlOrSuper(.{});
+    TestLinkOpener.install();
+    defer TestLinkOpener.uninstall();
+    TestLinkOpener.refuse = true;
+
+    // The link opens after the release's lock and is refused; the release
+    // then falls back to the prompt click, which `maybePromptClick`
+    // handles only with the mutex held (`assertHeld`), so `true` here is
+    // that click: with no fallback the release is not consumed.
+    surface.mouse.over_link = true;
+    try testing.expect(try fixture.click(
+        "Surface: a left release over a refused link in a prompt is a prompt click under a second lock",
+        12,
+        0,
+    ));
+    try testing.expectEqual(1, TestLinkOpener.count);
+    try testing.expect(!TestLinkOpener.held);
+    try testing.expectEqual(apprt.action.OpenUrl.Kind.unknown, TestLinkOpener.kind);
+    try testing.expectEqualStrings("https://example.com/x", TestLinkOpener.url());
+}
+
+fn expectSelectionText(surface: *Surface, expected: []const u8) !void {
+    const screen = surface.io.terminal.screens.active;
+    const sel = screen.selection orelse return error.TestExpectedSelection;
+    const text = try screen.selectionString(std.testing.allocator, .{ .sel = sel, .trim = true });
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "Surface: a Ctrl+triple-click picks the output and a drag extends it by line" {
+    const testing = std.testing;
+
+    // Clicks and drags run on the app thread (PLAN.md §2.7 RQ8).
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    const fixture = try TestMouseSurface.create(
+        testing.allocator,
+        .none,
+        "\x1b]133;A\x07> \x1b]133;B\x07cmd1\r\n" ++
+            "\x1b]133;C\x07out1a\r\nout1b\r\n" ++
+            "\x1b]133;D;0\x07\x1b]133;A\x07> \x1b]133;B\x07cmd2\r\n" ++
+            "\x1b]133;C\x07out2\r\n" ++
+            "\x1b]133;D;0\x07\x1b]133;A\x07> \x1b]133;B\x07",
+    );
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    const ctrl = input.ctrlOrSuper(.{});
+    surface.mouse.mods = ctrl;
+    surface.config.mouse_interval = 500 * std.time.ns_per_ms;
+
+    // The third click, with Ctrl, picks the command output under it.
+    _ = fixture.at(1, 1);
+    for (0..3) |click| {
+        _ = try surface.mouseButtonCallback(.press, .left, ctrl);
+        if (click < 2) _ = try surface.mouseButtonCallback(.release, .left, ctrl);
+    }
+    try testing.expectEqual(3, surface.mouse.left_click_count);
+    try expectSelectionText(surface, "out1a\nout1b");
+
+    // A drag then extends it from the clicked line by whole lines (the
+    // fork's triple-click drag), not by output blocks: into the next
+    // prompt row, across it into the next output, to a prompt with no
+    // output after it, and up into the first prompt row.
+    try surface.cursorPosCallback(fixture.at(3, 3), ctrl);
+    try expectSelectionText(surface, "out1a\nout1b\n> cmd2");
+    try surface.cursorPosCallback(fixture.at(1, 4), ctrl);
+    try expectSelectionText(surface, "out1a\nout1b\n> cmd2\nout2");
+    try surface.cursorPosCallback(fixture.at(0, 5), ctrl);
+    try expectSelectionText(surface, "out1a\nout1b\n> cmd2\nout2\n>");
+    try surface.cursorPosCallback(fixture.at(3, 0), ctrl);
+    try expectSelectionText(surface, "cmd1\nout1a");
+
+    // The release keeps it: no prompt click, nothing to copy.
+    try testing.expect(!try surface.mouseButtonCallback(.release, .left, ctrl));
+    try expectSelectionText(surface, "cmd1\nout1a");
+}
+
+test "Surface: triple-click drag extends selection through blank line" {
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    const fixture = try TestMouseSurface.create(testing.allocator, .none, "alpha beta");
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    surface.config.mouse_interval = 500 * std.time.ns_per_ms;
+
+    _ = fixture.at(1, 0);
+    for (0..3) |click| {
+        _ = try surface.mouseButtonCallback(.press, .left, .{});
+        if (click < 2) _ = try surface.mouseButtonCallback(.release, .left, .{});
+    }
+    try testing.expectEqual(3, surface.mouse.left_click_count);
+    try surface.cursorPosCallback(fixture.at(2, 1), .{});
+
+    const screen = surface.io.terminal.screens.active;
+    const selection = screen.selection.?;
+    try testing.expectEqualDeep(screen.pages.pin(.{ .viewport = .{} }).?, selection.start());
+    try testing.expectEqualDeep(screen.pages.pin(.{ .viewport = .{
+        .x = 39,
+        .y = 1,
+    } }).?, selection.end());
 }
 
 const Link = struct {
@@ -6380,7 +7385,7 @@ test "Surface: link-osc8 = false finds no OSC 8 link, only the text's own" {
         .cell = .{ .width = 10, .height = 10 },
         .padding = .{},
     };
-    surface.io.terminal = try .init(alloc, .{ .cols = 40, .rows = 2 });
+    surface.io.terminal = try .init(std.testing.io, alloc, .{ .cols = 40, .rows = 2 });
     defer surface.io.terminal.deinit(alloc);
     surface.renderer_state.terminal = &surface.io.terminal;
     {
@@ -6433,12 +7438,10 @@ fn linkAtPin(
         .semantic_prompt_boundary = true,
     }) orelse return null;
 
-    var strmap: terminal.StringMap = undefined;
-    self.alloc.free(try screen.selectionString(self.alloc, .{
+    const strmap = try screen.selectionStringMap(self.alloc, .{
         .sel = line,
         .trim = false,
-        .map = &strmap,
-    }));
+    });
     defer strmap.deinit(self.alloc);
 
     for (self.config.links) |link| {
@@ -6479,7 +7482,7 @@ test "Surface: a link does not run from a prompt into the command after it" {
     @memset(std.mem.asBytes(surface), 0);
     surface.alloc = alloc;
     surface.config.links = derived.links;
-    surface.io.terminal = try .init(alloc, .{ .cols = 40, .rows = 3 });
+    surface.io.terminal = try .init(std.testing.io, alloc, .{ .cols = 40, .rows = 3 });
     defer surface.io.terminal.deinit(alloc);
     surface.renderer_state.terminal = &surface.io.terminal;
     {
@@ -6531,46 +7534,67 @@ fn mouseModsWithCapture(self: *Surface, mods: input.Mods) input.Mods {
     return final;
 }
 
-/// Attempt to invoke the action of any link that is under the
-/// given position.
-///
-/// Takes the renderer state mutex itself, so the caller must not hold it.
-/// The link is resolved and copied out of the terminal under the mutex,
-/// because the IO thread prunes and reuses the pages it lives in. It is
-/// opened after the mutex is released, because the Win32 opener runs
-/// ShellExecuteW, which can pump messages.
-fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
-    const action: input.Link.Action, const target: [:0]const u8 = target: {
-        self.renderer_state.mutex.lock();
-        defer self.renderer_state.mutex.unlock();
-        const link = try self.linkAtPos(pos) orelse return false;
-        const url: [:0]const u8 = switch (link.action) {
-            .open => try self.io.terminal.screens.active.selectionString(self.alloc, .{
-                .sel = link.selection,
-                .trim = false,
-            }),
+/// A link's target, copied out of the terminal by `linkAtLocked` for
+/// `processLinks` to open once the renderer state mutex is released.
+const OpenLink = struct {
+    action: input.Link.Action,
+    target: [:0]const u8,
 
-            // The URI is a slice of page memory, so it must be copied.
-            ._open_osc8 => try self.alloc.dupeZ(u8, self.osc8URI(link.selection.start()) orelse {
-                log.warn("failed to get URI for OSC8 hyperlink", .{});
-                return false;
-            }),
-        };
-        break :target .{ link.action, url };
-    };
-    defer self.alloc.free(target);
-
-    switch (action) {
-        .open => try self.openLinkText(target),
-        ._open_osc8 => try self.openUrl(.{ .kind = .osc8, .url = target }),
+    fn deinit(self: OpenLink, alloc: Allocator) void {
+        alloc.free(self.target);
     }
-    return true;
+};
+
+/// Resolve the link under the given position, if any, and copy its target
+/// out of the terminal: the IO thread prunes and reuses the pages it lives
+/// in, and an OSC 8 URI is a slice of page memory.
+///
+/// Requires the renderer state mutex held.
+fn linkAtLocked(self: *Surface, pos: apprt.CursorPos) !?OpenLink {
+    self.renderer_state.mutex.assertHeld();
+    const link = try self.linkAtPos(pos) orelse return null;
+    const target: [:0]const u8 = switch (link.action) {
+        .open => try self.io.terminal.screens.active.selectionString(self.alloc, .{
+            .sel = link.selection,
+            .trim = false,
+        }),
+
+        // The URI is a slice of page memory, so it must be copied.
+        ._open_osc8 => try self.alloc.dupeSentinel(u8, self.osc8URI(link.selection.start()) orelse {
+            log.warn("failed to get URI for OSC8 hyperlink", .{});
+            return null;
+        }, 0),
+    };
+    return .{ .action = link.action, .target = target };
 }
+
+/// Invoke the action of a link that `linkAtLocked` copied.
+///
+/// Takes no lock itself, and must be called without the renderer state
+/// mutex held: link text takes the mutex to read the pwd
+/// (`openLinkText`), and the opener must never run under it. On Win32 the
+/// opener (`App.openLink`) checks the target, may ask in the confirm
+/// overlay, and leaves the open itself to the message loop
+/// (`App.deferShellRequest`), because ShellExecuteW pumps messages.
+fn processLinks(self: *Surface, link: OpenLink) !void {
+    switch (link.action) {
+        .open => try self.openLinkText(link.target),
+        ._open_osc8 => try self.openUrl(.{ .kind = .osc8, .url = link.target }),
+    }
+}
+
+/// A test's stand-in for the apprt's opener: when set, `openUrl` hands it
+/// the action and opens nothing.
+var test_open_url: ?*const fn (*Surface, apprt.action.OpenUrl) anyerror!void = null;
 
 fn openUrl(
     self: *Surface,
     action: apprt.action.OpenUrl,
 ) !void {
+    if (comptime builtin.is_test) {
+        if (test_open_url) |open| return open(self, action);
+    }
+
     // If the apprt handles it then we're done.
     if (try self.rt_app.performAction(
         .{ .surface = self },
@@ -6583,7 +7607,6 @@ fn openUrl(
     // apprts to handle this themselves.
     log.warn("apprt did not handle open URL action, falling back to default opener", .{});
     try internal_os.open(
-        self.alloc,
         action.kind,
         action.url,
     );
@@ -6623,11 +7646,11 @@ pub fn mousePressureCallback(
     // If our left mouse button is pressed and we're entering a deep
     // click then we want to start a selection. We treat this as a
     // word selection since that is typical macOS behavior.
-    const left_idx = @intFromEnum(input.MouseButton.left);
+    const left_idx = @backingInt(input.MouseButton.left);
     if (self.mouse.click_state[left_idx] == .press and
         stage == .deep)
     select: {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
 
         // This should always be set in this state but we don't want
@@ -6637,7 +7660,7 @@ pub fn mousePressureCallback(
             pin.*,
             self.config.selection_word_chars,
         ) orelse break :select;
-        try self.io.terminal.screens.active.select(sel);
+        try self.setSelection(sel);
         try self.queueRender();
     }
 }
@@ -6686,7 +7709,7 @@ pub fn cursorPosCallback(
             try self.queueRender();
         }
 
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
 
         // No mouse point so we don't highlight links
@@ -6713,7 +7736,7 @@ pub fn cursorPosCallback(
     self.mouse.over_link = false;
 
     // We are reading/writing state for the remainder
-    self.renderer_state.mutex.lock();
+    self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
 
     // Stop selection scrolling when inside the viewport within a 1px buffer
@@ -6779,7 +7802,7 @@ pub fn cursorPosCallback(
         // since the spec (afaict) does not say...
         const button: ?input.MouseButton = button: for (self.mouse.click_state, 0..) |state, i| {
             if (state == .press)
-                break :button @enumFromInt(i);
+                break :button @fromBackingInt(@intCast(i));
         } else null;
 
         self.mouseReport(button, .motion, self.mouse.mods, pos);
@@ -6790,7 +7813,7 @@ pub fn cursorPosCallback(
     }
 
     // Handle cursor position for text selection
-    if (self.mouse.click_state[@intFromEnum(input.MouseButton.left)] == .press) select: {
+    if (self.mouse.click_state[@backingInt(input.MouseButton.left)] == .press) select: {
         // Left click pressed but count zero can happen if mouse reporting is on.
         // In this scenario, we mark the click state because we need that to
         // properly make some mouse reports, but we don't keep track of the
@@ -6882,13 +7905,13 @@ fn dragLeftClickDouble(
     // If our current mouse position is before the starting position,
     // then the selection start is the word nearest our current position.
     if (drag_pin.before(click_pin)) {
-        try self.io.terminal.screens.active.select(.init(
+        try self.setSelection(terminal.Selection.init(
             word_current.start(),
             word_start.end(),
             false,
         ));
     } else {
-        try self.io.terminal.screens.active.select(.init(
+        try self.setSelection(terminal.Selection.init(
             word_start.start(),
             word_current.end(),
             false,
@@ -6904,9 +7927,10 @@ fn dragLeftClickTriple(
     const screen: *terminal.Screen = self.io.terminal.screens.active;
     const click_pin = (self.mouse.activeLeftClickPin(&self.io.terminal.screens) orelse return).*;
 
-    // Get the line selection under our current drag point. If there isn't a
-    // line, do nothing.
-    const line = screen.selectLine(.{ .pin = drag_pin }) orelse return;
+    // A blank line is still a valid endpoint for a line-wise drag.
+    const line = screen.selectLine(.{ .pin = drag_pin }) orelse
+        screen.selectLine(.{ .pin = drag_pin, .whitespace = null }) orelse
+        return;
 
     // Get the selection under our click point. We first try to trim
     // whitespace if we've selected a word. But if no word exists then
@@ -6920,7 +7944,7 @@ fn dragLeftClickTriple(
     } else {
         sel.endPtr().* = line.end();
     }
-    try self.io.terminal.screens.active.select(sel);
+    try self.setSelection(sel);
 }
 
 fn dragLeftClickSingle(
@@ -6930,7 +7954,7 @@ fn dragLeftClickSingle(
 ) !void {
     // This logic is in a separate function so that it can be unit tested.
     const click_pin = self.mouse.activeLeftClickPin(&self.io.terminal.screens) orelse return;
-    try self.io.terminal.screens.active.select(mouseSelection(
+    try self.setSelection(mouseSelection(
         click_pin.*,
         drag_pin,
         @intFromFloat(@max(0.0, self.mouse.left_click_xpos)),
@@ -7180,6 +8204,13 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 profile_key,
             ),
 
+            // Send the result back to the window that ran the command.
+            .check_for_updates => return try self.rt_app.performAction(
+                .{ .surface = self },
+                .check_for_updates,
+                {},
+            ),
+
             // Undo and redo both support both surface and app targeting.
             // If we are triggering on a surface then we perform the
             // action with the surface target.
@@ -7210,14 +8241,20 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             .{ .name = name },
         ),
 
+        .prompt_save_layout => return try self.rt_app.performAction(
+            .{ .surface = self },
+            .prompt_save_layout,
+            {},
+        ),
+
         .csi, .esc => |data| {
             // We need to send the CSI/ESC sequence as a single write request.
             // If you split it across two then the shell can interpret it
             // as two literals.
             var buf: [128]u8 = undefined;
             const full_data = switch (action) {
-                .csi => try std.fmt.bufPrint(&buf, "\x1b[{s}", .{data}),
-                .esc => try std.fmt.bufPrint(&buf, "\x1b{s}", .{data}),
+                .csi => try std.mem.print(&buf, "\x1b[{s}", .{data}),
+                .esc => try std.mem.print(&buf, "\x1b{s}", .{data}),
                 else => unreachable,
             };
             self.queueIo(try termio.Message.writeReq(
@@ -7227,7 +8264,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             // CSI/ESC triggers a scroll.
             {
-                self.renderer_state.mutex.lock();
+                self.renderer_state.mutex.lockUncancelable();
                 defer self.renderer_state.mutex.unlock();
                 self.scrollToBottom() catch |err| {
                     log.warn("error scrolling to bottom err={}", .{err});
@@ -7236,8 +8273,9 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         },
 
         .text => |data| {
-            var stack = std.heap.stackFallback(256, self.alloc);
-            const alloc = stack.get();
+            var stack_buf: [256]u8 = undefined;
+            var stack: std.heap.BufferFirstAllocator = .init(&stack_buf, self.alloc);
+            const alloc = stack.allocator();
             const buf = try alloc.alloc(u8, data.len);
             defer alloc.free(buf);
             const text = configpkg.string.parse(buf, data) catch |err| {
@@ -7254,7 +8292,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             // Text triggers a scroll.
             {
-                self.renderer_state.mutex.lock();
+                self.renderer_state.mutex.lockUncancelable();
                 defer self.renderer_state.mutex.unlock();
                 self.scrollToBottom() catch |err| {
                     log.warn("error scrolling to bottom err={}", .{err});
@@ -7267,7 +8305,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             // in cursor keys mode. We're in "normal" mode if cursor
             // keys mode is NOT set.
             const normal = normal: {
-                self.renderer_state.mutex.lock();
+                self.renderer_state.mutex.lockUncancelable();
                 defer self.renderer_state.mutex.unlock();
 
                 // With the lock held, we must scroll to the bottom.
@@ -7279,11 +8317,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 break :normal !self.io.terminal.modes.get(.cursor_keys);
             };
 
-            if (normal) {
-                self.queueIo(.{ .write_stable = ck.normal }, .unlocked);
-            } else {
-                self.queueIo(.{ .write_stable = ck.application }, .unlocked);
-            }
+            self.queueIo(try cursorKeyWrite(self.alloc, ck, normal), .unlocked);
         },
 
         .reset => {
@@ -7296,16 +8330,11 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 };
             }
             {
-                self.renderer_state.mutex.lock();
+                self.renderer_state.mutex.lockUncancelable();
                 defer self.renderer_state.mutex.unlock();
-                const t = self.renderer_state.terminal;
-                // The pty does not see this reset. ConPTY asks for Win32 input
-                // mode once per session and again only after a RIS it parsed
-                // itself (adaptDispatch.cpp `HardReset`, `InjectionType::RIS`),
-                // so the mode it asked for survives a reset the user started.
-                const win32_input = t.modes.get(.win32_input);
-                t.fullReset();
-                t.modes.set(.win32_input, win32_input);
+                // The pty does not see this reset; it keeps the Win32 input
+                // mode ConPTY asked for (`StreamHandler.resetFromBinding`).
+                self.io.terminal_stream.handler.resetFromBinding();
             }
             // ConPTY's own buffer still holds the old screen and cursor.
             self.queueIo(.{ .pty_clear = .{ .keep_cursor_row = false } }, .unlocked);
@@ -7348,7 +8377,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .copy_to_clipboard => |format| {
             const copied = copied: {
-                self.renderer_state.mutex.lock();
+                self.renderer_state.mutex.lockUncancelable();
                 defer self.renderer_state.mutex.unlock();
 
                 if (self.copy_mode_active and
@@ -7387,7 +8416,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         },
 
         .copy_last_command_output => {
-            self.renderer_state.mutex.lock();
+            self.renderer_state.mutex.lockUncancelable();
             defer self.renderer_state.mutex.unlock();
 
             const output = try self.io.terminal.screens.active.lastCommandOutputString(
@@ -7425,7 +8454,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .insert_last_command => {
             const command = command: {
-                self.renderer_state.mutex.lock();
+                self.renderer_state.mutex.lockUncancelable();
                 defer self.renderer_state.mutex.unlock();
 
                 // Never type into an alternate-screen program (a TUI) and
@@ -7512,7 +8541,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             if (!self.mouse.over_link) return false;
             const pos = try self.rt_surface.getCursorPos();
 
-            self.renderer_state.mutex.lock();
+            self.renderer_state.mutex.lockUncancelable();
             defer self.renderer_state.mutex.unlock();
             if (try self.linkAtPos(pos)) |link_info| {
                 const url_text = switch (link_info.action) {
@@ -7533,7 +8562,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                             log.warn("failed to get URI for OSC8 hyperlink", .{});
                             return false;
                         };
-                        break :url_text try self.alloc.dupeZ(u8, uri);
+                        break :url_text try self.alloc.dupeSentinel(u8, uri, 0);
                     },
                 };
                 defer self.alloc.free(url_text);
@@ -7558,15 +8587,15 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             {},
         ),
 
-        .paste_from_clipboard => return try self.startClipboardRequest(
+        .paste_from_clipboard => return (try self.startClipboardRequest(
             .standard,
-            .{ .paste = {} },
-        ),
+            .{ .paste = .standard },
+        )) == .started,
 
-        .paste_from_selection => return try self.startClipboardRequest(
+        .paste_from_selection => return (try self.startClipboardRequest(
             .selection,
-            .{ .paste = {} },
-        ),
+            .{ .paste = .selection },
+        )) == .started,
 
         .increase_font_size => |delta| {
             // Max delta is somewhat arbitrary.
@@ -7577,10 +8606,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             // Max point size is somewhat arbitrary.
             var size = self.font_size;
             size.points = @min(size.points + clamped_delta, 255);
-            try self.setFontSize(size);
-
-            // Mark that we manually adjusted the font size
-            self.font_size_adjusted = true;
+            try self.setFontSize(size, .zoom);
         },
 
         .decrease_font_size => |delta| {
@@ -7591,10 +8617,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             var size = self.font_size;
             size.points = @max(1, size.points - clamped_delta);
-            try self.setFontSize(size);
-
-            // Mark that we manually adjusted the font size
-            self.font_size_adjusted = true;
+            try self.setFontSize(size, .zoom);
         },
 
         .reset_font_size => {
@@ -7602,10 +8625,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             var size = self.font_size;
             size.points = self.config.original_font_size;
-            try self.setFontSize(size);
-
-            // Reset font size also resets the manual adjustment state
-            self.font_size_adjusted = false;
+            try self.setFontSize(size, .reset);
         },
 
         .set_font_size => |points| {
@@ -7613,10 +8633,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             var size = self.font_size;
             size.points = std.math.clamp(points, 1.0, 255.0);
-            try self.setFontSize(size);
-
-            // Mark that we manually adjusted the font size
-            self.font_size_adjusted = true;
+            try self.setFontSize(size, .zoom);
         },
 
         .prompt_surface_title => return try self.rt_app.performAction(
@@ -7631,8 +8648,14 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             .tab,
         ),
 
+        .prompt_window_title => return try self.rt_app.performAction(
+            .{ .surface = self },
+            .prompt_title,
+            .window,
+        ),
+
         .set_surface_title => |v| {
-            const title = try self.alloc.dupeZ(u8, v);
+            const title = try self.alloc.dupeSentinel(u8, v, 0);
             defer self.alloc.free(title);
             return try self.rt_app.performAction(
                 .{ .surface = self },
@@ -7642,11 +8665,21 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         },
 
         .set_tab_title => |v| {
-            const title = try self.alloc.dupeZ(u8, v);
+            const title = try self.alloc.dupeSentinel(u8, v, 0);
             defer self.alloc.free(title);
             return try self.rt_app.performAction(
                 .{ .surface = self },
                 .set_tab_title,
+                .{ .title = title },
+            );
+        },
+
+        .set_window_title => |v| {
+            const title = try self.alloc.dupeSentinel(u8, v, 0);
+            defer self.alloc.free(title);
+            return try self.rt_app.performAction(
+                .{ .surface = self },
+                .set_window_title,
                 .{ .title = title },
             );
         },
@@ -7658,7 +8691,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             // alternate screen then clear screen does nothing so we want to
             // return false so the keybind can be unconsumed.
             {
-                self.renderer_state.mutex.lock();
+                self.renderer_state.mutex.lockUncancelable();
                 defer self.renderer_state.mutex.unlock();
                 if (self.io.terminal.screens.active_key == .alternate) return false;
             }
@@ -7690,7 +8723,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .scroll_to_row => |n| {
             {
-                self.renderer_state.mutex.lock();
+                self.renderer_state.mutex.lockUncancelable();
                 defer self.renderer_state.mutex.unlock();
                 const t: *terminal.Terminal = self.renderer_state.terminal;
                 t.screens.active.scroll(.{ .row = n });
@@ -7701,7 +8734,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .scroll_to_selection => {
             {
-                self.renderer_state.mutex.lock();
+                self.renderer_state.mutex.lockUncancelable();
                 defer self.renderer_state.mutex.unlock();
                 const sel = self.io.terminal.screens.active.selection orelse return false;
                 const tl = sel.topLeft(self.io.terminal.screens.active);
@@ -7787,7 +8820,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 .previous_tab => .previous,
                 .next_tab => .next,
                 .last_tab => .last,
-                .goto_tab => @enumFromInt(v),
+                .goto_tab => @fromBackingInt(@intCast(v)),
                 else => comptime unreachable,
             },
         ),
@@ -7796,6 +8829,12 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             .{ .surface = self },
             .move_tab,
             .{ .amount = position },
+        ),
+
+        .move_tab_to_new_window => return try self.rt_app.performAction(
+            .{ .surface = self },
+            .move_tab_to_new_window,
+            {},
         ),
 
         .new_split => |direction| return try self.rt_app.performAction(
@@ -7958,12 +8997,12 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         ),
 
         .select_all => {
-            self.renderer_state.mutex.lock();
+            self.renderer_state.mutex.lockUncancelable();
             defer self.renderer_state.mutex.unlock();
 
             const sel = self.io.terminal.screens.active.selectAll();
             if (sel) |s| {
-                try self.setSelection(s);
+                try self.setSelectionAndCopy(s);
                 try self.queueRender();
             }
         },
@@ -8113,7 +9152,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         },
 
         .adjust_selection => |direction| {
-            self.renderer_state.mutex.lock();
+            self.renderer_state.mutex.lockUncancelable();
             defer self.renderer_state.mutex.unlock();
 
             const screen: *terminal.Screen = self.io.terminal.screens.active;
@@ -8278,7 +9317,7 @@ pub fn setSearchQuery(
             terminal.search.Thread.threadMain,
             .{&state.state},
         );
-        state.thread.setName("search") catch {};
+        state.thread.setName(global.io(), "search") catch {};
 
         break :init state;
     };
@@ -8312,9 +9351,12 @@ pub fn setSearchQuery(
     return true;
 }
 
-/// Returns true if performing the given action result in closing
-/// the surface. This is used to determine if our self pointer is
-/// still valid after performing some binding action.
+/// The test stand-ins' model of an action that closes surfaces when it
+/// runs across the app (`all:`, `global:`): `close_surface`,
+/// `close_window` and every `close_tab`, since another surface's
+/// `close_tab:other` can close this one. No production path decides by it:
+/// the key handler asks whether the surface survived (`closeToken`), and on
+/// one surface stops at `closesCaller` and `mayDetachCaller` actions.
 fn closingAction(action: input.Binding.Action) bool {
     return switch (action) {
         .close_surface,
@@ -8324,6 +9366,915 @@ fn closingAction(action: input.Binding.Action) bool {
 
         else => false,
     };
+}
+
+/// Returns true if performing the given action on a surface can close
+/// that surface itself: `close_surface`, `close_window` and
+/// `close_tab:this`. `close_tab:other` and `close_tab:right` close only
+/// the tabs beside it (on Win32, `App.closeTab`), so they are not, though
+/// the test stand-ins' `closingAction` counts them as an app-wide close.
+///
+/// One that returns false had nothing to close, so the surface is still
+/// there; one that performs or fails may have freed it (`performChain`).
+fn closesCaller(action: input.Binding.Action) bool {
+    return switch (action) {
+        .close_surface, .close_window => true,
+        .close_tab => |mode| mode == .this,
+        else => false,
+    };
+}
+
+/// Returns true if performing the given action on a surface can take that
+/// surface out of every live tab without closing it: `undo` and `redo`
+/// replay structural history, so an undo of the split that made this pane
+/// (or a redo of its tab's close) detaches it, hidden, for the other
+/// direction. A detached pane is freed by whatever disposes that history
+/// next, and a later action in the same chain can (`reset`, `new_split`,
+/// anything that clears redo), so the chain must not run on it
+/// (`performChain`). Nothing else detaches the pane a key ran on: `move_tab`
+/// reorders its tab in its window, and `move_tab_to_new_window` only queues
+/// the move for the app's next pump turn (`App.requestTabMove`), so the pane
+/// stays in a live tab for the rest of the chain; the quick terminal toggle
+/// hides its window with the pane still in its tab, and `close_tab:this` is a
+/// `closesCaller` action.
+fn mayDetachCaller(action: input.Binding.Action) bool {
+    return switch (action) {
+        .undo, .redo => true,
+        else => false,
+    };
+}
+
+/// What running a key binding's actions on one surface came to.
+const ChainRun = struct {
+    /// An action that can close the surface ran and the surface is gone:
+    /// neither it nor the binding storage may be read again.
+    closed: bool = false,
+    /// At least one action performed.
+    performed: bool = false,
+    /// How many of the actions ran, from the first: all of them, unless an
+    /// action that can close the surface (`closesCaller`), or an undo or
+    /// redo that detached it (`mayDetachCaller`), ended the chain (it
+    /// counts as run).
+    reached: usize,
+};
+
+/// Performs a binding's `actions` in order on `target` (the surface; a
+/// stand-in in tests), each through `target.performBindingAction`. The
+/// chain is performed if ANY of its actions performs; a failing action is
+/// logged and the chain goes on.
+///
+/// The chain ends at its first action that can close this surface
+/// (`closesCaller`), and the actions after it are dropped: the close can
+/// free the surface before `performBindingAction` returns (on Win32 it
+/// does, synchronously), so nothing may run on it afterwards. Whether it
+/// did is not what the action returns: one that performed may have only
+/// opened a confirmation (and a cancelled one leaves the surface), and one
+/// that failed is usually rolled back (`close_tab:this`) but not always (a
+/// rollback that fails disposes the detached tab). So a
+/// `target.closeToken()` taken before the action asks the app's list of
+/// surfaces afterwards, without reading the surface: gone is `closed`, and
+/// neither `target` nor `actions` is read again; still there leaves the
+/// result to what performed, with that action counted as reached. The
+/// same check follows an action that can detach the surface
+/// (`mayDetachCaller`): if it is gone, or still there but in no live tab
+/// (`attached`), the chain ends there too.
+fn performChain(
+    target: anytype,
+    actions: []const input.Binding.Action,
+) ChainRun {
+    var performed: bool = false;
+    for (actions, 0..) |action, i| {
+        const closing = closesCaller(action);
+        const detaching = mayDetachCaller(action);
+        // Taken before the action, so the surface's fate can be read
+        // without reading the surface.
+        const token = if (closing or detaching) target.closeToken() else null;
+        const v = target.performBindingAction(action) catch |err| v: {
+            log.info(
+                "key binding action failed action={t} err={}",
+                .{ action, err },
+            );
+            break :v false;
+        };
+        if (closing or detaching) {
+            if (!token.?.survived()) return .{ .closed = true, .reached = i + 1 };
+            // Still there, but out of every live tab: nothing more may run
+            // on it, since the next action could free it.
+            if (closing or !token.?.attached()) {
+                return .{ .performed = performed or v, .reached = i + 1 };
+            }
+        }
+        performed = performed or v;
+    }
+
+    return .{ .performed = performed, .reached = actions.len };
+}
+
+/// What the key handler does with a key whose binding ran and whose
+/// surface is still there.
+const BindingOutcome = enum {
+    /// An `ignore` ran: swallow the key and its release.
+    ignored,
+    /// A `performable:` binding performed nothing: as if it were unbound.
+    unbound,
+    /// The binding consumes the key: swallow it and its release.
+    consumed,
+    /// The binding ran but does not consume the key: encode it too.
+    encode,
+};
+
+/// The key handler's decision for a binding with `flags` whose
+/// `reached` actions ran (only those count: an `ignore` a closing action
+/// dropped was not run).
+fn bindingOutcome(
+    flags: input.Binding.Flags,
+    performed: bool,
+    reached: []const input.Binding.Action,
+) BindingOutcome {
+    if (performed) {
+        for (reached) |action| if (action == .ignore) return .ignored;
+    }
+    if (flags.performable and !performed) return .unbound;
+    // If the consumed flag is explicitly set, then we are consumed. If the
+    // global or all flag is set, we always consume.
+    if (flags.consumed or flags.global or flags.all) return .consumed;
+    return .encode;
+}
+
+/// What `dispatchLeaf` left for the key handler.
+const Dispatch = union(enum) {
+    /// A closing action ran and the surface is gone.
+    closed,
+    done: struct {
+        /// What the key handler does with the key.
+        outcome: BindingOutcome,
+        /// The actions that ran, copied: the binding's actions up to the
+        /// closing action that ended the chain (or the undo or redo that
+        /// detached the surface, `mayDetachCaller`), or all of them. None
+        /// for a surface in no live tab, which runs no binding.
+        reached: []const input.Binding.Action,
+    },
+};
+
+/// Runs a binding's leaf on `target` (the surface; a stand-in in tests),
+/// unless the surface is in no live tab (`CloseToken.attached`), when it
+/// runs nothing. The binding's actions are copied into `alloc` (an arena)
+/// first, then a
+/// one-shot key table is deactivated (`pop_once_table`), the key state is
+/// reset for an action (`target.beginBindingActions`), and the actions run,
+/// across the app for a `global:` or `all:` binding
+/// (`target.performAllChainedAction`) and through `performChain`
+/// otherwise. It ends with the key handler's decision (`bindingOutcome`).
+///
+/// The copy comes first for two reasons. An action can free the binding
+/// storage the leaf borrows while the chain still runs (a reload replaces
+/// the config that owns it; on Win32 a closing action frees the surface and
+/// its config, synchronously), and the key handler reads the actions again
+/// afterwards. And a failed copy must change nothing the binding would:
+/// the one-shot table stays up, `last_trigger` and the sequence stay as
+/// the lookup left them (a press has already taken its own consumed-press
+/// entry and its retained release by then), and no action has run.
+fn dispatchLeaf(
+    target: anytype,
+    alloc: Allocator,
+    leaf: input.Binding.Set.GenericLeaf,
+    pop_once_table: bool,
+) !Dispatch {
+    // A key queued for a pane that is no longer in a live tab (an `undo`
+    // detached it for redo before the key was handled) runs no action: one
+    // that clears redo (`reset`, a single action too) would dispose the
+    // pane while it runs, and what follows would read it freed. No action
+    // runs, no one-shot table is deactivated, and the key state is not
+    // reset for one; the key is then handled as a consumed one (`.consumed`
+    // in `maybeHandleBinding`), which drops a pending sequence and sets
+    // `last_trigger` and the consumed press, so its release is swallowed
+    // too.
+    if (!target.closeToken().attached()) {
+        log.debug("key binding refused: the surface is in no live tab", .{});
+        return .{ .done = .{ .outcome = .consumed, .reached = &.{} } };
+    }
+
+    const actions = try leaf.cloneActions(alloc);
+
+    // If this is a one-shot activation AND its the currently active
+    // table, then we deactivate it now that the binding will run.
+    if (pop_once_table) _ = try target.performBindingAction(.deactivate_key_table);
+
+    target.beginBindingActions();
+
+    // Attempt to perform the action
+    log.debug("key event binding flags={} action={any}", .{
+        leaf.flags,
+        actions,
+    });
+
+    // If this is a global or all action, then we perform it on the app and
+    // it applies to every surface. "All" actions are always performed
+    // since they are global. The chain may close this surface with the
+    // others (another surface's `close_tab:other` can), or close nothing
+    // (`all:close_tab:right` in a window with one tab), so a token taken
+    // before it asks the app afterwards whether the surface is still there.
+    if (leaf.flags.global or leaf.flags.all) {
+        const token = target.closeToken();
+        target.performAllChainedAction(actions);
+        if (!token.survived()) return .closed;
+        return .{ .done = .{
+            .outcome = bindingOutcome(leaf.flags, true, actions),
+            .reached = actions,
+        } };
+    }
+
+    const run = performChain(target, actions);
+    if (run.closed) return .closed;
+    const reached = actions[0..run.reached];
+    return .{ .done = .{
+        .outcome = bindingOutcome(leaf.flags, run.performed, reached),
+        .reached = reached,
+    } };
+}
+
+/// Starts a key sequence at a leader key on `target` (the surface; a
+/// stand-in in tests): the sequence is set up first
+/// (`target.startSequence(sequence)`: the key encoded and queued, the next
+/// set entered), and only then is a one-shot key table deactivated
+/// (`pop_once_table`), so a setup that fails (an encoding or queue
+/// allocation) leaves the table up and no sequence entered.
+fn startLeader(
+    target: anytype,
+    sequence: anytype,
+    pop_once_table: bool,
+) !void {
+    try target.startSequence(sequence);
+
+    // A one-shot table ends when one of its keys is used, a leader key
+    // included.
+    if (pop_once_table) _ = try target.performBindingAction(.deactivate_key_table);
+}
+
+/// What a leader key needs to start its sequence (`startLeader`).
+const LeaderSequence = struct {
+    set: *input.Binding.Set,
+    event: input.KeyEvent,
+    insp_ev: ?*inspectorpkg.KeyEvent,
+};
+
+/// Sets up the next set we'll look at, storing this event so that we can
+/// drain and encode on invalid. We don't need to cap this because it is
+/// naturally capped by the config validation.
+fn startSequence(self: *Surface, sequence: LeaderSequence) !void {
+    try self.keyboard.enterSequence(
+        self.alloc,
+        sequence.set,
+        try self.encodeKey(sequence.event, sequence.insp_ev),
+    );
+}
+
+/// The write a `cursor_key` binding queues for the pty. It owns its bytes:
+/// the action's are the key handler's copy of the binding
+/// (`dispatchLeaf`), which goes when the handler returns, while the IO
+/// thread may read the write later (a `write_stable` borrowed them).
+fn cursorKeyWrite(
+    alloc: Allocator,
+    ck: input.Binding.Action.CursorKey,
+    normal: bool,
+) !termio.Message {
+    return try termio.Message.writeReq(alloc, if (normal) ck.normal else ck.application);
+}
+
+test "a cursor_key write owns its bytes past the binding's copy" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    // The key handler's copy of the binding, as `dispatchLeaf` makes it.
+    const source = [_]input.Binding.Action{.{ .cursor_key = .{
+        .normal = "[A",
+        .application = "OA-application-mode-sequence-long-enough-to-allocate",
+    } }};
+    const leaf: input.Binding.Set.GenericLeaf = .{ .flags = .{}, .actions = .{ .many = &source } };
+    const copy = try leaf.cloneActions(arena.allocator());
+
+    const small = try cursorKeyWrite(testing.allocator, copy[0].cursor_key, true);
+    defer small.deinit();
+    const large = try cursorKeyWrite(testing.allocator, copy[0].cursor_key, false);
+    defer large.deinit();
+
+    // The handler returns: its copy is overwritten and freed before the IO
+    // thread gets to the writes.
+    @memset(@constCast(copy[0].cursor_key.normal), 'x');
+    @memset(@constCast(copy[0].cursor_key.application), 'x');
+    arena.deinit();
+
+    try testing.expectEqualStrings("[A", testMessageBytes(&small));
+    try testing.expectEqualStrings(
+        "OA-application-mode-sequence-long-enough-to-allocate",
+        testMessageBytes(&large),
+    );
+}
+
+fn testMessageBytes(message: *const termio.Message) []const u8 {
+    return switch (message.*) {
+        .write_small => |*v| v.data[0..v.len],
+        .write_stable => |v| v,
+        .write_alloc => |v| v.data,
+        else => unreachable,
+    };
+}
+
+/// The tags (names) of `actions`, owned by the caller, for the inspector.
+fn bindingTags(
+    alloc: Allocator,
+    actions: []const input.Binding.Action,
+) Allocator.Error![]const std.meta.Tag(input.Binding.Action) {
+    const tags = try alloc.alloc(std.meta.Tag(input.Binding.Action), actions.len);
+    for (actions, tags) |action, *tag| tag.* = action;
+    return tags;
+}
+
+/// Resets the key state for a binding whose actions are about to run.
+fn beginBindingActions(self: *Surface) void {
+    // We have an action, so at this point we're handling SOMETHING so
+    // we reset the last trigger to null. We only set this if we actually
+    // perform an action (below)
+    self.keyboard.last_trigger = null;
+
+    // An action also always resets the sequence set.
+    self.keyboard.sequence_set = null;
+}
+
+/// Who this surface is, to ask the app after a closing action whether it
+/// is still there, without reading the surface (`performChain`).
+pub const CloseToken = struct {
+    app: *App,
+    rt_surface: *apprt.Surface,
+    id: u64,
+
+    pub fn survived(self: CloseToken) bool {
+        return self.app.hasSurfaceInstance(self.rt_surface, self.id);
+    }
+
+    /// Still there and in a live tab: not detached for undo or redo. On a
+    /// runtime with no such tabs, still there is enough.
+    pub fn attached(self: CloseToken) bool {
+        if (!self.survived()) return false;
+        if (comptime @hasDecl(apprt.Surface, "receivesAppWideActions")) {
+            return self.rt_surface.receivesAppWideActions();
+        }
+        return true;
+    }
+};
+
+/// Public for the runtime tests that check `attached` against real tabs.
+pub fn closeToken(self: *Surface) CloseToken {
+    return .{ .app = self.app, .rt_surface = self.rt_surface, .id = self.id };
+}
+
+/// Runs a `global:` or `all:` binding's actions across the app, from the
+/// key handler's own copy (`dispatchLeaf`), which is not copied again.
+fn performAllChainedAction(
+    self: *Surface,
+    actions: []const input.Binding.Action,
+) void {
+    self.app.performAllOwnedChain(self.rt_app, actions);
+}
+
+/// A stand-in surface for `dispatchLeaf` and `performChain` tests. A
+/// closing action or a reload frees the binding storage the leaf borrows,
+/// as the real ones can, by overwriting it with another action (`poison`:
+/// a free that leaves valid values behind, so a reader that should not be
+/// there fails an assertion instead of crashing the test binary). A
+/// closing action that performs also frees the surface: a later call is
+/// counted, not performed.
+const TestChainTarget = struct {
+    const Tag = std.meta.Tag(input.Binding.Action);
+    const poison: input.Binding.Action = .clear_screen;
+
+    storage: []input.Binding.Action = undefined,
+    /// The actions that close this surface when they perform here, listed
+    /// rather than taken from `closesCaller`, so the tests pin that.
+    frees: []const input.Binding.Action = &.{
+        .close_surface,
+        .close_window,
+        .{ .close_tab = .this },
+    },
+    closes: bool = true,
+    /// The actions that take this surface out of its tab when they perform
+    /// here (an undo of the split that made it), listed rather than taken
+    /// from `mayDetachCaller`.
+    detaches: []const input.Binding.Action = &.{},
+    detached: bool = false,
+    /// A close that performs but leaves the surface (a confirmation that
+    /// was cancelled).
+    keeps: bool = false,
+    fails: bool = false,
+    /// A leader key whose sequence cannot be set up.
+    sequence_fails: bool = false,
+    sequence_started: bool = false,
+    /// A failed close that freed the surface anyway (a rollback that
+    /// failed).
+    fail_frees: bool = false,
+    freed: bool = false,
+    began: bool = false,
+    calls_after_free: usize = 0,
+    seen: [8]Tag = undefined,
+    seen_len: usize = 0,
+
+    fn performBindingAction(
+        self: *TestChainTarget,
+        action: input.Binding.Action,
+    ) !bool {
+        if (self.freed) {
+            self.calls_after_free += 1;
+            return error.SurfaceFreed;
+        }
+        self.seen[self.seen_len] = action;
+        self.seen_len += 1;
+
+        if (self.freesOn(action)) {
+            if (self.fails) {
+                if (self.fail_frees) {
+                    @memset(self.storage, poison);
+                    self.freed = true;
+                }
+                return error.TestCloseFailed;
+            }
+            if (!self.closes) return false;
+            if (self.keeps) return true;
+            @memset(self.storage, poison);
+            self.freed = true;
+            return true;
+        }
+        if (action == .reload_config) @memset(self.storage, poison);
+        for (self.detaches) |detaches| {
+            if (std.meta.eql(detaches, action)) self.detached = true;
+        }
+        // Clearing redo history disposes a detached pane: a `reset` frees it.
+        if (self.detached and action == .reset) {
+            @memset(self.storage, poison);
+            self.freed = true;
+        }
+        return true;
+    }
+
+    fn beginBindingActions(self: *TestChainTarget) void {
+        self.began = true;
+    }
+
+    fn freesOn(self: *const TestChainTarget, action: input.Binding.Action) bool {
+        for (self.frees) |frees| {
+            if (std.meta.eql(frees, action)) return true;
+        }
+        return false;
+    }
+
+    const Token = struct {
+        target: *const TestChainTarget,
+
+        fn survived(self: Token) bool {
+            return !self.target.freed;
+        }
+
+        fn attached(self: Token) bool {
+            return self.survived() and !self.target.detached;
+        }
+    };
+
+    fn closeToken(self: *TestChainTarget) Token {
+        return .{ .target = self };
+    }
+
+    /// As `App.performAllChainedAction`: every action, across the app (so
+    /// not on this freed surface after a close).
+    fn performAllChainedAction(
+        self: *TestChainTarget,
+        actions: []const input.Binding.Action,
+    ) void {
+        for (actions) |action| {
+            self.seen[self.seen_len] = action;
+            self.seen_len += 1;
+            if (action == .reload_config) @memset(self.storage, poison);
+            // A close across the app closes this surface too, unless there
+            // is nothing for it to close (`closes = false`).
+            if (closingAction(action) and self.closes) {
+                @memset(self.storage, poison);
+                self.freed = true;
+            }
+        }
+    }
+
+    fn startSequence(self: *TestChainTarget, sequence: void) !void {
+        _ = sequence;
+        if (self.sequence_fails) return error.OutOfMemory;
+        self.sequence_started = true;
+    }
+
+    fn seenTags(self: *const TestChainTarget) []const Tag {
+        return self.seen[0..self.seen_len];
+    }
+};
+
+/// What `testDispatch` saw: the dispatch, with its reached actions as tags
+/// (the copies they point into go with the arena).
+const TestDispatch = struct {
+    closed: bool,
+    outcome: BindingOutcome = .encode,
+    reached: [8]TestChainTarget.Tag = undefined,
+    reached_len: usize = 0,
+
+    fn reachedTags(self: *const TestDispatch) []const TestChainTarget.Tag {
+        return self.reached[0..self.reached_len];
+    }
+};
+
+/// Dispatches `chain` the way `maybeHandleBinding` does, from binding
+/// storage the leaf borrows (the copy is `dispatchLeaf`'s own).
+fn testDispatch(
+    target: *TestChainTarget,
+    chain: []const input.Binding.Action,
+    flags: input.Binding.Flags,
+) !TestDispatch {
+    const alloc = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+
+    // The binding storage the chain borrows, as a config's set holds it.
+    const storage = try alloc.dupe(input.Binding.Action, chain);
+    defer alloc.free(storage);
+    target.storage = storage;
+
+    const leaf: input.Binding.Set.GenericLeaf = .{
+        .flags = flags,
+        .actions = .{ .many = storage },
+    };
+    return switch (try dispatchLeaf(target, arena.allocator(), leaf, false)) {
+        .closed => .{ .closed = true },
+        .done => |done| done: {
+            var out: TestDispatch = .{ .closed = false, .outcome = done.outcome };
+            for (done.reached) |action| {
+                out.reached[out.reached_len] = action;
+                out.reached_len += 1;
+            }
+            break :done out;
+        },
+    };
+}
+
+test "a binding chain whose closing action comes last ends closed without reading the binding again" {
+    const testing = std.testing;
+    var target: TestChainTarget = .{};
+    const result = try testDispatch(&target, &.{ .ignore, .close_window }, .{});
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{ .ignore, .close_window },
+        target.seenTags(),
+    );
+    try testing.expectEqual(@as(usize, 0), target.calls_after_free);
+    try testing.expect(result.closed);
+}
+
+test "a binding chain drops the actions after a closing action" {
+    const testing = std.testing;
+    const closes = [_]input.Binding.Action{
+        .close_window,
+        .close_surface,
+        .{ .close_tab = .this },
+    };
+    for (closes) |closing| {
+        var target: TestChainTarget = .{};
+        const result = try testDispatch(&target, &.{ closing, .ignore, .scroll_to_top }, .{});
+        try testing.expectEqual(@as(usize, 0), target.calls_after_free);
+        try testing.expectEqualSlices(
+            TestChainTarget.Tag,
+            &.{std.meta.activeTag(closing)},
+            target.seenTags(),
+        );
+        try testing.expect(result.closed);
+    }
+}
+
+test "a binding chain whose closing action fails keeps the surface and what came before it" {
+    const testing = std.testing;
+    // A `close_tab:this` that fails: the key handler must do its usual
+    // release bookkeeping, so the dispatch must not report a close.
+    var target: TestChainTarget = .{ .fails = true };
+    const result = try testDispatch(
+        &target,
+        &.{ .scroll_to_top, .{ .close_tab = .this }, .ignore },
+        .{},
+    );
+    try testing.expect(!result.closed);
+    try testing.expectEqual(BindingOutcome.consumed, result.outcome);
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{ .scroll_to_top, .close_tab },
+        result.reachedTags(),
+    );
+
+    // Alone, it performed nothing, and the key is still consumed: its
+    // release is swallowed with it.
+    target = .{ .fails = true };
+    const alone = try testDispatch(&target, &.{.{ .close_tab = .this }}, .{});
+    try testing.expect(!alone.closed);
+    try testing.expectEqual(BindingOutcome.consumed, alone.outcome);
+}
+
+test "a binding chain whose closing action fails after freeing the surface ends closed" {
+    const testing = std.testing;
+    var target: TestChainTarget = .{ .fails = true, .fail_frees = true };
+    const result = try testDispatch(
+        &target,
+        &.{ .{ .close_tab = .this }, .scroll_to_top },
+        .{},
+    );
+    try testing.expect(result.closed);
+    try testing.expectEqual(@as(usize, 0), target.calls_after_free);
+}
+
+test "a binding chain whose closing action closes nothing keeps what came before it" {
+    const testing = std.testing;
+    // The chain `scroll_to_top>close_window>ignore` on an unconsumed key
+    // (in a config: `keybind = unconsumed:a=scroll_to_top`, then
+    // `keybind = chain=close_window` and `keybind = chain=ignore`; a `>`
+    // inside a keybind separates the keys of a sequence), where the close
+    // finds nothing to close: the dropped `ignore` must not make the key
+    // ignored.
+    var target: TestChainTarget = .{ .closes = false };
+    const result = try testDispatch(
+        &target,
+        &.{ .scroll_to_top, .close_window, .ignore },
+        .{ .consumed = false },
+    );
+    try testing.expect(!result.closed);
+    // The key gets past the binding to the program.
+    try testing.expectEqual(BindingOutcome.encode, result.outcome);
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{ .scroll_to_top, .close_window },
+        result.reachedTags(),
+    );
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{ .scroll_to_top, .close_window },
+        target.seenTags(),
+    );
+
+    target = .{ .closes = false };
+    const alone = try testDispatch(&target, &.{.close_window}, .{});
+    try testing.expect(!alone.closed);
+    try testing.expectEqual(BindingOutcome.consumed, alone.outcome);
+}
+
+test "a binding chain reads the actions after a reload from its own copy" {
+    const testing = std.testing;
+    var target: TestChainTarget = .{};
+    const result = try testDispatch(
+        &target,
+        &.{ .reload_config, .scroll_to_top, .ignore },
+        .{},
+    );
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{ .reload_config, .scroll_to_top, .ignore },
+        target.seenTags(),
+    );
+    // What the key handler reads after the chain is the copy too.
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{ .reload_config, .scroll_to_top, .ignore },
+        result.reachedTags(),
+    );
+}
+
+test "an all: binding chain that closes ends closed after the reload it ran" {
+    const testing = std.testing;
+    var target: TestChainTarget = .{};
+    const result = try testDispatch(
+        &target,
+        &.{ .reload_config, .close_window, .new_window },
+        .{ .all = true },
+    );
+    try testing.expect(result.closed);
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{ .reload_config, .close_window, .new_window },
+        target.seenTags(),
+    );
+
+    // Another surface's `close_tab:other` can close this one.
+    target = .{};
+    const others = try testDispatch(
+        &target,
+        &.{ .{ .close_tab = .other }, .scroll_to_top },
+        .{ .all = true },
+    );
+    try testing.expect(others.closed);
+}
+
+test "a binding chain goes on after closing the tabs beside it" {
+    const testing = std.testing;
+    // `close_tab:other` and `close_tab:right` leave the calling surface.
+    const besides = [_]input.Binding.Action{
+        .{ .close_tab = .other },
+        .{ .close_tab = .right },
+    };
+    for (besides) |beside| {
+        var target: TestChainTarget = .{};
+        const result = try testDispatch(&target, &.{ beside, .scroll_to_top, .ignore }, .{});
+        try testing.expect(!result.closed);
+        try testing.expectEqual(BindingOutcome.ignored, result.outcome);
+        try testing.expectEqualSlices(
+            TestChainTarget.Tag,
+            &.{ .close_tab, .scroll_to_top, .ignore },
+            result.reachedTags(),
+        );
+        try testing.expectEqual(@as(usize, 0), target.calls_after_free);
+    }
+}
+
+test "a binding chain without a closing action runs every action" {
+    const testing = std.testing;
+    var target: TestChainTarget = .{};
+    const result = try testDispatch(
+        &target,
+        &.{ .ignore, .scroll_to_top, .{ .text = "x" } },
+        .{},
+    );
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{ .ignore, .scroll_to_top, .text },
+        target.seenTags(),
+    );
+    try testing.expectEqual(BindingOutcome.ignored, result.outcome);
+    try testing.expect(target.began);
+}
+
+test "closesCaller names every action that can close the surface it runs on" {
+    const testing = std.testing;
+    const cases = [_]struct { action: input.Binding.Action, closes: bool }{
+        .{ .action = .close_surface, .closes = true },
+        .{ .action = .close_window, .closes = true },
+        .{ .action = .{ .close_tab = .this }, .closes = true },
+        .{ .action = .{ .close_tab = .other }, .closes = false },
+        .{ .action = .{ .close_tab = .right }, .closes = false },
+        // App-scoped: they never close one surface from its key (`quit`
+        // and `close_all_windows` post on Win32).
+        .{ .action = .quit, .closes = false },
+        .{ .action = .close_all_windows, .closes = false },
+        .{ .action = .new_window, .closes = false },
+        .{ .action = .ignore, .closes = false },
+    };
+    for (cases) |case| {
+        try testing.expectEqual(case.closes, closesCaller(case.action));
+        // Every action that can close its surface is a closing action.
+        if (case.closes) try testing.expect(closingAction(case.action));
+    }
+    try testing.expect(mayDetachCaller(.undo));
+    try testing.expect(mayDetachCaller(.redo));
+    try testing.expect(!mayDetachCaller(.{ .move_tab = 1 }));
+    try testing.expect(!mayDetachCaller(.toggle_quick_terminal));
+    try testing.expect(!mayDetachCaller(.reset));
+    // And every closing action is in the table.
+    for (std.enums.values(std.meta.Tag(input.Binding.Action))) |tag| {
+        const closing = switch (tag) {
+            .close_surface, .close_window, .close_tab => true,
+            else => false,
+        };
+        const named = for (cases) |case| {
+            if (std.meta.activeTag(case.action) == tag) break true;
+        } else false;
+        if (closing) try testing.expect(named);
+    }
+}
+
+test "a binding whose actions cannot be copied leaves the key state and the one-shot table" {
+    const testing = std.testing;
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var target: TestChainTarget = .{};
+    var storage = [_]input.Binding.Action{ .ignore, .{ .text = "x" } };
+    target.storage = &storage;
+    const leaf: input.Binding.Set.GenericLeaf = .{
+        .flags = .{},
+        .actions = .{ .many = &storage },
+    };
+    try testing.expectError(
+        error.OutOfMemory,
+        dispatchLeaf(&target, failing.allocator(), leaf, true),
+    );
+    // No `deactivate_key_table`, no key state reset, nothing performed.
+    try testing.expectEqual(@as(usize, 0), target.seen_len);
+    try testing.expect(!target.began);
+}
+
+test "a binding chain ends where an undo detaches its surface" {
+    const testing = std.testing;
+    // `undo>reset>scroll_to_top` on the pane a split made: the undo
+    // detaches it for redo, and the `reset` would clear redo and free it.
+    for ([_]input.Binding.Action{ .undo, .redo }) |replay| {
+        var target: TestChainTarget = .{ .detaches = &.{replay} };
+        const result = try testDispatch(&target, &.{ replay, .reset, .scroll_to_top }, .{});
+        try testing.expectEqual(@as(usize, 0), target.calls_after_free);
+        try testing.expect(!target.freed);
+        try testing.expect(!result.closed);
+        try testing.expectEqual(BindingOutcome.consumed, result.outcome);
+        try testing.expectEqualSlices(
+            TestChainTarget.Tag,
+            &.{std.meta.activeTag(replay)},
+            target.seenTags(),
+        );
+    }
+
+    // An undo that leaves this pane in its tab: the chain goes on.
+    var target: TestChainTarget = .{};
+    _ = try testDispatch(&target, &.{ .undo, .reset, .scroll_to_top }, .{});
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{ .undo, .reset, .scroll_to_top },
+        target.seenTags(),
+    );
+}
+
+test "a binding on a pane an undo detached runs nothing" {
+    const testing = std.testing;
+    // A key queued for the pane before the undo took it out of its tab.
+    // `reset` would clear redo and free it while it runs; the
+    // `scroll_to_top` after it would then run on freed memory.
+    var target: TestChainTarget = .{ .detached = true };
+    const result = try testDispatch(&target, &.{ .reset, .scroll_to_top }, .{});
+    try testing.expectEqual(@as(usize, 0), target.calls_after_free);
+    try testing.expect(!target.freed);
+    try testing.expect(!result.closed);
+    try testing.expectEqual(BindingOutcome.consumed, result.outcome);
+    try testing.expectEqual(@as(usize, 0), target.seen_len);
+    try testing.expect(!target.began);
+
+    // A single `reset`: the surface would be freed under the key handler.
+    target = .{ .detached = true };
+    const single = try testDispatch(&target, &.{.reset}, .{});
+    try testing.expect(!target.freed);
+    try testing.expectEqual(@as(usize, 0), single.reached_len);
+
+    // Across the app too.
+    target = .{ .detached = true };
+    _ = try testDispatch(&target, &.{.reset}, .{ .all = true });
+    try testing.expectEqual(@as(usize, 0), target.seen_len);
+}
+
+test "a binding chain whose close leaves the surface keeps the key's release" {
+    const testing = std.testing;
+    // A consumed `close_surface` that opens a confirmation which is then
+    // cancelled: it performed, and the surface is still there.
+    var target: TestChainTarget = .{ .keeps = true };
+    const result = try testDispatch(&target, &.{ .close_surface, .scroll_to_top }, .{});
+    try testing.expect(!result.closed);
+    try testing.expectEqual(BindingOutcome.consumed, result.outcome);
+    // The chain still ends at the close.
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{.close_surface},
+        target.seenTags(),
+    );
+}
+
+test "an all: binding chain that closes nothing keeps the key's release" {
+    const testing = std.testing;
+    // `all:close_tab:right` in a window with one tab.
+    var target: TestChainTarget = .{ .closes = false };
+    const result = try testDispatch(&target, &.{.{ .close_tab = .right }}, .{ .all = true });
+    try testing.expect(!result.closed);
+    try testing.expectEqual(BindingOutcome.consumed, result.outcome);
+}
+
+test "a leader key whose sequence cannot start leaves the one-shot table" {
+    const testing = std.testing;
+    var target: TestChainTarget = .{ .sequence_fails = true };
+    try testing.expectError(error.OutOfMemory, startLeader(&target, {}, true));
+    try testing.expectEqual(@as(usize, 0), target.seen_len);
+
+    target = .{};
+    try startLeader(&target, {}, true);
+    try testing.expect(target.sequence_started);
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{.deactivate_key_table},
+        target.seenTags(),
+    );
+}
+
+test "a one-shot table is deactivated before the binding's actions run" {
+    const testing = std.testing;
+    var target: TestChainTarget = .{};
+    var storage = [_]input.Binding.Action{.scroll_to_top};
+    target.storage = &storage;
+    const leaf: input.Binding.Set.GenericLeaf = .{
+        .flags = .{},
+        .actions = .{ .many = &storage },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    _ = try dispatchLeaf(&target, arena.allocator(), leaf, true);
+    try testing.expectEqualSlices(
+        TestChainTarget.Tag,
+        &.{ .deactivate_key_table, .scroll_to_top },
+        target.seenTags(),
+    );
 }
 
 /// The portion of the screen to write for writeScreenFile.
@@ -8343,8 +10294,8 @@ fn writeScreenFile(
     var retain_tmp_dir = false;
     defer if (retain_tmp_dir) tmp_dir.close(.retain) else tmp_dir.deinit();
 
-    var filename_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const filename = try std.fmt.bufPrint(
+    var filename_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const filename = try std.mem.print(
         &filename_buf,
         "{s}.{s}",
         .{
@@ -8358,22 +10309,23 @@ fn writeScreenFile(
 
     // Open our scrollback file
     var file = try tmp_dir.dir.createFile(
+        global.io(),
         filename,
-        switch (builtin.os.tag) {
+        switch (builtin.target.os.tag) {
             .windows => .{},
-            else => .{ .mode = 0o600 },
+            else => .{ .permissions = .fromMode(0o600) },
         },
     );
-    defer file.close();
+    defer file.close(global.io());
 
     // Screen.dumpString writes byte-by-byte, so buffer it
     var buf: [4096]u8 = undefined;
-    var file_writer = file.writer(&buf);
+    var file_writer = file.writer(global.io(), &buf);
     var buf_writer = &file_writer.interface;
 
     // Write the scrollback contents. This requires a lock.
     {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
 
         // We only dump history if we have history. We still keep
@@ -8435,12 +10387,16 @@ fn writeScreenFile(
     try buf_writer.flush();
 
     // Get the final path
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try tmp_dir.dir.realpath(filename, &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp_dir.dir.realPathFile(
+        global.io(),
+        filename,
+        &path_buf,
+    )];
 
     switch (write_screen.action) {
         .copy => {
-            const pathZ = try self.alloc.dupeZ(u8, path);
+            const pathZ = try self.alloc.dupeSentinel(u8, path, 0);
             defer self.alloc.free(pathZ);
             try self.rt_surface.setClipboard(.standard, &.{.{
                 .mime = "text/plain",
@@ -8464,42 +10420,237 @@ fn writeScreenFile(
     retain_tmp_dir = true;
 }
 
+/// The payload for completing a clipboard request with
+/// completeClipboardRequest.
+pub const CompleteClipboard = struct {
+    /// The representations the apprt could serve for the request's MIME
+    /// types. These are immediately copied as needed so they only need
+    /// to live for the duration of the completion call. Requesters that
+    /// only carry text (paste, OSC 52) use the first text-like
+    /// representation.
+    contents: []const terminal.clipboard.Content = &.{},
+
+    /// The listing of MIME types available on the clipboard, only
+    /// gathered when the request asked for it.
+    available: []const []const u8 = &.{},
+
+    /// True if any clipboard confirmation prompt was already answered
+    /// by the user, skipping further prompts:
+    ///
+    ///   - For "regular" pasting this means that unsafe pastes are
+    ///     allowed. Unsafe data is defined as data that contains
+    ///     line terminators (newlines or carriage returns), though
+    ///     this definition may change later to detect other scenarios.
+    ///
+    ///   - For OSC 52 and Kitty clipboard protocol reads and writes no
+    ///     prompt is shown to the user when this is true.
+    confirmed: bool = false,
+
+    /// True if the user asked to remember their decision. This is only
+    /// honored by request types that support session grants (Kitty
+    /// clipboard protocol requests carrying a password).
+    remember: bool = false,
+};
+
 /// Call this to complete a clipboard request sent to apprt. This should
-/// only be called once for each request. The data is immediately copied so
-/// it is safe to free the data after this call.
+/// only be called once for each request.
 ///
-/// If `confirmed` is true then any clipboard confirmation prompts are skipped:
-///
-///   - For "regular" pasting this means that unsafe pastes are allowed. Unsafe
-///     data is defined as data that contains newlines, though this definition
-///     may change later to detect other scenarios.
-///
-///   - For OSC 52 reads and writes no prompt is shown to the user if
-///     `confirmed` is true.
-///
-/// If `confirmed` is false then this may return either an UnsafePaste or
-/// UnauthorizedPaste error, depending on the type of clipboard request.
+/// If `complete.confirmed` is false then this may return either an
+/// UnsafePaste or UnauthorizedPaste error, depending on the type of
+/// clipboard request. The request state remains alive in that case so
+/// the apprt can run its confirmation flow.
 pub fn completeClipboardRequest(
     self: *Surface,
     req: apprt.ClipboardRequest,
-    data: [:0]const u8,
-    confirmed: bool,
+    complete: CompleteClipboard,
 ) !void {
     switch (req) {
-        .paste => try self.completeClipboardPaste(data, confirmed),
+        .paste => try self.completeClipboardPaste(
+            clipboardTextContent(complete.contents) orelse "",
+            complete.confirmed,
+        ),
+
+        .list => |clipboard| if (!try self.completeClipboardPasteEvent(
+            clipboard,
+            complete.available,
+        )) {
+            log.debug("mode 5522 paste event was not written", .{});
+        },
 
         .osc_52_read => |clipboard| try self.completeClipboardReadOSC52(
-            data,
+            clipboardTextContent(complete.contents) orelse "",
             clipboard,
-            confirmed,
+            complete.confirmed,
         ),
 
         .osc_52_write => |clipboard| {
+            // The write API wants sentinel-terminated data; the write
+            // text round-tripped through the apprt confirmation flow as
+            // a plain representation.
+            const data = try self.alloc.dupeSentinel(
+                u8,
+                clipboardTextContent(complete.contents) orelse "",
+                0,
+            );
+            defer self.alloc.free(data);
             const backing = self.osc52ClipboardBacking(clipboard);
             try self.rt_surface.setClipboard(backing, &.{.{
                 .mime = "text/plain",
                 .data = data,
-            }}, !confirmed);
+            }}, !complete.confirmed);
+        },
+
+        .kitty_read => |kitty| {
+            // If we need confirmation we return an error without
+            // consuming the request state; the apprt keeps it alive
+            // for the confirmation flow. A session grant carried by
+            // the request skips the prompt, and a request with no
+            // data types is exempt from prompting entirely; see
+            // readPromptExempt.
+            if (self.config.clipboard_read == .ask and
+                !complete.confirmed and
+                !kitty.granted and
+                !terminal.kitty.clipboard.readPromptExempt(kitty.mimes.len))
+            {
+                return error.UnauthorizedPaste;
+            }
+
+            // Past the confirmation check the request is consumed:
+            // every path from here, including errors, must destroy it.
+            defer kitty.destroy();
+
+            // Record a session grant when the user asked to remember
+            // their decision and the request carried a usable
+            // password. The grants live with the terminal state on
+            // the IO thread.
+            if (complete.remember and kitty.pw.len > 0) {
+                const pw = try self.alloc.dupe(u8, kitty.pw);
+                self.queueIo(.{ .kitty_clipboard_grant_read = .{
+                    .alloc = self.alloc,
+                    .pw = pw,
+                } }, .unlocked);
+            }
+
+            try self.completeKittyClipboardRead(
+                kitty,
+                complete.contents,
+                complete.available,
+            );
+        },
+
+        .kitty_write => |kitty| {
+            // If we need confirmation we return an error without
+            // consuming the request state; the apprt keeps it alive
+            // for the confirmation flow. A session grant carried by
+            // the request skips the prompt.
+            if (self.config.clipboard_write == .ask and
+                !complete.confirmed and
+                !kitty.granted)
+            {
+                return error.UnauthorizedPaste;
+            }
+
+            // Past the confirmation check the request is consumed:
+            // every path from here, including errors, must destroy it.
+            defer kitty.destroy();
+
+            // Record a session grant when the user asked to remember
+            // their decision and the request carried a usable
+            // password. The grants live with the terminal state on
+            // the IO thread.
+            if (complete.remember and kitty.pw.len > 0) {
+                const pw = try self.alloc.dupe(u8, kitty.pw);
+                self.queueIo(.{ .kitty_clipboard_grant_write = .{
+                    .alloc = self.alloc,
+                    .pw = pw,
+                } }, .unlocked);
+            }
+
+            // Apply the committed representations carried by the
+            // request itself; any contents echoed back by the apprt
+            // are only what its confirmation prompt displayed. An
+            // empty commit clears the clipboard, which the apprt
+            // write API expresses as a single empty text entry.
+            self.rt_surface.setClipboard(
+                kitty.location,
+                if (kitty.contents.len > 0) kitty.contents else &.{.{
+                    .mime = "text/plain",
+                    .data = "",
+                }},
+                false,
+            ) catch |err| {
+                log.err("error setting clipboard err={}", .{err});
+                try self.kittyClipboardStatus(
+                    .write,
+                    kitty.id,
+                    kitty.terminator,
+                    .EIO,
+                );
+                return;
+            };
+
+            try self.kittyClipboardStatus(
+                .write,
+                kitty.id,
+                kitty.terminator,
+                .DONE,
+            );
+        },
+    }
+}
+
+/// The first text-like representation of the contents, if any.
+fn clipboardTextContent(contents: []const terminal.clipboard.Content) ?[]const u8 {
+    for (contents) |content| {
+        if (terminal.clipboard.isTextMime(content.mime)) return content.data;
+    }
+    return null;
+}
+
+/// Deny an in-flight clipboard request. This consumes the request: for
+/// request types whose protocol expects an answer, the denial reply is
+/// written to the pty.
+pub fn denyClipboardRequest(self: *Surface, req: apprt.ClipboardRequest) void {
+    switch (req) {
+        // A denied paste simply doesn't happen.
+        .paste, .list => {},
+
+        // OSC 52 has no error responses, but the client is waiting on
+        // a reply, so a denied read is answered with empty contents.
+        .osc_52_read => |clipboard| self.completeClipboardReadOSC52(
+            "",
+            clipboard,
+            true,
+        ) catch |err| {
+            log.warn("error replying to OSC 52 clipboard read err={}", .{err});
+        },
+
+        // A denied write simply doesn't happen.
+        .osc_52_write => {},
+
+        // The Kitty clipboard protocol reports denial explicitly.
+        .kitty_read => |kitty| {
+            defer kitty.destroy();
+            self.kittyClipboardStatus(
+                .read,
+                kitty.id,
+                kitty.terminator,
+                .EPERM,
+            ) catch |err| {
+                log.warn("error replying to kitty clipboard read err={}", .{err});
+            };
+        },
+
+        .kitty_write => |kitty| {
+            defer kitty.destroy();
+            self.kittyClipboardStatus(
+                .write,
+                kitty.id,
+                kitty.terminator,
+                .EPERM,
+            ) catch |err| {
+                log.warn("error replying to kitty clipboard write err={}", .{err});
+            };
         },
     }
 }
@@ -8527,29 +10678,53 @@ fn resolveOSC52ClipboardBacking(
 /// This starts a clipboard request, with some basic validation. For example,
 /// an OSC 52 request is not actually requested if OSC 52 is disabled.
 ///
-/// Returns true if the request was started, false if it was not (e.g., clipboard
-/// doesn't contain text for paste requests). This allows performable keybinds
-/// to pass through when the action cannot be performed.
+/// The result reports whether the request was started; requests that
+/// weren't started never complete. Callers own reacting to that, e.g.
+/// performable paste keybinds pass through and Kitty clipboard reads
+/// answer the program.
 fn startClipboardRequest(
     self: *Surface,
     loc: apprt.Clipboard,
     req: apprt.ClipboardRequest,
-) !bool {
-    switch (req) {
-        .paste => {}, // always allowed
+) !apprt.ClipboardReadResult {
+    const effective_req: apprt.ClipboardRequest = switch (req) {
+        .paste => |clipboard| effective: {
+            // Snapshot the mode before asking the apprt for clipboard data.
+            // Event pastes request only a MIME listing, while ordinary
+            // pastes request the text representation as before.
+            self.renderer_state.mutex.lockUncancelable();
+            const event = self.io.terminal.modes.get(.kitty_paste_events);
+            self.renderer_state.mutex.unlock();
+
+            break :effective if (event)
+                .{ .list = clipboard }
+            else
+                req;
+        },
+        else => req,
+    };
+
+    switch (effective_req) {
+        .paste, .list => {}, // always allowed
         .osc_52_read => if (self.config.clipboard_read == .deny) {
             log.info(
                 "application attempted to read clipboard, but 'clipboard-read' is set to deny",
                 .{},
             );
-            return false;
+            return .unsupported;
         },
 
-        // No clipboard write code paths travel through this function
+        // The clipboard access policies were already applied by
+        // kittyClipboardRead and kittyClipboardWrite, which own
+        // replying on denial.
+        .kitty_read, .kitty_write => {},
+
+        // OSC 52 writes don't travel through this function; they go
+        // straight to the apprt setClipboard API.
         .osc_52_write => unreachable,
     }
 
-    return try self.rt_surface.clipboardRequest(loc, req);
+    return try self.rt_surface.clipboardRequest(loc, effective_req);
 }
 
 fn completeClipboardPaste(
@@ -8560,7 +10735,7 @@ fn completeClipboardPaste(
     if (data.len == 0) return;
 
     const encode_opts: input.paste.Options = encode_opts: {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
         const opts: input.paste.Options = .fromTerminal(&self.io.terminal);
 
@@ -8652,7 +10827,7 @@ pub fn completeClipboardPasteWithoutText(self: *Surface) !bool {
     if (self.readonly) return false;
 
     {
-        self.renderer_state.mutex.lock();
+        self.renderer_state.mutex.lockUncancelable();
         defer self.renderer_state.mutex.unlock();
 
         const opts: input.paste.Options = .fromTerminal(&self.io.terminal);
@@ -8722,10 +10897,67 @@ test "Surface: last-command insert safety reuses paste protection and rejects co
     try testing.expect(!insertCommandIsSafe("one\xE2\x81\xA6two"));
     try testing.expect(!insertCommandIsSafe("one\xEF\xBB\xBFtwo"));
 
-    const too_long = "e" ** (insert_command_max_len + 1);
+    const too_long = &@as([insert_command_max_len + 1]u8, @splat('e'));
     try testing.expect(!insertCommandIsSafe(too_long));
-    const at_limit = "e" ** insert_command_max_len;
+    const at_limit = &@as([insert_command_max_len]u8, @splat('e'));
     try testing.expect(insertCommandIsSafe(at_limit));
+}
+
+/// Send a Kitty clipboard-protocol paste event when mode 5522 is enabled.
+/// The event only lists the available MIME types; it does not read any of
+/// their data. The shared terminal paste implementation generates and records
+/// the one-time password used by the program's follow-up OSC 5522 read.
+fn completeClipboardPasteEvent(
+    self: *Surface,
+    clipboard: apprt.Clipboard,
+    available: []const []const u8,
+) !bool {
+    if (self.readonly) return false;
+
+    const kitty_clipboard = terminal.kitty.clipboard;
+    const location: terminal.clipboard.Location = switch (clipboard) {
+        .standard => .standard,
+        .selection => .selection,
+        .primary => .primary,
+    };
+
+    // The protocol implementation caps listings at this size too. Cap here
+    // so the temporary Content array stays on the stack.
+    var contents_buf: [kitty_clipboard.max_listing_mimes]terminal.clipboard.Content = undefined;
+    const contents_len = @min(available.len, contents_buf.len);
+    for (available[0..contents_len], contents_buf[0..contents_len]) |mime, *content| {
+        content.* = .{ .mime = mime, .data = "" };
+    }
+
+    var aw: std.Io.Writer.Allocating = .init(self.alloc);
+    defer aw.deinit();
+
+    self.renderer_state.mutex.lockUncancelable();
+    defer self.renderer_state.mutex.unlock();
+
+    const pasted = try terminal.paste.paste(.{
+        .terminal = &self.io.terminal,
+        .alloc = self.alloc,
+        .writer = &aw.writer,
+        .kitty_clipboard = .{
+            .grants = &self.io.terminal_stream.handler.kitty_clipboard_grants,
+            .io = global.io(),
+        },
+    }, .{
+        .source = .{ .clipboard = location },
+        .contents = .{ .memory = contents_buf[0..contents_len] },
+        // A paste event discloses no clipboard data, so unsafe-text
+        // confirmation does not apply. If mode 5522 is reset, the empty
+        // stand-in representations cause the shared helper to write nothing.
+        .allow_unsafe = true,
+    });
+    if (!pasted) return false;
+
+    self.queueIo(.{ .write_alloc = .{
+        .alloc = self.alloc,
+        .data = try aw.toOwnedSlice(),
+    } }, .locked);
+    return true;
 }
 
 fn completeClipboardReadOSC52(
@@ -8758,7 +10990,7 @@ fn completeClipboardReadOSC52(
     };
 
     // Wrap our data with the OSC code
-    const prefix = try std.fmt.bufPrint(buf, "\x1b]52;{c};", .{kind});
+    const prefix = try std.mem.print(buf, "\x1b]52;{c};", .{kind});
     assert(prefix.len == 7);
     buf[buf.len - 2] = '\x1b';
     buf[buf.len - 1] = '\\';
@@ -8773,17 +11005,184 @@ fn completeClipboardReadOSC52(
     } }, .unlocked);
 }
 
+/// Handle a Kitty clipboard protocol (OSC 5522) read request forwarded
+/// by the IO thread. This takes ownership of the request state.
+fn kittyClipboardRead(
+    self: *Surface,
+    req: *apprt.ClipboardRequest.KittyRead,
+) !void {
+    // A read denied by policy answers EPERM so clients degrade
+    // gracefully instead of waiting on a response that never comes.
+    if (self.config.clipboard_read == .deny) {
+        defer req.destroy();
+        log.info("application attempted to read clipboard, but 'clipboard-read' is set to deny", .{});
+        try self.kittyClipboardStatus(.read, req.id, req.terminator, .EPERM);
+        return;
+    }
+
+    const result = self.startClipboardRequest(
+        req.location,
+        .{ .kitty_read = req },
+    ) catch |err| {
+        defer req.destroy();
+        self.kittyClipboardStatus(.read, req.id, req.terminator, .EIO) catch {};
+        return err;
+    };
+
+    switch (result) {
+        // The request completes asynchronously.
+        .started => {},
+
+        // The clipboard has nothing we can serve, which is a
+        // successful read that serves no representations. This never
+        // prompts even under an ask policy since there are no contents
+        // to disclose.
+        .unavailable => {
+            defer req.destroy();
+            try self.completeKittyClipboardRead(req, &.{}, &.{});
+        },
+
+        // The apprt can't serve this clipboard at all, e.g. an
+        // unsupported primary selection.
+        .unsupported => {
+            defer req.destroy();
+            try self.kittyClipboardStatus(.read, req.id, req.terminator, .ENOSYS);
+        },
+    }
+}
+
+/// Handle a committed Kitty clipboard protocol (OSC 5522) write
+/// transaction forwarded by the IO thread. This takes ownership of the
+/// request state.
+fn kittyClipboardWrite(
+    self: *Surface,
+    req: *apprt.ClipboardRequest.KittyWrite,
+) !void {
+    // A write denied by policy answers EPERM so clients degrade
+    // gracefully instead of waiting on a response that never comes.
+    // The IO thread already fails transactions that begin under a
+    // deny policy, but the policy may have changed mid-transaction.
+    if (self.config.clipboard_write == .deny) {
+        defer req.destroy();
+        log.info("application attempted to write clipboard, but 'clipboard-write' is set to deny", .{});
+        try self.kittyClipboardStatus(.write, req.id, req.terminator, .EPERM);
+        return;
+    }
+
+    const result = self.startClipboardRequest(
+        req.location,
+        .{ .kitty_write = req },
+    ) catch |err| {
+        defer req.destroy();
+        self.kittyClipboardStatus(.write, req.id, req.terminator, .EIO) catch {};
+        return err;
+    };
+
+    switch (result) {
+        // The request completes asynchronously.
+        .started => {},
+
+        // The apprt can't write this clipboard at all, e.g. an
+        // unsupported primary selection. Writes carry their own
+        // contents so there is no meaningful unavailable state; treat
+        // it the same.
+        .unavailable, .unsupported => {
+            defer req.destroy();
+            try self.kittyClipboardStatus(.write, req.id, req.terminator, .ENOSYS);
+        },
+    }
+}
+
+/// Reply to a Kitty clipboard request with a single status packet.
+fn kittyClipboardStatus(
+    self: *Surface,
+    op: terminal.kitty.clipboard.Operation,
+    id: []const u8,
+    terminator: terminal.osc.Terminator,
+    status: terminal.kitty.clipboard.Status,
+) error{ OutOfMemory, WriteFailed }!void {
+    var aw: std.Io.Writer.Allocating = .init(self.alloc);
+    defer aw.deinit();
+    try (terminal.kitty.clipboard.Response{
+        .op = op,
+        .status = status,
+        .id = id,
+        .terminator = terminator,
+    }).encode(&aw.writer);
+
+    self.queueIo(.{ .write_alloc = .{
+        .alloc = self.alloc,
+        .data = try aw.toOwnedSlice(),
+    } }, .unlocked);
+}
+
+/// Complete a Kitty clipboard protocol read with the clipboard
+/// contents.
+fn completeKittyClipboardRead(
+    self: *Surface,
+    req: *const apprt.ClipboardRequest.KittyRead,
+    contents: []const terminal.clipboard.Content,
+    available: []const []const u8,
+) !void {
+    const kitty_clipboard = terminal.kitty.clipboard;
+
+    // Serve the requested representations in request order under their
+    // requested names. Text-like MIME aliases all match the canonical
+    // text representation, since that is the only name the apprt
+    // serves text under. Requested types without a representation are
+    // simply never served, which is how the protocol communicates an
+    // unavailable representation.
+    var contents_buf: [kitty_clipboard.max_read_mimes]terminal.clipboard.Content = undefined;
+    var contents_len: usize = 0;
+    for (req.mimes) |mime| {
+        const data: []const u8 = data: {
+            for (contents) |content| {
+                if (std.mem.eql(u8, content.mime, mime)) break :data content.data;
+                if (terminal.clipboard.isTextMime(mime) and
+                    terminal.clipboard.isTextMime(content.mime))
+                {
+                    break :data content.data;
+                }
+            }
+
+            continue;
+        };
+
+        contents_buf[contents_len] = .{ .mime = mime, .data = data };
+        contents_len += 1;
+    }
+
+    // Encode the full success sequence: the OK packet, the targets
+    // listing if it was requested, DATA chunks for each served
+    // representation, and the final DONE packet.
+    var aw: std.Io.Writer.Allocating = .init(self.alloc);
+    defer aw.deinit();
+    try (kitty_clipboard.ReadSuccess{
+        .primary = req.location == .primary,
+        .id = req.id,
+        .list = req.list,
+        .available = available,
+        .contents = contents_buf[0..contents_len],
+        .terminator = req.terminator,
+    }).encode(&aw.writer);
+
+    self.queueIo(.{ .write_alloc = .{
+        .alloc = self.alloc,
+        .data = try aw.toOwnedSlice(),
+    } }, .unlocked);
+}
+
 fn showDesktopNotification(self: *Surface, title: [:0]const u8, body: [:0]const u8) !void {
     // Wyhash is used to hash the contents of the desktop notification to limit
     // how fast identical notifications can be sent sequentially.
     const hash_algorithm = std.hash.Wyhash;
 
-    const now = try std.time.Instant.now();
+    const now: std.Io.Timestamp = .now(global.io(), .awake);
 
     // Set a limit of one desktop notification per second so that the OS
     // doesn't kill us when we run out of resources.
     if (self.app.last_notification_time) |last| {
-        if (now.since(last) < 1 * std.time.ns_per_s) {
+        if (last.durationTo(now).toSeconds() < 1) {
             log.warn("rate limiting desktop notifications", .{});
             return;
         }
@@ -8800,7 +11199,7 @@ fn showDesktopNotification(self: *Surface, title: [:0]const u8, body: [:0]const 
     // notifications with identical content.
     if (self.app.last_notification_time) |last| {
         if (self.app.last_notification_digest == new_digest) {
-            if (now.since(last) < 5 * std.time.ns_per_s) {
+            if (last.durationTo(now).toSeconds() < 5) {
                 log.warn("suppressing identical desktop notification", .{});
                 return;
             }
@@ -8870,7 +11269,7 @@ fn testMouseSelection(
         .padding = .{ .left = 5, .top = 5, .right = 5, .bottom = 5 },
         .screen = .{ .width = 110, .height = 110 },
     };
-    var screen = try terminal.Screen.init(std.testing.allocator, .{ .cols = 10, .rows = 5, .max_scrollback = 0 });
+    var screen = try terminal.Screen.init(std.testing.io, std.testing.allocator, .{ .cols = 10, .rows = 5, .max_scrollback_bytes = 0 });
     defer screen.deinit();
 
     // We hold both ctrl and alt for rectangular
@@ -8939,7 +11338,7 @@ fn testMouseSelectionIsNull(
         .padding = .{ .left = 5, .top = 5, .right = 5, .bottom = 5 },
         .screen = .{ .width = 110, .height = 110 },
     };
-    var screen = try terminal.Screen.init(std.testing.allocator, .{ .cols = 10, .rows = 5, .max_scrollback = 0 });
+    var screen = try terminal.Screen.init(std.testing.io, std.testing.allocator, .{ .cols = 10, .rows = 5, .max_scrollback_bytes = 0 });
     defer screen.deinit();
 
     // We hold both ctrl and alt for rectangular
@@ -9304,6 +11703,54 @@ test "Surface: rectangle selection logic" {
     );
 }
 
+test "Surface: interactive zoom limits growth without blocking recovery" {
+    const small: rendererpkg.GridSize = .{ .columns = 160, .rows = 45 };
+    const limit: rendererpkg.GridSize = .{ .columns = 1024, .rows = 256 };
+    const large: rendererpkg.GridSize = .{ .columns = 2556, .rows = 1348 };
+    try std.testing.expect(!exceedsZoomLimit(small, limit));
+    try std.testing.expect(exceedsZoomLimit(limit, .{ .columns = 1025, .rows = 256 }));
+    try std.testing.expect(!exceedsZoomLimit(small, .{ .columns = 790, .rows = 237 }));
+    try std.testing.expect(exceedsZoomLimit(small, .{ .columns = 1278, .rows = 337 }));
+    try std.testing.expect(exceedsZoomLimit(small, large));
+    try std.testing.expect(!exceedsZoomLimit(large, large));
+    try std.testing.expect(!exceedsZoomLimit(large, .{ .columns = 2556, .rows = 1200 }));
+}
+
+test "Surface: rejected zoom leaves the installed font and grid intact" {
+    const alloc = std.testing.allocator;
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    var font_config = try font.SharedGridSet.DerivedConfig.init(alloc, &config);
+    defer font_config.deinit();
+    var app: App = undefined;
+    app.font_grid_set = try font.SharedGridSet.init(alloc);
+    defer app.font_grid_set.deinit();
+
+    var surface: Surface = undefined;
+    surface.app = &app;
+    surface.config.font = font_config;
+    surface.config.window_padding_balance = .false;
+    surface.font_size = .{ .points = 12, .xdpi = 96, .ydpi = 96 };
+    surface.size = .{
+        .screen = .{ .width = 3840, .height = 2088 },
+        .cell = .{ .width = 10, .height = 21 },
+        .padding = .{},
+    };
+    const original = surface.size;
+    // No renderer or IO thread is installed. The rejected candidate must
+    // release its font reference before trying to notify either thread.
+    surface.config.original_font_size = 1;
+    for ([_]input.Binding.Action{ .{ .decrease_font_size = 11 }, .{ .set_font_size = 1 }, .reset_font_size }) |action| {
+        const adjusted = action == .reset_font_size;
+        surface.font_size_adjusted = adjusted;
+        try std.testing.expect(try surface.performBindingAction(action));
+        try std.testing.expectEqual(original, surface.size);
+        try std.testing.expectEqual(@as(f32, 12), surface.font_size.points);
+        try std.testing.expectEqual(adjusted, surface.font_size_adjusted);
+        try std.testing.expectEqual(@as(usize, 0), app.font_grid_set.map.count());
+    }
+}
+
 test "Surface: font size preserves DPI after failed grid allocation" {
     const alloc = std.testing.allocator;
     var config = try configpkg.Config.default(alloc);
@@ -9324,9 +11771,9 @@ test "Surface: font size preserves DPI after failed grid allocation" {
 
     // Keeping the installed DPI lets contentScaleCallback try again rather
     // than returning early as though the new grid had already been installed.
-    try std.testing.expectError(error.OutOfMemory, surface.setFontSize(next));
+    try std.testing.expectError(error.OutOfMemory, surface.setFontSize(next, .automatic));
     try std.testing.expectEqual(original, surface.font_size);
-    try std.testing.expectError(error.OutOfMemory, surface.setFontSize(next));
+    try std.testing.expectError(error.OutOfMemory, surface.setFontSize(next, .automatic));
     try std.testing.expectEqual(original, surface.font_size);
     try std.testing.expectEqual(@as(usize, 0), app.font_grid_set.map.count());
 }
@@ -9386,6 +11833,31 @@ test "Surface: lock keys alone do not count as a mouse mods change" {
     try std.testing.expect(mouseModsChanged(.{}, .{ .super = true, .num_lock = true }));
 }
 
+test "queueIo frees allocated writes in readonly mode" {
+    const testing = std.testing;
+
+    const surface = try testing.allocator.create(Surface);
+    defer testing.allocator.destroy(surface);
+    surface.readonly = true;
+
+    // queueIo must free allocated writes in read-only mode.
+    const data = try testing.allocator.dupe(u8, "\x1b]lGhostty\x1b\\");
+    surface.queueIo(.{ .write_alloc = .{
+        .alloc = testing.allocator,
+        .data = data,
+    } }, .unlocked);
+}
+
+test "Mouse.click_state holds every button" {
+    var mouse: Mouse = .{};
+    inline for (@typeInfo(input.MouseButton).@"enum".field_values) |value| {
+        mouse.click_state[@intCast(value)] = .press;
+    }
+    for (mouse.click_state) |state| {
+        try std.testing.expectEqual(.press, state);
+    }
+}
+
 test "promptClickRelativeRow" {
     const testing = std.testing;
     const Case = struct {
@@ -9400,7 +11872,10 @@ test "promptClickRelativeRow" {
         .{ .layout = .prompt_above_viewport, .click_y = 0, .expected = 3 },
     };
     for (cases) |case| {
-        var pages = try terminal.PageList.init(testing.allocator, 80, 5, null);
+        var pages = try terminal.PageList.init(testing.allocator, .{
+            .cols = 80,
+            .rows = 5,
+        });
         defer pages.deinit();
         const scroll_rows: u32 = switch (case.layout) {
             .no_history => 0,
@@ -9421,5 +11896,28 @@ test "promptClickRelativeRow" {
             pages.pointFromPin(.viewport, prompt) == null,
         );
         try testing.expectEqual(case.expected, promptClickRelativeRow(&pages, prompt, click));
+    }
+}
+
+test "Surface: the Win32 runtime declares every hook this file probes by name" {
+    // `@hasDecl` is false for a declaration that is not `pub`, so a hook
+    // that loses `pub`, or its name, turns its call off without a compile
+    // error (tooling.md: 2026-11-06 FACADE-S8-HASDECL, 2026-11-26
+    // HASDECL-PRIVATE-017). `noteBenchmarkFocusChange` is probed too and
+    // has never been declared (FACADE-S8-HASDECL).
+    if (comptime build_config.app_runtime != .win32) return error.SkipZigTest;
+    inline for (.{
+        "setBenchmarkMemoryGeometry",
+        "noteBenchmarkIoReaderSpawned",
+        "noteBenchmarkIoThreadSpawned",
+        "noteBenchmarkMemoryStage",
+        "publishBenchmarkMemorySurfaceId",
+        "noteBenchmarkRendererThreadSpawned",
+        "requestWindowVisibility",
+        "noteRendererCoreWakeupNotify",
+        "receivesAppWideActions",
+    }) |name| {
+        errdefer std.debug.print("apprt.Surface does not declare the hook {s}\n", .{name});
+        try std.testing.expect(@hasDecl(apprt.Surface, name));
     }
 }

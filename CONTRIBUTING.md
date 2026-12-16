@@ -22,8 +22,13 @@ bugs don't get buried.
 3. Keep the scope tight: one logical change per PR, with validation
    results in the description. Call out risks or follow-up work if a
    change is intentionally partial.
-4. Preserve `libghostty-vt`; it remains a supported deliverable in this
-   repo.
+4. Preserve `libghostty-vt`: it stays buildable and tested from this repo
+   (`zig build -Demit-lib-vt`), but no package ships it. From v1.4.100 the
+   portable ZIP carries no `ghostty-vt.dll`; from 1.3.137 until then it
+   carried a placeholder under that name, which exported nothing and failed
+   to load, for older portable updaters. Portable copies on 1.3.125 to
+   1.3.136 that never took 1.3.137 or later update by hand
+   ([PACKAGING.md](PACKAGING.md#library-consumers)).
 5. Keep docs, packaging, and user-visible strings aligned with the
    shipped `noctty` product identity.
 
@@ -38,8 +43,9 @@ bugs don't get buried.
 - If you use AI assistance, you are responsible for understanding and
   reviewing the final change. See [AI_POLICY.md](AI_POLICY.md).
 - If the change touches input, rendering, window chrome, or process
-  startup, do the manual Windows checks in
-  [HACKING.md](HACKING.md#manual-validation) as well.
+  startup, the manual Windows checks in
+  [HACKING.md](HACKING.md#manual-validation) are available. They are
+  optional: no pull request requires a visible or interactive run.
 - If it touches packaging or update behavior, follow the release runbook
   in [PACKAGING.md](PACKAGING.md#release-runbook) instead; the manual
   checks above don't cover that path.

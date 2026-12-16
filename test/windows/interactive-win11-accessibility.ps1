@@ -169,6 +169,10 @@ public static class NocttyAccessibilityNative {
     public static extern bool BringWindowToTop(IntPtr hwnd);
     [DllImport("user32.dll", SetLastError=true)]
     public static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint virtualKey);
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern bool UnregisterHotKey(IntPtr hwnd, int id);
     [DllImport("user32.dll")]
     public static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr data);
     [DllImport("user32.dll")]
@@ -612,6 +616,17 @@ public static class NocttyAccessibilityNative {
     public static bool SendMouseClick() {
         return Submit(new INPUT[] { Mouse(MOUSEEVENTF_LEFTDOWN), Mouse(MOUSEEVENTF_LEFTUP) });
     }
+    // 0 when no program holds the chord as a global hotkey: it was registered
+    // and released at once. -1 when it was registered and could not be
+    // released. Otherwise RegisterHotKey's error, ERROR_HOTKEY_ALREADY_REGISTERED
+    // (1409) when another program holds it.
+    public static int ProbeGlobalHotkey(uint modifiers, uint virtualKey) {
+        const int id = 0x6E11;
+        if (!RegisterHotKey(IntPtr.Zero, id, modifiers, virtualKey)) {
+            return Marshal.GetLastWin32Error();
+        }
+        return UnregisterHotKey(IntPtr.Zero, id) ? 0 : -1;
+    }
     public static int VisibleTerminalChildCount(IntPtr parent) {
         int count = 0;
         EnumProc callback = delegate(IntPtr hwnd, IntPtr data) {
@@ -816,7 +831,7 @@ function Assert-AccessibilityInputOwner(
             return
         }
 
-        [void][InteractiveWin11WindowNative]::ForceForeground($Process.MainWindowHandle, $true, $true)
+        [void][InteractiveWin11RealInput]::ForceForeground($Process.MainWindowHandle, $true, $true)
         if ($attempts -lt $maxAttempts -and [DateTime]::UtcNow -lt $deadline) {
             Start-Sleep -Milliseconds $script:ACCESSIBILITY_POLL_MS
         }
@@ -843,12 +858,79 @@ function Assert-AccessibilityInputOwner(
     throw "noctty does not own expected foreground keyboard focus before $Description (attempts=$attempts/$maxAttempts foreground_hwnd=$foregroundHwnd foreground_owner=$foregroundOwner focused_hwnd=$focusedHwnd focused_owner=$focusedOwner expected_process=$($Process.Id) expected_focused_hwnd=$ExpectedFocusedHwnd)."
 }
 
+# Another program can register a chord as a global hotkey. Windows then hands
+# the key press to that program, and noctty sees only the modifiers and the key
+# release: its binding never fires, though noctty holds the foreground and the
+# focus. Returns a message naming the step and the chord's keys when
+# RegisterHotKey reports the chord held (ERROR_HOTKEY_ALREADY_REGISTERED),
+# otherwise $null. A probe that cannot release its own registration stops the
+# run; any other probe error is logged and read as no conflict. Only chords
+# with a modifier are probed; the leaf's noctty registers no global hotkey of
+# its own.
+function Get-AccessibilityGlobalHotkeyConflict(
+    [uint16[]] $Keys,
+    [string] $Description,
+    [scriptblock] $Probe = { param([uint32] $Modifiers, [uint32] $VirtualKey) [NocttyAccessibilityNative]::ProbeGlobalHotkey($Modifiers, $VirtualKey) }
+) {
+    $modifierFlags = @{
+        0x10 = 0x4; 0xA0 = 0x4; 0xA1 = 0x4   # Shift: MOD_SHIFT
+        0x11 = 0x2; 0xA2 = 0x2; 0xA3 = 0x2   # Ctrl: MOD_CONTROL
+        0x12 = 0x1; 0xA4 = 0x1; 0xA5 = 0x1   # Alt: MOD_ALT
+        0x5B = 0x8; 0x5C = 0x8               # Win: MOD_WIN
+    }
+    $keyNames = @{
+        0x08 = 'Backspace'; 0x09 = 'Tab'; 0x0D = 'Enter'; 0x1B = 'Escape'; 0x20 = 'Space'
+        0x21 = 'PageUp'; 0x22 = 'PageDown'; 0x23 = 'End'; 0x24 = 'Home'
+        0x25 = 'Left'; 0x26 = 'Up'; 0x27 = 'Right'; 0x28 = 'Down'; 0x2D = 'Insert'; 0x2E = 'Delete'
+        0xBB = 'Plus'; 0xBC = 'Comma'; 0xBD = 'Minus'; 0xBE = 'Period'; 0xDC = 'Backslash'
+    }
+    # F1 to F24.
+    for ($functionKey = 1; $functionKey -le 24; $functionKey++) { $keyNames[0x6F + $functionKey] = "F$functionKey" }
+    [uint32] $modifiers = 0
+    $mainKeys = [Collections.Generic.List[uint32]]::new()
+    foreach ($key in $Keys) {
+        if ($modifierFlags.ContainsKey([int] $key)) { $modifiers = $modifiers -bor [uint32] $modifierFlags[[int] $key] }
+        else { $mainKeys.Add([uint32] $key) }
+    }
+    if ($modifiers -eq 0) { return $null }
+    foreach ($virtualKey in $mainKeys) {
+        $chordNames = @(foreach ($flag in 0x2, 0x4, 0x1, 0x8) {
+            if ($modifiers -band $flag) { @{ 0x2 = 'Ctrl'; 0x4 = 'Shift'; 0x1 = 'Alt'; 0x8 = 'Win' }[$flag] }
+        })
+        $chordNames += if (($virtualKey -ge 0x30 -and $virtualKey -le 0x39) -or ($virtualKey -ge 0x41 -and $virtualKey -le 0x5A)) {
+            [string][char] $virtualKey
+        } elseif ($keyNames.ContainsKey([int] $virtualKey)) {
+            $keyNames[[int] $virtualKey]
+        } else {
+            'VK 0x{0:X2}' -f $virtualKey
+        }
+        $chord = $chordNames -join '+'
+        # MOD_NOREPEAT (0x4000): a key held down during the probe's brief
+        # registration posts at most one WM_HOTKEY, not one per repeat.
+        $probeResult = & $Probe ($modifiers -bor 0x4000) $virtualKey
+        if ($probeResult -eq 1409) {
+            return ("$Description cannot reach noctty: another program in this Windows session has registered $chord as a global hotkey " +
+                '(RegisterHotKey: ERROR_HOTKEY_ALREADY_REGISTERED), so Windows gives that program the key press. ' +
+                "Free $chord in that program, or close it, and run again.")
+        }
+        if ($probeResult -eq -1) {
+            throw "The global-hotkey probe for $chord ($Description) registered it and could not release it, so this harness now holds it; end this run."
+        }
+        if ($probeResult -ne 0) {
+            Write-Host "interactive Win11 accessibility: the global-hotkey probe for $chord ($Description) failed with error $probeResult; going on as if no other program holds it."
+        }
+    }
+    return $null
+}
+
 function Send-AccessibilityChord(
     [uint16[]] $Keys,
     [string] $Description,
     [System.Diagnostics.Process] $Process,
     [IntPtr] $ExpectedFocusedHwnd = [IntPtr]::Zero
 ) {
+    $hotkeyConflict = Get-AccessibilityGlobalHotkeyConflict -Keys $Keys -Description $Description
+    if ($null -ne $hotkeyConflict) { throw $hotkeyConflict }
     Assert-AccessibilityInputOwner -Process $Process -Description $Description -ExpectedFocusedHwnd $ExpectedFocusedHwnd
     if (-not [NocttyAccessibilityNative]::SendChord($Keys)) {
         throw "SendInput failed for ${Description}: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
@@ -1036,7 +1118,14 @@ function Get-AccessibilityOutputNotificationDiagnostic(
     [int] $FocusRecoveryCount = 0,
     [long[]] $StolenForegroundHwnds = @(),
     [long] $LastForegroundHwnd = 0,
-    [long] $LastFocusedHwnd = 0
+    [long] $LastFocusedHwnd = 0,
+    [long[]] $FocusMismatchElapsedMilliseconds = @(),
+    # The UTC time the elapsed times count from; $null when there is no wait.
+    $WaitStartedUtc = $null,
+    # The process owning each stolen foreground window, in the same order.
+    [long[]] $StolenForegroundProcessIds = @(),
+    # When each mismatching poll looked, in UTC.
+    [object[]] $FocusMismatchUtc = @()
 ) {
     $rawHistory = @($RawNotificationHistory)
     $matchingHistory = @(
@@ -1065,6 +1154,10 @@ function Get-AccessibilityOutputNotificationDiagnostic(
         stolen_foreground_hwnds = @($StolenForegroundHwnds)
         last_foreground_hwnd = $LastForegroundHwnd
         last_focused_hwnd = $LastFocusedHwnd
+        focus_mismatch_elapsed_ms = @($FocusMismatchElapsedMilliseconds)
+        wait_started_utc = $WaitStartedUtc
+        stolen_foreground_process_ids = @($StolenForegroundProcessIds)
+        focus_mismatch_utc = @($FocusMismatchUtc)
     }
 }
 
@@ -1083,18 +1176,30 @@ function Wait-AccessibilityOwnedOutputNotification(
         focus_mismatch_polls = 0
         focus_recovery_count = 0
         stolen_foreground_hwnds = [System.Collections.Generic.List[long]]::new()
+        stolen_foreground_process_ids = [System.Collections.Generic.List[long]]::new()
         last_foreground_hwnd = 0
         last_focused_hwnd = 0
+        # When each poll that found another owner looked, in UTC, and in
+        # milliseconds since this wait began (the same clock). Polls are about
+        # 100 ms apart (more after a recovery), so these bound when focus left;
+        # they do not time it.
+        focus_mismatch_utc = [System.Collections.Generic.List[DateTime]]::new()
+        focus_mismatch_elapsed_ms = [System.Collections.Generic.List[long]]::new()
     }
+    $waitStartedUtc = [DateTime]::UtcNow
     $diagnosticValue = Get-AccessibilityOutputNotificationDiagnostic `
         -RawNotificationHistory @() `
-        -Marker $Marker
+        -Marker $Marker `
+        -WaitStartedUtc $waitStartedUtc
     $diagnosticState = [ref] $diagnosticValue
     if ($null -ne $Diagnostic) {
         $Diagnostic.Value = $diagnosticState.Value
     }
     try {
         Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds(5)) -Description $Description -Condition {
+            # Read before the foreground, so a steal's time is never later than
+            # the look that saw it.
+            $pollUtc = [DateTime]::UtcNow
             $foregroundHwnd = [NocttyAccessibilityNative]::GetForegroundWindow()
             $focusedHwnd =
                 [NocttyAccessibilityNative]::FocusedWindowFor($Process.MainWindowHandle)
@@ -1104,12 +1209,26 @@ function Wait-AccessibilityOwnedOutputNotification(
                 $focusedHwnd -ne $ExpectedFocusedHwnd
             if ($focusMismatch) {
                 $state.focus_mismatch_polls++
+                $state.focus_mismatch_utc.Add($pollUtc)
+                $state.focus_mismatch_elapsed_ms.Add(
+                    [long]($pollUtc - $waitStartedUtc).TotalMilliseconds
+                )
                 if ($foregroundHwnd -ne $Process.MainWindowHandle -and
                     -not $state.stolen_foreground_hwnds.Contains(
                         $foregroundHwnd.ToInt64()
                     )) {
+                    # Which process took the foreground: the cold proof retries
+                    # only a steal by another program.
+                    $foregroundOwner = [uint32] 0
+                    [void] [NocttyAccessibilityNative]::GetWindowThreadProcessId(
+                        $foregroundHwnd,
+                        [ref] $foregroundOwner
+                    )
                     [void] $state.stolen_foreground_hwnds.Add(
                         $foregroundHwnd.ToInt64()
+                    )
+                    [void] $state.stolen_foreground_process_ids.Add(
+                        [long] $foregroundOwner
                     )
                 }
                 $state.focus_recovery_count++
@@ -1125,7 +1244,11 @@ function Wait-AccessibilityOwnedOutputNotification(
                     -FocusRecoveryCount $state.focus_recovery_count `
                     -StolenForegroundHwnds @($state.stolen_foreground_hwnds) `
                     -LastForegroundHwnd $state.last_foreground_hwnd `
-                    -LastFocusedHwnd $state.last_focused_hwnd
+                    -LastFocusedHwnd $state.last_focused_hwnd `
+                    -FocusMismatchElapsedMilliseconds @($state.focus_mismatch_elapsed_ms) `
+                    -WaitStartedUtc $waitStartedUtc `
+                    -StolenForegroundProcessIds @($state.stolen_foreground_process_ids) `
+                    -FocusMismatchUtc @($state.focus_mismatch_utc)
             if ($null -ne $Diagnostic) {
                 $Diagnostic.Value = $diagnosticState.Value
             }
@@ -1151,7 +1274,11 @@ function Wait-AccessibilityOwnedOutputNotification(
                 -FocusRecoveryCount $state.focus_recovery_count `
                 -StolenForegroundHwnds @($state.stolen_foreground_hwnds) `
                 -LastForegroundHwnd $state.last_foreground_hwnd `
-                -LastFocusedHwnd $state.last_focused_hwnd
+                -LastFocusedHwnd $state.last_focused_hwnd `
+                -FocusMismatchElapsedMilliseconds @($state.focus_mismatch_elapsed_ms) `
+                -WaitStartedUtc $waitStartedUtc `
+                -StolenForegroundProcessIds @($state.stolen_foreground_process_ids) `
+                -FocusMismatchUtc @($state.focus_mismatch_utc)
         if ($null -ne $Diagnostic) {
             $Diagnostic.Value = $diagnosticState.Value
         }
@@ -1160,15 +1287,23 @@ function Wait-AccessibilityOwnedOutputNotification(
     return $diagnosticState.Value
 }
 
-function Invoke-AccessibilityColdFirstReadProof(
+function Invoke-AccessibilityColdFirstReadAttempt(
     [System.Diagnostics.Process] $Process,
     $TextPattern,
     [string] $Marker,
     [string] $Description,
     [IntPtr] $ExpectedFocusedHwnd,
     [string] $HelperDirectory,
-    [switch] $NotificationCaptureActive
+    [switch] $NotificationCaptureActive,
+    $Diagnostic = $null
 ) {
+    # One attempt: the helper writes its marker once. When the direct
+    # notification wait fails, $Diagnostic (a [ref]) receives the same
+    # diagnostic the error message carries, for Invoke-AccessibilityColdFirstReadProof.
+    if ($null -ne $Diagnostic -and
+        $Diagnostic -isnot [System.Management.Automation.PSReference]) {
+        throw 'Diagnostic must be a [ref] value when supplied.'
+    }
     if ($Marker -notmatch '^[A-Za-z0-9_]{12,}$') {
         throw "Cold output marker for $Description must be at least 12 command-safe alphanumeric/underscore characters."
     }
@@ -1176,6 +1311,7 @@ function Invoke-AccessibilityColdFirstReadProof(
     $helperPath = Join-Path $HelperDirectory "cold-output-$token.ps1"
     $readyPath = Join-Path $HelperDirectory "cold-output-$token.ready"
     $triggerPath = Join-Path $HelperDirectory "cold-output-$token.trigger"
+    $triggerTempPath = Join-Path $HelperDirectory "cold-output-$token.trigger-tmp"
     $ackPath = Join-Path $HelperDirectory "cold-output-$token.ack"
     $readyLiteral = $readyPath.Replace("'", "''")
     $triggerLiteral = $triggerPath.Replace("'", "''")
@@ -1260,8 +1396,34 @@ function Invoke-AccessibilityColdFirstReadProof(
         $preTriggerFocusAfter =
             [NocttyAccessibilityNative]::FocusedWindowFor($Process.MainWindowHandle)
         [NocttyAccessibilityNative]::ResetNotificationCount()
-        [System.IO.File]::WriteAllText($triggerPath, 'trigger')
+        # Written under another name and renamed into place, so the helper
+        # cannot see the trigger before its write has finished and stamped it
+        # (a rename keeps the write time).
+        [System.IO.File]::WriteAllText($triggerTempPath, 'trigger')
+        [System.IO.File]::Move($triggerTempPath, $triggerPath)
+        # The trigger file's own timestamp is this attempt's clock: the ack time
+        # and the focus-steal times are milliseconds after it. The helper's ack
+        # file is stamped by the same file-system clock, so the ack can never
+        # look earlier than the trigger. [DateTime]::UtcNow cannot be the base:
+        # under pwsh 7 it is a finer clock, and it can read ahead of the file
+        # timestamp taken just after it.
+        $triggerWrittenUtc = [System.IO.File]::GetLastWriteTimeUtc($triggerPath)
         $coldNotificationDiagnostic = $null
+        # The wait reads each steal's UTC time in the poll that saw it, just
+        # before that poll looks at the foreground. Under pwsh 7 that clock is
+        # finer than the trigger's file timestamp, so a steal can read up to one
+        # system timer tick late; under Windows PowerShell 5.1 both are coarse,
+        # so up to a tick either way.
+        $stealsAfterTrigger = {
+            param($NotificationDiagnostic)
+            return ,@(
+                @($NotificationDiagnostic.focus_mismatch_utc) |
+                    Where-Object { $null -ne $_ } |
+                    ForEach-Object {
+                        [long]([DateTime] $_ - $triggerWrittenUtc).TotalMilliseconds
+                    }
+            )
+        }
         try {
             $coldOutputNotification = Wait-AccessibilityOwnedOutputNotification `
                 -Process $Process `
@@ -1271,10 +1433,21 @@ function Invoke-AccessibilityColdFirstReadProof(
                 -Diagnostic ([ref] $coldNotificationDiagnostic)
         }
         catch {
-            $diagnostic = [ordered]@{
+            $ackExists = [System.IO.File]::Exists($ackPath)
+            # Not $diagnostic: PowerShell names ignore case, so that would
+            # overwrite the $Diagnostic parameter.
+            $failureDiagnostic = [ordered]@{
                 ready_exists = [System.IO.File]::Exists($readyPath)
                 trigger_exists = [System.IO.File]::Exists($triggerPath)
-                ack_exists = [System.IO.File]::Exists($ackPath)
+                ack_exists = $ackExists
+                # When the helper wrote its ack, which follows its marker
+                # write, in milliseconds after the trigger; $null without one.
+                ack_after_trigger_ms = if ($ackExists) {
+                    [long]([System.IO.File]::GetLastWriteTimeUtc($ackPath) -
+                        $triggerWrittenUtc).TotalMilliseconds
+                } else {
+                    $null
+                }
                 notification_count = [NocttyAccessibilityNative]::NotificationCount
                 raw_notification_history =
                     $coldNotificationDiagnostic.raw_notification_history
@@ -1296,9 +1469,16 @@ function Invoke-AccessibilityColdFirstReadProof(
                 notification_focus_recovery_count = $coldNotificationDiagnostic.focus_recovery_count
                 notification_stolen_foreground_hwnds =
                     $coldNotificationDiagnostic.stolen_foreground_hwnds
+                notification_stolen_foreground_process_ids =
+                    $coldNotificationDiagnostic.stolen_foreground_process_ids
+                notification_focus_mismatch_after_trigger_ms =
+                    & $stealsAfterTrigger $coldNotificationDiagnostic
                 command_echo = $echoEvidence
             }
-            throw "$($_.Exception.Message) Diagnostic=$($diagnostic | ConvertTo-Json -Depth 6 -Compress)"
+            if ($null -ne $Diagnostic) {
+                $Diagnostic.Value = [pscustomobject] $failureDiagnostic
+            }
+            throw "$($_.Exception.Message) Diagnostic=$($failureDiagnostic | ConvertTo-Json -Depth 6 -Compress)"
         }
 
         $finalTextPatternReads = 1
@@ -1307,6 +1487,7 @@ function Invoke-AccessibilityColdFirstReadProof(
             throw "Cold first TextPattern read did not contain $Description marker (text='$($finalText.Replace("`r", '\r').Replace("`n", '\n'))')."
         }
 
+        $outputAckObserved = [System.IO.File]::Exists($ackPath)
         return [pscustomobject][ordered]@{
             marker = $Marker
             marker_visible = $true
@@ -1319,7 +1500,13 @@ function Invoke-AccessibilityColdFirstReadProof(
             query_inactivity_milliseconds = $queryInactivityMilliseconds
             notification_history_cleared_before_trigger = $true
             notification_capture_reused = [bool]$NotificationCaptureActive
-            output_ack_observed = [System.IO.File]::Exists($ackPath)
+            output_ack_observed = $outputAckObserved
+            ack_after_trigger_ms = if ($outputAckObserved) {
+                [long]([System.IO.File]::GetLastWriteTimeUtc($ackPath) -
+                    $triggerWrittenUtc).TotalMilliseconds
+            } else {
+                $null
+            }
             pre_trigger_foreground_before = $preTriggerForegroundBefore.ToInt64()
             pre_trigger_focus_before = $preTriggerFocusBefore.ToInt64()
             pre_trigger_recovery_count = $preTriggerRecoveryCount
@@ -1329,6 +1516,10 @@ function Invoke-AccessibilityColdFirstReadProof(
             notification_focus_recovery_count = $coldOutputNotification.focus_recovery_count
             notification_stolen_foreground_hwnds =
                 $coldOutputNotification.stolen_foreground_hwnds
+            notification_stolen_foreground_process_ids =
+                $coldOutputNotification.stolen_foreground_process_ids
+            notification_focus_mismatch_after_trigger_ms =
+                & $stealsAfterTrigger $coldOutputNotification
             output_raw_notification_history =
                 $coldOutputNotification.raw_notification_history
             output_notification_history =
@@ -1351,11 +1542,121 @@ function Invoke-AccessibilityColdFirstReadProof(
             -not [System.IO.File]::Exists($triggerPath)) {
             [System.IO.File]::WriteAllText($triggerPath, 'cleanup')
         }
-        foreach ($path in @($launcherPath, $helperPath, $readyPath, $triggerPath, $ackPath)) {
+        foreach ($path in @($launcherPath, $helperPath, $readyPath, $triggerTempPath, $triggerPath, $ackPath)) {
             if ($null -eq $path) { continue }
             try { [System.IO.File]::Delete($path) } catch {}
         }
     }
+}
+
+function Invoke-AccessibilityColdFirstReadProof(
+    [System.Diagnostics.Process] $Process,
+    $TextPattern,
+    [string] $Marker,
+    [string] $Description,
+    [IntPtr] $ExpectedFocusedHwnd,
+    [string] $HelperDirectory,
+    [switch] $NotificationCaptureActive
+) {
+    # When its terminal loses focus, noctty drops output it has not spoken yet
+    # (TerminalAccessibilitySession.focusChanged clears pending speech; focus
+    # coming back refreshes the document without speaking it), and an attempt
+    # writes its marker once. So if another program takes the foreground
+    # during the direct notification wait, getting focus back cannot bring the
+    # announcement back, and that attempt proves nothing either way. So run one
+    # fresh attempt, with its own marker and helper, only when the failed wait
+    # saw a window of another process take the foreground and the helper had
+    # acknowledged writing its marker. The poll record cannot say which of the
+    # two came first. A focus move inside noctty's window does not count as a
+    # steal, and neither does a window whose owner could not be read; neither
+    # blocks a retry that another program's window earns (focus inside noctty
+    # often moves too while focus is taken back from that program). These are
+    # never retried, as different faults: any of noctty's own windows taking
+    # the foreground, even alongside another program's (one of its windows
+    # closing can hand the foreground on); a history holding the transport's
+    # omission notice (output dropped while focused); and a noctty that has
+    # exited (its windows going away reads as a focus change). Any other
+    # failure, or a second interrupted attempt, still fails the run.
+    $attemptDiagnostic = $null
+    try {
+        $proof = Invoke-AccessibilityColdFirstReadAttempt `
+            -Process $Process `
+            -TextPattern $TextPattern `
+            -Marker $Marker `
+            -Description $Description `
+            -ExpectedFocusedHwnd $ExpectedFocusedHwnd `
+            -HelperDirectory $HelperDirectory `
+            -NotificationCaptureActive:$NotificationCaptureActive `
+            -Diagnostic ([ref] $attemptDiagnostic)
+        $proof | Add-Member -NotePropertyName attempts -NotePropertyValue 1
+        $proof | Add-Member -NotePropertyName interrupted_attempt -NotePropertyValue $null
+        return $proof
+    }
+    catch {
+        # Read before the pipeline below, which has its own $_.
+        $interruptedError = ($_.Exception.Message -split ' Diagnostic=', 2)[0]
+        # src/apprt/win32_terminal_accessibility.zig omitted_output_notice.
+        $omissionNoticed = @(
+            @($attemptDiagnostic.raw_notification_history) | Where-Object {
+                $_ -is [System.Array] -and
+                    $_.Count -ge 2 -and
+                    [string]$_[1] -eq 'terminal output omitted'
+            }
+        ).Count -gt 0
+        # Another program took the foreground: at least one stolen window's
+        # owner was read (0 means it could not be), and none is noctty itself.
+        $stealOwners = @(
+            @($attemptDiagnostic.notification_stolen_foreground_process_ids) |
+                Where-Object { $null -ne $_ } |
+                ForEach-Object { [long] $_ }
+        )
+        $outsideSteal =
+            @($stealOwners | Where-Object { $_ -ne 0 }).Count -gt 0 -and
+            @($stealOwners | Where-Object { $_ -eq [long] $Process.Id }).Count -eq 0
+        # A stolen window is only ever recorded by a mismatching poll.
+        if ($null -eq $attemptDiagnostic -or
+            $attemptDiagnostic.ack_exists -ne $true -or
+            -not $outsideSteal -or
+            $omissionNoticed -or
+            $Process.HasExited) {
+            throw
+        }
+    }
+    $interruptedAttempt = [pscustomobject][ordered]@{
+        marker = $Marker
+        error = $interruptedError
+        diagnostic = $attemptDiagnostic
+    }
+    $stolenHwnds = @($attemptDiagnostic.notification_stolen_foreground_hwnds)
+    $stolenOwners = @($attemptDiagnostic.notification_stolen_foreground_process_ids)
+    $foregroundText = @(
+        for ($stolenIndex = 0; $stolenIndex -lt $stolenHwnds.Count; $stolenIndex++) {
+            "$($stolenHwnds[$stolenIndex]) (process $($stolenOwners[$stolenIndex]))"
+        }
+    ) -join ', '
+    Write-Host ("interactive Win11 accessibility: $Description lost focus during its " +
+        'direct notification wait (seen ' +
+        "$(@($attemptDiagnostic.notification_focus_mismatch_after_trigger_ms) -join ',') ms " +
+        "after the trigger, foreground $foregroundText; " +
+        "ack $($attemptDiagnostic.ack_after_trigger_ms) ms after the trigger; " +
+        "$($attemptDiagnostic.notification_count) notifications); " +
+        'one fresh attempt with a new marker.')
+    try {
+        $proof = Invoke-AccessibilityColdFirstReadAttempt `
+            -Process $Process `
+            -TextPattern $TextPattern `
+            -Marker "${Marker}_retry" `
+            -Description "$Description retry" `
+            -ExpectedFocusedHwnd $ExpectedFocusedHwnd `
+            -HelperDirectory $HelperDirectory `
+            -NotificationCaptureActive:$NotificationCaptureActive
+    }
+    catch {
+        throw "$($_.Exception.Message) InterruptedAttempt=$($interruptedAttempt | ConvertTo-Json -Depth 7 -Compress)"
+    }
+    $proof | Add-Member -NotePropertyName attempts -NotePropertyValue 2
+    $proof | Add-Member -NotePropertyName interrupted_attempt -NotePropertyValue $interruptedAttempt
+    return $proof
 }
 
 function Invoke-AccessibilityInactiveTabFirstReadProof(
@@ -1704,7 +2005,7 @@ function Wait-AccessibilityTerminalCommandEcho(
                 )
             }
             $diagnostic.focus_recovery_count++
-            [void][InteractiveWin11WindowNative]::ForceForeground($Process.MainWindowHandle, $true, $true)
+            [void][InteractiveWin11RealInput]::ForceForeground($Process.MainWindowHandle, $true, $true)
             $recoveredForegroundHwnd = [NocttyAccessibilityNative]::GetForegroundWindow()
             $recoveredFocusedHwnd =
                 [NocttyAccessibilityNative]::FocusedWindowFor($Process.MainWindowHandle)
@@ -2377,7 +2678,7 @@ function Open-AccessibilitySettingsProbe {
             }
         }
         elseif (-not $sentForCurrentNoWindowState) {
-            [void][InteractiveWin11WindowNative]::ForceForeground($Process.MainWindowHandle, $true, $true)
+            [void][InteractiveWin11RealInput]::ForceForeground($Process.MainWindowHandle, $true, $true)
             $terminalHwnds = @([NocttyAccessibilityNative]::VisibleTerminalChildren(
                 $Process.MainWindowHandle
             ))
@@ -3337,14 +3638,229 @@ function Invoke-AccessibilityHighContrastProof(
     return $result
 }
 
-function Invoke-AccessibilitySettingsCloseAction {
+# pin-begin: save-functions
+# The functions the two Settings saves depend on. Contracts.90-Workflows.ps1
+# pins this region by SHA-256 (EVIDENCE-TOAST-FOREGROUND): an edit here fails
+# that contract until its pin there is updated in the same change.
+#
+# What a command line's arguments leave noctty's notification settings at,
+# by noctty's rules (`cli/args.zig` `parse`, `parseIntoField`, `parseBool`,
+# `parsePackedStruct`; `Config.parseManuallyHook`): every `--key=value`
+# replaces the field whole, a packed value starting from the defaults; an
+# empty value resets the field to its default; the last one wins; a bare
+# `--desktop-notifications` is true; a value noctty cannot parse changes
+# nothing; nothing after `-e`, `-Embedding` or `-ToastActivated` is
+# configuration. noctty compares bytes (`mem.eql`, and `std.ascii.eqlIgnoreCase`
+# for the two switches), so this does too: ordinally, never with PowerShell's
+# `-eq` family, which ignores some characters (PWSH-CEQ-ICU). `ConfigFile` says
+# whether any `--config-file` appears, whose include noctty reads after the
+# command line (Contracts.90-Workflows.ps1 tests this function).
+function Get-AccessibilityNotificationSettings {
+    param([AllowEmptyCollection()][string[]] $Arguments)
+
+    $ordinal = [StringComparison]::Ordinal
+    # std.ascii.eqlIgnoreCase: only A-Z fold.
+    $asciiFolds = {
+        param([string] $Left, [string] $Right)
+        if ($Left.Length -ne $Right.Length) { return $false }
+        for ($at = 0; $at -lt $Left.Length; $at++) {
+            $l = [int]$Left[$at]
+            $r = [int]$Right[$at]
+            if ($l -ge 0x41 -and $l -le 0x5A) { $l += 0x20 }
+            if ($r -ge 0x41 -and $r -le 0x5A) { $r += 0x20 }
+            if ($l -ne $r) { return $false }
+        }
+        $true
+    }
+    $settings = [ordered]@{ Desktop = $true; ClipboardCopy = $true; ConfigReload = $true; ConfigFile = $false }
+    foreach ($argument in $Arguments) {
+        if ([string]::Equals($argument, '-e', $ordinal) -or (& $asciiFolds $argument '-Embedding') -or
+            (& $asciiFolds $argument '-ToastActivated')) { break }
+        if (-not $argument.StartsWith('--', $ordinal)) { continue }
+        $key = $argument.Substring(2)
+        $value = $null
+        $equals = $key.IndexOf([char]'=')
+        if ($equals -ge 0) {
+            $value = $key.Substring($equals + 1)
+            $key = $key.Substring(0, $equals)
+        }
+        if (& $asciiFolds $key 'config-file') { $settings.ConfigFile = $true; continue }
+        $bool = $null
+        if ($null -ne $value) {
+            foreach ($word in @('1', 't', 'T', 'true')) { if ([string]::Equals($value, $word, $ordinal)) { $bool = $true } }
+            foreach ($word in @('0', 'f', 'F', 'false')) { if ([string]::Equals($value, $word, $ordinal)) { $bool = $false } }
+        }
+        if ([string]::Equals($key, 'desktop-notifications', $ordinal)) {
+            if ($null -eq $value -or $value.Length -eq 0) { $settings.Desktop = $true }
+            elseif ($null -ne $bool) { $settings.Desktop = $bool }
+        }
+        elseif ([string]::Equals($key, 'app-notifications', $ordinal) -and $null -ne $value) {
+            if ($value.Length -eq 0) { $settings.ClipboardCopy = $true; $settings.ConfigReload = $true; continue }
+            if ($null -ne $bool) { $settings.ClipboardCopy = $bool; $settings.ConfigReload = $bool; continue }
+            $clipboardCopy = $true
+            $configReload = $true
+            $valid = $true
+            foreach ($part in $value.Split([char]',')) {
+                $part = $part.Trim([char[]]@(' ', "`t"))
+                $on = -not $part.StartsWith('no-', $ordinal)
+                if (-not $on) { $part = $part.Substring(3) }
+                if ([string]::Equals($part, 'clipboard-copy', $ordinal)) { $clipboardCopy = $on }
+                elseif ([string]::Equals($part, 'config-reload', $ordinal)) { $configReload = $on }
+                else { $valid = $false; break }
+            }
+            if ($valid) { $settings.ClipboardCopy = $clipboardCopy; $settings.ConfigReload = $configReload }
+        }
+    }
+    [pscustomobject]$settings
+}
+
+# Whether a saving process's own command line leaves every notification off:
+# 'quiet', or why not, never quoting the command line. The program name ends
+# where Zig's `ArgIteratorWindows` ends it (a quote toggles, a space or tab
+# outside quotes ends it). After it, any character outside printable ASCII
+# (0x20-0x7E, so a tab or a NUL too) and any quote is refused, so what is left
+# splits on spaces exactly as noctty splits it, and any `--config-file` is
+# refused.
+function Get-AccessibilitySaveLaunchVerdict {
+    param([AllowNull()][AllowEmptyString()][string] $CommandLine)
+
+    if ([string]::IsNullOrEmpty($CommandLine)) { return 'its command line could not be read' }
+    $inside = $false
+    $at = 0
+    while ($at -lt $CommandLine.Length) {
+        $code = [int]$CommandLine[$at]
+        if ($code -eq 0) { return 'its command line holds a NUL' }
+        if ($code -eq 0x22) { $inside = -not $inside }
+        elseif (-not $inside -and ($code -eq 0x20 -or $code -eq 0x09)) { break }
+        $at++
+    }
+    if ($inside) { return 'its program name is not closed' }
+    $rest = $CommandLine.Substring($at)
+    foreach ($character in $rest.ToCharArray()) {
+        $code = [int]$character
+        if ($code -lt 0x20 -or $code -gt 0x7E) { return 'its arguments hold a character outside printable ASCII' }
+        if ($code -eq 0x22) { return 'its arguments hold a quote' }
+    }
+    $settings = Get-AccessibilityNotificationSettings -Arguments ([string[]]@($rest.Split([char[]]@(' '), [StringSplitOptions]::RemoveEmptyEntries)))
+    if ($settings.ConfigFile) { return 'it names a --config-file' }
+    $on = @(
+        if ($settings.Desktop) { 'desktop-notifications' }
+        if ($settings.ClipboardCopy) { 'the clipboard-copy notice' }
+        if ($settings.ConfigReload) { 'config-reload notifications' }
+    )
+    if ($on.Count -ne 0) { return "it leaves $($on -join ', ') on" }
+    'quiet'
+}
+
+# Read the command line of the process just started, by its id, and stop the
+# leaf unless it leaves every notification off. It reads only that process
+# and never prints or logs the command line; only the verdict reaches the
+# error. This sees what noctty was given, whatever built the arguments, so it
+# covers what Contracts.90's static grammar cannot.
+function Assert-AccessibilitySaveLaunchQuiet {
+    param(
+        [Parameter(Mandatory)][System.Diagnostics.Process] $Process,
+        [Parameter(Mandatory)][string] $Description
+    )
+
+    $commandLine = $null
+    try {
+        $commandLine = (CimCmdlets\Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($Process.Id)" -ErrorAction Stop).CommandLine
+    }
+    catch {
+        $commandLine = $null
+    }
+    $verdict = Get-AccessibilitySaveLaunchVerdict -CommandLine $commandLine
+    $commandLine = $null
+    if (-not [string]::Equals($verdict, 'quiet', [StringComparison]::Ordinal)) {
+        throw "The $Description did not start with every notification off: $verdict."
+    }
+}
+
+# What a saving process's reload reads besides its command line: the default
+# config files in the directory its environment names (`XDG_CONFIG_HOME`,
+# which noctty prefers to `LOCALAPPDATA`; `loadDefaultFiles`), and after the
+# command line any `config-file` include one of them names. Before the first
+# launch (-Empty) that directory holds none of them. Later it holds only
+# noctty's own config.ghostty, the file the saves write, and that names no
+# include. Before each launch (-ExecutablePath) the exe's own folder holds no
+# portable marker (`portable_marker_names` in src/os/xdg.zig: noctty.portable,
+# portable.txt, config.ghostty), which would make noctty read its config there
+# whatever the environment says. Only that key matters: the command line's values win over the
+# file's, and an include is read after them. Its lines are read as noctty's
+# `LineIterator` reads them, byte for byte: past a UTF-8 byte order mark (a
+# UTF-16 one, which noctty would decode, is refused), split at LF (and at CR
+# too, which only finds more lines), trimmed of spaces and tabs, `#` lines
+# skipped, the key the bytes before the first `=`. Other bytes, the
+# template's path in its comments included, do not matter. Before each save,
+# -HostOpen says whether the saving process's terminal window is still open:
+# the save's banner needs one, and with none `settingsNotifySuccessThunk`
+# toasts whatever `config-reload` says.
+function Assert-AccessibilitySaveSandboxQuiet {
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Environment,
+        [Parameter(Mandatory)][string] $SavedConfigPath,
+        [Parameter(Mandatory)][string] $When,
+        [switch] $Empty,
+        [AllowNull()][object] $HostOpen = $null,
+        [AllowNull()][string] $ExecutablePath = $null
+    )
+
+    if ($null -ne $HostOpen -and -not [bool]$HostOpen) {
+        throw "The settings saving process has no terminal window open $When; its save would raise a toast."
+    }
+    if (-not [string]::IsNullOrEmpty($ExecutablePath)) {
+        $exeDirectory = [System.IO.Path]::GetDirectoryName($ExecutablePath)
+        foreach ($marker in @('noctty.portable', 'portable.txt', 'config.ghostty')) {
+            if ([System.IO.File]::Exists((Microsoft.PowerShell.Management\Join-Path $exeDirectory $marker))) {
+                throw "The noctty build beside the saving launch holds the portable marker $marker $When; it would read its config there."
+            }
+        }
+    }
+    $configHome = [string]$Environment['XDG_CONFIG_HOME']
+    if ([string]::IsNullOrEmpty($configHome)) { throw "The settings save environment names no XDG_CONFIG_HOME $When." }
+    if (-not [string]::Equals((Microsoft.PowerShell.Management\Join-Path $configHome 'noctty\config.ghostty'), $SavedConfigPath, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "The settings save environment reads its config from another directory than the leaf checks $When."
+    }
+    foreach ($name in @('noctty\config.ghostty', 'ghostty\config', 'winghostty\config.ghostty')) {
+        $path = Microsoft.PowerShell.Management\Join-Path $configHome $name
+        if (-not [System.IO.File]::Exists($path)) { continue }
+        if ($Empty -or -not [string]::Equals($name, 'noctty\config.ghostty', [StringComparison]::Ordinal)) {
+            throw "The settings save sandbox holds $name $When; the saving processes would read it."
+        }
+        $bytes = [System.IO.File]::ReadAllBytes($path)
+        $start = 0
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
+        if ($bytes.Length -ge $start + 2 -and (($bytes[$start] -eq 0xFF -and $bytes[$start + 1] -eq 0xFE) -or
+                ($bytes[$start] -eq 0xFE -and $bytes[$start + 1] -eq 0xFF))) {
+            throw "The saved settings file is UTF-16 $When; noctty would decode it, and this check reads bytes."
+        }
+        # Latin-1 maps each byte to the one character with its value.
+        $text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes, $start, $bytes.Length - $start)
+        foreach ($line in $text.Split([char[]]@("`r", "`n"))) {
+            $entry = $line.Trim([char[]]@(' ', "`t"))
+            if ($entry.Length -eq 0 -or [int]$entry[0] -eq 0x23) { continue }
+            $equals = $entry.IndexOf([char]'=')
+            $key = if ($equals -ge 0) { $entry.Substring(0, $equals).Trim([char[]]@(' ', "`t")) } else { $entry }
+            if ([string]::Equals($key, 'config-file', [StringComparison]::OrdinalIgnoreCase)) {
+                throw "The saved settings file names a config-file include $When; noctty would read it after the command line."
+            }
+        }
+    }
+}
+
+# Close a dirty Settings window and return the InvokePattern of the button
+# named ActionName in its inline close prompt, without pressing it: the save
+# "Save and close" performs is the caller's statement, right after its last
+# check (save-flow).
+function Get-AccessibilitySettingsCloseActionInvoke {
     param(
         [Parameter(Mandatory)] $SettingsProbe,
         [Parameter(Mandatory)][string] $ActionName,
         [Parameter(Mandatory)][string] $Description
     )
 
-    if (-not [InteractiveWin11WindowNative]::ForceForeground($SettingsProbe.Hwnd, $true, $true)) {
+    if (-not [InteractiveWin11RealInput]::ForceForeground($SettingsProbe.Hwnd, $true, $true)) {
         throw "Unable to foreground $Description before its dirty-close request."
     }
     if (-not [NocttyAccessibilityNative]::PostMessageW(
@@ -3373,7 +3889,7 @@ function Invoke-AccessibilitySettingsCloseAction {
     )) {
         throw "$Description action '$ActionName' exposes no InvokePattern."
     }
-    $invoke.Invoke()
+    $invoke
 }
 
 function Restore-AccessibilityConfigBaseline {
@@ -3391,8 +3907,8 @@ function Restore-AccessibilityConfigBaseline {
 
     $directory = [System.IO.Path]::GetDirectoryName($Path)
     [System.IO.Directory]::CreateDirectory($directory) | Out-Null
-    $temporary = Join-Path $directory ('.config-restore-' + [Guid]::NewGuid().ToString('N') + '.tmp')
-    $backup = Join-Path $directory ('.config-restore-' + [Guid]::NewGuid().ToString('N') + '.bak')
+    $temporary = Microsoft.PowerShell.Management\Join-Path $directory ('.config-restore-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    $backup = Microsoft.PowerShell.Management\Join-Path $directory ('.config-restore-' + [Guid]::NewGuid().ToString('N') + '.bak')
     try {
         if ($null -eq $Bytes) {
             [System.IO.File]::WriteAllBytes($temporary, [byte[]]::new(0))
@@ -3426,6 +3942,12 @@ function Start-AccessibilityProcessWithEnvironment {
         [Parameter(Mandatory)][string] $RedirectStandardError
     )
 
+    # Windows reads environment names in any case, so two keys that differ only
+    # in case would leave the child the one set last, not the one checked.
+    $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $EnvironmentVariables.GetEnumerator()) {
+        if (-not $names.Add([string]$entry.Key)) { throw "The launch environment names $($entry.Key) twice, in two cases." }
+    }
     $baseline = [ordered]@{}
     foreach ($entry in $EnvironmentVariables.GetEnumerator()) {
         $name = [string]$entry.Key
@@ -3440,7 +3962,7 @@ function Start-AccessibilityProcessWithEnvironment {
         )
     }
     try {
-        return Start-Process `
+        return Microsoft.PowerShell.Management\Start-Process `
             -FilePath $FilePath `
             -ArgumentList $ArgumentList `
             -WorkingDirectory $WorkingDirectory `
@@ -3458,6 +3980,7 @@ function Start-AccessibilityProcessWithEnvironment {
         }
     }
 }
+# pin-end: save-functions
 
 # What a Settings element shows: a form element scrolled partly out of the
 # viewport is still on screen, but only the rows inside the viewport are seen.
@@ -3635,6 +4158,14 @@ $nocttyBeforeIdentities = @($machineProcesses | Where-Object ProcessName -eq 'no
     try { "{0}/{1:o}" -f $_.Id, $_.StartTime.ToUniversalTime() } catch { "pid=$($_.Id)/unavailable" }
 })
 
+# Ctrl+Comma opens Settings through direct SendChord calls, which skip the check
+# in Send-AccessibilityChord, so check it once before noctty starts. The cold
+# diagnostic never opens Settings.
+if (-not $ColdDiagnosticOnly) {
+    $settingsChordConflict = Get-AccessibilityGlobalHotkeyConflict -Keys @([uint16]0x11, [uint16]0xBC) -Description 'Ctrl+Comma Settings open'
+    if ($null -ne $settingsChordConflict) { throw $settingsChordConflict }
+}
+
 $harness = Initialize-InteractiveWin11Sandbox -RepoRoot $repoRoot -SandboxName 'accessibility' -ResetState:$ResetState
 $layout = $harness.Layout
 # The commands this harness types are cmd syntax (`%TEMP%\wgh*.cmd`), so the terminal must run cmd.exe.
@@ -3645,7 +4176,9 @@ $accessibilityLaunchArguments = @(Get-InteractiveWin11LaunchArguments -Layout $l
 # from its default (D26 9.2, #583), and a command-line value counts. Pinning
 # cmd.exe changes Default command, so its page has one control more. The seeded
 # `window-theme = system` follows Windows like the default, so it adds none.
+# Pin a loopback mirror so a reused sandbox has the same feed Reset button.
 $settingsLaunchChangedFields = @(
+    'Update feed URL'
     if (@($accessibilityLaunchArguments | Where-Object { $_ -like '--command=*' }).Count -gt 0) { 'Default command' }
 )
 $exe = Get-InteractiveWin11ExePath -RepoRoot $repoRoot
@@ -3674,7 +4207,7 @@ $themePreviewConfigText = if (Test-Path -LiteralPath $themePreviewConfigPath) {
 else {
     ''
 }
-foreach ($harnessOwnedConfigKey in @('window-theme', 'window-save-state')) {
+foreach ($harnessOwnedConfigKey in @('window-theme', 'window-save-state', 'auto-update-feed-url')) {
     $themePreviewConfigText = [regex]::Replace(
         $themePreviewConfigText,
         ('(?m)^[ \t]*{0}[ \t]*=.*(?:\r?\n|$)' -f [regex]::Escape($harnessOwnedConfigKey)),
@@ -3690,6 +4223,7 @@ if ($themePreviewConfigText.Length -ne 0 -and -not $themePreviewConfigText.EndsW
 # against a window the harness never built. `never` gates restore as well as
 # save, which is what makes a reused sandbox behave like a fresh one.
 $themePreviewConfigText += "window-theme = system`r`nwindow-save-state = never`r`n"
+$themePreviewConfigText += "auto-update-feed-url = https://127.0.0.1:1/latest`r`n"
 $themePreviewUtf8 = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText($themePreviewConfigPath, $themePreviewConfigText, $themePreviewUtf8)
 [byte[]]$themePreviewConfigBaselineBytes = [System.IO.File]::ReadAllBytes($themePreviewConfigPath)
@@ -3715,14 +4249,18 @@ $editEventElement = $null
 $editEventsRegistered = $false
 $relaunchProcess = $null
 $ownerProbeProcess = $null
-$saveProbeProcess = $null
-$saveVerifyProcess = $null
+# pin-begin: save-sandbox
+# The sandbox both Settings saves run in (Contracts.90-Workflows.ps1 pins this
+# region, EVIDENCE-TOAST-FOREGROUND).
+$saveProbeCleanup = $null
+$saveVerifyCleanup = $null
 $settingsPersistenceLayout = Get-InteractiveWin11SandboxLayout `
     -RepoRoot $repoRoot `
     -SandboxName "accessibility-save-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
 New-InteractiveWin11Sandbox -Layout $settingsPersistenceLayout
 $settingsProbeEnvironment = Get-InteractiveWin11Environment -Layout $settingsPersistenceLayout
-$sandboxConfigPath = Join-Path $settingsPersistenceLayout.LocalAppData 'noctty\config.ghostty'
+$sandboxConfigPath = Microsoft.PowerShell.Management\Join-Path $settingsPersistenceLayout.LocalAppData 'noctty\config.ghostty'
+# pin-end: save-sandbox
 $settingsConfigBaselineCaptured = $false
 $settingsConfigBaselineExisted = $false
 [byte[]]$settingsConfigBaselineBytes = @()
@@ -3815,7 +4353,7 @@ try {
         }
         $themeDiagnosticDocument = $script:themeDiagnosticDocuments[0]
         $themeDiagnosticTerminalHwnd = [IntPtr]$themeDiagnosticDocument.Current.NativeWindowHandle
-        [void][InteractiveWin11WindowNative]::ForceForeground($process.MainWindowHandle, $true, $true)
+        [void][InteractiveWin11RealInput]::ForceForeground($process.MainWindowHandle, $true, $true)
         $themeDiagnosticDocument.SetFocus()
         Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds(3)) -Description 'theme diagnostic terminal focus' -Condition {
             return [NocttyAccessibilityNative]::FocusedWindowFor($process.MainWindowHandle) -eq
@@ -3932,7 +4470,7 @@ try {
             [Convert]::ToBase64String($themeDiagnosticConfigBytes)) {
             throw 'Targeted theme preview changed config.ghostty bytes.'
         }
-        [void][InteractiveWin11WindowNative]::ForceForeground($process.MainWindowHandle, $true, $true)
+        [void][InteractiveWin11RealInput]::ForceForeground($process.MainWindowHandle, $true, $true)
         $themeDiagnosticDocument.SetFocus()
         Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds(3)) -Description 'theme diagnostic pre-HC terminal focus' -Condition {
             return [NocttyAccessibilityNative]::FocusedWindowFor($process.MainWindowHandle) -eq
@@ -3984,7 +4522,7 @@ try {
         )) {
             throw 'Cold diagnostic terminal Text element does not expose TextPattern.'
         }
-        [void][InteractiveWin11WindowNative]::ForceForeground($process.MainWindowHandle, $true, $true)
+        [void][InteractiveWin11RealInput]::ForceForeground($process.MainWindowHandle, $true, $true)
         $document.SetFocus()
         Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds(3)) -Description 'cold diagnostic terminal focus' -Condition {
             return [NocttyAccessibilityNative]::GetForegroundWindow() -eq $process.MainWindowHandle -and
@@ -4236,7 +4774,7 @@ try {
         -Deadline ([DateTime]::UtcNow.AddSeconds(5)) `
         -Description 'window to restore after the caption Minimize invoke' `
         -Condition { return -not [NocttyAccessibilityNative]::IsIconic($process.MainWindowHandle) }
-    [void][InteractiveWin11WindowNative]::ForceForeground($process.MainWindowHandle, $true, $true)
+    [void][InteractiveWin11RealInput]::ForceForeground($process.MainWindowHandle, $true, $true)
     Start-Sleep -Milliseconds $script:ACCESSIBILITY_TREE_SETTLE_MS
     Assert-AccessibilityInputOwner -Process $process -Description 'caption minimize round trip'
     Wait-AccessibilityCondition `
@@ -4291,7 +4829,7 @@ try {
 
         if ($focusActivationAttempts -ge $focusActivationMaxAttempts) { break }
         $focusActivationAttempts++
-        [void][InteractiveWin11WindowNative]::ForceForeground($process.MainWindowHandle, $true, $true)
+        [void][InteractiveWin11RealInput]::ForceForeground($process.MainWindowHandle, $true, $true)
         try { $document.SetFocus() } catch { $documentFocusError = $_.Exception.Message }
 
         $bounds = $document.Current.BoundingRectangle
@@ -4780,7 +5318,7 @@ try {
                 $paletteNativeFocusElement.Current.Name -ne 'Command palette query') {
                 throw "Command palette query lost native focus before foreground recovery (focused=$paletteNativeFocus)."
             }
-            [void][InteractiveWin11WindowNative]::ForceForeground($process.MainWindowHandle, $true, $true)
+            [void][InteractiveWin11RealInput]::ForceForeground($process.MainWindowHandle, $true, $true)
             return $false
         }
         $script:paletteFocused = [System.Windows.Automation.AutomationElement]::FocusedElement
@@ -4948,7 +5486,7 @@ try {
                     if ($paletteNativeFocusBeforeRecovery -ne $paletteQueryHwnd) {
                         throw "Command palette query lost native focus before foreground recovery (focused=$paletteNativeFocusBeforeRecovery expected=$paletteQueryHwnd)."
                     }
-                    [void][InteractiveWin11WindowNative]::ForceForeground($process.MainWindowHandle, $true, $true)
+                    [void][InteractiveWin11RealInput]::ForceForeground($process.MainWindowHandle, $true, $true)
                     return $false
                 }
                 if ($null -eq $script:palette) {
@@ -5074,7 +5612,7 @@ try {
                     if ($paletteNativeFocusBeforeRecovery -ne $paletteQueryHwnd) {
                         throw "Recovered command palette query lost native focus before foreground recovery (focused=$paletteNativeFocusBeforeRecovery expected=$paletteQueryHwnd)."
                     }
-                    [void][InteractiveWin11WindowNative]::ForceForeground($process.MainWindowHandle, $true, $true)
+                    [void][InteractiveWin11RealInput]::ForceForeground($process.MainWindowHandle, $true, $true)
                     return $false
                 }
                 $script:paletteRecovered = @($root.FindAll(
@@ -5276,7 +5814,7 @@ try {
             if ($searchNativeFocusBeforeRecovery -ne $searchNativeHwnd) {
                 throw "Docked search query lost native focus before foreground recovery (focused=$searchNativeFocusBeforeRecovery expected=$searchNativeHwnd)."
             }
-            [void][InteractiveWin11WindowNative]::ForceForeground($process.MainWindowHandle, $true, $true)
+            [void][InteractiveWin11RealInput]::ForceForeground($process.MainWindowHandle, $true, $true)
             return $false
         }
         $script:searchFocused = [System.Windows.Automation.AutomationElement]::FocusedElement
@@ -5667,7 +6205,7 @@ try {
                 @{ Name = 'Window padding X'; Type = [System.Windows.Automation.ControlType]::Edit },
                 @{ Name = 'Window padding Y'; Type = [System.Windows.Automation.ControlType]::Edit },
                 @{ Name = 'Window padding balance'; Type = [System.Windows.Automation.ControlType]::ComboBox },
-                @{ Name = 'Background blur (not supported on Windows)'; Type = [System.Windows.Automation.ControlType]::CheckBox },
+                @{ Name = 'Background blur'; Type = [System.Windows.Automation.ControlType]::CheckBox },
                 @{ Name = 'Search settings'; Type = [System.Windows.Automation.ControlType]::Edit },
                 @{ Name = 'Save'; Type = [System.Windows.Automation.ControlType]::Button },
                 @{ Name = 'Discard changes'; Type = [System.Windows.Automation.ControlType]::Button }
@@ -5704,6 +6242,7 @@ try {
             Updates = @(
                 @{ Name = 'Auto-update mode'; Type = [System.Windows.Automation.ControlType]::ComboBox },
                 @{ Name = 'Auto-update channel'; Type = [System.Windows.Automation.ControlType]::ComboBox },
+                @{ Name = 'Update feed URL'; Type = [System.Windows.Automation.ControlType]::Edit },
                 @{ Name = 'Search settings'; Type = [System.Windows.Automation.ControlType]::Edit },
                 @{ Name = 'Save'; Type = [System.Windows.Automation.ControlType]::Button },
                 @{ Name = 'Discard changes'; Type = [System.Windows.Automation.ControlType]::Button }
@@ -6060,7 +6599,7 @@ try {
         try {
             Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds(3)) -Description 'settings section focus and selection ownership' -Condition {
                 if ([NocttyAccessibilityNative]::GetForegroundWindow() -ne $settingsHwnd) {
-                    [void][InteractiveWin11WindowNative]::ForceForeground($settingsHwnd, $true, $true)
+                    [void][InteractiveWin11RealInput]::ForceForeground($settingsHwnd, $true, $true)
                     return $false
                 }
                 $focusSection.SetFocus()
@@ -6499,7 +7038,7 @@ try {
             if ($saveNativeFocusBeforeRecovery -ne $ownerSaveHwnd) {
                 throw "Settings Save lost native focus before foreground recovery (focused=$saveNativeFocusBeforeRecovery expected=$ownerSaveHwnd)."
             }
-            [void][InteractiveWin11WindowNative]::ForceForeground($ownerSettingsHwnd, $true, $true)
+            [void][InteractiveWin11RealInput]::ForceForeground($ownerSettingsHwnd, $true, $true)
             return $false
         }
         $script:ownerSaveFocusedElement = [System.Windows.Automation.AutomationElement]::FocusedElement
@@ -6521,7 +7060,7 @@ try {
     }
     Start-Sleep -Milliseconds $script:ACCESSIBILITY_SETTINGS_SETTLE_MS
     if ([NocttyAccessibilityNative]::IsWindow($ownerProbeHost)) {
-        if (-not [InteractiveWin11WindowNative]::ForceForeground($ownerProbeHost, $true, $true) -or
+        if (-not [InteractiveWin11RealInput]::ForceForeground($ownerProbeHost, $true, $true) -or
             -not [NocttyAccessibilityNative]::SendChord(@([uint16]0x0D))) {
             throw 'Unable to confirm settings owner host close.'
         }
@@ -6552,7 +7091,7 @@ try {
     )
     [System.Windows.Automation.Automation]::AddAutomationFocusChangedEventHandler($settingsFocusHandler)
     $settingsFocusRegistered = $true
-    if (-not [InteractiveWin11WindowNative]::ForceForeground($ownerSettingsHwnd, $true, $true)) {
+    if (-not [InteractiveWin11RealInput]::ForceForeground($ownerSettingsHwnd, $true, $true)) {
         throw 'Unable to foreground surviving Settings before its dirty-close request.'
     }
     if (-not [NocttyAccessibilityNative]::PostMessageW(
@@ -6718,9 +7257,40 @@ try {
         exit_code = $ownerProbeExitCode
     }
 
+    # pin-begin: save-flow
     # Exercise the third inline outcome end-to-end. Persist through the UIA
     # Invoke provider, terminate the writer, and prove a new process in the
     # same isolated sandbox observes the value before restoring the baseline.
+    #
+    # Both processes below save Settings. A save raises a real toast, "Settings
+    # saved", through the product notifier unless `config-reload` notifications
+    # are off and its in-window banner showed (`settingsNotifySuccessThunk`; with
+    # no window to hold the banner it toasts anyway, and each has a terminal
+    # window), and noctty never takes down an untagged `.app` toast: it would
+    # stay on the visible desktop over this leaf and the ones after it
+    # (EVIDENCE-TOAST-FOREGROUND; settings.md PROFILES-4 trap 7). So both run
+    # with every notification off, the clipboard-copy notice included, which
+    # `desktop-notifications` does not gate; this leaf tests none of them.
+    # noctty takes the last value of each and resets one to its default on an
+    # empty value, so nothing may follow these. A save's reload also reads the
+    # default config files and, after the command line, an include one names,
+    # so the sandbox is checked before the first launch, before each save and
+    # before the verifier starts, and before each save that the saving
+    # process's terminal window, which holds the banner, is still open
+    # (Assert-AccessibilitySaveSandboxQuiet).
+    # Three layers keep it so. Right after each launch, before its probe opens,
+    # the run-time check reads the command line the process was actually given
+    # (Assert-AccessibilitySaveLaunchQuiet). Contracts.90-Workflows.ps1 pins
+    # this region, the save functions (the reading, the checks, the launcher
+    # and the close prompt's button) and the failure path by SHA-256, so
+    # an edit here fails that contract until its pin is updated in the same
+    # change. Its static grammar names what changed: it refuses the forms it
+    # does not list (the flags one literal array of single-quoted strings,
+    # assigned once and read only in the two launch arrays; each launch's
+    # arguments, class name, process and probe assigned once, in the forms and
+    # order it lists; every element printable ASCII with no space, quote or
+    # backtick; no --config-file).
+    Assert-AccessibilitySaveSandboxQuiet -Environment $settingsProbeEnvironment -SavedConfigPath $sandboxConfigPath -When 'before the first launch' -Empty -ExecutablePath $exe
     $settingsConfigBaselineExisted = [System.IO.File]::Exists($sandboxConfigPath)
     $settingsConfigBaselineBytes = if ($settingsConfigBaselineExisted) {
         [System.IO.File]::ReadAllBytes($sandboxConfigPath)
@@ -6728,24 +7298,29 @@ try {
         [byte[]]@()
     }
     $settingsConfigBaselineCaptured = $true
+    $settingsSaveNotificationArguments = @('--app-notifications=false', '--desktop-notifications=false')
     $saveProbeClass = "noctty-accessibility-settings-save-$([Guid]::NewGuid().ToString('N'))"
     $saveProbeArguments = @(
         Get-InteractiveWin11ContainmentArguments
         '--single-instance=false'
         "--class=$saveProbeClass"
         '--command=cmd.exe'
+        $settingsSaveNotificationArguments
     )
     $saveProbeProcess = Start-AccessibilityProcessWithEnvironment `
         -FilePath $exe `
         -ArgumentList $saveProbeArguments `
         -WorkingDirectory $repoRoot `
         -EnvironmentVariables $settingsProbeEnvironment `
-        -RedirectStandardOutput (Join-Path $layout.Logs 'interactive-win11-accessibility-settings-save-stdout.log') `
-        -RedirectStandardError (Join-Path $layout.Logs 'interactive-win11-accessibility-settings-save-stderr.log')
+        -RedirectStandardOutput (Microsoft.PowerShell.Management\Join-Path $layout.Logs 'interactive-win11-accessibility-settings-save-stdout.log') `
+        -RedirectStandardError (Microsoft.PowerShell.Management\Join-Path $layout.Logs 'interactive-win11-accessibility-settings-save-stderr.log')
+    $saveProbeCleanup = $saveProbeProcess
+    Assert-AccessibilitySaveLaunchQuiet -Process $saveProbeProcess -Description 'settings save probe'
     Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds($TimeoutSeconds)) -Description 'settings save probe main HWND' -Condition {
         $saveProbeProcess.Refresh()
         return -not $saveProbeProcess.HasExited -and $saveProbeProcess.MainWindowHandle -ne [IntPtr]::Zero
     }
+    $saveProbeHost = $saveProbeProcess.MainWindowHandle
     $saveProbe = Open-AccessibilitySettingsProbe -Process $saveProbeProcess -Description 'settings save probe'
     $saveScrollback = Get-AccessibilityScrollbackProbe -SettingsProbe $saveProbe -Description 'settings save probe'
     $saveTheme = Get-AccessibilityThemeProbe -SettingsProbe $saveProbe -Description 'settings save probe'
@@ -6788,10 +7363,12 @@ try {
             ).ToInt64() -eq 3 -and
             $saveScrollback.Save.Current.IsEnabled
     }
-    Invoke-AccessibilitySettingsCloseAction `
+    $saveCloseInvoke = Get-AccessibilitySettingsCloseActionInvoke `
         -SettingsProbe $saveProbe `
         -ActionName 'Save and close' `
         -Description 'settings save probe'
+    Assert-AccessibilitySaveSandboxQuiet -Environment $settingsProbeEnvironment -SavedConfigPath $sandboxConfigPath -When 'before the probe saves' -HostOpen ([NocttyAccessibilityNative]::IsWindow($saveProbeHost))
+    $saveCloseInvoke.Invoke()
     Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds($TimeoutSeconds)) -Description 'settings save-and-close completion' -Condition {
         return -not [NocttyAccessibilityNative]::IsWindow($saveProbe.Hwnd)
     }
@@ -6802,7 +7379,10 @@ try {
             $persistedConfig -match '(?m)^window-theme\s*=\s*dark\s*$'
     }
     Stop-InteractiveWin11Process -Process $saveProbeProcess -Contained
-    $saveProbeProcess = $null
+    $saveProbeCleanup = $null
+    # The verifier reads what the save wrote, and an include named there after
+    # its command line.
+    Assert-AccessibilitySaveSandboxQuiet -Environment $settingsProbeEnvironment -SavedConfigPath $sandboxConfigPath -When 'before the verifier starts' -ExecutablePath $exe
 
     $saveVerifyClass = "noctty-accessibility-settings-save-verify-$([Guid]::NewGuid().ToString('N'))"
     $saveVerifyArguments = @(
@@ -6810,18 +7390,22 @@ try {
         '--single-instance=false'
         "--class=$saveVerifyClass"
         '--command=cmd.exe'
+        $settingsSaveNotificationArguments
     )
     $saveVerifyProcess = Start-AccessibilityProcessWithEnvironment `
         -FilePath $exe `
         -ArgumentList $saveVerifyArguments `
         -WorkingDirectory $repoRoot `
         -EnvironmentVariables $settingsProbeEnvironment `
-        -RedirectStandardOutput (Join-Path $layout.Logs 'interactive-win11-accessibility-settings-save-verify-stdout.log') `
-        -RedirectStandardError (Join-Path $layout.Logs 'interactive-win11-accessibility-settings-save-verify-stderr.log')
+        -RedirectStandardOutput (Microsoft.PowerShell.Management\Join-Path $layout.Logs 'interactive-win11-accessibility-settings-save-verify-stdout.log') `
+        -RedirectStandardError (Microsoft.PowerShell.Management\Join-Path $layout.Logs 'interactive-win11-accessibility-settings-save-verify-stderr.log')
+    $saveVerifyCleanup = $saveVerifyProcess
+    Assert-AccessibilitySaveLaunchQuiet -Process $saveVerifyProcess -Description 'settings persistence verifier'
     Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds($TimeoutSeconds)) -Description 'settings persistence verifier main HWND' -Condition {
         $saveVerifyProcess.Refresh()
         return -not $saveVerifyProcess.HasExited -and $saveVerifyProcess.MainWindowHandle -ne [IntPtr]::Zero
     }
+    $saveVerifyHost = $saveVerifyProcess.MainWindowHandle
     $saveVerifyProbe = Open-AccessibilitySettingsProbe -Process $saveVerifyProcess -Description 'settings persistence verifier'
     $verifyScrollback = Get-AccessibilityScrollbackProbe -SettingsProbe $saveVerifyProbe -Description 'settings persistence verifier'
     $verifyTheme = Get-AccessibilityThemeProbe -SettingsProbe $saveVerifyProbe -Description 'settings persistence verifier'
@@ -6900,6 +7484,7 @@ try {
     Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds(3)) -Description 'settings persistence restore draft' -Condition {
         return $verifyScrollback.Save.Current.IsEnabled
     }
+    Assert-AccessibilitySaveSandboxQuiet -Environment $settingsProbeEnvironment -SavedConfigPath $sandboxConfigPath -When 'before the verifier saves' -HostOpen ([NocttyAccessibilityNative]::IsWindow($saveVerifyHost))
     $restoreInvoke.Invoke()
     Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds(8)) -Description 'settings persistence baseline restoration' -Condition {
         if ($verifyScrollback.Save.Current.IsEnabled) { return $false }
@@ -6935,7 +7520,7 @@ try {
         return -not [NocttyAccessibilityNative]::IsWindow($saveVerifyProbe.Hwnd)
     }
     Stop-InteractiveWin11Process -Process $saveVerifyProcess -Contained
-    $saveVerifyProcess = $null
+    $saveVerifyCleanup = $null
     Restore-AccessibilityConfigBaseline `
         -Path $sandboxConfigPath `
         -Existed $settingsConfigBaselineExisted `
@@ -6957,6 +7542,7 @@ try {
     $settingsOwnerLifecycle['persistence_theme_host_backdrop'] = $verifyHostBackdrop
     $settingsOwnerLifecycle['persistence_theme_settings_backdrop'] = $verifySettingsBackdrop
     $settingsOwnerLifecycle['persistence_theme_restored'] = $true
+    # pin-end: save-flow
 
     Send-AccessibilityChord -Keys @([uint16]0x12, [uint16]0x25) -Description 'Alt+Left before sustained output' -Process $process
     Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds(3)) -Description 'left pane focus before sustained output' -Condition {
@@ -7130,8 +7716,8 @@ try {
             throw "Settings window was destroyed during UIA idle soak at ${second}s."
         }
         if ($IdleSoakSeconds -gt 1 -and $second -eq [Math]::Floor($IdleSoakSeconds / 2)) {
-            if (-not [InteractiveWin11WindowNative]::ForceForeground($idleSettingsHwnd, $true, $true) -or
-                -not [InteractiveWin11WindowNative]::ForceForeground($idleTerminalHostHwnd, $true, $true)) {
+            if (-not [InteractiveWin11RealInput]::ForceForeground($idleSettingsHwnd, $true, $true) -or
+                -not [InteractiveWin11RealInput]::ForceForeground($idleTerminalHostHwnd, $true, $true)) {
                 throw "Settings/main-window focus round trip failed during UIA idle soak at ${second}s."
             }
         }
@@ -7150,7 +7736,7 @@ try {
     if ($idleSettingsElement.Current.Name -ne $idleSettingsName) {
         throw "Settings UIA root changed after idle soak; before='$idleSettingsName', after='$($idleSettingsElement.Current.Name)'."
     }
-    if (-not [InteractiveWin11WindowNative]::ForceForeground($idleSettingsHwnd, $true, $true)) {
+    if (-not [InteractiveWin11RealInput]::ForceForeground($idleSettingsHwnd, $true, $true)) {
         throw 'Unable to reacquire Settings foreground ownership after the idle soak.'
     }
     try {
@@ -7405,6 +7991,9 @@ try {
     $evidence['relaunch'] = [ordered]@{ marker = $relaunchMarker; visible = $true; process_id = $relaunchProcess.Id }
     }
 }
+# pin-begin: failure-path
+# Contracts.90-Workflows.ps1 pins this region by SHA-256 (EVIDENCE-TOAST-FOREGROUND):
+# a failed check above must reach the final throw.
 catch {
     $runFailure = $_
 }
@@ -7474,12 +8063,12 @@ finally {
         try { Stop-InteractiveWin11Process -Process $ownerProbeProcess -Contained }
         catch { $cleanupFailures.Add("settings owner probe cleanup failed: $($_.Exception.Message)") }
     }
-    if ($null -ne $saveProbeProcess) {
-        try { Stop-InteractiveWin11Process -Process $saveProbeProcess -Contained }
+    if ($null -ne $saveProbeCleanup) {
+        try { Stop-InteractiveWin11Process -Process $saveProbeCleanup -Contained }
         catch { $cleanupFailures.Add("settings save probe cleanup failed: $($_.Exception.Message)") }
     }
-    if ($null -ne $saveVerifyProcess) {
-        try { Stop-InteractiveWin11Process -Process $saveVerifyProcess -Contained }
+    if ($null -ne $saveVerifyCleanup) {
+        try { Stop-InteractiveWin11Process -Process $saveVerifyCleanup -Contained }
         catch { $cleanupFailures.Add("settings persistence verifier cleanup failed: $($_.Exception.Message)") }
     }
     if ($settingsConfigBaselineCaptured -and -not $settingsConfigBaselineRestored) {
@@ -7597,6 +8186,7 @@ foreach ($cleanupFailure in $cleanupFailures) { $failureMessages.Add($cleanupFai
 if ($failureMessages.Count -gt 0) {
     throw "Accessibility validation failed: $($failureMessages -join ' | ')"
 }
+# pin-end: failure-path
 
 Write-Host "interactive Win11 accessibility: PASS ($artifact)"
 

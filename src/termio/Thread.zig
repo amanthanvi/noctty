@@ -14,11 +14,13 @@ pub const Thread = @This();
 const std = @import("std");
 const ArenaAllocator = std.heap.ArenaAllocator;
 const builtin = @import("builtin");
-const xev = @import("../global.zig").xev;
+const global = @import("../global.zig");
+const xev = global.xev;
 const crash = @import("../crash/main.zig");
 const internal_os = @import("../os/main.zig");
 const termio = @import("../termio.zig");
 const renderer = @import("../renderer.zig");
+const thread_role = @import("../sync/thread_role.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.io_thread);
@@ -91,6 +93,22 @@ flags: packed struct {
     /// This is true when the inspector is active.
     has_inspector: bool = false,
 } = .{},
+
+/// The relock tests' hook (`DrainHook`), in test builds only; only
+/// `drainForTest` sets it.
+drain_hook: if (builtin.is_test) ?*DrainHook else void = if (builtin.is_test) null else {},
+
+/// The relock tests' hook (PLAN.md §2.7 acceptance test 7, §19.6), in test
+/// builds only: a drain takes and releases the renderer-state mutex once,
+/// before its first pop. A sender that found the mailbox full dropped that
+/// mutex before it waits for room (`Mailbox.send`), and the pop that makes
+/// its room comes after the hook, so the hook's acquisition falls inside
+/// that dropped window every time: a test that reads `count` at least 1 once
+/// its send has returned knows the send let the IO thread take the mutex.
+pub const DrainHook = struct {
+    /// The drains that took and released the mutex.
+    count: std.atomic.Value(u32) = .init(0),
+};
 
 /// Initialize the thread. This does not START the thread. This only sets
 /// up all the internal state necessary prior to starting the thread. It
@@ -183,6 +201,11 @@ fn writeCommandError(
 
 /// The main entrypoint for the thread.
 pub fn threadMain(self: *Thread, io: *termio.Termio) void {
+    // The IO thread's role, for its mailbox handlers and the error screen
+    // below, which take the renderer-state mutex (PLAN.md §2.7 RQ5).
+    const role = thread_role.enter(.termio);
+    defer role.exit();
+
     // Call child function so we can use errors...
     self.threadMain_(io) catch |err| {
         log.warn("error in io thread err={}", .{err});
@@ -203,7 +226,7 @@ pub fn threadMain(self: *Thread, io: *termio.Termio) void {
         // the error to the surface thread and let the apprt deal with it
         // in some way but this works for now. Without this, the user would
         // just see a blank terminal window.
-        io.renderer_state.mutex.lock();
+        io.renderer_state.mutex.lockUncancelable();
         defer io.renderer_state.mutex.unlock();
         const t = io.renderer_state.terminal;
 
@@ -412,20 +435,35 @@ fn drainMailbox(
 
     // If we're draining, we just drain the mailbox and return.
     if (self.flags.drain) {
-        while (mailbox.pop()) |message| message.deinit();
+        while (mailbox.pop(global.io())) |message| message.deinit();
         return;
+    }
+
+    // The relock tests' hook (test builds only, `DrainHook`): before the
+    // pop that makes a waiting sender's room.
+    if (comptime builtin.is_test) {
+        if (self.drain_hook) |hook| {
+            io.renderer_state.mutex.lockUncancelable();
+            io.renderer_state.mutex.unlock();
+            _ = hook.count.fetchAdd(1, .release);
+        }
     }
 
     // This holds the mailbox lock for the duration of the drain. The
     // expectation is that all our message handlers will be non-blocking
     // ENOUGH to not mess up throughput on producers.
     var redraw: bool = false;
-    while (mailbox.pop()) |message| {
+    while (mailbox.pop(global.io())) |message| {
         if (messageNeedsRedraw(message)) redraw = true;
 
         log.debug("mailbox message={s}", .{@tagName(message)});
         switch (message) {
             .color_scheme_report => |v| try io.colorSchemeReport(data, v.force),
+            .visibility_report => |v| try io.visibilityReport(
+                data,
+                v.visible,
+                v.force,
+            ),
             .crash => @panic("crash request, crashing intentionally"),
             .change_config => |config| {
                 defer config.alloc.destroy(config.ptr);
@@ -444,6 +482,14 @@ fn drainMailbox(
                 }
             },
             .jump_to_prompt => |v| try io.jumpToPrompt(v),
+            .kitty_clipboard_grant_read => |v| {
+                defer v.alloc.free(v.pw);
+                try io.kittyClipboardGrant(v.pw, .read);
+            },
+            .kitty_clipboard_grant_write => |v| {
+                defer v.alloc.free(v.pw);
+                try io.kittyClipboardGrant(v.pw, .write);
+            },
             .start_synchronized_output => self.startSynchronizedOutput(cb),
             .linefeed_mode => |v| self.flags.linefeed_mode = v,
             .focused => |v| try io.focusGained(data, v),
@@ -453,6 +499,9 @@ fn drainMailbox(
                 log.warn("pty visibility signal failed err={}", .{err});
             },
             .pty_clear => |v| io.ptyClear(v.keep_cursor_row),
+            .pty_owner => |v| io.ptyOwner(v) catch |err| {
+                log.warn("pty owner signal failed err={}", .{err});
+            },
             .write_small => |v| try io.queueWrite(
                 data,
                 v.data[0..v.len],
@@ -481,6 +530,43 @@ fn drainMailbox(
     }
 }
 
+/// The relock tests' IO thread (PLAN.md §2.7 acceptance test 7, §19.6), in
+/// test builds only: one drain of `mailbox` on the calling thread, as the IO
+/// thread's wakeup runs `drainMailbox`, with `hook` armed. The termio it
+/// drains for holds only what the drain and its handlers read: `state`, an
+/// exec backend whose process has exited, so a queued pty write is dropped
+/// (`Exec.queueWrite`), and a renderer wakeup of its own. The caller enters
+/// `.termio` first, as `threadMain` does (RQ9).
+///
+/// `state` is the renderer state, typed through the field it fills: the
+/// static gate reads a file that spells a word another file declares as a
+/// type, or that file's stem, comments included, as naming that file, so
+/// the type's own name here gave this file's `stopCallback` a false caller
+/// edge to the search thread's reviewed `stop` row.
+pub fn drainForTest(
+    mailbox: *termio.Mailbox,
+    state: @FieldType(termio.Termio, "renderer_state"),
+    hook: *DrainHook,
+) !void {
+    if (comptime !builtin.is_test) @compileError("drainForTest is the relock tests' seam");
+    var wakeup = try xev.Async.init();
+    defer wakeup.deinit();
+    var io: termio.Termio = undefined;
+    // The queue alone: the drain never notifies, and the senders use
+    // `mailbox`'s own wakeup meanwhile.
+    io.mailbox = .{ .spsc = .{ .queue = mailbox.spsc.queue, .wakeup = undefined } };
+    io.renderer_state = state;
+    io.renderer_wakeup = &wakeup;
+    io.backend = .{ .exec = undefined };
+    var thread: Thread = undefined;
+    thread.flags = .{};
+    thread.drain_hook = hook;
+    var cb: CallbackData = .{ .self = &thread, .io = &io };
+    cb.data.backend = .{ .exec = undefined };
+    cb.data.backend.exec.exited = true;
+    try thread.drainMailbox(&cb);
+}
+
 /// Whether handling `message` can change what the renderer draws.
 ///
 /// A pty write changes nothing on screen: whatever the child echoes back
@@ -492,7 +578,7 @@ fn drainMailbox(
 /// unchanged frame per keystroke on the UI thread.
 fn messageNeedsRedraw(message: termio.Message) bool {
     return switch (message) {
-        .write_small, .write_stable, .write_alloc, .pty_visibility, .pty_clear => false,
+        .write_small, .write_stable, .write_alloc, .pty_visibility, .pty_clear, .pty_owner => false,
         else => true,
     };
 }
@@ -504,6 +590,7 @@ test "termio pty writes do not ask the renderer for a frame" {
     try testing.expect(!messageNeedsRedraw(.{ .pty_visibility = true }));
     try testing.expect(!messageNeedsRedraw(.{ .pty_visibility = false }));
     try testing.expect(!messageNeedsRedraw(.{ .pty_clear = .{ .keep_cursor_row = false } }));
+    try testing.expect(!messageNeedsRedraw(.{ .pty_owner = 1 }));
     try testing.expect(!messageNeedsRedraw(.{ .write_stable = "\x1b[65;30;97;0;0;1_" }));
     try testing.expect(!messageNeedsRedraw(.{ .write_alloc = .{
         .alloc = testing.allocator,

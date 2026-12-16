@@ -308,11 +308,11 @@ conemu §3/§10.1, wt §3/§10.8, wave §3.
 
 ### C28 · SmartScreen/signing reputation hardening — S/M · [#137](https://github.com/amanthanvi/noctty/issues/137)
 
-**Ruling:** adopt. **Why:** the last trust gap in a
-best-in-field distribution story; first-run SmartScreen warnings kill
-installs; Alacritty is unsigned since 2021, ConEmu shows the AV
-reputation death spiral. **Shape:** sign every release consistently (SignPath Foundation or equivalent) and build SmartScreen file-hash reputation over time — EV no longer grants instant reputation (Microsoft removed that privilege in 2024); sign or attest the portable ZIP container; document verification steps (feeds the trust page). Evidence:
-synthesis C28; alacritty §3/§10.5, rio §3, conemu §9.
+Releases after v1.4.102 use Azure Artifact Signing through GitHub OIDC.
+The [live signing probe](https://github.com/amanthanvi/noctty/actions/runs/49456233339)
+verified the publisher, timestamp and tamper detection. GitHub attestations
+cover the portable ZIP. SmartScreen still evaluates download reputation.
+See [release verification](../docs/verify-release.md).
 
 ### C29 · Portable mode + portable-ZIP updater apply — M · [#138](https://github.com/amanthanvi/noctty/issues/138)
 

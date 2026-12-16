@@ -1,3 +1,4 @@
+# Modified from kitty's shell integration by Ghostty and noctty (2026-11-21).
 # Parts of this script are based on Kitty's bash integration. Kitty is
 # distributed under GPLv3, so this file is also distributed under GPLv3.
 # The license header is reproduced below:
@@ -173,7 +174,7 @@ if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
         [[ -n "$ssh_user" ]] && ssh_target="${ssh_user}@${ssh_hostname}"
 
         # Check if terminfo is already cached
-        if __ghostty_ssh_cache --host="$ssh_target" >/dev/null 2>&1; then
+        if __ghostty_ssh_cache "$ssh_target" >/dev/null 2>&1; then
           ssh_term="xterm-ghostty"
         elif builtin command -v infocmp >/dev/null 2>&1; then
           builtin local ssh_terminfo ssh_cpath_dir ssh_cpath

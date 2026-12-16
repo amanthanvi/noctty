@@ -1,10 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const windows = std.os.windows;
 const progress_report = @import("../progress_report.zig");
 const win32_types = @import("win32_types.zig");
 const sys = @import("win32/sys.zig");
+const gui_probe_trace = @import("../os/gui_probe_trace.zig");
 
-const HRESULT = windows.HRESULT;
+const HRESULT = win32_types.HRESULT;
 const GUID = windows.GUID;
 const BOOL = win32_types.BOOL;
 const DWORD = win32_types.DWORD;
@@ -66,7 +68,7 @@ const ITaskbarList3 = extern struct {
     }
 
     fn setProgressState(self: *ITaskbarList3, hwnd: HWND, flags: TBPFLAG) HRESULT {
-        return self.vtbl.SetProgressState(self.asRaw(), hwnd, @intFromEnum(flags));
+        return self.vtbl.SetProgressState(self.asRaw(), hwnd, @backingInt(flags));
     }
 
     fn setProgressValue(self: *ITaskbarList3, hwnd: HWND, completed: ULONGLONG, total: ULONGLONG) HRESULT {
@@ -126,10 +128,37 @@ pub const ApplyError = error{
     ResetProgressStateFailed,
 };
 
+/// Explorer can replace the primary taskbar without replacing the desktop.
+/// Neither window alone identifies the shell that announced a button.
+pub const Shell = struct {
+    desktop: HWND,
+    tray: HWND,
+
+    pub fn current() ?Shell {
+        if (builtin.is_test) {
+            const recorder = testing.current orelse return null;
+            return .{
+                .desktop = recorder.shell orelse return null,
+                .tray = recorder.tray orelse return null,
+            };
+        }
+        return .{
+            .desktop = sys.GetShellWindow() orelse return null,
+            .tray = sys.FindWindowW(std.unicode.utf8ToUtf16LeStringLiteral("Shell_TrayWnd"), null) orelse return null,
+        };
+    }
+};
+
 pub const TaskbarProgress = struct {
     taskbar: *ITaskbarList3,
 
     pub fn init() InitError!TaskbarProgress {
+        if (builtin.is_test) {
+            const recorder = testing.current orelse return error.Unavailable;
+            recorder.init_calls += 1;
+            if (recorder.fail_init) return error.InitializationFailed;
+            return recorder.progress();
+        }
         var raw: ?*anyopaque = null;
         const create_hr = sys.CoCreateInstance(
             &CLSID_TaskbarList,
@@ -145,6 +174,7 @@ pub const TaskbarProgress = struct {
         errdefer _ = taskbar.release();
 
         const init_hr = taskbar.hrInit();
+        gui_probe_trace.noteHrInit(init_hr);
         if (init_hr < 0) return error.InitializationFailed;
 
         return .{ .taskbar = taskbar };
@@ -177,6 +207,98 @@ pub const TaskbarProgress = struct {
             }
         }
     }
+};
+
+/// A private desktop has no Explorer. Keep even a reconnect on the test
+/// thread's recorder, never a system taskbar.
+pub const testing = struct {
+    pub threadlocal var current: ?*Recorder = null;
+
+    pub const Recorder = struct {
+        iface: ITaskbarList3 = .{ .vtbl = &vtbl },
+        shell: ?HWND = null,
+        tray: ?HWND = null,
+        init_calls: usize = 0,
+        release_calls: usize = 0,
+        fail_init: bool = false,
+        fail_state: bool = false,
+        fail_value: bool = false,
+        fail_clear: bool = false,
+        state_calls: usize = 0,
+        value_calls: usize = 0,
+        last_hwnd: ?HWND = null,
+        last_state: ?TBPFLAG = null,
+        last_value: ?ProgressValue = null,
+        /// Runs inside each SetProgressState call, where a real
+        /// ITaskbarList3 can wait on Explorer and let a sent message run.
+        on_state: ?*const fn () void = null,
+
+        pub fn progress(self: *Recorder) TaskbarProgress {
+            return .{ .taskbar = &self.iface };
+        }
+
+        fn fromRaw(raw: *anyopaque) *Recorder {
+            return @fieldParentPtr("iface", ITaskbarList3.fromRaw(raw));
+        }
+
+        fn queryInterface(_: *anyopaque, _: *const GUID, out: *?*anyopaque) callconv(.winapi) HRESULT {
+            out.* = null;
+            return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
+        }
+
+        fn count(_: *anyopaque) callconv(.winapi) u32 {
+            return 1;
+        }
+
+        fn release(raw: *anyopaque) callconv(.winapi) u32 {
+            fromRaw(raw).release_calls += 1;
+            return 0;
+        }
+
+        fn ok(_: *anyopaque) callconv(.winapi) HRESULT {
+            return 0;
+        }
+
+        fn tab(_: *anyopaque, _: HWND) callconv(.winapi) HRESULT {
+            return 0;
+        }
+
+        fn markFullscreenWindow(_: *anyopaque, _: HWND, _: BOOL) callconv(.winapi) HRESULT {
+            return 0;
+        }
+
+        fn setProgressValue(raw: *anyopaque, hwnd: HWND, completed: ULONGLONG, total: ULONGLONG) callconv(.winapi) HRESULT {
+            const self = fromRaw(raw);
+            self.value_calls += 1;
+            self.last_hwnd = hwnd;
+            self.last_value = .{ .completed = completed, .total = total };
+            return if (self.fail_value) -1 else 0;
+        }
+
+        fn setProgressState(raw: *anyopaque, hwnd: HWND, flags: DWORD) callconv(.winapi) HRESULT {
+            const self = fromRaw(raw);
+            self.state_calls += 1;
+            self.last_hwnd = hwnd;
+            self.last_state = @fromBackingInt(@intCast(flags));
+            if (self.on_state) |hook| hook();
+            const fail = if (self.last_state == .no_progress) self.fail_clear else self.fail_state;
+            return if (fail) -1 else 0;
+        }
+
+        const vtbl: ITaskbarList3Vtbl = .{
+            .QueryInterface = queryInterface,
+            .AddRef = count,
+            .Release = release,
+            .HrInit = ok,
+            .AddTab = tab,
+            .DeleteTab = tab,
+            .ActivateTab = tab,
+            .SetActiveAlt = tab,
+            .MarkFullscreenWindow = markFullscreenWindow,
+            .SetProgressValue = setProgressValue,
+            .SetProgressState = setProgressState,
+        };
+    };
 };
 
 test "ITaskbarList3 IID matches Windows shell interface" {
@@ -277,7 +399,7 @@ test "taskbar progress clears visible state when value update fails" {
 
         fn setProgressState(raw: *anyopaque, _: HWND, flags: DWORD) callconv(.winapi) HRESULT {
             const self = fromRaw(raw);
-            self.calls[self.call_count] = .{ .state = @enumFromInt(flags) };
+            self.calls[self.call_count] = .{ .state = @fromBackingInt(@intCast(flags)) };
             self.call_count += 1;
             return 0;
         }

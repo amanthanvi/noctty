@@ -30,7 +30,7 @@ Last reviewed: 2026-10-16 (jump list, native settings and scrollbar rows; render
 | [Configuration: `scrollbar`](https://ghostty.org/docs/config/reference)                                            | Per-pane graphical scrollbars honor `system` (Windows dynamic-scrollbar preference) or `never`; search matches appear as markers. See [search and scrollbars](#search-and-scrollbars).                                                                                                                                                                                                                                                 |
 | [Configuration: `notify-on-command-finish`](https://ghostty.org/docs/config/reference)                             | Focus policy, duration threshold, and bell/`notify` actions are applied; `notify` also needs `desktop-notifications`. See [notifications and progress](#notifications-and-progress).                                                                                                                                                                                                                                                   |
 | [Configuration: `clipboard-codepoint-map`](https://ghostty.org/docs/config/reference)                              | Selection copies apply the map before the clipboard write. See [clipboard and drag-drop](#clipboard-and-drag-drop).                                                                                                                                                                                                                                                                                                                    |
-| [Configuration: `clipboard-paste-protection`](https://ghostty.org/docs/config/reference)                           | Risky clipboard and dropped-content pastes use a native confirmation that previews the payload. See [clipboard and drag-drop](#clipboard-and-drag-drop).                                                                                                                                                                                                                                                                               |
+| [Configuration: `clipboard-paste-protection`](https://ghostty.org/docs/config/reference)                           | Risky clipboard and dropped-content pastes use a native confirmation that previews the payload and says why it asks; clipboard text with hidden bidi or C1 controls asks even when bracketed. See [clipboard and drag-drop](#clipboard-and-drag-drop).                                                                                                                                                                                 |
 | [Action reference: `copy_to_clipboard:html`](https://ghostty.org/docs/config/keybind/reference)                    | HTML copy writes CF_HTML and a plain-text fallback in one clipboard transaction.                                                                                                                                                                                                                                                                                                                                                       |
 | Kitty graphics protocol                                                                                            | Parser and renderer support ship, but child APC delivery depends on ConPTY. The bundled source passed the measured payload byte-exactly; the tested in-box fallback stripped it. Sixel is transported but not decoded or drawn, and the replies to Kitty commands, the memory they can use and `q=2` are covered in [inline graphics](windows.md#inline-graphics-replies-sixel-and-memory). See [ConPTY transport](#conpty-transport). |
 
@@ -41,12 +41,13 @@ Last reviewed: 2026-10-16 (jump list, native settings and scrollbar rows; render
 | [Shell integration](https://ghostty.org/docs/features/shell-integration)                     | Upstream shell docs apply; Windows adds PowerShell injection and `cmd.exe` prompt/cwd marks. Clink is required for cmd command-finish marks and exit codes. See [shell integration notes](#shell-integration).                                                                                                                                                                |
 | [Action reference](https://ghostty.org/docs/config/keybind/reference)                        | Shared action grammar is intact, but upstream mixes in macOS/Linux behavior. For Windows truth, prefer `+show-config --default --docs` plus `+list-keybinds`.                                                                                                                                                                                                                 |
 | [Action reference: `toggle_secure_input`](https://ghostty.org/docs/config/keybind/reference) | A local sensitive-input indicator only; no Windows equivalent of macOS Secure Keyboard Entry, and system-wide keyboard hooks are not blocked.                                                                                                                                                                                                                                 |
-| [Configuration: `auto-update`](https://ghostty.org/docs/config/reference)                    | Stable-release checking and prompts backed by GitHub Releases. `download` stages installer releases after SHA-256 and Authenticode verification; portable ZIP staging/apply additionally requires a pinned-publisher-signed manifest covering every payload file and otherwise stays on the release-page path. Apply is user-initiated. See [windows.md](windows.md#updates). |
+| [Configuration: `auto-update`](https://ghostty.org/docs/config/reference)                    | Choose GitHub Releases or an internal HTTPS mirror, with automatic checks, automatic downloads or manual checks only. Setup and portable copies can download verified updates in the app. Portable updates also require a signed manifest covering every payload file. Installation always needs your approval. See [windows.md](windows.md#updates).                         |
 | [Configuration: `window-save-state`](https://ghostty.org/docs/config/reference)              | Persists windows, tabs, splits, profiles, working directories, and titles under `%LOCALAPPDATA%\noctty\session-state.json`. `window-save-state-scrollback` opts in to bounded plain-text pane snapshots; child processes are not restored.                                                                                                                                    |
 | [Configuration: `background-blur`](https://ghostty.org/docs/config/reference)                | Enables Desktop Acrylic on Windows 11 build 22621 or later. Use a translucent OpenGL background for opaque text. Older builds ignore it and log a warning. See [background blur](#background-blur).                                                                                                                                                         |
 | [Configuration: `unfocused-split-opacity`](https://ghostty.org/docs/config/reference)        | Unfocused splits are dimmed by the renderer on OpenGL and D3D11, toward `unfocused-split-fill` in sRGB space as upstream does, and `split-divider-color` colors the gap between panes. The overlay scrollbar and a docked search bar are not dimmed, the gap and the focus accent do not scale with DPI, and High Contrast keeps system colors with no dim.                   |
 | [Features overview](https://ghostty.org/docs/features)                                       | Accessibility is partial: UI Automation covers the daily chrome and terminal text, but caption buttons, overlay rows, and menus are uncovered. Only NVDA has been measured, with mixed results. See [accessibility notes](#accessibility) and the [screen-reader matrix](accessibility-matrix.md).                                                                            |
 | OSC 52 primary/selection clipboard selectors                                                 | Windows has one native clipboard: writes with selectors `c`, `s`, and `p` all target it; read replies still echo the requested selector.                                                                                                                                                                                                                                      |
+| OSC 5522 (Kitty clipboard protocol)                                                          | Paste events (mode 5522), type listings, and plain-text reads (`text/plain`, `text/plain;charset=utf-8`, `UTF8_STRING`, `TEXT`, `STRING`): with the paste's one-time password and a name, or under `clipboard-read = allow`; no other MIME type is served. A read that would prompt, a primary-selection read, and a valid committed write answer ENOSYS; `deny` answers EPERM. No image or file formats. See [clipboard and paste](windows.md#kitty-clipboard-protocol-osc-5522).    |
 | [Configuration: `link-previews`](https://ghostty.org/docs/config/reference)                  | Link opening works; preview tooltips are not wired on Windows. Settings disables the control and explains why; the config key remains.                                                                                                                                                                                                                                        |
 | [Configuration: `key-remap`](https://ghostty.org/docs/config/reference)                      | Focused and in-app keybinds plus terminal encoding honor remaps; `global:` hotkeys keep the literal configured chord. See [keyboard input](#keyboard-input).                                                                                                                                                                                                                  |
 
@@ -65,7 +66,7 @@ Last reviewed: 2026-10-16 (jump list, native settings and scrollbar rows; render
 | Named layouts                                                                     | Saves one window's tab/split/profile/cwd/title shape and materializes it in a new window from keybind, palette, or CLI.                                                                                              |
 | Quick select and copy mode                                                        | Visible regex targets plus modal keyboard selection and scrollback navigation. See [windows.md](windows.md#quick-select--copy-mode).                                                                                 |
 | Native settings                                                                   | A native settings window with staged, source-preserving saves. See [native settings notes](#native-settings).                                                                                                        |
-| Tab dragging                                                                      | Same-window reorder and exact-pane drag-to-split. See [tab dragging notes](#tab-dragging).                                                                                                                           |
+| Tab dragging                                                                      | Reorder, exact-pane drag-to-split, tear-off to a new window and a move into another window. See [tab dragging notes](#tab-dragging).                                                                                 |
 | Power-aware rendering                                                             | `unfocused-render-fps` caps visible background presentation; `power-saver-rendering` controls saver pacing; minimized and DWM-cloaked windows do not present. See [power and battery](windows.md#power-and-battery). |
 | SSH host discovery                                                                | Concrete aliases from `%USERPROFILE%\.ssh\config` appear as system `ssh.exe` launch entries in the picker and palette.                                                                                               |
 | Visual Studio developer shells                                                    | Each Visual Studio install's Developer Command Prompt and Developer PowerShell appear in the picker, palette and jump list (`visual-studio-profiles`, default the newest install). See [Visual Studio developer shells](windows.md#visual-studio-developer-shells). |
@@ -325,7 +326,7 @@ D3D11 surface ignores them. See
 ### Background blur
 
 `background-blur = true` requests Desktop Acrylic on Windows 11 build 22621
-or later. The OpenGL path uses Windows Terminal's OS `AcrylicBrush` with
+or later. Mesa uses the DWM fallback. The system OpenGL path uses Windows Terminal's OS `AcrylicBrush` with
 `BackgroundSource::Backdrop`, and shares the completed GPU frame with a XAML
 `SwapChainPanel`. Blur remains active without focus. The driver must support
 `WGL_NV_DX_interop`, and the pinned `TerminalThemeHelpers.dll` must be staged
@@ -388,10 +389,9 @@ setting them changes nothing on Windows:
   active tab takes the terminal's background instead.
 - `window-subtitle` and `window-step-resize`: a forwarded command line may set
   them (`ipc_server.zig`), and nothing reads them after that.
-- `drag-handle` and `scrollback-compression`: upstream Ghostty 1.4 added them
-  for the split drag handles of its macOS and GTK apps and for compressing
-  idle scrollback, neither of which this build has. They were added after the
-  search above, and nothing reads them either.
+- `drag-handle`: upstream Ghostty 1.4 added it for the split drag handles of
+  its macOS and GTK apps, which this build does not have. It was added after
+  the search above, and nothing reads it either.
 - The GTK and X11 keys: `gtk-opengl-debug`,
   `gtk-custom-css`, `gtk-quick-terminal-layer`, `gtk-quick-terminal-namespace`,
   `gtk-titlebar`, `gtk-titlebar-style`, `gtk-titlebar-hide-when-maximized`,
@@ -457,8 +457,34 @@ Same-window reorder and DPI-aware exact-pane drag-to-split ship, with
 operation-labeled drop previews. Transfers move the complete source split
 subtree through one authoritative ShellState/native transaction, and undo /
 redo restore exact tab, pane, split-tree, ratio, and focus identity. The
-universal palette provides the equivalent keyboard workflow. Cross-window
-OLE transfer is not shipped.
+universal palette provides the equivalent keyboard workflow.
+
+A tab dragged out of its tab bar (past the bar's band, or outside the
+window) opens in a new window where it is dropped, and a tab dropped on
+another noctty window's tab bar moves there, at the bar shown where it
+lands. The tab keeps its live pane tree: its programs keep running, with
+their scrollback, titles, split ratios and zoom. A window's only tab moves
+the window, as in Windows Terminal, and joins another window's tab bar if
+an ordinary move ends over it, which closes the window it left; a move that
+ends maximized or snapped (half, quarter or a Snap Layouts zone) stays a
+move. On Windows 10 builds without `IsWindowArranged` the snap is judged from
+the window's rect and size: a window already at a snap zone's exact size
+counts as unresized and can merge, and a move onto a monitor of another DPI
+that ends where a snap would put it (the full height against a side, or a
+half or quarter of the work area) never merges, whatever its size. Esc
+cancels a drag.
+`move_tab_to_new_window` (the palette's "Move Tab to New Window", unbound
+by default) does the tear-off from the keyboard; in a window of one tab it
+does nothing and shows nothing. The action reports whether the move was
+accepted; a move that then cannot happen (the window it was to join is gone,
+the tab is by then its window's only one, or out of memory) leaves the tab
+where it was and says "The tab could not be moved." in a banner on its
+window. An `all:` binding's last tab is one of these: the moves of the
+others leave it its window's only tab, so it stays, and that window shows
+the banner. A move is not undoable,
+like a reorder: it clears both windows' structural undo history. A drop on
+a window of another noctty process opens a new window in the dragging
+process; tabs never cross processes. The quick terminal keeps its tabs.
 
 ### Quick terminal
 
@@ -525,7 +551,9 @@ A silent default is a change from earlier releases, which played the system
 sound on every bell: set `bell-features = system` to get it back.
 
 With `progress-style = true`, terminal progress reports map to normal, paused,
-error, or indeterminate taskbar states for the active pane in each host. If
+error, or indeterminate taskbar states for the active pane in each host; a
+blocked or failed OSC 7501 status in any tab or pane of the host turns the
+state to paused or error. If
 the taskbar COM interface fails, noctty disables the native indicator.
 
 ### Search and scrollbars
@@ -541,7 +569,26 @@ pane's right edge. `never` removes only the visual widget.
 ### Clipboard and drag-drop
 
 `clipboard-paste-protection` controls confirmation for unsafe clipboard
-pastes and the stricter dropped-payload classifier. The confirmation shows the
+pastes and the stricter dropped-payload classifier. The prompt's body line
+says why it asks (a line break, a hidden control character, shell
+characters, a web address inside other text, a hidden bidirectional-text
+control, and so on); it never quotes the paste. A clipboard text paste also
+asks, even when bracketed paste is on and `clipboard-paste-bracketed-safe`
+trusts it, when it holds characters that make it read differently from what
+runs: C1 controls (`U+0080`-`U+009F`), bidirectional embedding, override and
+isolate controls (`U+202A`-`U+202E`, `U+2066`-`U+2069`; "Trojan Source"), the
+line and paragraph separators `U+2028` and `U+2029`, and Unicode tag
+characters outside the England, Scotland and Wales flag emoji. Bracketed paste keeps the shell
+from running a line early, not the reader from misreading it. Characters that
+ordinary text carries are left alone: ZWJ (emoji), ZWNJ (Persian), the
+directional marks `U+200E`, `U+200F` and `U+061C`, the soft hyphen, and
+zero-width spaces. With `clipboard-paste-protection = false` none of this
+asks. All of this covers the pastes noctty makes (`paste_from_clipboard`,
+the context menu, right-click and middle-click paste, copied files, drops,
+quick select); Ctrl+V is unbound and reaches the program, so a paste
+PSReadLine makes on Ctrl+V is never checked, and a program with Kitty paste
+events on (mode 5522) gets a paste event and reads the text itself, which is
+not checked either. The confirmation shows the
 payload it is about in a read-only monospace pane, capped at 64 KiB of display
 (the full payload is still what Accept delivers). Three things are replaced with
 U+FFFD: invalid UTF-8 and NUL, neither of which survives the trip to a Win32
@@ -559,7 +606,12 @@ Ghostty's GTK and macOS dialogs.
 
 CF_HTML copies also place a plain-text fallback on the clipboard. Dropped
 files, text, URLs, and HTML are converted to terminal input. Shift changes file/text handling, Ctrl
-suppresses file-path quoting, and Alt is reserved.
+suppresses file-path quoting, and Alt is reserved. For WSL panes, dropped files
+and pasted copied files (`CF_HDROP`) are translated to POSIX paths using WSL's
+default `/mnt` automount root (plus `/...` for matching `\\wsl.localhost` /
+`\\wsl$` paths) and single-quoted individually; detected Git Bash panes use
+MSYS `/x/...` form with the same single-quoting, while other panes keep Windows
+paths.
 
 `clipboard-codepoint-map` is applied by the shared selection formatter before
 plain, VT, or HTML bytes reach the clipboard. Clipboard reads, URL copies,

@@ -2,6 +2,268 @@ Assert-DeferredZigFixtureExecution `
     -WorkflowText $testWorkflowText `
     -Source $testWorkflow
 
+# Scan the three renderer scopes by operation name. An unfamiliar receiver
+# still needs review, so assigning the state mutex to an alias never exempts it.
+function Get-RendererLockCode {
+    param([string]$Source)
+
+    $trivia = '//[^\r\n]*|\\\\[^\r\n]*|(?<quotedId>@)?"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])*'''
+    return [regex]::Replace($Source, $trivia, {
+        param($token)
+        if ($token.Groups['quotedId'].Success -and $token.Value -cmatch '^@"(lock|lockUncancelable)"$') {
+            return $Matches[1].PadRight($token.Length)
+        }
+        return ' ' * $token.Length
+    })
+}
+
+function Get-RendererLockScope {
+    param([string]$Code, [string]$Declaration, [string]$Name)
+
+    $starts = [regex]::Matches($Code, $Declaration)
+    if ($starts.Count -ne 1) { throw "Renderer lock contract cannot locate $Name." }
+    $start = $starts[0].Index + $starts[0].Length
+    $depth = 1
+    foreach ($brace in [regex]::new('[{}]').Matches($Code, $start)) {
+        if ($brace.Value -eq '{') { $depth++ } else { $depth-- }
+        if ($depth -eq 0) { return $Code.Substring($start, $brace.Index - $start) }
+    }
+    throw "Renderer lock contract cannot find the end of $Name."
+}
+
+function Get-UnreviewedRendererLocks {
+    param([string]$ThreadText, [string]$PacerText, [string]$GenericText)
+
+    $genericCode = Get-RendererLockCode $GenericText
+    $scopes = [ordered]@{
+        'Thread.zig Frame' = Get-RendererLockScope (Get-RendererLockCode $ThreadText) '(?m)^[ \t]*(?:pub\s+)?const Frame\s*=\s*struct\s*\{' 'Thread.zig Frame'
+        'Pacer.zig' = Get-RendererLockCode $PacerText
+        'generic.zig updateFrame' = Get-RendererLockScope $genericCode '(?m)^[ \t]*pub fn updateFrame\s*\([^{}]*\)\s*[^{}]*\{' 'generic.zig updateFrame'
+    }
+
+    # The two reviewed draw-mutex sites protect renderer-owned state. Pin
+    # their surrounding statements so unrelated calls cannot use this allowance.
+    # Zig 0.17: a std.Io.Mutex, taken with the global Io (QR-32's spellings).
+    if ([regex]::Matches($genericCode, '\bdraw_mutex:\s*std\.Io\.Mutex\s*=\s*\.init\s*,').Count -ne 1) {
+        throw 'Renderer lock contract cannot confirm the draw mutex declaration.'
+    }
+    $updateFrame = $scopes['generic.zig updateFrame']
+    $reviewedSites = @(
+        'if\s*\(self\.images\.kittyRequiresUpdate\(\s*state\.terminal,\s*&self\.terminal_state,\s*\)\)\s*\{\s*(?<lock>self\.draw_mutex\.lockUncancelable\(global\.io\(\)\);)\s*defer self\.draw_mutex\.unlock\(global\.io\(\)\);\s*self\.images\.kittyUpdate\('
+        'var output_progress:\s*\?renderer\.State\.OutputProgress\s*=\s*critical\.output_progress;\s*\{\s*(?<lock>self\.draw_mutex\.lockUncancelable\(global\.io\(\)\);)\s*defer self\.draw_mutex\.unlock\(global\.io\(\)\);\s*self\.rebuildCells\('
+    )
+    foreach ($site in $reviewedSites) {
+        $siteMatches = [regex]::Matches($updateFrame, $site)
+        if ($siteMatches.Count -ne 1) { throw 'Renderer lock contract cannot confirm a reviewed draw mutex site.' }
+        $acquire = $siteMatches[0].Groups['lock']
+        $updateFrame = $updateFrame.Remove($acquire.Index, $acquire.Length)
+    }
+    $scopes['generic.zig updateFrame'] = $updateFrame
+
+    foreach ($scope in $scopes.GetEnumerator()) {
+        foreach ($call in [regex]::Matches($scope.Value, '\b(lock|lockUncancelable)\s*\(')) {
+            "$($scope.Key): $($call.Groups[1].Value)"
+        }
+    }
+}
+
+$rendererThreadContractText = Get-Content -LiteralPath (Join-Path $repoRoot 'src/renderer/Thread.zig') -Raw
+$rendererPacerContractText = Get-Content -LiteralPath (Join-Path $repoRoot 'src/renderer/Pacer.zig') -Raw
+$rendererGenericContractText = Get-Content -LiteralPath (Join-Path $repoRoot 'src/renderer/generic.zig') -Raw
+$rendererLockProblems = @(Get-UnreviewedRendererLocks $rendererThreadContractText $rendererPacerContractText $rendererGenericContractText)
+if ($rendererLockProblems.Count -ne 0) {
+    throw "Unreviewed blocking renderer lock: $($rendererLockProblems -join ', '). Use the demand acquire for the state mutex."
+}
+
+# In-memory controls, including alias chains and both lock spellings.
+$rendererLockControls = @(
+    @{
+        Source = 'Thread.zig Frame'
+        Operation = 'lock'
+        Thread = $rendererThreadContractText.Replace('const Frame = struct {', 'const Frame = struct { fn probe(f: Frame) void { const m = &f.t.state.mutex; m.lock(); }')
+        Pacer = $rendererPacerContractText
+        Generic = $rendererGenericContractText
+    }
+    @{
+        Source = 'Pacer.zig'
+        Operation = 'lockUncancelable'
+        Thread = $rendererThreadContractText
+        Pacer = $rendererPacerContractText.Replace('pub fn turn(self: *Pacer, trigger: Trigger, frame: anytype) void {', 'pub fn turn(self: *Pacer, trigger: Trigger, frame: anytype) void { const m = frame.state.mutex; m.lockUncancelable(io);')
+        Generic = $rendererGenericContractText
+    }
+    @{
+        Source = 'generic.zig updateFrame'
+        Operation = 'lock'
+        Thread = $rendererThreadContractText
+        Pacer = $rendererPacerContractText
+        Generic = $rendererGenericContractText.Replace('state.lockDemand();', 'const m = &state.mutex; const alias = m; _ = alias.tryLock(); alias.lock();')
+    }
+)
+foreach ($control in $rendererLockControls) {
+    $problems = @(Get-UnreviewedRendererLocks $control.Thread $control.Pacer $control.Generic)
+    if ($problems.Count -ne 1 -or $problems[0] -cne "$($control.Source): $($control.Operation)") {
+        throw "Renderer lock contract did not reject the $($control.Source) mutation."
+    }
+}
+Write-Host "Renderer lock contract: $($rendererLockControls.Count)/$($rendererLockControls.Count) mutations rejected"
+
+# PLAN section 7.4: every extern struct a fork file declares in its ABI types
+# file carries a size pin and an offset pin per field, and so does every extern
+# struct or union nested in one, which a test names through a `@FieldType`
+# alias (council S3/P4); a union's members all start at 0 (Zig has no
+# @offsetOf for a union), so each member's size is pinned instead. The floor
+# finds the declarations itself and reads each one's own field list, so a
+# struct, a nested member or a field added without its pins fails here.
+# Offsets pinned as integer literals must rise in declaration order, so
+# swapping two members' declarations fails here too, not only in the Zig
+# test.
+function Get-AbiBraceBody {
+    param([string]$Source, [int]$Open)
+
+    $depth = 1
+    foreach ($brace in [regex]::new('[{}]').Matches($Source, $Open)) {
+        if ($brace.Value -eq '{') { $depth++ } else { $depth-- }
+        if ($depth -eq 0) { return $Source.Substring($Open, $brace.Index - $Open) }
+    }
+    return $null
+}
+
+function Get-AbiPinProblems {
+    param([string]$Source)
+
+    $problems = [Collections.Generic.List[string]]::new()
+    # Ordinal, as Zig's names are (council Z4): a hashtable would fold nested fields `part` and `Part` together.
+    $aliases = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($alias in [regex]::Matches($Source, '(?m)^[ \t]*const ([A-Za-z_][A-Za-z0-9_]*) = @FieldType\(([A-Za-z_][A-Za-z0-9_]*), "([A-Za-z_][A-Za-z0-9_]*)"\);')) {
+        $aliases["$($alias.Groups[2].Value).$($alias.Groups[3].Value)"] = $alias.Groups[1].Value
+    }
+    $pending = [Collections.Generic.Queue[object]]::new()
+    # Private declarations too (council T4): a file-local extern struct crosses the ABI as much as a public one.
+    # And one with its type annotated, `const X: type = extern struct {` (council U3), or indented inside a
+    # namespace (council V2).
+    # Pins are read by a type's bare name, so two discovered types of one name would share them: an unpinned one
+    # would pass on its namesake's pins (council X1). That fails, whichever namespaces hold them.
+    $discovered = [Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)
+    $noteName = {
+        param([string]$Name)
+        if ($discovered.ContainsKey($Name)) {
+            $discovered[$Name]++
+            $problems.Add("two extern types are named $Name, and pins are read by bare name: rename one, or move it to its own file")
+        } else { $discovered[$Name] = 1 }
+    }
+    foreach ($declaration in [regex]::Matches($Source, '(?m)^[ \t]*(?:pub )?const ([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*type)?\s*=\s*extern (struct|union) \{')) {
+        & $noteName $declaration.Groups[1].Value
+        $pending.Enqueue(@{ Name = $declaration.Groups[1].Value; Path = $declaration.Groups[1].Value; Kind = $declaration.Groups[2].Value; Open = $declaration.Index + $declaration.Length })
+    }
+    $top = $pending.Count
+    if ($top -eq 0) { $problems.Add('no extern struct is declared') }
+    $nested = 0
+    while ($pending.Count -gt 0) {
+        $type = $pending.Dequeue()
+        $body = Get-AbiBraceBody $Source $type.Open
+        if ($null -eq $body) { $problems.Add("$($type.Path) has no end"); continue }
+        $name = $type.Name
+        # Top-level fields only: a nested extern union or struct is one field,
+        # and is checked in turn under its alias.
+        $flat = $body
+        while ($flat -match '\{[^{}]*\}') { $flat = [regex]::Replace($flat, '\{[^{}]*\}', '') }
+        $fields = @([regex]::Matches($flat, '(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:') | ForEach-Object { $_.Groups[1].Value })
+        if ($fields.Count -eq 0) { $problems.Add("$($type.Path) has no fields"); continue }
+        foreach ($member in [regex]::Matches($body, '(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*extern (struct|union)\s*\{')) {
+            $before = $body.Substring(0, $member.Index)
+            if (([regex]::Matches($before, '\{').Count - [regex]::Matches($before, '\}').Count) -ne 0) { continue }
+            $field = $member.Groups[1].Value
+            $alias = $aliases["$name.$field"]
+            if ($null -eq $alias) { $problems.Add("$($type.Path).$field has no @FieldType alias in a test"); continue }
+            $nested++
+            & $noteName $alias
+            $pending.Enqueue(@{ Name = $alias; Path = "$($type.Path).$field"; Kind = $member.Groups[2].Value; Open = $type.Open + $member.Index + $member.Length })
+        }
+        if ($Source -cnotmatch "expectEqual\(@as\(usize, [^\n]*\), @sizeOf\($name\)\)") { $problems.Add("$($type.Path) has no size pin") }
+        if ($type.Kind -eq 'union') {
+            foreach ($field in $fields) {
+                $memberAlias = $aliases["$name.$field"]
+                $sized = ($Source -cmatch "expectEqual\(@as\(usize, [^\n]*\), @sizeOf\(@FieldType\($name, `"$field`"\)\)\)") -or
+                    ($null -ne $memberAlias -and $Source -cmatch "expectEqual\(@as\(usize, [^\n]*\), @sizeOf\($memberAlias\)\)")
+                if (-not $sized) { $problems.Add("$($type.Path).$field has no size pin") }
+            }
+            continue
+        }
+        $previous = $null
+        foreach ($field in $fields) {
+            if ($Source -cnotmatch "expectEqual\(@as\(usize, [^\n]*\), @offsetOf\($name, `"$field`"\)\)") {
+                $problems.Add("$($type.Path).$field has no offset pin")
+                continue
+            }
+            $literal = [regex]::Match($Source, "expectEqual\(@as\(usize, (\d+)\), @offsetOf\($name, `"$field`"\)\)")
+            if (-not $literal.Success) { continue }
+            $offset = [int]$literal.Groups[1].Value
+            if ($null -ne $previous -and $offset -le $previous.Offset) {
+                $problems.Add("$($type.Path).$field is pinned at $offset, not after $($previous.Field)'s $($previous.Offset) in declaration order")
+            }
+            $previous = @{ Field = $field; Offset = $offset }
+        }
+    }
+    # Any other `const` of a discovered type's name, a plain struct or an alias included, lends its pins the same
+    # way (council Z1).
+    foreach ($name in $discovered.Keys) {
+        $declared = [regex]::Matches($Source, '(?m)^[ \t]*(?:pub )?const ' + [regex]::Escape($name) + '\s*[:=]').Count
+        if ($declared -gt $discovered[$name]) {
+            $problems.Add("another const declaration is named $name, as an extern type is, and pins are read by bare name: rename one, or move it to its own file")
+        }
+    }
+    return [pscustomobject]@{ Problems = $problems.ToArray(); Top = $top; Nested = $nested }
+}
+
+$abiPinSource = (Get-Content -LiteralPath (Join-Path $repoRoot 'src/apprt/win32_types.zig') -Raw).Replace("`r`n", "`n")
+$abiPinResult = Get-AbiPinProblems $abiPinSource
+if ($abiPinResult.Problems.Count -ne 0) {
+    throw "Win32 ABI pin floor: $($abiPinResult.Problems -join '; ')."
+}
+$abiPinControls = @(
+    @{ Source = $abiPinSource.Replace('@sizeOf(OVERLAPPED)', '@sizeOf(FILETIME)'); Expect = 'OVERLAPPED has no size pin' }
+    @{ Source = $abiPinSource.Replace('@offsetOf(BY_HANDLE_FILE_INFORMATION, "nFileIndexLow")', '@offsetOf(FILETIME, "dwLowDateTime")'); Expect = 'BY_HANDLE_FILE_INFORMATION.nFileIndexLow has no offset pin' }
+    # A struct the floor finds by itself: renamed, its pins name nothing.
+    @{ Source = $abiPinSource.Replace('pub const FILETIME = extern struct {', 'pub const FILETIME_ = extern struct {'); Expect = 'FILETIME_ has no size pin' }
+    # A private one with no pins (council T4).
+    @{ Source = $abiPinSource.Replace('pub const FILETIME = extern struct {', "const PRIVATE_PROBE = extern struct {`n    value: u32,`n};`n`npub const FILETIME = extern struct {"); Expect = 'PRIVATE_PROBE has no size pin' }
+    # One indented inside a namespace, with no pins (council V2).
+    @{ Source = $abiPinSource.Replace('pub const FILETIME = extern struct {', "const Namespace = struct {`n    const INDENTED_PROBE = extern struct {`n        value: u32,`n    };`n};`n`npub const FILETIME = extern struct {"); Expect = 'INDENTED_PROBE has no size pin' }
+    # Council Z1: a plain struct Record pinned by bare name, beside an unpinned extern Record.
+    @{ Source = $abiPinSource.Replace('pub const FILETIME = extern struct {', "const NamespaceA = struct {`n    const Record = struct {`n        value: u32,`n    };`n};`nconst NamespaceB = struct {`n    const Record = extern struct {`n        value: u32,`n    };`n};`ntest `"records`" {`n    try testing.expectEqual(@as(usize, 4), @sizeOf(Record));`n    try testing.expectEqual(@as(usize, 0), @offsetOf(Record, `"value`"));`n}`n`npub const FILETIME = extern struct {"); Expect = 'another const declaration is named Record, as an extern type is, and pins are read by bare name: rename one, or move it to its own file' }
+    # Council X1: sibling namespaces that each declare a Record, sharing one set of bare-name pins.
+    @{ Source = $abiPinSource.Replace('pub const FILETIME = extern struct {', "const NamespaceA = struct {`n    const Record = extern struct {`n        value: u32,`n    };`n};`nconst NamespaceB = struct {`n    const Record = extern struct {`n        value: u32,`n    };`n};`ntest `"records`" {`n    try testing.expectEqual(@as(usize, 4), @sizeOf(Record));`n    try testing.expectEqual(@as(usize, 0), @offsetOf(Record, `"value`"));`n}`n`npub const FILETIME = extern struct {"); Expect = 'two extern types are named Record, and pins are read by bare name: rename one, or move it to its own file' }
+    # One with its type annotated and no pins (council U3).
+    @{ Source = $abiPinSource.Replace('pub const FILETIME = extern struct {', "const TYPED_PROBE: type = extern struct {`n    value: u32,`n};`n`npub const FILETIME = extern struct {"); Expect = 'TYPED_PROBE has no size pin' }
+    @{ Source = $abiPinSource.Replace("    try testing.expectEqual(@as(usize, 0), @offsetOf(OverlappedOffsets, `"Offset`"));`n", ''); Expect = 'OVERLAPPED.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Offset has no offset pin' }
+    @{ Source = $abiPinSource.Replace('const OverlappedOffsets = @FieldType(OverlappedUnion, "DUMMYSTRUCTNAME");', 'const OverlappedOffsets = @TypeOf(OverlappedUnion);'); Expect = 'OVERLAPPED.DUMMYUNIONNAME.DUMMYSTRUCTNAME has no @FieldType alias in a test' }
+    # The seats' S3 mutation: Offset and OffsetHigh swapped.
+    @{ Source = $abiPinSource.Replace("            Offset: DWORD,`n            OffsetHigh: DWORD,`n", "            OffsetHigh: DWORD,`n            Offset: DWORD,`n"); Expect = "OVERLAPPED.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Offset is pinned at 0, not after OffsetHigh's 4 in declaration order" }
+    @{ Source = $abiPinSource.Replace("    flags: UINT,`n    showCmd: UINT,`n", "    showCmd: UINT,`n    flags: UINT,`n"); Expect = "WINDOWPLACEMENT.flags is pinned at 4, not after showCmd's 8 in declaration order" }
+    @{ Source = $abiPinSource.Replace('@sizeOf(@FieldType(OverlappedUnion, "Pointer"))', '@sizeOf(@FieldType(OverlappedUnion, "Pointers"))'); Expect = 'OVERLAPPED.DUMMYUNIONNAME.Pointer has no size pin' }
+    @{ Source = $abiPinSource.Replace('@sizeOf(OverlappedOffsets)', '@sizeOf(OverlappedUnion)'); Expect = 'OVERLAPPED.DUMMYUNIONNAME.DUMMYSTRUCTNAME has no size pin' }
+)
+foreach ($control in $abiPinControls) {
+    if ([string]::Equals($control.Source, $abiPinSource, [StringComparison]::Ordinal)) {
+        throw "Win32 ABI pin floor control changed nothing: $($control.Expect)."
+    }
+    $problems = @((Get-AbiPinProblems $control.Source).Problems)
+    if ($problems -cnotcontains $control.Expect) {
+        throw "Win32 ABI pin floor did not reject: $($control.Expect) (got: $($problems -join '; '))."
+    }
+}
+# Council Z4: a fully pinned struct whose nested fields differ only in case passes (an ordinal alias lookup).
+$abiCaseProbe = "pub const CASE_PROBE = extern struct {`n    part: extern struct {`n        a: u32,`n    },`n    Part: extern struct {`n        b: u32,`n    },`n};`n`n" +
+    "test `"case probe`" {`n    const CaseLower = @FieldType(CASE_PROBE, `"part`");`n    const CaseUpper = @FieldType(CASE_PROBE, `"Part`");`n" +
+    "    try testing.expectEqual(@as(usize, 8), @sizeOf(CASE_PROBE));`n    try testing.expectEqual(@as(usize, 0), @offsetOf(CASE_PROBE, `"part`"));`n" +
+    "    try testing.expectEqual(@as(usize, 4), @offsetOf(CASE_PROBE, `"Part`"));`n    try testing.expectEqual(@as(usize, 4), @sizeOf(CaseLower));`n" +
+    "    try testing.expectEqual(@as(usize, 0), @offsetOf(CaseLower, `"a`"));`n    try testing.expectEqual(@as(usize, 4), @sizeOf(CaseUpper));`n" +
+    "    try testing.expectEqual(@as(usize, 0), @offsetOf(CaseUpper, `"b`"));`n}`n`n"
+$abiCaseProblems = @((Get-AbiPinProblems $abiPinSource.Replace('pub const FILETIME = extern struct {', $abiCaseProbe + 'pub const FILETIME = extern struct {')).Problems)
+if ($abiCaseProblems.Count -ne 0) { throw "Win32 ABI pin floor refused a fully pinned struct with fields part and Part: $($abiCaseProblems -join '; ')." }
+Write-Host "Win32 ABI pin floor: $($abiPinResult.Top) structs and $($abiPinResult.Nested) nested members pinned; $($abiPinControls.Count)/$($abiPinControls.Count) mutations rejected; 1 passing control"
+
+
 $win32ModuleImports = @(
     'const c = @import("win32/consts.zig");'
     'const sys = @import("win32/sys.zig");'
@@ -26,6 +288,7 @@ $win32TestModuleRoots = @(
     '_ = @import("win32/docked_search.zig");'
     '_ = @import("win32/window_start.zig");'
     '_ = @import("win32/confirm_text.zig");'
+    '_ = @import("win32/tab_drag.zig");'
     '_ = @import("win32/tab_label.zig");'
     '_ = @import("win32/profile_pick.zig");'
     '_ = @import("win32/overlay_view.zig");'
@@ -94,6 +357,11 @@ foreach ($win32TestModuleRoot in $win32TestModuleRoots) {
 # profile_pick.zig says which profile a key, typed text, the picker's start
 # and a quick slot pick, and where a pick opens: its floor is the 6 tests from
 # labels.zig and the 3 open-target tests from win32.zig, 9.
+# tab_drag.zig says where a tab dragged out of its strip goes (tear-off, a
+# move into another window, the only tab's window move): its floor is its 9
+# tests, the drop decision table, the only tab's merge table, its resize rule,
+# its two snap tests, the strip band, the insert index (and past 64 tabs) and
+# the grab offset.
 # overlay_view.zig says what the host overlay says and shows in each mode: its
 # floor is the 24 tests from labels.zig, rewritten against `compose`, `shape`,
 # `nextFocus` and `bannerLine` with the three mode tables as one `shape` table
@@ -114,6 +382,7 @@ $movedWin32TestFloors = [ordered]@{
     'tab_label.zig' = 18
     'profile_pick.zig' = 9
     'overlay_view.zig' = 20
+    'tab_drag.zig' = 9
 }
 foreach ($movedWin32TestModule in $movedWin32TestFloors.Keys) {
     $movedWin32TestModulePath = @($win32RuntimeModuleFiles | Where-Object {
@@ -253,7 +522,12 @@ foreach ($extractedWin32Module in $extractedWin32TestModules.Keys) {
 # handed it in facade S7 lost theirs when labels.zig's row went. With the
 # series done (S8) its floor is its named tests at any indent, 391: a change
 # that moves tests out to the module they test lowers it and says why here.
-$win32RuntimeTestFloor = 391
+# 390: "issue149 Windows setting change filters terminal color sync" went with
+# the helper it tested, `settingChangeIsImmersiveColorSet`, which lost its
+# last caller when every system theme message came to run the light/dark
+# change (#685); what the handler still uses, `settingChangeAffectsTheme`,
+# has its own test in win32/app.zig.
+$win32RuntimeTestFloor = 390
 $win32RuntimeTestCount = [regex]::Matches(
     $win32RuntimeText,
     '(?m)^[ \t]*test "[^"\r\n]+" \{\r?$'
@@ -628,3 +902,93 @@ foreach ($judgeCase in $judgeCases) {
 if (@(Get-ZigFixtureProblems -Fixtures $judgeFixtures -Output '' -ExitCode 0).Count -eq 0) {
     throw 'Zig fixture judge accepted a run that listed no tests.'
 }
+# TEST-SHARDS-01 (docs/agents/log/test-harnesses.md). The copied test runner
+# picks every test it runs or names through `shard.testIndex`, because counts
+# cannot catch a miss: a runner that listed a shard's tests but ran tests
+# 0..len-1 would run a quarter of the suite four times with every count right.
+# And `addTestRuns` gives each of the N shards a run step, and every test
+# executable takes the runner.
+function Get-TestShardProblems {
+    param(
+        [Parameter(Mandatory)] [string] $RunnerText,
+        [Parameter(Mandatory)] [string] $BuildText
+    )
+
+    $problems = [Collections.Generic.List[string]]::new()
+    # mainSimple serves backends that cannot parse arguments; it never shards.
+    $simple = [regex]::Match($RunnerText, '(?ms)^pub fn mainSimple\(\)[^\n]*\{.*?^\}')
+    if (-not $simple.Success) {
+        $problems.Add('src/test_runner.zig has no mainSimple to set aside')
+        return , $problems.ToArray()
+    }
+    $sharded = $RunnerText.Remove($simple.Index, $simple.Length)
+    $lookups = [regex]::Matches($sharded, 'builtin\.test_functions\[').Count
+    $throughShard = [regex]::Matches($sharded, 'builtin\.test_functions\[shard\.testIndex\((?:i|index)\)\]').Count
+    # Fuzzing finds its tests by the names the build runner sends (Zig 0.17's
+    # start_fuzzing), so its 3 lookups index the whole table.
+    $byName = [regex]::Matches($sharded, 'builtin\.test_functions\[(?:i\.\*|fuzz_runner\.indexes\[i\])\]').Count
+    # Test metadata, run_test and the terminal loop.
+    if ($lookups -ne 6 -or $throughShard -ne 3 -or $byName -ne 3) {
+        $problems.Add("src/test_runner.zig must look up its 3 indexed tests through shard.testIndex and its 3 fuzzed tests by name ($throughShard and $byName of $lookups do)")
+    }
+    $lengths = [regex]::Matches($sharded, 'builtin\.test_functions\.len').Count
+    $shardLengths = [regex]::Matches($sharded, 'shard\.len\(builtin\.test_functions\.len\)').Count
+    if ($lengths -ne 2 -or $shardLengths -ne 2) {
+        $problems.Add("src/test_runner.zig must count its tests through shard.len ($shardLengths of $lengths do)")
+    }
+    if ($sharded -match 'for \(builtin\.test_functions') {
+        $problems.Add('src/test_runner.zig iterates builtin.test_functions outside mainSimple')
+    }
+    if ($BuildText -notmatch '(?m)^    for \(1\.\.shards \+ 1\) \|k\| \{\r?$' -or
+        $BuildText -notmatch '(?m)^        run\.addArg\(b\.fmt\("--shard=\{d\}/\{d\}", \.\{ k, shards \}\)\);\r?$') {
+        $problems.Add('build.zig addTestRuns must add one --shard=K/N run for each K in 1..N')
+    }
+    # Each shard's run, and the one run without shards, must be a dependency of
+    # the step, or the step passes on the tests it still has (test-shard's 3).
+    if ($BuildText -notmatch '(?m)^        step\.dependOn\(&run\.step\);\r?$' -or
+        $BuildText -notmatch '(?m)^        step\.dependOn\(&b\.addRunArtifact\(test_exe\)\.step\);\r?$') {
+        $problems.Add('build.zig addTestRuns must make the step depend on every run it adds')
+    }
+    if ($BuildText -notmatch '(?m)^        addTestRuns\(b, test_step, test_exe, test_shards\);\r?$') {
+        $problems.Add('build.zig must run the main test executable through addTestRuns')
+    }
+    # A parse whose result is dropped leaves every shard running every test.
+    if ($RunnerText -notmatch '(?m)^            shard = Shard\.parse\(arg\["--shard="\.len\.\.\]\) orelse\r?$') {
+        $problems.Add('src/test_runner.zig must keep the parsed --shard')
+    }
+    $runnerUses = [regex]::Matches($BuildText, '(?m)^            \.test_runner = test_runner,\r?$').Count
+    if ($runnerUses -ne 3) {
+        $problems.Add("build.zig must give its 3 test executables the shard runner ($runnerUses do)")
+    }
+    return , $problems.ToArray()
+}
+$testRunnerText = Get-Content -LiteralPath (Join-Path $repoRoot 'src\test_runner.zig') -Raw
+$buildZigText = Get-Content -LiteralPath (Join-Path $repoRoot 'build.zig') -Raw
+$testShardProblems = Get-TestShardProblems -RunnerText $testRunnerText -BuildText $buildZigText
+if ($testShardProblems.Count -ne 0) { throw ($testShardProblems -join '; ') }
+$testShardMutations = @(
+    @{ Runner = $testRunnerText.Replace('builtin.test_functions[shard.testIndex(index)]; // noctty', 'builtin.test_functions[index]; // noctty'); Build = $buildZigText }
+    @{ Runner = $testRunnerText.Replace('const test_fn = builtin.test_functions[shard.testIndex(i)];' + "`n", 'const test_fn = builtin.test_functions[i];' + "`n").Replace('const test_fn = builtin.test_functions[shard.testIndex(i)];' + "`r`n", 'const test_fn = builtin.test_functions[i];' + "`r`n"); Build = $buildZigText }
+    @{ Runner = $testRunnerText.Replace('const test_fn = builtin.test_functions[shard.testIndex(i)]; // noctty', 'const test_fn = builtin.test_functions[i]; // noctty'); Build = $buildZigText }
+    @{ Runner = $testRunnerText.Replace('.len = shard.len(builtin.test_functions.len)', '.len = builtin.test_functions.len'); Build = $buildZigText }
+    @{ Runner = $testRunnerText; Build = $buildZigText.Replace('for (1..shards + 1) |k| {', 'for (1..shards) |k| {') }
+    @{ Runner = $testRunnerText; Build = $buildZigText.Replace('run.addArg(b.fmt("--shard={d}/{d}", .{ k, shards }));', '// run.addArg(b.fmt("--shard={d}/{d}", .{ k, shards }));') }
+    @{ Runner = $testRunnerText; Build = ([regex]'(?m)^            \.test_runner = test_runner,\r?\n').Replace($buildZigText, '', 1) }
+    @{ Runner = $testRunnerText; Build = ([regex]'(?m)^        step\.dependOn\(&run\.step\);\r?\n').Replace($buildZigText, '', 1) }
+    @{ Runner = $testRunnerText; Build = $buildZigText.Replace('        step.dependOn(&b.addRunArtifact(test_exe).step);', '        _ = b.addRunArtifact(test_exe);') }
+    @{ Runner = $testRunnerText; Build = $buildZigText.Replace('        addTestRuns(b, test_step, test_exe, test_shards);', '        test_step.dependOn(&b.addRunArtifact(test_exe).step);') }
+    @{ Runner = $testRunnerText.Replace('            shard = Shard.parse(arg["--shard=".len..]) orelse', '            _ = Shard.parse(arg["--shard=".len..]) orelse'); Build = $buildZigText }
+    @{ Runner = $testRunnerText.Replace('builtin.test_functions[i.*]', 'builtin.test_functions[shard.testIndex(i.*)]'); Build = $buildZigText }
+)
+foreach ($mutation in $testShardMutations) {
+    if ($mutation.Runner -ceq $testRunnerText -and $mutation.Build -ceq $buildZigText) {
+        throw 'A test-shard mutation control changed nothing.'
+    }
+    # Not @(...): the function returns its array with the unary comma, and
+    # @() would wrap it, so an empty list would count as one problem.
+    $mutationProblems = Get-TestShardProblems -RunnerText $mutation.Runner -BuildText $mutation.Build
+    if ($mutationProblems.Count -eq 0) {
+        throw 'The test-shard contract accepted a runner or build that does not shard every test.'
+    }
+}
+Write-Host "Test shard contract: $($testShardMutations.Count)/$($testShardMutations.Count) mutations rejected"

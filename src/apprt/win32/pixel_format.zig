@@ -12,6 +12,8 @@ const windows = std.os.windows;
 const c = @import("consts.zig");
 const gl_startup = @import("gl_startup.zig");
 const sys = @import("sys.zig");
+const wgl = @import("wgl.zig");
+const thread_role = @import("../../sync/thread_role.zig");
 const win32_types = @import("../win32_types.zig");
 
 const log = std.log.scoped(.win32);
@@ -31,16 +33,16 @@ const PIXELFORMATDESCRIPTOR = sys.PIXELFORMATDESCRIPTOR;
 const RECT = sys.RECT;
 const WNDCLASSEXW = sys.WNDCLASSEXW;
 
-const ChoosePixelFormat = sys.ChoosePixelFormat;
+const ChoosePixelFormat = wgl.choosePixelFormat;
 const CreateWindowExW = sys.CreateWindowExW;
 const DefWindowProcW = sys.DefWindowProcW;
-const DescribePixelFormat = sys.DescribePixelFormat;
+const DescribePixelFormat = wgl.describePixelFormat;
 const DestroyWindow = sys.DestroyWindow;
 const GetDC = sys.GetDC;
 const GetWindowRect = sys.GetWindowRect;
 const RegisterClassExW = sys.RegisterClassExW;
 const ReleaseDC = sys.ReleaseDC;
-const SetPixelFormat = sys.SetPixelFormat;
+const SetPixelFormat = wgl.setPixelFormat;
 const UnregisterClassW = sys.UnregisterClassW;
 const wglCreateContext = sys.wglCreateContext;
 const wglDeleteContext = sys.wglDeleteContext;
@@ -275,7 +277,7 @@ fn betterClassicPixelFormatCandidate(
     current: ClassicPixelFormatCandidate,
 ) bool {
     if (candidate.acceleration != current.acceleration) {
-        return @intFromEnum(candidate.acceleration) > @intFromEnum(current.acceleration);
+        return @backingInt(candidate.acceleration) > @backingInt(current.acceleration);
     }
     const candidate_accum_free = candidate.provenance.accum_bits == 0;
     const current_accum_free = current.provenance.accum_bits == 0;
@@ -1071,6 +1073,7 @@ fn wglBootstrapWindowProc(
     wParam: WPARAM,
     lParam: LPARAM,
 ) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
@@ -1121,7 +1124,7 @@ fn chooseClassicCompatibilityPixelFormat(hdc: HDC) !WglPixelFormatSelection {
     const requested = compatibilityPixelFormatDescriptor();
     const pixel_format = ChoosePixelFormat(hdc, &requested);
     if (pixel_format == 0) {
-        const err = windows.kernel32.GetLastError();
+        const err = std.os.windows.GetLastError();
         gl_startup.recordOpenGLStartupWin32Failure(.choose_pixel_format, err);
         return windows.unexpectedError(err);
     }
@@ -1132,7 +1135,7 @@ fn chooseClassicCompatibilityPixelFormat(hdc: HDC) !WglPixelFormatSelection {
         @sizeOf(PIXELFORMATDESCRIPTOR),
         &descriptor,
     ) == 0) {
-        const err = windows.kernel32.GetLastError();
+        const err = std.os.windows.GetLastError();
         gl_startup.recordOpenGLStartupWin32Failure(.describe_pixel_format, err);
         return windows.unexpectedError(err);
     }
@@ -1204,7 +1207,7 @@ fn enumerateClassicPixelFormat(hdc: HDC) !WglPixelFormatSelection {
             @sizeOf(PIXELFORMATDESCRIPTOR),
             &descriptor,
         ) == 0) {
-            const err = windows.kernel32.GetLastError();
+            const err = std.os.windows.GetLastError();
             gl_startup.recordOpenGLStartupWin32Failure(.describe_pixel_format, err);
             return windows.unexpectedError(err);
         }
@@ -1249,7 +1252,7 @@ pub fn chooseRealPixelFormat(
     if (GetWindowRect(hwnd, &child_rect) == 0) {
         log.warn(
             "unable to anchor a display-local WGL bootstrap; retaining classic selection err={}",
-            .{windows.kernel32.GetLastError()},
+            .{std.os.windows.GetLastError()},
         );
         return enumerateClassicPixelFormat(hdc);
     }
@@ -1772,10 +1775,10 @@ test "win32 WGL bootstrap keeps exact sRGB API families and valid procs" {
 }
 
 test "win32 WGL sRGB family order covers every pairing exactly once" {
-    const fields = @typeInfo(WglSrgbApiFamily).@"enum".fields;
-    try std.testing.expectEqual(fields.len, wgl_srgb_api_family_order.len);
-    inline for (fields) |field| {
-        const family: WglSrgbApiFamily = @enumFromInt(field.value);
+    const values = @typeInfo(WglSrgbApiFamily).@"enum".field_values;
+    try std.testing.expectEqual(values.len, wgl_srgb_api_family_order.len);
+    inline for (values) |value| {
+        const family: WglSrgbApiFamily = @fromBackingInt(@intCast(value));
         var seen: usize = 0;
         for (wgl_srgb_api_family_order) |candidate| {
             if (candidate == family) seen += 1;

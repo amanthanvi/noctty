@@ -73,7 +73,7 @@ $requiredRules = @(
     @{ Path = Join-Path $siteRoot "index.html"; Pattern = "https://github.com/amanthanvi/noctty/blob/main/PRIVACY.md"; Reason = "The landing page footer should link the privacy policy that the WinGet manifest's PrivacyUrl names." }
     @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "https://github.com/amanthanvi/noctty/blob/main/PRIVACY.md"; Reason = "The trust page footer should link the privacy policy that the WinGet manifest's PrivacyUrl names." }
     @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "Get-FileHash"; Reason = "The trust page should include an executable checksum check." }
-    @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "671ec822c41f39b1d79c31d27169b37486333c008c7a038261b4fae53818ce2a"; Reason = "The trust page should publish the current updater publisher-key pin." }
+    @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "671ec822c41f39b1d79c31d27169b37486333c008c7a038261b4fae53818ce2a"; Reason = "The trust page should identify the legacy publisher key." }
     @{ Path = $verifyDoc; Pattern = "Assert-ReleaseSignature"; Reason = "The manual legacy-release path should validate the embedded Authenticode signature and signer pin with the repository helper." }
     @{ Path = $verifyDoc; Pattern = '$PSVersionTable.PSVersion.Major -lt 7'; Reason = "The manual signature verifier should fail before side effects when it is pasted into Windows PowerShell 5.1." }
     @{ Path = $verifyDoc; Pattern = "checkout --detach 5220df49e39c96182cf13150c53c4fd71fbc5b10"; Reason = "The manual v1.3.123 path should use a content-pinned verifier implementation that defines the signature helper." }
@@ -85,7 +85,10 @@ $requiredRules = @(
     @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "docs/verify-release.md"; Reason = "The trust page should link the verification guide that carries the legacy v1.3.123 procedure." }
     @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "docs/migrate-from-windows-terminal.md"; Reason = "The trust page should link the Windows Terminal migration guide." }
     @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "docs/migrate-from-git-bash.md"; Reason = "The trust page should link the Git Bash and mintty migration guide." }
-    @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "self-signed certificate"; Reason = "The trust page must state the current signing limitation plainly." }
+    @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "self-signed certificate"; Reason = "Explain how to verify older self-signed releases." }
+    @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "Azure Artifact Signing"; Reason = "Identify the public signing service." }
+    @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "v1.4.102"; Reason = "Preserve the last self-signed version on the trust page." }
+    @{ Path = Join-Path $siteRoot "index.html"; Pattern = "v1.4.102"; Reason = "Preserve the last self-signed version on the download page." }
     @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "verifies GitHub build-provenance attestations"; Reason = "The trust page must describe the v1.3.124 provenance gate." }
     @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "v1.3.123 uses the legacy"; Reason = "The trust page must state that the promoted stable release predates the current verifier contract." }
     @{ Path = Join-Path $siteRoot "why-noctty.html"; Pattern = "verifier accepts v1.3.124 and later"; Reason = "The trust page should keep routing verifier-compatible releases correctly after the latest-version copy updates." }
@@ -134,7 +137,15 @@ foreach ($rule in $requiredRules) {
         continue
     }
 
-    $match = Select-String -Path $rule.Path -Pattern $rule.Pattern -SimpleMatch -CaseSensitive:([bool]$rule.CaseSensitive)
+    # Read the text as a visitor sees it: the .nc-nobr spans that keep a flag
+    # whole and the <wbr> hints that break a long URL are markup, not part of
+    # the command.
+    $text = (Get-Content -LiteralPath $rule.Path -Raw) -replace '<span class="nc-nobr">([^<]*)</span>', '$1' -replace '<wbr\s*/?>', ''
+    $match = if ($rule.CaseSensitive) {
+        $text.Contains($rule.Pattern)
+    } else {
+        $text.IndexOf($rule.Pattern, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+    }
     if (-not $match) {
         $failures.Add(('{0}: missing required pattern "{1}" - {2}' -f $rule.Path, $rule.Pattern, $rule.Reason))
     }

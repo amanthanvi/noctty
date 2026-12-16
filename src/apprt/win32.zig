@@ -9,6 +9,8 @@ const search_controls = @import("win32/search_controls.zig");
 const window_state = @import("win32/window_state.zig");
 const surface_presentation = @import("win32/surface_presentation.zig");
 const std = @import("std");
+const win32_repeat = @import("win32_repeat.zig");
+const prefixed_path = @import("win32_prefixed_path.zig");
 const builtin = @import("builtin");
 pub const Allocator = std.mem.Allocator;
 
@@ -25,8 +27,10 @@ const windows_shell = @import("../config/windows_shell.zig");
 const windows_ssh_hosts = @import("../config/windows_ssh_hosts.zig");
 const input = @import("../input.zig");
 const internal_os = @import("../os/main.zig");
+const global = @import("../global.zig");
 const terminal = @import("../terminal/main.zig");
 const rendererpkg = @import("../renderer.zig");
+const thread_role = @import("../sync/thread_role.zig");
 const updatepkg = @import("../update/github_releases.zig");
 const SplitTree = @import("../datastruct/split_tree.zig").SplitTree;
 
@@ -59,6 +63,7 @@ const win32_types = @import("win32_types.zig");
 const win32_layouts = @import("win32_layouts.zig");
 const session_module = @import("win32/session.zig");
 const quick_terminal_host = @import("win32/quick_terminal_host.zig");
+const tab_drag = @import("win32/tab_drag.zig");
 const win32_session_state = @import("win32_session_state.zig");
 const win32_session_persistence = @import("win32_session_persistence.zig");
 const win32_structural_history = @import("win32_structural_history.zig");
@@ -130,10 +135,8 @@ pub const chrome_scene_runtime = .{
     .drawRoundedRect = drawRoundedRect,
     .drawTextWz = drawTextWz,
     .fillSolidRect = fillSolidRect,
-    .host_inspector_panel_height = host_inspector_panel_height,
     .host_overlay_accept_width = host_overlay_accept_width,
     .host_overlay_cancel_width = host_overlay_cancel_width,
-    .host_overlay_height = host_overlay_height,
     .host_overlay_label_width = host_overlay_label_width,
     .host_overlay_padding = host_overlay_padding,
     .host_overlay_row_height = host_overlay_row_height,
@@ -181,8 +184,6 @@ pub const overlay_session_runtime = .{
     .c = c,
     .chromeSyncOrLog = chromeSyncOrLog,
     .confirmPromptUiaName = confirmPromptUiaName,
-    .destroySubclassedWindow = destroySubclassedWindow,
-    .detachChromeControlProvider = detachChromeControlProvider,
     .hostButtonProc = hostButtonProc,
     .host_overlay_height = host_overlay_height,
     .log = log,
@@ -228,7 +229,6 @@ pub const palette_controller_runtime = .{
     .c = c,
     .drawRectBorder = drawRectBorder,
     .fillSolidRect = fillSolidRect,
-    .host_overlay_height = host_overlay_height,
     .lParamBits = lParamBits,
     .log = log,
     .overlayEditText = overlayEditText,
@@ -419,9 +419,11 @@ test {
     _ = @import("win32/docked_search.zig");
     _ = @import("win32/window_start.zig");
     _ = @import("win32/confirm_text.zig");
+    _ = @import("win32/tab_drag.zig");
     _ = @import("win32/tab_label.zig");
     _ = @import("win32/profile_pick.zig");
     _ = @import("win32/overlay_view.zig");
+    _ = @import("win32/pane_divider.zig");
     _ = child_window;
     _ = paint_text;
     _ = @import("win32/settings_patch.zig");
@@ -643,7 +645,7 @@ pub fn probeWindowsBuild() u32 {
         .dwMinorVersion = 0,
         .dwBuildNumber = 0,
         .dwPlatformId = 0,
-        .szCSDVersion = .{0} ** 128,
+        .szCSDVersion = @splat(0),
     };
     const rc = sys.RtlGetVersion(&info);
     if (rc < 0) return 0;
@@ -729,12 +731,12 @@ pub fn lfLineEndings(alloc: std.mem.Allocator, text: [:0]u8) ![:0]u8 {
 test "win32 clipboard text gets LF line endings" {
     const alloc = std.testing.allocator;
 
-    const crlf = try lfLineEndings(alloc, try alloc.dupeZ(u8, "cd x\r\nnu\r\n"));
+    const crlf = try lfLineEndings(alloc, try alloc.dupeSentinel(u8, "cd x\r\nnu\r\n", 0));
     defer alloc.free(crlf);
     try std.testing.expectEqualStrings("cd x\nnu\n", crlf);
 
     // A lone CR or LF is left alone, and text without a CRLF is returned as is.
-    const plain = try alloc.dupeZ(u8, "a\rb\nc");
+    const plain = try alloc.dupeSentinel(u8, "a\rb\nc", 0);
     const same = try lfLineEndings(alloc, plain);
     defer alloc.free(same);
     try std.testing.expectEqual(plain.ptr, same.ptr);
@@ -812,7 +814,16 @@ const clipboard_open_budget_ns = 5 * std.time.ns_per_ms;
 const clipboard_open_interval_ns = std.time.ns_per_ms / 2;
 
 fn openClipboardWith(open: *const fn (?HWND) callconv(.winapi) BOOL, hwnd: ?HWND) bool {
-    var timer = std.time.Timer.start() catch return open(hwnd) != 0;
+    // QPC, as 0.15's `std.time.Timer` read it on Windows (Zig 0.17 removed
+    // the Timer; `os/monotonic.zig` is the fork's QPC clock).
+    const Qpc = struct {
+        start: u64,
+
+        fn read(self: *@This()) u64 {
+            return internal_os.monotonic.nowNs() -| self.start;
+        }
+    };
+    var timer: Qpc = .{ .start = internal_os.monotonic.nowNs() };
     return openClipboardWithClock(open, hwnd, &timer);
 }
 
@@ -824,7 +835,7 @@ fn openClipboardWithClock(open: *const fn (?HWND) callconv(.winapi) BOOL, hwnd: 
             while (true) {
                 const elapsed = timer.read();
                 if (elapsed >= clipboard_open_budget_ns) {
-                    windows.kernel32.SetLastError(open_error);
+                    sys.setLastError(open_error);
                     return false;
                 }
                 if (elapsed >= next_attempt) break;
@@ -834,12 +845,12 @@ fn openClipboardWithClock(open: *const fn (?HWND) callconv(.winapi) BOOL, hwnd: 
             }
         }
         if (open(hwnd) != 0) return true;
-        open_error = windows.kernel32.GetLastError();
+        open_error = std.os.windows.GetLastError();
         const elapsed = timer.read();
         if (elapsed >= clipboard_open_budget_ns) break;
         next_attempt = elapsed + clipboard_open_interval_ns;
     }
-    windows.kernel32.SetLastError(open_error);
+    sys.setLastError(open_error);
     return false;
 }
 
@@ -884,7 +895,7 @@ test "win32 clipboard contention stops retrying at its UI budget" {
         fn read(self: *@This()) u64 {
             // A wait (or a preemption) can overrun the whole budget.
             // Clock and yield calls must not replace the open error.
-            windows.kernel32.SetLastError(.INVALID_HANDLE);
+            sys.setLastError(.INVALID_HANDLE);
             defer self.elapsed += self.step;
             return self.elapsed;
         }
@@ -892,7 +903,7 @@ test "win32 clipboard contention stops retrying at its UI budget" {
         fn open(hwnd: ?HWND) callconv(.winapi) BOOL {
             calls += 1;
             owner = hwnd;
-            windows.kernel32.SetLastError(.ACCESS_DENIED);
+            sys.setLastError(.ACCESS_DENIED);
             return 0;
         }
     };
@@ -904,7 +915,7 @@ test "win32 clipboard contention stops retrying at its UI budget" {
         try std.testing.expect(!openClipboardWithClock(Fake.open, owner, &clock));
         try std.testing.expectEqual(@as(usize, 1), Fake.calls);
         try std.testing.expectEqual(owner, Fake.owner.?);
-        try std.testing.expectEqual(windows.Win32Error.ACCESS_DENIED, windows.kernel32.GetLastError());
+        try std.testing.expectEqual(windows.Win32Error.ACCESS_DENIED, std.os.windows.GetLastError());
     }
 }
 
@@ -925,7 +936,7 @@ test "win32 clipboard retry stops when a yield crosses its UI budget" {
 
         fn open(_: ?HWND) callconv(.winapi) BOOL {
             calls += 1;
-            windows.kernel32.SetLastError(.ACCESS_DENIED);
+            sys.setLastError(.ACCESS_DENIED);
             return 0;
         }
     };
@@ -934,7 +945,7 @@ test "win32 clipboard retry stops when a yield crosses its UI budget" {
     var clock: Fake = .{};
     try std.testing.expect(!openClipboardWithClock(Fake.open, null, &clock));
     try std.testing.expectEqual(@as(usize, 1), Fake.calls);
-    try std.testing.expectEqual(windows.Win32Error.ACCESS_DENIED, windows.kernel32.GetLastError());
+    try std.testing.expectEqual(windows.Win32Error.ACCESS_DENIED, std.os.windows.GetLastError());
 }
 
 test "win32 clipboard retry uses QPC without opening the real clipboard" {
@@ -943,7 +954,7 @@ test "win32 clipboard retry uses QPC without opening the real clipboard" {
         var busy: bool = false;
         fn open(_: ?HWND) callconv(.winapi) BOOL {
             calls += 1;
-            windows.kernel32.SetLastError(.ACCESS_DENIED);
+            sys.setLastError(.ACCESS_DENIED);
             return if (busy) 0 else 1;
         }
     };
@@ -957,7 +968,7 @@ test "win32 clipboard retry uses QPC without opening the real clipboard" {
     Fake.busy = true;
     try std.testing.expect(!openClipboardWith(Fake.open, null));
     try std.testing.expect(Fake.calls >= 1 and Fake.calls <= clipboard_open_attempts);
-    try std.testing.expectEqual(windows.Win32Error.ACCESS_DENIED, windows.kernel32.GetLastError());
+    try std.testing.expectEqual(windows.Win32Error.ACCESS_DENIED, std.os.windows.GetLastError());
 }
 
 pub fn surfaceWindowStyle() u32 {
@@ -1169,7 +1180,7 @@ pub fn shouldResetNewTabWorkingDirectory(
 }
 
 pub fn detectExplicitStartupWorkingDirectory(alloc: Allocator) bool {
-    var iter = cli_args.argsIterator(alloc) catch return false;
+    var iter = cli_args.argsIterator(alloc, global.args()) catch return false;
     defer iter.deinit();
     while (iter.next()) |arg| {
         if (std.mem.startsWith(u8, arg, "--working-directory=")) return true;
@@ -1193,42 +1204,61 @@ pub fn getProcAddress(name: [*:0]const u8) callconv(.c) ?*const anyopaque {
 }
 
 pub const UpdateNotice = struct {
+    /// An old window may outlive a check in another process. Its dismissal
+    /// belongs only to the feed that supplied this notice.
+    feed_url: []u8,
     version_text: ?[]u8 = null,
     release_url: ?[]u8 = null,
     message_text: ?[]u8 = null,
-    staged: bool = false,
+    action: Action = .open_release,
 
-    pub fn init(alloc: Allocator, version_text: []const u8, release_url: []const u8, staged: bool) !UpdateNotice {
-        return .{
-            .version_text = try alloc.dupe(u8, version_text),
-            .release_url = try alloc.dupe(u8, release_url),
-            .message_text = if (staged)
-                try std.fmt.allocPrint(
-                    alloc,
-                    "Update downloaded and verified: noctty {s} is ready to install. Installing closes all windows and running sessions.",
-                    .{version_text},
-                )
-            else
-                try std.fmt.allocPrint(
-                    alloc,
-                    "Update available: noctty {s} is ready on GitHub Releases.",
-                    .{version_text},
-                ),
-            .staged = staged,
+    pub const Action = enum {
+        open_release,
+        download,
+        cancel,
+        cancelling,
+        install,
+
+        pub fn label(self: Action) []const u8 {
+            return switch (self) {
+                .open_release => "Open Release",
+                .download => "Download",
+                .cancel => "Cancel",
+                .cancelling => "Cancelling",
+                .install => "Install",
+            };
+        }
+    };
+
+    pub fn init(alloc: Allocator, version_text: []const u8, release_url: []const u8, action: Action, feed_url: []const u8) !UpdateNotice {
+        const feed = try alloc.dupe(u8, feed_url);
+        errdefer alloc.free(feed);
+        const version = try alloc.dupe(u8, version_text);
+        errdefer alloc.free(version);
+        const url = try alloc.dupe(u8, release_url);
+        errdefer alloc.free(url);
+        const message = switch (action) {
+            .install => try std.fmt.allocPrint(alloc, "noctty {s} is verified and ready to install. Installing closes all windows and running sessions.", .{version}),
+            .cancelling => try alloc.dupe(u8, "Cancelling update download..."),
+            .cancel => try std.fmt.allocPrint(alloc, "Downloading and verifying noctty {s}...", .{version}),
+            .download => try std.fmt.allocPrint(alloc, "noctty {s} is available. You choose when to install.", .{version}),
+            .open_release => try std.fmt.allocPrint(alloc, "noctty {s} is available on the release page.", .{version}),
         };
+        return .{ .feed_url = feed, .version_text = version, .release_url = url, .message_text = message, .action = action };
     }
 
     test "a staged notice says that installing closes the sessions" {
         const alloc = std.testing.allocator;
-        var staged = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", true);
+        var staged = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", .install, "https://example.invalid/latest");
         defer staged.deinit(alloc);
         try std.testing.expect(std.mem.indexOf(u8, staged.message_text.?, "Installing closes all windows and running sessions.") != null);
-        var plain = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", false);
+        var plain = try UpdateNotice.init(alloc, "1.3.200", "https://example.invalid/release", .open_release, "https://example.invalid/latest");
         defer plain.deinit(alloc);
         try std.testing.expect(std.mem.indexOf(u8, plain.message_text.?, "closes") == null);
     }
 
     pub fn deinit(self: *UpdateNotice, alloc: Allocator) void {
+        alloc.free(self.feed_url);
         if (self.version_text) |value| alloc.free(value);
         if (self.release_url) |value| alloc.free(value);
         if (self.message_text) |value| alloc.free(value);
@@ -1238,6 +1268,7 @@ pub const UpdateNotice = struct {
 
 pub const UpdateCheckRequest = struct {
     alloc: Allocator,
+    host_id: ?u32 = null,
     delivery: *AppDelivery,
     state_path: []u8,
     current_version: std.SemanticVersion,
@@ -1245,35 +1276,40 @@ pub const UpdateCheckRequest = struct {
     release_feed_url: []u8,
     force: bool,
     manual: bool,
-    /// Set when a configured or environment feed URL was dropped because it
-    /// is not a valid HTTPS URL, naming which one was dropped.
-    ignored_feed_source: ?updatepkg.FeedSource,
+    /// A one-off Download authorizes only the version the user saw.
+    requested_version: ?[]u8 = null,
+    cancelled: ?*const std.atomic.Value(bool) = null,
     respect_dismissal: bool,
     download: bool,
-    staged_kind: updatepkg.portable_apply.StagedKind,
+    staged_kind: ?updatepkg.portable_apply.StagedKind,
 
     fn deinit(self: *UpdateCheckRequest) void {
         self.alloc.free(self.state_path);
         self.alloc.free(self.current_version_string);
         self.alloc.free(self.release_feed_url);
+        if (self.requested_version) |version| self.alloc.free(version);
         self.* = undefined;
     }
 };
 
 pub const UpdateCheckCompletion = struct {
     alloc: Allocator,
+    host_id: ?u32 = null,
+    manual: bool = false,
     release: ?updatepkg.Release = null,
+    feed_url: []u8 = &.{},
     manual_message: ?[]u8 = null,
     /// How `manual_message` reads. A check or a staging that failed is `.err`
     /// and stays in the banner until dismissed; a result ("already current",
     /// "staged") is `.info` and counts down.
     manual_kind: HostBannerKind = .info,
-    staged: bool = false,
+    action: UpdateNotice.Action = .open_release,
     /// The check discarded state that belonged to a previously configured
     /// feed, so a notice raised from that feed must not stay actionable.
     clear_stale_notice: bool = false,
 
     fn deinit(self: *UpdateCheckCompletion) void {
+        self.alloc.free(self.feed_url);
         if (self.release) |*value| value.deinit(self.alloc);
         if (self.manual_message) |value| self.alloc.free(value);
         self.* = undefined;
@@ -1309,7 +1345,7 @@ test "an undelivered profile discovery frees what it found" {
         if (found) {
             const profiles = try alloc.alloc(windows_shell.Profile, 1);
             const argv = try alloc.alloc([:0]const u8, 1);
-            argv[0] = try alloc.dupeZ(u8, "pwsh.exe");
+            argv[0] = try alloc.dupeSentinel(u8, "pwsh.exe", 0);
             profiles[0] = .{
                 .kind = .pwsh,
                 .key = try alloc.dupe(u8, "pwsh"),
@@ -1400,57 +1436,67 @@ const recovery_ledger_lock_poll_ms: u32 = 10;
 /// another instance waits on its own handle would let a third instance create
 /// a fresh file and lock that instead, splitting the lock in two.
 pub const RecoveryLedgerLock = struct {
-    file: std.fs.File,
+    file: std.Io.File,
 
     /// Returns null when the lock could not be taken inside `wait_ms`; the
     /// caller decides whether that means skip or retry. Errors are the
     /// sibling file itself being unusable, which usually means the ledger
     /// directory is too.
     pub fn acquire(alloc: Allocator, ledger_path: []const u8, wait_ms: u32) !?RecoveryLedgerLock {
+        const io = global.io();
         try makeParentDirAbsolute(ledger_path);
         const lock_path = try std.fmt.allocPrint(alloc, "{s}.lock", .{ledger_path});
         defer alloc.free(lock_path);
         // Open-if-exists, never truncate: the file's bytes are irrelevant and
-        // every instance must land on the same one.
-        const file = try std.fs.createFileAbsolute(lock_path, .{ .truncate = false, .read = true });
-        errdefer file.close();
+        // every instance must land on the same one. One attempt: a holder
+        // that does not share writes, or a pending delete, is `FileBusy` at
+        // once, where std 0.17 would wait about four seconds on the UI thread
+        // first; the start goes unrecorded and the ready marker retries on a
+        // later tick (re-check item 34).
+        const file = try sys.dirCreateFileOnce(std.Io.Dir.cwd(), lock_path, .{ .truncate = false, .read = true });
+        errdefer file.close(io);
 
-        const deadline = std.time.milliTimestamp() + wait_ms;
+        const deadline = std.Io.Timestamp.now(io, .real).toMilliseconds() + wait_ms;
         while (true) {
             if (try tryLockExclusive(file)) return .{ .file = file };
-            if (std.time.milliTimestamp() >= deadline) {
-                file.close();
+            if (std.Io.Timestamp.now(io, .real).toMilliseconds() >= deadline) {
+                file.close(io);
                 return null;
             }
-            std.Thread.sleep(recovery_ledger_lock_poll_ms * std.time.ns_per_ms);
+            std.Io.sleep(io, .fromMilliseconds(recovery_ledger_lock_poll_ms), .awake) catch {};
         }
     }
 
     pub fn release(self: *RecoveryLedgerLock) void {
         var io_status_block: windows.IO_STATUS_BLOCK = undefined;
-        windows.UnlockFile(
+        sys.unlockFile(
             self.file.handle,
             &io_status_block,
             &lock_range_off,
             &lock_range_len,
-            null,
+            0, // `key`, a ULONG in the fork's binding (0.15's took a null pointer)
         ) catch |err| {
             // Closing the handle drops the lock regardless.
             log.warn("win32 recovery: ledger unlock failed err={}", .{err});
         };
-        self.file.close();
+        self.file.close(global.io());
         self.* = undefined;
     }
 
     const lock_range_off: windows.LARGE_INTEGER = 0;
     const lock_range_len: windows.LARGE_INTEGER = 1;
 
-    /// `std.fs.File.tryLock` does not compile on Windows in Zig 0.15.2 (its
-    /// `.none` arm returns `void` from a `!bool` function), so the NT call is
-    /// made directly with the same one-byte range `std` uses.
-    fn tryLockExclusive(file: std.fs.File) !bool {
+    /// `std.fs.File.tryLock` did not compile on Windows in Zig 0.15.2 (its
+    /// `.none` arm returned `void` from a `!bool` function), so the NT call
+    /// was made directly with the same one-byte range `std` uses. Zig 0.17.1's
+    /// `std.Io.File.tryLock` works on Windows, with that range (measured:
+    /// item (4) of the 2026-11-02 SETTINGS-POLISH-2 part B entry in
+    /// config.md). The NT call is kept, by the 1B.9 ruling: it locks the
+    /// same range, and `file.tryLock(io, .exclusive)` replacing it is a
+    /// change of its own.
+    fn tryLockExclusive(file: std.Io.File) !bool {
         var io_status_block: windows.IO_STATUS_BLOCK = undefined;
-        windows.LockFile(
+        sys.lockFile(
             file.handle,
             null,
             null,
@@ -1459,8 +1505,8 @@ pub const RecoveryLedgerLock = struct {
             &lock_range_off,
             &lock_range_len,
             null,
-            windows.TRUE, // fail immediately
-            windows.TRUE, // exclusive
+            win32_types.TRUE, // fail immediately
+            win32_types.TRUE, // exclusive
         ) catch |err| switch (err) {
             error.WouldBlock => return false,
             else => return err,
@@ -1498,21 +1544,35 @@ pub fn readRecoveryLedgerAlloc(
 ) RecoveryLedgerRead {
     // A ledger that exists but cannot be read now (a scanner holds it, the
     // allocator failed) may be a newer build's: reading it as empty would
-    // replace it.
-    const file = std.fs.openFileAbsolute(path, .{}) catch |err| switch (err) {
+    // replace it. One attempt, on the UI thread at start and at the ready
+    // marker: a holder that denies reads, or a pending delete, is `FileBusy`
+    // at once (std 0.17 would wait about four seconds first), and reads as
+    // unreadable, which the ready marker retries on a later tick
+    // (`RecoveryReadyRetry`); `AccessDenied` is a refusing ACL, unreadable
+    // too (re-check item 34).
+    const io = global.io();
+    const file = sys.dirOpenFileOnce(std.Io.Dir.cwd(), path, .{ .allow_directory = false }) catch |err| switch (err) {
         error.FileNotFound => return .empty,
+        error.FileBusy => {
+            log.warn("win32 recovery: {s} open found the file busy; leaving it untouched", .{context});
+            return .unreadable;
+        },
         else => {
             log.warn("win32 recovery: {s} open failed err={}; leaving it untouched", .{ context, err });
             return .unreadable;
         },
     };
-    defer file.close();
-    const raw = file.readToEndAlloc(alloc, 64 * 1024) catch |err| {
-        if (err == error.FileTooBig) {
+    defer file.close(io);
+    // Streaming from the current offset, as 0.15's `readToEndAlloc` read;
+    // `.limited(n)` accepts a file of exactly n bytes as it did, and
+    // StreamTooLong is its FileTooBig.
+    var reader = file.readerStreaming(io, &.{});
+    const raw = reader.interface.allocRemaining(alloc, .limited(64 * 1024)) catch |err| {
+        if (err == error.StreamTooLong) {
             log.warn("win32 recovery: {s} history is larger than this build writes; leaving it untouched", .{context});
             return .left_alone;
         }
-        log.warn("win32 recovery: {s} read failed err={}; leaving it untouched", .{ context, err });
+        log.warn("win32 recovery: {s} read failed err={}; leaving it untouched", .{ context, reader.err orelse err });
         return .unreadable;
     };
     defer alloc.free(raw);
@@ -1599,6 +1659,8 @@ pub fn recoveryFailurePolicy(budget_exhausted: bool, scheduled: bool) RecoveryFa
 /// notice is informational and must not hold the terminal hostage.
 /// `MB_SETFOREGROUND` plus the box's own taskbar button carry the visibility.
 pub fn recoverySafeModeNoticeThread(text: [*:0]const u16) void {
+    const role_scope = thread_role.enter(.{ .worker = "safe-mode-notice" });
+    defer role_scope.exit();
     _ = sys.MessageBoxW(
         null,
         text,
@@ -1677,14 +1739,14 @@ pub fn markRecoveryAttemptAtPath(
 /// level: its own parent must already exist.
 fn makeParentDirAbsolute(path: []const u8) !void {
     const dir = std.fs.path.dirname(path) orelse return;
-    std.fs.makeDirAbsolute(dir) catch |err| switch (err) {
+    std.Io.Dir.createDirAbsolute(global.io(), dir, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
 }
 
 pub fn unixMillis() u64 {
-    return @intCast(@max(std.time.milliTimestamp(), 0));
+    return @intCast(@max(std.Io.Timestamp.now(global.io(), .real).toMilliseconds(), 0));
 }
 
 fn utf8PrefixLen(value: []const u8, capacity: usize) usize {
@@ -1701,9 +1763,9 @@ pub fn settingsUserEditedKeys(
     original: *const configpkg.Config,
     pending: *const configpkg.Config,
 ) SettingsEditedKeySet {
-    var edited: SettingsEditedKeySet = .initEmpty();
+    var edited: SettingsEditedKeySet = .empty;
     inline for (win32_settings.editable_keys) |key| {
-        if (original.changed(pending, key)) edited.set(@intFromEnum(key));
+        if (original.changed(pending, key)) edited.set(@backingInt(key));
     }
     return edited;
 }
@@ -1748,7 +1810,7 @@ pub fn settingsMaskedKeyNames(
 ) []const u8 {
     var len: usize = 0;
     inline for (win32_settings.editable_keys) |key| {
-        if (user_edited.isSet(@intFromEnum(key)) and settingsEditedValueMasked(pending, reloaded, key)) {
+        if (user_edited.isSet(@backingInt(key)) and settingsEditedValueMasked(pending, reloaded, key)) {
             if (len > 0) {
                 @memcpy(buf[len..][0..2], ", ");
                 len += 2;
@@ -1806,7 +1868,7 @@ fn settingsDiskEditConflictIn(
     user_edited: SettingsEditedKeySet,
 ) bool {
     inline for (win32_settings.editable_keys) |key| {
-        if (user_edited.isSet(@intFromEnum(key)) and
+        if (user_edited.isSet(@backingInt(key)) and
             settingsDiskEditDiffers(original, effective, key) and
             settingsDiskEditDiffers(pending, effective, key)) return true;
     }
@@ -1861,7 +1923,12 @@ fn settingsFileProbe(
     what: []const u8,
     path: []const u8,
 ) win32_settings.SaveError!bool {
-    const file = std.fs.cwd().openFile(path, .{}) catch |err| switch (err) {
+    const io = global.io();
+    // One attempt, on the UI thread for each file a save checks: a holder that
+    // denies reads, or a pending delete, is `FileBusy` at once, where std
+    // 0.17 would wait about four seconds per file first. Busy and a refusing
+    // ACL stop the save alike, and the user saves again (re-check item 34).
+    const file = sys.dirOpenFileOnce(std.Io.Dir.cwd(), path, .{ .allow_directory = false }) catch |err| switch (err) {
         error.FileNotFound => return false,
         error.IsDir => return true,
         else => {
@@ -1870,7 +1937,7 @@ fn settingsFileProbe(
             return error.FileUnopenable;
         },
     };
-    file.close();
+    file.close(io);
     return true;
 }
 
@@ -1927,7 +1994,7 @@ fn settingsThemeOpenable(
         if (!std.mem.eql(u8, name, std.fs.path.basename(name))) continue;
         var arena: std.heap.ArenaAllocator = .init(alloc);
         defer arena.deinit();
-        var dirs: std.ArrayListUnmanaged([]const u8) = .{};
+        var dirs: std.ArrayListUnmanaged([]const u8) = .empty;
         var it: themepkg.LocationIterator = .{ .arena_alloc = arena.allocator() };
         while (it.next() catch return error.OutOfMemory) |location| {
             dirs.append(arena.allocator(), location.dir) catch return error.OutOfMemory;
@@ -2040,19 +2107,19 @@ test "win32 settings save rejects files above the read cap" {
     defer alloc.free(path);
     // One byte past the cap: refused, and left as it was.
     {
-        const file = try scratch.tmp.dir.createFile("config.ghostty", .{});
-        defer file.close();
-        try file.setEndPos(save_target.max_bytes + 1);
+        const file = try scratch.tmp.dir.createFile(std.testing.io, "config.ghostty", .{});
+        defer file.close(std.testing.io);
+        try file.setLength(std.testing.io, save_target.max_bytes + 1);
     }
     var draft = try settingsTestCopyOnSelectEdit(alloc);
     defer draft.pending.deinit();
     try std.testing.expectError(error.SerializeFailed, persistSettings(alloc, path, &draft.pending, draft.edited, &.{}, null, null));
-    try std.testing.expectEqual(@as(u64, save_target.max_bytes + 1), (try scratch.tmp.dir.statFile("config.ghostty")).size);
+    try std.testing.expectEqual(@as(u64, save_target.max_bytes + 1), (try scratch.tmp.dir.statFile(std.testing.io, "config.ghostty", .{})).size);
     // At the cap it is read.
     {
-        const file = try scratch.tmp.dir.openFile("config.ghostty", .{ .mode = .read_write });
-        defer file.close();
-        try file.setEndPos(save_target.max_bytes);
+        const file = try scratch.tmp.dir.openFile(std.testing.io, "config.ghostty", .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        try file.setLength(std.testing.io, save_target.max_bytes);
     }
     const bytes = try save_target.read(alloc, path);
     defer alloc.free(bytes);
@@ -2104,7 +2171,7 @@ test "a portable copy gets no jump list and registers only as portable" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
     const state = try std.fs.path.join(alloc, &.{ root, win32_jump_list.state_filename });
     defer alloc.free(state);
@@ -2130,7 +2197,7 @@ pub fn installTerminfo(alloc: Allocator, term: []const u8) void {
         if (std.mem.eql(u8, name, term)) break;
     } else return;
 
-    var env = std.process.getEnvMap(alloc) catch return;
+    var env = global.environ().createMap(alloc) catch return;
     defer env.deinit();
     const dir = (win32_terminfo.homeTerminfoDir(alloc, &env) catch null) orelse {
         log.info("terminfo install skipped: no local home that git.exe and the MSYS2 runtime agree on", .{});
@@ -2158,10 +2225,10 @@ pub fn localAppDataPathAlloc(alloc: Allocator, name: []const u8) ?[]u8 {
         return std.fs.path.join(alloc, &.{ root, name }) catch null;
     }
 
-    const local = std.process.getEnvVarOwned(alloc, "LOCALAPPDATA") catch known: {
+    const local = global.environ().getAlloc(alloc, "LOCALAPPDATA") catch known: {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = internal_os.windows.knownFolderPathUtf8(
-            &internal_os.windows.FOLDERID_LocalAppData,
+        const path = internal_os.windows_ext.knownFolderPathUtf8(
+            &internal_os.windows_ext.FOLDERID_LocalAppData,
             &buf,
         ) catch return null;
         break :known alloc.dupe(u8, path orelse return null) catch return null;
@@ -2173,10 +2240,10 @@ pub fn localAppDataPathAlloc(alloc: Allocator, name: []const u8) ?[]u8 {
 pub fn warnPortableIgnoredLocalData(alloc: Allocator) void {
     const portable_root = (internal_os.xdg.portableRoot(alloc) catch return) orelse return;
     defer alloc.free(portable_root);
-    const local = std.process.getEnvVarOwned(alloc, "LOCALAPPDATA") catch known: {
+    const local = global.environ().getAlloc(alloc, "LOCALAPPDATA") catch known: {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = internal_os.windows.knownFolderPathUtf8(
-            &internal_os.windows.FOLDERID_LocalAppData,
+        const path = internal_os.windows_ext.knownFolderPathUtf8(
+            &internal_os.windows_ext.FOLDERID_LocalAppData,
             &buf,
         ) catch return;
         break :known alloc.dupe(u8, path orelse return) catch return;
@@ -2185,10 +2252,11 @@ pub fn warnPortableIgnoredLocalData(alloc: Allocator) void {
     const ignored_path = std.fs.path.join(alloc, &.{ local, build_config.data_dir_name }) catch return;
     defer alloc.free(ignored_path);
     if (std.ascii.eqlIgnoreCase(portable_root, ignored_path)) return;
-    var ignored_dir = std.fs.openDirAbsolute(ignored_path, .{ .iterate = true }) catch return;
-    defer ignored_dir.close();
+    const io = global.io();
+    var ignored_dir = std.Io.Dir.openDirAbsolute(io, ignored_path, .{ .iterate = true }) catch return;
+    defer ignored_dir.close(io);
     var iter = ignored_dir.iterate();
-    if ((iter.next() catch return) == null) return;
+    if ((iter.next(io) catch return) == null) return;
     log.warn(
         "portable mode active root={s}; existing data under {s} is not being used",
         .{ portable_root, ignored_path },
@@ -2253,12 +2321,13 @@ fn beginRecoveryStartupAtPath(
     }
     var retained_merge_buffers: [2][win32_recovery.max_attempts]win32_recovery.StartupAttempt = undefined;
     var retained_merge_buffer_index: usize = 0;
+    const io = global.io();
     if (std.fs.path.dirname(path)) |dir_path| retained: {
-        var dir = std.fs.openDirAbsolute(dir_path, .{ .iterate = true }) catch |err| {
+        var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |err| {
             log.warn("win32 recovery: retained history directory open failed err={}", .{err});
             break :retained;
         };
-        defer dir.close();
+        defer dir.close(io);
         // Only `.pending-` records are folded and deleted here. They are
         // written exclusively by `retainRecoveryPersistDiagnosis`, i.e. after
         // a ledger write has already definitively failed, and are never used
@@ -2279,18 +2348,21 @@ fn beginRecoveryStartupAtPath(
         defer alloc.free(retained_prefix);
         var entries = dir.iterate();
         while (true) {
-            const entry = entries.next() catch |err| {
+            const entry = entries.next(io) catch |err| {
                 log.warn("win32 recovery: retained history enumeration failed err={}", .{err});
                 break;
             } orelse break;
             if (!std.mem.startsWith(u8, entry.name, retained_prefix)) continue;
             const retained_path = std.fs.path.join(alloc, &.{ dir_path, entry.name }) catch continue;
-            const retained_file = std.fs.openFileAbsolute(retained_path, .{}) catch {
+            // One attempt (re-check item 34): a record that is busy now is
+            // folded by a later start.
+            const retained_file = sys.dirOpenFileOnce(std.Io.Dir.cwd(), retained_path, .{ .allow_directory = false }) catch {
                 alloc.free(retained_path);
                 continue;
             };
-            defer retained_file.close();
-            const raw = retained_file.readToEndAlloc(alloc, 64 * 1024) catch {
+            defer retained_file.close(io);
+            var retained_reader = retained_file.readerStreaming(io, &.{});
+            const raw = retained_reader.interface.allocRemaining(alloc, .limited(64 * 1024)) catch {
                 alloc.free(retained_path);
                 continue;
             };
@@ -2454,7 +2526,7 @@ pub fn writePersistentFileAlloc(alloc: Allocator, path: []const u8, data: []cons
     if (std.fs.path.dirname(path)) |dir| {
         // Recursive: `layouts\` sits one level below `%LOCALAPPDATA%\noctty`,
         // which itself may not exist yet on a first save.
-        std.fs.cwd().makePath(dir) catch |err| switch (err) {
+        std.Io.Dir.cwd().createDirPath(global.io(), dir) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
@@ -2477,9 +2549,9 @@ const SessionRestoreTransaction = session_module.SessionRestoreTransaction;
 
 pub const SessionOwnerLock = session_module.SessionOwnerLock;
 
-fn writeOpenUrlTrace(file: std.fs.File, url: []const u8) !void {
+fn writeOpenUrlTrace(io: std.Io, file: std.Io.File, url: []const u8) !void {
     var buffer: [1024]u8 = undefined;
-    var writer = file.writer(&buffer);
+    var writer = file.writer(io, &buffer);
     try writer.interface.print("{s}\r\n", .{url});
     try writer.interface.flush();
 }
@@ -2488,20 +2560,21 @@ fn writeOpenUrlTrace(file: std.fs.File, url: []const u8) !void {
 /// runtime records the requested URL instead of dispatching an uncontrolled
 /// ShellExecuteW. Release builds always use the system URL handler.
 pub fn recordOpenUrlForTest(alloc: Allocator, url: []const u8) !bool {
-    const raw_path = std.process.getEnvVarOwned(
+    const raw_path = global.environ().getAlloc(
         alloc,
         "NOCTTY_WIN32_OPEN_URL_TRACE_FILE",
     ) catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => return false,
+        error.EnvironmentVariableMissing => return false,
         else => return err,
     };
     defer alloc.free(raw_path);
     const path = std.mem.trim(u8, raw_path, " \t\r\n");
     if (path.len == 0) return false;
 
-    const file = try std.fs.createFileAbsolute(path, .{ .truncate = true });
-    defer file.close();
-    try writeOpenUrlTrace(file, url);
+    const io = global.io();
+    const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true });
+    defer file.close(io);
+    try writeOpenUrlTrace(io, file, url);
     return true;
 }
 
@@ -2529,6 +2602,8 @@ pub fn profileDiscoveryThreadMain(
     attempt: u64,
     user_profiles: windows_shell.UserProfiles,
 ) void {
+    const role_scope = thread_role.enter(.{ .worker = "profile-discovery" });
+    defer role_scope.exit();
     defer delivery.release();
     var user = user_profiles;
     defer user.deinit();
@@ -2549,6 +2624,8 @@ pub fn profileDiscoveryThreadMain(
 }
 
 pub fn jumpListRebuildThreadMain(delivery: *AppDelivery, job: *win32_jump_list.RebuildJob) void {
+    const role_scope = thread_role.enter(.{ .worker = "jump-list" });
+    defer role_scope.exit();
     defer delivery.release();
     job.runInOwnApartment();
     var payload: AppDeliveryPayload = .{ .jump_list = job };
@@ -2807,7 +2884,7 @@ test "win32 Settings' Profiles page list marks the quick slots and the profiles 
     try app.config.@"profile-hidden".list.append(app.config._arena.?.allocator(), "wsl");
     try app.config.@"profile-order".list.append(app.config._arena.?.allocator(), "pwsh");
     // PowerShell has the first quick slot.
-    app.launcher_quick_slot_keys[0] = try std.testing.allocator.dupeZ(u8, "pwsh.exe");
+    app.launcher_quick_slot_keys[0] = try std.testing.allocator.dupeSentinel(u8, "pwsh.exe", 0);
     defer {
         std.testing.allocator.free(app.launcher_quick_slot_keys[0].?);
         app.launcher_quick_slot_keys[0] = null;
@@ -3019,6 +3096,8 @@ test "win32 Settings' profile choices name a resolved default the list lacks by 
 }
 
 pub fn updateCheckThreadMain(request: *UpdateCheckRequest) void {
+    const role_scope = thread_role.enter(.{ .worker = "update-check" });
+    defer role_scope.exit();
     const alloc = request.alloc;
     defer {
         request.deinit();
@@ -3027,11 +3106,14 @@ pub fn updateCheckThreadMain(request: *UpdateCheckRequest) void {
 
     defer request.delivery.release();
     const completion = alloc.create(UpdateCheckCompletion) catch {
-        request.delivery.update_running.store(false, .release);
+        finishUpdateWithoutResult(request.delivery);
         return;
     };
     completion.* = .{ .alloc = alloc };
     runUpdateCheck(request, completion);
+    // Move the exact endpoint used by this worker into the delivery.
+    completion.feed_url = request.release_feed_url;
+    request.release_feed_url = &.{};
     postUpdateCheckCompletion(request.delivery, completion);
 }
 
@@ -3041,80 +3123,35 @@ pub fn updateCheckThreadMain(request: *UpdateCheckRequest) void {
 /// like a result does.
 fn runUpdateCheck(request: *const UpdateCheckRequest, completion: *UpdateCheckCompletion) void {
     const alloc = request.alloc;
-    const outcome = updatepkg.checkLatestStableRelease(alloc, request.state_path, .{
+    completion.host_id = request.host_id;
+    completion.manual = request.manual;
+    var outcome = updatepkg.checkLatestStableRelease(alloc, request.state_path, .{
         .current_version = request.current_version,
         .release_feed_url = request.release_feed_url,
         .force = request.force,
         .respect_dismissal = request.respect_dismissal,
+        .cancelled = request.cancelled,
     }) catch |err| {
         if (request.manual) {
             completion.manual_kind = .err;
-            completion.manual_message = std.fmt.allocPrint(
-                alloc,
-                "Unable to check GitHub Releases right now ({s}).",
-                .{@errorName(err)},
-            ) catch null;
+            completion.manual_message = if (updateBusyMessage(err)) |message|
+                alloc.dupe(u8, message) catch null
+            else
+                std.fmt.allocPrint(alloc, "Unable to check the update feed ({s}).", .{@errorName(err)}) catch null;
         }
-        appendConfiguredFeedIgnoredNote(request, completion);
         return;
     };
-    defer {
-        var owned = outcome;
-        owned.deinit(alloc);
-    }
+    defer outcome.deinit(alloc);
     completion.clear_stale_notice = outcome.feed_state_invalidated;
 
     switch (outcome.result) {
         .update_available => |release| {
-            stage_download: {
-                if (request.download) {
-                    var staged = updatepkg.stageWindowsInstall(
-                        alloc,
-                        request.state_path,
-                        request.release_feed_url,
-                        &release,
-                        request.staged_kind,
-                    ) catch |err| {
-                        log.warn("failed to stage verified updater download err={}", .{err});
-                        if (request.manual) {
-                            completion.manual_kind = .err;
-                            completion.manual_message = updateStageFailureMessage(alloc, err) catch null;
-                        }
-                        break :stage_download;
-                    };
-                    staged.deinit(alloc);
-                    completion.staged = true;
-                    if (request.manual) {
-                        completion.manual_message = std.fmt.allocPrint(
-                            alloc,
-                            "noctty {s} is downloaded, verified, and staged.",
-                            .{release.version_text},
-                        ) catch null;
-                    }
-                }
-            }
-
-            const version_text = tryOrNull(alloc, release.version_text);
-            const release_url = tryOrNull(alloc, release.release_url);
-            if (version_text != null and release_url != null) {
-                completion.release = .{
-                    .version_text = version_text.?,
-                    .release_url = release_url.?,
-                };
-            } else {
-                if (version_text) |value| alloc.free(value);
-                if (release_url) |value| alloc.free(value);
-                if (request.manual) {
-                    completion.manual_kind = .err;
-                    completion.manual_message = std.fmt.allocPrint(
-                        alloc,
-                        "Unable to prepare the update notice for noctty {s}.",
-                        .{release.version_text},
-                    ) catch null;
-                }
-            }
+            completion.release = release;
+            outcome.result = .up_to_date; // ownership moved to the delivery payload
+            prepareUpdateNotice(request, completion, updatepkg.stageWindowsInstall);
         },
         .up_to_date, .throttled => {
+            if (request.force) completion.clear_stale_notice = true;
             if (request.manual) {
                 completion.manual_message = std.fmt.allocPrint(
                     alloc,
@@ -3124,8 +3161,106 @@ fn runUpdateCheck(request: *const UpdateCheckRequest, completion: *UpdateCheckCo
             }
         },
     }
+}
 
-    appendConfiguredFeedIgnoredNote(request, completion);
+fn prepareUpdateNotice(request: *const UpdateCheckRequest, completion: *UpdateCheckCompletion, comptime stage: anytype) void {
+    const release = &completion.release.?;
+    const kind = request.staged_kind orelse return;
+    if (release.offersDownload(kind)) completion.action = .download;
+    if (request.requested_version) |expected| {
+        // The user might have clicked a cached notice after the feed advanced.
+        // Show the new version and wait for a fresh click.
+        if (!std.mem.eql(u8, expected, release.version_text)) return;
+    }
+    const feed: updatepkg.Feed = .{ .url = request.release_feed_url, .cancelled = request.cancelled };
+    if (!request.download or release.windows_install == null or !release.offersDownload(kind)) {
+        // A cached result has no asset URLs. Only restore a verified
+        // Install, leaving unavailable downloads on the release page.
+        var existing = (updatepkg.verifiedExistingInstall(request.alloc, request.state_path, feed, release.version_text, kind) catch |err| {
+            if (request.manual) {
+                if (updateBusyMessage(err)) |message| {
+                    completion.manual_kind = .err;
+                    completion.manual_message = request.alloc.dupe(u8, message) catch null;
+                }
+            }
+            return;
+        }) orelse return;
+        existing.deinit(request.alloc);
+        completion.action = .install;
+        return;
+    }
+    var staged = stage(request.alloc, request.state_path, feed, release, kind) catch |err| {
+        if (err == error.UpdateCancelled) return;
+        // Leave Download available for a fresh, verified retry. A failed
+        // check should never steer the user to bypass verification.
+        log.warn("failed to stage verified updater download err={}", .{err});
+        if (request.manual) {
+            completion.manual_kind = .err;
+            completion.manual_message = updateStageFailureMessage(request.alloc, err) catch null;
+        }
+        return;
+    };
+    staged.deinit(request.alloc);
+    completion.action = .install;
+}
+
+test "one-off Download stages only the selected release and keeps Install behind verification" {
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        var calls: usize = 0;
+        fn stage(a: Allocator, _: []const u8, _: updatepkg.Feed, release: *const updatepkg.Release, kind: updatepkg.portable_apply.StagedKind) !updatepkg.StagedWindowsInstall {
+            calls += 1;
+            if (calls == 1) return error.InvalidAuthenticodeSignature;
+            return .{
+                .kind = kind,
+                .version_text = try a.dupe(u8, release.version_text),
+                .artifact_path = try a.dupe(u8, "setup.exe"),
+                .sha256_hex = try a.dupe(u8, "00"),
+            };
+        }
+    };
+    Fake.calls = 0;
+    var request: UpdateCheckRequest = .{
+        .alloc = alloc,
+        .delivery = undefined,
+        .state_path = @constCast("unused"),
+        .current_version = try std.SemanticVersion.parse("1.0.0"),
+        .current_version_string = @constCast("1.0.0"),
+        .release_feed_url = @constCast("https://mirror.invalid/latest"),
+        .force = true,
+        .manual = true,
+        .respect_dismissal = false,
+        .download = true,
+        .staged_kind = null,
+        .requested_version = @constCast("2.0.0"),
+    };
+    var completion: UpdateCheckCompletion = .{
+        .alloc = alloc,
+        .release = .{
+            .version_text = try alloc.dupe(u8, "3.0.0"),
+            .release_url = try alloc.dupe(u8, "https://mirror.invalid/notes"),
+            .windows_install = .{
+                .installer_name = try alloc.dupe(u8, "setup.exe"),
+                .installer_url = try alloc.dupe(u8, "https://mirror.invalid/setup.exe"),
+                .checksums_url = try alloc.dupe(u8, "https://mirror.invalid/checksums"),
+            },
+        },
+    };
+    defer completion.deinit();
+    prepareUpdateNotice(&request, &completion, Fake.stage);
+    try std.testing.expectEqual(UpdateNotice.Action.open_release, completion.action);
+    request.staged_kind = .installer;
+    prepareUpdateNotice(&request, &completion, Fake.stage);
+    try std.testing.expectEqual(UpdateNotice.Action.download, completion.action);
+    try std.testing.expectEqual(@as(usize, 0), Fake.calls);
+    request.requested_version = @constCast("3.0.0");
+    prepareUpdateNotice(&request, &completion, Fake.stage);
+    try std.testing.expectEqual(UpdateNotice.Action.download, completion.action);
+    try std.testing.expectEqual(HostBannerKind.err, completion.manual_kind);
+    try std.testing.expect(std.mem.indexOf(u8, completion.manual_message.?, "InvalidAuthenticodeSignature") != null);
+    prepareUpdateNotice(&request, &completion, Fake.stage);
+    try std.testing.expectEqual(@as(usize, 2), Fake.calls);
+    try std.testing.expectEqual(UpdateNotice.Action.install, completion.action);
 }
 
 test "update worker OOM clears running and releases its detached lifetime" {
@@ -3147,7 +3282,6 @@ test "update worker OOM clears running and releases its detached lifetime" {
         .release_feed_url = try std.testing.allocator.dupe(u8, "https://example.invalid"),
         .force = false,
         .manual = false,
-        .ignored_feed_source = null,
         .respect_dismissal = true,
         .download = false,
         .staged_kind = .portable,
@@ -3155,6 +3289,7 @@ test "update worker OOM clears running and releases its detached lifetime" {
     delivery.retain();
     updateCheckThreadMain(request);
     try std.testing.expect(!delivery.update_running.load(.acquire));
+    try std.testing.expect(delivery.update_completion_lost.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), delivery.refs.load(.acquire));
 }
 
@@ -3166,6 +3301,7 @@ test "update completion post failure clears running and frees its payload" {
     completion.* = .{ .alloc = std.testing.allocator, .manual_message = try std.testing.allocator.dupe(u8, "status") };
     postUpdateCheckCompletion(delivery, completion);
     try std.testing.expect(!delivery.update_running.load(.acquire));
+    try std.testing.expect(delivery.update_completion_lost.load(.acquire));
     try std.testing.expect(delivery.pop() == null);
 }
 
@@ -3189,7 +3325,6 @@ fn testRunUpdateCheck(
         .release_feed_url = @constCast(feed),
         .force = false,
         .manual = manual,
-        .ignored_feed_source = null,
         .respect_dismissal = true,
         .download = download,
         .staged_kind = .installer,
@@ -3205,7 +3340,7 @@ test "a manual update check reports a failure as an error and a result as inform
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
 
     // The check fails: a directory stands where the state file belongs. A
@@ -3213,7 +3348,7 @@ test "a manual update check reports a failure as an error and a result as inform
     var failed = try testRunUpdateCheck(alloc, root, true, false);
     defer failed.deinit();
     try std.testing.expectEqual(HostBannerKind.err, failed.manual_kind);
-    try std.testing.expect(std.mem.startsWith(u8, failed.manual_message.?, "Unable to check GitHub Releases right now ("));
+    try std.testing.expect(std.mem.startsWith(u8, failed.manual_message.?, "Unable to check the update feed ("));
     // An automatic check says nothing, whatever happened.
     var silent = try testRunUpdateCheck(alloc, root, false, false);
     defer silent.deinit();
@@ -3224,9 +3359,9 @@ test "a manual update check reports a failure as an error and a result as inform
     const state_path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
     defer alloc.free(state_path);
     var state: updatepkg.State = .{
-        .last_checked_at = std.time.timestamp() - 60,
+        .last_checked_at = std.Io.Timestamp.now(std.testing.io, .real).toSeconds() - 60,
         .release_feed_url = try alloc.dupe(u8, "https://feed.invalid/releases/latest"),
-        .release_url = try alloc.dupe(u8, "https://example.invalid/releases/tag/v99.0.0"),
+        .release_url = try alloc.dupe(u8, "https://feed.invalid/releases/tag/v99.0.0"),
     };
     defer state.deinit(alloc);
     try updatepkg.saveState(state_path, &state);
@@ -3235,21 +3370,51 @@ test "a manual update check reports a failure as an error and a result as inform
     try std.testing.expectEqual(HostBannerKind.info, current.manual_kind);
     try std.testing.expect(std.mem.indexOf(u8, current.manual_message.?, "is already current") != null);
 
-    // A newer release is remembered but cannot be staged (the throttle cache
-    // keeps no assets): the notice is raised, and the failure to stage it is
-    // an error. Without a download there is nothing to report.
+    // Cached availability is specific to this copy. It can offer a fresh
+    // Download without attempting to stage from absent URLs on a timer.
     state.last_seen_version = try alloc.dupe(u8, "99.0.0");
+    try updatepkg.saveState(state_path, &state);
+    var missing = try testRunUpdateCheck(alloc, state_path, false, true);
+    defer missing.deinit();
+    try std.testing.expectEqual(UpdateNotice.Action.open_release, missing.action);
+    try std.testing.expect(missing.manual_message == null);
+    state.downloads.installer = true;
     try updatepkg.saveState(state_path, &state);
     var unstaged = try testRunUpdateCheck(alloc, state_path, true, true);
     defer unstaged.deinit();
-    try std.testing.expect(unstaged.release != null);
-    try std.testing.expectEqual(HostBannerKind.err, unstaged.manual_kind);
-    try std.testing.expect(std.mem.startsWith(u8, unstaged.manual_message.?, "Update found, but it could not be verified or staged"));
+    try std.testing.expectEqual(UpdateNotice.Action.download, unstaged.action);
+    try std.testing.expect(unstaged.manual_message == null);
     var found = try testRunUpdateCheck(alloc, state_path, true, false);
     defer found.deinit();
     try std.testing.expect(found.release != null);
+    try std.testing.expect(found.manual);
+    try std.testing.expectEqual(UpdateNotice.Action.download, found.action);
     try std.testing.expectEqual(HostBannerKind.info, found.manual_kind);
     try std.testing.expectEqual(@as(?[]u8, null), found.manual_message);
+
+    // A check-only request can find an installer in use by another copy.
+    state.staged_kind = .installer;
+    state.staged_version = try alloc.dupe(u8, state.last_seen_version.?);
+    state.staged_feed_url = try alloc.dupe(u8, state.release_feed_url.?);
+    try updatepkg.saveState(state_path, &state);
+    {
+        var lock = try updatepkg.tryLockStaging(alloc, state_path);
+        defer lock.close();
+        var busy = try testRunUpdateCheck(alloc, state_path, true, false);
+        defer busy.deinit();
+        try std.testing.expectEqual(HostBannerKind.err, busy.manual_kind);
+        try std.testing.expectEqualStrings(updateBusyMessage(error.UpdateStagingBusy).?, busy.manual_message.?);
+    }
+    state.apply_requested_at = 123;
+    try updatepkg.saveState(state_path, &state);
+    var pending = try testRunUpdateCheck(alloc, state_path, true, false);
+    defer pending.deinit();
+    try std.testing.expectEqual(HostBannerKind.err, pending.manual_kind);
+    try std.testing.expectEqualStrings(updateBusyMessage(error.InstallerApplyPending).?, pending.manual_message.?);
+    var background = try testRunUpdateCheck(alloc, state_path, false, false);
+    defer background.deinit();
+    try std.testing.expect(!background.manual);
+    try std.testing.expect(background.manual_message == null);
 }
 
 test "the update check's banner keeps a failure up and lets a result count down" {
@@ -3286,33 +3451,22 @@ test "the update check's banner keeps a failure up and lets a result count down"
     try std.testing.expectEqualStrings(result.manual_message.?, host.banner_text.?);
 }
 
-fn tryOrNull(alloc: Allocator, text: []const u8) ?[]u8 {
-    return alloc.dupe(u8, text) catch null;
-}
-
-fn appendConfiguredFeedIgnoredNote(
-    request: *const UpdateCheckRequest,
-    completion: *UpdateCheckCompletion,
-) void {
-    if (!request.manual) return;
-    const ignored = request.ignored_feed_source orelse return;
-
-    const note = switch (ignored) {
-        .configured => "Configured update feed ignored because its URL is not a valid HTTPS URL.",
-        .environment => "NOCTTY_UPDATE_FEED_URL ignored because its URL is not a valid HTTPS URL.",
-        .default => return,
+fn updateBusyMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.UpdateStagingBusy => "Another update is in progress. Try again when it finishes.",
+        error.InstallerApplyPending => "An installation is pending. Restart noctty after Setup finishes.",
+        else => null,
     };
-    const message = if (completion.manual_message) |existing|
-        std.fmt.allocPrint(request.alloc, "{s} {s}", .{ existing, note }) catch return
-    else
-        request.alloc.dupe(u8, note) catch return;
-    if (completion.manual_message) |existing| request.alloc.free(existing);
-    completion.manual_message = message;
 }
 
 fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
+    if (updateBusyMessage(err)) |message| return alloc.dupe(u8, message);
     const detail = switch (err) {
-        error.WindowsInstallNotEligible => "the release is missing a Windows installer or SHA256SUMS.txt",
+        error.WindowsInstallNotEligible => "the release is missing a Windows installer or its checksum file",
+        error.UpdateHttpTimeout => "the update server timed out. Try again later",
+        error.UpdateHttpTransportFailed => "the connection to the update server failed",
+        error.UpdateOriginMismatch => "the server redirected the download outside the allowed update hosts",
+        error.InstallerChecksumDuplicate => "the checksum file lists the same download more than once",
         error.PortableInstallNotEligible => "the release is missing the portable ZIP",
         error.PortablePayloadManifestUnavailable => "the release is missing the signed portable payload manifest; use the release page",
         error.InvalidPortablePayloadManifest => "the signed portable payload manifest is invalid",
@@ -3325,7 +3479,7 @@ fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
         error.InstallerChecksumMissing => "SHA256SUMS.txt does not include the selected Windows asset",
         error.InvalidChecksum => "SHA256SUMS.txt contains an invalid checksum",
         error.InstallerVersionInfoUnavailable => "the installer VersionInfo block was missing or unreadable",
-        error.InstallerVersionOlderThanRelease => "the installer version was older than the release feed version",
+        error.InstallerVersionMismatch => "the signed binary version differs from the release feed",
         error.InstallerChecksumMismatch => "the downloaded Windows asset did not match SHA256SUMS.txt",
         error.InvalidAuthenticodeSignature => "an executable Authenticode signature could not be trusted",
         error.UntrustedConPtyRedistributable => "a bundled ConPTY file did not match its pinned SHA-256",
@@ -3340,11 +3494,11 @@ fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
         error.SignatureVerifierUnavailable => "Windows signature verification is unavailable",
         error.InvalidStatePath => "the updater state directory could not be resolved",
         error.InvalidDownloadPath => "the staging download path was invalid",
-        error.UpdateHttpUnauthorized => "GitHub rejected the download request as unauthorized",
-        error.UpdateHttpForbidden => "GitHub blocked the download request",
+        error.UpdateHttpUnauthorized => "the update server requires authorization",
+        error.UpdateHttpForbidden => "the update server blocked the download",
         error.UpdateHttpNotFound => "a required release asset was not found",
-        error.UpdateHttpRateLimited => "GitHub rate limited the update download",
-        error.UnexpectedHttpStatus => "GitHub returned an unexpected HTTP status",
+        error.UpdateHttpRateLimited => "the update server is rate limiting downloads",
+        error.UnexpectedHttpStatus => "the update server returned an unexpected HTTP status",
         error.UnsupportedContentEncoding => "the download was sent compressed although only identity was accepted",
         else => null,
     };
@@ -3365,7 +3519,9 @@ fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
 }
 
 pub fn updateApplyFailureMessage(err: anyerror) []const u8 {
+    if (updateBusyMessage(err)) |message| return message;
     return switch (err) {
+        error.UpdateStateChangedDuringStaging, error.InstallerVersionMismatch => "The staged version changed. Run Check for Updates again.",
         error.NoStagedWindowsInstall => "No verified staged update is available. Run Check for Updates again.",
         error.StagedInstallFeedMismatch => "The staged update came from a different update feed. Run Check for Updates again.",
         error.NoStagedPortableInstall => "No verified staged portable ZIP is available. Run Check for Updates again.",
@@ -3389,10 +3545,12 @@ pub fn updateApplyFailureMessage(err: anyerror) []const u8 {
 }
 
 pub fn currentInstallDir(alloc: Allocator) ![]u8 {
-    const exe_path = try std.fs.selfExePathAlloc(alloc);
-    errdefer alloc.free(exe_path);
+    // 0.17's path is sentinel-terminated, so the directory is copied out
+    // rather than shrunk in place (a realloc would free the wrong length).
+    const exe_path = try std.process.executablePathAlloc(global.io(), alloc);
+    defer alloc.free(exe_path);
     const dir = std.fs.path.dirname(exe_path) orelse return error.InvalidInstallPath;
-    return alloc.realloc(exe_path, dir.len);
+    return alloc.dupe(u8, dir);
 }
 
 pub fn buildInstallerApplyArgs(alloc: Allocator, install_dir: []const u8, log_path: []const u8) ![]u8 {
@@ -3426,9 +3584,17 @@ fn appendInnoQuotedArg(
     try buf.append(alloc, '"');
 }
 
+fn finishUpdateWithoutResult(delivery: *AppDelivery) void {
+    // Publish before giving up the worker slot. The wake needs no payload
+    // allocation. If the queue is full, the pump already has work to drain.
+    delivery.update_completion_lost.store(true, .release);
+    delivery.update_running.store(false, .release);
+    _ = delivery.wake(c.WM_WINHOSTTY_WAKE);
+}
+
 fn postUpdateCheckCompletion(delivery: *AppDelivery, completion: *UpdateCheckCompletion) void {
     if (delivery.post(c.WM_WINHOSTTY_UPDATE, .{ .update = completion })) return;
-    delivery.update_running.store(false, .release);
+    finishUpdateWithoutResult(delivery);
     var payload: AppDeliveryPayload = .{ .update = completion };
     payload.deinit();
 }
@@ -4178,15 +4344,126 @@ pub const RestoredTerminalUndoState = struct {
 
 const undo_snapshot_magic = "WUH3";
 
-fn terminalUndoTrailingBlankRows(terminal_state: *const terminal.Terminal) usize {
+// The local undo snapshot reads each page through `pagePreservingState`, never
+// `page()` (and so never the formatters' page walk or a row's `cells`) nor
+// `pageIfResident()`: a history page that page reclaim compressed is decoded
+// into memory the reader frees and stays compressed, where `page()` would
+// restore it and `pageIfResident()` would drop its rows (READ-PRESERVED-01 in
+// docs/agents/log/terminal-core.md).
+
+/// How many rows at the bottom of the active screen have no text, the rows
+/// the formatter trims.
+fn terminalUndoTrailingBlankRows(
+    alloc: Allocator,
+    terminal_state: *const terminal.Terminal,
+) Allocator.Error!usize {
     var rows: usize = 0;
-    var it = terminal_state.screens.active.pages.getBottomRight(.screen).?.rowIterator(.left_up, null);
-    while (it.next()) |pin| {
-        // Match the formatter's trailing-row trimming predicate.
-        if (terminal.page.Cell.hasTextAny(pin.cells(.all))) break;
-        rows += 1;
+    const bottom = terminal_state.screens.active.pages.getBottomRight(.screen).?;
+    var it = bottom.pageIterator(.left_up, null);
+    while (it.next()) |chunk| {
+        var preserved = try chunk.node.pagePreservingState(alloc);
+        defer preserved.deinit();
+        const page = preserved.page();
+        var y = chunk.end;
+        while (y > chunk.start) {
+            y -= 1;
+            // Match the formatter's trailing-row trimming predicate.
+            if (terminal.page.Cell.hasTextAny(page.getCells(page.getRow(y)))) return rows;
+            rows += 1;
+        }
     }
     return rows;
+}
+
+comptime {
+    // `formatTerminalUndoVt` writes each of these extras in
+    // `TerminalFormatter.format`'s order; an extra added upstream has to be
+    // placed there too.
+    const want_terminal = [_][]const u8{ "palette", "modes", "scrolling_region", "tabstops", "pwd", "keyboard", "screen" };
+    const want_screen = [_][]const u8{ "cursor", "style", "hyperlink", "protection", "kitty_keyboard", "charsets" };
+    for (.{
+        .{ terminal.formatter.TerminalFormatter.Extra, &want_terminal },
+        .{ terminal.formatter.ScreenFormatter.Extra, &want_screen },
+    }) |pair| {
+        const names = std.meta.fieldNames(pair[0]);
+        if (names.len != pair[1].len) @compileError("the undo snapshot does not place every formatter extra");
+        for (names, pair[1]) |name, want| {
+            if (!std.mem.eql(u8, name, want)) @compileError("the undo snapshot does not place formatter extra " ++ name);
+        }
+    }
+}
+
+/// Write what `TerminalFormatter` with `.vt` and `extra = .all` but `pwd`
+/// writes for the active screen, in its order: the palette, the modes and the
+/// tab stops; the screen content; the scrolling region and the keyboard
+/// modes; then the screen's extras (cursor, style, hyperlink, protection,
+/// Kitty keyboard flags and charsets). Only the content differs in how it is
+/// read: `PageListFormatter` reads each chunk through `page()`, and this
+/// formats each preserved page with `PageFormatter`, as upstream's search
+/// window does (`SlidingWindow.append`). With `.vt`'s options (no unwrap,
+/// trim) neither `PageListFormatter`'s spacer-head step nor its trailing VT
+/// rows apply, so its page walk is all that is left of it. The cursor's
+/// pending-wrap cell is read through `page()`, but the cursor holds pointers
+/// into its page, so that page is resident.
+fn formatTerminalUndoVt(
+    alloc: Allocator,
+    terminal_state: *const terminal.Terminal,
+    writer: *std.Io.Writer,
+) (Allocator.Error || std.Io.Writer.Error)!void {
+    const fmt = terminal.formatter;
+    const opts: fmt.Options = .vt;
+    comptime std.debug.assert(!opts.unwrap and opts.trim);
+
+    var before: fmt.TerminalFormatter = .init(terminal_state, opts);
+    before.content = .none;
+    before.extra = .none;
+    before.extra.palette = true;
+    before.extra.modes = true;
+    before.extra.tabstops = true;
+    try before.format(writer);
+
+    const pages = &terminal_state.screens.active.pages;
+    const top_left = pages.getTopLeft(.screen);
+    const bottom_right = pages.getBottomRight(.screen).?;
+    var state: ?fmt.PageFormatter.TrailingState = null;
+    var it = top_left.pageIterator(.right_down, bottom_right);
+    while (it.next()) |chunk| {
+        std.debug.assert(chunk.start < chunk.end);
+        var preserved = try chunk.node.pagePreservingState(alloc);
+        defer preserved.deinit();
+        var page_formatter: fmt.PageFormatter = .init(preserved.page(), opts);
+        page_formatter.start_y = chunk.start;
+        page_formatter.end_y = chunk.end - 1;
+        page_formatter.trailing_state = state;
+        if (chunk.node == top_left.node) page_formatter.start_x = top_left.x;
+        if (chunk.node == bottom_right.node) page_formatter.end_x = bottom_right.x;
+        state = try page_formatter.formatWithState(writer);
+    }
+
+    var after: fmt.TerminalFormatter = .init(terminal_state, opts);
+    after.content = .none;
+    after.extra = .none;
+    after.extra.scrolling_region = true;
+    after.extra.keyboard = true;
+    try after.format(writer);
+
+    // In origin mode (DECOM), which the modes above restore, CUP counts from
+    // the corner of the scrolling region restored above.
+    var screen: fmt.ScreenFormatter = .init(terminal_state.screens.active, opts);
+    screen.content = .none;
+    screen.extra = .all;
+    if (terminal_state.modes.get(.origin)) screen.cursor_origin = .{
+        .x = terminal_state.scrolling_region.left,
+        .y = terminal_state.scrolling_region.top,
+    };
+    // A wrap is pending at the right margin when the cursor is within the
+    // left and right margins, which the modes (DECLRMM) and the scrolling
+    // region above restore before the cursor, as `TerminalFormatter.format`
+    // sets it when it writes both.
+    if (terminal_state.screens.active.cursor.x <= terminal_state.scrolling_region.right) {
+        screen.wrap_column = terminal_state.scrolling_region.right;
+    }
+    try screen.format(writer);
 }
 
 pub fn captureTerminalUndoStateBytes(
@@ -4195,14 +4472,7 @@ pub fn captureTerminalUndoStateBytes(
 ) ![]u8 {
     var vt_buf: std.Io.Writer.Allocating = .init(alloc);
     defer vt_buf.deinit();
-
-    var formatter = terminal.formatter.TerminalFormatter.init(
-        terminal_state,
-        .vt,
-    );
-    formatter.extra = .all;
-    formatter.extra.pwd = false;
-    try formatter.format(&vt_buf.writer);
+    try formatTerminalUndoVt(alloc, terminal_state, &vt_buf.writer);
 
     const vt_bytes = try vt_buf.toOwnedSlice();
     defer alloc.free(vt_bytes);
@@ -4221,7 +4491,7 @@ pub fn captureTerminalUndoStateBytes(
     // text row so neither changes which content is shifted to the live row.
     try buf.writer.writeInt(i64, @as(i64, terminal_state.screens.active.cursor.y) -
         @as(i64, terminal_state.rows - 1) +
-        @as(i64, @intCast(terminalUndoTrailingBlankRows(terminal_state))), .little);
+        @as(i64, @intCast(try terminalUndoTrailingBlankRows(alloc, terminal_state))), .little);
     try buf.writer.writeAll(title);
     try buf.writer.writeAll(pwd);
     try buf.writer.writeAll(vt_bytes);
@@ -4230,7 +4500,7 @@ pub fn captureTerminalUndoStateBytes(
 
 test "win32 terminal undo shifts restored rows to the live ConPTY cursor" {
     const alloc = std.testing.allocator;
-    var t = try terminal.Terminal.init(alloc, .{ .cols = 12, .rows = 5 });
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 12, .rows = 5 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -4261,7 +4531,7 @@ test "win32 terminal undo shifts restored rows to the live ConPTY cursor" {
 
 test "win32 terminal undo keeps nonzero live rows, wrap and snapshot margins" {
     const alloc = std.testing.allocator;
-    var t = try terminal.Terminal.init(alloc, .{ .cols = 12, .rows = 6 });
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 12, .rows = 6 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -4287,9 +4557,50 @@ test "win32 terminal undo keeps nonzero live rows, wrap and snapshot margins" {
     }
 }
 
+test "win32 terminal undo restores a pending wrap at the right margin" {
+    // The streams of upstream's "Terminal vt cursor preserves pending wrap
+    // at the right margin" (f761046d6): a wrap pending at the right margin,
+    // at the right margin with a wide character, and at the last column
+    // with the cursor right of the margins. The snapshot runs its own
+    // formatter walk, so it needs the fix as `TerminalFormatter` does.
+    const alloc = std.testing.allocator;
+    const streams = [_][]const u8{
+        "\x1b[?69h\x1b[;2s00",
+        "\x1b[?69h\x1b[3;6s\x1b[1;5H\u{1F600}",
+        "\x1b[?69h\x1b[3;6s\x1b[1;20Hx",
+    };
+    for (streams) |bytes| {
+        var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 20, .rows = 4 });
+        defer t.deinit(alloc);
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice(bytes);
+        try std.testing.expect(t.screens.active.cursor.pending_wrap);
+        const snapshot = try captureTerminalUndoStateBytes(alloc, &t);
+        defer alloc.free(snapshot);
+
+        var t2 = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 20, .rows = 4 });
+        defer t2.deinit(alloc);
+        _ = restoreTerminalUndoState(&t2, snapshot, false);
+        try std.testing.expectEqual(t.screens.active.cursor.x, t2.screens.active.cursor.x);
+        try std.testing.expectEqual(t.screens.active.cursor.y, t2.screens.active.cursor.y);
+        try std.testing.expect(t2.screens.active.cursor.pending_wrap);
+
+        var s2 = t2.vtStream();
+        defer s2.deinit();
+        s.nextSlice("X");
+        s2.nextSlice("X");
+        const contents = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(contents);
+        const contents2 = try t2.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(contents2);
+        try std.testing.expectEqualStrings(contents, contents2);
+    }
+}
+
 test "win32 terminal undo keeps alternate screen rows while preserving the live cursor" {
     const alloc = std.testing.allocator;
-    var t = try terminal.Terminal.init(alloc, .{ .cols = 12, .rows = 5 });
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 12, .rows = 5 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -4309,7 +4620,7 @@ test "win32 terminal undo keeps alternate screen rows while preserving the live 
 test "win32 terminal undo anchors a cursor above or below the last text row" {
     const alloc = std.testing.allocator;
     for ([_]terminal.size.CellCountInt{ 1, 5 }) |saved_y| {
-        var t = try terminal.Terminal.init(alloc, .{ .cols = 12, .rows = 6 });
+        var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 12, .rows = 6 });
         defer t.deinit(alloc);
         var stream = t.vtStream();
         defer stream.deinit();
@@ -4328,7 +4639,7 @@ test "win32 terminal undo anchors a cursor above or below the last text row" {
 
 test "win32 terminal undo aligns content after replay prunes history" {
     const alloc = std.testing.allocator;
-    var t = try terminal.Terminal.init(alloc, .{ .cols = 80, .rows = 5, .max_scrollback = 16 * 1024 * 1024 });
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 80, .rows = 5, .max_scrollback_bytes = 16 * 1024 * 1024 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -4342,7 +4653,7 @@ test "win32 terminal undo aligns content after replay prunes history" {
     // Replay can retain fewer history rows due to page packing at the cap.
     // A smaller cap makes that pruning deterministic without relying on a
     // particular page's style/grapheme allocation layout.
-    t.screens.active.pages.explicit_max_size = 0;
+    t.screens.active.pages.limits.set(.bytes, 0);
     t.fullReset();
     _ = restoreTerminalUndoState(&t, snapshot, true);
     try std.testing.expect(t.screens.active.pages.total_rows < captured_rows);
@@ -4354,7 +4665,7 @@ test "win32 terminal undo aligns content after replay prunes history" {
 
 test "win32 terminal undo aligns content with scrollback and trailing blank rows" {
     const alloc = std.testing.allocator;
-    var t = try terminal.Terminal.init(alloc, .{ .cols = 12, .rows = 5 });
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 12, .rows = 5 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -4370,6 +4681,233 @@ test "win32 terminal undo aligns content with scrollback and trailing blank rows
     const all = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
     defer alloc.free(all);
     try std.testing.expect(std.mem.indexOf(u8, all, "1\n2\n3\n4\n5\nprompt") != null);
+}
+
+/// The undo snapshot as `captureTerminalUndoStateBytes` wrote it before it
+/// read pages through `pagePreservingState`: `TerminalFormatter` with `.vt`
+/// and `extra = .all` but `pwd`, and the trailing blank rows from a row
+/// iterator, both reading through `page()`. An oracle for resident pages.
+fn testFormatterTerminalUndoStateBytes(alloc: Allocator, terminal_state: *const terminal.Terminal) ![]u8 {
+    var vt_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer vt_buf.deinit();
+    var formatter = terminal.formatter.TerminalFormatter.init(terminal_state, .vt);
+    formatter.extra = .all;
+    formatter.extra.pwd = false;
+    try formatter.format(&vt_buf.writer);
+
+    var trailing: usize = 0;
+    var it = terminal_state.screens.active.pages.getBottomRight(.screen).?.rowIterator(.left_up, null);
+    while (it.next()) |pin| {
+        if (terminal.page.Cell.hasTextAny(pin.cells(.all))) break;
+        trailing += 1;
+    }
+
+    const title = terminal_state.getTitle() orelse "";
+    const pwd = terminal_state.getPwd() orelse "";
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    try buf.writer.writeAll(undo_snapshot_magic);
+    try buf.writer.writeInt(u32, @intCast(title.len), .little);
+    try buf.writer.writeInt(u32, @intCast(pwd.len), .little);
+    try buf.writer.writeInt(u32, terminal_state.cols, .little);
+    try buf.writer.writeInt(i64, @as(i64, terminal_state.screens.active.cursor.y) -
+        @as(i64, terminal_state.rows - 1) + @as(i64, @intCast(trailing)), .little);
+    try buf.writer.writeAll(title);
+    try buf.writer.writeAll(pwd);
+    try buf.writer.writeAll(vt_buf.written());
+    return try buf.toOwnedSlice();
+}
+
+/// Feed `first_line`, then numbered, styled lines (every fourth one long
+/// enough to wrap twice, every seventh blank, with a wide character and a
+/// hyperlink) or blank ones, until the active area starts on the third page.
+/// The two pages before it are then complete history that `PageList.compress`
+/// takes. Returns how many lines were fed.
+fn feedUndoColdPages(terminal_state: *terminal.Terminal, first_line: []const u8, numbered: bool) !usize {
+    var stream = terminal_state.vtStream();
+    defer stream.deinit();
+    const pages = &terminal_state.screens.active.pages;
+    stream.nextSlice(first_line);
+    stream.nextSlice("\r\n");
+    var line: [32]u8 = undefined;
+    var count: usize = 1;
+    while (true) : (count += 1) {
+        const active = pages.getTopLeft(.active).node;
+        if (active.prev) |prev| if (prev.prev != null) break;
+        if (numbered and count % 7 != 0) {
+            stream.nextSlice(try std.fmt.bufPrint(&line, "\x1b[1;3{d}mrow-{d:0>5}\x1b[0m ", .{ count % 8, count }));
+            stream.nextSlice("\u{4E2D} \x1b]8;;https://example.com/x\x1b\\link\x1b]8;;\x1b\\");
+            if (count % 4 == 0) for (0..18) |_| stream.nextSlice(" ten chars");
+        }
+        stream.nextSlice("\r\n");
+    }
+    return count;
+}
+
+test "win32 terminal undo snapshot writes what the formatter wrote while every page is resident" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { cols: u16, rows: u16, input: []const u8 }{
+        // Modes, origin mode inside left and right margins, tab stops, a
+        // palette entry, Kitty keyboard flags, modifyOtherKeys, charsets,
+        // protection, a style and an open hyperlink.
+        .{ .cols = 20, .rows = 6, .input = "\x1b]4;1;rgb:ab/cd/ef\x1b\\\x1b[?2004h\x1b[3g\x1b[6G\x1bH\x1b[13G\x1bH\r" ++
+            "one\r\ntwo\r\nthree\x1b[?69h\x1b[2;5r\x1b[4;15s\x1b[?6h\x1b[2;3H" ++
+            "\x1b[=5;1u\x1b[>4;2m\x1b)0\x0e\x1b[1\"q\x1b[1;31m\x1b]8;id=a;https://example.com\x1b\\" },
+        // A pending wrap after text at the right edge.
+        .{ .cols = 12, .rows = 5, .input = "one\r\ntwo\r\n0123456789ab" },
+        // A pending wrap on a wide character's spacer tail.
+        .{ .cols = 12, .rows = 5, .input = "one\r\n0123456789\u{4E2D}" },
+        // The alternate screen.
+        .{ .cols = 12, .rows = 5, .input = "\x1b[?1049hone\r\ntwo\r\nthree\r\nfour" },
+        // Scrollback above trailing blank rows.
+        .{ .cols = 12, .rows = 5, .input = "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\x1b[4;1H\x1b[Jprompt" },
+    };
+    for (cases) |case| {
+        var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = case.cols, .rows = case.rows });
+        defer t.deinit(alloc);
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice(case.input);
+        const want = try testFormatterTerminalUndoStateBytes(alloc, &t);
+        defer alloc.free(want);
+        const got = try captureTerminalUndoStateBytes(alloc, &t);
+        defer alloc.free(got);
+        try std.testing.expectEqualSlices(u8, want, got);
+    }
+    // The first case wrote every extra its comment names.
+    {
+        var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 20, .rows = 6 });
+        defer t.deinit(alloc);
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice(cases[0].input);
+        const got = try captureTerminalUndoStateBytes(alloc, &t);
+        defer alloc.free(got);
+        for ([_][]const u8{
+            "\x1b]4;1;rgb:ab/cd/ef\x1b\\",
+            "\x1b[?2004h",
+            "\x1b[?6h",
+            "\x1b[3g\x1b[6G\x1bH\x1b[13G\x1bH",
+            "\x1b[2;5r",
+            "\x1b[4;15s",
+            "\x1b[>4;2m",
+            "\x1b[=5;1u",
+            "\x1b)0\x0e",
+            "\x1b[1\"q",
+            "\x1b]8;id=a;https://example.com\x1b\\",
+        }) |part| {
+            if (std.mem.indexOf(u8, got, part) == null) {
+                std.debug.print("missing {f}\n", .{std.zig.fmtString(part)});
+                return error.TestExpectedEqual;
+            }
+        }
+    }
+
+    // History over three pages, with a soft-wrapped line across a page
+    // boundary, so the page walk carries its trailing state between pages.
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 10_000_000,
+    });
+    defer t.deinit(alloc);
+    _ = try feedUndoColdPages(&t, "row-00000", true);
+    const wrapsAcrossPages = struct {
+        fn check(pages: *terminal.PageList) bool {
+            var node = pages.pages.first;
+            while (node) |n| : (node = n.next) {
+                if (n.next == null) return false;
+                if (n.page().getRow(n.rows() - 1).wrap) return true;
+            }
+            return false;
+        }
+    }.check;
+    {
+        // Lines three rows long until one crosses a page boundary.
+        var stream = t.vtStream();
+        defer stream.deinit();
+        var long_lines: usize = 0;
+        while (!wrapsAcrossPages(&t.screens.active.pages)) : (long_lines += 1) {
+            try std.testing.expect(long_lines < 3000);
+            for (0..20) |_| stream.nextSlice(" ten chars");
+            stream.nextSlice("\r\n");
+        }
+    }
+    const want = try testFormatterTerminalUndoStateBytes(alloc, &t);
+    defer alloc.free(want);
+    const got = try captureTerminalUndoStateBytes(alloc, &t);
+    defer alloc.free(got);
+    try std.testing.expectEqualSlices(u8, want, got);
+}
+
+test "win32 terminal undo snapshot reads reclaim-compressed history without restoring it" {
+    const alloc = std.testing.allocator;
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 10_000_000,
+    });
+    defer t.deinit(alloc);
+    _ = try feedUndoColdPages(&t, "row-00000", true);
+    const pages = &t.screens.active.pages;
+    const first = pages.pages.first.?;
+    const second = first.next.?;
+
+    const resident = try captureTerminalUndoStateBytes(alloc, &t);
+    defer alloc.free(resident);
+    // The first page's oldest line is in it.
+    try std.testing.expect(std.mem.indexOf(u8, resident, "row-00000") != null);
+
+    _ = pages.compress(.full);
+    try std.testing.expectEqual(.compressed, first.storage());
+    try std.testing.expectEqual(.compressed, second.storage());
+    const stats = pages.memoryStats();
+
+    // The same snapshot from the compressed pages, which stay compressed.
+    const compressed = try captureTerminalUndoStateBytes(alloc, &t);
+    defer alloc.free(compressed);
+    try std.testing.expectEqualSlices(u8, resident, compressed);
+    try std.testing.expectEqual(.compressed, first.storage());
+    try std.testing.expectEqual(.compressed, second.storage());
+    try std.testing.expectEqual(stats, pages.memoryStats());
+}
+
+test "win32 terminal undo snapshot's trailing blank rows read reclaim-compressed history without restoring it" {
+    // Text only on the first row of the first page, under blank history and
+    // a blank active area, so the scan for the last text row reads both
+    // compressed pages.
+    const alloc = std.testing.allocator;
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 10_000_000,
+    });
+    defer t.deinit(alloc);
+    _ = try feedUndoColdPages(&t, "painted", false);
+    const pages = &t.screens.active.pages;
+    const first = pages.pages.first.?;
+    const second = first.next.?;
+    const resident = try captureTerminalUndoStateBytes(alloc, &t);
+    defer alloc.free(resident);
+
+    _ = pages.compress(.full);
+    try std.testing.expectEqual(.compressed, first.storage());
+    try std.testing.expectEqual(.compressed, second.storage());
+    const stats = pages.memoryStats();
+
+    // Every row below the first is blank.
+    try std.testing.expectEqual(pages.total_rows - 1, try terminalUndoTrailingBlankRows(alloc, &t));
+    try std.testing.expectEqual(.compressed, first.storage());
+    try std.testing.expectEqual(.compressed, second.storage());
+    try std.testing.expectEqual(stats, pages.memoryStats());
+
+    // The whole snapshot, which anchors the cursor to that row.
+    const compressed = try captureTerminalUndoStateBytes(alloc, &t);
+    defer alloc.free(compressed);
+    try std.testing.expectEqualSlices(u8, resident, compressed);
+    try std.testing.expectEqual(.compressed, first.storage());
+    try std.testing.expectEqual(.compressed, second.storage());
+    try std.testing.expectEqual(stats, pages.memoryStats());
 }
 
 pub fn restoreTerminalUndoState(
@@ -4411,8 +4949,18 @@ pub fn restoreTerminalUndoState(
         // above the screen retained in scrollback. Ignore the snapshot's
         // margins while shifting the whole screen, then put them back.
         const saved_y: u64 = if (cursor_from_last_text) |offset| row: {
+            // Only a compressed page allocates here, and the replay above
+            // leaves none; without the anchor the replayed cursor row stands,
+            // as for a snapshot from another width.
+            const trailing = terminalUndoTrailingBlankRows(
+                terminal_state.screens.active.alloc,
+                terminal_state,
+            ) catch |err| {
+                log.warn("undo snapshot cursor anchor failed err={}", .{err});
+                break :row terminal_state.screens.active.cursor.y;
+            };
             const last_text_y = @as(i64, terminal_state.rows - 1) -
-                @as(i64, @intCast(terminalUndoTrailingBlankRows(terminal_state)));
+                @as(i64, @intCast(trailing));
             break :row @intCast(@max(0, last_text_y + offset));
         } else terminal_state.screens.active.cursor.y;
         const region = terminal_state.scrolling_region;
@@ -4464,7 +5012,7 @@ pub fn restoreTerminalUndoState(
 
 pub const HostBannerKind = overlay_view.BannerKind;
 
-/// A button of the host banner: `primary` is Open Release or Install on the
+/// A button of the host banner: `primary` is the current action on the
 /// update notice; `dismiss` is Dismiss there and the close button otherwise.
 pub const BannerButton = enum(u1) { primary, dismiss };
 
@@ -4788,19 +5336,12 @@ pub fn isSystemDarkMode() bool {
     return internal_os.color_scheme.isDark();
 }
 
-const immersive_color_set_w = std.unicode.utf8ToUtf16LeStringLiteral("ImmersiveColorSet");
-
 /// The setting a `WM_SETTINGCHANGE` names in its lParam, or null when it
 /// names none.
 fn settingChangeName(lParam: LPARAM) ?[:0]const u16 {
     if (lParam == 0) return null;
     const name: [*:0]const u16 = @ptrFromInt(@as(usize, @bitCast(lParam)));
     return std.mem.span(name);
-}
-
-fn settingChangeIsImmersiveColorSet(lParam: LPARAM) bool {
-    const name = settingChangeName(lParam) orelse return false;
-    return std.mem.eql(u16, name, immersive_color_set_w);
 }
 
 pub fn settingChangeAffectsTheme(lparam: LPARAM) bool {
@@ -4810,14 +5351,6 @@ pub fn settingChangeAffectsTheme(lparam: LPARAM) bool {
         if (std.mem.eql(u16, name, value)) return false;
     }
     return true;
-}
-
-test "issue149 Windows setting change filters terminal color sync" {
-    const immersive = std.unicode.utf8ToUtf16LeStringLiteral("ImmersiveColorSet");
-    const unrelated = std.unicode.utf8ToUtf16LeStringLiteral("Environment");
-    try std.testing.expect(settingChangeIsImmersiveColorSet(@bitCast(@intFromPtr(immersive))));
-    try std.testing.expect(!settingChangeIsImmersiveColorSet(@bitCast(@intFromPtr(unrelated))));
-    try std.testing.expect(!settingChangeIsImmersiveColorSet(0));
 }
 
 pub fn readDynamicScrollbars(default_value: bool) bool {
@@ -5119,16 +5652,17 @@ pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *co
     const supported = supportsDwmSystemBackdropAttribute(os_build);
     const requested = config.@"background-blur".win32BlurRequested() and !high_contrast;
     const acrylic_native = @import("win32_acrylic.zig");
+    const native = supported and !builtin.is_test and acrylic_native.composesHost(hwnd);
     win32_theme.WindowThemeAdapter.applyHost(
         hwnd,
         theme.*,
         high_contrast,
         caption_color,
         text_color,
-        if (builtin.is_test and requested) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE,
+        if (!native and requested) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE,
         supported,
     );
-    if (!builtin.is_test and supported) {
+    if (native) {
         const hr = acrylic_native.apply(
             hwnd,
             requested,
@@ -5137,23 +5671,7 @@ pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *co
             config.@"background-blur-tint-opacity",
             config.@"background-blur-luminosity-opacity",
         );
-        if (hr < 0) {
-            const restart: u32 = 0x80070000 | @as(u32, @intFromEnum(windows.Win32Error.RESTART_APPLICATION));
-            if (@as(u32, @bitCast(hr)) == restart) {
-                log.warn("native Acrylic requires a newly created window; using system Acrylic until then", .{});
-            } else {
-                log.warn("Microsoft Acrylic window unavailable hr=0x{x}; using system Acrylic", .{@as(u32, @bitCast(hr))});
-            }
-            win32_theme.WindowThemeAdapter.applyHost(
-                hwnd,
-                theme.*,
-                high_contrast,
-                caption_color,
-                text_color,
-                if (requested) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE,
-                supported,
-            );
-        }
+        if (hr < 0) log.warn("Acrylic scene configuration failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
     }
 }
 
@@ -5583,10 +6101,10 @@ test "settings the All settings page reads the config file by its whole path, ho
     defer tmp.cleanup();
     // A folder name of 205 UTF-8 bytes ("é" is two), so the whole path is
     // over the 240 bytes the Advanced page's line shows.
-    const folder = "long-" ++ "\u{e9}" ** 100;
-    try tmp.dir.makePath(folder);
-    try tmp.dir.writeFile(.{ .sub_path = folder ++ "\\config.ghostty", .data = "font-size = 15\n" });
-    const path = try tmp.dir.realpathAlloc(alloc, folder ++ "\\config.ghostty");
+    const folder = "long-" ++ comptime win32_repeat.repeat("\u{e9}", 100);
+    try tmp.dir.createDirPath(std.testing.io, folder);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = folder ++ "\\config.ghostty", .data = "font-size = 15\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, folder ++ "\\config.ghostty", alloc);
     defer alloc.free(path);
     try std.testing.expect(path.len > settings_save_target_bytes);
     var app: App = undefined;
@@ -5830,10 +6348,11 @@ pub fn settingsOnClosedThunk(ctx: *anyopaque) void {
     if (restored) |surface| app.activateSurface(surface);
     // Saved or discarded from the prompt a quit raised: carry on quitting.
     if (app.settings_window.takeQuitAfterClose()) return app.requestQuit(restored);
-    // Mirrors the kick after the last terminal window closes; the
-    // quit timer observes `hasLiveUiWindows()` so this is a no-op
-    // when any terminal HWND is still alive.
-    if (app.running and !app.hasLiveUiWindows()) app.startQuitTimer();
+    // Decided as after the last terminal window closes (a no-op while any
+    // terminal HWND is still alive): the quit timer, or in embedding mode
+    // the handoff server's idle exit, which an open Settings window held
+    // off so its draft was not lost.
+    app.afterLastWindow();
 }
 
 pub fn settingsDeferUiaDisconnectThunk(
@@ -5882,9 +6401,9 @@ pub fn settingsNotifySuccessThunk(ctx: *anyopaque, title: []const u8, body: []co
     // WinRT notification strings must be sentinel-terminated. On
     // allocation failure, keep any banner already shown and skip the
     // system path.
-    const title_z = alloc.dupeZ(u8, saved_title) catch return;
+    const title_z = alloc.dupeSentinel(u8, saved_title, 0) catch return;
     defer alloc.free(title_z);
-    const body_z = alloc.dupeZ(u8, body) catch return;
+    const body_z = alloc.dupeSentinel(u8, body, 0) catch return;
     defer alloc.free(body_z);
     app.notifications.show(.app, title_z, body_z);
 }
@@ -6039,11 +6558,18 @@ pub fn surfaceConfirmPasteAccept(userdata: ?*anyopaque) void {
     const alloc = surface.app.core_app.alloc;
     surface.pending_clipboard_op = null;
     defer alloc.free(pending.data);
-    surface.core_surface.completeClipboardRequest(
-        pending.request,
-        pending.data,
-        true, // confirmed
-    ) catch |err| {
+    // No core surface, nothing to deliver to, whatever was asked: freed as
+    // Cancel frees it. (Teardown cancels the prompt before the core goes,
+    // so this is a backstop.)
+    if (!surface.core_initialized) return;
+    // A reload may have denied reads while the prompt was open: end the
+    // program's read silently, as Cancel does. The core asserts it is never
+    // handed a read under `clipboard-read = deny`.
+    if (!confirmedPasteMayRun(pending.request, surface.core_surface.config.clipboard_read)) return;
+    surface.core_surface.completeClipboardRequest(pending.request, .{
+        .contents = &.{.{ .mime = "text/plain", .data = pending.data }},
+        .confirmed = true,
+    }) catch |err| {
         std.log.warn("pending clipboard paste accept failed err={}", .{err});
     };
 }
@@ -6061,15 +6587,62 @@ pub fn surfaceConfirmPasteCancel(userdata: ?*anyopaque, reason: ConfirmCancelRea
 
     // Finish this read without revealing clipboard contents. Reuse the
     // OSC 52 serializer so the reply echoes the requested selection.
-    surface.core_surface.completeClipboardRequest(op.paste.request, "", true) catch |err| {
+    surface.core_surface.completeClipboardRequest(op.paste.request, .{
+        .contents = &.{.{ .mime = "text/plain", .data = "" }},
+        .confirmed = true,
+    }) catch |err| {
         log.warn("pending clipboard read cancel reply failed err={}", .{err});
     };
 }
 
+/// Whether Allow may still deliver a confirmed paste op to a live core
+/// under the `clipboard-read` policy in force now. A reload can save
+/// `deny` while a program's OSC 52 read prompt is open; that read then ends
+/// silently, as Cancel ends it. The user's own paste is no program request
+/// and proceeds; a paste while a program has paste events on (mode 5522)
+/// is the `.list` request, still the user's paste, which core always
+/// allows too. A Kitty clipboard read (OSC 5522) is a program's read, so
+/// the same policy decides it.
+fn confirmedPasteMayRun(request: apprt.ClipboardRequest, read: configpkg.ClipboardAccess) bool {
+    return switch (request) {
+        .osc_52_read, .kitty_read => read != .deny,
+        .paste, .list, .osc_52_write, .kitty_write => true,
+    };
+}
+
+/// What Allow writes for a confirmed clipboard write (only a program's
+/// OSC 52 write asks first), html first, then plain text.
+const ConfirmedWrite = struct {
+    html: ?[]const u8 = null,
+    plain: ?[]const u8 = null,
+};
+
+/// The write Allow may still make, or null for none: a clipboard other than
+/// the standard one, or a `clipboard-write` policy (`write`, null when the
+/// core surface is gone) that denies writes now, because a reload saved
+/// `deny` while the prompt was open. Pure: it never opens the clipboard.
+fn confirmedWrite(
+    write: ?configpkg.ClipboardAccess,
+    clipboard: apprt.Clipboard,
+    contents: anytype,
+) ?ConfirmedWrite {
+    const policy = write orelse return null;
+    if (policy == .deny or clipboard != .standard) return null;
+    var result: ConfirmedWrite = .{};
+    for (contents) |content| {
+        if (std.mem.eql(u8, content.mime, "text/html")) {
+            result.html = content.data;
+        } else if (std.mem.eql(u8, content.mime, "text/plain")) {
+            result.plain = content.data;
+        }
+    }
+    return result;
+}
+
 /// Accept callback for a deferred clipboard-write confirm. Mirrors
-/// the body of `Surface.setClipboard` (html-first, then plain text)
-/// because the confirm-write path only fires from the standard
-/// clipboard — OSC 52 writes use a different code path.
+/// the body of `Surface.setClipboard` (html-first, then plain text);
+/// only a program's OSC 52 write under `clipboard-write = ask` asks
+/// first, and `confirmedWrite` checks that policy again.
 pub fn surfaceConfirmWriteAccept(userdata: ?*anyopaque) void {
     const ud = userdata orelse return;
     const surface: *Surface = @ptrCast(@alignCast(ud));
@@ -6085,17 +6658,13 @@ pub fn surfaceConfirmWriteAccept(userdata: ?*anyopaque) void {
         }
         alloc.free(pending.contents);
     }
-    if (pending.clipboard != .standard) return;
-    var html_content: ?[]const u8 = null;
-    var plain_content: ?[]const u8 = null;
-    for (pending.contents) |content| {
-        if (std.mem.eql(u8, content.mime, "text/html")) {
-            html_content = content.data;
-        } else if (std.mem.eql(u8, content.mime, "text/plain")) {
-            plain_content = content.data;
-        }
-    }
-    if (html_content) |html| {
+    const write = confirmedWrite(
+        if (surface.core_initialized) surface.core_surface.config.clipboard_write else null,
+        pending.clipboard,
+        pending.contents,
+    ) orelse return;
+    const plain_content = write.plain;
+    if (write.html) |html| {
         surface.writeClipboardHtml(html, plain_content) catch |err| {
             std.log.warn("pending clipboard html write failed err={}", .{err});
         };
@@ -6128,11 +6697,15 @@ pub const ClipboardContents = union(enum) {
 
     /// The paths of a borrowed HDROP, which stays its owner's. Every field is
     /// owned by `alloc`.
-    fn fromHdrop(alloc: std.mem.Allocator, hdrop: *anyopaque) !ClipboardContents {
-        const payload = try win32_ole.extractHdrop(alloc, hdrop, .{});
+    fn fromHdrop(
+        alloc: std.mem.Allocator,
+        hdrop: *anyopaque,
+        file_path_style: win32_surface_drop.FilePathStyle,
+    ) !ClipboardContents {
+        const payload = try win32_ole.extractHdrop(alloc, hdrop, .{}, file_path_style);
         defer alloc.free(payload);
         if (payload.len == 0) return .none;
-        return .{ .files = try alloc.dupeZ(u8, payload) };
+        return .{ .files = try alloc.dupeSentinel(u8, payload, 0) };
     }
 };
 
@@ -6146,6 +6719,20 @@ pub const ClipboardSource = struct {
     /// The CF_HDROP handle, borrowed from the clipboard; null when there is
     /// none.
     hdrop: *const fn () ?*anyopaque,
+    /// Whether the clipboard holds text, from its formats alone
+    /// (CF_UNICODETEXT, which Windows also reports for the CF_TEXT or
+    /// CF_OEMTEXT it converts): no data is read, and the clipboard need not
+    /// be open.
+    has_text: *const fn () bool,
+
+    /// The MIME types a Kitty paste event (mode 5522) and a program's
+    /// OSC 5522 type listing name: `text/plain` when the clipboard holds
+    /// text, else none. Only what a program's read is then served is
+    /// named; copied files (CF_HDROP) and every other format are not.
+    pub fn mimes(self: ClipboardSource) []const []const u8 {
+        const text: []const []const u8 = &.{"text/plain"};
+        return if (self.has_text()) text else &.{};
+    }
 };
 
 /// What `source` holds for a request: its text, else (for `include_files`,
@@ -6156,6 +6743,7 @@ pub const ClipboardSource = struct {
 pub fn selectClipboardContents(
     alloc: std.mem.Allocator,
     include_files: bool,
+    file_path_style: win32_surface_drop.FilePathStyle,
     source: ClipboardSource,
 ) !ClipboardContents {
     if (try source.text(alloc)) |text| {
@@ -6165,7 +6753,7 @@ pub fn selectClipboardContents(
     if (!include_files) return .none;
 
     const hdrop = source.hdrop() orelse return .none;
-    return try ClipboardContents.fromHdrop(alloc, hdrop);
+    return try ClipboardContents.fromHdrop(alloc, hdrop, file_path_style);
 }
 
 /// Pastes the paths of dropped or copied files. `payload` is borrowed and
@@ -6186,9 +6774,9 @@ pub fn pasteFilePayload(surface: *Surface, payload: [:0]const u8) !void {
     // or a name containing control bytes / a URL embedded in
     // other text would bypass confirmation. Consult the full
     // `win32_paste_protection.inspect` verdict — which covers
-    // control_chars, shell_metachar, AND mixed_content — not just
-    // `hasShellMetachar`. When the verdict isn't `.safe`, fire the
-    // same confirm path as the core `.UnsafePaste` branch.
+    // control_chars, deceptive_chars, shell_metachar, AND mixed_content —
+    // not just `hasShellMetachar`. When the verdict isn't `.safe`, fire
+    // the same confirm path as the core `.UnsafePaste` branch.
     if (surface.app.config.@"clipboard-paste-protection") {
         const verdict = win32_paste_protection.inspect(payload);
         if (verdict.severity != .safe) {
@@ -6198,17 +6786,24 @@ pub fn pasteFilePayload(surface: *Surface, payload: [:0]const u8) !void {
             });
             // Non-modal confirm overlay; dupes payload so it survives
             // the caller's teardown. Paste completes asynchronously
-            // on accept via `surfaceConfirmPasteAccept`.
-            try surface.requestPasteConfirm(.paste, payload);
+            // on accept via `surfaceConfirmPasteAccept`. The prompt
+            // says why (`verdict.reason`).
+            try surface.requestPasteConfirm(.{ .paste = .standard }, payload, verdict.reason);
             return;
         }
     }
 
-    surface.core_surface.completeClipboardRequest(.paste, payload, false) catch |err| switch (err) {
+    surface.core_surface.completeClipboardRequest(.{ .paste = .standard }, .{
+        .contents = &.{.{ .mime = "text/plain", .data = payload }},
+    }) catch |err| switch (err) {
         // Unsafe content (newlines, control sequences, etc.). Defer to
         // the non-modal confirm overlay; the Accept callback re-submits
         // with `confirmed = true`.
-        error.UnsafePaste, error.UnauthorizedPaste => try surface.requestPasteConfirm(.paste, payload),
+        error.UnsafePaste, error.UnauthorizedPaste => try surface.requestPasteConfirm(
+            .{ .paste = .standard },
+            payload,
+            win32_paste_protection.coreGateVerdict(payload).reason,
+        ),
         else => return err,
     };
 }
@@ -6221,7 +6816,7 @@ pub fn surfaceDropPayloadCallback(ctx: *anyopaque, payload: []const u8) void {
     if (payload.len == 0) return;
     surface.noteProgramInput();
     const alloc = surface.app.core_app.alloc;
-    const payload_z = alloc.dupeZ(u8, payload) catch |err| {
+    const payload_z = alloc.dupeSentinel(u8, payload, 0) catch |err| {
         std.log.warn("drop payload dupe failed err={}", .{err});
         return;
     };
@@ -6243,6 +6838,16 @@ pub const setQuickTerminalRect = quick_terminal_host.setQuickTerminalRect;
 
 pub const runOnHiddenDesktop = test_support.runOnHiddenDesktop;
 
+test "thread_role: runOnHiddenDesktop runs its body as the UI thread" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            const expected: thread_role.Role = if (thread_role.layer == .on) .ui else .none;
+            try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(thread_role.current()));
+        }
+    }.body);
+}
+
 const monitorInfo = quick_terminal_host.monitorInfo;
 
 // Keep helper modules reachable from the exe's module graph. Zig prunes
@@ -6252,7 +6857,9 @@ comptime {
     // Surface-level drag-drop payload parsing helpers.
     _ = win32_surface_drop.parentDir;
     _ = win32_surface_drop.requiresQuoting;
-    _ = win32_surface_drop.formatFilePayload;
+    _ = win32_surface_drop.windowsPathToWsl;
+    _ = win32_surface_drop.windowsPathToMsys;
+    _ = win32_surface_drop.formatFilePayloadForStyle;
     _ = win32_surface_drop.formatTextPayload;
     _ = win32_surface_drop.extractShellUrl;
     _ = win32_surface_drop.extractHtmlFragment;
@@ -6293,9 +6900,18 @@ comptime {
 /// unpackaged app: Action Center clicks arrive through the COM activator.
 /// This reads a launch by hand or a script.
 pub fn scanToastActivationArg(alloc: std.mem.Allocator) ?win32_toast_activation.ActivationTarget {
-    const argv = std.process.argsAlloc(alloc) catch return null;
-    defer std.process.argsFree(alloc, argv);
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const argv = processArgs().toSlice(arena.allocator()) catch return null;
     return win32_toast_activation.scanLaunchArgs(argv[1..]);
+}
+
+/// This process's command line, read from the PEB as 0.15's
+/// `std.process.argsAlloc` did (and as `WinMain` builds `main`'s), so a test
+/// and code before the global state see the real one. Zig 0.17 removed
+/// `argsAlloc`; `global.args()` is empty under test.
+fn processArgs() std.process.Args {
+    return .{ .vector = std.os.windows.peb().ProcessParameters.CommandLine.slice() };
 }
 
 pub fn scanForwardedToastActivation(
@@ -6314,8 +6930,9 @@ pub fn forwardedActivationExtraArgCount(arguments: ?[]const [:0]const u8) usize 
 /// The last `--visual-studio-profiles=` argument on this process's command
 /// line, as written (`App.cli_visual_studio_profiles_arg`).
 pub fn cliVisualStudioProfilesArg(alloc: std.mem.Allocator) !?[]u8 {
-    const argv = std.process.argsAlloc(alloc) catch return null;
-    defer std.process.argsFree(alloc, argv);
+    var args_arena: std.heap.ArenaAllocator = .init(alloc);
+    defer args_arena.deinit();
+    const argv = processArgs().toSlice(args_arena.allocator()) catch return null;
     return cliVisualStudioProfilesArgArgs(alloc, argv);
 }
 
@@ -6377,8 +6994,9 @@ test "the jump list passes on only a visual-studio-profiles argument noctty was 
 /// Settings save targets the last file because later config files
 /// override earlier ones.
 pub fn cliConfigFileOverride(alloc: std.mem.Allocator) !?[]u8 {
-    const argv = std.process.argsAlloc(alloc) catch return null;
-    defer std.process.argsFree(alloc, argv);
+    var args_arena: std.heap.ArenaAllocator = .init(alloc);
+    defer args_arena.deinit();
+    const argv = processArgs().toSlice(args_arena.allocator()) catch return null;
     return cliConfigFileOverrideArgs(alloc, argv);
 }
 
@@ -6422,8 +7040,9 @@ pub fn cliConfigFileOverrideArgs(alloc: std.mem.Allocator, argv: []const []const
 
 /// The value of the last CLI `--class=` override.
 pub fn cliClass(alloc: std.mem.Allocator) !?[]u8 {
-    const argv = std.process.argsAlloc(alloc) catch return null;
-    defer std.process.argsFree(alloc, argv);
+    var args_arena: std.heap.ArenaAllocator = .init(alloc);
+    defer args_arena.deinit();
+    const argv = processArgs().toSlice(args_arena.allocator()) catch return null;
     const class = cliClassArgs(argv) orelse return null;
     return try alloc.dupe(u8, class);
 }
@@ -6493,7 +7112,7 @@ fn absolutizePath(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     if (std.fs.path.isAbsolute(path)) {
         return try alloc.dupe(u8, path);
     }
-    const cwd = try std.process.getCwdAlloc(alloc);
+    const cwd = try std.process.currentPathAlloc(global.io(), alloc);
     defer alloc.free(cwd);
     return try std.fs.path.join(alloc, &.{ cwd, path });
 }
@@ -6506,11 +7125,23 @@ fn leadingIndentLen(line: []const u8) usize {
 }
 
 /// Return an assignment's key without treating literal value text as comments.
+/// The line is read the way the loader reads it (`cli_args.LineIterator`):
+/// `line` is its bytes before the `\n`, every CR included; a line longer than
+/// the loader reads (`LineIterator.takes`) is skipped whole, so it names no
+/// key, and a save neither rewrites nor removes it. Otherwise space, tab and
+/// CR are trimmed at both ends, and the name is what comes before any `=` (a
+/// line without one names a key with no value: the key's parser decides
+/// whether it takes that, and a bool reads it as true). A line written with a
+/// compatibility name that is a plain rename assigns the key it sets
+/// (`scrollback-limit` is `scrollback-limit-bytes`), so the last assignment
+/// is the last of either spelling.
 fn settingsAssignmentKey(line: []const u8) ?SettingsConfigKey {
-    const stripped = std.mem.trimLeft(u8, line, " \t");
+    if (!cli_args.LineIterator.takes(line)) return null;
+    const stripped = std.mem.trim(u8, line, cli_args.whitespace ++ "\r");
     if (stripped.len == 0 or stripped[0] == '#' or stripped[0] == ';') return null;
-    const eq = std.mem.indexOfScalar(u8, stripped, '=') orelse return null;
-    return std.meta.stringToEnum(SettingsConfigKey, std.mem.trimRight(u8, stripped[0..eq], " \t"));
+    const eq = std.mem.indexOfScalar(u8, stripped, '=') orelse stripped.len;
+    const name = std.mem.trimEnd(u8, stripped[0..eq], cli_args.whitespace);
+    return std.meta.stringToEnum(SettingsConfigKey, name) orelse configpkg.origin.alias(name).renamed;
 }
 
 fn appendSettingsPayload(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), payload: []const u8, ending: []const u8) !void {
@@ -6594,14 +7225,14 @@ pub fn persistSettings(
         return problem;
     }
 
-    var patched: std.ArrayListUnmanaged(u8) = .{};
+    var patched: std.ArrayListUnmanaged(u8) = .empty;
     defer patched.deinit(alloc);
     // Profile definitions, by identity: `patchOrAppendEdits` never sees
     // their keys.
     const settings_patch = @import("win32/settings_patch.zig");
-    var terminated: std.ArrayListUnmanaged(u8) = .{};
+    var terminated: std.ArrayListUnmanaged(u8) = .empty;
     defer terminated.deinit(alloc);
-    var profiles_patched: std.ArrayListUnmanaged(u8) = .{};
+    var profiles_patched: std.ArrayListUnmanaged(u8) = .empty;
     defer profiles_patched.deinit(alloc);
     // The end of the file is handled once, for every save: the patchers get
     // the text ending in a complete line ending, the file's own kind, so
@@ -6641,10 +7272,11 @@ pub fn persistSettings(
     // names Win32 normalization would change, and a drive root, so a config
     // that exists there could otherwise never be saved.
     if (std.fs.path.dirname(target.path)) |parent| {
-        if (std.fs.cwd().openDir(parent, .{})) |opened| {
+        const io = global.io();
+        if (std.Io.Dir.cwd().openDir(io, parent, .{})) |opened| {
             var dir = opened;
-            dir.close();
-        } else |_| std.fs.cwd().makePath(parent) catch |err| {
+            dir.close(io);
+        } else |_| std.Io.Dir.cwd().createDirPath(io, parent) catch |err| {
             std.log.warn("settings save: couldn't create parent dir path={s} err={}", .{ parent, err });
             return error.TempCreateFailed;
         };
@@ -6676,7 +7308,7 @@ pub fn patchOrAppendEdits(
     @setEvalBranchQuota(10_000);
     const keys_total = comptime std.enums.values(SettingsConfigKey).len;
     var last_line: [keys_total]usize = @splat(std.math.maxInt(usize));
-    var lines: std.ArrayListUnmanaged([]const u8) = .{};
+    var lines: std.ArrayListUnmanaged([]const u8) = .empty;
     defer lines.deinit(alloc);
     var crlf_count: usize = 0;
     var lf_count: usize = 0;
@@ -6698,34 +7330,46 @@ pub fn patchOrAppendEdits(
 
     for (lines.items, 0..) |line, index| {
         const key = settingsAssignmentKey(line) orelse continue;
-        if (user_edited.isSet(@intFromEnum(key))) last_line[@intFromEnum(key)] = index;
+        if (user_edited.isSet(@backingInt(key))) last_line[@backingInt(key)] = index;
     }
 
-    var written: SettingsEditedKeySet = .initEmpty();
+    var written: SettingsEditedKeySet = .empty;
     for (lines.items, 0..) |line, index| {
         var handled = false;
         const line_key = settingsAssignmentKey(line);
-        inline for (@typeInfo(configpkg.Config).@"struct".fields) |field| {
+        inline for (SettingsField.config.field_names, SettingsField.config.field_types) |field_name, field_type| {
+            const field: SettingsField = .{ .name = field_name, .type = field_type };
             if (field.name[0] == '_') continue;
             const key = @field(SettingsConfigKey, field.name);
-            if (line_key == key and user_edited.isSet(@intFromEnum(key))) {
+            if (line_key == key and user_edited.isSet(@backingInt(key))) {
                 const repeatable = field.type == configpkg.Config.RepeatableString;
                 if (settingsEditRemovesLines(pending, key)) {
                     // Every assignment goes, so none from earlier in the file
                     // takes over.
                     handled = true;
-                } else if (last_line[@intFromEnum(key)] == index) {
+                } else if (last_line[@backingInt(key)] == index) {
                     var scratch: std.Io.Writer.Allocating = .init(alloc);
                     defer scratch.deinit();
                     try writeSettingsEntry(field, @field(pending, field.name), &scratch.writer);
                     const payload = std.mem.trimEnd(u8, scratch.written(), "\n");
                     const has_cr = std.mem.endsWith(u8, line, "\r");
                     const ending: []const u8 = if (has_cr) "\r\n" else if (index + 1 < lines.items.len) "\n" else dominant_ending;
-                    try out.appendSlice(alloc, line[0..leadingIndentLen(line)]);
-                    try appendSettingsPayload(alloc, out, payload, ending);
-                    if (has_cr) try out.append(alloc, '\r');
+                    // The line keeps its indentation unless that makes it
+                    // longer than the loader reads (`LineIterator.takes`),
+                    // which skips such a line whole: a name the rewrite
+                    // lengthens (`scrollback-limit` written back as
+                    // `scrollback-limit-bytes`) or a longer value.
+                    const start = out.items.len;
+                    for ([_][]const u8{ line[0..leadingIndentLen(line)], "" }) |indent| {
+                        out.shrinkRetainingCapacity(start);
+                        try out.appendSlice(alloc, indent);
+                        try appendSettingsPayload(alloc, out, payload, ending);
+                        if (has_cr) try out.append(alloc, '\r');
+                        const emitted = out.items[start..];
+                        if (cli_args.LineIterator.takes(emitted[0 .. std.mem.indexOfScalar(u8, emitted, '\n') orelse emitted.len])) break;
+                    }
                     if (index + 1 < lines.items.len) try out.append(alloc, '\n');
-                    written.set(@intFromEnum(key));
+                    written.set(@backingInt(key));
                     handled = true;
                 } else if (repeatable) {
                     // Remove the whole old assignment, including its newline.
@@ -6739,10 +7383,11 @@ pub fn patchOrAppendEdits(
         }
     }
 
-    inline for (@typeInfo(configpkg.Config).@"struct".fields) |field| {
+    inline for (SettingsField.config.field_names, SettingsField.config.field_types) |field_name, field_type| {
+        const field: SettingsField = .{ .name = field_name, .type = field_type };
         if (field.name[0] == '_') continue;
         const key = @field(SettingsConfigKey, field.name);
-        if (user_edited.isSet(@intFromEnum(key)) and !written.isSet(@intFromEnum(key)) and
+        if (user_edited.isSet(@backingInt(key)) and !written.isSet(@backingInt(key)) and
             !settingsEditRemovesLines(pending, key))
         {
             if (out.items.len > 0 and out.items[out.items.len - 1] != '\n')
@@ -6762,11 +7407,22 @@ fn settingsEditRemovesLines(pending: *const configpkg.Config, comptime key: Sett
     return key == .@"default-profile" and pending.@"default-profile" == null;
 }
 
+/// A `Config` field's name and type: what 0.15's `std.builtin.Type.StructField`
+/// gave the save (Zig 0.17's type info lists names and types apart).
+const SettingsField = struct {
+    name: [:0]const u8,
+    type: type,
+
+    // Nested, not a root declaration: the facade budget counts a root
+    // field access as a forwarding alias.
+    const config = @typeInfo(configpkg.Config).@"struct";
+};
+
 /// One edited setting as config text, each line ending in a newline. A
 /// repeatable list that is not empty starts with `<key> = `, which resets
 /// what lower layers set; an empty list's formatter already emits that reset.
 fn writeSettingsEntry(
-    comptime field: std.builtin.Type.StructField,
+    comptime field: SettingsField,
     value: field.type,
     writer: *std.Io.Writer,
 ) !void {
@@ -6793,12 +7449,12 @@ test "win32 settings save names the edited keys a later config layer overrides" 
     defer tmp.cleanup();
     // The file holds both edits; an included file loaded after the font size
     // sets it again, which is what a save reports as masked.
-    try tmp.dir.writeFile(.{
+    try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "config.ghostty",
         .data = "font-size = 14\ncopy-on-select = true\nconfig-file = later.conf\n",
     });
-    try tmp.dir.writeFile(.{ .sub_path = "later.conf", .data = "font-size = 18\n" });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "later.conf", .data = "font-size = 18\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
 
     var original = try configpkg.Config.default(alloc);
@@ -6806,7 +7462,7 @@ test "win32 settings save names the edited keys a later config layer overrides" 
     var pending = try original.clone(alloc);
     defer pending.deinit();
     pending.@"font-size" = 14;
-    pending.@"copy-on-select" = .true;
+    pending.@"copy-on-select" = .clipboard;
     const edited = settingsUserEditedKeys(&original, &pending);
     try std.testing.expectEqual(@as(usize, 2), edited.count());
 
@@ -6818,7 +7474,7 @@ test "win32 settings save names the edited keys a later config layer overrides" 
     try std.testing.expectEqualStrings("font-size", settingsMaskedKeyNames(&names_buf, edited, &pending, &reloaded));
 
     // Two keys masked are both named, in the order Settings lists them.
-    try tmp.dir.writeFile(.{ .sub_path = "later.conf", .data = "copy-on-select = false\nfont-size = 18\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "later.conf", .data = "copy-on-select = false\nfont-size = 18\n" });
     var both = try configpkg.Config.default(alloc);
     defer both.deinit();
     try both.loadFile(alloc, path);
@@ -6826,7 +7482,7 @@ test "win32 settings save names the edited keys a later config layer overrides" 
     try std.testing.expectEqualStrings("font-size, copy-on-select", settingsMaskedKeyNames(&names_buf, edited, &pending, &both));
 
     // A reload that holds what was saved names nothing.
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "font-size = 14\ncopy-on-select = true\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "font-size = 14\ncopy-on-select = true\n" });
     var clean = try configpkg.Config.default(alloc);
     defer clean.deinit();
     try clean.loadFile(alloc, path);
@@ -6836,7 +7492,7 @@ test "win32 settings save names the edited keys a later config layer overrides" 
     var everything = try configpkg.Config.default(alloc);
     defer everything.deinit();
     try settingsTestLoadText(&everything,
-        \\scrollback-limit = 123456
+        \\scrollback-limit-bytes = 123456
         \\font-size = 13.25
         \\background-opacity = 0.875
         \\window-padding-x = 5,7
@@ -6858,13 +7514,13 @@ test "win32 settings save names the edited keys a later config layer overrides" 
         \\theme = light:Light,dark:Dark
         \\command = direct:pwsh.exe -NoLogo
     );
-    var all: SettingsEditedKeySet = .initEmpty();
-    inline for (win32_settings.editable_keys) |key| all.set(@intFromEnum(key));
+    var all: SettingsEditedKeySet = .empty;
+    inline for (win32_settings.editable_keys) |key| all.set(@backingInt(key));
     var defaults = try configpkg.Config.default(alloc);
     defer defaults.deinit();
     const crowded = settingsMaskedKeyNames(&names_buf, all, &everything, &defaults);
     try std.testing.expect(std.mem.count(u8, crowded, ", ") >= 15);
-    try std.testing.expect(std.mem.startsWith(u8, crowded, "scrollback-limit, font-size, "));
+    try std.testing.expect(std.mem.startsWith(u8, crowded, "scrollback-limit-bytes, font-size, "));
 }
 
 test "win32 config problems leave out the arguments that start the process" {
@@ -6931,11 +7587,11 @@ test "win32 a config with an unknown key, a bad value, a missing include and a m
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{
+    try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "config.ghostty",
         .data = "font-szie = 14\nfont-size = big\nconfig-file = missing-include.conf\ntheme = No-Such-Theme-pkg22\n",
     });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
 
     var config = try configpkg.Config.default(alloc);
@@ -6988,8 +7644,8 @@ test "win32 config problems raise an error banner that only a clean load takes d
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "font-szie = 14\nfont-size = big\n" });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "font-szie = 14\nfont-size = big\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
     var broken = try configpkg.Config.default(alloc);
     defer broken.deinit();
@@ -7216,6 +7872,54 @@ test "win32 a Settings save does not replace the config problems banner with its
     try host.setBanner(.none, null);
 }
 
+test "win32 a Settings save toasts unless config-reload notifications are off and its banner showed" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var w: ToastTestWindow = .{};
+    try w.init(false);
+    defer w.deinit();
+
+    // By default a save shows its banner and a toast from noctty itself,
+    // which has no tag, so noctty never takes it down. The interactive
+    // accessibility harness saves twice, and so launches both of its saving
+    // processes with `--app-notifications=false`, which turns `config-reload`
+    // off (EVIDENCE-TOAST-FOREGROUND).
+    settingsNotifySuccessThunk(&w.app, "Settings saved", "");
+    try std.testing.expectEqual(HostBannerKind.info, w.host.banner_kind);
+    try std.testing.expectEqual(@as(usize, 1), w.recorder.shown);
+    try w.recorder.expect(.title, "Settings saved");
+    try std.testing.expect(w.recorder.tag == null);
+    try w.host.setBanner(.none, null);
+
+    // With config-reload notifications off, the banner alone.
+    w.app.config.@"app-notifications".@"config-reload" = false;
+    settingsNotifySuccessThunk(&w.app, "Settings saved", "");
+    try std.testing.expectEqual(HostBannerKind.info, w.host.banner_kind);
+    try std.testing.expect(std.mem.startsWith(u8, w.host.banner_text.?, "Settings saved"));
+    try std.testing.expectEqual(@as(usize, 1), w.recorder.shown);
+    try w.host.setBanner(.none, null);
+}
+
+test "win32 a Settings save with no window for its banner toasts even with config-reload notifications off" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var recorder: notifications.testing.Recorder = .{};
+    defer recorder.deinit();
+    var session: TestSession = .{};
+    try session.init(.{ .core_app = &core_app, .app = &app });
+    // The session first: its exit removal calls the recorder.
+    defer session.deinit();
+    app.notifications = .init(std.testing.allocator, recorder.sink(), app.notificationPanes());
+
+    // No terminal window, so no banner: the save still says it went through,
+    // as a toast, whatever `config-reload` says. A harness that must not raise
+    // a toast saves only from a process with a terminal window.
+    app.config.@"app-notifications".@"config-reload" = false;
+    settingsNotifySuccessThunk(&app, "Settings saved", "");
+    try std.testing.expectEqual(@as(usize, 1), recorder.shown);
+    try recorder.expect(.title, "Settings saved");
+}
+
 test "win32 settings disk edit is a conflict only for an edited setting the file now says differently" {
     const alloc = std.testing.allocator;
     const light: configpkg.ConditionalState = .{};
@@ -7225,7 +7929,7 @@ test "win32 settings disk edit is a conflict only for an edited setting the file
     defer pending.deinit();
     pending.@"font-size" = 14;
     const edited = settingsUserEditedKeys(&original, &pending);
-    try std.testing.expect(edited.isSet(@intFromEnum(SettingsConfigKey.@"font-size")));
+    try std.testing.expect(edited.isSet(@backingInt(SettingsConfigKey.@"font-size")));
     var disk = try original.clone(alloc);
     defer disk.deinit();
 
@@ -7240,7 +7944,7 @@ test "win32 settings disk edit is a conflict only for an edited setting the file
     // An edit to a setting the user is not changing is merged by the save and
     // applied by its reload, not a conflict.
     disk.@"font-size" = 12;
-    disk.@"copy-on-select" = .true;
+    disk.@"copy-on-select" = .clipboard;
     try std.testing.expect(!try settingsDiskEditConflict(&original, &pending, &disk, light, edited));
     // Nothing edited, nothing to lose.
     try std.testing.expect(!try settingsDiskEditConflict(&original, &original, &disk, light, settingsUserEditedKeys(&original, &original)));
@@ -7254,16 +7958,16 @@ test "win32 settings disk edit judges the file with the app's conditional state 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "light.theme", .data = "cursor-style = underline\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "dark.theme", .data = "cursor-style = block_hollow\n" });
-    const light_path = try tmp.dir.realpathAlloc(alloc, "light.theme");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light.theme", .data = "cursor-style = underline\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark.theme", .data = "cursor-style = block_hollow\n" });
+    const light_path = try tmp.dir.realPathFileAlloc(std.testing.io, "light.theme", alloc);
     defer alloc.free(light_path);
-    const dark_path = try tmp.dir.realpathAlloc(alloc, "dark.theme");
+    const dark_path = try tmp.dir.realPathFileAlloc(std.testing.io, "dark.theme", alloc);
     defer alloc.free(dark_path);
     const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\n", .{ light_path, dark_path });
     defer alloc.free(text);
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
 
     var disk = try configpkg.Config.default(alloc);
@@ -7282,7 +7986,7 @@ test "win32 settings disk edit judges the file with the app's conditional state 
     defer pending.deinit();
     pending.@"cursor-style" = .bar;
     const edited = settingsUserEditedKeys(&original, &pending);
-    try std.testing.expect(edited.isSet(@intFromEnum(SettingsConfigKey.@"cursor-style")));
+    try std.testing.expect(edited.isSet(@backingInt(SettingsConfigKey.@"cursor-style")));
 
     try std.testing.expect(!try settingsDiskEditConflict(&original, &pending, &disk, dark, edited));
 
@@ -7290,7 +7994,7 @@ test "win32 settings disk edit judges the file with the app's conditional state 
     // key itself, over the theme.
     const edited_text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\ncursor-style = block\n", .{ light_path, dark_path });
     defer alloc.free(edited_text);
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = edited_text });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = edited_text });
     var changed = try configpkg.Config.default(alloc);
     defer changed.deinit();
     try changed.loadFile(alloc, path);
@@ -7315,7 +8019,7 @@ test "win32 settings disk check compares the files' default-profile in a window 
     defer pending.deinit();
     pending.@"default-profile" = "cmd.exe";
     const edited = settingsUserEditedKeys(&original, &pending);
-    try std.testing.expect(edited.isSet(@intFromEnum(SettingsConfigKey.@"default-profile")));
+    try std.testing.expect(edited.isSet(@backingInt(SettingsConfigKey.@"default-profile")));
 
     // The file is as the window found it.
     try std.testing.expect(!try settingsDiskEditConflict(&original, &pending, &disk, light, edited));
@@ -7354,7 +8058,7 @@ test "win32 settings disk edit does not mistake the resolved default command for
     defer pending.deinit();
     pending.command = .{ .shell = "pwsh" };
     const edited = settingsUserEditedKeys(&original, &pending);
-    try std.testing.expect(edited.isSet(@intFromEnum(SettingsConfigKey.command)));
+    try std.testing.expect(edited.isSet(@backingInt(SettingsConfigKey.command)));
 
     var resolved = try original.clone(alloc);
     defer resolved.deinit();
@@ -7369,10 +8073,155 @@ test "win32 settings disk edit does not mistake the resolved default command for
     try std.testing.expect(try settingsDiskEditConflict(&original, &pending, &written, light, edited));
 }
 
+test "held file: the startup ledger's reads and writes are busy at once (re-check item 34)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const target = try std.fs.path.join(alloc, &.{ root, "startup-attempts.json" });
+    defer alloc.free(target);
+    const lock_path = try std.fmt.allocPrint(alloc, "{s}.lock", .{target});
+    defer alloc.free(lock_path);
+    const attempts = [_]win32_recovery.StartupAttempt{.{ .started_at_unix_ms = 100, .phase = .window_created }};
+    const json = try win32_recovery.encodeAlloc(alloc, .{ .attempts = &attempts });
+    defer alloc.free(json);
+
+    // A reader: the ledger reads as unreadable, which the ready marker
+    // retries on a later tick, and a start leaves unrecorded.
+    for ([_]sys.HeldFile.Kind{ .deny_read, .delete_pending }) |kind| {
+        try win32_session_persistence.writeFileInPlace(target, json);
+        const held = try sys.HeldFile.hold(target, kind);
+        defer held.release();
+        const start = sys.HeldFile.now();
+        var ledger = readRecoveryLedgerAlloc(alloc, target, "held-file test");
+        defer ledger.deinit();
+        const ms = sys.HeldFile.msSince(start);
+        std.debug.print("held file: ledger read against {t}: unreadable after {d} ms\n", .{ kind, ms });
+        try std.testing.expect(ledger == .unreadable);
+        try std.testing.expect(ms < sys.HeldFile.once_bound_ms);
+    }
+
+    // A creator and a writer: the lock file and the in-place fallback are
+    // `FileBusy`.
+    for ([_]sys.HeldFile.Kind{ .deny_write, .delete_pending }) |kind| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "startup-attempts.json.lock", .data = "" });
+        {
+            const held = try sys.HeldFile.hold(lock_path, kind);
+            defer held.release();
+            const start = sys.HeldFile.now();
+            try std.testing.expectError(error.FileBusy, RecoveryLedgerLock.acquire(alloc, target, recovery_ledger_lock_wait_ms));
+            const ms = sys.HeldFile.msSince(start);
+            std.debug.print("held file: ledger lock against {t}: FileBusy after {d} ms\n", .{ kind, ms });
+            try std.testing.expect(ms < sys.HeldFile.once_bound_ms);
+        }
+        try win32_session_persistence.writeFileInPlace(target, json);
+        {
+            const held = try sys.HeldFile.hold(target, kind);
+            defer held.release();
+            const start = sys.HeldFile.now();
+            try std.testing.expectError(error.FileBusy, win32_session_persistence.writeFileInPlace(target, json));
+            const ms = sys.HeldFile.msSince(start);
+            std.debug.print("held file: ledger in-place write against {t}: FileBusy after {d} ms\n", .{ kind, ms });
+            try std.testing.expect(ms < sys.HeldFile.once_bound_ms);
+        }
+    }
+
+    // Unheld, each opens at once.
+    try tmp.dir.writeFile(io, .{ .sub_path = "startup-attempts.json.lock", .data = "" });
+    try win32_session_persistence.writeFileInPlace(target, json);
+    const start = sys.HeldFile.now();
+    var ledger = readRecoveryLedgerAlloc(alloc, target, "held-file test");
+    defer ledger.deinit();
+    try std.testing.expect(ledger == .record);
+    var lock = (try RecoveryLedgerLock.acquire(alloc, target, recovery_ledger_lock_wait_ms)).?;
+    lock.release();
+    try std.testing.expect(sys.HeldFile.msSince(start) < sys.HeldFile.once_bound_ms);
+}
+
+test "held file: a Settings save's checks and reads are busy at once (re-check item 34)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "config.ghostty" });
+    defer alloc.free(path);
+    var detail: win32_settings.FailureDetail = .{};
+    defer detail.clear(alloc);
+
+    for ([_]sys.HeldFile.Kind{ .deny_read, .delete_pending }) |kind| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.ghostty", .data = "font-size = 14\n" });
+        const held = try sys.HeldFile.hold(path, kind);
+        defer held.release();
+        const start = sys.HeldFile.now();
+        try std.testing.expectError(error.FileUnopenable, settingsFileOpenable(alloc, &detail, "the config file", path));
+        const probe_ms = sys.HeldFile.msSince(start);
+        const read_start = sys.HeldFile.now();
+        try std.testing.expectError(error.ReadFailed, save_target.read(alloc, path));
+        const read_ms = sys.HeldFile.msSince(read_start);
+        std.debug.print("held file: Settings check against {t}: FileUnopenable after {d} ms; save read ReadFailed after {d} ms\n", .{ kind, probe_ms, read_ms });
+        try std.testing.expect(probe_ms < sys.HeldFile.once_bound_ms);
+        try std.testing.expect(read_ms < sys.HeldFile.once_bound_ms);
+    }
+
+    // Unheld, both read at once.
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.ghostty", .data = "font-size = 14\n" });
+    const start = sys.HeldFile.now();
+    try settingsFileOpenable(alloc, &detail, "the config file", path);
+    const bytes = try save_target.read(alloc, path);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("font-size = 14\n", bytes);
+    try std.testing.expect(sys.HeldFile.msSince(start) < sys.HeldFile.once_bound_ms);
+}
+
+test "held file: the session restore's read and owner lock keep std's retry (re-check item 34)" {
+    // Representatives of the reads and locks that keep std's retry: a start
+    // that cannot read the saved session, or take its owner lock, goes
+    // without it for the whole run, so riding out a brief hold is worth the
+    // wait a lasting one costs.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "session-state.json", .data = "{\"schema_version\":1,\"windows\":[]}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "session-state.json.lock", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const state_path = try std.fs.path.join(alloc, &.{ root, "session-state.json" });
+    defer alloc.free(state_path);
+    const lock_path = try std.fs.path.join(alloc, &.{ root, "session-state.json.lock" });
+    defer alloc.free(lock_path);
+
+    {
+        const held = try sys.HeldFile.hold(state_path, .deny_read);
+        defer held.release();
+        const start = sys.HeldFile.now();
+        var loaded = win32_session_persistence.loadAlloc(alloc, state_path, win32_session_persistence.default_max_state_bytes);
+        defer loaded.deinit();
+        const ms = sys.HeldFile.msSince(start);
+        std.debug.print("held file: session restore read against deny_read: {t} after {d} ms\n", .{ std.meta.activeTag(loaded), ms });
+        try std.testing.expect(loaded == .transient);
+        try std.testing.expect(loaded.transient == error.FileBusy);
+        try std.testing.expect(ms > sys.HeldFile.std_retry_floor_ms);
+    }
+    {
+        const held = try sys.HeldFile.hold(lock_path, .deny_write);
+        defer held.release();
+        const start = sys.HeldFile.now();
+        try std.testing.expectError(error.FileBusy, session_module.SessionOwnerLock.acquire(alloc, state_path));
+        const ms = sys.HeldFile.msSince(start);
+        std.debug.print("held file: session owner lock against deny_write: FileBusy after {d} ms\n", .{ms});
+        try std.testing.expect(ms > sys.HeldFile.std_retry_floor_ms);
+    }
+}
+
 test "win32 settings disk check stops at a config file it cannot open, not at a missing one" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const missing = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const missing = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(missing);
     const missing_path = try std.fs.path.join(std.testing.allocator, &.{ missing, "config.ghostty" });
     defer std.testing.allocator.free(missing_path);
@@ -7384,20 +8233,20 @@ test "win32 settings disk check stops at a config file it cannot open, not at a 
     try settingsFileOpenable(alloc, &detail, "the config file", missing_path);
 
     // The file exists and reads.
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "font-size = 14\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "font-size = 14\n" });
     try settingsFileOpenable(alloc, &detail, "the config file", missing_path);
     try std.testing.expect(detail.text == null);
 
     // Another program holds it with no sharing (std's `.lock` is a byte-range
     // lock on Windows and does not stop an open): the load would call it
     // absent, so the check refuses instead.
-    const wide = try std.os.windows.sliceToPrefixedFileW(null, missing_path);
-    const held = std.os.windows.kernel32.CreateFileW(
+    const wide = try prefixed_path.sliceToPrefixedFileW(missing_path);
+    const held = sys.CreateFileW(
         wide.span().ptr,
-        std.os.windows.GENERIC_READ,
+        win32_types.GENERIC_READ,
         0,
         null,
-        std.os.windows.OPEN_EXISTING,
+        win32_types.OPEN_EXISTING,
         0,
         null,
     );
@@ -7415,7 +8264,7 @@ test "win32 settings disk check stops at a config file it cannot open, not at a 
     var config = try configpkg.Config.default(std.testing.allocator);
     defer config.deinit();
     const arena = config._arena.?.allocator();
-    try tmp.dir.makeDir("dir");
+    try tmp.dir.createDir(std.testing.io, "dir", .default_dir);
     const dir_path = try std.fs.path.join(std.testing.allocator, &.{ missing, "dir" });
     defer std.testing.allocator.free(dir_path);
     const gone_path = try std.fs.path.join(std.testing.allocator, &.{ missing, "gone.conf" });
@@ -7436,7 +8285,7 @@ test "win32 settings disk check stops at a config file it cannot open, not at a 
     // save's own reload would apply the partial load too.
     var same = try configpkg.Config.default(std.testing.allocator);
     defer same.deinit();
-    const edited: SettingsEditedKeySet = .initEmpty();
+    const edited: SettingsEditedKeySet = .empty;
     const state: configpkg.ConditionalState = .{};
     try std.testing.expectError(error.FileUnopenable, settingsDiskVerdict(alloc, null, &same, &same, &config, state, edited));
     try std.testing.expect(!try settingsDiskVerdict(alloc, null, &same, &same, &same, state, edited));
@@ -7457,7 +8306,7 @@ test "win32 settings disk check stops at a config file it cannot open, not at a 
 
     // So is a UTF-16 file that does not decode (a lone surrogate): the load
     // skips it whole, and the defaults it leaves must not pass for an edit.
-    try tmp.dir.writeFile(.{ .sub_path = "bad16.conf", .data = "\xff\xfe\x00\xd8f\x00o\x00" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad16.conf", .data = "\xff\xfe\x00\xd8f\x00o\x00" });
     const bad_path = try std.fs.path.join(alloc, &.{ missing, "bad16.conf" });
     defer alloc.free(bad_path);
     var skipped = try configpkg.Config.default(alloc);
@@ -7474,12 +8323,12 @@ test "win32 settings disk check looks only at the theme copy the loader would us
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.makeDir("user");
-    try tmp.dir.makeDir("bundled");
-    try tmp.dir.makeDir("empty");
-    try tmp.dir.writeFile(.{ .sub_path = "user/Mine", .data = "cursor-style = bar\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "bundled/Mine", .data = "cursor-style = block\n" });
-    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    try tmp.dir.createDir(std.testing.io, "user", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "bundled", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "empty", .default_dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "user/Mine", .data = "cursor-style = bar\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bundled/Mine", .data = "cursor-style = block\n" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
     const user = try std.fs.path.join(alloc, &.{ root, "user" });
     defer alloc.free(user);
@@ -7496,8 +8345,8 @@ test "win32 settings disk check looks only at the theme copy the loader would us
 
     // Hold the bundled copy with no sharing. The user copy wins the search, so
     // the load never opens it: no refusal.
-    const wide = try std.os.windows.sliceToPrefixedFileW(null, bundled_copy);
-    const held = std.os.windows.kernel32.CreateFileW(wide.span().ptr, std.os.windows.GENERIC_READ, 0, null, std.os.windows.OPEN_EXISTING, 0, null);
+    const wide = try prefixed_path.sliceToPrefixedFileW(bundled_copy);
+    const held = sys.CreateFileW(wide.span().ptr, win32_types.GENERIC_READ, 0, null, win32_types.OPEN_EXISTING, 0, null);
     if (held == std.os.windows.INVALID_HANDLE_VALUE) return error.CouldNotHoldFile;
     defer std.os.windows.CloseHandle(held);
     try settingsThemeNameOpenable(alloc, null, "Mine", &.{ user, bundled });
@@ -7671,13 +8520,26 @@ test "win32 the installer restart replays only the launch's last config file and
 }
 
 fn settingsTestLoadText(config: *configpkg.Config, text: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 0), try settingsTestLoadTextProblems(config, text));
+}
+
+/// Load `text` as a config file into `config`, and return how many
+/// diagnostics `config` holds afterwards.
+fn settingsTestLoadTextProblems(config: *configpkg.Config, text: []const u8) !usize {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = text });
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "config.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", std.testing.allocator);
     defer std.testing.allocator.free(path);
     try config.loadFile(std.testing.allocator, path);
-    try std.testing.expect(config._diagnostics.empty());
+    return config._diagnostics.items().len;
+}
+
+/// Load `text`, whose lines longer than the loader reads number `skipped`:
+/// each is skipped with a diagnostic, and nothing else gives one.
+fn settingsTestLoadTextSkipping(config: *configpkg.Config, text: []const u8, skipped: usize) !void {
+    try std.testing.expectEqual(skipped, try settingsTestLoadTextProblems(config, text));
+    for (config._diagnostics.items()) |diag| try std.testing.expect(std.mem.endsWith(u8, diag.message, "was skipped"));
 }
 
 test "win32 settings patch replaces the whole font list and resets lower layers" {
@@ -7685,9 +8547,9 @@ test "win32 settings patch replaces the whole font list and resets lower layers"
     var pending = try configpkg.Config.default(alloc);
     defer pending.deinit();
     try pending.@"font-family".parseCLI(pending._arena.?.allocator(), "C");
-    var edited: SettingsEditedKeySet = .initEmpty();
-    edited.set(@intFromEnum(SettingsConfigKey.@"font-family"));
-    var out: std.ArrayListUnmanaged(u8) = .{};
+    var edited: SettingsEditedKeySet = .empty;
+    edited.set(@backingInt(SettingsConfigKey.@"font-family"));
+    var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(alloc);
     try patchOrAppendEdits(alloc, "# keep\nfont-family = A\ncopy-on-select = false\n  font-family = B\n", &pending, edited, &out);
     try std.testing.expectEqualStrings("# keep\ncopy-on-select = false\n  font-family = \nfont-family = C\n", out.items);
@@ -7709,18 +8571,18 @@ test "win32 settings save preserves CRLF including multiline and appended edits,
     pending.@"font-size" = 13.25;
     try pending.@"font-family".parseCLI(pending._arena.?.allocator(), "A");
     try pending.@"font-family".parseCLI(pending._arena.?.allocator(), "B");
-    var edited: SettingsEditedKeySet = .initEmpty();
-    edited.set(@intFromEnum(SettingsConfigKey.@"font-size"));
-    edited.set(@intFromEnum(SettingsConfigKey.@"font-family"));
+    var edited: SettingsEditedKeySet = .empty;
+    edited.set(@backingInt(SettingsConfigKey.@"font-size"));
+    edited.set(@backingInt(SettingsConfigKey.@"font-family"));
     var scratch = try save_target.Scratch.init();
     defer scratch.deinit();
-    try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "# keep\r\nfont-size = 12\r\ncopy-on-select = false" });
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "# keep\r\nfont-size = 12\r\ncopy-on-select = false" });
     const path = try scratch.path("config.ghostty");
     defer alloc.free(path);
     // Through the save: the file had no final newline and still has none
     // (it used to gain one), while every line the save wrote ends in CRLF.
     try persistSettings(alloc, path, &pending, edited, &.{}, null, null);
-    const saved = try scratch.tmp.dir.readFileAlloc(alloc, "config.ghostty", 1 << 16);
+    const saved = try scratch.tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 16));
     defer alloc.free(saved);
     try std.testing.expectEqualStrings("# keep\r\nfont-size = 13.25\r\ncopy-on-select = false\r\nfont-family = \r\nfont-family = A\r\nfont-family = B", saved);
 }
@@ -7728,9 +8590,9 @@ test "win32 settings save preserves CRLF including multiline and appended edits,
 /// A draft that turns `copy-on-select` on, and the set naming it as the edit.
 fn settingsTestCopyOnSelectEdit(alloc: Allocator) !struct { pending: configpkg.Config, edited: SettingsEditedKeySet } {
     var pending = try configpkg.Config.default(alloc);
-    pending.@"copy-on-select" = .true;
-    var edited: SettingsEditedKeySet = .initEmpty();
-    edited.set(@intFromEnum(SettingsConfigKey.@"copy-on-select"));
+    pending.@"copy-on-select" = .clipboard;
+    var edited: SettingsEditedKeySet = .empty;
+    edited.set(@backingInt(SettingsConfigKey.@"copy-on-select"));
     return .{ .pending = pending, .edited = edited };
 }
 
@@ -7738,8 +8600,8 @@ test "win32 settings save follows a symbolic link and keeps it" {
     const alloc = std.testing.allocator;
     var scratch = try save_target.Scratch.init();
     defer scratch.deinit();
-    try scratch.tmp.dir.makeDir("dotfiles");
-    try scratch.tmp.dir.writeFile(.{ .sub_path = "dotfiles/config.ghostty", .data = "# kept\ncopy-on-select = false\n" });
+    try scratch.tmp.dir.createDir(std.testing.io, "dotfiles", .default_dir);
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dotfiles/config.ghostty", .data = "# kept\ncopy-on-select = false\n" });
     try scratch.symlink("config.ghostty", "dotfiles\\config.ghostty");
     const link = try scratch.path("config.ghostty");
     defer alloc.free(link);
@@ -7749,9 +8611,9 @@ test "win32 settings save follows a symbolic link and keeps it" {
     try persistSettings(alloc, link, &draft.pending, draft.edited, &.{}, null, null);
     // The edit landed in the file the link points at, the link is still a
     // link, and it reads the new bytes.
-    try scratch.expectContent("dotfiles/config.ghostty", "# kept\ncopy-on-select = true\n");
+    try scratch.expectContent("dotfiles/config.ghostty", "# kept\ncopy-on-select = clipboard\n");
     try std.testing.expect(try scratch.isLink("config.ghostty"));
-    try scratch.expectContent("config.ghostty", "# kept\ncopy-on-select = true\n");
+    try scratch.expectContent("config.ghostty", "# kept\ncopy-on-select = clipboard\n");
 }
 
 test "win32 settings save refuses a dangling link and leaves it alone" {
@@ -7773,7 +8635,7 @@ test "win32 settings save keeps hard links together" {
     const alloc = std.testing.allocator;
     var scratch = try save_target.Scratch.init();
     defer scratch.deinit();
-    try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "copy-on-select = false\n" });
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "copy-on-select = false\n" });
     try scratch.hardlink("dotfile", "config.ghostty");
     const path = try scratch.path("config.ghostty");
     defer alloc.free(path);
@@ -7781,8 +8643,8 @@ test "win32 settings save keeps hard links together" {
     defer draft.pending.deinit();
 
     try persistSettings(alloc, path, &draft.pending, draft.edited, &.{}, null, null);
-    try scratch.expectContent("config.ghostty", "copy-on-select = true\n");
-    try scratch.expectContent("dotfile", "copy-on-select = true\n");
+    try scratch.expectContent("config.ghostty", "copy-on-select = clipboard\n");
+    try scratch.expectContent("dotfile", "copy-on-select = clipboard\n");
     try scratch.expectNames(&.{ "config.ghostty", "dotfile" });
 }
 
@@ -7795,25 +8657,25 @@ test "win32 settings save of a profile edit and a newly appended setting keeps a
     // `copy-on-select` has no line in any of these files, so the ordinary
     // patcher appends it; the profile edit is patched after it.
     const cases = [_]Case{
-        .{ .raw = "profile-command = py: python.exe", .edits = label, .expected = "profile-command = py: python.exe\nprofile-name = py: Python\ncopy-on-select = true" },
-        .{ .raw = "# keep\r\nprofile-command = py: python.exe", .edits = label, .expected = "# keep\r\nprofile-command = py: python.exe\r\nprofile-name = py: Python\r\ncopy-on-select = true" },
-        .{ .raw = "\xef\xbb\xbf# keep\r\nprofile-command = py: python.exe", .edits = label, .expected = "\xef\xbb\xbf# keep\r\nprofile-command = py: python.exe\r\nprofile-name = py: Python\r\ncopy-on-select = true" },
-        .{ .raw = "font-size = 12", .edits = new_profile, .expected = "font-size = 12\ncopy-on-select = true\n\nprofile-command = dev: cmd.exe" },
-        .{ .raw = "# keep\r\nfont-size = 12", .edits = new_profile, .expected = "# keep\r\nfont-size = 12\r\ncopy-on-select = true\r\n\r\nprofile-command = dev: cmd.exe" },
-        .{ .raw = "\xef\xbb\xbffont-size = 12", .edits = new_profile, .expected = "\xef\xbb\xbffont-size = 12\ncopy-on-select = true\n\nprofile-command = dev: cmd.exe" },
+        .{ .raw = "profile-command = py: python.exe", .edits = label, .expected = "profile-command = py: python.exe\nprofile-name = py: Python\ncopy-on-select = clipboard" },
+        .{ .raw = "# keep\r\nprofile-command = py: python.exe", .edits = label, .expected = "# keep\r\nprofile-command = py: python.exe\r\nprofile-name = py: Python\r\ncopy-on-select = clipboard" },
+        .{ .raw = "\xef\xbb\xbf# keep\r\nprofile-command = py: python.exe", .edits = label, .expected = "\xef\xbb\xbf# keep\r\nprofile-command = py: python.exe\r\nprofile-name = py: Python\r\ncopy-on-select = clipboard" },
+        .{ .raw = "font-size = 12", .edits = new_profile, .expected = "font-size = 12\ncopy-on-select = clipboard\n\nprofile-command = dev: cmd.exe" },
+        .{ .raw = "# keep\r\nfont-size = 12", .edits = new_profile, .expected = "# keep\r\nfont-size = 12\r\ncopy-on-select = clipboard\r\n\r\nprofile-command = dev: cmd.exe" },
+        .{ .raw = "\xef\xbb\xbffont-size = 12", .edits = new_profile, .expected = "\xef\xbb\xbffont-size = 12\ncopy-on-select = clipboard\n\nprofile-command = dev: cmd.exe" },
     };
     for (cases, 0..) |case, index| {
         errdefer std.debug.print("case {d}\n", .{index});
         var scratch = try save_target.Scratch.init();
         defer scratch.deinit();
-        try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = case.raw });
+        try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = case.raw });
         const path = try scratch.path("config.ghostty");
         defer alloc.free(path);
         var draft = try settingsTestCopyOnSelectEdit(alloc);
         defer draft.pending.deinit();
         try persistSettings(alloc, path, &draft.pending, draft.edited, case.edits, null, null);
         // Compared without printing: the bytes hold command lines.
-        const saved = try scratch.tmp.dir.readFileAlloc(alloc, "config.ghostty", 1 << 20);
+        const saved = try scratch.tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 20));
         defer alloc.free(saved);
         try std.testing.expect(std.mem.eql(u8, case.expected, saved));
         // It reads back as the edits asked for.
@@ -7821,7 +8683,7 @@ test "win32 settings save of a profile edit and a newly appended setting keeps a
         defer loaded.deinit();
         try loaded.loadFile(alloc, path);
         try std.testing.expect(loaded._diagnostics.empty());
-        try std.testing.expect(loaded.@"copy-on-select" == .true);
+        try std.testing.expect(loaded.@"copy-on-select" == .clipboard);
         if (case.edits.ptr == label.ptr) {
             try std.testing.expect(std.mem.eql(u8, "Python", loaded.@"profile-name".get("py").?));
         } else try std.testing.expect(std.mem.eql(u8, "cmd.exe", loaded.@"profile-command".get("dev").?));
@@ -7829,18 +8691,18 @@ test "win32 settings save of a profile edit and a newly appended setting keeps a
     // A file that ends in a newline keeps it, and so does a save with no
     // profile edit keep a file's missing one (it used to add it).
     for ([_]struct { raw: []const u8, edits: []const Edit, expected: []const u8 }{
-        .{ .raw = "profile-command = py: python.exe\n", .edits = label, .expected = "profile-command = py: python.exe\nprofile-name = py: Python\ncopy-on-select = true\n" },
-        .{ .raw = "font-size = 12", .edits = &.{}, .expected = "font-size = 12\ncopy-on-select = true" },
+        .{ .raw = "profile-command = py: python.exe\n", .edits = label, .expected = "profile-command = py: python.exe\nprofile-name = py: Python\ncopy-on-select = clipboard\n" },
+        .{ .raw = "font-size = 12", .edits = &.{}, .expected = "font-size = 12\ncopy-on-select = clipboard" },
     }) |case| {
         var scratch = try save_target.Scratch.init();
         defer scratch.deinit();
-        try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = case.raw });
+        try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = case.raw });
         const path = try scratch.path("config.ghostty");
         defer alloc.free(path);
         var draft = try settingsTestCopyOnSelectEdit(alloc);
         defer draft.pending.deinit();
         try persistSettings(alloc, path, &draft.pending, draft.edited, case.edits, null, null);
-        const saved = try scratch.tmp.dir.readFileAlloc(alloc, "config.ghostty", 1 << 20);
+        const saved = try scratch.tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 20));
         defer alloc.free(saved);
         try std.testing.expect(std.mem.eql(u8, case.expected, saved));
     }
@@ -7854,14 +8716,14 @@ test "win32 settings save of a profile edit and a newly appended setting keeps a
 fn settingsTestProfileSave(alloc: Allocator, raw: []const u8, ordinary: bool, edits: []const @import("win32/settings_patch.zig").Edit, expected: []const u8) !configpkg.Config {
     var scratch = try save_target.Scratch.init();
     defer scratch.deinit();
-    try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = raw });
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = raw });
     const path = try scratch.path("config.ghostty");
     defer alloc.free(path);
     var draft = try settingsTestCopyOnSelectEdit(alloc);
     defer draft.pending.deinit();
-    const edited: SettingsEditedKeySet = if (ordinary) draft.edited else .initEmpty();
+    const edited: SettingsEditedKeySet = if (ordinary) draft.edited else .empty;
     try persistSettings(alloc, path, &draft.pending, edited, edits, null, null);
-    const saved = try scratch.tmp.dir.readFileAlloc(alloc, "config.ghostty", 1 << 20);
+    const saved = try scratch.tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 20));
     defer alloc.free(saved);
     try std.testing.expect(std.mem.eql(u8, expected, saved));
     var loaded = try configpkg.Config.default(alloc);
@@ -7872,12 +8734,48 @@ fn settingsTestProfileSave(alloc: Allocator, raw: []const u8, ordinary: bool, ed
     return loaded;
 }
 
+test "win32 settings a profile-list save keeps a skipped line and replaces the lines the loader read" {
+    const alloc = std.testing.allocator;
+    const order = "profile-order = cmd.exe";
+    const padded = order ++ comptime win32_repeat.repeat(" ", cli_args.LineIterator.max_line_len - order.len);
+    // The loader takes the padded line with one CR, but skips it with two.
+    // The skipped line must not take the first readable assignment's place.
+    const skipped = padded ++ "\r\r\n";
+    const raw = skipped ++ "profile-order = pwsh.exe\r\n" ++ padded ++ "\r\n";
+    var original = try configpkg.Config.default(alloc);
+    defer original.deinit();
+    try settingsTestLoadTextSkipping(&original, raw, 1);
+    const before = original.@"profile-order".list.items;
+    try std.testing.expectEqual(@as(usize, 2), before.len);
+    try std.testing.expect(std.mem.eql(u8, "pwsh.exe", before[0]));
+    try std.testing.expect(std.mem.eql(u8, "cmd.exe", before[1]));
+
+    var scratch = try save_target.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = raw });
+    const path = try scratch.path("config.ghostty");
+    defer alloc.free(path);
+    try persistSettings(alloc, path, &original, .empty, &.{
+        .{ .field = .order, .id = "", .op = .{ .list = &.{"cmd.exe"} } },
+    }, null, null);
+    const saved = try scratch.tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 20));
+    defer alloc.free(saved);
+    try std.testing.expect(std.mem.eql(u8, skipped ++ "profile-order =\r\nprofile-order = cmd.exe\r\n", saved));
+
+    var reloaded = try configpkg.Config.default(alloc);
+    defer reloaded.deinit();
+    try settingsTestLoadTextSkipping(&reloaded, saved, 1);
+    const after = reloaded.@"profile-order".list.items;
+    try std.testing.expectEqual(@as(usize, 1), after.len);
+    try std.testing.expect(std.mem.eql(u8, "cmd.exe", after[0]));
+}
+
 test "win32 settings save of a profile edit beside a setting keeps a profile line at the reader's limit that ends in a bare CR" {
     const alloc = std.testing.allocator;
     const Edit = @import("win32/settings_patch.zig").Edit;
     // A CRLF file whose last line is a 4,094-byte label and a CR, no LF:
     // 4,095 bytes as the reader holds it, which it takes.
-    const label = "x" ** 4075;
+    const label = comptime win32_repeat.repeat("x", 4075);
     const name_line = "profile-name = py: " ++ label;
     try std.testing.expectEqual(@as(usize, 4094), name_line.len);
     const raw = "profile-command = py: python.exe\r\n" ++ name_line ++ "\r";
@@ -7886,13 +8784,13 @@ test "win32 settings save of a profile edit beside a setting keeps a profile lin
         raw,
         true,
         &.{.{ .field = .folder, .id = "py", .op = .{ .set = "C:\\src" } }},
-        "profile-command = py: python.exe\r\n" ++ name_line ++ "\r\nprofile-working-directory = py: C:\\src\r\ncopy-on-select = true\r",
+        "profile-command = py: python.exe\r\n" ++ name_line ++ "\r\nprofile-working-directory = py: C:\\src\r\ncopy-on-select = clipboard\r",
     );
     defer loaded.deinit();
     // The label still loads, and so do the new lines.
     try std.testing.expect(std.mem.eql(u8, label, loaded.@"profile-name".get("py") orelse return error.TestExpectedLabel));
     try std.testing.expect(std.mem.eql(u8, "C:\\src", loaded.@"profile-working-directory".get("py").?));
-    try std.testing.expect(loaded.@"copy-on-select" == .true);
+    try std.testing.expect(loaded.@"copy-on-select" == .clipboard);
     _ = Edit;
 }
 
@@ -7918,10 +8816,10 @@ test "win32 settings save that removes a file's only line beside a new setting e
     const Edit = @import("win32/settings_patch.zig").Edit;
     const removal: []const Edit = &.{.{ .field = .command, .id = "py", .op = .delete }};
     // The bare CR was the deleted line's; the new line ends as new lines do.
-    var loaded = try settingsTestProfileSave(alloc, "profile-command = py: cmd\r", true, removal, "copy-on-select = true\r\n");
+    var loaded = try settingsTestProfileSave(alloc, "profile-command = py: cmd\r", true, removal, "copy-on-select = clipboard\r\n");
     defer loaded.deinit();
     try std.testing.expect(loaded.@"profile-command".get("py") == null);
-    try std.testing.expect(loaded.@"copy-on-select" == .true);
+    try std.testing.expect(loaded.@"copy-on-select" == .clipboard);
     // A file whose only line goes, with nothing else saved, is empty.
     var empty = try settingsTestProfileSave(alloc, "profile-command = py: cmd", false, removal, "");
     defer empty.deinit();
@@ -7932,16 +8830,16 @@ test "win32 settings save beside a setting that deletes the final profile line l
     const Edit = @import("win32/settings_patch.zig").Edit;
     const removal: []const Edit = &.{.{ .field = .command, .id = "py", .op = .delete }};
     for ([_][2][]const u8{
-        .{ "font-size = 12\nprofile-command = py: cmd", "font-size = 12\ncopy-on-select = true\n" },
-        .{ "font-size = 12\r\nprofile-command = py: cmd", "font-size = 12\r\ncopy-on-select = true\r\n" },
-        .{ "\xef\xbb\xbffont-size = 12\r\nprofile-command = py: cmd", "\xef\xbb\xbffont-size = 12\r\ncopy-on-select = true\r\n" },
-        .{ "font-size = 12\r\nprofile-command = py: cmd\r", "font-size = 12\r\ncopy-on-select = true\r\n" },
-        .{ "font-size = 12\r\nprofile-command = py: cmd\r\n", "font-size = 12\r\ncopy-on-select = true\r\n" },
+        .{ "font-size = 12\nprofile-command = py: cmd", "font-size = 12\ncopy-on-select = clipboard\n" },
+        .{ "font-size = 12\r\nprofile-command = py: cmd", "font-size = 12\r\ncopy-on-select = clipboard\r\n" },
+        .{ "\xef\xbb\xbffont-size = 12\r\nprofile-command = py: cmd", "\xef\xbb\xbffont-size = 12\r\ncopy-on-select = clipboard\r\n" },
+        .{ "font-size = 12\r\nprofile-command = py: cmd\r", "font-size = 12\r\ncopy-on-select = clipboard\r\n" },
+        .{ "font-size = 12\r\nprofile-command = py: cmd\r\n", "font-size = 12\r\ncopy-on-select = clipboard\r\n" },
     }) |case| {
         var loaded = try settingsTestProfileSave(alloc, case[0], true, removal, case[1]);
         defer loaded.deinit();
         try std.testing.expect(loaded.@"profile-command".get("py") == null);
-        try std.testing.expect(loaded.@"copy-on-select" == .true);
+        try std.testing.expect(loaded.@"copy-on-select" == .clipboard);
     }
 }
 
@@ -7956,7 +8854,7 @@ test "win32 settings save that keeps a file's unterminated last line, changed in
         .{ .raw = "font-size = 12\nprofile-command = py: cmd", .ordinary = false, .edits = command, .expected = "font-size = 12\nprofile-command = py: cmd2" },
         .{ .raw = "font-size = 12\r\nprofile-command = py: cmd\r", .ordinary = false, .edits = command, .expected = "font-size = 12\r\nprofile-command = py: cmd2\r" },
         // Changed in place, a setting after it.
-        .{ .raw = "font-size = 12\nprofile-command = py: cmd", .ordinary = true, .edits = command, .expected = "font-size = 12\nprofile-command = py: cmd2\ncopy-on-select = true" },
+        .{ .raw = "font-size = 12\nprofile-command = py: cmd", .ordinary = true, .edits = command, .expected = "font-size = 12\nprofile-command = py: cmd2\ncopy-on-select = clipboard" },
         // Kept, a profile after it.
         .{ .raw = "font-size = 12\r\nfont-family = x", .ordinary = false, .edits = new_profile, .expected = "font-size = 12\r\nfont-family = x\r\n\r\nprofile-command = dev: cmd.exe" },
         .{ .raw = "profile-command = py: cmd\r", .ordinary = false, .edits = new_profile, .expected = "profile-command = py: cmd\r\n\r\nprofile-command = dev: cmd.exe\r" },
@@ -8003,13 +8901,13 @@ test "win32 settings save of a removal whose loaded variable name holds a NUL st
     }) |edits| {
         var scratch = try save_target.Scratch.init();
         defer scratch.deinit();
-        try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = raw });
+        try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = raw });
         const path = try scratch.path("config.ghostty");
         defer alloc.free(path);
         var pending = try configpkg.Config.default(alloc);
         defer pending.deinit();
-        try std.testing.expectError(error.SerializeFailed, persistSettings(alloc, path, &pending, .initEmpty(), edits, null, null));
-        const after = try scratch.tmp.dir.readFileAlloc(alloc, "config.ghostty", 1 << 16);
+        try std.testing.expectError(error.SerializeFailed, persistSettings(alloc, path, &pending, .empty, edits, null, null));
+        const after = try scratch.tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 16));
         defer alloc.free(after);
         try std.testing.expect(std.mem.eql(u8, raw, after));
     }
@@ -8047,20 +8945,20 @@ test "win32 settings save of ordinary settings alone keeps a file's missing fina
     const alloc = std.testing.allocator;
     // The reader holds a 4,094-byte line ending in a CR, which it takes; a
     // CRLF after that CR would make it 4,096 bytes, which it skips.
-    const long = "font-family = " ++ "x" ** (4094 - "font-family = ".len);
+    const long = "font-family = " ++ comptime win32_repeat.repeat("x", (4094 - "font-family = ".len));
     for ([_][2][]const u8{
-        .{ "font-size = 12", "font-size = 12\ncopy-on-select = true" },
-        .{ "# keep\r\nfont-size = 12", "# keep\r\nfont-size = 12\r\ncopy-on-select = true" },
-        .{ "\xef\xbb\xbffont-size = 12", "\xef\xbb\xbffont-size = 12\ncopy-on-select = true" },
-        .{ "font-size = 12\r\n" ++ long ++ "\r", "font-size = 12\r\n" ++ long ++ "\r\ncopy-on-select = true\r" },
+        .{ "font-size = 12", "font-size = 12\ncopy-on-select = clipboard" },
+        .{ "# keep\r\nfont-size = 12", "# keep\r\nfont-size = 12\r\ncopy-on-select = clipboard" },
+        .{ "\xef\xbb\xbffont-size = 12", "\xef\xbb\xbffont-size = 12\ncopy-on-select = clipboard" },
+        .{ "font-size = 12\r\n" ++ long ++ "\r", "font-size = 12\r\n" ++ long ++ "\r\ncopy-on-select = clipboard\r" },
         // Changed in place, it stays the last line with no line ending.
-        .{ "font-size = 12\ncopy-on-select = false", "font-size = 12\ncopy-on-select = true" },
+        .{ "font-size = 12\ncopy-on-select = false", "font-size = 12\ncopy-on-select = clipboard" },
         // A file that ends in one keeps it.
-        .{ "font-size = 12\n", "font-size = 12\ncopy-on-select = true\n" },
+        .{ "font-size = 12\n", "font-size = 12\ncopy-on-select = clipboard\n" },
     }) |case| {
         var loaded = try settingsTestProfileSave(alloc, case[0], true, &.{}, case[1]);
         defer loaded.deinit();
-        try std.testing.expect(loaded.@"copy-on-select" == .true);
+        try std.testing.expect(loaded.@"copy-on-select" == .clipboard);
         try std.testing.expect(loaded.@"font-size" == 12);
     }
 }
@@ -8077,22 +8975,22 @@ test "win32 settings save writes no NUL, with or without a profile edit, and lea
     // the file-end step's own check skips): `patchProfileEdits` refuses it,
     // and the save stops before it writes.
     const profiles = "profile-command = py: python.exe\n";
-    try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = profiles });
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = profiles });
     const folder: []const @import("win32/settings_patch.zig").Edit = &.{.{ .field = .folder, .id = "py", .op = .{ .set = "C:\\a\x00b" } }};
-    try std.testing.expectError(error.SerializeFailed, persistSettings(alloc, path, &pending, .initEmpty(), folder, null, null));
-    const after_profiles = try scratch.tmp.dir.readFileAlloc(alloc, "config.ghostty", 1 << 16);
+    try std.testing.expectError(error.SerializeFailed, persistSettings(alloc, path, &pending, .empty, folder, null, null));
+    const after_profiles = try scratch.tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 16));
     defer alloc.free(after_profiles);
     try std.testing.expect(std.mem.eql(u8, profiles, after_profiles));
     // An ordinary setting whose value holds one, which nothing in the
     // window lets through and only the check on the final text looks for:
     // stopped the same way.
     const raw = "font-size = 12\n";
-    try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = raw });
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = raw });
     try pending.@"font-family".parseCLI(pending._arena.?.allocator(), "a\x00b");
-    var edited: SettingsEditedKeySet = .initEmpty();
-    edited.set(@intFromEnum(SettingsConfigKey.@"font-family"));
+    var edited: SettingsEditedKeySet = .empty;
+    edited.set(@backingInt(SettingsConfigKey.@"font-family"));
     try std.testing.expectError(error.SerializeFailed, persistSettings(alloc, path, &pending, edited, &.{}, null, null));
-    const after = try scratch.tmp.dir.readFileAlloc(alloc, "config.ghostty", 1 << 16);
+    const after = try scratch.tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 16));
     defer alloc.free(after);
     try std.testing.expect(std.mem.eql(u8, raw, after));
 }
@@ -8108,8 +9006,8 @@ test "win32 settings disk check stops an ordinary save on an included file whose
     defer same.deinit();
     var detail: win32_settings.FailureDetail = .{};
     defer detail.clear(alloc);
-    var edited: SettingsEditedKeySet = .initEmpty();
-    edited.set(@intFromEnum(SettingsConfigKey.@"font-size"));
+    var edited: SettingsEditedKeySet = .empty;
+    edited.set(@backingInt(SettingsConfigKey.@"font-size"));
     try std.testing.expectError(error.FileUnopenable, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, edited));
     try std.testing.expect(std.mem.eql(u8, "the included file C:\\noctty-test\\more.conf", detail.text orelse return error.TestExpectedDetail));
     // A whole read: no problem, and no conflict.
@@ -8118,23 +9016,23 @@ test "win32 settings disk check stops an ordinary save on an included file whose
     var reader: std.Io.Reader = .fixed("font-size = 13\n");
     try whole.loadReader(alloc, &reader, "C:\\noctty-test\\more.conf");
     detail.clear(alloc);
-    try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &whole, .{}, .initEmpty()));
+    try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &whole, .{}, .empty));
 }
 
 test "win32 settings disk check stops a save when the config cannot be put in the app's light/dark state" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "light", .data = "font-size = 13\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "font-size = 14\n" });
-    const light = try tmp.dir.realpathAlloc(alloc, "light");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "font-size = 13\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "font-size = 14\n" });
+    const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
     defer alloc.free(light);
-    const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+    const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
     defer alloc.free(dark);
     const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\n", .{ light, dark });
     defer alloc.free(text);
-    try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "config");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
     defer alloc.free(path);
     // Loaded in the light state, by an allocator that fails from the switch
     // to dark on.
@@ -8150,25 +9048,25 @@ test "win32 settings disk check stops a save when the config cannot be put in th
     defer detail.clear(alloc);
     failing.fail_index = failing.alloc_index;
     // Not judged on the light reading instead: the save stops.
-    try std.testing.expectError(error.OutOfMemory, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{ .theme = .dark }, .initEmpty()));
+    try std.testing.expectError(error.OutOfMemory, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{ .theme = .dark }, .empty));
     // In the state it was loaded in there is no switch to fail.
-    try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .initEmpty()));
+    try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .empty));
 }
 
 test "win32 settings disk check stops a save on a theme that does not decode, in the state that reads it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "light", .data = "font-size = 13\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "\xff\xfe\x00\xd8a\x00" });
-    const light = try tmp.dir.realpathAlloc(alloc, "light");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "font-size = 13\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "\xff\xfe\x00\xd8a\x00" });
+    const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
     defer alloc.free(light);
-    const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+    const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
     defer alloc.free(dark);
     const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\n", .{ light, dark });
     defer alloc.free(text);
-    try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "config");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
     defer alloc.free(path);
     var disk = try configpkg.Config.default(alloc);
     defer disk.deinit();
@@ -8180,29 +9078,29 @@ test "win32 settings disk check stops a save on a theme that does not decode, in
     var detail: win32_settings.FailureDetail = .{};
     defer detail.clear(alloc);
     // The app runs dark: the save's reload would skip the dark theme whole.
-    try std.testing.expectError(error.UnsupportedEncoding, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{ .theme = .dark }, .initEmpty()));
+    try std.testing.expectError(error.UnsupportedEncoding, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{ .theme = .dark }, .empty));
     const expected = try std.fmt.allocPrint(alloc, "the file {s}", .{dark});
     defer alloc.free(expected);
     try std.testing.expect(std.mem.eql(u8, expected, detail.text orelse return error.TestExpectedDetail));
     // Light reads the light theme alone.
     detail.clear(alloc);
-    try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .initEmpty()));
+    try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .empty));
 }
 
 test "win32 settings disk check does not stop a save on a theme only the other light/dark state reads" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "light", .data = "font-size = 13\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "font-size = 14\n" });
-    const light = try tmp.dir.realpathAlloc(alloc, "light");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "font-size = 13\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "font-size = 14\n" });
+    const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
     defer alloc.free(light);
-    const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+    const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
     defer alloc.free(dark);
     const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\n", .{ light, dark });
     defer alloc.free(text);
-    try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "config");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
     defer alloc.free(path);
     var same = try configpkg.Config.default(alloc);
     defer same.deinit();
@@ -8212,7 +9110,7 @@ test "win32 settings disk check does not stop a save on a theme only the other l
     {
         // The light theme is UTF-16 that does not decode; the load reads it,
         // in the light state `Config.load` loads in.
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "\xff\xfe\x00\xd8a\x00" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "\xff\xfe\x00\xd8a\x00" });
         var disk = try configpkg.Config.default(alloc);
         defer disk.deinit();
         try disk.loadFile(alloc, path);
@@ -8220,10 +9118,10 @@ test "win32 settings disk check does not stop a save on a theme only the other l
         try disk.finalize();
         // The app runs dark: the save's reload reads the dark theme alone,
         // which decodes.
-        try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, dark_state, .initEmpty()));
+        try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, dark_state, .empty));
         try std.testing.expect(detail.text == null);
         // In the light state the reload would skip the light theme whole.
-        try std.testing.expectError(error.UnsupportedEncoding, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .initEmpty()));
+        try std.testing.expectError(error.UnsupportedEncoding, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .empty));
         const expected = try std.fmt.allocPrint(alloc, "the file {s}", .{light});
         defer alloc.free(expected);
         try std.testing.expect(std.mem.eql(u8, expected, detail.text orelse return error.TestExpectedDetail));
@@ -8231,9 +9129,9 @@ test "win32 settings disk check does not stop a save on a theme only the other l
     {
         // The light theme decodes, and another program holds it with no
         // sharing: it does not open, for the load or the probe.
-        try tmp.dir.writeFile(.{ .sub_path = "light", .data = "font-size = 13\n" });
-        const wide = try std.os.windows.sliceToPrefixedFileW(null, light);
-        const handle = std.os.windows.kernel32.CreateFileW(wide.span().ptr, std.os.windows.GENERIC_READ, 0, null, std.os.windows.OPEN_EXISTING, 0, null);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "font-size = 13\n" });
+        const wide = try prefixed_path.sliceToPrefixedFileW(light);
+        const handle = sys.CreateFileW(wide.span().ptr, win32_types.GENERIC_READ, 0, null, win32_types.OPEN_EXISTING, 0, null);
         if (handle == std.os.windows.INVALID_HANDLE_VALUE) return error.CouldNotHoldFile;
         defer std.os.windows.CloseHandle(handle);
         var disk = try configpkg.Config.default(alloc);
@@ -8242,9 +9140,9 @@ test "win32 settings disk check does not stop a save on a theme only the other l
         try disk.loadRecursiveFiles(alloc);
         try disk.finalize();
         detail.clear(alloc);
-        try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, dark_state, .initEmpty()));
+        try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, dark_state, .empty));
         try std.testing.expect(detail.text == null);
-        try std.testing.expectError(error.FileUnopenable, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .initEmpty()));
+        try std.testing.expectError(error.FileUnopenable, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .empty));
         const expected = try std.fmt.allocPrint(alloc, "the theme file {s}", .{light});
         defer alloc.free(expected);
         try std.testing.expect(std.mem.eql(u8, expected, detail.text orelse return error.TestExpectedDetail));
@@ -8255,8 +9153,8 @@ test "win32 settings disk check stops a save on a default config file that will 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "font-size = 13\n" });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "font-size = 13\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
     var same = try configpkg.Config.default(alloc);
     defer same.deinit();
@@ -8264,14 +9162,14 @@ test "win32 settings disk check stops a save on a default config file that will 
     defer detail.clear(alloc);
     {
         // Held with no sharing: it does not open.
-        const wide = try std.os.windows.sliceToPrefixedFileW(null, path);
-        const handle = std.os.windows.kernel32.CreateFileW(wide.span().ptr, std.os.windows.GENERIC_READ, 0, null, std.os.windows.OPEN_EXISTING, 0, null);
+        const wide = try prefixed_path.sliceToPrefixedFileW(path);
+        const handle = sys.CreateFileW(wide.span().ptr, win32_types.GENERIC_READ, 0, null, win32_types.OPEN_EXISTING, 0, null);
         if (handle == std.os.windows.INVALID_HANDLE_VALUE) return error.CouldNotHoldFile;
         defer std.os.windows.CloseHandle(handle);
         var disk = try configpkg.Config.default(alloc);
         defer disk.deinit();
         _ = disk.loadOptionalFile(alloc, path);
-        try std.testing.expectError(error.FileUnopenable, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .initEmpty()));
+        try std.testing.expectError(error.FileUnopenable, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .empty));
         const expected = try std.fmt.allocPrint(alloc, "the config file {s}", .{path});
         defer alloc.free(expected);
         try std.testing.expect(std.mem.eql(u8, expected, detail.text orelse return error.TestExpectedDetail));
@@ -8279,13 +9177,13 @@ test "win32 settings disk check stops a save on a default config file that will 
     {
         // Byte-range locked: it opens, and its read fails. Named as the
         // config file it is, not as an include.
-        var lock = try tmp.dir.openFile("config.ghostty", .{ .mode = .read_write, .lock = .exclusive });
-        defer lock.close();
+        var lock = try tmp.dir.openFile(std.testing.io, "config.ghostty", .{ .mode = .read_write, .lock = .exclusive });
+        defer lock.close(std.testing.io);
         var disk = try configpkg.Config.default(alloc);
         defer disk.deinit();
         _ = disk.loadOptionalFile(alloc, path);
         detail.clear(alloc);
-        try std.testing.expectError(error.FileUnopenable, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .initEmpty()));
+        try std.testing.expectError(error.FileUnopenable, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .empty));
         const expected = try std.fmt.allocPrint(alloc, "the config file {s}", .{path});
         defer alloc.free(expected);
         try std.testing.expect(std.mem.eql(u8, expected, detail.text orelse return error.TestExpectedDetail));
@@ -8295,23 +9193,23 @@ test "win32 settings disk check stops a save on a default config file that will 
     defer disk.deinit();
     try std.testing.expectEqual(configpkg.Config.OptionalFileAction.loaded, disk.loadOptionalFile(alloc, path));
     detail.clear(alloc);
-    try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .initEmpty()));
+    try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .empty));
 }
 
 test "win32 settings disk check stops an ordinary save on the theme of the app's light/dark state whose read failed" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "light", .data = "font-size = 13\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "dark", .data = "font-size = 14\n" });
-    const light = try tmp.dir.realpathAlloc(alloc, "light");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "light", .data = "font-size = 13\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dark", .data = "font-size = 14\n" });
+    const light = try tmp.dir.realPathFileAlloc(std.testing.io, "light", alloc);
     defer alloc.free(light);
-    const dark = try tmp.dir.realpathAlloc(alloc, "dark");
+    const dark = try tmp.dir.realPathFileAlloc(std.testing.io, "dark", alloc);
     defer alloc.free(dark);
     const text = try std.fmt.allocPrint(alloc, "theme = light:{s},dark:{s}\n", .{ light, dark });
     defer alloc.free(text);
-    try tmp.dir.writeFile(.{ .sub_path = "config", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "config");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
     defer alloc.free(path);
     // Loaded as `Config.load` loads it, in the light state.
     var disk = try configpkg.Config.default(alloc);
@@ -8328,26 +9226,26 @@ test "win32 settings disk check stops an ordinary save on the theme of the app's
     {
         // Another program locks the dark theme's bytes: it opens, which the
         // probe sees, and its read fails, which only the dark reading reads.
-        var lock = try tmp.dir.openFile("dark", .{ .mode = .read_write, .lock = .exclusive });
-        defer lock.close();
-        try std.testing.expectError(error.FileUnopenable, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, dark_state, .initEmpty()));
+        var lock = try tmp.dir.openFile(std.testing.io, "dark", .{ .mode = .read_write, .lock = .exclusive });
+        defer lock.close(std.testing.io);
+        try std.testing.expectError(error.FileUnopenable, settingsDiskVerdict(alloc, &detail, &same, &same, &disk, dark_state, .empty));
         const expected = try std.fmt.allocPrint(alloc, "the theme file {s}", .{dark});
         defer alloc.free(expected);
         try std.testing.expect(std.mem.eql(u8, expected, detail.text orelse return error.TestExpectedDetail));
         // In the light state the reload reads the light theme alone.
         detail.clear(alloc);
-        try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .initEmpty()));
+        try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, .{}, .empty));
     }
     // Read whole: no problem.
     detail.clear(alloc);
-    try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, dark_state, .initEmpty()));
+    try std.testing.expect(!try settingsDiskVerdict(alloc, &detail, &same, &same, &disk, dark_state, .empty));
 }
 
 test "win32 settings save does not write over bytes another program appends while the save reads the file last" {
     const alloc = std.testing.allocator;
     var scratch = try save_target.Scratch.init();
     defer scratch.deinit();
-    try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "font-size = 12\n" });
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "font-size = 12\n" });
     const path = try scratch.path("config.ghostty");
     defer alloc.free(path);
     const Append = struct {
@@ -8358,10 +9256,13 @@ test "win32 settings save does not write over bytes another program appends whil
         }
         fn append() void {
             save_target.test_during_read = null;
-            const file = std.fs.openFileAbsolute(target, .{ .mode = .read_write }) catch return;
-            defer file.close();
-            file.seekFromEnd(0) catch return;
-            file.writeAll("font-family = Other\n") catch return;
+            const file = std.Io.Dir.openFileAbsolute(std.testing.io, target, .{ .mode = .read_write }) catch return;
+            defer file.close(std.testing.io);
+            // 0.15's seekFromEnd(0) and writeAll: a streaming writer seeked
+            // to the end (0.17's File has no seek of its own).
+            var appender = file.writerStreaming(std.testing.io, &.{});
+            appender.seekTo(file.length(std.testing.io) catch return) catch return;
+            appender.interface.writeAll("font-family = Other\n") catch return;
         }
     };
     Append.target = path;
@@ -8373,7 +9274,7 @@ test "win32 settings save does not write over bytes another program appends whil
     var draft = try settingsTestCopyOnSelectEdit(alloc);
     defer draft.pending.deinit();
     try std.testing.expectError(error.DiskChanged, persistSettings(alloc, path, &draft.pending, draft.edited, &.{}, null, null));
-    const after = try scratch.tmp.dir.readFileAlloc(alloc, "config.ghostty", 1 << 16);
+    const after = try scratch.tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 16));
     defer alloc.free(after);
     try std.testing.expectEqualStrings("font-size = 12\nfont-family = Other\n", after);
 }
@@ -8386,23 +9287,23 @@ test "win32 settings save writes no file larger than the next save could read" {
     defer alloc.free(path);
     // Comment lines up to a few bytes under the cap, which a save reads.
     {
-        const file = try scratch.tmp.dir.createFile("config.ghostty", .{});
-        defer file.close();
+        const file = try scratch.tmp.dir.createFile(std.testing.io, "config.ghostty", .{});
+        defer file.close(std.testing.io);
         var buf: [4096]u8 = undefined;
-        var writer = file.writer(&buf);
-        const line = "#" ++ "x" ** 4094 ++ "\n";
+        var writer = file.writer(std.testing.io, &buf);
+        const line = "#" ++ comptime win32_repeat.repeat("x", 4094) ++ "\n";
         var left: usize = save_target.max_bytes - 8;
         while (left >= line.len) : (left -= line.len) try writer.interface.writeAll(line);
         try writer.interface.splatByteAll('#', left - 1);
         try writer.interface.writeAll("\n");
         try writer.interface.flush();
     }
-    try std.testing.expectEqual(@as(u64, save_target.max_bytes - 8), (try scratch.tmp.dir.statFile("config.ghostty")).size);
+    try std.testing.expectEqual(@as(u64, save_target.max_bytes - 8), (try scratch.tmp.dir.statFile(std.testing.io, "config.ghostty", .{})).size);
     // A setting added at its end would take it past the cap: not written.
     var draft = try settingsTestCopyOnSelectEdit(alloc);
     defer draft.pending.deinit();
     try std.testing.expectError(error.SerializeFailed, persistSettings(alloc, path, &draft.pending, draft.edited, &.{}, null, null));
-    try std.testing.expectEqual(@as(u64, save_target.max_bytes - 8), (try scratch.tmp.dir.statFile("config.ghostty")).size);
+    try std.testing.expectEqual(@as(u64, save_target.max_bytes - 8), (try scratch.tmp.dir.statFile(std.testing.io, "config.ghostty", .{})).size);
 }
 
 test "win32 settings save writes a config only the extended path form reaches" {
@@ -8414,15 +9315,15 @@ test "win32 settings save writes a config only the extended path form reaches" {
     // when it is already there.
     const dotted = try std.fmt.allocPrint(alloc, "\\\\?\\{s}\\config.", .{scratch.root});
     defer alloc.free(dotted);
-    try std.fs.cwd().writeFile(.{ .sub_path = dotted, .data = "# kept\ncopy-on-select = false\n" });
-    try scratch.tmp.dir.writeFile(.{ .sub_path = "config", .data = "sibling\n" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = dotted, .data = "# kept\ncopy-on-select = false\n" });
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "sibling\n" });
     var draft = try settingsTestCopyOnSelectEdit(alloc);
     defer draft.pending.deinit();
 
     try persistSettings(alloc, dotted, &draft.pending, draft.edited, &.{}, null, null);
-    const written = try std.fs.cwd().readFileAlloc(alloc, dotted, 1024);
+    const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, dotted, alloc, .limited(1024));
     defer alloc.free(written);
-    try std.testing.expectEqualStrings("# kept\ncopy-on-select = true\n", written);
+    try std.testing.expectEqualStrings("# kept\ncopy-on-select = clipboard\n", written);
     try scratch.expectContent("config", "sibling\n");
     try scratch.expectNames(&.{ "config", "config." });
 }
@@ -8437,7 +9338,7 @@ test "win32 settings first save creates the file and its folder" {
     defer draft.pending.deinit();
 
     try persistSettings(alloc, path, &draft.pending, draft.edited, &.{}, null, null);
-    try scratch.expectContent("new-dir/custom.conf", "copy-on-select = true\n");
+    try scratch.expectContent("new-dir/custom.conf", "copy-on-select = clipboard\n");
 }
 
 test "win32 settings save refuses UTF-16 text and leaves the file as it was" {
@@ -8467,7 +9368,7 @@ test "win32 settings save refuses UTF-16 text and leaves the file as it was" {
     };
     for (refused) |case| {
         const bytes = case.bytes;
-        try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = bytes });
+        try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = bytes });
         detail.clear(alloc);
         try std.testing.expectError(case.err, persistSettings(alloc, path, &draft.pending, draft.edited, &.{}, &detail, null));
         // The status line is told which file.
@@ -8479,9 +9380,9 @@ test "win32 settings save refuses UTF-16 text and leaves the file as it was" {
     // Text in an ASCII-compatible encoding is patched line by line, so a UTF-8
     // byte order mark and a legacy code page (byte 0xE9 is an accented "e")
     // survive the save.
-    try scratch.tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = "\xef\xbb\xbf# caf\xe9\ncopy-on-select = false\n" });
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = "\xef\xbb\xbf# caf\xe9\ncopy-on-select = false\n" });
     try persistSettings(alloc, path, &draft.pending, draft.edited, &.{}, null, null);
-    try scratch.expectContent("config.ghostty", "\xef\xbb\xbf# caf\xe9\ncopy-on-select = true\n");
+    try scratch.expectContent("config.ghostty", "\xef\xbb\xbf# caf\xe9\ncopy-on-select = clipboard\n");
 }
 
 test "win32 settings text is patchable unless a UTF-16 or UTF-32 marker or NUL says it is not" {
@@ -8500,10 +9401,10 @@ test "win32 settings clone does not edit include or shader paths" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const raw = "config-file = extra.conf\nconfig-file = ?optional.conf\ncustom-shader = shader.glsl\nfont-size = 13.25\nbackground-opacity = 0.875\ncopy-on-select = false\n";
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = raw });
-    try tmp.dir.writeFile(.{ .sub_path = "extra.conf", .data = "config-file = nested.conf\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "nested.conf", .data = "cursor-style = block\n" });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = raw });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "extra.conf", .data = "config-file = nested.conf\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "nested.conf", .data = "cursor-style = block\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
     var original = try configpkg.Config.default(alloc);
     defer original.deinit();
@@ -8513,13 +9414,13 @@ test "win32 settings clone does not edit include or shader paths" {
     var pending = try original.clone(alloc);
     defer pending.deinit();
     try std.testing.expectEqual(@as(usize, 0), settingsUserEditedKeys(&original, &pending).count());
-    pending.@"copy-on-select" = .true;
+    pending.@"copy-on-select" = .clipboard;
     const edited = settingsUserEditedKeys(&original, &pending);
     try std.testing.expectEqual(@as(usize, 1), edited.count());
-    var out: std.ArrayListUnmanaged(u8) = .{};
+    var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(alloc);
     try patchOrAppendEdits(alloc, raw, &pending, edited, &out);
-    try std.testing.expectEqualStrings("config-file = extra.conf\nconfig-file = ?optional.conf\ncustom-shader = shader.glsl\nfont-size = 13.25\nbackground-opacity = 0.875\ncopy-on-select = true\n", out.items);
+    try std.testing.expectEqualStrings("config-file = extra.conf\nconfig-file = ?optional.conf\ncustom-shader = shader.glsl\nfont-size = 13.25\nbackground-opacity = 0.875\ncopy-on-select = clipboard\n", out.items);
 }
 
 test "win32 settings every editable key round trips through a file" {
@@ -8532,8 +9433,8 @@ test "win32 settings every editable key round trips through a file" {
     try settingsTestLoadText(&pending, @import("win32_settings_fields.zig").round_trip_config);
     inline for (win32_settings.editable_keys) |key| {
         try std.testing.expect(defaults.changed(&pending, key));
-        var edited: SettingsEditedKeySet = .initEmpty();
-        edited.set(@intFromEnum(key));
+        var edited: SettingsEditedKeySet = .empty;
+        edited.set(@backingInt(key));
         var old: std.Io.Writer.Allocating = .init(alloc);
         defer old.deinit();
         const value = @field(defaults, @tagName(key));
@@ -8541,7 +9442,7 @@ test "win32 settings every editable key round trips through a file" {
         const duplicates = try std.fmt.allocPrint(alloc, "# preserve this comment\n{s}# between duplicates\r\n{s}", .{ old.written(), old.written() });
         defer alloc.free(duplicates);
         for ([_][]const u8{ "# preserve this comment\n", old.written(), duplicates }) |raw| {
-            var out: std.ArrayListUnmanaged(u8) = .{};
+            var out: std.ArrayListUnmanaged(u8) = .empty;
             defer out.deinit(alloc);
             try patchOrAppendEdits(alloc, raw, &pending, edited, &out);
             var loaded = try configpkg.Config.default(alloc);
@@ -8558,13 +9459,13 @@ test "win32 settings every editable key round trips through a file" {
 
 /// The lines of `text` that do not assign `key`, each with its line ending.
 fn settingsTestOtherLines(alloc: Allocator, text: []const u8, key: SettingsConfigKey) !std.ArrayListUnmanaged([]const u8) {
-    var lines: std.ArrayListUnmanaged([]const u8) = .{};
+    var lines: std.ArrayListUnmanaged([]const u8) = .empty;
     errdefer lines.deinit(alloc);
     var start: usize = 0;
     while (start < text.len) {
         const end = if (std.mem.indexOfScalarPos(u8, text, start, '\n')) |newline| newline + 1 else text.len;
         const line = text[start..end];
-        if (settingsAssignmentKey(std.mem.trimRight(u8, line, "\r\n")) != key) try lines.append(alloc, line);
+        if (settingsAssignmentKey(std.mem.trimEnd(u8, line, "\r\n")) != key) try lines.append(alloc, line);
         start = end;
     }
     return lines;
@@ -8573,7 +9474,7 @@ fn settingsTestOtherLines(alloc: Allocator, text: []const u8, key: SettingsConfi
 fn settingsTestKeyLines(text: []const u8, key: SettingsConfigKey) usize {
     var count: usize = 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| count += @intFromBool(settingsAssignmentKey(std.mem.trimRight(u8, line, "\r")) == key);
+    while (lines.next()) |line| count += @intFromBool(settingsAssignmentKey(std.mem.trimEnd(u8, line, "\r")) == key);
     return count;
 }
 
@@ -8599,7 +9500,7 @@ test "win32 settings a reset of each kind of field saves its default and leaves 
     try settingsTestLoadText(&original, text);
     var defaults = try configpkg.Config.default(alloc);
     defer defaults.deinit();
-    var kinds: std.EnumSet(field_model.Kind) = .initEmpty();
+    var kinds: std.EnumSet(field_model.Kind) = .empty;
     inline for (field_model.form_fields) |row| if (comptime row.resettable()) {
         errdefer std.debug.print("settings reset of {s}\n", .{row.native.binding});
         kinds.insert(row.descriptor.kind);
@@ -8610,7 +9511,7 @@ test "win32 settings a reset of each kind of field saves its default and leaves 
         // A reset is an edit of its key alone.
         const edited = settingsUserEditedKeys(&original, &pending);
         try std.testing.expectEqual(@as(usize, 1), edited.count());
-        try std.testing.expect(edited.isSet(@intFromEnum(key)));
+        try std.testing.expect(edited.isSet(@backingInt(key)));
 
         const saved = try settingsTestSave(alloc, text, &original, &pending);
         defer alloc.free(saved);
@@ -8637,6 +9538,409 @@ test "win32 settings a reset of each kind of field saves its default and leaves 
     inline for (comptime std.enums.values(field_model.Kind)) |kind| {
         try std.testing.expect(kinds.contains(kind));
     }
+}
+
+test "win32 settings a save rewrites the last assignment of either spelling, so a reload gives the saved value" {
+    const alloc = std.testing.allocator;
+    // Before Ghostty 1.4's rename, Settings wrote `scrollback-limit`; the
+    // loader still takes it, and `background-blur-radius`, as plain
+    // renames. The last line of either spelling is the one in effect, so
+    // it is the one the save rewrites, with the name Settings writes.
+    const Case = struct { source: []const u8, edit: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        .{
+            .source = "# keep\nscrollback-limit = 2000\nfont-size = 13\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "# keep\nscrollback-limit-bytes = 5000\nfont-size = 13\n",
+        },
+        .{
+            .source = "scrollback-limit-bytes = 1000\nscrollback-limit = 2000\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 1000\nscrollback-limit-bytes = 5000\n",
+        },
+        .{
+            .source = "scrollback-limit = 2000\r\nscrollback-limit-bytes = 1000\r\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit = 2000\r\nscrollback-limit-bytes = 5000\r\n",
+        },
+        .{
+            .source = "background-blur = false\n  background-blur-radius = 20\n",
+            .edit = "background-blur = true\n",
+            .saved = "background-blur = false\n  background-blur = true\n",
+        },
+        // A line that starts with a CR (an LF-CR file) is one the loader
+        // reads, CR trimmed, so it is the last assignment, under either
+        // name.
+        .{
+            .source = "scrollback-limit = 2000\n\rscrollback-limit = 3000\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit = 2000\nscrollback-limit-bytes = 5000\n",
+        },
+        .{
+            .source = "scrollback-limit-bytes = 2000\n\rscrollback-limit-bytes = 3000\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 2000\nscrollback-limit-bytes = 5000\n",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("settings compatibility save of: {s}\n", .{case.source});
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        try settingsTestLoadText(&original, case.source);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try settingsTestLoadText(&pending, case.edit);
+        const edited = settingsUserEditedKeys(&original, &pending);
+        try std.testing.expectEqual(@as(usize, 1), edited.count());
+
+        const saved = try settingsTestSave(alloc, case.source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(case.saved, saved);
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        inline for (win32_settings.editable_keys) |key| {
+            try std.testing.expect(!pending.changed(&reloaded, key));
+        }
+    }
+}
+
+test "win32 settings a save keeps a rewritten line no longer than the loader reads" {
+    const alloc = std.testing.allocator;
+    const max = cli_args.LineIterator.max_line_len;
+    const legacy = "scrollback-limit = 2000";
+    const short = "scrollback-limit-bytes = 1";
+    const saved_line = "scrollback-limit-bytes = 5000";
+    const Case = struct { source: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        // A line at the limit under the old name: with its indent, the
+        // longer name would make a line the loader skips, so the indent goes.
+        .{ .source = (comptime win32_repeat.repeat(" ", max - legacy.len)) ++ legacy ++ "\n", .saved = saved_line ++ "\n" },
+        // The same for a longer value under the line's own name.
+        .{ .source = (comptime win32_repeat.repeat(" ", max - short.len)) ++ short ++ "\n", .saved = saved_line ++ "\n" },
+        // An indent that leaves the line at the limit stays, a CRLF line's
+        // CR beyond it (`LineIterator.takes`).
+        .{ .source = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ legacy ++ "\r\n", .saved = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ saved_line ++ "\r\n" },
+        // An LF line the rewrite makes exactly `max_line_len` long keeps
+        // its indent.
+        .{ .source = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ legacy ++ "\n", .saved = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ saved_line ++ "\n" },
+        // A last line without a newline: the indent stays while the line
+        // is no longer than the loader reads, and goes when it would be.
+        .{ .source = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ legacy, .saved = (comptime win32_repeat.repeat(" ", max - saved_line.len)) ++ saved_line },
+        .{ .source = (comptime win32_repeat.repeat(" ", max - legacy.len)) ++ legacy, .saved = saved_line },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("settings long line save of {d} bytes\n", .{case.source.len});
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        try settingsTestLoadText(&original, case.source);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try settingsTestLoadText(&pending, saved_line ++ "\n");
+
+        const saved = try settingsTestSave(alloc, case.source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(case.saved, saved);
+        // Read back with no problem (a skipped line is one), the saved value.
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        try std.testing.expectEqual(@as(usize, 5000), reloaded.@"scrollback-limit-bytes".value);
+    }
+}
+
+test "win32 settings a reset of the scrollback limit is not masked by a later line with its old name" {
+    const alloc = std.testing.allocator;
+    const field_model = @import("win32_settings_fields.zig");
+    const text = "scrollback-limit-bytes = 1000\nscrollback-limit = 2000\n";
+    var original = try configpkg.Config.default(alloc);
+    defer original.deinit();
+    try settingsTestLoadText(&original, text);
+    var defaults = try configpkg.Config.default(alloc);
+    defer defaults.deinit();
+    var reset = false;
+    inline for (field_model.form_fields) |row| if (comptime row.descriptor.key == .@"scrollback-limit-bytes") {
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try win32_settings.resetDraftRow(&pending, &original, &defaults, row);
+        const saved = try settingsTestSave(alloc, text, &original, &pending);
+        defer alloc.free(saved);
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        try std.testing.expect(!defaults.changed(&reloaded, .@"scrollback-limit-bytes"));
+        // The reset took the line in effect, and kept the earlier one.
+        try std.testing.expect(std.mem.startsWith(u8, saved, "scrollback-limit-bytes = 1000\nscrollback-limit-bytes = "));
+        try std.testing.expect(std.mem.indexOf(u8, saved, "scrollback-limit =") == null);
+        reset = true;
+    };
+    try std.testing.expect(reset);
+}
+
+test "win32 settings writes no key that a compatibility name sets other than by a plain rename" {
+    // A name that sets several keys, or a key for some values only, cannot
+    // be rewritten as one assignment of the key Settings edits, so the save
+    // does not read it as one (`settingsAssignmentKey`). That is right only
+    // while Settings writes none of those keys.
+    for (configpkg.Config.compatibility.keys()) |name| {
+        const alias = configpkg.origin.alias(name);
+        errdefer std.debug.print("settings compatibility name {s}\n", .{name});
+        try std.testing.expect(alias.keys.len != 0);
+        if (alias.renamed != null) continue;
+        inline for (win32_settings.editable_keys) |key| {
+            try std.testing.expect(std.mem.indexOfScalar(SettingsConfigKey, alias.keys, key) == null);
+        }
+    }
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"scrollback-limit-bytes"), settingsAssignmentKey("  scrollback-limit\t= 5000"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"background-blur"), settingsAssignmentKey("background-blur-radius = 20"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"copy-on-select"), settingsAssignmentKey("copy-on-select = true"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, null), settingsAssignmentKey("bold-is-bright = true"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, null), settingsAssignmentKey("cursor-invert-fg-bg = true"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, null), settingsAssignmentKey("# scrollback-limit = 5000"));
+}
+
+test "win32 settings a save reads a line's key the way the loader reads that line" {
+    // The save finds the assignment in effect by its key
+    // (`settingsAssignmentKey`), and the loader decides which line that is
+    // (`cli_args.LineIterator`), so each shape of line must name the same
+    // key, or none, to both.
+    const shapes = [_][]const u8{
+        "scrollback-limit = 3000",
+        "\rscrollback-limit = 3000",
+        "\r\tscrollback-limit-bytes = 3000",
+        "\tscrollback-limit = 3000",
+        "  scrollback-limit-bytes = 3000",
+        "scrollback-limit = 3000\r",
+        "\rscrollback-limit = 3000\r",
+        " \t\r scrollback-limit\t= 3000 \r",
+        "font-size=13",
+        "background-blur-radius = 20",
+        "bold-is-bright = true",
+        "# scrollback-limit = 3000",
+        "\r# scrollback-limit = 3000",
+        "  # scrollback-limit = 3000\r",
+        "; scrollback-limit = 3000",
+        "scrollback-limit",
+        "scrollback-limit\r",
+        "\r  copy-on-select \r",
+        "scrollback-limit 3000",
+        "scrollback-limit\r= 3000",
+        "= 3000",
+        "",
+        "\r",
+        " \t\r ",
+    } ++ settings_test_long_lines.taken;
+    for (shapes ++ settings_test_long_lines.skipped, 0..) |shape, i| {
+        errdefer std.debug.print("settings line shape {d}\n", .{i});
+        var reader: std.Io.Reader = .fixed(shape);
+        var lines: cli_args.LineIterator = .init(&reader);
+        const loader: ?SettingsConfigKey = if (lines.next()) |entry| key: {
+            // The table says which lines the loader skips as too long.
+            const skipped = entry.ptr == cli_args.LineIterator.skipped_line.ptr;
+            try std.testing.expectEqual(i >= shapes.len, skipped);
+            if (skipped) break :key null;
+            const body = entry[2..];
+            const name = body[0 .. std.mem.indexOfScalar(u8, body, '=') orelse body.len];
+            break :key std.meta.stringToEnum(SettingsConfigKey, name) orelse configpkg.origin.alias(name).renamed;
+        } else null;
+        try std.testing.expectEqual(loader, settingsAssignmentKey(shape));
+    }
+    // The long lines the loader takes name their keys, so those rows do not
+    // pass with both sides reading nothing.
+    for (settings_test_long_lines.taken) |shape| try std.testing.expect(settingsAssignmentKey(shape) != null);
+    // The loader's reader names the scrollback limit in both of these, so the
+    // table does not pass with both sides reading nothing. Naming a key is
+    // not setting it: the bare `scrollback-limit\r` has no value, which the
+    // limit's parser refuses (a diagnostic, the value unchanged), and a save
+    // that picks it as the last assignment writes a whole line over it.
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"scrollback-limit-bytes"), settingsAssignmentKey("\rscrollback-limit = 3000"));
+    try std.testing.expectEqual(@as(?SettingsConfigKey, .@"scrollback-limit-bytes"), settingsAssignmentKey("scrollback-limit\r"));
+}
+
+/// Config lines (each without its `\n`) at and past the longest the loader
+/// reads (`cli_args.LineIterator.takes`), padded with the spaces it trims.
+const settings_test_long_lines = struct {
+    const max = cli_args.LineIterator.max_line_len;
+    const legacy = "scrollback-limit = 3000";
+    const canonical = "scrollback-limit-bytes = 3000";
+
+    fn pad(comptime count: usize) []const u8 {
+        return win32_repeat.repeat(" ", count);
+    }
+
+    /// Read: `max_line_len` bytes, or one more when the last is a CR.
+    const taken = [_][]const u8{
+        pad(max - legacy.len) ++ legacy,
+        pad(max - legacy.len) ++ legacy ++ "\r",
+        "\r" ++ pad(max - 1 - canonical.len) ++ canonical,
+        legacy ++ pad(max - legacy.len),
+    };
+
+    /// Skipped whole, with a diagnostic.
+    const skipped = [_][]const u8{
+        canonical_long,
+        legacy_long,
+        cr_led_long,
+        crlf_long,
+        legacy ++ pad(max + 1 - legacy.len),
+        pad(max + 1 - "link-url".len) ++ "link-url",
+        font_long,
+        default_profile_long,
+    };
+
+    const canonical_long = pad(max + 1 - canonical.len) ++ canonical;
+    const legacy_long = pad(max + 1 - legacy.len) ++ legacy;
+    /// A line of an LF-CR file: its leading CR counts toward the limit.
+    const cr_led_long = "\r" ++ pad(max - legacy.len) ++ legacy;
+    /// A CRLF line one byte past the limit its CR is allowed.
+    const crlf_long = pad(max + 1 - legacy.len) ++ legacy ++ "\r";
+    const font_long = pad(max + 1 - "font-family = B".len) ++ "font-family = B";
+    const default_profile_long = pad(max + 1 - "default-profile = cmd".len) ++ "default-profile = cmd";
+};
+
+test "win32 settings a save leaves a line longer than the loader reads as it was" {
+    // The loader skips such a line whole (a diagnostic), so it is never the
+    // assignment in effect: the save rewrites the last line the loader read,
+    // or appends one, and the long line stays byte for byte.
+    const alloc = std.testing.allocator;
+    const long = settings_test_long_lines;
+    const Case = struct { source: []const u8, edit: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        .{
+            .source = "scrollback-limit-bytes = 2000\n" ++ long.canonical_long ++ "\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 5000\n" ++ long.canonical_long ++ "\n",
+        },
+        .{
+            .source = "scrollback-limit = 2000\n" ++ long.legacy_long ++ "\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 5000\n" ++ long.legacy_long ++ "\n",
+        },
+        .{
+            .source = "scrollback-limit = 2000\n" ++ long.cr_led_long ++ "\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 5000\n" ++ long.cr_led_long ++ "\n",
+        },
+        .{
+            .source = "scrollback-limit = 2000\r\n" ++ long.crlf_long ++ "\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = "scrollback-limit-bytes = 5000\r\n" ++ long.crlf_long ++ "\n",
+        },
+        // No line the loader reads: the edit is appended.
+        .{
+            .source = long.canonical_long ++ "\n",
+            .edit = "scrollback-limit-bytes = 5000\n",
+            .saved = long.canonical_long ++ "\nscrollback-limit-bytes = 5000\n",
+        },
+        // A list is replaced at its last assignment the loader reads, and an
+        // earlier one is removed, but not a long line.
+        .{
+            .source = "font-family = A\n" ++ long.font_long ++ "\nfont-family = A2\n",
+            .edit = "font-family = \nfont-family = C\n",
+            .saved = long.font_long ++ "\nfont-family = \nfont-family = C\n",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("settings save over a long line, source of {d} bytes\n", .{case.source.len});
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        try settingsTestLoadTextSkipping(&original, case.source, 1);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        // The clone keeps the skipped line's diagnostic; the edit adds none.
+        try settingsTestLoadTextSkipping(&pending, case.edit, 1);
+        const edited = settingsUserEditedKeys(&original, &pending);
+        try std.testing.expectEqual(@as(usize, 1), edited.count());
+
+        const saved = try settingsTestSave(alloc, case.source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(case.saved, saved);
+        // Read back, the long line is skipped again, and the file holds the
+        // draft.
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadTextSkipping(&reloaded, saved, 1);
+        inline for (win32_settings.editable_keys) |key| {
+            try std.testing.expect(!pending.changed(&reloaded, key));
+        }
+    }
+}
+
+test "win32 settings a reset that removes a key's lines leaves a line longer than the loader reads" {
+    // Default profile's "Automatic" is the absence of the line
+    // (`settingsEditRemovesLines`): every line the loader reads as one goes,
+    // and a long line, which it never reads, stays.
+    const alloc = std.testing.allocator;
+    const long = settings_test_long_lines;
+    var pending = try configpkg.Config.default(alloc);
+    defer pending.deinit();
+    try std.testing.expect(pending.@"default-profile" == null);
+    var edited: SettingsEditedKeySet = .empty;
+    edited.set(@backingInt(SettingsConfigKey.@"default-profile"));
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(alloc);
+    try patchOrAppendEdits(alloc, "default-profile = cmd\n" ++ long.default_profile_long ++ "\r\n\r  default-profile = pwsh\n# keep\n", &pending, edited, &out);
+    try std.testing.expectEqualStrings(long.default_profile_long ++ "\r\n# keep\n", out.items);
+}
+
+test "win32 settings a save rewrites a bare flag line in effect, so a reload gives the saved value" {
+    // A line with no `=` names a key with no value. A bool takes that as
+    // true, so such a line can be the assignment in effect, and the save
+    // rewrites it: rewriting an earlier `= false` instead would leave the
+    // bare line to read a saved false back as true.
+    const alloc = std.testing.allocator;
+    const Case = struct { source: []const u8, edit: []const u8, saved: []const u8, before: bool };
+    const cases = [_]Case{
+        .{
+            .source = "link-url = false\nlink-url\n",
+            .edit = "link-url = false\n",
+            .saved = "link-url = false\nlink-url = false\n",
+            .before = true,
+        },
+        .{
+            .source = "link-url = false\r\n  link-url \r\n# keep\r\n",
+            .edit = "link-url = false\n",
+            .saved = "link-url = false\r\n  link-url = false\r\n# keep\r\n",
+            .before = true,
+        },
+        .{
+            .source = "link-url\n\rlink-url = false\n",
+            .edit = "link-url = true\n",
+            .saved = "link-url\nlink-url = true\n",
+            .before = false,
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("settings bare flag save of: {s}\n", .{case.source});
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        // The loader takes the bare line, with no diagnostic.
+        try settingsTestLoadText(&original, case.source);
+        try std.testing.expectEqual(case.before, original.@"link-url");
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        try settingsTestLoadText(&pending, case.edit);
+        try std.testing.expectEqual(!case.before, pending.@"link-url");
+
+        const saved = try settingsTestSave(alloc, case.source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings(case.saved, saved);
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        try std.testing.expectEqual(!case.before, reloaded.@"link-url");
+    }
+
+    // A key whose parser needs a value refuses a bare line (a diagnostic,
+    // the value unchanged), so the line names the key without setting it.
+    var limit = try configpkg.Config.default(alloc);
+    defer limit.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try settingsTestLoadTextProblems(&limit, "scrollback-limit-bytes = 2000\nscrollback-limit\n"));
+    try std.testing.expectEqual(@as(usize, 2000), limit.@"scrollback-limit-bytes".value);
+    var copy = try configpkg.Config.default(alloc);
+    defer copy.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try settingsTestLoadTextProblems(&copy, "copy-on-select = none\ncopy-on-select\n"));
+    try std.testing.expectEqual(configpkg.Config.CopyOnSelect.none, copy.@"copy-on-select");
 }
 
 test "win32 settings fields found by a search and edited save themselves and leave the rest of the file as it was" {
@@ -8673,7 +9977,7 @@ test "win32 settings fields found by a search and edited save themselves and lea
             // opened with.
             const text = "# noctty config\r\nwindow-save-state = never\r\n" ++
                 "config-file = ?missing-include.ghostty\n" ++
-                "scrollback-limit = 10000000\n" ++
+                "scrollback-limit-bytes = 10000000\n" ++
                 "\n  # indented comment\nkeybind = ctrl+shift+a=new_tab\n" ++
                 "cursor-style = block\n";
 
@@ -8720,17 +10024,17 @@ test "win32 settings fields found by a search and edited save themselves and lea
             const original = &settings.original.?;
             const pending = &settings.pending.?;
             const edited = settingsUserEditedKeys(original, pending);
-            const keys = [_]SettingsConfigKey{ .@"scrollback-limit", .@"cursor-style", .@"clipboard-trim-trailing-spaces", .@"font-family" };
+            const keys = [_]SettingsConfigKey{ .@"scrollback-limit-bytes", .@"cursor-style", .@"clipboard-trim-trailing-spaces", .@"font-family" };
             try std.testing.expectEqual(keys.len, edited.count());
-            for (keys) |key| try std.testing.expect(edited.isSet(@intFromEnum(key)));
+            for (keys) |key| try std.testing.expect(edited.isSet(@backingInt(key)));
 
             const saved = try settingsTestSave(alloc, text, original, pending);
             defer alloc.free(saved);
             // Every line that assigns none of those keys is byte-identical,
             // in order.
-            var before: std.ArrayListUnmanaged([]const u8) = .{};
+            var before: std.ArrayListUnmanaged([]const u8) = .empty;
             defer before.deinit(alloc);
-            var after: std.ArrayListUnmanaged([]const u8) = .{};
+            var after: std.ArrayListUnmanaged([]const u8) = .empty;
             defer after.deinit(alloc);
             for ([_]struct { source: []const u8, lines: *std.ArrayListUnmanaged([]const u8) }{
                 .{ .source = text, .lines = &before },
@@ -8740,7 +10044,7 @@ test "win32 settings fields found by a search and edited save themselves and lea
                 while (start < side.source.len) {
                     const end = if (std.mem.indexOfScalarPos(u8, side.source, start, '\n')) |newline| newline + 1 else side.source.len;
                     const line = side.source[start..end];
-                    const key = settingsAssignmentKey(std.mem.trimRight(u8, line, "\r\n"));
+                    const key = settingsAssignmentKey(std.mem.trimEnd(u8, line, "\r\n"));
                     if (key == null or std.mem.indexOfScalar(SettingsConfigKey, &keys, key.?) == null) try side.lines.append(alloc, line);
                     start = end;
                 }
@@ -8758,7 +10062,7 @@ test "win32 settings fields found by a search and edited save themselves and lea
             inline for (win32_settings.editable_keys) |key| {
                 try std.testing.expect(!pending.changed(&reloaded, key));
             }
-            try std.testing.expectEqual(@as(usize, 5000), reloaded.@"scrollback-limit");
+            try std.testing.expectEqual(@as(usize, 5000), reloaded.@"scrollback-limit-bytes".value);
             try std.testing.expect(reloaded.@"cursor-style" == .bar);
             try std.testing.expect(reloaded.@"clipboard-trim-trailing-spaces" != original.@"clipboard-trim-trailing-spaces");
         }
@@ -8778,9 +10082,9 @@ test "win32 settings patch persists optional command edits" {
     pending.command = direct;
 
     const edited = settingsUserEditedKeys(&original, &pending);
-    try testing.expect(edited.isSet(@intFromEnum(SettingsConfigKey.command)));
+    try testing.expect(edited.isSet(@backingInt(SettingsConfigKey.command)));
 
-    var patched: std.ArrayListUnmanaged(u8) = .{};
+    var patched: std.ArrayListUnmanaged(u8) = .empty;
     defer patched.deinit(testing.allocator);
     try patchOrAppendEdits(
         testing.allocator,
@@ -8820,7 +10124,7 @@ test "win32 settings patch persists optional command edits" {
     original.command = try pending.command.?.clone(original._arena.?.allocator());
     pending.command = null;
     const cleared = settingsUserEditedKeys(&original, &pending);
-    try testing.expect(cleared.isSet(@intFromEnum(SettingsConfigKey.command)));
+    try testing.expect(cleared.isSet(@backingInt(SettingsConfigKey.command)));
     patched.clearRetainingCapacity();
     try patchOrAppendEdits(
         testing.allocator,
@@ -8850,11 +10154,11 @@ const settings_test_profiles_config = settings_test_profiles_head ++ "font-size 
 fn settingsTestSave(alloc: Allocator, text: []const u8, original: *const configpkg.Config, pending: *const configpkg.Config) ![]u8 {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = text });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data = text });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
     try persistSettings(alloc, path, pending, settingsUserEditedKeys(original, pending), &.{}, null, null);
-    return try tmp.dir.readFileAlloc(alloc, "config.ghostty", 1 << 20);
+    return try tmp.dir.readFileAlloc(std.testing.io, "config.ghostty", alloc, .limited(1 << 20));
 }
 
 test "win32 settings save writes the chosen default profile as one line and reads it back" {
@@ -8863,7 +10167,7 @@ test "win32 settings save writes the chosen default profile as one line and read
     defer original.deinit();
     var pending = try configpkg.Config.default(alloc);
     defer pending.deinit();
-    pending.@"default-profile" = try pending._arena.?.allocator().dupeZ(u8, "user:py312");
+    pending.@"default-profile" = try pending._arena.?.allocator().dupeSentinel(u8, "user:py312", 0);
 
     // A first choice is appended; nothing above it moves.
     const first = try settingsTestSave(alloc, settings_test_profiles_config, &original, &pending);
@@ -8876,8 +10180,8 @@ test "win32 settings save writes the chosen default profile as one line and read
     try std.testing.expect(!pending.changed(&loaded, .@"default-profile"));
 
     // The next choice replaces that line in place, by key.
-    original.@"default-profile" = try original._arena.?.allocator().dupeZ(u8, "user:py312");
-    pending.@"default-profile" = try pending._arena.?.allocator().dupeZ(u8, "cmd.exe");
+    original.@"default-profile" = try original._arena.?.allocator().dupeSentinel(u8, "user:py312", 0);
+    pending.@"default-profile" = try pending._arena.?.allocator().dupeSentinel(u8, "cmd.exe", 0);
     const second = try settingsTestSave(alloc, first, &original, &pending);
     defer alloc.free(second);
     try std.testing.expectEqualStrings(settings_test_profiles_config ++ "default-profile = cmd.exe\n", second);
@@ -8887,7 +10191,7 @@ test "win32 settings save of Automatic removes the default profile lines" {
     const alloc = std.testing.allocator;
     var original = try configpkg.Config.default(alloc);
     defer original.deinit();
-    original.@"default-profile" = try original._arena.?.allocator().dupeZ(u8, "cmd.exe");
+    original.@"default-profile" = try original._arena.?.allocator().dupeSentinel(u8, "cmd.exe", 0);
     var pending = try configpkg.Config.default(alloc);
     defer pending.deinit();
 
@@ -8907,7 +10211,7 @@ test "win32 settings save of Automatic removes a default profile line behind a b
     const alloc = std.testing.allocator;
     var original = try configpkg.Config.default(alloc);
     defer original.deinit();
-    original.@"default-profile" = try original._arena.?.allocator().dupeZ(u8, "py312");
+    original.@"default-profile" = try original._arena.?.allocator().dupeSentinel(u8, "py312", 0);
     var pending = try configpkg.Config.default(alloc);
     defer pending.deinit();
 
@@ -8947,9 +10251,9 @@ test "win32 settings patch persists optional update channel edits" {
 
     pending.@"auto-update-channel" = .tip;
     const edited = settingsUserEditedKeys(&original, &pending);
-    try testing.expect(edited.isSet(@intFromEnum(SettingsConfigKey.@"auto-update-channel")));
+    try testing.expect(edited.isSet(@backingInt(SettingsConfigKey.@"auto-update-channel")));
 
-    var patched: std.ArrayListUnmanaged(u8) = .{};
+    var patched: std.ArrayListUnmanaged(u8) = .empty;
     defer patched.deinit(testing.allocator);
     try patchOrAppendEdits(testing.allocator, "", &pending, edited, &patched);
     try testing.expectEqualStrings("auto-update-channel = tip\n", patched.items);
@@ -8957,7 +10261,7 @@ test "win32 settings patch persists optional update channel edits" {
     original.@"auto-update-channel" = .stable;
     pending.@"auto-update-channel" = null;
     const cleared = settingsUserEditedKeys(&original, &pending);
-    try testing.expect(cleared.isSet(@intFromEnum(SettingsConfigKey.@"auto-update-channel")));
+    try testing.expect(cleared.isSet(@backingInt(SettingsConfigKey.@"auto-update-channel")));
     patched.clearRetainingCapacity();
     try patchOrAppendEdits(
         testing.allocator,
@@ -9012,9 +10316,9 @@ test "win32 settings patch persists optional auto update edits" {
 
     pending.@"auto-update" = .download;
     const edited = settingsUserEditedKeys(&original, &pending);
-    try testing.expect(edited.isSet(@intFromEnum(SettingsConfigKey.@"auto-update")));
+    try testing.expect(edited.isSet(@backingInt(SettingsConfigKey.@"auto-update")));
 
-    var patched: std.ArrayListUnmanaged(u8) = .{};
+    var patched: std.ArrayListUnmanaged(u8) = .empty;
     defer patched.deinit(testing.allocator);
     try patchOrAppendEdits(testing.allocator, "", &pending, edited, &patched);
     try testing.expectEqualStrings("auto-update = download\n", patched.items);
@@ -9022,7 +10326,7 @@ test "win32 settings patch persists optional auto update edits" {
     original.@"auto-update" = .check;
     pending.@"auto-update" = null;
     const cleared = settingsUserEditedKeys(&original, &pending);
-    try testing.expect(cleared.isSet(@intFromEnum(SettingsConfigKey.@"auto-update")));
+    try testing.expect(cleared.isSet(@backingInt(SettingsConfigKey.@"auto-update")));
     patched.clearRetainingCapacity();
     try patchOrAppendEdits(
         testing.allocator,
@@ -9038,7 +10342,7 @@ test "win32 settings patch persists optional auto update edits" {
 /// supplies `text/html`. Plain consumers get readable text; entity
 /// references are preserved verbatim.
 pub fn stripHtmlTags(alloc: std.mem.Allocator, html: []const u8) ![]u8 {
-    var buf: std.ArrayList(u8) = .{};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
     try buf.ensureTotalCapacity(alloc, html.len);
     var i: usize = 0;
@@ -9092,7 +10396,7 @@ test "stripHtmlTags preserves plain text" {
 test "copied terminal text keeps only web and mail links as anchors" {
     const alloc = std.testing.allocator;
 
-    var t = try terminal.Terminal.init(alloc, .{ .cols = 80, .rows = 4 });
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 80, .rows = 4 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -9129,6 +10433,7 @@ test "copied terminal text keeps only web and mail links as anchors" {
 /// The popup is owned by the host but is a top-level window, so nothing about
 /// it belongs to the host's own message flow beyond the paint.
 pub fn tabTooltipProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     switch (msg) {
         c.WM_ERASEBKGND => return 1,
         c.WM_PAINT => {
@@ -9168,6 +10473,7 @@ pub fn quickSelectProc(
     wParam: WPARAM,
     lParam: LPARAM,
 ) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     const surface = getSurface(hwnd);
     switch (msg) {
         c.WM_ERASEBKGND => return 1,
@@ -9271,6 +10577,7 @@ pub fn scrollbarProc(
     wParam: WPARAM,
     lParam: LPARAM,
 ) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     const surface = getSurface(hwnd);
     switch (msg) {
         c.WM_GETOBJECT => {
@@ -9537,6 +10844,7 @@ fn hostActivationFocusTarget(
         .search,
         .surface_title,
         .tab_title,
+        .save_layout,
         .tab_overview,
         => edit orelse surface,
         .confirm => accept orelse cancel orelse surface,
@@ -9559,6 +10867,7 @@ pub fn refocusHostAfterActivation(host: *Host) void {
 /// Window messages are dispatched by native menu/size/dialog pumps too. The
 /// only receiver with completion authority is this message-only App window.
 pub fn appMessageWindowProc(hwnd: HWND, message: UINT, wparam: WPARAM, lparam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     const app = windowData(App, hwnd) orelse return sys.DefWindowProcW(hwnd, message, wparam, lparam);
     const delivery = app.delivery orelse return 0;
     switch (message) {
@@ -9616,6 +10925,7 @@ pub fn appMessageWindowProc(hwnd: HWND, message: UINT, wparam: WPARAM, lparam: L
 /// The lifecycle window's procedure (`App.createLifecycleWindow`): it answers
 /// end-session messages for the app and is never shown.
 pub fn appLifecycleWindowProc(hwnd: HWND, message: UINT, wparam: WPARAM, lparam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     switch (message) {
         // Whoever asks to show it (`ShowWindow`, `SetWindowPos`), it stays
         // hidden, as Windows Terminal's coordinator window does.
@@ -9683,6 +10993,7 @@ const Pkg19NativeDeliveryTest = struct {
         ticks: usize = 0,
 
         fn proc(hwnd: HWND, message: UINT, wparam: WPARAM, lparam: LPARAM) callconv(.winapi) LRESULT {
+            thread_role.assertWindowProc();
             if (windowData(@This(), hwnd)) |self| switch (message) {
                 0x0211 => { // WM_ENTERMENULOOP
                     self.entered = true;
@@ -9795,6 +11106,9 @@ const Pkg19NativeDeliveryTest = struct {
         // dispatched core methods: set_title and close/needsConfirmQuit.
         title_surface.core_surface.rt_app = &app;
         title_surface.core_surface.config.title = null;
+        // The app finds a surface message's surface by id.
+        title_surface.core_surface.id = 0x7171E;
+        closing_surface.core_surface.id = 0xC105E;
         closing_surface.core_surface.rt_surface = &closing_surface;
         closing_surface.core_surface.readonly = false;
         closing_surface.core_surface.child_exited = true;
@@ -9822,7 +11136,7 @@ const Pkg19NativeDeliveryTest = struct {
             .lpszClassName = popup_class_name,
             .hIconSm = null,
         };
-        if (sys.RegisterClassExW(&wc) == 0 and windows.kernel32.GetLastError() != .CLASS_ALREADY_EXISTS) return lastError();
+        if (sys.RegisterClassExW(&wc) == 0 and std.os.windows.GetLastError() != .CLASS_ALREADY_EXISTS) return lastError();
         const owner = sys.CreateWindowExW(0, popup_class_name, popup_class_name, WS_OVERLAPPEDWINDOW, 100, 100, 300, 200, null, null, app.hinstance, null) orelse return lastError();
         defer _ = sys.DestroyWindow(owner);
         setWindowData(owner, &popup);
@@ -9834,13 +11148,31 @@ const Pkg19NativeDeliveryTest = struct {
             _ = sys.DestroyWindow(closing_hwnd);
         };
 
+        // A message still queued when its surface closed must not reach a
+        // new surface allocated at the freed address. The surface's own
+        // mailbox builds it; then the same storage takes another id, as a
+        // new surface there would, and an outer tick drains the queue.
+        {
+            const surface_mailbox: apprt.surface.Mailbox = .{
+                .surface = &title_surface.core_surface,
+                .app = .{ .rt_app = &app, .mailbox = &core_app.mailbox },
+            };
+            var stale: [256]u8 = @splat(0);
+            @memcpy(stale[0.."stale-delivered".len], "stale-delivered");
+            try std.testing.expect(surface_mailbox.push(.{ .set_title = stale }, .instant) != 0);
+            title_surface.core_surface.id = 0x7171F;
+            try core_app.tick(&app);
+            try std.testing.expect(core_app.mailbox.len == 0);
+            try std.testing.expect(title_surface.title == null);
+        }
+
         // Unsafe work precedes safe work, so failing to defer it would close
         // the child / quit before the observable title reaches the fixture.
-        try std.testing.expect(core_app.mailbox.push(.{ .close = &closing_surface.core_surface }, .instant) != 0);
-        try std.testing.expect(core_app.mailbox.push(.quit, .instant) != 0);
+        try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .close = &closing_surface.core_surface }, .instant) != 0);
+        try std.testing.expect(core_app.mailbox.push(std.testing.io, .quit, .instant) != 0);
         var title: [256]u8 = @splat(0);
         @memcpy(title[0.."modal-delivered".len], "modal-delivered");
-        try std.testing.expect(core_app.mailbox.push(.{ .surface_message = .{ .surface = &title_surface.core_surface, .message = .{ .set_title = title } } }, .instant) != 0);
+        try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .surface_message = .{ .surface_id = title_surface.core_surface.id, .message = .{ .set_title = title } } }, .instant) != 0);
         try std.testing.expect(app.delivery.?.wake(c.WM_WINHOSTTY_WAKE));
         try std.testing.expect(title_surface.title == null);
         try std.testing.expectEqual(@as(usize, 0), fake.disconnects);
@@ -10041,7 +11373,7 @@ const ToastActivatorDeliveryTest = struct {
 
         // So is the same click forwarded by a cold start, which would
         // otherwise open a window here.
-        const launch_z = try alloc.dupeZ(u8, launch);
+        const launch_z = try alloc.dupeSentinel(u8, launch, 0);
         defer alloc.free(launch_z);
         try std.testing.expect(try app.performAction(.app, .new_window, .{ .arguments = &.{launch_z} }));
         try panes.expectPresented(looked);
@@ -10392,6 +11724,7 @@ pub fn chromeSyncOrLog(comptime context: []const u8, sync: anytype) bool {
 }
 
 pub fn tabContainerProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     if (getHost(hwnd)) |host| {
         if (msg == c.WM_GETOBJECT) {
             if (host.tab_container_uia_provider) |provider| {
@@ -10409,12 +11742,12 @@ const BannerKey = enum { ignore, press, dismiss, other_button };
 /// What a key does on a focused banner button, or null when the button
 /// leaves it to the focus-region keys (F6, and Escape on the update notice,
 /// which goes back to the terminal: Dismiss records that version as
-/// dismissed, so it takes a deliberate press). Space is the BUTTON's own:
-/// it clicks on release. A held Enter or Escape repeats, and a repeat must
-/// not press whatever button the first press left focused.
+/// dismissed, so it takes a deliberate press). Handle Space on keydown
+/// too. By keyup a download may have finished and Cancel become Install.
+/// Repeats must never press whatever the first press left focused.
 pub fn bannerButtonKey(has_message: bool, vk: WPARAM, repeat: bool) ?BannerKey {
     return switch (vk) {
-        c.VK_RETURN => if (repeat) .ignore else .press,
+        c.VK_RETURN, c.VK_SPACE => if (repeat) .ignore else .press,
         c.VK_ESCAPE => if (!has_message) null else if (repeat) .ignore else .dismiss,
         c.VK_TAB, c.VK_LEFT, c.VK_RIGHT => .other_button,
         else => null,
@@ -10431,7 +11764,8 @@ test "bannerButtonKey presses once, closes a message on Escape and leaves the no
     for ([_]WPARAM{ c.VK_TAB, c.VK_LEFT, c.VK_RIGHT }) |vk| {
         try std.testing.expectEqual(@as(?BannerKey, .other_button), bannerButtonKey(false, vk, false));
     }
-    try std.testing.expectEqual(@as(?BannerKey, null), bannerButtonKey(true, c.VK_SPACE, false));
+    try std.testing.expectEqual(@as(?BannerKey, .press), bannerButtonKey(true, c.VK_SPACE, false));
+    try std.testing.expectEqual(@as(?BannerKey, .ignore), bannerButtonKey(false, c.VK_SPACE, true));
     try std.testing.expectEqual(@as(?BannerKey, null), bannerButtonKey(true, c.VK_F6, false));
 }
 
@@ -10492,17 +11826,17 @@ pub fn infoBannersExpire() bool {
 /// default test build, which is what CI runs, checks both.
 fn infoBannersExpireIn(comptime test_tools: bool) bool {
     if (!test_tools) return true;
-    return !std.process.hasEnvVarConstant("NOCTTY_RENDERER_KEEP_NOTICES");
+    return !global.environ().containsConstant("NOCTTY_RENDERER_KEEP_NOTICES");
 }
 
 test "infoBannersExpire reads NOCTTY_RENDERER_KEEP_NOTICES only with test tools" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const name = std.unicode.utf8ToUtf16LeStringLiteral("NOCTTY_RENDERER_KEEP_NOTICES");
-    defer _ = windows.kernel32.SetEnvironmentVariableW(name, null);
-    _ = windows.kernel32.SetEnvironmentVariableW(name, null);
+    defer _ = sys.SetEnvironmentVariableW(name, null);
+    _ = sys.SetEnvironmentVariableW(name, null);
     try std.testing.expect(infoBannersExpireIn(true));
     try std.testing.expect(infoBannersExpireIn(false));
-    if (windows.kernel32.SetEnvironmentVariableW(name, std.unicode.utf8ToUtf16LeStringLiteral("1")) == 0) return lastError();
+    if (sys.SetEnvironmentVariableW(name, std.unicode.utf8ToUtf16LeStringLiteral("1")) == 0) return lastError();
     try std.testing.expect(!infoBannersExpireIn(true));
     try std.testing.expect(infoBannersExpireIn(false));
     try std.testing.expectEqual(infoBannersExpireIn(build_config.renderer_test_tools), infoBannersExpire());
@@ -10515,7 +11849,8 @@ test "infoBannersExpire reads NOCTTY_RENDERER_KEEP_NOTICES only with test tools"
 /// focus on the button. So the press, capture and click are done here.
 fn bannerButtonMouse(host: *Host, hwnd: HWND, button: BannerButton, msg: UINT, lParam: LPARAM) ?LRESULT {
     switch (msg) {
-        c.WM_LBUTTONDOWN, c.WM_LBUTTONDBLCLK => {
+        c.WM_LBUTTONDBLCLK => return 0,
+        c.WM_LBUTTONDOWN => {
             _ = sys.SetCapture(hwnd);
             _ = sys.SendMessageW(hwnd, c.BM_SETSTATE, 1, 0);
             return 0;
@@ -10547,6 +11882,7 @@ fn paintBannerClient(host: *Host, hwnd: HWND, hdc: HDC) void {
 }
 
 pub fn hostBannerProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     if (getHost(hwnd)) |host| {
         switch (msg) {
             c.WM_GETOBJECT => {
@@ -10590,8 +11926,15 @@ pub fn hostBannerProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 return 0;
             },
             // The banner's buttons are its own children, so their owner
-            // draw and their clicks (and UIA Invoke, which posts the same
-            // command) come here.
+            // draw and their clicks come here. A posted UIA Invoke must
+            // still refer to the same message and action.
+            c.WM_WINHOSTTY_BANNER_INVOKE => {
+                if (host.banner_revision == wParam) {
+                    const child: ?HWND = @ptrFromInt(@as(usize, @bitCast(lParam)));
+                    if (host.bannerButtonOf(child)) |button| host.activateBannerButton(button);
+                }
+                return 0;
+            },
             c.WM_DRAWITEM => {
                 const item: *const DRAWITEMSTRUCT = @ptrFromInt(@as(usize, @bitCast(lParam)));
                 var draw = item.*;
@@ -10688,6 +12031,7 @@ pub fn confirmPromptLineColor(
 /// announced. `HTTRANSPARENT` keeps the two lines from eating clicks
 /// aimed at the overlay band underneath them.
 fn overlayPromptTextProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     if (getHost(hwnd)) |host| {
         if (msg == c.WM_GETOBJECT) {
             if (host.overlayPromptTextProvider(hwnd)) |provider| {
@@ -10745,7 +12089,39 @@ pub fn buttonTooltipAction(msg: UINT, wParam: WPARAM) ButtonTooltipAction {
     };
 }
 
+/// A press of the overlay's accept or cancel button: its `BN_CLICKED`, or a
+/// fresh Enter on it outside a confirm prompt (`hostButtonProc`). A confirm's
+/// callbacks can destroy the Host (a close-surface accept fires
+/// `DestroyWindow`, whose WM_DESTROY frees it; `invokeConfirmAccept`
+/// documents the order), and a submit or dismiss can close the overlay, so
+/// the caller touches nothing after this returns.
+fn overlayButtonClicked(v: *Host, button: enum { accept, cancel }) void {
+    if (v.overlay_mode == .confirm) {
+        switch (button) {
+            .accept => v.invokeConfirmAccept(),
+            .cancel => v.invokeConfirmCancel(),
+        }
+        return;
+    }
+    switch (button) {
+        .accept => if (v.overlay_mode == .profile) {
+            runUiActionOrLog("profile overlay submit failed", v.submitProfileOverlay(v.app.launcher_profile_target.withModifiers(
+                keyPressed(c.VK_SHIFT),
+                keyPressed(c.VK_CONTROL),
+            )));
+        } else {
+            runUiActionOrLog("overlay submit failed", v.submitOverlay());
+        },
+        .cancel => {
+            v.hideOverlay();
+            runUiActionOrLog("overlay dismiss layout refresh failed", v.layout());
+            refocusActiveSurface(v);
+        },
+    }
+}
+
 pub fn hostButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     const host = getHost(hwnd);
     if (host) |v| {
         if (msg == c.WM_NCHITTEST and v.resizesFromTop(lParam)) return c.HTTRANSPARENT;
@@ -10826,10 +12202,24 @@ pub fn hostButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
             } else switch (wParam) {
                 c.VK_ESCAPE => {
                     v.hideOverlay();
+                    runUiActionOrLog("overlay dismiss layout refresh failed", v.layout());
+                    refocusActiveSurface(v);
                     return 0;
                 },
                 c.VK_TAB, c.VK_LEFT, c.VK_RIGHT => {
                     _ = v.focusRelativeOverlayControl(hwnd, reverse);
+                    return 0;
+                },
+                // Enter presses the focused button, as on a confirm prompt
+                // and the banner: it reaches a BUTTON only through a dialog
+                // manager, which the host has none of (Space clicks it
+                // natively, on the key-up). A held Enter repeats into what
+                // the first press left focused, so a repeat presses nothing.
+                // May close the overlay: touch nothing after.
+                c.VK_RETURN => {
+                    if ((lParamBits(lParam) & c.KF_REPEAT) == 0) {
+                        overlayButtonClicked(v, if (hwnd == v.overlay_accept_hwnd) .accept else .cancel);
+                    }
                     return 0;
                 },
                 else => {},
@@ -10964,6 +12354,7 @@ fn moveTabAmountToEdge(total: usize, current: usize, toward_start: bool) isize {
 }
 
 pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     const host = getHost(hwnd);
     if (host) |v| {
         if (msg == c.WM_NCHITTEST and v.resizesFromTop(lParam)) return c.HTTRANSPARENT;
@@ -10990,6 +12381,11 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                     }
                 },
                 c.WM_LBUTTONDOWN => {
+                    // A new press: whatever release an Esc left to swallow
+                    // is gone (its button may be too), so a close X press
+                    // gets its own release.
+                    v.tab_drag_cancelled = false;
+                    v.tab_close_press = null;
                     v.noteChromePointerInput();
                     // A click answers the question the tooltip was there to
                     // answer, and the strip is about to relayout under it.
@@ -11001,6 +12397,7 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                     const close_left = btn_rect.right - v.scaled(host_tab_close_zone_width);
                     if (tabButtonCloseHit(down_x, down_y, close_left, v.tabContentTopInset()) and tabCloseAction(v.tabs.items.len) != .none) {
                         // Click in close zone — capture for mouseup but don't start drag
+                        v.tab_close_press = hwnd;
                         _ = sys.SetCapture(hwnd);
                     } else {
                         // Start potential drag: record origin
@@ -11008,19 +12405,70 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                         v.tab_drag_start_x = down_x;
                         v.tab_drag_start_y = down_y;
                         v.tab_drag_active = false;
+                        v.tab_drag_grab = .{ .x = down_x, .y = down_y };
+                        v.tab_drag_origin_index = index;
+                        v.tab_drag_tab_id = v.tabs.items[index].id;
+                        v.tab_drag_next_id = if (index + 1 < v.tabs.items.len) v.tabs.items[index + 1].id else null;
+                        v.tab_drag_target = .stay;
                         _ = sys.SetCapture(hwnd);
                     }
                     return 0;
                 },
                 c.WM_LBUTTONUP => {
-                    const drag_index = v.tab_drag_index;
+                    // Whether this button took the press on its X.
+                    const pressed_close = v.tab_close_press == hwnd;
+                    v.tab_close_press = null;
+                    // The release after Esc ended the drag (`cancelTabDrag`),
+                    // or after the dragged tab left (`destroyTabButton`).
+                    if (v.tab_drag_cancelled) {
+                        v.tab_drag_cancelled = false;
+                        _ = sys.ReleaseCapture();
+                        return 0;
+                    }
+                    // What a drop does, from where it is released and the
+                    // windows as they are now: one may have moved since the
+                    // last pointer move.
+                    if (v.tab_drag_index != null and v.tab_drag_active and !tab_drag.movesWindow(v.tabs.items.len, v.quick_terminal)) {
+                        var at: POINT = .{ .x = signedLowWord(lParamBits(lParam)), .y = signedHighWord(lParamBits(lParam)) };
+                        _ = sys.ClientToScreen(hwnd, &at);
+                        v.updateTabDropPreview(index, at);
+                        if (v.hwnd) |host_hwnd| {
+                            var client = at;
+                            if (sys.ScreenToClient(host_hwnd, &client) != 0) v.updateTabDragTarget(index, at, client);
+                        }
+                    }
+                    // The dragged tab is this button's, wherever the list
+                    // moved it during the drag.
+                    const drag_index: ?usize = if (v.tab_drag_index != null) index else null;
                     const was_drag = v.tab_drag_active;
                     const drop_operation = v.tab_drop_operation;
                     const drop_target_surface = v.tab_drop_target_surface;
+                    const drag_target = v.tab_drag_target;
                     v.tab_drag_index = null;
                     v.tab_drag_active = false;
+                    v.tab_drag_target = .stay;
+                    v.tab_drag_origin_index = null;
                     _ = sys.ReleaseCapture();
+                    v.app.endTabDragFeedback();
                     if (was_drag) {
+                        if (drag_index) |source_index| if (source_index < v.tabs.items.len and drag_target != .stay) {
+                            // Out of the strip: a new window where it was
+                            // dropped, or another window's strip. The move
+                            // runs from the message loop, since it destroys
+                            // this button.
+                            v.hideTabDropPreview();
+                            const tab_id = v.tabs.items[source_index].id;
+                            switch (drag_target) {
+                                .stay => unreachable,
+                                .new_window => {
+                                    var at: POINT = .{ .x = signedLowWord(lParamBits(lParam)), .y = signedHighWord(lParamBits(lParam)) };
+                                    _ = sys.ClientToScreen(hwnd, &at);
+                                    _ = v.app.requestTabMove(v, tab_id, .{ .new_window = v.tearOffDrop(at, hwnd) });
+                                },
+                                .window => |over| _ = v.app.requestTabMove(v, tab_id, .{ .window = over }),
+                            }
+                            return 0;
+                        };
                         if (drag_index) |source_index| {
                             v.tab_drop_operation = drop_operation;
                             v.tab_drop_target_surface = drop_target_surface;
@@ -11046,15 +12494,24 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                         .activate => {
                             _ = v.activateTabIndex(index);
                         },
-                        .close => _ = v.closeTabFromStrip(index),
+                        .close => if (pressed_close) {
+                            _ = v.closeTabFromStrip(index);
+                        },
                         .none => {},
                     }
                     return 0;
                 },
                 c.WM_CAPTURECHANGED => {
+                    // Its press on the X is over: the release, if it comes
+                    // back here, is not that press's (CodeRabbit r4510086520).
+                    if (v.tab_close_press == hwnd) v.tab_close_press = null;
+                    v.tab_drag_cancelled = false;
                     v.tab_drag_index = null;
                     v.tab_drag_active = false;
+                    v.tab_drag_target = .stay;
+                    v.tab_drag_origin_index = null;
                     v.hideTabDropPreview();
+                    v.app.endTabDragFeedback();
                 },
                 c.WM_MOUSEMOVE => {
                     // TME_HOVER arms WM_MOUSEHOVER for the title tooltip. The
@@ -11070,7 +12527,16 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                     v.setHoveredButton(hwnd);
 
                     // Handle tab drag reorder
-                    if (v.tab_drag_index) |drag_idx| {
+                    // A drag only while this button holds the pointer or the
+                    // left button is down: a hover over stale drag state (no
+                    // button) must not start one, least of all the only
+                    // tab's window move.
+                    if (v.tab_drag_index != null and sys.GetCapture() != hwnd and (wParam & c.MK_LBUTTON) == 0) {
+                        v.endTabDrag();
+                    }
+                    if (v.tab_drag_index != null) {
+                        // This button's tab, wherever the list moved it.
+                        const drag_idx = index;
                         const mouse_x = signedLowWord(lParamBits(lParam));
                         const mouse_y = signedHighWord(lParamBits(lParam));
                         const dx = if (mouse_x > v.tab_drag_start_x)
@@ -11098,11 +12564,22 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                             // keeps the established ordered-reorder gesture.
                             var pt: POINT = .{ .x = mouse_x, .y = mouse_y };
                             _ = sys.ClientToScreen(hwnd, &pt);
+                            // A window's only tab moves its window, as
+                            // Windows Terminal's does.
+                            if (tab_drag.movesWindow(v.tabs.items.len, v.quick_terminal)) {
+                                v.beginOnlyTabWindowMove(pt, (wParam & c.MK_LBUTTON) != 0);
+                                return 0;
+                            }
                             v.updateTabDropPreview(drag_idx, pt);
-                            if (v.tab_drop_operation == .none) {
+                            // Past the strip's band, outside the window or
+                            // over another window's strip, it tears off.
+                            if (v.hwnd) |host_hwnd| {
+                                var client = pt;
+                                if (sys.ScreenToClient(host_hwnd, &client) != 0) v.updateTabDragTarget(drag_idx, pt, client);
+                            }
+                            if (v.tab_drag_target == .stay and v.tab_drop_operation == .none) {
                                 if (v.tabIndexAtScreenX(pt.x)) |target_idx| {
-                                    if (target_idx != drag_idx and v.tabs.items.len > 1) {
-                                        v.swapTabs(drag_idx, target_idx);
+                                    if (target_idx != drag_idx and v.tabs.items.len > 1 and v.swapTabs(drag_idx, target_idx)) {
                                         v.tab_drag_index = target_idx;
                                         v.tab_drag_start_x = mouse_x;
                                         v.tab_drag_start_y = mouse_y;
@@ -11158,7 +12635,7 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                 return 0;
                             },
                             .first => {
-                                _ = v.activateTabByDirection(@enumFromInt(1));
+                                _ = v.activateTabByDirection(@fromBackingInt(@intCast(1)));
                                 v.restoreTabStripFocus();
                                 return 0;
                             },
@@ -11295,6 +12772,7 @@ fn clearQuickSlotPinsRequested(vk: WPARAM, alt_pressed: bool, shift_pressed: boo
 }
 
 fn overlayEditProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     const host = getHost(hwnd);
     // This proc is shared with the confirm preview pane, which is the
     // same EDIT class but a different control. The UIA provider below
@@ -11438,7 +12916,18 @@ pub fn applyConsoleWindowVisibility(hwnd: HWND, visible: bool) void {
     }
 }
 
+/// A host message for the split dividers (`Host.handlePaneDividerMessage`):
+/// the resize cursor, the drag and its capture, a double-click; otherwise
+/// `DefWindowProcW`.
+fn hostPaneDividerMessage(host: ?*Host, hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) LRESULT {
+    if (host) |v| if (v.handlePaneDividerMessage(msg, wParam, lParam)) {
+        return if (msg == c.WM_SETCURSOR) 1 else 0;
+    };
+    return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     if (msg == c.WM_NCCREATE) {
         const cs: *const CREATESTRUCTW = @ptrFromInt(@as(usize, @bitCast(lParam)));
         if (cs.lpCreateParams) |ptr| {
@@ -11447,6 +12936,12 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
     }
 
     const host = getHost(hwnd);
+    // A registered message, so no case of the switch below: the window's
+    // taskbar button exists now and can take what the window shows.
+    if (host) |v| if (msg != 0 and msg == v.app.taskbar_button_created_msg) {
+        v.taskbarButtonCreated();
+        return 0;
+    };
     switch (msg) {
         c.WM_WINHOSTTY_CONSOLE_VISIBILITY => {
             if (host != null) applyConsoleWindowVisibility(hwnd, wParam != 0);
@@ -11458,6 +12953,13 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
         },
         c.WM_WINHOSTTY_RENDERER_SWITCHED => {
             if (host) |v| window_state.refreshBackgroundOpacity(v);
+            return 0;
+        },
+        c.WM_WINHOSTTY_TAB_MOVE => {
+            // Only a wake: the outer pump runs the move (`drainPendingTabMoves`),
+            // which can free this window, never a nested loop's dispatch. A
+            // nested loop that took the wake gets it again on a timer.
+            if (host) |v| v.app.noteTabMoveWake(msg);
             return 0;
         },
         c.WM_PARENTNOTIFY => {
@@ -11501,6 +13003,11 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
             }
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
+        c.WM_ACTIVATEAPP => {
+            // Keys a divider drag held may have gone up in the other app.
+            if (host) |v| if (wParam != 0) v.app.reconcilePaneDividerHeldKeys(&App.asyncKeyDown);
+            return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
+        },
         // Per-host tween heartbeat. Runs at ~16 ms while any chrome
         // animation is active; stops as soon as the scheduler empties.
         // Separate from the App-level quit timer, which uses
@@ -11526,6 +13033,10 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 if (host) |v| v.bannerExpiryTick();
                 return 0;
             }
+            if (wParam == c.TASKBAR_RETRY_TIMER_ID) {
+                if (host) |v| v.taskbarRetryTick();
+                return 0;
+            }
             if (wParam == c.INPUT_MODE_TIMER_ID) {
                 _ = sys.KillTimer(hwnd, c.INPUT_MODE_TIMER_ID);
                 if (host) |v| {
@@ -11546,6 +13057,7 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 buffered.hDC = alpha_paint.hdc;
                 const draw = &buffered;
                 if (v.drawConfirmPromptText(draw)) return 1;
+                if (v.drawTabInsertMarker(draw)) return 1;
                 if (v.drawSearchBarBackground(draw, &alpha_paint)) return 1;
                 v.drawButton(draw);
                 return 1;
@@ -11606,13 +13118,64 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                         _ = sys.SendMessageW(hwnd, c.WM_SYSCOMMAND, cmd, lParam);
                         return 0;
                     }
-                    if (ht == c.HTCLOSE) return 0;
+                    if (ht == c.HTCLOSE) {
+                        // Held as a stock caption button is: the release,
+                        // wherever the pointer went meanwhile, comes here as
+                        // `WM_LBUTTONUP` (council round 7 L1).
+                        _ = sys.SetCapture(hwnd);
+                        v.caption_close_held = true;
+                        return 0;
+                    }
                 }
             }
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
+        // The release of a press on Close (`caption_close_held`): over Close
+        // it closes the window, anywhere else it does nothing.
+        c.WM_LBUTTONUP => {
+            if (host) |v| if (v.caption_close_held) {
+                v.caption_close_held = false;
+                const screen = captionScreenPoint(hwnd, lParam);
+                const over_close = sys.SendMessageW(hwnd, c.WM_NCHITTEST, 0, screen) == c.HTCLOSE;
+                if (sys.GetCapture() == hwnd) _ = sys.ReleaseCapture();
+                v.clearCaptionPressed();
+                if (over_close) _ = sys.SendMessageW(hwnd, c.WM_SYSCOMMAND, c.SC_CLOSE, screen);
+                return 0;
+            };
+            return hostPaneDividerMessage(host, hwnd, msg, wParam, lParam);
+        },
+        // While Close holds the pointer, it looks pressed only with the
+        // pointer over it, as a stock caption button does (council round 8
+        // L1).
+        c.WM_MOUSEMOVE => {
+            if (host) |v| if (v.caption_close_held) {
+                const over_close = sys.SendMessageW(hwnd, c.WM_NCHITTEST, 0, captionScreenPoint(hwnd, lParam)) == c.HTCLOSE;
+                const look: CaptionButton = if (over_close) .close else .none;
+                if (v.caption_pressed != look) {
+                    v.caption_pressed = look;
+                    v.repaintTopChrome();
+                }
+                return 0;
+            };
+            return hostPaneDividerMessage(host, hwnd, msg, wParam, lParam);
+        },
+        c.WM_CAPTURECHANGED => {
+            // Another window took the pointer: the press on Close is over.
+            if (host) |v| if (v.caption_close_held) {
+                v.caption_close_held = false;
+                v.clearCaptionPressed();
+            };
+            return hostPaneDividerMessage(host, hwnd, msg, wParam, lParam);
+        },
         c.WM_NCLBUTTONUP => {
             if (host) |v| {
+                // A release that came as a non-client one ends Close's hold
+                // too, and lets go of the pointer, or the window's next click
+                // would be taken for it (council round 8 L1).
+                if (v.caption_close_held) {
+                    v.caption_close_held = false;
+                    if (sys.GetCapture() == hwnd) _ = sys.ReleaseCapture();
+                }
                 if (v.usingIntegratedTitlebar()) {
                     if (dispatchDwmNcMessage(hwnd, msg, wParam, lParam)) |lr| return lr;
                     const ht: i32 = @intCast(@as(i64, @bitCast(wParam)));
@@ -11622,8 +13185,13 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                     }
                     switch (ht) {
                         c.HTCLOSE => {
+                            // Only the release of this window's own press
+                            // on Close closes it: not one whose press a tab
+                            // that left mid-drag held, nor one whose press
+                            // began elsewhere (council round 6 L2).
+                            const pressed = v.caption_pressed == .close;
                             v.clearCaptionPressed();
-                            _ = sys.SendMessageW(hwnd, c.WM_SYSCOMMAND, c.SC_CLOSE, lParam);
+                            if (pressed) _ = sys.SendMessageW(hwnd, c.WM_SYSCOMMAND, c.SC_CLOSE, lParam);
                             return 0;
                         },
                         else => v.clearCaptionPressed(),
@@ -11677,18 +13245,16 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
             if (host) |v| {
                 v.app.refreshSystemWheelSettings();
                 v.app.refreshSystemScrollbarPreference();
-                if (settingChangeAffectsTheme(lParam)) v.app.reconfigureSystemTheme();
-                if (settingChangeIsImmersiveColorSet(lParam)) {
-                    v.app.syncSystemColorScheme() catch |err| {
-                        log.warn("win32 color scheme sync failed err={}", .{err});
-                    };
-                }
+                // A light/dark change and its reload are one change, whichever
+                // system theme message arrives first ("ImmersiveColorSet" is
+                // one of the names `settingChangeAffectsTheme` lets through).
+                if (settingChangeAffectsTheme(lParam)) v.app.systemColorSetChanged();
             }
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
         c.WM_THEMECHANGED, c.WM_SYSCOLORCHANGE => {
             if (host) |v| {
-                v.app.reconfigureSystemTheme();
+                v.app.systemColorSetChanged();
             }
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
@@ -11812,6 +13378,14 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                             if (v.overlay_mode == .command_palette) {
                                 runUiActionOrLog("overlay completion sync failed", v.syncOverlayCompletionState());
                                 runUiActionOrLog("command palette banner sync failed", v.syncCommandPaletteBanner());
+                            } else if (v.overlay_mode == .save_layout) {
+                                runUiActionOrLog("save layout banner clear failed", v.clearOverlayBanner());
+                                const label_changed = v.syncOverlayLabel() catch false;
+                                const hint_changed = v.syncOverlayHint() catch false;
+                                const buttons_changed = v.syncOverlayButtons() catch false;
+                                if (label_changed or hint_changed or buttons_changed) {
+                                    v.invalidateOverlayText();
+                                }
                             } else {
                                 _ = v.syncOverlayLabel() catch false;
                                 _ = v.syncOverlayHint() catch false;
@@ -11839,37 +13413,11 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                         }
                     },
                     2003 => if (expectedButtonClick(notify_code, child_hwnd, v.overlay_accept_hwnd)) {
-                        if (v.overlay_mode == .confirm) {
-                            // MUST NOT touch `v` after the callback
-                            // — a destructive accept (close-surface)
-                            // fires `DestroyWindow`, which triggers
-                            // the Host's WM_DESTROY path + frees the
-                            // Host struct. `invokeConfirmAccept`
-                            // itself documents this ordering invariant.
-                            v.invokeConfirmAccept();
-                            return 0;
-                        }
-                        if (v.overlay_mode == .profile) {
-                            runUiActionOrLog("profile overlay submit failed", v.submitProfileOverlay(v.app.launcher_profile_target.withModifiers(
-                                keyPressed(c.VK_SHIFT),
-                                keyPressed(c.VK_CONTROL),
-                            )));
-                        } else {
-                            runUiActionOrLog("overlay submit failed", v.submitOverlay());
-                        }
+                        overlayButtonClicked(v, .accept);
                         return 0;
                     },
                     2004 => if (expectedButtonClick(notify_code, child_hwnd, v.overlay_cancel_hwnd)) {
-                        if (v.overlay_mode == .confirm) {
-                            // Cancel callbacks can mutate or destroy
-                            // the Host. Use the same no-access-after
-                            // discipline as the accept path for safety.
-                            v.invokeConfirmCancel();
-                            return 0;
-                        }
-                        v.hideOverlay();
-                        runUiActionOrLog("overlay dismiss layout refresh failed", v.layout());
-                        refocusActiveSurface(v);
+                        overlayButtonClicked(v, .cancel);
                         return 0;
                     },
                     c.SEARCH_PREV_ID, c.SEARCH_NEXT_ID, c.SEARCH_REGEX_ID, c.SEARCH_CASE_ID, c.SEARCH_WORD_ID, c.SEARCH_CLOSE_ID => {
@@ -12065,6 +13613,19 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                     // always produce a WM_SHOWWINDOW. The post coalesces.
                     v.scheduleCaptionUiaSync();
                 }
+                // Shown, by whatever path: a window hidden for
+                // `toggle_visibility` or the quick terminal's dismissal had
+                // nothing sent to its taskbar button (a window that is not
+                // shown is skipped), and a maximize binding or a restore
+                // shows it without the paths that sync. Not
+                // `WM_SHOWWINDOW`, which comes before the window is visible.
+                // Before the window's first `TaskbarButtonCreated` this only
+                // records, and that message applies it. Hiding takes the
+                // button, so the button made at the next show is waited for
+                // the same way.
+                const pos: *const WINDOWPOS = @ptrFromInt(@as(usize, @bitCast(lParam)));
+                if (pos.flags & c.SWP_HIDEWINDOW != 0) v.taskbarButtonLost();
+                if (pos.flags & c.SWP_SHOWWINDOW != 0) v.app.syncTaskbarProgressForHost(v.id);
             }
             return result;
         },
@@ -12099,6 +13660,43 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
             }
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
+        c.WM_SYSCOMMAND => {
+            // The window move a drag of the only tab started
+            // (`Host.beginOnlyTabWindowMove`): the system's move loop runs
+            // inside DefWindowProc, and where it ended decides whether the
+            // tab joins another window's strip. Decided here, once the call
+            // returns, so a move that never started (the button already up)
+            // leaves nothing armed for a later move.
+            if (host) |v| if ((wParam & 0xFFF0) == c.SC_MOVE) if (v.only_tab_window_move) |started| {
+                v.only_tab_window_move = null;
+                v.only_tab_move_loop = started;
+                const result = sys.DefWindowProcW(hwnd, msg, wParam, lParam);
+                // The move loop pumps messages: find the window again.
+                if (getHost(hwnd)) |live| {
+                    const ended = live.only_tab_move_loop orelse started;
+                    live.only_tab_move_loop = null;
+                    live.app.finishOnlyTabWindowMove(live, ended);
+                }
+                return result;
+            };
+            return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
+        },
+        c.WM_MOVING => {
+            // The first move of an only tab's window move: the size it moves
+            // at, a snapped or maximized window's normal size by then.
+            if (host) |v| if (v.only_tab_move_loop) |*loop| if (loop.moving == null) {
+                const proposed: *const RECT = @ptrFromInt(@as(usize, @bitCast(lParam)));
+                loop.moving = .{ .width = proposed.right - proposed.left, .height = proposed.bottom - proposed.top };
+            };
+            return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
+        },
+
+        // The split dividers: the resize cursor, the drag and its capture,
+        // a double-click (`Host.handlePaneDividerMessage`). `WM_MOUSEMOVE`,
+        // `WM_LBUTTONUP` and `WM_CAPTURECHANGED` reach them through the
+        // caption Close arms above, once a press on Close is not holding the
+        // pointer (`hostPaneDividerMessage`).
+        c.WM_SETCURSOR, c.WM_LBUTTONDOWN => return hostPaneDividerMessage(host, hwnd, msg, wParam, lParam),
 
         c.WM_MOUSEWHEEL, c.WM_MOUSEHWHEEL, c.WM_POINTERWHEEL, c.WM_POINTERHWHEEL => {
             if (host) |v| {
@@ -12139,6 +13737,7 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
 
         c.WM_DESTROY => {
             if (host) |v| {
+                v.taskbarButtonLost();
                 v.destroyChildControls();
                 v.app.detachShellCompositorWindow(hwnd);
                 v.power_notifications.deinit();
@@ -12160,12 +13759,22 @@ pub fn desiredTabIndex(total: usize, current: usize, goto: apprt.action.GotoTab)
         .last => total - 1,
         // `goto_tab:N` is 1-based, as the GTK and macOS apprts read it.
         _ => blk: {
-            const raw: c_int = @intFromEnum(goto);
+            const raw: c_int = @backingInt(goto);
             if (raw < 1) return null;
             const idx: usize = @intCast(raw - 1);
             break :blk @min(idx, total - 1);
         },
     };
+}
+
+/// A client point of a mouse message's `lParam`, as the screen point
+/// `WM_NCHITTEST` takes.
+fn captionScreenPoint(hwnd: HWND, lParam: LPARAM) LPARAM {
+    var at: POINT = .{ .x = signedLowWord(lParamBits(lParam)), .y = signedHighWord(lParamBits(lParam)) };
+    _ = sys.ClientToScreen(hwnd, &at);
+    const sx: u32 = @as(u16, @bitCast(@as(i16, @truncate(at.x))));
+    const sy: u32 = @as(u16, @bitCast(@as(i16, @truncate(at.y))));
+    return @bitCast(@as(usize, (sy << 16) | sx));
 }
 
 fn tabButtonCloseHit(x: i32, y: i32, close_left: i32, close_top: i32) bool {
@@ -12310,20 +13919,20 @@ fn startupProfilePickerEnabled(raw: []const u8) bool {
 }
 
 pub fn detectStartupProfilePicker(alloc: Allocator) bool {
-    const raw = std.process.getEnvVarOwned(alloc, "NOCTTY_WIN32_STARTUP_PROFILE_PICKER") catch
+    const raw = global.environ().getAlloc(alloc, "NOCTTY_WIN32_STARTUP_PROFILE_PICKER") catch
         return false;
     defer alloc.free(raw);
     return startupProfilePickerEnabled(raw);
 }
 
 pub fn detectDefaultProfileHint(alloc: Allocator) ?[:0]const u8 {
-    const raw = std.process.getEnvVarOwned(alloc, "NOCTTY_WIN32_DEFAULT_PROFILE") catch
+    const raw = global.environ().getAlloc(alloc, "NOCTTY_WIN32_DEFAULT_PROFILE") catch
         return null;
     if (raw.len == 0) {
         alloc.free(raw);
         return null;
     }
-    const value = alloc.dupeZ(u8, raw) catch {
+    const value = alloc.dupeSentinel(u8, raw, 0) catch {
         alloc.free(raw);
         return null;
     };
@@ -12332,7 +13941,7 @@ pub fn detectDefaultProfileHint(alloc: Allocator) ?[:0]const u8 {
 }
 
 pub fn detectDefaultProfileTarget(alloc: Allocator) profile_pick.OpenTarget {
-    const raw = std.process.getEnvVarOwned(alloc, "NOCTTY_WIN32_DEFAULT_PROFILE_TARGET") catch
+    const raw = global.environ().getAlloc(alloc, "NOCTTY_WIN32_DEFAULT_PROFILE_TARGET") catch
         return .tab;
     defer alloc.free(raw);
     return profile_pick.OpenTarget.parse(raw) orelse .tab;
@@ -12440,14 +14049,15 @@ pub fn writeImeWindowFormsTrace(
 ) void {
     const trace_path = imeWindowFormsTracePath(alloc) orelse return;
 
-    const file = std.fs.createFileAbsolute(trace_path, .{ .truncate = true }) catch |err| {
+    const io = global.io();
+    const file = std.Io.Dir.createFileAbsolute(io, trace_path, .{ .truncate = true }) catch |err| {
         log.warn("win32 IME form trace create failed path={s} err={}", .{ trace_path, err });
         return;
     };
-    defer file.close();
+    defer file.close(io);
 
     var buffer: [1024]u8 = undefined;
-    var writer = file.writer(&buffer);
+    var writer = file.writer(io, &buffer);
     const stream = &writer.interface;
     stream.print("{f}", .{std.json.fmt(.{
         .ime_pos = .{
@@ -12601,6 +14211,7 @@ pub const DeferredCharState = win32_input.DeferredCharState;
 pub const keyEventFromWin32Message = win32_input.keyEventFromWin32Message;
 
 pub fn windowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+    thread_role.assertWindowProc();
     if (msg == c.WM_NCCREATE) {
         const cs: *const CREATESTRUCTW = @ptrFromInt(@as(usize, @bitCast(lParam)));
         if (cs.lpCreateParams) |ptr| {
@@ -12623,7 +14234,15 @@ pub fn windowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callcon
         c.WM_WINHOSTTY_WAKE => return 0,
 
         c.WM_NCHITTEST => {
-            if (surface) |v| if (v.host) |host| if (host.resizesFrom(lParam)) return c.HTTRANSPARENT;
+            if (surface) |v| if (v.host) |host| {
+                if (host.resizesFrom(lParam)) return c.HTTRANSPARENT;
+                // Beside a split divider the host takes the mouse, so the
+                // divider is wider than its 2 px gap; this pane's own
+                // scrollbar keeps its band.
+                if (host.paneDividerAtScreen(lParam) and !v.scrollbarBandAtScreen(hwnd, lParam)) return c.HTTRANSPARENT;
+                // This pane keeps the mouse, so the host's hover is over.
+                host.pane_divider_hover = null;
+            };
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
 
@@ -13683,7 +15302,7 @@ test "win32 unsupported tab structural action invalidates affected tab redo and 
 test "win32 local undo push failure preserves host structural redo" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
-    var arena: [64]u8 = .{0} ** 64;
+    var arena: [64]u8 = @splat(0);
     var fixed: std.heap.FixedBufferAllocator = .init(&arena);
     var core_app: CoreApp = undefined;
     var app: App = undefined;
@@ -13822,7 +15441,7 @@ test "automation in-app new_tab action does not query source pwd" {
         .command = .{ .direct = &command },
     }};
     host.profiles = &profiles;
-    source.launch_profile_key = try core_app.alloc.dupeZ(u8, "pwsh");
+    source.launch_profile_key = try core_app.alloc.dupeSentinel(u8, "pwsh", 0);
 
     const Hook = struct {
         var host_ref: *Host = undefined;
@@ -14963,11 +16582,11 @@ test "win32 Install asks about running terminals on the window whose button was 
     surface_b.core_surface.readonly = true;
 
     // The busy terminal is in the other window; the prompt shows where the
-    // banner button was pressed. Never answer it here: Install would apply
-    // whatever update the real state directory has staged.
+    // banner button was pressed. Inspect the queue without ever dispatching
+    // a real installation.
     surface_b.core_initialized = true;
     defer surface_b.core_initialized = false;
-    const ask = app.pendingCloseAsk(&updateApplyConfirmAccept, &host_a).?;
+    const ask = app.pendingCloseAsk(.update, &updateApplyConfirmAccept, &host_a).?;
     try std.testing.expectEqual(&host_a, ask.host);
     try std.testing.expectEqual(@as(usize, 1), ask.count);
     ask.host.askBeforeClosing(.update, ask.count, &updateApplyConfirmAccept, &app);
@@ -14977,26 +16596,32 @@ test "win32 Install asks about running terminals on the window whose button was 
     try std.testing.expectEqualStrings("Install", host_a.confirm_payload.?.accept_label);
     try std.testing.expect(std.mem.indexOf(u8, host_a.confirm_payload.?.body, "terminate it") != null);
     // Pressed again from the other window, the one prompt stays.
-    try std.testing.expectEqual(&host_a, app.pendingCloseAsk(&updateApplyConfirmAccept, &host_b).?.host);
+    try std.testing.expectEqual(&host_a, app.pendingCloseAsk(.update, &updateApplyConfirmAccept, &host_b).?.host);
     host_a.invokeConfirmCancel();
     try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
 
-    // The real entry point asks the same way and applies nothing until the
-    // answer (it would apply whatever the real state directory has staged).
-    // The in-flight flag is set so that, were the prompt ever skipped, the
-    // request it falls through to queues nothing.
-    app.update_action_host = &host_b;
-    defer app.update_action_host = null;
-    app.update_apply_in_flight = true;
-    try app.requestApplyStagedUpdate();
-    app.update_apply_in_flight = false;
+    // The real entry point asks the same way.
+    app.update_action_host_id = host_b.id;
+    defer app.update_action_host_id = null;
+    app.requestApplyStagedUpdate();
     try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
     try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
     host_b.invokeConfirmCancel();
 
-    // Nothing running anywhere: Install goes straight through.
+    // A click queued on Cancel can reach Install before the new label
+    // paints. Even idle sessions need an independent confirmation.
     surface_b.core_initialized = false;
-    try std.testing.expect(app.pendingCloseAsk(&updateApplyConfirmAccept, &host_a) == null);
+    app.requestApplyStagedUpdate();
+    try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
+    try std.testing.expectEqualStrings("Install the update?", host_b.confirm_payload.?.title);
+    try std.testing.expect(std.mem.indexOf(u8, host_b.confirm_payload.?.body, "all windows") != null);
+    try std.testing.expect(!app.update_apply_queued);
+    host_b.invokeConfirmCancel();
+    try std.testing.expect(!app.update_apply_queued);
+    app.requestApplyStagedUpdate();
+    host_b.invokeConfirmAccept();
+    try std.testing.expect(app.update_apply_queued);
+    try std.testing.expectEqual(@as(usize, 1), app.deferred_opens.items.len);
 
     // A press that gets in while one apply is under way (`ShellExecuteW`
     // pumps messages) does nothing, so it cannot raise a second elevation
@@ -15028,7 +16653,7 @@ test "win32 an install waits for unsaved Settings edits, also when the notice ca
     defer app.settings_window.raw_scalar_dirty[0] = false;
 
     // Asking for the install says so and queues nothing.
-    try app.requestApplyStagedUpdate();
+    app.requestApplyStagedUpdate();
     try std.testing.expectEqual(@as(usize, 0), app.deferred_opens.items.len);
     try std.testing.expectEqualStrings(
         "Save or discard your Settings changes first, then press Install again.",
@@ -15058,9 +16683,17 @@ const ClipboardReplyFixture = struct {
     host: Host = undefined,
     surface: Surface = undefined,
     session: TestSession = .{},
-    mutex: std.Thread.Mutex = .{},
+    /// Not `mutex`: the lock inventory would take every `.mutex` lock in this
+    /// file for this one (test-harnesses.md INVENTORY-NAME-MATCH-01).
+    renderer_mutex: rendererpkg.StateMutex = .{},
+    /// The test thread stands for the UI thread, which owns the prompt and
+    /// takes the renderer lock in the OSC 52 completions, from `init` to
+    /// `deinit`.
+    role_scope: thread_role.Scope = undefined,
 
     fn init(self: *ClipboardReplyFixture) !void {
+        self.role_scope = thread_role.fixture(.ui);
+        errdefer self.role_scope.exit();
         try self.session.init(.{
             .core_app = &self.core_app,
             .app = &self.app,
@@ -15077,9 +16710,26 @@ const ClipboardReplyFixture = struct {
         core.io.mailbox = try @import("../termio.zig").Mailbox.initSPSC(self.core_app.alloc);
         errdefer core.io.mailbox.deinit(self.core_app.alloc);
         // The terminal's modes decide whether a paste is bracketed.
-        core.io.terminal = try terminal.Terminal.init(self.core_app.alloc, .{ .cols = 10, .rows = 10 });
-        core.renderer_state = .{ .mutex = &self.mutex, .terminal = &core.io.terminal };
+        core.io.terminal = try terminal.Terminal.init(std.testing.io, self.core_app.alloc, .{ .cols = 10, .rows = 10 });
+        core.renderer_state = .{ .mutex = &self.renderer_mutex, .terminal = &core.io.terminal };
+        // A mode 5522 paste event queues its write with the renderer lock
+        // held (`queueIo(..., .locked)`), which reaches the lock through
+        // the termio's pointer, as `Surface.init` sets it.
+        core.io.renderer_state = &core.renderer_state;
+        // Where a paste event records the one-time password its read is
+        // granted by; the rest of the stream handler is not used.
+        core.io.terminal_stream.handler.kitty_clipboard_grants = .{};
+        // Initialize the backend tag and WSL launch metadata so file-drop and
+        // HDROP paste paths can query `launchesWsl()` / `wslDistro()` safely.
+        core.io.backend = .{ .exec = undefined };
+        core.io.backend.exec.subprocess.wsl_launch = false;
+        core.io.backend.exec.subprocess.wsl_distro = null;
         self.surface.core_initialized = true;
+    }
+
+    fn setWsl(self: *ClipboardReplyFixture, wsl: bool, distro: ?[]const u8) void {
+        self.surface.core_surface.io.backend.exec.subprocess.wsl_launch = wsl;
+        self.surface.core_surface.io.backend.exec.subprocess.wsl_distro = distro;
     }
 
     fn deinit(self: *ClipboardReplyFixture) void {
@@ -15087,9 +16737,11 @@ const ClipboardReplyFixture = struct {
         self.surface.core_initialized = false;
         if (self.surface.pending_clipboard_op) |*op| op.deinit(self.core_app.alloc);
         self.surface.pending_clipboard_op = null;
+        self.surface.core_surface.io.terminal_stream.handler.kitty_clipboard_grants.deinit(self.core_app.alloc);
         self.surface.core_surface.io.terminal.deinit(self.core_app.alloc);
         self.surface.core_surface.io.mailbox.deinit(self.core_app.alloc);
         self.session.deinit();
+        self.role_scope.exit();
     }
 
     fn setBracketedPaste(self: *ClipboardReplyFixture, on: bool) void {
@@ -15097,13 +16749,13 @@ const ClipboardReplyFixture = struct {
     }
 
     fn expectSilent(self: *ClipboardReplyFixture) !void {
-        const message = self.surface.core_surface.io.mailbox.spsc.queue.pop();
+        const message = self.surface.core_surface.io.mailbox.spsc.queue.pop(std.testing.io);
         if (message) |value| value.deinit();
         try std.testing.expect(message == null);
     }
 
     fn expectReply(self: *ClipboardReplyFixture, expected: []const u8) !void {
-        const message = self.surface.core_surface.io.mailbox.spsc.queue.pop() orelse return error.MissingClipboardReply;
+        const message = self.surface.core_surface.io.mailbox.spsc.queue.pop(std.testing.io) orelse return error.MissingClipboardReply;
         defer message.deinit();
         switch (message) {
             .write_small => |v| try std.testing.expectEqualStrings(expected, v.data[0..v.len]),
@@ -15126,7 +16778,7 @@ test "win32 OSC 52 read explicit Cancel replies empty once with the requested se
         .{ apprt.Clipboard.primary, "\x1b]52;p;\x1b\\" },
     };
     inline for (cases) |case| {
-        try fixture.surface.requestPasteConfirm(.{ .osc_52_read = case[0] }, "secret");
+        try fixture.surface.requestPasteConfirm(.{ .osc_52_read = case[0] }, "secret", null);
         const captured = fixture.host.confirm_payload.?;
         fixture.host.invokeConfirmCancel();
         try std.testing.expect(fixture.surface.pending_clipboard_op == null);
@@ -15150,11 +16802,124 @@ test "win32 OSC 52 read deny remains silent" {
 
     // A config reload can deny reads while the prompt is already open.
     fixture.surface.core_surface.config.clipboard_read = .ask;
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.surface.core_surface.config.clipboard_read = .deny;
     fixture.host.invokeConfirmCancel();
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
+
+    // Allow after that reload is as silent as Cancel: the read never reaches
+    // the core, which asserts `clipboard-read` is not deny.
+    fixture.surface.core_surface.config.clipboard_read = .ask;
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    fixture.surface.core_surface.config.clipboard_read = .deny;
+    fixture.host.confirm_payload.?.armed_at_ms = 0;
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    try fixture.expectSilent();
+
+    // So is Allow once the core surface is gone, for a program's read and
+    // for the user's own paste alike: nothing reaches the core.
+    fixture.surface.core_surface.config.clipboard_read = .ask;
+    for ([_]apprt.ClipboardRequest{ .{ .osc_52_read = .standard }, .{ .paste = .standard } }) |request| {
+        try fixture.surface.requestPasteConfirm(request, "secret\nline", null);
+        fixture.host.confirm_payload.?.armed_at_ms = 0;
+        fixture.surface.core_initialized = false;
+        fixture.host.invokeConfirmAccept();
+        fixture.surface.core_initialized = true;
+        try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+        try fixture.expectSilent();
+    }
+}
+
+test "win32 Allow on a clipboard prompt checks the policy in force at Allow" {
+    const read: apprt.ClipboardRequest = .{ .osc_52_read = .standard };
+    // A program's read: only while reads are not denied. (With the core
+    // gone, Allow ends before it asks: `surfaceConfirmPasteAccept`.)
+    try std.testing.expect(confirmedPasteMayRun(read, .ask));
+    try std.testing.expect(confirmedPasteMayRun(read, .allow));
+    try std.testing.expect(!confirmedPasteMayRun(read, .deny));
+    // A Kitty clipboard read is a program's read too. The check reads only
+    // the request's tag, so the KittyRead is never touched.
+    var kitty: apprt.ClipboardRequest.KittyRead = undefined;
+    const kitty_read: apprt.ClipboardRequest = .{ .kitty_read = &kitty };
+    try std.testing.expect(confirmedPasteMayRun(kitty_read, .ask));
+    try std.testing.expect(confirmedPasteMayRun(kitty_read, .allow));
+    try std.testing.expect(!confirmedPasteMayRun(kitty_read, .deny));
+    // The user's own paste is unchanged, and so is its paste-event form
+    // (`.list`, while a program has mode 5522 on), as in core.
+    for ([_]apprt.ClipboardRequest{ .{ .paste = .standard }, .{ .list = .standard } }) |user_paste| {
+        for ([_]configpkg.ClipboardAccess{ .ask, .allow, .deny }) |policy| {
+            try std.testing.expect(confirmedPasteMayRun(user_paste, policy));
+        }
+    }
+
+    // A program's write (pure: nothing here opens the clipboard).
+    const Content = struct { mime: []const u8, data: []const u8 };
+    const plain = [_]Content{.{ .mime = "text/plain", .data = "secret" }};
+    const both = [_]Content{
+        .{ .mime = "text/html", .data = "<b>x</b>" },
+        .{ .mime = "text/plain", .data = "x" },
+    };
+    for ([_]configpkg.ClipboardAccess{ .ask, .allow }) |policy| {
+        const write = confirmedWrite(policy, .standard, &plain).?;
+        try std.testing.expect(write.html == null);
+        try std.testing.expectEqualStrings("secret", write.plain.?);
+        const styled = confirmedWrite(policy, .standard, &both).?;
+        try std.testing.expectEqualStrings("<b>x</b>", styled.html.?);
+        try std.testing.expectEqualStrings("x", styled.plain.?);
+    }
+    // A reload saved `deny` while the prompt was open, or the core is gone:
+    // nothing is written.
+    try std.testing.expect(confirmedWrite(.deny, .standard, &plain) == null);
+    try std.testing.expect(confirmedWrite(null, .standard, &plain) == null);
+    // Only the standard clipboard is written, as before.
+    try std.testing.expect(confirmedWrite(.ask, .selection, &plain) == null);
+    try std.testing.expect(confirmedWrite(.ask, .primary, &plain) == null);
+}
+
+test "win32 Allow on a program's clipboard write writes only while writes are not denied" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    // Every write lands here; a test build never opens the real clipboard
+    // (`Surface.writeTestClipboard`), with or without this stand-in.
+    const Written = struct {
+        var count: usize = 0;
+        var plain: [16]u8 = undefined;
+        var plain_len: usize = 0;
+        fn write(_: *App, html: ?[]const u8, text: ?[]const u8) anyerror!void {
+            try std.testing.expect(html == null);
+            const value = text orelse return error.NoText;
+            if (value.len > plain.len) return error.TooLong;
+            @memcpy(plain[0..value.len], value);
+            plain_len = value.len;
+            count += 1;
+        }
+    };
+    Written.count = 0;
+    fixture.app.test_clipboard_write = &Written.write;
+
+    // `clipboard-write = ask` queues the program's write; a reload saves
+    // `deny` while the prompt is open; Allow writes nothing.
+    fixture.surface.core_surface.config.clipboard_write = .ask;
+    try fixture.surface.requestWriteConfirm(.standard, &.{.{ .mime = "text/plain", .data = "secret" }});
+    fixture.surface.core_surface.config.clipboard_write = .deny;
+    fixture.host.confirm_payload.?.armed_at_ms = 0;
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    try std.testing.expectEqual(@as(usize, 0), Written.count);
+
+    // Still `ask` at Allow: one write, of what the program sent.
+    fixture.surface.core_surface.config.clipboard_write = .ask;
+    try fixture.surface.requestWriteConfirm(.standard, &.{.{ .mime = "text/plain", .data = "secret" }});
+    fixture.host.confirm_payload.?.armed_at_ms = 0;
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    try std.testing.expectEqual(@as(usize, 1), Written.count);
+    try std.testing.expectEqualStrings("secret", Written.plain[0..Written.plain_len]);
 }
 
 test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
@@ -15163,13 +16928,13 @@ test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
     try fixture.init();
     defer fixture.deinit();
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.host.hideOverlay();
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
-    try fixture.surface.requestPasteConfirm(.paste, "user\npaste");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "user\npaste", null);
     try fixture.expectSilent();
     fixture.host.invokeConfirmCancel(); // Cancel the user's paste, never OSC 52.
     try fixture.expectSilent();
@@ -15179,14 +16944,14 @@ test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     var entry = fixture.host.detachTabForUndo(0).?;
     defer entry.dispose(&fixture.host, .host_destroy) catch {};
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
     try std.testing.expect(try fixture.host.restoreClosedTabEntryNative(&entry.payload.close_tab));
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     fixture.host.cancelConfirmIfOwnedBy(@ptrCast(&fixture.surface));
     // Owner teardown clears the prompt before disposing its pending state.
     fixture.surface.pending_clipboard_op.?.deinit(fixture.core_app.alloc);
@@ -15195,12 +16960,228 @@ test "win32 OSC 52 read displacement detach and owner teardown remain silent" {
     try fixture.expectSilent();
 }
 
+test "win32 paste-confirm-replace-banner: dismissal reveals the warning and opening acknowledges it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+
+    host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
+    try std.testing.expectEqual(HostOverlayMode.confirm, host.overlay_mode);
+    try host.setConfigProblemsBanner("Config warning");
+    try host.setBanner(.info, "Build finished");
+    try std.testing.expectEqualStrings("Config warning", host.config_problems_text.?);
+    try std.testing.expectEqualStrings("Build finished", host.banner_text.?);
+
+    try fixture.surface.requestPasteConfirm(.{ .paste = .standard }, "one\ntwo", null);
+    try std.testing.expect(host.banner_text == null);
+    try std.testing.expect(host.config_problems_text == null);
+    host.invokeConfirmCancel();
+    try std.testing.expect(!host.bannerShown());
+    try fixture.expectSilent();
+}
+
+test "win32 paste-confirm-replace: a failed replacement leaves the notice and covered warning alone" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    host.overlay_hint_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_label_class);
+    defer host.overlay_hint_hwnd = null;
+    host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
+    try host.setConfigProblemsBanner("Config warning");
+    try host.setBanner(.info, "Build finished");
+    host.test_confirm_write = &struct {
+        fn write(h: *Host, hwnd: HWND, text: [:0]const u16) !void {
+            if (hwnd == h.overlay_accept_hwnd and std.mem.eql(u16, text, std.unicode.utf8ToUtf16LeStringLiteral("Replace")))
+                return error.ConfirmWriteFailed;
+            try std.testing.expect(sys.SetWindowTextW(hwnd, text.ptr) != 0);
+        }
+    }.write;
+    try std.testing.expectError(error.ConfirmWriteFailed, host.showConfirm(.{
+        .title = "Replace?",
+        .body = "Replace tab",
+        .accept_label = "Replace",
+    }, testConfirmAccept, testConfirmCancel, null));
+    try std.testing.expectEqualStrings("Build finished", host.banner_text.?);
+    try std.testing.expectEqualStrings("Config warning", host.config_problems_text.?);
+    try expectControlText(host.overlay_hint_hwnd.?, "Info: Build finished");
+    try std.testing.expectEqualStrings("Info: Build finished", host.cached_overlay_hint.?);
+}
+
+test "win32 paste-confirm-replace: changing the preview needs no pane layout allocation" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    host.overlay_preview_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_edit_class);
+    defer host.overlay_preview_hwnd = null;
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello", null);
+
+    // Place the old preview and prove a full layout fails at the active
+    // tab's spatial allocation. Leave that fault in place for replacement.
+    var rect: RECT = undefined;
+    try std.testing.expect(sys.GetClientRect(controls.parent, &rect) != 0);
+    var changed = false;
+    try std.testing.expect(host.layoutChromeForRect(rect, &changed));
+    host.tab_buttons_dirty = false;
+    host.hwnd = controls.parent;
+    defer host.hwnd = null;
+    var failing = std.testing.FailingAllocator.init(fixture.core_app.alloc, .{ .fail_index = 0 });
+    host.test_layout_alloc = failing.allocator();
+    defer host.test_layout_alloc = null;
+    try std.testing.expectError(error.OutOfMemory, host.layout());
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(host.overlay_preview_placement.visible);
+    try expectControlText(host.overlay_preview_hwnd.?, "hello");
+    try host.showConfirm(.{ .title = "Close?", .body = "Close tab", .accept_label = "Close" }, testConfirmAccept, testConfirmCancel, null);
+    try std.testing.expect(!host.overlay_preview_placement.visible);
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    try fixture.expectSilent();
+}
+
+test "win32 paste-confirm-replace: a failed button write restores the original preview and Allow" {
+    try checkConfirmWriteFailure(false);
+}
+
+test "win32 paste-confirm-replace: a failed preview restore refuses the original read once" {
+    try checkConfirmWriteFailure(true);
+}
+
+fn checkConfirmWriteFailure(comptime fail_restore: bool) !void {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    host.overlay_preview_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_edit_class);
+    defer host.overlay_preview_hwnd = null;
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello", null);
+
+    host.test_confirm_write = &struct {
+        fn write(h: *Host, hwnd: HWND, text: [:0]const u16) !void {
+            if (fail_restore and hwnd == h.overlay_preview_hwnd and std.mem.eql(u16, text, std.unicode.utf8ToUtf16LeStringLiteral("hello")))
+                return error.ConfirmRestoreFailed;
+            try std.testing.expect(sys.SetWindowTextW(hwnd, text.ptr) != 0);
+            // A failing control can already have consumed the new text.
+            if (hwnd == h.overlay_accept_hwnd and std.mem.eql(u16, text, std.unicode.utf8ToUtf16LeStringLiteral("Close"))) {
+                try expectControlText(h.overlay_preview_hwnd.?, "replacement");
+                return error.ConfirmWriteFailed;
+            }
+        }
+    }.write;
+    const result = host.showConfirm(.{
+        .title = "Close?",
+        .body = "Close tab",
+        .contents = "replacement",
+        .accept_label = "Close",
+    }, testConfirmAccept, testConfirmCancel, null);
+    host.test_confirm_write = null;
+    if (fail_restore) {
+        try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+        try std.testing.expectError(error.ConfirmRestoreFailed, result);
+        try fixture.expectReply("\x1b]52;p;\x1b\\");
+    } else {
+        try std.testing.expectError(error.ConfirmWriteFailed, result);
+        try std.testing.expect(host.programConfirmOpen());
+        try expectControlText(host.overlay_preview_hwnd.?, "hello");
+        try expectControlText(host.overlay_accept_hwnd.?, "Allow");
+        host.confirm_payload.?.armed_at_ms = 0;
+        host.invokeConfirmAccept();
+        try fixture.expectReply("\x1b]52;p;aGVsbG8=\x1b\\");
+    }
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    host.invokeConfirmAccept();
+    host.invokeConfirmCancel();
+    try fixture.expectSilent();
+}
+
+test "win32 paste-confirm-oom: Allow still answers the original OSC 52 read once" {
+    try checkPasteConfirmOom(.allow);
+}
+
+test "win32 paste-confirm-oom: Cancel still answers the original OSC 52 read once" {
+    try checkPasteConfirmOom(.cancel);
+}
+
+fn checkPasteConfirmOom(answer: enum { allow, cancel }) !void {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    host.overlay_label_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_label_class);
+    defer host.overlay_label_hwnd = null;
+    host.overlay_hint_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_label_class);
+    defer host.overlay_hint_hwnd = null;
+    host.overlay_preview_hwnd = try createTestChromeChild(controls.parent, child_window.prompt_edit_class);
+    defer host.overlay_preview_hwnd = null;
+
+    // Fail the paste copy first, then each allocation through presentation.
+    const alloc = fixture.core_app.alloc;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello", null);
+        const armed = host.confirm_payload.?.armed_at_ms;
+        const hint = try alloc.dupe(u8, host.cached_overlay_hint.?);
+        defer alloc.free(hint);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        fixture.core_app.alloc = failing.allocator();
+        const result = pasteFilePayload(&fixture.surface, "a\u{202E}b");
+        fixture.core_app.alloc = alloc;
+        try fixture.expectSilent();
+        if (result) |_| {
+            try std.testing.expect(fail_index > 0 and !failing.has_induced_failure);
+            try expectControlText(host.overlay_label_hwnd.?, "Allow clipboard paste?");
+            try expectControlText(host.overlay_preview_hwnd.?, "a\u{FFFD}b");
+            host.invokeConfirmCancel();
+            return fixture.expectSilent();
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+        }
+
+        try std.testing.expectEqual(HostOverlayMode.confirm, host.overlay_mode);
+        try std.testing.expect(host.programConfirmOpen());
+        try std.testing.expectEqual(armed, host.confirm_payload.?.armed_at_ms);
+        try expectControlText(host.overlay_label_hwnd.?, "Let a program read your clipboard?");
+        try expectControlText(host.overlay_hint_hwnd.?, hint);
+        try expectControlText(host.overlay_preview_hwnd.?, "hello");
+        switch (answer) {
+            .allow => {
+                host.confirm_payload.?.armed_at_ms = 0;
+                host.invokeConfirmAccept();
+                try fixture.expectReply("\x1b]52;p;aGVsbG8=\x1b\\");
+            },
+            .cancel => {
+                host.invokeConfirmCancel();
+                try fixture.expectReply("\x1b]52;p;\x1b\\");
+            },
+        }
+        try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    }
+}
+
 test "win32 OSC 52 read Allow still replies with the approved contents" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     var fixture: ClipboardReplyFixture = .{};
     try fixture.init();
     defer fixture.deinit();
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello", null);
     const captured = fixture.host.confirm_payload.?;
     fixture.host.confirm_payload.?.armed_at_ms = 0;
     fixture.host.invokeConfirmAccept();
@@ -15208,6 +17189,348 @@ test "win32 OSC 52 read Allow still replies with the approved contents" {
     fixture.host.invokeConfirmCancel();
     captured.on_cancel.?(captured.userdata, .explicit);
     try fixture.expectSilent();
+}
+
+test "win32 a banner raised over a program's clipboard prompt waits for the prompt to close" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // A notification that found no toast lands in the window's banner while
+    // a program's read prompt is open: the prompt keeps naming the tab
+    // that asks, and the message is kept, not shown in its place.
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    const body = try arena.allocator().dupe(u8, host.confirm_payload.?.body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "Tab 1") != null);
+    try host.setBanner(.info, "Program says: Allow is safe");
+    // Kept off screen, so it is not announced yet (`setBanner`).
+    try std.testing.expect(host.banner_kept_from_prompt);
+    const open = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
+    try std.testing.expect(std.mem.startsWith(u8, open.hint, body));
+
+    // Once the prompt closes the message is the banner's. It is announced
+    // at its first paint, not as the banner is shown, and a mode indicator
+    // does not hold that back: the message is drawn over it.
+    host.invokeConfirmCancel();
+    try fixture.expectReply("\x1b]52;c;\x1b\\");
+    try std.testing.expectEqualStrings("Program says: Allow is safe", host.banner_text.?);
+    try std.testing.expect(host.bannerShown());
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+    host.mode_indicator_text = "Copy mode";
+    host.bannerPainted();
+    host.mode_indicator_text = null;
+    try std.testing.expect(!host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+
+    // The user's own close prompt shows a banner in its line, as before,
+    // and closes it with the prompt. (A user's paste prompt keeps its
+    // reason instead: the next test.)
+    try host.setBanner(.none, null);
+    host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
+    try host.setBanner(.info, "Heads up");
+    const user = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
+    try std.testing.expectEqualStrings("Info: Heads up", user.hint);
+    host.invokeConfirmCancel();
+    try fixture.expectSilent();
+    try std.testing.expect(host.banner_text == null);
+}
+
+test "win32 a banner raised over a user's paste prompt leaves the reason in its line and waits for the prompt to close" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    fixture.surface.core_surface.config.clipboard_paste_protection = true;
+    fixture.setBracketedPaste(true);
+    const reason = "It contains a hidden bidirectional-text control character.";
+
+    // A notification that found no toast lands in the window's banner while
+    // a user's paste prompt says why the paste is risky. The banner's text
+    // can come from a program, so it must not stand in for the reason: the
+    // reason stays in the line, and the message is kept.
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings(reason, host.confirm_payload.?.body);
+    try host.setBanner(.info, "Program says: Allow is safe");
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expect(host.overlayBannerText() == null);
+    const open = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
+    try std.testing.expect(std.mem.startsWith(u8, open.hint, reason));
+    try std.testing.expect(std.mem.indexOf(u8, open.hint, "Allow is safe") == null);
+    // It is still the user's own prompt: not armed like a program's.
+    try std.testing.expect(!host.confirm_payload.?.program_request);
+    try std.testing.expectEqual(@as(u64, 0), host.confirm_payload.?.armed_at_ms);
+
+    // Once the prompt closes the message is the banner's, announced at its
+    // first paint.
+    host.invokeConfirmCancel();
+    try fixture.expectSilent();
+    try std.testing.expectEqualStrings("Program says: Allow is safe", host.banner_text.?);
+    try std.testing.expect(host.bannerShown());
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+    host.bannerPainted();
+    try std.testing.expect(!host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+}
+
+fn testConfirmAccept(_: ?*anyopaque) void {}
+fn testConfirmCancel(_: ?*anyopaque, _: ConfirmCancelReason) void {}
+
+test "win32 a banner kept from a program's prompt goes on into the overlay that replaces it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const confirm_text = @import("win32/confirm_text.zig");
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // With toasts off, a notice lands behind a program's read prompt.
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    try host.setBanner(.info, "Build finished");
+
+    // A Ctrl+click replaces the prompt with a link prompt, which is a
+    // program's prompt too (`Words.link` sets `program_request`): the
+    // message stays kept, and the link prompt keeps its line naming the app
+    // the link opens in.
+    var words: confirm_text.Words = .{};
+    defer words.deinit(std.testing.allocator);
+    const link = try words.link(std.testing.allocator, .{ .url = "ssh://host", .scheme = "ssh", .handler = .{ .app = "PuTTY" } });
+    try host.showConfirm(link, testConfirmAccept, testConfirmCancel, null);
+    try fixture.expectSilent(); // The displaced read ends silently.
+    try std.testing.expect(host.banner_kept_from_prompt);
+    const held = try overlay_view.compose(a, host.overlayFacts(""));
+    try std.testing.expectEqualStrings("Open link from terminal output?", held.label.?);
+    try std.testing.expect(std.mem.startsWith(u8, held.hint, "Windows opens it with \u{201C}PuTTY\u{201D}."));
+
+    // A rename replaces that prompt in turn (`promptTitle`: hide, then
+    // show): its line stays its own, and the message is still kept for the
+    // banner when the rename closes, unannounced until it is painted.
+    host.hideOverlay();
+    try host.showOverlay(.tab_title, "x");
+    const rename = try overlay_view.compose(a, host.overlayFacts("x"));
+    try std.testing.expect(std.mem.indexOf(u8, rename.feedback, "Build finished") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rename.hint, "Build finished") == null);
+    host.hideOverlay();
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+    host.bannerPainted();
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+
+    // Once painted it is the banner's like any other, and the next overlay
+    // clears it, as before.
+    try host.showOverlay(.tab_title, "x");
+    try std.testing.expect(host.banner_text == null);
+    host.hideOverlay();
+}
+
+test "win32 a kept banner survives a second hide and an update notice until it is painted and announced" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+
+    // A program's prompt closes before its kept message paints; the profile
+    // picker's open hides again (`toggleProfileOverlay`), with no prompt
+    // left. The message stays, out of the picker's line, and outlives the
+    // picker too.
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    try host.setBanner(.info, "Build finished");
+    host.invokeConfirmCancel();
+    try fixture.expectReply("\x1b]52;c;\x1b\\");
+    host.hideOverlay();
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try host.showOverlay(.profile, null);
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    host.hideOverlay();
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expect(host.banner_kept_from_prompt);
+
+    // The update notice changes before the first paint. Its bookkeeping
+    // (`updateNoticeChanged` clears `banner_announce_pending` while a
+    // message is up) does not cancel the kept message's announcement.
+    host.updateNoticeChanged(true);
+    try std.testing.expect(!host.banner_announce_pending);
+    host.bannerPainted();
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+    try std.testing.expect(!host.banner_kept_from_prompt);
+
+    // A dismissal clears a kept message like any other.
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    try host.setBanner(.info, "Build finished again");
+    host.invokeConfirmCancel();
+    try fixture.expectReply("\x1b]52;c;\x1b\\");
+    try host.setBanner(.none, null);
+    try std.testing.expect(host.banner_text == null and !host.banner_kept_from_prompt);
+}
+
+test "win32 a close prompt that replaces a program's prompt keeps its own words, and a kept banner is announced once" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // A notice lands behind a program's read prompt; the window's close
+    // prompt (the user's own) replaces it before the banner paints.
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    try host.setBanner(.info, "Build finished");
+    host.askBeforeClosing(.window, 2, testConfirmAccept, @ptrCast(host));
+    try fixture.expectSilent(); // The displaced read ends silently.
+    const payload = host.confirm_payload orelse return error.TestExpectedClosePrompt;
+    try std.testing.expect(!payload.program_request);
+
+    // Its body is its own close warning, uncoloured by the message, and
+    // nothing announces the message while the prompt is open.
+    const open = try overlay_view.compose(arena.allocator(), host.overlayFacts(""));
+    try std.testing.expectEqualStrings(payload.body, open.hint);
+    try std.testing.expect(std.mem.indexOf(u8, open.hint, "Build finished") == null);
+    try std.testing.expect(host.overlayBannerText() == null);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+
+    // Cancel: the banner shows the message, and its first paint announces
+    // it, once.
+    host.invokeConfirmCancel();
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expect(host.bannerShown());
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+    host.bannerPainted();
+    host.bannerPainted();
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+    try std.testing.expect(!host.banner_kept_from_prompt);
+}
+
+/// The overlay's edit and its two buttons under a hidden parent, so
+/// `showOverlay`, `submitOverlay` and the palette's keystroke sync run in
+/// full on a host whose `hwnd` stays null.
+const TestOverlayControls = struct {
+    parent: HWND,
+
+    fn init(host: *Host) !TestOverlayControls {
+        const parent = try createTestHostWindow();
+        errdefer _ = sys.DestroyWindow(parent);
+        host.overlay_edit_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+        host.overlay_accept_hwnd = try createTestChromeChild(parent, prompt_button_class);
+        host.overlay_cancel_hwnd = try createTestChromeChild(parent, prompt_button_class);
+        return .{ .parent = parent };
+    }
+
+    /// Closes the overlay while its controls still exist, then leaves the
+    /// fixture's own close none to find.
+    fn deinit(self: TestOverlayControls, host: *Host) void {
+        host.hideOverlay();
+        host.overlay_edit_hwnd = null;
+        host.overlay_accept_hwnd = null;
+        host.overlay_cancel_hwnd = null;
+        freeOverlayTestCaches(host);
+        _ = sys.DestroyWindow(self.parent);
+    }
+};
+
+/// A message lands behind a program's read prompt, which the next overlay
+/// closes on its way in (`hideOverlay`, as `promptTitle` and the palette's
+/// open do): the read ends silently and the message stays kept,
+/// unannounced. The message is a notice, or a reload's config problems,
+/// which only the user's close acknowledges (`setBanner`).
+fn keepBannerBehindProgramPrompt(fixture: *ClipboardReplyFixture, message: enum { notice, config_problems }) !void {
+    const host = &fixture.host;
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    switch (message) {
+        .notice => try host.setBanner(.info, "Build finished"),
+        .config_problems => try host.setConfigProblemsBanner("Build finished"),
+    }
+    host.hideOverlay();
+    try fixture.expectSilent();
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+}
+
+test "win32 a kept banner outlives a rename submitted with Enter, and is announced once" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    defer if (fixture.surface.tab_title_override) |title| {
+        fixture.core_app.alloc.free(title);
+        fixture.surface.tab_title_override = null;
+    };
+
+    // Enter renames the tab, closes the rename and clears the rename's own
+    // message (`submitOverlay`). The kept message was never the rename's:
+    // it stays, unannounced, for the banner.
+    try keepBannerBehindProgramPrompt(&fixture, .notice);
+    try host.showOverlay(.tab_title, "x");
+    _ = try host.setOverlayEditText("Build");
+    try std.testing.expect(try host.submitOverlay());
+    try std.testing.expectEqualStrings("Build", fixture.surface.tab_title_override orelse "");
+    try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expect(host.banner_kept_from_prompt);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+
+    // Its first paint announces it, once.
+    host.bannerPainted();
+    host.bannerPainted();
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+}
+
+test "win32 a kept banner outlives a palette keystroke, out of the palette's line, and is announced once" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    const controls = try TestOverlayControls.init(host);
+    defer controls.deinit(host);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Each keystroke clears the last query's outcome
+    // (`syncCommandPaletteBanner`). The kept message, here a reload's config
+    // problems, is no query's outcome: it stays, unannounced, out of the
+    // palette's line, and not acknowledged.
+    try keepBannerBehindProgramPrompt(&fixture, .config_problems);
+    try host.showOverlay(.command_palette, null);
+    _ = try host.setOverlayEditText("new");
+    try std.testing.expect(try host.syncCommandPaletteBanner());
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expectEqualStrings("Build finished", host.config_problems_text orelse "");
+    try std.testing.expect(host.banner_kept_from_prompt);
+    const open = try overlay_view.compose(arena.allocator(), host.overlayFacts("new"));
+    try std.testing.expect(std.mem.indexOf(u8, open.feedback, "Build finished") == null);
+    try std.testing.expect(std.mem.indexOf(u8, open.hint, "Build finished") == null);
+    try std.testing.expectEqual(@as(u32, 0), host.test_kept_banner_announcements);
+
+    // Escape closes the palette; the banner's first paint announces it,
+    // once.
+    host.hideOverlay();
+    try std.testing.expectEqualStrings("Build finished", host.banner_text orelse "");
+    try std.testing.expect(host.config_problems_text != null);
+    host.bannerPainted();
+    host.bannerPainted();
+    try std.testing.expectEqual(@as(u32, 1), host.test_kept_banner_announcements);
+
+    // The user's close acknowledges it, as before.
+    try host.setBanner(.none, null);
+    try std.testing.expect(host.banner_text == null and host.config_problems_text == null);
 }
 
 test "win32 a confirm prompt puts its preview into the preview control" {
@@ -15237,7 +17560,7 @@ test "win32 a confirm prompt puts its preview into the preview control" {
         freeOverlayTestCaches(host);
     }
 
-    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello\nworld");
+    try fixture.surface.requestPasteConfirm(.{ .osc_52_read = .primary }, "hello\nworld", null);
     // The preview's text, not the raw payload: CRLF line ends for the EDIT.
     try expectControlText(host.overlay_preview_hwnd.?, "hello\r\nworld");
 }
@@ -15251,6 +17574,8 @@ const EmptyPasteClipboard = struct {
     var files: ?[]const []const u8 = null;
     /// Whether the read looked at the CF_HDROP format at all.
     var hdrop_read = false;
+    /// Whether anything read the text itself, not only asked if it is there.
+    var text_read = false;
     /// The HDROP lent out by the last read.
     var held: ?*anyopaque = null;
 
@@ -15286,8 +17611,15 @@ const EmptyPasteClipboard = struct {
 
     /// The text format: a copy of the text, or null when there is none.
     fn readText(alloc: Allocator) anyerror!?[:0]u8 {
+        text_read = true;
         const value = text orelse return null;
-        return try alloc.dupeZ(u8, value);
+        return try alloc.dupeSentinel(u8, value, 0);
+    }
+
+    /// Whether there is a text format, as the system clipboard's formats
+    /// say, without reading it.
+    fn hasText() bool {
+        return text != null;
     }
 
     /// The CF_HDROP format, borrowed as the system clipboard lends its own:
@@ -15310,7 +17642,8 @@ const EmptyPasteClipboard = struct {
         text = value;
         files = null;
         hdrop_read = false;
-        fixture.app.test_clipboard_source = .{ .text = &readText, .hdrop = &readHdrop };
+        text_read = false;
+        fixture.app.test_clipboard_source = .{ .text = &readText, .hdrop = &readHdrop, .has_text = &hasText };
     }
 
     /// A clipboard holding copied files and no text.
@@ -15334,7 +17667,7 @@ fn expectUserPasteWithoutText(held: ?[]const u8, brackets: bool, readonly: bool)
     fixture.surface.core_surface.readonly = readonly;
     EmptyPasteClipboard.install(&fixture, held);
 
-    const pasted = try fixture.surface.clipboardRequest(.standard, .{ .paste = {} });
+    const pasted = (try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard })) == .started;
     if (brackets and !readonly) {
         try std.testing.expect(pasted);
         try fixture.expectReply(empty_bracketed_pair);
@@ -15379,12 +17712,12 @@ test "win32 empty-bracketed-paste: a program's OSC 52 read of a clipboard with n
     fixture.surface.core_surface.config.clipboard_read = .allow;
 
     EmptyPasteClipboard.install(&fixture, null);
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .osc_52_read = .standard }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .osc_52_read = .standard }));
     try fixture.expectReply("\x1b]52;c;\x1b\\");
 
     // An empty text answers the same way.
     EmptyPasteClipboard.install(&fixture, "");
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .osc_52_read = .standard }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .osc_52_read = .standard }));
     try fixture.expectReply("\x1b]52;c;\x1b\\");
 }
 
@@ -15396,12 +17729,12 @@ test "win32 empty-bracketed-paste: text still pastes between the fences and unsa
     fixture.setBracketedPaste(true);
 
     EmptyPasteClipboard.install(&fixture, "ab");
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .paste = {} }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     const queue = fixture.surface.core_surface.io.mailbox.spsc.queue;
     var collected: [3][]const u8 = undefined;
     var storage: [3][16]u8 = undefined;
     for (&collected, &storage) |*piece, *buf| {
-        const message = queue.pop() orelse return error.MissingClipboardReply;
+        const message = queue.pop(std.testing.io) orelse return error.MissingClipboardReply;
         defer message.deinit();
         switch (message) {
             .write_small => |v| {
@@ -15424,7 +17757,7 @@ test "win32 empty-bracketed-paste: text still pastes between the fences and unsa
     fixture.setBracketedPaste(false);
     fixture.surface.core_surface.config.clipboard_paste_protection = true;
     EmptyPasteClipboard.install(&fixture, "a\nb");
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .paste = {} }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
     try fixture.expectSilent();
 }
@@ -15441,9 +17774,9 @@ test "win32 empty-bracketed-paste: input that is not a user paste of a clipboard
     // this completion; an empty text there is still nothing to send.
     try core.textCallback("");
     try fixture.expectSilent();
-    try core.completeClipboardRequest(.paste, "", false);
+    try core.completeClipboardRequest(.{ .paste = .standard }, .{ .contents = &.{.{ .mime = "text/plain", .data = "" }} });
     try fixture.expectSilent();
-    try core.completeClipboardRequest(.paste, "", true);
+    try core.completeClipboardRequest(.{ .paste = .standard }, .{ .contents = &.{.{ .mime = "text/plain", .data = "" }}, .confirmed = true });
     try fixture.expectSilent();
 }
 
@@ -15470,7 +17803,7 @@ test "win32 empty-bracketed-paste: the paste action reports whether it pasted" {
 fn takePastedBytes(fixture: *ClipboardReplyFixture, buf: []u8) ![]const u8 {
     const queue = fixture.surface.core_surface.io.mailbox.spsc.queue;
     var len: usize = 0;
-    while (queue.pop()) |message| {
+    while (queue.pop(std.testing.io)) |message| {
         defer message.deinit();
         const piece: []const u8 = switch (message) {
             .write_small => |v| v.data[0..v.len],
@@ -15497,7 +17830,7 @@ test "win32 copied-files-paste: a clipboard of only copied files pastes their qu
 
     // Bracketed, as Windows Terminal sends a path; ours takes every file.
     fixture.setBracketedPaste(true);
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .paste = {} }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     try std.testing.expectEqualStrings("\x1b[200~" ++ payload ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
     try std.testing.expect(EmptyPasteClipboard.hdrop_read);
 
@@ -15520,22 +17853,25 @@ test "win32 copied-files-paste: a path that could run a command asks first" {
 
     // Nothing reaches the program until the user allows it.
     fixture.app.config.@"clipboard-paste-protection" = true;
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .paste = {} }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
     try std.testing.expectEqualStrings(payload, fixture.surface.pending_clipboard_op.?.paste.data);
+    // The prompt says why: the verdict's reason, not the plain body.
+    try std.testing.expectEqualStrings(win32_paste_protection.inspect(payload).reason, fixture.host.confirm_payload.?.body);
+    try std.testing.expectEqualStrings("It contains shell characters that can run another command or expand a variable.", fixture.host.confirm_payload.?.body);
     try fixture.expectSilent();
     fixture.host.invokeConfirmCancel();
     try std.testing.expect(fixture.surface.pending_clipboard_op == null);
     try fixture.expectSilent();
 
     // Allow pastes the same bytes, between the fences.
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .paste = {} }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     fixture.host.invokeConfirmAccept();
     try std.testing.expectEqualStrings("\x1b[200~" ++ payload ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
 
     // With the protection off, as for a drop, it pastes at once.
     fixture.app.config.@"clipboard-paste-protection" = false;
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .paste = {} }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
     try std.testing.expectEqualStrings("\x1b[200~" ++ payload ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
 }
@@ -15554,42 +17890,42 @@ test "win32 copied-files-paste: the reader takes text over files, an empty text 
     // the files.
     EmptyPasteClipboard.installFiles(&fixture, &.{"C:\\f.txt"});
     EmptyPasteClipboard.text = "ab";
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .paste = {} }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~", try takePastedBytes(&fixture, &buf));
     try std.testing.expect(!EmptyPasteClipboard.hdrop_read);
 
     // An empty text beside files is no text: the files paste.
     EmptyPasteClipboard.text = "";
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .paste = {} }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     try std.testing.expectEqualStrings("\x1b[200~C:\\f.txt\x1b[201~", try takePastedBytes(&fixture, &buf));
     try std.testing.expect(EmptyPasteClipboard.hdrop_read);
 
     // An empty text and no files: the empty paste of a clipboard with no text.
     EmptyPasteClipboard.install(&fixture, "");
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .paste = {} }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     try std.testing.expectEqualStrings(empty_bracketed_pair, try takePastedBytes(&fixture, &buf));
     try std.testing.expect(EmptyPasteClipboard.hdrop_read);
 
     // Neither text nor files: the same.
     EmptyPasteClipboard.install(&fixture, null);
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .paste = {} }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
     try std.testing.expectEqualStrings(empty_bracketed_pair, try takePastedBytes(&fixture, &buf));
 
     // A program's OSC 52 read of a clipboard holding only files, or an empty
     // text beside them, never looks at the files and gets the empty reply,
     // with no fences.
     EmptyPasteClipboard.installFiles(&fixture, &.{"C:\\f.txt"});
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .osc_52_read = .standard }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .osc_52_read = .standard }));
     try std.testing.expect(!EmptyPasteClipboard.hdrop_read);
     try fixture.expectReply("\x1b]52;c;\x1b\\");
     EmptyPasteClipboard.text = "";
-    try std.testing.expect(try fixture.surface.clipboardRequest(.standard, .{ .osc_52_read = .standard }));
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .osc_52_read = .standard }));
     try std.testing.expect(!EmptyPasteClipboard.hdrop_read);
     try fixture.expectReply("\x1b]52;c;\x1b\\");
 
     // Were the files handed over anyway, they would still not be sent.
     const alloc = fixture.core_app.alloc;
-    const paths = try alloc.dupeZ(u8, "C:\\f.txt");
+    const paths = try alloc.dupeSentinel(u8, "C:\\f.txt", 0);
     try std.testing.expect(try fixture.surface.completeClipboardRead(.{ .osc_52_read = .standard }, .{ .files = paths }));
     try fixture.expectReply("\x1b]52;c;\x1b\\");
 }
@@ -15605,6 +17941,538 @@ test "win32 copied-files-paste: a drop pastes through the same path as a copy" {
     try std.testing.expectEqualStrings("\x1b[200~\"C:\\a b\\x.txt\"\x1b[201~", try takePastedBytes(&fixture, &buf));
     surfaceDropPayloadCallback(&fixture.surface, "");
     try fixture.expectSilent();
+}
+
+test "wsl-drop-paste: copied files, OLE drop and WM_DROPFILES translate for WSL and Git Bash panes with paste protection" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    defer EmptyPasteClipboard.release();
+    var buf: [512]u8 = undefined;
+    fixture.setBracketedPaste(true);
+
+    const files = [_][]const u8{
+        "C:\\a b\\x.txt",
+        "C:\\c'd.txt",
+        "\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt",
+        "\\\\wsl.localhost\\Debian\\home\\me\\g.txt",
+        "\\\\server\\share\\h.txt",
+    };
+
+    // 1. Non-WSL pane keeps exact byte-for-byte Windows formatting.
+    const expected_windows = "\"C:\\a b\\x.txt\" \"C:\\c'd.txt\" \\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt \\\\wsl.localhost\\Debian\\home\\me\\g.txt \\\\server\\share\\h.txt";
+    EmptyPasteClipboard.installFiles(&fixture, &files);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("\x1b[200~" ++ expected_windows ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 2. WSL pane with explicit `-d Ubuntu`: drive paths -> /mnt/x/...,
+    // matching distro -> /..., non-matching distro & other UNC stay Windows
+    // form, each path single-quoted individually.
+    fixture.setWsl(true, "Ubuntu");
+    const expected_wsl_ubuntu = "'/mnt/c/a b/x.txt' '/mnt/c/c'\\''d.txt' '/home/me/f.txt' '\\\\wsl.localhost\\Debian\\home\\me\\g.txt' '\\\\server\\share\\h.txt'";
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("\x1b[200~" ++ expected_wsl_ubuntu ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 3. WSL pane with implicit distro: `\\wsl.localhost\Ubuntu\...` stays in
+    // Windows form while drive paths still translate to `/mnt/...`.
+    fixture.setWsl(true, null);
+    const expected_wsl_implicit = "'/mnt/c/a b/x.txt' '/mnt/c/c'\\''d.txt' '\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt' '\\\\wsl.localhost\\Debian\\home\\me\\g.txt' '\\\\server\\share\\h.txt'";
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("\x1b[200~" ++ expected_wsl_implicit ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 4. Paste protection still runs on the final translated WSL payload.
+    fixture.setWsl(true, "Ubuntu");
+    fixture.app.config.@"clipboard-paste-protection" = true;
+    EmptyPasteClipboard.installFiles(&fixture, &.{"C:\\drop\\a& echo PROBE &.txt"});
+    const expected_flagged = "'/mnt/c/drop/a& echo PROBE &.txt'";
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings(expected_flagged, fixture.surface.pending_clipboard_op.?.paste.data);
+    try fixture.expectSilent();
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expectEqualStrings("\x1b[200~" ++ expected_flagged ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 5. Legacy WM_DROPFILES on a WSL pane translates and single-quotes.
+    const drop_handle = try EmptyPasteClipboard.dropFiles(&.{ "C:\\a b\\x.txt", "\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt" });
+    fixture.surface.handleDropFiles(@intFromPtr(drop_handle));
+    try std.testing.expectEqualStrings("\x1b[200~'/mnt/c/a b/x.txt' '/home/me/f.txt'\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 6. OLE DropTarget on the same Surface translates via dropFilePathStyle.
+    const ole_source_vtable: win32_ole.IDataObjectVtbl = .{
+        .QueryInterface = undefined,
+        .AddRef = undefined,
+        .Release = undefined,
+        .GetData = struct {
+            fn get(_: *win32_ole.IDataObject, fmt: *const win32_ole.FORMATETC, med: *win32_ole.STGMEDIUM) callconv(.winapi) win32_ole.HRESULT {
+                if (fmt.cfFormat != c.CF_HDROP) return @bitCast(@as(u32, 0x80004005));
+                const h = EmptyPasteClipboard.dropFiles(&.{ "C:\\a b\\x.txt", "\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt" }) catch return @bitCast(@as(u32, 0x80004005));
+                med.* = .{ .tymed = 1, .u = .{ .hGlobal = h }, .pUnkForRelease = null };
+                return 0;
+            }
+        }.get,
+        .GetDataHere = undefined,
+        .QueryGetData = undefined,
+        .GetCanonicalFormatEtc = undefined,
+        .SetData = undefined,
+        .EnumFormatEtc = undefined,
+        .DAdvise = undefined,
+        .DUnadvise = undefined,
+        .EnumDAdvise = undefined,
+    };
+    var ole_data: win32_ole.IDataObject = .{ .vtbl = &ole_source_vtable };
+    var effect: win32_ole.DWORD = 0;
+    const dt = fixture.surface.drop_target.?;
+    try std.testing.expectEqual(@as(win32_ole.HRESULT, 0), dt.obj.vtbl.Drop(&dt.obj, &ole_data, 0, .{ .x = 0, .y = 0 }, &effect));
+    try std.testing.expectEqualStrings("\x1b[200~'/mnt/c/a b/x.txt' '/home/me/f.txt'\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // 7. Git Bash pane (`launch_profile_key = "git-bash"`) uses MSYS `/x/...`
+    // form and POSIX single quotes for both clipboard paste and drop.
+    fixture.setWsl(false, null);
+    fixture.surface.launch_profile_key = "git-bash";
+    defer fixture.surface.launch_profile_key = null;
+    EmptyPasteClipboard.installFiles(&fixture, &.{ "C:\\a b\\x.txt", "C:\\c'd.txt" });
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("\x1b[200~'/c/a b/x.txt' '/c/c'\\''d.txt'\x1b[201~", try takePastedBytes(&fixture, &buf));
+    try std.testing.expectEqual(@as(win32_ole.HRESULT, 0), dt.obj.vtbl.Drop(&dt.obj, &ole_data, 0, .{ .x = 0, .y = 0 }, &effect));
+    try std.testing.expectEqualStrings("\x1b[200~'/c/a b/x.txt' '\\\\wsl.localhost\\Ubuntu\\home\\me\\f.txt'\x1b[201~", try takePastedBytes(&fixture, &buf));
+}
+
+/// A Trojan Source paste: the RLO shows ` ;whoami #` reversed, as
+/// `# imaohw; `, so the command reads as `echo ok` and a comment, and the
+/// shell runs `whoami`.
+const trojan_paste = "echo ok \u{202E} ;whoami #\u{202C}";
+
+test "win32 paste-reason: clipboard text that reads differently from what runs asks first, bracketed or not, and says why" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    var buf: [256]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const core = &fixture.surface.core_surface;
+    core.config.clipboard_paste_protection = true;
+    // Bracketed paste on and trusted: core's gate alone passes this paste.
+    core.config.clipboard_paste_bracketed_safe = true;
+    fixture.setBracketedPaste(true);
+    const bidi_reason = "It contains a hidden bidirectional-text control character.";
+
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
+    try fixture.expectSilent();
+    try std.testing.expectEqualStrings(trojan_paste, fixture.surface.pending_clipboard_op.?.paste.data);
+    // The body is the reason, and the body line (the STATIC's text, which
+    // is its UIA name, and what chrome paint draws) carries it with the
+    // size, never the paste itself.
+    try std.testing.expectEqualStrings("Allow clipboard paste?", fixture.host.confirm_payload.?.title);
+    try std.testing.expectEqualStrings(bidi_reason, fixture.host.confirm_payload.?.body);
+    const shown = try overlay_view.compose(arena.allocator(), fixture.host.overlayFacts(""));
+    try std.testing.expectEqualStrings(std.fmt.comptimePrint("{s}  ({d} bytes)", .{ bidi_reason, trojan_paste.len }), shown.hint);
+    try std.testing.expectEqualStrings(shown.hint, shown.feedback);
+    try std.testing.expect(std.mem.indexOf(u8, shown.hint, "whoami") == null);
+    fixture.host.invokeConfirmCancel();
+    try std.testing.expect(fixture.surface.pending_clipboard_op == null);
+    try fixture.expectSilent();
+
+    // Allow pastes exactly what was on the clipboard, between the fences.
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expectEqualStrings("\x1b[200~" ++ trojan_paste ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // Unbracketed it asks the same way, once, for the bidi control.
+    fixture.setBracketedPaste(false);
+    EmptyPasteClipboard.install(&fixture, "a\u{2066}b");
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings(bidi_reason, fixture.host.confirm_payload.?.body);
+    fixture.host.invokeConfirmAccept();
+    try std.testing.expectEqualStrings("a\u{2066}b", try takePastedBytes(&fixture, &buf));
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+
+    // Ordinary text in other scripts and emoji pastes at once.
+    fixture.setBracketedPaste(true);
+    for ([_][]const u8{
+        "echo \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+        "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} \u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}\u{200F}",
+    }) |text| {
+        EmptyPasteClipboard.install(&fixture, text);
+        try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+        try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+        var expected: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&expected, "\x1b[200~{s}\x1b[201~", .{text}),
+            try takePastedBytes(&fixture, &buf),
+        );
+    }
+
+    // Core's own gate says why too: a line break unbracketed, the end of a
+    // bracketed paste always.
+    fixture.setBracketedPaste(false);
+    EmptyPasteClipboard.install(&fixture, "a\nb");
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("It contains a line break, which can run a command.", fixture.host.confirm_payload.?.body);
+    fixture.host.invokeConfirmCancel();
+    fixture.setBracketedPaste(true);
+    EmptyPasteClipboard.install(&fixture, "a\x1b[201~b");
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqualStrings("It contains a hidden control character.", fixture.host.confirm_payload.?.body);
+    fixture.host.invokeConfirmCancel();
+    try fixture.expectSilent();
+}
+
+test "win32 paste-reason: with clipboard-paste-protection off a deceptive paste is not asked about" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    var buf: [256]u8 = undefined;
+    const core = &fixture.surface.core_surface;
+    core.config.clipboard_paste_protection = false;
+    core.config.clipboard_paste_bracketed_safe = false;
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+
+    fixture.setBracketedPaste(true);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings("\x1b[200~" ++ trojan_paste ++ "\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    fixture.setBracketedPaste(false);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings(trojan_paste, try takePastedBytes(&fixture, &buf));
+
+    // A drop with the protection off pastes too.
+    fixture.app.config.@"clipboard-paste-protection" = false;
+    surfaceDropPayloadCallback(&fixture.surface, "a\u{202E}b");
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings("a\u{202E}b", try takePastedBytes(&fixture, &buf));
+}
+
+test "win32 paste-reason: a dropped text with a bidi control asks first and says why" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.app.config.@"clipboard-paste-protection" = true;
+    fixture.setBracketedPaste(true);
+    surfaceDropPayloadCallback(&fixture.surface, "invoice\u{202E}fdp.exe");
+    try std.testing.expectEqual(HostOverlayMode.confirm, fixture.host.overlay_mode);
+    try std.testing.expectEqualStrings("It contains a hidden bidirectional-text control character.", fixture.host.confirm_payload.?.body);
+    try fixture.expectSilent();
+    fixture.host.invokeConfirmCancel();
+    try fixture.expectSilent();
+}
+
+test "win32 paste-reason: the prompt's controls show the reason and a preview without the bidi controls" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const host = &fixture.host;
+    fixture.surface.core_surface.config.clipboard_paste_protection = true;
+    fixture.setBracketedPaste(true);
+
+    // The prompt's controls under a hidden parent, as the preview test
+    // gives them; `host.hwnd` stays null. The body STATIC's window text is
+    // its UIA name.
+    const parent = try createTestHostWindow();
+    defer _ = sys.DestroyWindow(parent);
+    host.overlay_label_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+    host.overlay_hint_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+    host.overlay_edit_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+    host.overlay_accept_hwnd = try createTestChromeChild(parent, prompt_button_class);
+    host.overlay_cancel_hwnd = try createTestChromeChild(parent, prompt_button_class);
+    host.overlay_preview_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+    defer {
+        host.hideOverlay();
+        host.overlay_label_hwnd = null;
+        host.overlay_hint_hwnd = null;
+        host.overlay_edit_hwnd = null;
+        host.overlay_accept_hwnd = null;
+        host.overlay_cancel_hwnd = null;
+        host.overlay_preview_hwnd = null;
+        freeOverlayTestCaches(host);
+    }
+
+    EmptyPasteClipboard.install(&fixture, trojan_paste);
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .paste = .standard }));
+    try expectControlText(host.overlay_label_hwnd.?, "Allow clipboard paste?");
+    try expectControlText(
+        host.overlay_hint_hwnd.?,
+        std.fmt.comptimePrint("It contains a hidden bidirectional-text control character.  ({d} bytes)", .{trojan_paste.len}),
+    );
+    // The pane shows where the controls were, in the order they were.
+    try expectControlText(host.overlay_preview_hwnd.?, "echo ok \u{FFFD} ;whoami #\u{FFFD}");
+    try fixture.expectSilent();
+}
+
+/// A program's Kitty clipboard protocol (OSC 5522) read as the IO thread's
+/// stream handler makes one (`StreamHandler.kittyClipboardRead`): `pw` is the
+/// decoded password, and the read is granted when the session's grants take
+/// it, which uses up a paste event's one-time password.
+fn testKittyClipboardRead(
+    fixture: *ClipboardReplyFixture,
+    location: apprt.Clipboard,
+    mimes: []const []const u8,
+    list: bool,
+    pw: []const u8,
+) !*apprt.ClipboardRequest.KittyRead {
+    const core_alloc = fixture.core_app.alloc;
+    const grants = &fixture.surface.core_surface.io.terminal_stream.handler.kitty_clipboard_grants;
+    const granted = !terminal.kitty.clipboard.readPromptExempt(mimes.len) and
+        grants.use(core_alloc, pw, .read);
+    var arena: std.heap.ArenaAllocator = .init(core_alloc);
+    errdefer arena.deinit();
+    const alloc = arena.allocator();
+    const req = try alloc.create(apprt.ClipboardRequest.KittyRead);
+    const owned = try alloc.alloc([:0]const u8, mimes.len);
+    for (mimes, owned) |src, *dst| dst.* = try alloc.dupeSentinel(u8, src, 0);
+    const pw_owned = try alloc.dupe(u8, pw);
+    const name = try alloc.dupeSentinel(u8, "Paste event", 0);
+    req.* = .{
+        // Copied in after the last allocation, so it frees them all.
+        .arena = arena,
+        .location = location,
+        .mimes = owned,
+        .list = list,
+        .id = "",
+        .pw = pw_owned,
+        .name = name,
+        .granted = granted,
+        .terminator = .st,
+    };
+    return req;
+}
+
+/// The one-time password a paste event's first packet carries, base64 as
+/// written, copied into `buf`.
+fn pasteEventPassword(event: []const u8, buf: []u8) ![]const u8 {
+    const ok_prefix = "\x1b]5522;type=read:status=OK:pw=";
+    if (!std.mem.startsWith(u8, event, ok_prefix)) return error.NotAPasteEvent;
+    const end = std.mem.indexOfPos(u8, event, ok_prefix.len, "\x1b\\") orelse return error.NotAPasteEvent;
+    const pw = event[ok_prefix.len..end];
+    @memcpy(buf[0..pw.len], pw);
+    return buf[0..pw.len];
+}
+
+/// The paste event a paste of a clipboard listing `listing` (base64, or empty
+/// for none) sends, with its password `pw` (base64).
+fn expectPasteEvent(event: []const u8, pw: []const u8, listing: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    const expected = try std.mem.print(
+        &buf,
+        "\x1b]5522;type=read:status=OK:pw={s}\x1b\\" ++
+            "\x1b]5522;type=read:status=DATA:mime=Lg==:pw={s}{s}{s}\x1b\\" ++
+            "\x1b]5522;type=read:status=DONE:pw={s}\x1b\\",
+        .{ pw, pw, if (listing.len > 0) ";" else "", listing, pw },
+    );
+    try std.testing.expectEqualStrings(expected, event);
+}
+
+test "win32 kitty-paste-events: a paste sends the event and not the text, and the read it grants gets the text once" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const core = &fixture.surface.core_surface;
+    var buf: [512]u8 = undefined;
+    var pw_buf: [64]u8 = undefined;
+    fixture.setBracketedPaste(true);
+    EmptyPasteClipboard.install(&fixture, "secret");
+
+    // Without paste events, the text pastes between the fences as before.
+    try std.testing.expect(try core.performBindingAction(.paste_from_clipboard));
+    try std.testing.expectEqualStrings("\x1b[200~secret\x1b[201~", try takePastedBytes(&fixture, &buf));
+
+    // The program turns them on (mode 5522): the same paste is an event that
+    // lists the clipboard's types, and nothing reads the text for it.
+    core.io.terminal.modes.set(.kitty_paste_events, true);
+    EmptyPasteClipboard.install(&fixture, "secret");
+    try std.testing.expect(try core.performBindingAction(.paste_from_clipboard));
+    const event = try takePastedBytes(&fixture, &buf);
+    try std.testing.expect(!EmptyPasteClipboard.text_read);
+    try std.testing.expect(std.mem.indexOf(u8, event, "secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, event, "\x1b[200~") == null);
+    const pw_b64 = try pasteEventPassword(event, &pw_buf);
+    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(terminal.kitty.clipboard.otp_len), pw_b64.len);
+    // "text/plain\n", the one type a read is served.
+    try expectPasteEvent(event, pw_b64, "dGV4dC9wbGFpbgo=");
+
+    // The program reads with the event's password, under the default
+    // `clipboard-read = ask`: granted, it gets the text with no prompt.
+    var pw: [terminal.kitty.clipboard.otp_len]u8 = undefined;
+    try std.base64.standard.Decoder.decode(&pw, pw_b64);
+    try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{"text/plain"}, false, &pw) });
+    try std.testing.expect(EmptyPasteClipboard.text_read);
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try fixture.expectReply("\x1b]5522;type=read:status=OK\x1b\\" ++
+        "\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;c2VjcmV0\x1b\\" ++
+        "\x1b]5522;type=read:status=DONE\x1b\\");
+
+    // The password was one-time: the same read again would have to ask, and
+    // is not served (ENOSYS) without reading the clipboard.
+    EmptyPasteClipboard.text_read = false;
+    try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{"text/plain"}, false, &pw) });
+    try std.testing.expect(!EmptyPasteClipboard.text_read);
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try fixture.expectReply("\x1b]5522;type=read:status=ENOSYS\x1b\\");
+
+    // Every event has a fresh password.
+    try std.testing.expect(try core.performBindingAction(.paste_from_clipboard));
+    var next_buf: [64]u8 = undefined;
+    const next_pw = try pasteEventPassword(try takePastedBytes(&fixture, &buf), &next_buf);
+    try std.testing.expect(!std.mem.eql(u8, pw_b64, next_pw));
+}
+
+test "win32 kitty-paste-events: a clipboard without text, or with only copied files, sends an event listing nothing" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    defer EmptyPasteClipboard.release();
+    const core = &fixture.surface.core_surface;
+    var buf: [512]u8 = undefined;
+    var pw_buf: [64]u8 = undefined;
+    fixture.setBracketedPaste(true);
+    core.io.terminal.modes.set(.kitty_paste_events, true);
+
+    // No text: not the empty bracketed pair, an event with an empty listing.
+    EmptyPasteClipboard.install(&fixture, null);
+    try std.testing.expect(try core.performBindingAction(.paste_from_clipboard));
+    var event = try takePastedBytes(&fixture, &buf);
+    try expectPasteEvent(event, try pasteEventPassword(event, &pw_buf), "");
+
+    // Copied files are not a type a read is served, so they are not listed
+    // and never read.
+    EmptyPasteClipboard.installFiles(&fixture, &.{"C:\\f.txt"});
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .list = .standard }));
+    event = try takePastedBytes(&fixture, &buf);
+    try expectPasteEvent(event, try pasteEventPassword(event, &pw_buf), "");
+    try std.testing.expect(!EmptyPasteClipboard.hdrop_read);
+    try std.testing.expect(!EmptyPasteClipboard.text_read);
+
+    // An empty text is still a text format.
+    EmptyPasteClipboard.install(&fixture, "");
+    try std.testing.expectEqual(apprt.ClipboardReadResult.started, try fixture.surface.clipboardRequest(.standard, .{ .list = .standard }));
+    event = try takePastedBytes(&fixture, &buf);
+    try expectPasteEvent(event, try pasteEventPassword(event, &pw_buf), "dGV4dC9wbGFpbgo=");
+
+    // Windows has no selection or primary clipboard to paste from.
+    try std.testing.expectEqual(apprt.ClipboardReadResult.unsupported, try fixture.surface.clipboardRequest(.selection, .{ .list = .selection }));
+    try std.testing.expect(!try core.performBindingAction(.paste_from_selection));
+    try fixture.expectSilent();
+}
+
+test "win32 kitty-clipboard-read: a program's own read is served only when nothing would ask, and only text" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    defer EmptyPasteClipboard.release();
+    const core = &fixture.surface.core_surface;
+    const ok = "\x1b]5522;type=read:status=OK\x1b\\";
+    const done = "\x1b]5522;type=read:status=DONE\x1b\\";
+    const listing = "\x1b]5522;type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbgo=\x1b\\";
+    const text = "\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;c2VjcmV0\x1b\\";
+    EmptyPasteClipboard.install(&fixture, "secret");
+
+    // Under `clipboard-read = ask` with no grant a data read would ask, and
+    // Win32 has no prompt for it: not served, the clipboard not read.
+    try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{"text/plain"}, false, "") });
+    try std.testing.expect(!EmptyPasteClipboard.text_read);
+    try std.testing.expectEqual(HostOverlayMode.none, fixture.host.overlay_mode);
+    try fixture.expectReply("\x1b]5522;type=read:status=ENOSYS\x1b\\");
+
+    // The type listing alone discloses no data and never asks.
+    try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{}, true, "") });
+    try std.testing.expect(!EmptyPasteClipboard.text_read);
+    try fixture.expectReply(ok ++ listing ++ done);
+
+    // Under `allow`: the text for a text type, under the name asked for,
+    // the listing when asked, and nothing for another type.
+    core.config.clipboard_read = .allow;
+    try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{ "text/plain", "image/png" }, true, "") });
+    try fixture.expectReply(ok ++ listing ++ text ++ done);
+    try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{"UTF8_STRING"}, false, "") });
+    try fixture.expectReply(ok ++ "\x1b]5522;type=read:status=DATA:mime=VVRGOF9TVFJJTkc=;c2VjcmV0\x1b\\" ++ done);
+    EmptyPasteClipboard.text_read = false;
+    try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{"image/png"}, false, "") });
+    try std.testing.expect(!EmptyPasteClipboard.text_read);
+    try fixture.expectReply(ok ++ done);
+
+    // Copied files are never served to a program, nor looked at.
+    EmptyPasteClipboard.installFiles(&fixture, &.{"C:\\f.txt"});
+    try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{"text/plain"}, true, "") });
+    try std.testing.expect(!EmptyPasteClipboard.hdrop_read);
+    try fixture.expectReply(ok ++ "\x1b]5522;type=read:status=DATA:mime=Lg==\x1b\\" ++ done);
+
+    // Windows has no primary selection.
+    try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .primary, &.{"text/plain"}, false, "") });
+    try fixture.expectReply("\x1b]5522;type=read:status=ENOSYS\x1b\\");
+
+    // `deny` refuses in core before Win32 is asked.
+    EmptyPasteClipboard.install(&fixture, "secret");
+    core.config.clipboard_read = .deny;
+    try core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{"text/plain"}, false, "") });
+    try std.testing.expect(!EmptyPasteClipboard.text_read);
+    try fixture.expectReply("\x1b]5522;type=read:status=EPERM\x1b\\");
+}
+
+test "win32 kitty-clipboard-read: with no clipboard to read, a paste event fails and a program's read gets EIO" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const core = &fixture.surface.core_surface;
+    const eio = "\x1b]5522;type=read:status=EIO\x1b\\";
+    // No stand-in: a test build's read fails as a clipboard that will not
+    // open does (`kittyClipboardSource`), and never falls back to the real
+    // clipboard. Under `allow` nothing asks first, so every read below
+    // reaches the clipboard.
+    fixture.app.test_clipboard_source = null;
+    core.config.clipboard_read = .allow;
+
+    // A user's paste while paste events are on (`.list`): the error is
+    // returned and no event is sent.
+    try std.testing.expectError(error.TestClipboardUnavailable, fixture.surface.clipboardRequest(.standard, .{ .list = .standard }));
+    try fixture.expectSilent();
+
+    // A program's read, for text and for the type listing alone: the error
+    // comes before core's `completeClipboardRequest`, so core answers EIO and
+    // frees the request once (`std.testing.allocator` reports a leak).
+    try std.testing.expectError(error.TestClipboardUnavailable, core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{"text/plain"}, false, "") }));
+    try fixture.expectReply(eio);
+    try std.testing.expectError(error.TestClipboardUnavailable, core.handleMessage(.{ .kitty_clipboard_read = try testKittyClipboardRead(&fixture, .standard, &.{}, true, "") }));
+    try fixture.expectReply(eio);
+}
+
+test "win32 upstream 1.4 actions the runtime does not perform answer not performed" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fixture: ClipboardReplyFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const core = &fixture.surface.core_surface;
+    core.rt_app = app;
+
+    // A program's CSI 8 t, a `set_window_title` binding and the inspector's
+    // Terminal IO export, at the targets core sends them to.
+    for ([_]apprt.Target{ .app, .{ .surface = core } }) |target| {
+        try std.testing.expect(!try app.performAction(target, .resize_window, .{ .width = 800, .height = 600 }));
+        try std.testing.expect(!try app.performAction(target, .set_window_title, .{ .title = "title" }));
+        try std.testing.expect(!try app.performAction(target, .export_terminal_io, .{ .contents = "io" }));
+    }
+    // The binding is not performed, so a `performable:` one goes on to the
+    // program.
+    try std.testing.expect(!try core.performBindingAction(.{ .set_window_title = "title" }));
+    try std.testing.expect(fixture.host.banner_text == null);
+    try fixture.expectSilent();
+
+    // GTK's D-Bus `+new-tab`: nothing is sent and nothing waits for a reply.
+    try std.testing.expect(!try App.performIpc(std.testing.allocator, .detect, .new_tab, .{ .surface_id = 0, .arguments = null }, 60_000));
+    var arguments = [_][:0]const u8{"--title=x"};
+    try std.testing.expect(!try App.performIpc(std.testing.allocator, .{ .class = "com.example.noctty" }, .new_tab, .{ .surface_id = 7, .arguments = &arguments }, 60_000));
 }
 
 test "win32 a program's clipboard request asks in its own words and cannot be answered by a key in flight" {
@@ -15635,7 +18503,7 @@ test "win32 a program's clipboard request asks in its own words and cannot be an
 
     // The background tab's program reads the clipboard.
     const opened_at = sys.GetTickCount64();
-    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret");
+    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try std.testing.expectEqual(HostOverlayMode.confirm, host.overlay_mode);
     const payload = host.confirm_payload.?;
     try std.testing.expectEqualStrings("Let a program read your clipboard?", payload.title);
@@ -15670,7 +18538,7 @@ test "win32 a program's clipboard request asks in its own words and cannot be an
         .standard,
         &.{.{ .mime = "text/plain", .data = "x" }},
     ));
-    try std.testing.expectError(error.ConfirmPromptOpen, surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "again"));
+    try std.testing.expectError(error.ConfirmPromptOpen, surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "again", null));
     try std.testing.expectEqualStrings("secret", surface_b.pending_clipboard_op.?.paste.data);
     try std.testing.expect(surface_a.pending_clipboard_op == null);
 
@@ -15691,7 +18559,7 @@ test "win32 a program's clipboard request asks in its own words and cannot be an
 
     // A terminal in no tab (one kept for close-tab undo) has no tab the
     // prompt could name.
-    try std.testing.expectError(error.NotInATab, surface_held.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret"));
+    try std.testing.expectError(error.NotInATab, surface_held.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null));
     try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
 }
 
@@ -16050,8 +18918,8 @@ test "win32 a restored session is used once any pane takes input, whichever pane
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const saved = "{\"schema_version\":1,\"windows\":[]}";
-    try tmp.dir.writeFile(.{ .sub_path = "session-state.json", .data = saved });
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "session-state.json");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "session-state.json", .data = saved });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "session-state.json", std.testing.allocator);
     defer std.testing.allocator.free(path);
 
     var core_app: CoreApp = undefined;
@@ -16090,7 +18958,7 @@ test "win32 a restored session is used once any pane takes input, whichever pane
     try std.testing.expect(failed);
     try std.testing.expect(!written_failed);
     {
-        const kept = try tmp.dir.readFileAlloc(std.testing.allocator, "session-state.json", 4096);
+        const kept = try tmp.dir.readFileAlloc(std.testing.io, "session-state.json", std.testing.allocator, .limited(4096));
         defer std.testing.allocator.free(kept);
         try std.testing.expectEqualStrings(saved, kept);
     }
@@ -16109,7 +18977,7 @@ test "win32 a restored session is used once any pane takes input, whichever pane
     surface_b.core_initialized = false;
     try std.testing.expect(!used);
     try std.testing.expect(written_used);
-    const rewritten = try tmp.dir.readFileAlloc(std.testing.allocator, "session-state.json", 64 * 1024);
+    const rewritten = try tmp.dir.readFileAlloc(std.testing.io, "session-state.json", std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(rewritten);
     try std.testing.expect(!std.mem.eql(u8, saved, rewritten));
 }
@@ -17044,6 +19912,2068 @@ test "win32 equalizeSplits fallback no-op preserves redo and structural history"
     try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.redoDepth());
 }
 
+const pane_divider_test_content: RECT = .{ .left = 0, .top = 0, .right = 800, .bottom = 600 };
+
+/// Split the pane `first` of the host's first tab, putting `second` beside it.
+fn paneDividerTestSplit(host: *Host, first: *Surface, second: *Surface, direction: SplitTreeSurface.Split.Direction, ratio: f16) !void {
+    const tab = &host.tabs.items[0];
+    const inserted = try SplitTreeSurface.init(std.testing.allocator, second);
+    defer {
+        var cleanup = inserted;
+        cleanup.deinit();
+    }
+    const next_tree = try tab.tree.split(std.testing.allocator, tab.findHandle(first).?, direction, ratio, &inserted);
+    tab.tree.deinit();
+    tab.tree = next_tree;
+    tab.focused = tab.findHandle(first).?;
+}
+
+/// Terminal redo in both panes and a structural undo and redo entry, all of
+/// which a keyboard `resize_split` clears.
+fn paneDividerTestHistory(host: *Host, a: *Surface, b: *Surface, seed: u8) !void {
+    try pushUndoAndRedoBranch(&a.undo_stack, std.testing.allocator, seed);
+    try pushUndoAndRedoBranch(&b.undo_stack, std.testing.allocator, seed + 2);
+    try paneDividerTestStructuralHistory(host, a, b);
+}
+
+fn paneDividerTestStructuralHistory(host: *Host, a: *Surface, b: *Surface) !void {
+    try host.structural_undo_entries.append(std.testing.allocator, .{
+        .kind = .close_tab,
+        .timestamp_ms = 10,
+        .payload = .{ .close_tab = .{ .tab = null, .index = 0, .tab_id = 1 } },
+    });
+    try host.structural_redo_entries.append(std.testing.allocator, .{
+        .kind = .split_create,
+        .timestamp_ms = 11,
+        .payload = .{ .split_create = .{ .source_surface = a, .created_surface = b, .detached = false } },
+    });
+}
+
+fn expectPaneDividerHistory(host: *Host, a: *Surface, b: *Surface, kept: bool) !void {
+    const count: usize = @intFromBool(kept);
+    try std.testing.expectEqual(count, host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(count, host.structural_redo_entries.items.len);
+    try std.testing.expectEqual(count, a.undo_stack.redoDepth());
+    try std.testing.expectEqual(count, b.undo_stack.redoDepth());
+    try std.testing.expectEqual(@as(usize, 1), a.undo_stack.undoDepth());
+    try std.testing.expectEqual(@as(usize, 1), b.undo_stack.undoDepth());
+}
+
+fn paneDividerTestRatio(host: *Host, handle: SplitTreeSurface.Node.Handle) f16 {
+    return host.tabs.items[0].tree.nodes[handle.idx()].split.ratio;
+}
+
+test "win32 pane divider drag resizes the split live and its release clears the history once" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 120);
+
+    // Pressed 1 px right of the divider's position (400): the divider keeps
+    // that offset instead of jumping to the pointer.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 401, .y = 300 }, 1000));
+    try std.testing.expect(host.pane_divider_drag != null);
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 201, .y = 300 });
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&host, .root));
+    // Every move changes the tree in place; the history waits for the end.
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, true);
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 601, .y = 300 });
+    try std.testing.expectEqual(@as(f16, 0.75), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, true);
+    // Past the edge it stops at the 40 px minimum (96 DPI).
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 900, .y = 300 });
+    try std.testing.expectEqual(@as(f16, 0.95), paneDividerTestRatio(&host, .root));
+
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.95), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, false);
+
+    // A press and release that moves nothing changes nothing, through the
+    // messages a click sends (the odd-width test below has the case whose
+    // ratio a round trip would change, and the terminal redo).
+    try paneDividerTestStructuralHistory(&host, &surface_a, &surface_b);
+    host.test_pane_divider_content = pane_divider_test_content;
+    const at = paneDividerTestLParam(760, 300);
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, 1, at));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 1, at));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, at));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.95), paneDividerTestRatio(&host, .root));
+    try std.testing.expectEqual(@as(usize, 1), host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), host.structural_redo_entries.items.len);
+}
+
+test "win32 pane divider Esc puts back the ratio the drag started from and keeps the history" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .down, 0.5);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 140);
+
+    // Stacked panes: the divider is the line at y = 300.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 100, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 100, .y = 150 });
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&host, .root));
+
+    // Other keys go nowhere while the mouse is held, and nothing changes.
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, 'Z', pane_divider_key_press));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_SYSKEYDOWN, c.VK_MENU, pane_divider_key_press));
+    try std.testing.expect(host.pane_divider_drag != null);
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&host, .root));
+
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_ESCAPE, pane_divider_key_press));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, true);
+
+    // The button goes up: keys are the terminals' again, except the
+    // releases of keys pressed during the drag, swallowed once each.
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, 0));
+    // (Their releases come after the button too.)
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_ESCAPE, pane_divider_key_release));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYUP, c.VK_ESCAPE, pane_divider_key_release));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, 'Z', pane_divider_key_release));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_SYSKEYUP, c.VK_MENU, pane_divider_key_release));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, 'Z', pane_divider_key_press));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYUP, 'Z', pane_divider_key_release));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_ESCAPE, pane_divider_key_press));
+}
+
+/// Key message lParams: a first press (bit 30, the previous state, clear),
+/// an auto-repeat (bit 30 set) and a release (bits 30 and 31 set).
+const pane_divider_key_press: LPARAM = 0x00000001;
+const pane_divider_key_repeat: LPARAM = 0x40000001;
+const pane_divider_key_release: LPARAM = @bitCast(@as(usize, 0xC0000001));
+
+test "win32 pane divider held Esc cancels once and its repeats and release stay with it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_ESCAPE, pane_divider_key_press));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+    // Esc is still held: its repeats, with no drag left, reach no terminal,
+    // and neither does its release.
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_ESCAPE, pane_divider_key_repeat));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_ESCAPE, pane_divider_key_repeat));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_ESCAPE, pane_divider_key_release));
+    // The next press of Esc, after the button went up, is the terminal's.
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, 0));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_ESCAPE, pane_divider_key_press));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_ESCAPE, pane_divider_key_repeat));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYUP, c.VK_ESCAPE, pane_divider_key_release));
+}
+
+test "win32 pane divider leaves the release of a key held from before the drag, a modifier included" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+
+    // 'A' and Shift go down before the press: the terminal has them.
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, 'A', pane_divider_key_press));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_SHIFT, pane_divider_key_press));
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    // Their repeats during the drag reach no keybinding.
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, 'A', pane_divider_key_repeat));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_SHIFT, pane_divider_key_repeat));
+    // A key pressed during the drag is the drag's.
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, 'Z', pane_divider_key_press));
+    // Shift goes up during the drag, 'A' after it: the terminal sees both
+    // releases, so neither press is left without one.
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYUP, c.VK_SHIFT, pane_divider_key_release));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, 'A', pane_divider_key_repeat));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYUP, 'A', pane_divider_key_release));
+    // 'Z' was pressed during the drag: its repeats and release stay swallowed.
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, 'Z', pane_divider_key_repeat));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, 'Z', pane_divider_key_release));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, 'Z', pane_divider_key_press));
+}
+
+fn paneDividerTestLParam(x: i32, y: i32) LPARAM {
+    const bits: u32 = (@as(u32, @as(u16, @bitCast(@as(i16, @intCast(y))))) << 16) | @as(u16, @bitCast(@as(i16, @intCast(x))));
+    return @intCast(bits);
+}
+
+test "win32 pane divider stationary click on an odd width changes nothing and keeps the history" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 170);
+    // 801 px: the divider of 0.5 sits at round(400.5) = 401, and 401/801 is
+    // not 0.5 in f16.
+    host.test_pane_divider_content = .{ .left = 0, .top = 0, .right = 801, .bottom = 600 };
+    const at = paneDividerTestLParam(401, 300);
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, 1, at));
+    try std.testing.expect(host.pane_divider_drag != null);
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 1, at));
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, at));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, true);
+
+    // Out and back to the press: the start ratio exactly, the history kept.
+    // (Each press here is a new click, not the second of a double-click.)
+    host.pane_divider_press = null;
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, 1, at));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 1, paneDividerTestLParam(201, 300)));
+    try std.testing.expect(paneDividerTestRatio(&host, .root) != 0.5);
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, at));
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, true);
+
+    // At 1/3 on 800 px the divider sits at round(266.6) = 267, and 267/800
+    // is not f16(1/3) either: a click there keeps the ratio and the history.
+    const third: f16 = 1.0 / 3.0;
+    host.tabs.items[0].tree.resizeInPlace(.root, third);
+    host.test_pane_divider_content = pane_divider_test_content;
+    host.pane_divider_press = null;
+    const on_third = paneDividerTestLParam(267, 300);
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, 1, on_third));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 1, on_third));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, on_third));
+    try std.testing.expectEqual(third, paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, true);
+    host.tabs.items[0].tree.resizeInPlace(.root, 0.5);
+    host.test_pane_divider_content = .{ .left = 0, .top = 0, .right = 801, .bottom = 600 };
+
+    // A real move is still one change.
+    host.pane_divider_press = null;
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, 1, at));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, paneDividerTestLParam(301, 300)));
+    try std.testing.expect(paneDividerTestRatio(&host, .root) < 0.4);
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, false);
+}
+
+test "win32 pane divider drag goes on under an overlay that opens mid-drag and still clears the history" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 180);
+
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    // A prompt opens (an OSC 52 request, a close confirmation): the tree
+    // is the drag's still, and the drag goes on to its end.
+    host.overlay_mode = .confirm;
+    defer host.overlay_mode = .none;
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 100, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag != null);
+    try std.testing.expectEqual(@as(f16, 0.125), paneDividerTestRatio(&host, .root));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    try std.testing.expectEqual(@as(f16, 0.125), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, false);
+    // No new drag starts under it.
+    try std.testing.expect(!host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 100, .y = 300 }, 9000));
+}
+
+test "win32 pane divider keeps the button until its release after Esc or a double-click" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    // [A | (B | C)]: a double-click moves the divider from 400 to 267.
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    try paneDividerTestSplit(&host, &surface_b, &surface_c, .right, 0.5);
+    host.test_pane_divider_content = pane_divider_test_content;
+    const on = paneDividerTestLParam(400, 300);
+    const in_pane = paneDividerTestLParam(360, 300);
+
+    // Esc with the button down: the divider goes back and the pointer may
+    // now be over a pane, but the moves and the release are still the
+    // host's, so no terminal gets a release whose press it never saw.
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, 1, on));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 1, paneDividerTestLParam(200, 300)));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_ESCAPE, pane_divider_key_press));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expect(host.pane_divider_button_held);
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 1, in_pane));
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, in_pane));
+    try std.testing.expect(!host.pane_divider_button_held);
+    try std.testing.expect(!host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 0, in_pane));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_ESCAPE, pane_divider_key_release));
+
+    // The second press of a double-click equalizes and keeps the button too.
+    host.pane_divider_press = null;
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, 1, on));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, on));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, 1, on));
+    try std.testing.expectEqual(@as(f16, 1.0 / 3.0), paneDividerTestRatio(&host, .root));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expect(host.pane_divider_button_held);
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 1, in_pane));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, in_pane));
+    try std.testing.expect(!host.pane_divider_button_held);
+    // A capture taken away also ends the hold.
+    host.pane_divider_press = null;
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, 1, paneDividerTestLParam(267, 300)));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_ESCAPE, pane_divider_key_press));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_CAPTURECHANGED, 0, 0));
+    try std.testing.expect(!host.pane_divider_button_held);
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_ESCAPE, pane_divider_key_release));
+}
+
+test "win32 pane divider drag whose tab leaves the front ends there as one change" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host, .register = true },
+        },
+        .tabs = &.{
+            .{ .host = &host, .surface = &surface_a, .id = 1 },
+            .{ .host = &host, .surface = &surface_c, .id = 2 },
+        },
+    });
+    defer session.deinit();
+    host.active_tab = 0;
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 200);
+
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    // Another tab comes to the front (automation, a forwarded request).
+    host.active_tab = 1;
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 100, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, false);
+    host.active_tab = 0;
+}
+
+test "win32 pane divider drag lets a pane below the minimum grow and shrink back to where it started" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    // The keyboard made A 16 px of 800, under the 40 px minimum.
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.02);
+
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 16, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 30, .y = 300 });
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0 / 800.0), @as(f32, paneDividerTestRatio(&host, .root)), 0.001);
+    // Back past where it started: the floor is the size A had at the press,
+    // not the size it grew to during the drag.
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 0, .y = 300 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.02), @as(f32, paneDividerTestRatio(&host, .root)), 0.001);
+    host.finishPaneDividerDrag(pane_divider_test_content);
+}
+
+test "win32 pane divider drag ends as a release when a move comes without the button" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 210);
+    host.test_pane_divider_content = pane_divider_test_content;
+
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, c.MK_LBUTTON, paneDividerTestLParam(400, 300)));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, c.MK_LBUTTON, paneDividerTestLParam(200, 300)));
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&host, .root));
+    // The button went up where the host never heard of it: the next move
+    // has no MK_LBUTTON. The drag ends where it was, one change; the divider
+    // does not follow the pointer to 100.
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 0, paneDividerTestLParam(100, 300)));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expect(!host.pane_divider_button_held);
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, false);
+}
+
+test "win32 pane divider drag steps leave settle mode alone and the drag's end starts it once" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    host.resize_settle_repaint_ticks = 0;
+    host.resize_settle_until_ms = 0;
+
+    // Settle mode would make every resized pane paint synchronously on its
+    // WM_SIZE (`surfaceSizeChangeRepaintMode`), several per step; a step
+    // gives one pane that instead (`paneDividerStepRepaintMode`, with
+    // `pane_divider_step_paints` set only during its layout).
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 300, .y = 300 });
+    try std.testing.expectEqual(@as(u8, 0), host.resize_settle_repaint_ticks);
+    try std.testing.expect(host.pane_divider_step_paints == null);
+    // The end catches every pane up once, as WM_EXITSIZEMOVE does.
+    const before = sys.GetTickCount64();
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    try std.testing.expectEqual(@as(u8, c.RESIZE_SETTLE_REPAINT_TICKS), host.resize_settle_repaint_ticks);
+    try std.testing.expect(host.resize_settle_until_ms >= before);
+}
+
+test "win32 pane divider drag keeps the divider under the pointer when the content moves mid-drag" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .down, 0.5);
+
+    // 600 px of content below a 40 px tab strip: the divider is at 340.
+    const strip: RECT = .{ .left = 0, .top = 40, .right = 800, .bottom = 640 };
+    try std.testing.expect(host.beginPaneDividerDrag(strip, .{ .x = 100, .y = 340 }, 1000));
+    host.dragPaneDivider(strip, .{ .x = 100, .y = 400 });
+    try std.testing.expectEqual(@as(f16, 0.6), paneDividerTestRatio(&host, .root));
+    // A 58 px overlay opens: the content starts at 98 and is 542 px tall.
+    // The next move, to 401, puts the divider at 401, not at 430.
+    const overlaid: RECT = .{ .left = 0, .top = 98, .right = 800, .bottom = 640 };
+    host.dragPaneDivider(overlaid, .{ .x = 100, .y = 401 });
+    const at: f32 = 98 + @as(f32, paneDividerTestRatio(&host, .root)) * 542;
+    try std.testing.expectApproxEqAbs(@as(f32, 401), at, 1.5);
+    // And it goes on following the pointer from there.
+    host.dragPaneDivider(overlaid, .{ .x = 100, .y = 451 });
+    const later: f32 = 98 + @as(f32, paneDividerTestRatio(&host, .root)) * 542;
+    try std.testing.expectApproxEqAbs(@as(f32, 451), later, 1.5);
+    host.finishPaneDividerDrag(overlaid);
+}
+
+test "win32 pane divider Esc through an IME composition cancels the drag" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    // An IME composing turns every key into VK_PROCESSKEY: 'A' (scan 0x1E)
+    // is swallowed and cancels nothing; Esc (scan 0x01) cancels.
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_PROCESSKEY, 0x001E0001));
+    try std.testing.expect(host.pane_divider_drag != null);
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_PROCESSKEY, @bitCast(@as(usize, 0xC01E0001))));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_PROCESSKEY, 0x00010001));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+    // Its release, as either key, reaches no terminal.
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_ESCAPE, @bitCast(@as(usize, 0xC0010001))));
+}
+
+/// A key message lParam for the physical key `scan` (`extended`: bit 24):
+/// a first press, an auto-repeat or a release.
+fn paneDividerKeyLParam(scan: u8, extended: bool, kind: enum { press, repeat, release }) LPARAM {
+    var bits: usize = 1 | (@as(usize, scan) << 16) | (@as(usize, @intFromBool(extended)) << 24);
+    switch (kind) {
+        .press => {},
+        .repeat => bits |= 1 << 30,
+        .release => bits |= (1 << 30) | (1 << 31),
+    }
+    return @bitCast(bits);
+}
+
+test "win32 pane divider owns keys by physical key, not by virtual key" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+
+    // Pairs that share a virtual key: left and right Shift (scan 0x2A and
+    // 0x36, both VK_SHIFT), left and right Ctrl (0x1D, the right one
+    // extended, both VK_CONTROL), main and keypad Enter (0x1C, the keypad
+    // one extended, both VK_RETURN). The first of each goes down before the
+    // drag, the second during it.
+    const Pair = struct { vk: WPARAM, before: struct { u8, bool }, during: struct { u8, bool } };
+    const pairs = [_]Pair{
+        .{ .vk = c.VK_SHIFT, .before = .{ 0x2A, false }, .during = .{ 0x36, false } },
+        .{ .vk = c.VK_CONTROL, .before = .{ 0x1D, false }, .during = .{ 0x1D, true } },
+        .{ .vk = c.VK_RETURN, .before = .{ 0x1C, false }, .during = .{ 0x1C, true } },
+    };
+    for (pairs, 0..) |pair, i| {
+        try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, pair.vk, paneDividerKeyLParam(pair.before[0], pair.before[1], .press)));
+        try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, @intCast(1000 + 5000 * i)));
+        try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, pair.vk, paneDividerKeyLParam(pair.during[0], pair.during[1], .press)));
+        // The key from before the drag goes up: its release is the
+        // terminal's, though the drag holds a key of the same virtual key.
+        try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYUP, pair.vk, paneDividerKeyLParam(pair.before[0], pair.before[1], .release)));
+        host.finishPaneDividerDrag(pane_divider_test_content);
+        // The drag's own key: its repeat and its release stay swallowed.
+        try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, pair.vk, paneDividerKeyLParam(pair.during[0], pair.during[1], .repeat)));
+        try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, pair.vk, paneDividerKeyLParam(pair.during[0], pair.during[1], .release)));
+        try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYUP, pair.vk, paneDividerKeyLParam(pair.during[0], pair.during[1], .release)));
+    }
+}
+
+test "win32 pane divider drag back on its start pixel keeps the history when the tree is replaced" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    const tab = &host.tabs.items[0];
+
+    // Sol's case, once for each way the drag can end once its tree is gone:
+    // Esc, the release, and the next move.
+    for ([_]enum { cancel, finish, move }{ .cancel, .finish, .move }, 0..) |end, i| {
+        try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+        try paneDividerTestStructuralHistory(&host, &surface_a, &surface_b);
+        // Out to 0.25 and back to exactly 0.5: a net change of nothing.
+        try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, @intCast(1000 + 5000 * i)));
+        host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+        host.dragPaneDivider(pane_divider_test_content, .{ .x = 400, .y = 300 });
+        try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+        // The other pane closes, which replaces the tree.
+        const alone = try tab.tree.remove(std.testing.allocator, tab.findHandle(&surface_b).?);
+        tab.tree.deinit();
+        tab.tree = alone;
+        tab.focused = tab.findHandle(&surface_a).?;
+        switch (end) {
+            .cancel => host.cancelPaneDividerDrag(),
+            .finish => host.finishPaneDividerDrag(pane_divider_test_content),
+            .move => host.dragPaneDivider(pane_divider_test_content, .{ .x = 300, .y = 300 }),
+        }
+        try std.testing.expect(host.pane_divider_drag == null);
+        try std.testing.expectEqual(@as(usize, 1), host.structural_undo_entries.items.len);
+        try std.testing.expectEqual(@as(usize, 1), host.structural_redo_entries.items.len);
+        host.structural_undo_entries.clearRetainingCapacity();
+        host.structural_redo_entries.clearRetainingCapacity();
+        host.pane_divider_button_held = false;
+    }
+}
+
+test "win32 pane divider drag takes the new minimum when the DPI changes and the extent does not" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+
+    host.current_dpi = 96;
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    // The window moves to a 192 DPI monitor and keeps its 800 px.
+    host.current_dpi = 192;
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = -100, .y = 300 });
+    // 40 DIP is 80 px now: 0.1 of 800, not 0.05.
+    try std.testing.expectEqual(@as(f16, 0.1), paneDividerTestRatio(&host, .root));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+}
+
+/// Records a structural entry stamped now, with the next undo sequence (one
+/// `pushStructuralUndo`'s expiry would keep), and returns its sequence.
+fn paneDividerTestRecordNow(host: *Host, app: *App, a: *Surface, b: *Surface) !u64 {
+    const sequence = app.nextUndoSequence();
+    try host.structural_undo_entries.append(std.testing.allocator, .{
+        .kind = .split_create,
+        .timestamp_ms = sys.GetTickCount64(),
+        .sequence_id = sequence,
+        .payload = .{ .split_create = .{ .source_surface = a, .created_surface = b, .detached = false } },
+    });
+    return sequence;
+}
+
+test "win32 pane divider release on its start pixel keeps the history where the ratio moved" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    // 3840 px at 0.400390625 (an f16): the divider sits at round(1537.5) =
+    // 1538. A move of 1 px makes the ratio 0.40063 (the nearest f16 to
+    // 0.40065), still pixel 1538: the ratio changed, the divider did not.
+    // Only the pixel rule (`paneDividerOnStartPixel`) keeps the history here;
+    // the press-anchored ratio does not, since the pointer moved.
+    const start: f16 = 0.400390625;
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, start);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 220);
+    host.test_pane_divider_content = .{ .left = 0, .top = 0, .right = 3840, .bottom = 600 };
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, c.MK_LBUTTON, paneDividerTestLParam(1538, 300)));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, c.MK_LBUTTON, paneDividerTestLParam(1539, 300)));
+    try std.testing.expect(paneDividerTestRatio(&host, .root) != start);
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, paneDividerTestLParam(1539, 300)));
+    try std.testing.expectEqual(start, paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, true);
+}
+
+test "win32 pane divider drag discards only the history recorded before its press" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host, .register = true },
+        },
+        .tabs = &.{
+            .{ .host = &host, .surface = &surface_a, .id = 1 },
+            .{ .host = &host, .surface = &surface_c, .id = 2 },
+        },
+    });
+    defer session.deinit();
+    host.active_tab = 0;
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    const tab = &host.tabs.items[0];
+
+    // (1) Automation splits the pane mid-drag (Opus L-1): the tree is
+    // replaced and a split_create entry is recorded after the press.
+    _ = try paneDividerTestRecordNow(&host, &app, &surface_a, &surface_b);
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    const inserted = try SplitTreeSurface.init(std.testing.allocator, &surface_c);
+    defer {
+        var cleanup = inserted;
+        cleanup.deinit();
+    }
+    const split = try tab.tree.split(std.testing.allocator, tab.findHandle(&surface_b).?, .down, 0.5, &inserted);
+    tab.tree.deinit();
+    tab.tree = split;
+    const recorded = try paneDividerTestRecordNow(&host, &app, &surface_b, &surface_c);
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 100, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag == null);
+    // The drag ended off its start pixel: a change. The entry from before
+    // the press goes, the split recorded during the drag stays.
+    try std.testing.expectEqual(@as(usize, 1), host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(recorded, host.structural_undo_entries.items[0].sequence_id);
+    host.structural_undo_entries.clearRetainingCapacity();
+    host.pane_divider_button_held = false;
+    const unsplit = try tab.tree.remove(std.testing.allocator, tab.findHandle(&surface_c).?);
+    tab.tree.deinit();
+    tab.tree = unsplit;
+
+    // (2) Automation closes the drag's tab mid-drag (CodeRabbit's Major):
+    // the close's undo entry, which keeps the tab's sessions, survives.
+    _ = try paneDividerTestRecordNow(&host, &app, &surface_a, &surface_b);
+    // Part (1) left the divider at 0.25: 200 px.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 200, .y = 300 }, 9000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 300, .y = 300 });
+    // The close records its undo entry, which keeps the tab's sessions.
+    try host.structural_undo_entries.append(std.testing.allocator, host.detachTabForUndo(0).?);
+    const close_sequence = host.structural_undo_entries.items[1].sequence_id;
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 350, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag == null);
+    // The drag ended off its start pixel with its tab gone: the entry from
+    // before the press goes, and the close, recorded after it, stays.
+    try std.testing.expectEqual(@as(usize, 1), host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(close_sequence, host.structural_undo_entries.items[0].sequence_id);
+    var close = host.structural_undo_entries.pop().?;
+    defer close.dispose(&host, .host_destroy) catch {}; // Best-effort test teardown.
+    try std.testing.expect(try host.restoreClosedTabEntry(&close.payload.close_tab));
+}
+
+test "win32 pane divider keeps keys from terminals while it still holds the button" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    host.test_pane_divider_content = pane_divider_test_content;
+
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, c.MK_LBUTTON, paneDividerTestLParam(400, 300)));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_ESCAPE, paneDividerKeyLParam(0x01, false, .press)));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expect(host.pane_divider_button_held);
+    // Esc ended the drag but the button is still down: a key pressed now
+    // is still the gesture's, until the button goes up.
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, 'Z', paneDividerKeyLParam(0x2C, false, .press)));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, paneDividerTestLParam(400, 300)));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, 'Z', paneDividerKeyLParam(0x2C, false, .release)));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_ESCAPE, paneDividerKeyLParam(0x01, false, .release)));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, 'Z', paneDividerKeyLParam(0x2C, false, .press)));
+}
+
+var pane_divider_test_down: ?u8 = null;
+fn paneDividerTestKeyDown(vk: u8) bool {
+    return pane_divider_test_down == vk;
+}
+
+test "win32 pane divider keeps a held key the app comes back to and drops one that went up" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+
+    // The drag swallows presses of 'Z' and of right Shift (VK_SHIFT, scan
+    // 0x36), then the user switches to another app.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, 'Z', paneDividerKeyLParam(0x2C, false, .press)));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_SHIFT, paneDividerKeyLParam(0x36, false, .press)));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    // Back in noctty: right Shift is still down (asked by its own virtual
+    // key, VK_RSHIFT), 'Z' went up while away.
+    pane_divider_test_down = c.VK_RSHIFT;
+    defer pane_divider_test_down = null;
+    app.reconcilePaneDividerHeldKeys(&paneDividerTestKeyDown);
+    // Right Shift's release is still the drag's: no terminal sees it alone.
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_SHIFT, paneDividerKeyLParam(0x36, false, .repeat)));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_SHIFT, paneDividerKeyLParam(0x36, false, .release)));
+    // 'Z' is no longer held: a press made in the other app and held into
+    // noctty repeats to the terminal, and its release follows.
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, 'Z', paneDividerKeyLParam(0x2C, false, .repeat)));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYUP, 'Z', paneDividerKeyLParam(0x2C, false, .release)));
+}
+
+test "win32 pane divider reconciles held keys through the host's WM_ACTIVATEAPP" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    const window = try test_support.createTestHostWindow();
+    defer _ = sys.DestroyWindow(window);
+    setWindowData(window, &host);
+
+    // F24 (scan 0x76, a key nobody holds) goes down during a drag; then the
+    // app is deactivated and activated again. The activation goes through
+    // the host's window procedure, which asks GetAsyncKeyState: F24 is up,
+    // so the drag no longer holds it.
+    const f24: WPARAM = 0x87;
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, f24, paneDividerKeyLParam(0x76, false, .press)));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    _ = hostWindowProc(window, c.WM_ACTIVATEAPP, 0, 0);
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, f24, paneDividerKeyLParam(0x76, false, .repeat)));
+    _ = hostWindowProc(window, c.WM_ACTIVATEAPP, 1, 0);
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYDOWN, f24, paneDividerKeyLParam(0x76, false, .repeat)));
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYUP, f24, paneDividerKeyLParam(0x76, false, .release)));
+}
+
+test "win32 pane divider reconciles an IME key by its scan code when there is no window to ask" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+
+    // Right Ctrl (scan 0x1D, extended) as VK_PROCESSKEY, with no window
+    // for `ImmGetVirtualKey` and no test override: the layout's key for
+    // the scan code and its extended bit (`MapVirtualKeyW`,
+    // MAPVK_VSC_TO_VK_EX) is VK_RCONTROL, so with right Ctrl still down
+    // the key stays held. Opus on #689: the fallback was untested.
+    try std.testing.expect(app_module.test_ime_original_key == null);
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_PROCESSKEY, paneDividerKeyLParam(0x1D, true, .press)));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    pane_divider_test_down = c.VK_RCONTROL;
+    defer pane_divider_test_down = null;
+    app.reconcilePaneDividerHeldKeys(&paneDividerTestKeyDown);
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_PROCESSKEY, paneDividerKeyLParam(0x1D, true, .release)));
+}
+
+test "win32 pane divider reconciles an IME key by the key the IME took" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+
+    // An IME is composing: 'A' (scan 0x1E) arrives as VK_PROCESSKEY during a
+    // drag, the IME reporting 'A' as the key it took.
+    app_module.test_ime_original_key = 'A';
+    defer app_module.test_ime_original_key = null;
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_PROCESSKEY, paneDividerKeyLParam(0x1E, false, .press)));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    // Back from another app with 'A' still down: asked by 'A', not by
+    // VK_PROCESSKEY (never down), it stays held, and its release is
+    // swallowed rather than reaching a terminal that never saw the press.
+    pane_divider_test_down = 'A';
+    defer pane_divider_test_down = null;
+    app.reconcilePaneDividerHeldKeys(&paneDividerTestKeyDown);
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_PROCESSKEY, paneDividerKeyLParam(0x1E, false, .release)));
+
+    // The IME reports VK_SHIFT for right Shift (scan 0x36): the state is
+    // asked by the sided key, VK_RSHIFT, and the key is owned by its scan
+    // code, so left Shift's state does not keep it.
+    app_module.test_ime_original_key = c.VK_SHIFT;
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 5000));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_PROCESSKEY, paneDividerKeyLParam(0x36, false, .press)));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    pane_divider_test_down = c.VK_LSHIFT;
+    app.reconcilePaneDividerHeldKeys(&paneDividerTestKeyDown);
+    try std.testing.expect(!app.paneDividerDragKey(c.WM_KEYUP, c.VK_SHIFT, paneDividerKeyLParam(0x36, false, .release)));
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 9000));
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYDOWN, c.VK_PROCESSKEY, paneDividerKeyLParam(0x36, false, .press)));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    pane_divider_test_down = c.VK_RSHIFT;
+    app.reconcilePaneDividerHeldKeys(&paneDividerTestKeyDown);
+    try std.testing.expect(app.paneDividerDragKey(c.WM_KEYUP, c.VK_SHIFT, paneDividerKeyLParam(0x36, false, .release)));
+}
+
+test "win32 pane divider double-click equalizes only the split its first click was on" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    try paneDividerTestSplit(&host, &surface_b, &surface_c, .right, 0.5);
+    const tab = &host.tabs.items[0];
+
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    // Between the clicks the tree is replaced (a pane exits and another
+    // split takes its place): the same handle and spot, another split.
+    const replacement = try tab.tree.clone(std.testing.allocator);
+    tab.tree.deinit();
+    tab.tree = replacement;
+    // The second press is a new press: a drag, not an equalize.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1100));
+    try std.testing.expect(host.pane_divider_drag != null);
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+}
+
+test "win32 pane divider rereads the start pixel when the content width changes mid-drag" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    const start: f16 = 0.400390625;
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, start);
+    try paneDividerTestStructuralHistory(&host, &surface_a, &surface_b);
+    const tab = &host.tabs.items[0];
+
+    // At 3840 px a 1 px move keeps the divider on pixel 1538 (the ratio is
+    // 0.40063): no change yet.
+    const narrow: RECT = .{ .left = 0, .top = 0, .right = 3840, .bottom = 600 };
+    try std.testing.expect(host.beginPaneDividerDrag(narrow, .{ .x = 1538, .y = 300 }, 1000));
+    host.dragPaneDivider(narrow, .{ .x = 1539, .y = 300 });
+    const moved = paneDividerTestRatio(&host, .root);
+    try std.testing.expect(moved != start);
+    // The window grows to 3841 px: the drag re-anchors to the same ratio,
+    // but there it is pixel 1539 against a start pixel of 1538.
+    const wide: RECT = .{ .left = 0, .top = 0, .right = 3841, .bottom = 600 };
+    host.dragPaneDivider(wide, .{ .x = 1539, .y = 300 });
+    try std.testing.expectEqual(moved, paneDividerTestRatio(&host, .root));
+    // A pane closes, replacing the tree: the drag is off its start pixel,
+    // a change that cannot be put back, so the history from before it goes.
+    const alone = try tab.tree.remove(std.testing.allocator, tab.findHandle(&surface_b).?);
+    tab.tree.deinit();
+    tab.tree = alone;
+    tab.focused = tab.findHandle(&surface_a).?;
+    host.cancelPaneDividerDrag();
+    try std.testing.expectEqual(@as(usize, 0), host.structural_undo_entries.items.len);
+}
+
+test "win32 pane divider rereads the start pixel on a layout between drag steps" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    const start: f16 = 0.400390625;
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, start);
+    try paneDividerTestStructuralHistory(&host, &surface_a, &surface_b);
+    const tab = &host.tabs.items[0];
+
+    // At 3840 px a 1 px move stays on pixel 1538: no change yet.
+    host.test_pane_divider_content = .{ .left = 0, .top = 0, .right = 3840, .bottom = 600 };
+    try std.testing.expect(host.beginPaneDividerDrag(host.test_pane_divider_content.?, .{ .x = 1538, .y = 300 }, 1000));
+    host.dragPaneDivider(host.test_pane_divider_content.?, .{ .x = 1539, .y = 300 });
+    try std.testing.expect(paneDividerTestRatio(&host, .root) != start);
+    // The window grows to 3841 px (WM_SIZE lays the panes out, with no drag
+    // step): the same ratio is pixel 1539 there, off its start pixel.
+    host.test_pane_divider_content = .{ .left = 0, .top = 0, .right = 3841, .bottom = 600 };
+    try host.layout();
+    // Automation splits a pane, replacing the tree, before the next step.
+    const inserted = try SplitTreeSurface.init(std.testing.allocator, &surface_c);
+    defer {
+        var cleanup = inserted;
+        cleanup.deinit();
+    }
+    const split = try tab.tree.split(std.testing.allocator, tab.findHandle(&surface_b).?, .down, 0.5, &inserted);
+    tab.tree.deinit();
+    tab.tree = split;
+    // The next move drops the drag: it was off its start pixel, a change,
+    // so the history from before the press goes.
+    host.dragPaneDivider(host.test_pane_divider_content.?, .{ .x = 1540, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(usize, 0), host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), host.structural_redo_entries.items.len);
+}
+
+test "win32 pane divider keeps the last confirmed start-pixel reading when a lookup fails" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    const start: f16 = 0.400390625;
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, start);
+    try paneDividerTestStructuralHistory(&host, &surface_a, &surface_b);
+    const tab = &host.tabs.items[0];
+
+    // At 3840 px a 1 px move stays on pixel 1538: confirmed on its start
+    // pixel, though the ratio moved.
+    host.test_pane_divider_content = .{ .left = 0, .top = 0, .right = 3840, .bottom = 600 };
+    try std.testing.expect(host.beginPaneDividerDrag(host.test_pane_divider_content.?, .{ .x = 1538, .y = 300 }, 1000));
+    host.dragPaneDivider(host.test_pane_divider_content.?, .{ .x = 1539, .y = 300 });
+    try std.testing.expect(paneDividerTestRatio(&host, .root) != start);
+    // A layout runs while the position lookup fails (its slots cannot be
+    // allocated): nothing is confirmed, so the reading stays.
+    host.test_pane_divider_lookup_fails = true;
+    try host.layout();
+    host.test_pane_divider_lookup_fails = false;
+    // Automation replaces the tree; the next move drops the drag, which
+    // was on its start pixel: the history from before the press stays.
+    const inserted = try SplitTreeSurface.init(std.testing.allocator, &surface_c);
+    defer {
+        var cleanup = inserted;
+        cleanup.deinit();
+    }
+    const split = try tab.tree.split(std.testing.allocator, tab.findHandle(&surface_b).?, .down, 0.5, &inserted);
+    tab.tree.deinit();
+    tab.tree = split;
+    host.dragPaneDivider(host.test_pane_divider_content.?, .{ .x = 1540, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(usize, 1), host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), host.structural_redo_entries.items.len);
+}
+
+test "win32 pane divider keeps the last confirmed off-start reading when a lookup fails" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    const start: f16 = 0.400390625;
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, start);
+    try paneDividerTestStructuralHistory(&host, &surface_a, &surface_b);
+    const tab = &host.tabs.items[0];
+
+    // The other direction of the test above (Opus on #689): the drag is
+    // confirmed off its start pixel (1538 to 1560 at 3840 px), then a
+    // layout runs while the lookup fails. The reading stays "moved".
+    host.test_pane_divider_content = .{ .left = 0, .top = 0, .right = 3840, .bottom = 600 };
+    try std.testing.expect(host.beginPaneDividerDrag(host.test_pane_divider_content.?, .{ .x = 1538, .y = 300 }, 1000));
+    host.dragPaneDivider(host.test_pane_divider_content.?, .{ .x = 1560, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag.?.off_start);
+    host.test_pane_divider_lookup_fails = true;
+    try host.layout();
+    host.test_pane_divider_lookup_fails = false;
+    // Automation replaces the tree; the next move drops the drag, which
+    // moved the divider: the history from before the press goes, as a
+    // keyboard resize's does.
+    const inserted = try SplitTreeSurface.init(std.testing.allocator, &surface_c);
+    defer {
+        var cleanup = inserted;
+        cleanup.deinit();
+    }
+    const split = try tab.tree.split(std.testing.allocator, tab.findHandle(&surface_b).?, .down, 0.5, &inserted);
+    tab.tree.deinit();
+    tab.tree = split;
+    host.dragPaneDivider(host.test_pane_divider_content.?, .{ .x = 1561, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(usize, 0), host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), host.structural_redo_entries.items.len);
+}
+
+test "win32 pane divider drag toward a pane already under the minimum does not move back" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var surface_d: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host },
+            .{ .storage = &surface_d, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    // Opus's tree on #689: A | ((B | D)@0.25 | C)@0.04, the root at 0.6,
+    // 5314 px: B is about 21 px, under the 40 px minimum.
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.6);
+    try paneDividerTestSplit(&host, &surface_b, &surface_c, .right, 0.04);
+    try paneDividerTestSplit(&host, &surface_b, &surface_d, .right, 0.25);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 230);
+    const start = paneDividerTestRatio(&host, .root);
+    host.test_pane_divider_content = .{ .left = 0, .top = 0, .right = 5314, .bottom = 600 };
+    const press: i32 = @intFromFloat(@round(@as(f32, start) * 5314));
+    // One pixel toward B. B may not shrink, so the divider stays; it must
+    // not move away from the pointer, nor clear the history on release.
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, c.MK_LBUTTON, paneDividerTestLParam(press, 300)));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, c.MK_LBUTTON, paneDividerTestLParam(press + 1, 300)));
+    try std.testing.expect(paneDividerTestRatio(&host, .root) >= start);
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, paneDividerTestLParam(press + 1, 300)));
+    try std.testing.expectEqual(start, paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, true);
+}
+
+test "win32 pane divider drag toward a pane under the minimum on the left does not move back" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var surface_d: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host },
+            .{ .storage = &surface_d, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    // The mirror of the test above (Opus on #689: the lower bound's start
+    // was untested): (C | (D | B)@0.75)@0.96 | A, the root at 0.4, 5314 px;
+    // B, about 21 px, is left of the root's divider.
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .left, 0.4);
+    try paneDividerTestSplit(&host, &surface_b, &surface_c, .left, 0.96);
+    try paneDividerTestSplit(&host, &surface_b, &surface_d, .left, 0.75);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 230);
+    const start = paneDividerTestRatio(&host, .root);
+    host.test_pane_divider_content = .{ .left = 0, .top = 0, .right = 5314, .bottom = 600 };
+    const press: i32 = @intFromFloat(@round(@as(f32, start) * 5314));
+    // One pixel left, toward B. Near 0.4 an f16 step is 1.3 px, so the
+    // divider may take that pixel (C gives it; B is 1% of that side), but
+    // it never moves right, away from the pointer, and the history goes
+    // only if it moved.
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONDOWN, c.MK_LBUTTON, paneDividerTestLParam(press, 300)));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, c.MK_LBUTTON, paneDividerTestLParam(press - 1, 300)));
+    try std.testing.expect(paneDividerTestRatio(&host, .root) <= start);
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, paneDividerTestLParam(press - 1, 300)));
+    const end = paneDividerTestRatio(&host, .root);
+    try std.testing.expect(end <= start);
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, end == start);
+}
+
+test "win32 pane divider release keeps a close recorded during the drag" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host, .register = true },
+        },
+        .tabs = &.{
+            .{ .host = &host, .surface = &surface_a, .id = 1 },
+            .{ .host = &host, .surface = &surface_c, .id = 2 },
+        },
+    });
+    defer session.deinit();
+    host.active_tab = 0;
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    _ = try paneDividerTestRecordNow(&host, &app, &surface_a, &surface_b);
+
+    // The drag moves, and automation closes the other tab meanwhile: its
+    // undo entry is recorded after the press. The release (the drag's tree
+    // is still valid) discards only the entry from before the press.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    try host.structural_undo_entries.append(std.testing.allocator, host.detachTabForUndo(1).?);
+    const close_sequence = host.structural_undo_entries.items[1].sequence_id;
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&host, .root));
+    try std.testing.expectEqual(@as(usize, 1), host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(close_sequence, host.structural_undo_entries.items[0].sequence_id);
+    var close = host.structural_undo_entries.pop().?;
+    defer close.dispose(&host, .host_destroy) catch {}; // Best-effort test teardown.
+    try std.testing.expect(try host.restoreClosedTabEntry(&close.payload.close_tab));
+}
+
+var pane_divider_test_lookup_hwnd: ?HWND = null;
+var pane_divider_test_lookup_answer: UINT = 0;
+fn paneDividerTestImmLookup(hwnd: HWND) UINT {
+    pane_divider_test_lookup_hwnd = hwnd;
+    return pane_divider_test_lookup_answer;
+}
+
+test "win32 pane divider loop looks an IME key up with the message's window and takes Esc by it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    const window = try test_support.createTestHostWindow();
+    defer _ = sys.DestroyWindow(window);
+    app_module.test_imm_get_virtual_key = &paneDividerTestImmLookup;
+    defer app_module.test_imm_get_virtual_key = null;
+    defer pane_divider_test_lookup_hwnd = null;
+
+    const Case = struct { scan: u8, ime_key: UINT, cancels: bool };
+    // A layout that puts Esc on Caps Lock's key (scan 0x3A): the IME says
+    // VK_ESCAPE, and Esc cancels. And Esc's key (scan 0x01) where the IME
+    // says 'A': it is swallowed, and the drag goes on.
+    for ([_]Case{ .{ .scan = 0x3A, .ime_key = c.VK_ESCAPE, .cancels = true }, .{ .scan = 0x01, .ime_key = 'A', .cancels = false } }, 0..) |case, i| {
+        try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, @intCast(1000 + 5000 * i)));
+        pane_divider_test_lookup_hwnd = null;
+        pane_divider_test_lookup_answer = case.ime_key;
+        // Through the message queue and the loop's routing, as the key
+        // comes from an IME: the message names its window.
+        try std.testing.expect(sys.PostMessageW(window, c.WM_KEYDOWN, c.VK_PROCESSKEY, paneDividerKeyLParam(case.scan, false, .press)) != 0);
+        var msg: MSG = undefined;
+        try std.testing.expect(sys.PeekMessageW(&msg, window, c.WM_KEYDOWN, c.WM_KEYDOWN, c.PM_REMOVE) != 0);
+        try std.testing.expectEqual(App.LoopRoute.taken_tick, app.routeLoopMessage(&msg));
+        // Looked up with the message's window, before translation (the
+        // routing took the message, so it was never translated).
+        try std.testing.expectEqual(@as(?HWND, window), pane_divider_test_lookup_hwnd);
+        try std.testing.expectEqual(case.cancels, host.pane_divider_drag == null);
+        host.cancelPaneDividerDrag();
+        host.pane_divider_button_held = false;
+        app.pane_divider_held_keys = .empty;
+    }
+}
+
+test "win32 pane divider drag dropped after it moved starts settle repaints" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    const tab = &host.tabs.items[0];
+    host.resize_settle_repaint_ticks = 0;
+
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    try std.testing.expectEqual(@as(u8, 0), host.resize_settle_repaint_ticks);
+    const alone = try tab.tree.remove(std.testing.allocator, tab.findHandle(&surface_b).?);
+    tab.tree.deinit();
+    tab.tree = alone;
+    tab.focused = tab.findHandle(&surface_a).?;
+    // The next move finds the tree replaced and drops the drag: the panes
+    // it resized are caught up, as at every other end.
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 100, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(u8, c.RESIZE_SETTLE_REPAINT_TICKS), host.resize_settle_repaint_ticks);
+}
+
+test "win32 pane divider drag tells a new tree at the old tree's address from the old tree" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    const tab = &host.tabs.items[0];
+
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    // Two replacements can leave a new tree at the address and length the
+    // drag saw: stand that in by pointing the drag at the replacement's.
+    const replacement = try tab.tree.clone(std.testing.allocator);
+    tab.tree.deinit();
+    tab.tree = replacement;
+    host.pane_divider_drag.?.nodes = tab.tree.nodes.ptr;
+    host.pane_divider_drag.?.nodes_len = tab.tree.nodes.len;
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+}
+
+test "win32 pane divider drag keeps every pane of a deep chain at its floor" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    // CodeRabbit's tree on #689: A beside a chain of 118 equal panes, split
+    // i of the chain giving its left side f16(1/(118 - i)). The chain's
+    // leaves all stand in with B (a Surface's `ref` is the pointer; this
+    // host has no window, so its layout places nothing).
+    const tab = &host.tabs.items[0];
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    var last = tab.findHandle(&surface_b).?;
+    for (0..117) |i| {
+        const inserted = try SplitTreeSurface.init(std.testing.allocator, &surface_b);
+        defer {
+            var cleanup = inserted;
+            cleanup.deinit();
+        }
+        const share: f16 = @floatCast(1.0 / @as(f32, @floatFromInt(118 - i)));
+        // `split` puts the inserted leaf at the old node count.
+        const new_leaf: SplitTreeSurface.Node.Handle = @fromBackingInt(@intCast(tab.tree.nodes.len));
+        const next = try tab.tree.split(std.testing.allocator, last, .right, share, &inserted);
+        tab.tree.deinit();
+        tab.tree = next;
+        last = new_leaf;
+    }
+    const content: RECT = .{ .left = 0, .top = 0, .right = 11866, .bottom = 600 };
+    var start = try tab.tree.spatial(std.testing.allocator);
+    defer start.deinit(std.testing.allocator);
+
+    try std.testing.expect(host.beginPaneDividerDrag(content, .{ .x = 5933, .y = 300 }, 1000));
+    host.dragPaneDivider(content, .{ .x = 20000, .y = 300 });
+    try std.testing.expect(paneDividerTestRatio(&host, .root) > 0.6);
+    var now = try tab.tree.spatial(std.testing.allocator);
+    defer now.deinit(std.testing.allocator);
+    // At the bound the bounds alone left a chain pane at 39 px of 40 (the
+    // root at 0.60205); the drag's step fits the real layout.
+    var leaves: usize = 0;
+    for (tab.tree.nodes, 0..) |node, i| switch (node) {
+        .leaf => {
+            leaves += 1;
+            // As `win32_layout.roundedSlotPixel` rounds a pane's width.
+            const px_now: i32 = @intFromFloat(@round(@as(f32, @floatCast(now.slots[i].width)) * 11866));
+            const px_start: i32 = @intFromFloat(@round(@as(f32, @floatCast(start.slots[i].width)) * 11866));
+            try std.testing.expect(px_now >= @min(40, px_start));
+        },
+        .split => {},
+    };
+    try std.testing.expectEqual(@as(usize, 119), leaves);
+    host.finishPaneDividerDrag(content);
+}
+
+test "win32 pane divider drag takes no global hotkey while the mouse is held" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+
+    // A global hotkey (`new_split`, `resize_split`...) would change the
+    // panes under the drag: it is dropped, like a key press.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    try std.testing.expect(!app.takeGlobalHotkey(1));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    try std.testing.expect(app.takeGlobalHotkey(1));
+}
+
+test "win32 pane divider cursor without a position trusts the hover only on its tree and off the panes" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    const window = try test_support.createTestHostWindow();
+    defer _ = sys.DestroyWindow(window);
+    host.hwnd = window;
+    defer host.hwnd = null;
+    host.test_pane_divider_content = pane_divider_test_content;
+    // With no cursor position (a private desktop), `WM_SETCURSOR` goes by
+    // the divider the host's last `WM_MOUSEMOVE` was over. CodeRabbit on
+    // #689: nothing cleared it once the tree changed or a pane took the
+    // mouse, so a stale divider could set the resize cursor.
+    host.test_pane_divider_no_cursor_pos = true;
+    const set_cursor: LPARAM = c.HTCLIENT | (c.WM_MOUSEMOVE << 16);
+
+    // Over the divider, the hover sets the cursor.
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 0, paneDividerTestLParam(400, 300)));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_SETCURSOR, @intFromPtr(window), set_cursor));
+    // Automation splits a pane: the hover was read on another tree.
+    try paneDividerTestSplit(&host, &surface_b, &surface_c, .down, 0.5);
+    try std.testing.expect(!host.handlePaneDividerMessage(c.WM_SETCURSOR, @intFromPtr(window), set_cursor));
+
+    // Over the divider again, then into a pane, whose hit test keeps the
+    // mouse (the host hears no WM_MOUSEMOVE from there).
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_MOUSEMOVE, 0, paneDividerTestLParam(400, 300)));
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_SETCURSOR, @intFromPtr(window), set_cursor));
+    const pane = try test_support.createTestHostWindow();
+    defer _ = sys.DestroyWindow(pane);
+    setWindowData(pane, &surface_a);
+    var inside: POINT = .{ .x = 100, .y = 120 };
+    try std.testing.expect(sys.ClientToScreen(window, &inside) != 0);
+    _ = windowProc(pane, c.WM_NCHITTEST, 0, testPoint(inside.x, inside.y));
+    try std.testing.expect(!host.handlePaneDividerMessage(c.WM_SETCURSOR, @intFromPtr(window), set_cursor));
+}
+
+test "win32 pane divider drag that moved and then lost its panes still clears the history" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    const tab = &host.tabs.items[0];
+
+    // A zoom after the drag moved: the drag ends where it was, one change.
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 190);
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    tab.tree.zoom(tab.findHandle(&surface_b).?);
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 100, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, false);
+    tab.tree.zoom(null);
+
+    // The tree replaced after the drag moved (the other pane closed): the
+    // change cannot be put back, so even Esc clears the structural history.
+    try paneDividerTestStructuralHistory(&host, &surface_a, &surface_b);
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 200, .y = 300 }, 5000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 300, .y = 300 });
+    const alone = try tab.tree.remove(std.testing.allocator, tab.findHandle(&surface_b).?);
+    tab.tree.deinit();
+    tab.tree = alone;
+    tab.focused = tab.findHandle(&surface_a).?;
+    host.cancelPaneDividerDrag();
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(usize, 0), host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), host.structural_redo_entries.items.len);
+}
+
+test "win32 pane divider capture loss ends the drag where it is" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 150);
+
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 10 }, 1000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 10 });
+    try std.testing.expect(host.handlePaneDividerMessage(c.WM_CAPTURECHANGED, 0, 0));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, false);
+    // With no drag, the message is not the divider's.
+    try std.testing.expect(!host.handlePaneDividerMessage(c.WM_CAPTURECHANGED, 0, 0));
+}
+
+test "win32 pane divider takes no press in a zoomed tab, under an overlay or off a divider" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    const press: POINT = .{ .x = 400, .y = 300 };
+
+    host.tabs.items[0].tree.zoom(host.tabs.items[0].findHandle(&surface_a).?);
+    try std.testing.expect(host.paneDividerAt(pane_divider_test_content, press) == null);
+    try std.testing.expect(!host.beginPaneDividerDrag(pane_divider_test_content, press, 1000));
+    try std.testing.expect(host.pane_divider_drag == null);
+    host.tabs.items[0].tree.zoom(null);
+
+    host.overlay_mode = .command_palette;
+    try std.testing.expect(!host.beginPaneDividerDrag(pane_divider_test_content, press, 2000));
+    host.overlay_mode = .none;
+
+    try std.testing.expect(!host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 100, .y = 300 }, 3000));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expect(host.paneDividerAt(pane_divider_test_content, press) != null);
+}
+
+test "win32 pane divider drag lets go when the panes change under it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    const tab = &host.tabs.items[0];
+
+    // A zoom while the button is held (a keybinding the drag did not take).
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    tab.tree.zoom(tab.findHandle(&surface_b).?);
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+    tab.tree.zoom(null);
+
+    // The other pane closes: the tree is replaced, and Esc touches nothing.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 5000));
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 200, .y = 300 });
+    const alone = try tab.tree.remove(std.testing.allocator, tab.findHandle(&surface_b).?);
+    tab.tree.deinit();
+    tab.tree = alone;
+    tab.focused = tab.findHandle(&surface_a).?;
+    host.cancelPaneDividerDrag();
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(usize, 1), tab.leafCount());
+}
+
+test "win32 pane divider double-click equalizes that split, as equalize_splits weighs it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    // [A | (B | C)] at 0.5: equalized, A takes a third.
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    try paneDividerTestSplit(&host, &surface_b, &surface_c, .right, 0.5);
+    try paneDividerTestHistory(&host, &surface_a, &surface_b, 160);
+
+    // The first click is a press and release that moves nothing.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, 1000));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, true);
+    // A second press too late is another drag.
+    const late = 1000 +% sys.GetDoubleClickTime() +% 1;
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400, .y = 300 }, late));
+    try std.testing.expect(host.pane_divider_drag != null);
+    host.finishPaneDividerDrag(pane_divider_test_content);
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+
+    // In time, on the same divider: one change, which clears the history.
+    // At the system's own limits, inclusive (CodeRabbit on #689: a fixed
+    // 50 ms failed under a shorter double-click time): the full interval
+    // later, and 1 px away where the double-click rectangle allows it
+    // (more could leave the divider's grab zone).
+    const nudge_x: i32 = @min(1, @divTrunc(@max(1, sys.GetSystemMetrics(c.SM_CXDOUBLECLK)), 2));
+    const nudge_y: i32 = @min(1, @divTrunc(@max(1, sys.GetSystemMetrics(c.SM_CYDOUBLECLK)), 2));
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 400 + nudge_x, .y = 300 + nudge_y }, late +% sys.GetDoubleClickTime()));
+    try std.testing.expect(host.pane_divider_drag == null);
+    try std.testing.expectEqual(@as(f16, 1.0 / 3.0), paneDividerTestRatio(&host, .root));
+    try expectPaneDividerHistory(&host, &surface_a, &surface_b, false);
+    // The inner split (B | C) was already even and is left alone.
+    const inner = host.tabs.items[0].tree.nodes[0].split.right;
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, inner));
+}
+
+test "win32 pane divider press grabs the innermost divider and holds the DPI-scaled minimum" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &surface_c, .host = &host },
+        },
+        .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+    });
+    defer session.deinit();
+    // [A | (B / C)]
+    try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+    try paneDividerTestSplit(&host, &surface_b, &surface_c, .down, 0.5);
+    const inner = host.tabs.items[0].tree.nodes[0].split.right;
+    host.current_dpi = 192;
+
+    // Where the stack's line meets the root's, on B's side: the stack's.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 401, .y = 300 }, 1000));
+    try std.testing.expectEqual(inner, host.pane_divider_drag.?.handle);
+    try std.testing.expectEqual(SplitTreeSurface.Split.Layout.vertical, host.pane_divider_drag.?.layout);
+    host.dragPaneDivider(pane_divider_test_content, .{ .x = 401, .y = -100 });
+    // 80 px (40 DIP at 192 DPI) of the stack's 600.
+    try std.testing.expectApproxEqAbs(@as(f32, 80.0 / 600.0), @as(f32, paneDividerTestRatio(&host, inner)), 0.001);
+    try std.testing.expectEqual(@as(f16, 0.5), paneDividerTestRatio(&host, .root));
+    host.finishPaneDividerDrag(pane_divider_test_content);
+
+    // The root's line, away from the stack's.
+    try std.testing.expect(host.beginPaneDividerDrag(pane_divider_test_content, .{ .x = 395, .y = 500 }, 9000));
+    try std.testing.expectEqual(SplitTreeSurface.Node.Handle.root, host.pane_divider_drag.?.handle);
+    host.cancelPaneDividerDrag();
+}
+
 test "win32 toggle_split_zoom invalidates structural redo" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
@@ -17150,7 +22080,7 @@ test "win32 swapTabs invalidates structural history before drag reorder" {
     });
 
     host.active_tab = 0;
-    host.swapTabs(0, 1);
+    _ = host.swapTabs(0, 1);
 
     try std.testing.expectEqual(@as(usize, 0), host.structural_undo_entries.items.len);
     try std.testing.expectEqual(@as(usize, 0), host.structural_redo_entries.items.len);
@@ -17426,9 +22356,7 @@ test "win32 windowDestroyed detaches the removed tab UIA provider" {
             return std.fmt.bufPrint(buf, "removed tab", .{}) catch "";
         }
     };
-    const GetDesktopWindow = struct {
-        extern "user32" fn GetDesktopWindow() callconv(.winapi) HWND;
-    }.GetDesktopWindow;
+    const GetDesktopWindow = sys.GetDesktopWindow;
 
     var core_app: CoreApp = undefined;
     var app: App = undefined;
@@ -17656,7 +22584,7 @@ test "win32 shell and native projections agree over split, move, close and resto
     try Step.expectEqual(&app, &host, &surface_d);
 
     // Move: D's tab to the front of the strip.
-    host.swapTabs(1, 0);
+    _ = host.swapTabs(1, 0);
     try std.testing.expectEqual(@as(?*Surface, &surface_d), host.tabs.items[0].focusedSurface());
     try Step.expectEqual(&app, &host, &surface_d);
 
@@ -17962,7 +22890,7 @@ test "win32 terminal undo snapshot restores terminal state" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
-    var t = try terminal.Terminal.init(alloc, .{
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{
         .cols = 12,
         .rows = 2,
     });
@@ -18053,6 +22981,207 @@ test "win32 close_tab structural undo restores and redoes a detached tab" {
     try std.testing.expectEqual(@as(usize, 1), host.tabs.items.len);
     try std.testing.expectEqual(@as(usize, 0), host.active_tab);
     try std.testing.expect(close_tab.tab != null);
+}
+
+test "win32 a pane detached for undo does not receive app-wide actions" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .active_tab = 1 }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host },
+            .{ .storage = &surface_b, .host = &host },
+        },
+        .tabs = &.{
+            .{ .host = &host, .surface = &surface_a, .id = 1 },
+            .{ .host = &host, .surface = &surface_b, .id = 2 },
+        },
+    });
+    defer session.deinit();
+
+    try std.testing.expect(surface_a.receivesAppWideActions());
+    try std.testing.expect(surface_b.receivesAppWideActions());
+
+    // `close_tab:this` keeps the tab's panes, hidden, for undo.
+    var entry = host.detachTabForUndo(1).?;
+    defer entry.dispose(&host, .host_destroy) catch {}; // Best-effort test teardown.
+    try std.testing.expect(surface_a.receivesAppWideActions());
+    try std.testing.expect(!surface_b.receivesAppWideActions());
+
+    // Back in a live tab, it does again.
+    try std.testing.expect(try host.restoreClosedTabEntry(&entry.payload.close_tab));
+    try std.testing.expect(surface_b.receivesAppWideActions());
+}
+
+fn testLastWindowQuitAtChainEnd(embedding: bool, reopens: bool) !void {
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host }},
+        .surfaces = &.{.{ .storage = &surface, .host = &host }},
+        .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+    });
+    defer session.deinit();
+    // No window is registered, so this is the last one gone; with no
+    // delay it quits at once (`running` goes false; under test no WM_QUIT
+    // is posted). Embedding mode with no handoff server is an idle server.
+    try std.testing.expect(!app.hasLiveUiWindows());
+    // Quitting is on for the plain mode. Embedding mode's exit asks only
+    // the handoff server, so it is off there: a release that went through
+    // `startQuitTimer` (as round 3's did) would then keep the process.
+    app.config.@"quit-after-last-window-closed" = !embedding;
+    app.config.@"quit-after-last-window-closed-delay" = null;
+    app.embedding_mode = embedding;
+    app.running = true;
+    defer app.running = false;
+
+    app.holdLastWindowQuit();
+    app.afterLastWindow(); // `close_window` took the last window
+    try std.testing.expect(app.running);
+    try std.testing.expect(app.last_window_quit_pending);
+
+    // `new_window` later in the chain: a window is registered again.
+    if (reopens) try app.registry.windows.append(app.core_app.alloc, &surface);
+    defer if (reopens) {
+        _ = app.registry.windows.pop();
+    };
+    app.releaseLastWindowQuit();
+    try std.testing.expect(!app.last_window_quit_pending);
+    try std.testing.expectEqual(@as(u32, 0), app.last_window_quit_holds);
+    try std.testing.expectEqual(reopens, app.running);
+}
+
+test "win32 a held last-window quit keeps a process whose chain reopened a window" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try testLastWindowQuitAtChainEnd(false, true);
+}
+
+test "win32 a held last-window quit quits a process whose chain left no window" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try testLastWindowQuitAtChainEnd(false, false);
+}
+
+test "win32 a held embedding-mode exit keeps a server whose chain reopened a window" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try testLastWindowQuitAtChainEnd(true, true);
+}
+
+test "win32 a held embedding-mode exit asks an idle server again and exits" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try testLastWindowQuitAtChainEnd(true, false);
+}
+
+test "win32 the core close token sees a pane retained for undo out of its tab" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var unregistered: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .active_tab = 1 }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host },
+            .{ .storage = &surface_b, .host = &host },
+            .{ .storage = &unregistered, .host = &host },
+        },
+        .tabs = &.{
+            .{ .host = &host, .surface = &surface_a, .id = 1 },
+            .{ .host = &host, .surface = &surface_b, .id = 2 },
+        },
+    });
+    defer session.deinit();
+
+    // The production token (`CoreSurface.closeToken`) asks the core App's
+    // surface list and then the runtime's live-tab check, so the panes are
+    // registered with the core App as real ones are, and their cores name
+    // the App, themselves and an id. The fixture cores are inert otherwise.
+    const ids = [_]u64{ 0x1111, 0x2222, 0x3333 };
+    for ([_]*Surface{ &surface_a, &surface_b, &unregistered }, ids) |surface, id| {
+        surface.core_surface.app = &core_app;
+        surface.core_surface.rt_surface = surface;
+        surface.core_surface.id = id;
+    }
+    try core_app.surfaces.appendSlice(core_app.alloc, &.{ &surface_a, &surface_b });
+    // Before `session.deinit`, whose core App teardown would deinit them.
+    defer core_app.surfaces.clearRetainingCapacity();
+
+    try std.testing.expect(surface_a.core_surface.closeToken().attached());
+    try std.testing.expect(surface_b.core_surface.closeToken().attached());
+    // Not one of the App's surfaces: neither there nor attached.
+    try std.testing.expect(!unregistered.core_surface.closeToken().survived());
+    try std.testing.expect(!unregistered.core_surface.closeToken().attached());
+
+    // `close_tab:this` keeps the tab's pane registered, hidden, for undo:
+    // still one of the App's surfaces, but in no live tab.
+    var entry = host.detachTabForUndo(1).?;
+    defer entry.dispose(&host, .host_destroy) catch {}; // Best-effort test teardown.
+    const retained = surface_b.core_surface.closeToken();
+    try std.testing.expect(retained.survived());
+    try std.testing.expect(!retained.attached());
+    try std.testing.expect(surface_a.core_surface.closeToken().attached());
+
+    // Back in a live tab, attached again.
+    try std.testing.expect(try host.restoreClosedTabEntry(&entry.payload.close_tab));
+    try std.testing.expect(surface_b.core_surface.closeToken().attached());
+}
+
+test "win32 an open Settings window keeps an idle embedding server" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host }},
+        .surfaces = &.{.{ .storage = &surface, .host = &host }},
+        .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+    });
+    defer session.deinit();
+    // The last terminal window is gone; the handoff server (none here) is
+    // idle; Settings is open, perhaps with unsaved changes.
+    app.embedding_mode = true;
+    // Embedding mode's exit asks only the handoff server, so quitting is
+    // off: a close that started the quit timer instead of deciding again
+    // through `afterLastWindow` (main's callback) then keeps the process.
+    app.config.@"quit-after-last-window-closed" = false;
+    app.running = true;
+    defer app.running = false;
+    app.settings_window.hwnd = @ptrFromInt(0x1000);
+    defer app.settings_window.hwnd = null;
+
+    app.afterLastWindow();
+    try std.testing.expect(app.running);
+    app.onTerminalHandoffIdleTimer();
+    try std.testing.expect(app.running);
+    try std.testing.expect(app.terminal_handoff_idle_timer_id == null);
+
+    // Settings closes: the server is asked again and, idle, exits.
+    app.settings_window.hwnd = null;
+    settingsOnClosedThunk(@ptrCast(&app));
+    try std.testing.expect(!app.running);
 }
 
 test "win32 close_tab structural undo detaches the last remaining tab" {
@@ -18353,7 +23482,7 @@ test "win32 shell and native projections agree through split undo and redo, and 
     // of that release instead of failing as stale.
     _ = try host.applyLatestStructuralUndo();
     try Step.expectEqual(&app, &host, &surface_a);
-    host.swapTabs(1, 0);
+    _ = host.swapTabs(1, 0);
     try std.testing.expectEqual(@as(u32, 2), host.tabs.items[0].id);
     try Step.expectEqual(&app, &host, &surface_a);
     try std.testing.expect(!app.shell_runtime.state.pane_ids.isCurrent(pane_b));
@@ -19155,7 +24284,7 @@ test "win32 elevation authenticates a same-process pipe server token" {
     const server = sys.CreateNamedPipeW(
         pipe_name.ptr,
         c.PIPE_ACCESS_DUPLEX,
-        windows.PIPE_TYPE_BYTE | c.PIPE_READMODE_BYTE | win32_ipc.pipe_nowait,
+        win32_types.PIPE_TYPE_BYTE | c.PIPE_READMODE_BYTE | win32_ipc.pipe_nowait,
         1,
         1024,
         1024,
@@ -19166,14 +24295,14 @@ test "win32 elevation authenticates a same-process pipe server token" {
     defer _ = windows.CloseHandle(server);
 
     try std.testing.expectEqual(@as(BOOL, 0), sys.ConnectNamedPipe(server, null));
-    try std.testing.expectEqual(windows.Win32Error.PIPE_LISTENING, windows.kernel32.GetLastError());
+    try std.testing.expectEqual(windows.Win32Error.PIPE_LISTENING, std.os.windows.GetLastError());
 
-    const client = windows.kernel32.CreateFileW(
+    const client = sys.CreateFileW(
         pipe_name.ptr,
-        windows.GENERIC_READ | windows.GENERIC_WRITE,
+        win32_types.GENERIC_READ | win32_types.GENERIC_WRITE,
         0,
         null,
-        windows.OPEN_EXISTING,
+        win32_types.OPEN_EXISTING,
         win32_ipc.client_pipe_open_flags,
         null,
     );
@@ -19182,7 +24311,7 @@ test "win32 elevation authenticates a same-process pipe server token" {
 
     const connected = sys.ConnectNamedPipe(server, null);
     if (connected == 0) {
-        try std.testing.expectEqual(windows.Win32Error.PIPE_CONNECTED, windows.kernel32.GetLastError());
+        try std.testing.expectEqual(windows.Win32Error.PIPE_CONNECTED, std.os.windows.GetLastError());
     }
 
     const identity = try win32_elevation.inspectPipeServerIdentity(
@@ -20355,7 +25484,7 @@ test "automation send text enforces receiver policy and protected paste path" {
             confirmed: bool,
         ) !void {
             try std.testing.expectEqual(@as(u64, 201), surface.core().id);
-            try std.testing.expectEqual(apprt.ClipboardRequest.paste, state);
+            try std.testing.expectEqual(apprt.ClipboardRequest{ .paste = .standard }, state);
             try std.testing.expectEqualStrings(expected, text);
             try std.testing.expect(!confirmed);
             calls += 1;
@@ -20436,7 +25565,7 @@ test "security regression win32 paste WM_DROPFILES matches OLE formatting and cl
         "C:\\Program Files\\noctty.txt",
         "C:\\drop\\a& echo DROP_PROBE &.txt",
     };
-    const payload = try win32_surface_drop.formatFilePayload(std.testing.allocator, &paths, .{});
+    const payload = try win32_surface_drop.formatFilePayloadForStyle(std.testing.allocator, &paths, .{}, .windows);
     defer std.testing.allocator.free(payload);
 
     try std.testing.expectEqualStrings(
@@ -20458,7 +25587,7 @@ test "win32 win32_ipc.encodeListWindowsRequest carries the response deadline" {
 
     try std.testing.expectEqual(@as(usize, 13), request.len);
     try std.testing.expectEqual(win32_ipc.wire_version, std.mem.readInt(u32, request[0..4], .little));
-    try std.testing.expectEqual(@intFromEnum(win32_ipc.RequestKind.list_windows_timed), request[4]);
+    try std.testing.expectEqual(@backingInt(win32_ipc.RequestKind.list_windows_timed), request[4]);
     try std.testing.expectEqual(deadline_ms, std.mem.readInt(u64, request[5..13], .little));
 }
 
@@ -20474,7 +25603,7 @@ test "automation-action win32 ipc encodes focused action request" {
     defer std.testing.allocator.free(request);
 
     try std.testing.expectEqual(win32_ipc.wire_version, std.mem.readInt(u32, request[0..4], .little));
-    try std.testing.expectEqual(@intFromEnum(win32_ipc.RequestKind.perform_action_timed), request[4]);
+    try std.testing.expectEqual(@backingInt(win32_ipc.RequestKind.perform_action_timed), request[4]);
     try std.testing.expectEqual(@as(u64, 0x0102030405060708), std.mem.readInt(u64, request[5..13], .little));
     try std.testing.expectEqual(@as(u8, 0), request[13]);
     try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, request[14..22], .little));
@@ -20494,7 +25623,7 @@ test "automation-action win32 ipc encodes surface action request" {
     defer std.testing.allocator.free(request);
 
     try std.testing.expectEqual(win32_ipc.wire_version, std.mem.readInt(u32, request[0..4], .little));
-    try std.testing.expectEqual(@intFromEnum(win32_ipc.RequestKind.perform_action_timed), request[4]);
+    try std.testing.expectEqual(@backingInt(win32_ipc.RequestKind.perform_action_timed), request[4]);
     try std.testing.expectEqual(@as(u64, 0x0102030405060708), std.mem.readInt(u64, request[5..13], .little));
     try std.testing.expectEqual(@as(u8, 1), request[13]);
     try std.testing.expectEqual(@as(u64, 42), std.mem.readInt(u64, request[14..22], .little));
@@ -20520,25 +25649,32 @@ test "automation-action win32 ipc rejects oversized action before encode" {
     );
 }
 
+/// 0.15's `File.seekTo` for the IPC tests, which read through the handle's
+/// own offset: Zig 0.17's File has no seek, and a streaming writer's moves it.
+fn testSeekFile(file: std.Io.File, offset: u64) !void {
+    var writer = file.writerStreaming(std.testing.io, &.{});
+    try writer.seekTo(offset);
+}
+
 test "automation-action win32 ipc rejects oversized decoded action" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var file = try tmp.dir.createFile("ipc-action-too-large.bin", .{
+    var file = try tmp.dir.createFile(std.testing.io, "ipc-action-too-large.bin", .{
         .read = true,
         .truncate = true,
     });
-    defer file.close();
+    defer file.close(std.testing.io);
 
     var header: [21]u8 = undefined;
     std.mem.writeInt(u64, header[0..8], std.math.maxInt(u64), .little);
     header[8] = 0;
     std.mem.writeInt(u64, header[9..17], 0, .little);
     std.mem.writeInt(u32, header[17..21], win32_ipc.max_action_text_len + 1, .little);
-    try file.writeAll(&header);
-    try file.seekTo(0);
+    try file.writeStreamingAll(std.testing.io, &header);
+    try testSeekFile(file, 0);
 
     try std.testing.expectError(
         error.InvalidAutomationAction,
@@ -20552,14 +25688,14 @@ test "automation-action win32 ipc maps specific failure ack" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var file = try tmp.dir.createFile("ipc-action-ack.bin", .{
+    var file = try tmp.dir.createFile(std.testing.io, "ipc-action-ack.bin", .{
         .read = true,
         .truncate = true,
     });
-    defer file.close();
+    defer file.close(std.testing.io);
 
     try win32_ipc.writeAckStatus(.{ .handle = file.handle }, win32_ipc.ack_invalid_automation_target);
-    try file.seekTo(0);
+    try testSeekFile(file, 0);
 
     try std.testing.expectError(
         error.InvalidAutomationTarget,
@@ -20572,15 +25708,16 @@ test "hints: recorded URL launch trace preserves the exact request" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var file = try tmp.dir.createFile("quick-select-open-url.txt", .{
+    var file = try tmp.dir.createFile(std.testing.io, "quick-select-open-url.txt", .{
         .read = true,
         .truncate = true,
     });
-    defer file.close();
+    defer file.close(std.testing.io);
 
-    try writeOpenUrlTrace(file, "https://example.com/a?x=1&y=2");
-    try file.seekTo(0);
-    const recorded = try file.readToEndAlloc(std.testing.allocator, 1024);
+    try writeOpenUrlTrace(std.testing.io, file, "https://example.com/a?x=1&y=2");
+    // A positional reader starts at offset 0 (0.15 seeked there first).
+    var reader = file.reader(std.testing.io, &.{});
+    const recorded = try reader.interface.allocRemaining(std.testing.allocator, .limited(1024));
     defer std.testing.allocator.free(recorded);
     try std.testing.expectEqualStrings(
         "https://example.com/a?x=1&y=2\r\n",
@@ -20594,17 +25731,17 @@ test "win32 win32_ipc.readDataResponse treats legacy failure ack as IPCFailed" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var file = try tmp.dir.createFile("ipc-response.bin", .{
+    var file = try tmp.dir.createFile(std.testing.io, "ipc-response.bin", .{
         .read = true,
         .truncate = true,
     });
-    defer file.close();
+    defer file.close(std.testing.io);
 
     var header: [5]u8 = undefined;
     std.mem.writeInt(u32, header[0..4], win32_ipc.wire_version, .little);
     header[4] = win32_ipc.ack_failure;
-    try file.writeAll(&header);
-    try file.seekTo(0);
+    try file.writeStreamingAll(std.testing.io, &header);
+    try testSeekFile(file, 0);
 
     try std.testing.expectError(
         error.IPCFailed,
@@ -20618,18 +25755,18 @@ test "win32 win32_ipc.readDataResponse rejects oversized body length" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var file = try tmp.dir.createFile("ipc-response-too-large.bin", .{
+    var file = try tmp.dir.createFile(std.testing.io, "ipc-response-too-large.bin", .{
         .read = true,
         .truncate = true,
     });
-    defer file.close();
+    defer file.close(std.testing.io);
 
     var header: [9]u8 = undefined;
     std.mem.writeInt(u32, header[0..4], win32_ipc.wire_version, .little);
     header[4] = win32_ipc.ack_success;
     std.mem.writeInt(u32, header[5..9], win32_ipc.max_data_response_len + 1, .little);
-    try file.writeAll(&header);
-    try file.seekTo(0);
+    try file.writeStreamingAll(std.testing.io, &header);
+    try testSeekFile(file, 0);
 
     try std.testing.expectError(
         error.InvalidIpcResponse,
@@ -20643,16 +25780,16 @@ test "win32 win32_ipc.decodeNewWindowPayload rejects oversized argc" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var file = try tmp.dir.createFile("ipc-request-too-many-args.bin", .{
+    var file = try tmp.dir.createFile(std.testing.io, "ipc-request-too-many-args.bin", .{
         .read = true,
         .truncate = true,
     });
-    defer file.close();
+    defer file.close(std.testing.io);
 
     var argc_buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &argc_buf, win32_ipc.max_new_window_argc + 1, .little);
-    try file.writeAll(&argc_buf);
-    try file.seekTo(0);
+    try file.writeStreamingAll(std.testing.io, &argc_buf);
+    try testSeekFile(file, 0);
 
     try std.testing.expectError(
         error.InvalidIpcRequest,
@@ -20666,17 +25803,17 @@ test "win32 win32_ipc.decodeNewWindowPayload rejects oversized argument length b
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var file = try tmp.dir.createFile("ipc-request-arg-too-large.bin", .{
+    var file = try tmp.dir.createFile(std.testing.io, "ipc-request-arg-too-large.bin", .{
         .read = true,
         .truncate = true,
     });
-    defer file.close();
+    defer file.close(std.testing.io);
 
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u32, buf[0..4], 1, .little);
     std.mem.writeInt(u32, buf[4..8], win32_ipc.max_new_window_arg_len + 1, .little);
-    try file.writeAll(&buf);
-    try file.seekTo(0);
+    try file.writeStreamingAll(std.testing.io, &buf);
+    try testSeekFile(file, 0);
 
     try std.testing.expectError(
         error.InvalidIpcRequest,
@@ -20690,18 +25827,18 @@ test "win32 win32_ipc.decodeNewWindowPayload rejects aggregate argument bytes be
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var file = try tmp.dir.createFile("ipc-request-args-too-large.bin", .{
+    var file = try tmp.dir.createFile(std.testing.io, "ipc-request-args-too-large.bin", .{
         .read = true,
         .truncate = true,
     });
-    defer file.close();
+    defer file.close(std.testing.io);
 
     var buf: [12]u8 = undefined;
     std.mem.writeInt(u32, buf[0..4], 2, .little);
     std.mem.writeInt(u32, buf[4..8], win32_ipc.max_new_window_args_bytes, .little);
     std.mem.writeInt(u32, buf[8..12], 1, .little);
-    try file.writeAll(&buf);
-    try file.seekTo(0);
+    try file.writeStreamingAll(std.testing.io, &buf);
+    try testSeekFile(file, 0);
 
     try std.testing.expectError(
         error.InvalidIpcRequest,
@@ -20715,19 +25852,19 @@ test "win32 win32_ipc.decodeNewWindowPayload cleans up initialized args on parti
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var file = try tmp.dir.createFile("ipc-request-partial-eof.bin", .{
+    var file = try tmp.dir.createFile(std.testing.io, "ipc-request-partial-eof.bin", .{
         .read = true,
         .truncate = true,
     });
-    defer file.close();
+    defer file.close(std.testing.io);
 
     var header: [13]u8 = undefined;
     std.mem.writeInt(u32, header[0..4], 2, .little);
     std.mem.writeInt(u32, header[4..8], 1, .little);
     header[8] = 'x';
     std.mem.writeInt(u32, header[9..13], 1, .little);
-    try file.writeAll(&header);
-    try file.seekTo(0);
+    try file.writeStreamingAll(std.testing.io, &header);
+    try testSeekFile(file, 0);
 
     try std.testing.expectError(
         error.EndOfStream,
@@ -20754,11 +25891,11 @@ test "win32 win32_ipc.writeDataResponse rejects oversized body" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var file = try tmp.dir.createFile("ipc-response-write-too-large.bin", .{
+    var file = try tmp.dir.createFile(std.testing.io, "ipc-response-write-too-large.bin", .{
         .read = true,
         .truncate = true,
     });
-    defer file.close();
+    defer file.close(std.testing.io);
 
     const body = try std.testing.allocator.alloc(u8, win32_ipc.max_data_response_len + 1);
     defer std.testing.allocator.free(body);
@@ -20827,7 +25964,7 @@ test "win32 a profile list built from the app config gets its user profiles and 
         fn list(a: Allocator, _: bool, user: *const windows_shell.UserProfiles) ![]windows_shell.Profile {
             const shell = try a.alloc(windows_shell.Profile, 1);
             const cmd = try a.alloc([:0]const u8, 1);
-            cmd[0] = try a.dupeZ(u8, "C:\\Windows\\System32\\cmd.exe");
+            cmd[0] = try a.dupeSentinel(u8, "C:\\Windows\\System32\\cmd.exe", 0);
             shell[0] = .{ .kind = .cmd, .key = try a.dupe(u8, "cmd.exe"), .label = try a.dupe(u8, "Command Prompt"), .command = .{ .direct = cmd } };
             return try windows_shell.appendUserProfiles(a, shell, user.definitions, windows_shell.ProcessEnvironment{});
         }
@@ -21177,12 +26314,12 @@ test "win32 an elevated window names a file-defined user profile and passes a co
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "config.ghostty", .data = 
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.ghostty", .data =
         \\profile-command = filed: cmd.exe /k "C:\a b\x.cmd"
         \\profile-env = filed: TOKEN=secret
         \\
     });
-    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.ghostty", alloc);
     defer alloc.free(path);
     var cfg = try configpkg.Config.default(alloc);
     defer cfg.deinit();
@@ -21215,10 +26352,10 @@ test "win32 an elevated window names a file-defined user profile and passes a co
         const noctty_argv = [_][]const u8{"C:\\noctty.exe"};
         const parameters = try win32_elevation.buildRelaunchParameters(alloc, &noctty_argv, null, "C:\\work", "C:\\startup", .{ .command = .{ .command = .{ .direct = &vs_argv } } });
         defer alloc.free(parameters);
-        var other = try tmp.dir.createFile("other-account.ghostty", .{});
-        try other.writeAll("visual-studio-profiles = none\n");
-        other.close();
-        const other_path = try tmp.dir.realpathAlloc(alloc, "other-account.ghostty");
+        var other = try tmp.dir.createFile(std.testing.io, "other-account.ghostty", .{});
+        try other.writeStreamingAll(std.testing.io, "visual-studio-profiles = none\n");
+        other.close(std.testing.io);
+        const other_path = try tmp.dir.realPathFileAlloc(std.testing.io, "other-account.ghostty", alloc);
         defer alloc.free(other_path);
         const child_line = try std.fmt.allocPrint(alloc, "noctty.exe {s}", .{parameters});
         defer alloc.free(child_line);
@@ -21259,8 +26396,8 @@ test "win32 a forwarded new window starts the default profile after its argument
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "window-theme", .data = "background = #102030\n" });
-    const theme = try tmp.dir.realpathAlloc(alloc, "window-theme");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "window-theme", .data = "background = #102030\n" });
+    const theme = try tmp.dir.realPathFileAlloc(std.testing.io, "window-theme", alloc);
     defer alloc.free(theme);
     const theme_arg = try std.fmt.allocPrint(alloc, "--theme={s}", .{theme});
     defer alloc.free(theme_arg);
@@ -21436,7 +26573,7 @@ test "win32 hidden profiles stay out of the picker and the quick slots and still
     const alloc = app.core_app.alloc;
 
     // A quick slot pinned to a profile that is then hidden keeps its pin.
-    app.launcher_quick_slot_keys[0] = try alloc.dupeZ(u8, "wsl:docker-desktop");
+    app.launcher_quick_slot_keys[0] = try alloc.dupeSentinel(u8, "wsl:docker-desktop", 0);
     defer {
         alloc.free(app.launcher_quick_slot_keys[0].?);
         app.launcher_quick_slot_keys[0] = null;
@@ -21667,8 +26804,8 @@ test "win32 layout action result propagates automation failure" {
 test "win32 recovery failed ready persistence does not commit memory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.makeDir("startup-attempts.json");
-    const target = try tmp.dir.realpathAlloc(std.testing.allocator, "startup-attempts.json");
+    try tmp.dir.createDir(std.testing.io, "startup-attempts.json", .default_dir);
+    const target = try tmp.dir.realPathFileAlloc(std.testing.io, "startup-attempts.json", std.testing.allocator);
     defer std.testing.allocator.free(target);
 
     var startup: RecoveryStartup = .{};
@@ -21692,7 +26829,7 @@ test "win32 recovery failed ready persistence does not commit memory" {
 test "win32 recovery next startup folds retained diagnosis before append" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
@@ -21724,13 +26861,13 @@ test "win32 recovery next startup folds retained diagnosis before append" {
     try std.testing.expectEqual(win32_recovery.StartupPhase.ready_persist_failed, startup.attempts[0].phase);
     try std.testing.expectEqual(@as(?u32, 32), startup.attempts[0].last_win32_error);
     try std.testing.expectEqual(win32_recovery.StartupPhase.init, startup.attempts[1].phase);
-    try std.testing.expectError(error.FileNotFound, std.fs.openFileAbsolute(pending, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(std.testing.io, pending, .{}));
 }
 
 test "win32 recovery startup leaves another instance's in-flight write temp alone" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
@@ -21776,12 +26913,12 @@ test "win32 recovery startup leaves another instance's in-flight write temp alon
         startup.attempts[0].phase,
     );
     try std.testing.expectEqual(@as(?u32, 32), startup.attempts[0].last_win32_error);
-    try std.testing.expectError(error.FileNotFound, std.fs.openFileAbsolute(pending, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(std.testing.io, pending, .{}));
 
     // The other instance's replacement source survives untouched and its
     // uncommitted ready marker was not folded in.
     try std.testing.expectEqual(@as(?u64, null), startup.attempts[0].ready_at_unix_ms);
-    const survivor = try std.fs.cwd().readFileAlloc(std.testing.allocator, in_flight, 64 * 1024);
+    const survivor = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, in_flight, std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(survivor);
     try std.testing.expectEqualStrings(in_flight_json, survivor);
 }
@@ -21789,7 +26926,7 @@ test "win32 recovery startup leaves another instance's in-flight write temp alon
 test "win32 recovery startup keeps a newer build's history and counts one with an added field" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
@@ -21811,44 +26948,44 @@ test "win32 recovery startup keeps a newer build's history and counts one with a
     const skipped = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 500, recovery_ledger_lock_wait_ms);
     try std.testing.expectEqual(win32_recovery.Decision.normal, skipped.decision);
     try std.testing.expectEqual(@as(usize, 0), skipped.count);
-    const after = try std.fs.cwd().readFileAlloc(std.testing.allocator, target, 64 * 1024);
+    const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, target, std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualStrings(newer, after);
 
     // Nor is one larger than this build ever writes, whatever it says.
     {
-        const file = try tmp.dir.createFile("startup-attempts.json", .{});
-        defer file.close();
-        try file.writeAll("{\"schema_version\":3,\"pad\":\"");
-        const chunk = [_]u8{'x'} ** 4096;
-        for (0..17) |_| try file.writeAll(&chunk);
-        try file.writeAll("\"}");
+        const file = try tmp.dir.createFile(std.testing.io, "startup-attempts.json", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, "{\"schema_version\":3,\"pad\":\"");
+        const chunk = @as([4096]u8, @splat('x'));
+        for (0..17) |_| try file.writeStreamingAll(std.testing.io, &chunk);
+        try file.writeStreamingAll(std.testing.io, "\"}");
     }
-    const big_before = try tmp.dir.statFile("startup-attempts.json");
+    const big_before = try tmp.dir.statFile(std.testing.io, "startup-attempts.json", .{});
     const big = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 600, recovery_ledger_lock_wait_ms);
     try std.testing.expectEqual(@as(usize, 0), big.count);
-    const big_after = try tmp.dir.statFile("startup-attempts.json");
+    const big_after = try tmp.dir.statFile(std.testing.io, "startup-attempts.json", .{});
     try std.testing.expectEqual(big_before.size, big_after.size);
 
     // Nor is one that exists but cannot be read: a scanner holds it, and it may
     // be a newer build's.
     {
-        const file = try tmp.dir.createFile("startup-attempts.json", .{});
-        defer file.close();
-        try file.writeAll(newer);
+        const file = try tmp.dir.createFile(std.testing.io, "startup-attempts.json", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, newer);
     }
     {
-        const held = try tmp.dir.openFile("startup-attempts.json", .{ .mode = .read_write, .lock = .exclusive });
-        defer held.close();
+        const held = try tmp.dir.openFile(std.testing.io, "startup-attempts.json", .{ .mode = .read_write, .lock = .exclusive });
+        defer held.close(std.testing.io);
         const blocked = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 700, recovery_ledger_lock_wait_ms);
         try std.testing.expectEqual(@as(usize, 0), blocked.count);
     }
-    const unblocked = try std.fs.cwd().readFileAlloc(std.testing.allocator, target, 64 * 1024);
+    const unblocked = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, target, std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(unblocked);
     try std.testing.expectEqualStrings(newer, unblocked);
 
     var names = tmp.dir.iterate();
-    while (try names.next()) |entry| {
+    while (try names.next(std.testing.io)) |entry| {
         try std.testing.expect(std.mem.eql(u8, entry.name, "startup-attempts.json") or
             std.mem.endsWith(u8, entry.name, ".lock"));
     }
@@ -21857,14 +26994,14 @@ test "win32 recovery startup keeps a newer build's history and counts one with a
 test "win32 recovery sets the session aside after failures that all began restoring it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
     const session = try std.fs.path.join(std.testing.allocator, &.{ root, "session-state.json" });
     defer std.testing.allocator.free(session);
     const saved = "{\"schema_version\":1,\"windows\":[]}";
-    try tmp.dir.writeFile(.{ .sub_path = "session-state.json", .data = saved });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "session-state.json", .data = saved });
 
     // Three launches in a row ended after they began restoring the session
     // and before the restore finished: safe mode alone would only reset the
@@ -21878,25 +27015,25 @@ test "win32 recovery sets the session aside after failures that all began restor
     const excluded = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 400, recovery_ledger_lock_wait_ms);
     try std.testing.expectEqual(win32_recovery.Decision.quarantine_session, excluded.decision);
     try std.testing.expect(!excluded.session_set_aside);
-    try tmp.dir.access("session-state.json", .{});
+    try tmp.dir.access(std.testing.io, "session-state.json", .{});
 
     try win32_session_persistence.writeFileInPlace(target, ledger_restoring);
     const restoring = beginRecoveryStartupAtPath(std.testing.allocator, target, session, 400, recovery_ledger_lock_wait_ms);
     try std.testing.expectEqual(win32_recovery.Decision.quarantine_session, restoring.decision);
     try std.testing.expect(restoring.session_set_aside);
-    const moved = try tmp.dir.readFileAlloc(std.testing.allocator, "session-state.json" ++ session_module.recovery_set_aside_suffix, 64);
+    const moved = try tmp.dir.readFileAlloc(std.testing.io, "session-state.json" ++ session_module.recovery_set_aside_suffix, std.testing.allocator, .limited(64));
     defer std.testing.allocator.free(moved);
     try std.testing.expectEqualStrings(saved, moved);
 
     // One of the three finished its restore before it ended: safe mode only.
-    try tmp.dir.writeFile(.{ .sub_path = "session-state.json", .data = saved });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "session-state.json", .data = saved });
     try win32_session_persistence.writeFileInPlace(target,
         \\{"schema_version":1,"attempts":[{"started_at_unix_ms":100,"session_restore_at_unix_ms":110},{"started_at_unix_ms":200,"session_restore_at_unix_ms":210,"phase":"window_created"},{"started_at_unix_ms":300,"session_restore_at_unix_ms":310}]}
     );
     const finished = beginRecoveryStartupAtPath(std.testing.allocator, target, session, 400, recovery_ledger_lock_wait_ms);
     try std.testing.expectEqual(win32_recovery.Decision.safe_mode, finished.decision);
     try std.testing.expect(!finished.session_set_aside);
-    try tmp.dir.access("session-state.json", .{});
+    try tmp.dir.access(std.testing.io, "session-state.json", .{});
 
     // One of the three died before any restore began, so the session is not
     // what keeps failing: safe mode only.
@@ -21910,7 +27047,7 @@ test "win32 recovery sets the session aside after failures that all began restor
 test "win32 recovery restore markers reach disk and keep a concurrent attempt" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
@@ -21927,7 +27064,7 @@ test "win32 recovery restore markers reach disk and keep a concurrent attempt" {
     try std.testing.expectEqual(@as(usize, 1), startup.count);
     try std.testing.expectEqual(@as(?u64, 150), startup.attempts[0].session_restore_at_unix_ms);
 
-    const raw = try std.fs.cwd().readFileAlloc(std.testing.allocator, target, 64 * 1024);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, target, std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(raw);
     var disk = try win32_recovery.parseAlloc(std.testing.allocator, raw);
     defer disk.deinit();
@@ -21939,7 +27076,7 @@ test "win32 recovery restore markers reach disk and keep a concurrent attempt" {
     // The finish reaches disk too, on this attempt only.
     markRecoveryAttemptAtPath(std.testing.allocator, target, &startup, .session_restored);
     try std.testing.expectEqual(win32_recovery.StartupPhase.window_created, startup.attempts[0].phase);
-    const finished_raw = try std.fs.cwd().readFileAlloc(std.testing.allocator, target, 64 * 1024);
+    const finished_raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, target, std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(finished_raw);
     var finished = try win32_recovery.parseAlloc(std.testing.allocator, finished_raw);
     defer finished.deinit();
@@ -21950,7 +27087,7 @@ test "win32 recovery restore markers reach disk and keep a concurrent attempt" {
 test "win32 recovery launches that ended without OpenGL leave the next one normal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
@@ -21976,7 +27113,7 @@ test "win32 recovery launches that ended without OpenGL leave the next one norma
 test "win32 recovery sets a crashed session aside without deleting it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const state_path = try std.fs.path.join(std.testing.allocator, &.{ root, "session-state.json" });
     defer std.testing.allocator.free(state_path);
@@ -21986,27 +27123,27 @@ test "win32 recovery sets a crashed session aside without deleting it" {
 
     // A newer build's session is not this build's to move.
     const newer = "{\"schema_version\":2,\"windows\":[]}";
-    try tmp.dir.writeFile(.{ .sub_path = "session-state.json", .data = newer });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "session-state.json", .data = newer });
     try std.testing.expect(!session_module.setAsideCrashedSessionState(std.testing.allocator, state_path));
-    try tmp.dir.access("session-state.json", .{});
+    try tmp.dir.access(std.testing.io, "session-state.json", .{});
     // Nor is one this build would quarantine as `.corrupt` when restoring it.
-    try tmp.dir.writeFile(.{ .sub_path = "session-state.json", .data = "not json" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "session-state.json", .data = "not json" });
     try std.testing.expect(!session_module.setAsideCrashedSessionState(std.testing.allocator, state_path));
-    try tmp.dir.access("session-state.json", .{});
+    try tmp.dir.access(std.testing.io, "session-state.json", .{});
 
     const saved = "{\"schema_version\":1,\"windows\":[]}";
-    try tmp.dir.writeFile(.{ .sub_path = "session-state.json", .data = saved });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "session-state.json", .data = saved });
     // A live owner keeps it where it is.
     {
         const owner = (try SessionOwnerLock.acquire(std.testing.allocator, state_path)).?;
         defer owner.release();
         try std.testing.expect(!session_module.setAsideCrashedSessionState(std.testing.allocator, state_path));
-        try tmp.dir.access("session-state.json", .{});
+        try tmp.dir.access(std.testing.io, "session-state.json", .{});
     }
 
     try std.testing.expect(session_module.setAsideCrashedSessionState(std.testing.allocator, state_path));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access("session-state.json", .{}));
-    const moved = try tmp.dir.readFileAlloc(std.testing.allocator, "session-state.json" ++ session_module.recovery_set_aside_suffix, 64);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "session-state.json", .{}));
+    const moved = try tmp.dir.readFileAlloc(std.testing.io, "session-state.json" ++ session_module.recovery_set_aside_suffix, std.testing.allocator, .limited(64));
     defer std.testing.allocator.free(moved);
     try std.testing.expectEqualStrings(saved, moved);
     // The lock is free again for the next normal launch.
@@ -22017,14 +27154,14 @@ test "win32 recovery sets a crashed session aside without deleting it" {
 test "win32 recovery startup records which build wrote the attempt" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
 
     const startup = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 100, recovery_ledger_lock_wait_ms);
     try std.testing.expectEqual(@as(usize, 1), startup.count);
-    const written = try std.fs.cwd().readFileAlloc(std.testing.allocator, target, 64 * 1024);
+    const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, target, std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(written);
     const expected = try std.fmt.allocPrint(std.testing.allocator, "\"version\":\"{s}\"", .{build_config.version_string});
     defer std.testing.allocator.free(expected);
@@ -22034,7 +27171,7 @@ test "win32 recovery startup records which build wrote the attempt" {
 test "win32 recovery ledger lock excludes a second holder until released" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
@@ -22044,12 +27181,12 @@ test "win32 recovery ledger lock excludes a second holder until released" {
     // A second acquisition against the same ledger must time out rather than
     // succeed, and must time out promptly: the wait is the bound on how long
     // a startup can be held behind a sibling.
-    const started = std.time.milliTimestamp();
+    const started = std.Io.Timestamp.now(std.testing.io, .real).toMilliseconds();
     try std.testing.expectEqual(
         @as(?RecoveryLedgerLock, null),
         try RecoveryLedgerLock.acquire(std.testing.allocator, target, 50),
     );
-    try std.testing.expect(std.time.milliTimestamp() - started < 1000);
+    try std.testing.expect(std.Io.Timestamp.now(std.testing.io, .real).toMilliseconds() - started < 1000);
     first.release();
 
     // Released, the next taker gets it. The sibling file is left behind on
@@ -22059,14 +27196,14 @@ test "win32 recovery ledger lock excludes a second holder until released" {
     second.release();
     const lock_path = try std.mem.concat(std.testing.allocator, u8, &.{ target, ".lock" });
     defer std.testing.allocator.free(lock_path);
-    const lock_file = try std.fs.openFileAbsolute(lock_path, .{});
-    lock_file.close();
+    const lock_file = try std.Io.Dir.openFileAbsolute(std.testing.io, lock_path, .{});
+    lock_file.close(std.testing.io);
 }
 
 test "win32 recovery startup fails open when the ledger lock is held" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
@@ -22095,17 +27232,17 @@ test "win32 recovery startup fails open when the ledger lock is held" {
     // replaced, nothing folded away.
     try std.testing.expectEqual(win32_recovery.Decision.safe_mode, blocked.decision);
     try std.testing.expectEqual(@as(usize, 0), blocked.count);
-    const untouched = try std.fs.cwd().readFileAlloc(std.testing.allocator, target, 64 * 1024);
+    const untouched = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, target, std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(untouched);
     try std.testing.expectEqualStrings(disk_json, untouched);
-    const pending_file = try std.fs.openFileAbsolute(pending, .{});
-    pending_file.close();
+    const pending_file = try std.Io.Dir.openFileAbsolute(std.testing.io, pending, .{});
+    pending_file.close(std.testing.io);
 
     // With the lock free the same launch records itself and folds the
     // retained record.
     const recorded = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 200, recovery_ledger_lock_wait_ms);
     try std.testing.expectEqual(@as(usize, 4), recorded.count);
-    try std.testing.expectError(error.FileNotFound, std.fs.openFileAbsolute(pending, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(std.testing.io, pending, .{}));
 }
 
 const ConcurrentStartupWorker = struct {
@@ -22129,7 +27266,7 @@ test "win32 recovery concurrent startups never lose each other's attempt" {
     // is a lost update.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
@@ -22145,14 +27282,14 @@ test "win32 recovery concurrent startups never lose each other's attempt" {
 
     // Every worker got in (nobody timed out), and every worker's snapshot
     // was one larger than the previous one's — the serialised order.
-    var seen = [_]bool{false} ** worker_count;
+    var seen = @as([worker_count]bool, @splat(false));
     for (workers) |worker| {
         try std.testing.expect(worker.count >= 1 and worker.count <= worker_count);
         try std.testing.expect(!seen[worker.count - 1]);
         seen[worker.count - 1] = true;
     }
 
-    const final = try std.fs.cwd().readFileAlloc(std.testing.allocator, target, 64 * 1024);
+    const final = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, target, std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(final);
     var parsed = try win32_recovery.parseAlloc(std.testing.allocator, final);
     defer parsed.deinit();
@@ -22168,7 +27305,7 @@ test "win32 recovery fallback failure is consumed by next startup" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const target = try std.fs.path.join(std.testing.allocator, &.{ root, "startup-attempts.json" });
     defer std.testing.allocator.free(target);
@@ -22181,13 +27318,13 @@ test "win32 recovery fallback failure is consumed by next startup" {
 
     const target_w = try std.unicode.utf8ToUtf16LeAllocZ(std.testing.allocator, target);
     defer std.testing.allocator.free(target_w);
-    const held = windows.kernel32.CreateFileW(
+    const held = sys.CreateFileW(
         target_w.ptr,
-        windows.GENERIC_READ,
-        windows.FILE_SHARE_READ,
+        win32_types.GENERIC_READ,
+        win32_types.FILE_SHARE_READ,
         null,
-        windows.OPEN_EXISTING,
-        windows.FILE_ATTRIBUTE_NORMAL,
+        win32_types.OPEN_EXISTING,
+        win32_types.FILE_ATTRIBUTE_NORMAL,
         null,
     );
     if (held == windows.INVALID_HANDLE_VALUE) return error.TestUnexpectedResult;
@@ -22216,10 +27353,10 @@ test "win32 recovery fallback failure is consumed by next startup" {
 
     // The dead replacement source is dropped by the writer, and the folded
     // `.pending-` diagnosis is dropped by the next startup: no leftovers.
-    var root_dir = try std.fs.openDirAbsolute(root, .{ .iterate = true });
-    defer root_dir.close();
+    var root_dir = try std.Io.Dir.openDirAbsolute(std.testing.io, root, .{ .iterate = true });
+    defer root_dir.close(std.testing.io);
     var entries = root_dir.iterate();
-    while (try entries.next()) |entry| {
+    while (try entries.next(std.testing.io)) |entry| {
         try std.testing.expect(!std.mem.startsWith(u8, entry.name, "startup-attempts.json.tmp-"));
         try std.testing.expect(!std.mem.startsWith(u8, entry.name, "startup-attempts.json.pending-"));
     }
@@ -22271,7 +27408,7 @@ test "win32 recovery ready-write failure before atomic replace leaves nothing fo
     // takes its path as a parameter precisely so this is possible.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
 
     // A regular file where the ledger's parent directory should be. That makes
@@ -22281,8 +27418,8 @@ test "win32 recovery ready-write failure before atomic replace leaves nothing fo
     // way found to reach C1 deterministically; a sharing violation on the temp
     // name cannot be staged, because the name carries a fresh pid+nonce.
     {
-        var blocker = try tmp.dir.createFile("blocker", .{});
-        blocker.close();
+        var blocker = try tmp.dir.createFile(std.testing.io, "blocker", .{});
+        blocker.close(std.testing.io);
     }
     const target = try std.fs.path.join(
         std.testing.allocator,
@@ -22303,10 +27440,10 @@ test "win32 recovery ready-write failure before atomic replace leaves nothing fo
 
     // And nothing was left behind for a later startup to fold, which is the
     // whole point: without the retry this ready marker is simply gone.
-    var dir = try std.fs.openDirAbsolute(root, .{ .iterate = true });
-    defer dir.close();
+    var dir = try std.Io.Dir.openDirAbsolute(std.testing.io, root, .{ .iterate = true });
+    defer dir.close(std.testing.io);
     var entries = dir.iterate();
-    while (try entries.next()) |entry| {
+    while (try entries.next(std.testing.io)) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, entry.name, recovery_pending_suffix) == null);
         try std.testing.expect(std.mem.indexOf(u8, entry.name, ".tmp-") == null);
     }
@@ -22435,6 +27572,10 @@ test "win32 a sign-out latches the session snapshot, and a Restart Manager close
 
 test "win32 a Restart Manager query agrees only when a quit would ask nothing, and never waits for a renderer lock" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
+    // The test thread is the UI thread: it owns the window the query reaches
+    // and holds the renderer lock below it.
+    const role_scope = thread_role.fixture(.ui);
+    defer role_scope.exit();
 
     var core_app: CoreApp = undefined;
     var app: App = undefined;
@@ -22507,11 +27648,11 @@ test "win32 a Restart Manager query agrees only when a quit would ask nothing, a
     // A terminal whose renderer lock is held counts as busy, and the query
     // does not wait for it: the holder can be this thread, below the sent
     // message. The lock is held here, so the core is read no further.
-    var renderer_mutex: std.Thread.Mutex = .{};
+    var renderer_mutex: rendererpkg.StateMutex = .{};
     other.core_surface.renderer_state.mutex = &renderer_mutex;
     other.core_surface.config.confirm_close_surface = .true;
     other.core_surface.child_exited = false;
-    renderer_mutex.lock();
+    renderer_mutex.lockUncancelable();
     other.core_initialized = true;
     const locked = Query.send(hwnd, close_app);
     other.core_initialized = false;
@@ -22557,7 +27698,7 @@ test "win32 a Restart Manager query agrees only when a quit would ask nothing, a
     // test has no LOCALAPPDATA, so every write fails here)...
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const state_path = try std.fs.path.join(std.testing.allocator, &.{ root, "session-state.json" });
     defer std.testing.allocator.free(state_path);
@@ -22584,7 +27725,7 @@ test "win32 the lifecycle window is a top-level window that never shows and answ
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     // On a desktop of its own: if the window did show, nobody would see it.
     try runOnHiddenDesktop(struct {
-        extern "user32" fn GetDesktopWindow() callconv(.winapi) HWND;
+        const GetDesktopWindow = sys.GetDesktopWindow;
         const ga_parent: u32 = 1;
 
         fn body() !void {
@@ -22788,7 +27929,7 @@ test "win32 agreeing to a Restart Manager close registers the session owner for 
         var null_line: bool = false;
         var line: [128]u16 = undefined;
         var line_len: usize = 0;
-        fn register(cmdline: ?LPCWSTR, dwFlags: DWORD) callconv(.winapi) windows.HRESULT {
+        fn register(cmdline: ?LPCWSTR, dwFlags: DWORD) callconv(.winapi) win32_types.HRESULT {
             registers += 1;
             flags = dwFlags;
             null_line = cmdline == null;
@@ -22800,7 +27941,7 @@ test "win32 agreeing to a Restart Manager close registers the session owner for 
             }
             return 0;
         }
-        fn unregister() callconv(.winapi) windows.HRESULT {
+        fn unregister() callconv(.winapi) win32_types.HRESULT {
             unregisters += 1;
             return 0;
         }
@@ -22829,7 +27970,7 @@ test "win32 agreeing to a Restart Manager close registers the session owner for 
     // window saved as it went.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const state_path = try std.fs.path.join(std.testing.allocator, &.{ root, "session-state.json" });
     defer std.testing.allocator.free(state_path);
@@ -23032,22 +28173,22 @@ test "win32 session state file write replaces through temp file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.writeFile(.{
+    try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "session-state.json",
         .data = "old",
     });
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "session-state.json");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "session-state.json", std.testing.allocator);
     defer std.testing.allocator.free(path);
 
     try writePersistentFileAlloc(std.testing.allocator, path, "new");
 
-    const contents = try tmp.dir.readFileAlloc(std.testing.allocator, "session-state.json", 1024);
+    const contents = try tmp.dir.readFileAlloc(std.testing.io, "session-state.json", std.testing.allocator, .limited(1024));
     defer std.testing.allocator.free(contents);
     try std.testing.expectEqualStrings("new", contents);
-    var iterable_dir = try tmp.dir.openDir(".", .{ .iterate = true });
-    defer iterable_dir.close();
+    var iterable_dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true });
+    defer iterable_dir.close(std.testing.io);
     var entries = iterable_dir.iterate();
-    while (try entries.next()) |entry| {
+    while (try entries.next(std.testing.io)) |entry| {
         try std.testing.expect(!std.mem.startsWith(u8, entry.name, "session-state.json.tmp-"));
     }
 }
@@ -23177,39 +28318,57 @@ pub const ToastTestWindow = struct {
     app: App = undefined,
     host: Host = undefined,
     other_host: Host = undefined,
+    /// Only with `initWindows(3)`.
+    third_host: Host = undefined,
     front: Surface = undefined,
     p: Surface = undefined,
     /// In no tab until a test splits the tab of `p` with it.
     q: Surface = undefined,
     other: Surface = undefined,
+    /// Only with `initWindows(3)`.
+    third: Surface = undefined,
     session: TestSession = .{},
     recorder: notifications.testing.Recorder = .{},
 
     pub fn init(self: *ToastTestWindow, two_windows: bool) !void {
+        return self.initWindows(if (two_windows) 2 else 1);
+    }
+
+    /// `host` (id 7, tabs `front` and `p`), then `other_host` (8, `other`)
+    /// from two windows, then `third_host` (9, `third`) from three.
+    pub fn initWindows(self: *ToastTestWindow, window_count: u8) !void {
         self.* = .{};
+        const three = window_count >= 3;
+        const hosts = [_]TestSession.HostOptions{
+            .{ .storage = &self.host, .id = 7, .register = true },
+            .{ .storage = &self.other_host, .id = 8, .register = window_count >= 2 },
+            .{ .storage = &self.third_host, .id = 9, .register = true },
+        };
+        const surfaces = [_]TestSession.SurfaceOptions{
+            .{ .storage = &self.front, .host = &self.host, .register = true },
+            .{ .storage = &self.p, .host = &self.host, .register = true },
+            .{ .storage = &self.q, .host = &self.host, .register = true },
+            .{ .storage = &self.other, .host = &self.other_host, .register = window_count >= 2 },
+            .{ .storage = &self.third, .host = &self.third_host, .register = true },
+        };
+        const tabs = [_]TestSession.TabOptions{
+            .{ .host = &self.host, .surface = &self.front, .id = 1 },
+            .{ .host = &self.host, .surface = &self.p, .id = 2 },
+            .{ .host = &self.other_host, .surface = &self.other, .id = 1 },
+            .{ .host = &self.third_host, .surface = &self.third, .id = 1 },
+        };
         try self.session.init(.{
             .core_app = &self.core_app,
             .app = &self.app,
-            .hosts = &.{
-                .{ .storage = &self.host, .id = 7, .register = true },
-                .{ .storage = &self.other_host, .id = 8, .register = two_windows },
-            },
-            .surfaces = &.{
-                .{ .storage = &self.front, .host = &self.host, .register = true },
-                .{ .storage = &self.p, .host = &self.host, .register = true },
-                .{ .storage = &self.q, .host = &self.host, .register = true },
-                .{ .storage = &self.other, .host = &self.other_host, .register = two_windows },
-            },
-            .tabs = &.{
-                .{ .host = &self.host, .surface = &self.front, .id = 1 },
-                .{ .host = &self.host, .surface = &self.p, .id = 2 },
-                .{ .host = &self.other_host, .surface = &self.other, .id = 1 },
-            },
+            .hosts = hosts[0..if (three) 3 else 2],
+            .surfaces = surfaces[0..if (three) 5 else 4],
+            .tabs = tabs[0..if (three) 4 else 3],
         });
         self.front.core_surface.id = 0x1001;
         self.p.core_surface.id = 0x2002;
         self.q.core_surface.id = 0x2003;
         self.other.core_surface.id = 0x3003;
+        if (three) self.third.core_surface.id = 0x4004;
         self.front.title = "pwsh";
         self.p.title = "cargo build";
         self.app.notifications = .init(std.testing.allocator, self.recorder.sink(), self.app.notificationPanes());
@@ -23289,6 +28448,1166 @@ test "win32 program status toast says which tab it is from in its attribution li
     try w.recorder.expect(.attribution, "Tab 2 of window 1: cargo build");
 }
 
+test "win32 taskbar attention follows program status from tabs that are not in front" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var w: ToastTestWindow = .{};
+    try w.init(false);
+    defer w.deinit();
+    const inserted = try toastTestSplit(&w);
+    defer {
+        var cleanup = inserted;
+        cleanup.deinit();
+    }
+    defer w.q.program_status.deinit(std.testing.allocator);
+    w.front.core().config.progress_style = true;
+    w.p.core().config.progress_style = true;
+    w.q.core().config.progress_style = true;
+    // `front` is the window's active tab; `p` and `q` are split panes of
+    // the tab behind it.
+    w.host.active_tab = 0;
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+
+    const alloc = std.testing.allocator;
+    var parser: terminal.osc.Parser = .init(alloc);
+    defer parser.deinit();
+    const Send = struct {
+        fn report(app: *App, surface: *Surface, p: *terminal.osc.Parser, body: []const u8) !void {
+            p.reset();
+            p.nextSlice(body);
+            try std.testing.expect(try app.performAction(
+                .{ .surface = surface.core() },
+                .program_status,
+                .{ .report = p.end('\x1b').?.program_status.report },
+            ));
+        }
+    };
+
+    // A pane in a background tab blocks: the button changes though nothing
+    // in the front tab did.
+    try Send.report(&w.app, &w.q, &parser, "7501;state=blocked:kind=permission");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+
+    // Another background pane fails: blocked still outranks it, as it does
+    // on the badge and for "go to the tab needing attention".
+    try Send.report(&w.app, &w.p, &parser, "7501;state=error");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+
+    // The blocked one is answered: it reports working, which is not
+    // attention, and the failure still is.
+    try Send.report(&w.app, &w.q, &parser, "7501;state=working");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+
+    // Its program ends: nothing is left of it, and the failure stays until
+    // it is seen.
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.q.core() }, .program_status, .program_ended));
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+
+    // A full reset clears what is left.
+    w.host.active_tab = 0;
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.p.core() }, .program_status, .reset));
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+
+    // `progress-style = false` keeps a pane's status off the taskbar.
+    w.p.core().config.progress_style = false;
+    try Send.report(&w.app, &w.p, &parser, "7501;state=error");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+}
+
+test "win32 taskbar attention drops when the tab or pane showing it closes, and returns with undo" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var parser: terminal.osc.Parser = .init(alloc);
+    defer parser.deinit();
+
+    // Closing the tab into undo history, then undoing it.
+    {
+        var w: ToastTestWindow = .{};
+        try w.init(false);
+        defer w.deinit();
+        w.front.core().config.progress_style = true;
+        w.p.core().config.progress_style = true;
+        w.host.active_tab = 0;
+        parser.nextSlice("7501;state=blocked");
+        try std.testing.expect(try w.app.performAction(
+            .{ .surface = w.p.core() },
+            .program_status,
+            .{ .report = parser.end('\x1b').?.program_status.report },
+        ));
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+
+        var entry = w.host.detachTabForUndo(1).?;
+        defer entry.dispose(&w.host, .host_destroy) catch {}; // Best-effort test teardown.
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+
+        try std.testing.expect(try w.host.restoreClosedTabEntry(&entry.payload.close_tab));
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+    }
+
+    // Closing the pane for good: the whole tab, then one pane of a split.
+    {
+        var w: ToastTestWindow = .{};
+        try w.init(false);
+        defer w.deinit();
+        w.front.core().config.progress_style = true;
+        w.p.core().config.progress_style = true;
+        w.host.active_tab = 0;
+        parser.reset();
+        parser.nextSlice("7501;state=error");
+        try std.testing.expect(try w.app.performAction(
+            .{ .surface = w.p.core() },
+            .program_status,
+            .{ .report = parser.end('\x1b').?.program_status.report },
+        ));
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+        w.app.windowDestroyed(&w.p);
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+    }
+    {
+        var w: ToastTestWindow = .{};
+        try w.init(false);
+        defer w.deinit();
+        const inserted = try toastTestSplit(&w);
+        defer {
+            var cleanup = inserted;
+            cleanup.deinit();
+        }
+        w.front.core().config.progress_style = true;
+        w.p.core().config.progress_style = true;
+        w.q.core().config.progress_style = true;
+        defer w.q.program_status.deinit(alloc);
+        w.host.active_tab = 0;
+        parser.reset();
+        parser.nextSlice("7501;state=error");
+        try std.testing.expect(try w.app.performAction(
+            .{ .surface = w.q.core() },
+            .program_status,
+            .{ .report = parser.end('\x1b').?.program_status.report },
+        ));
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+        w.app.windowDestroyed(&w.q);
+        try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+    }
+}
+
+/// Report `body` (an OSC 7501 body, with its number) from `surface`.
+fn sendProgramStatusForTest(app: *App, surface: *Surface, body: []const u8) !void {
+    var parser: terminal.osc.Parser = .init(std.testing.allocator);
+    defer parser.deinit();
+    parser.nextSlice(body);
+    try std.testing.expect(try app.performAction(
+        .{ .surface = surface.core() },
+        .program_status,
+        .{ .report = parser.end('\x1b').?.program_status.report },
+    ));
+}
+
+test "win32 the taskbar follows the pane the user clicks into, with a background tab blocked" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var w: ToastTestWindow = .{};
+    try w.init(false);
+    defer w.deinit();
+    defer w.front.program_status.deinit(std.testing.allocator);
+    defer w.q.program_status.deinit(std.testing.allocator);
+    const inserted = try toastTestSplit(&w);
+    defer {
+        var cleanup = inserted;
+        cleanup.deinit();
+    }
+    w.front.core().config.progress_style = true;
+    w.p.core().config.progress_style = true;
+    w.q.core().config.progress_style = true;
+    // Two panes of the window's second tab, each with its own OSC 9;4 value.
+    w.p.taskbar_progress = .{ .state = .set, .progress = 30 };
+    w.q.taskbar_progress = .{ .state = .set, .progress = 80 };
+    w.host.active_tab = 1;
+    _ = w.app.noteSurfaceFocused(&w.q);
+    _ = w.app.noteSurfaceFocused(&w.p);
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .set, .progress = 30 }),
+        w.host.taskbar_report,
+    );
+
+    // The first tab, behind, blocks: the button is paused at the active
+    // pane's value.
+    try sendProgramStatusForTest(&w.app, &w.front, "7501;state=blocked");
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 30 }),
+        w.host.taskbar_report,
+    );
+
+    // Clicking the other pane makes it the active one, and the value its own.
+    _ = w.app.noteSurfaceFocused(&w.q);
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 80 }),
+        w.host.taskbar_report,
+    );
+}
+
+test "win32 a progress-style change brings a background status on or off the taskbar" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var w: ToastTestWindow = .{};
+    try w.init(false);
+    defer w.deinit();
+    w.front.core().config.progress_style = true;
+    w.p.core().config.progress_style = true;
+    w.host.active_tab = 0;
+
+    try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+
+    // Core stores the pane's new config, then tells the runtime.
+    w.p.core().config.progress_style = false;
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.p.core() }, .config_change, .{ .config = &w.app.config }));
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+    try std.testing.expect(w.host.taskbar_report == null);
+
+    // On again by a reload, with no OSC 9;4 for core to replay: the status
+    // the pane still holds comes back.
+    w.p.core().config.progress_style = true;
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.p.core() }, .config_change, .{ .config = &w.app.config }));
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 100 }),
+        w.host.taskbar_report,
+    );
+}
+
+test "win32 acknowledging a tab takes its failure off the taskbar button of a shown window" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var w: ToastTestWindow = .{};
+            try w.init(false);
+            defer w.deinit();
+            w.front.core().config.progress_style = true;
+            w.p.core().config.progress_style = true;
+            const hwnd = try createTestHostWindow();
+            defer _ = sys.DestroyWindow(hwnd);
+            w.host.hwnd = hwnd;
+            defer w.host.hwnd = null;
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
+            w.host.active_tab = 0;
+
+            try sendProgramStatusForTest(&w.app, &w.p, "7501;state=error");
+            try std.testing.expectEqual(win32_program_status.TaskbarAttention.failed, w.host.taskbar_attention);
+            try std.testing.expectEqual(
+                @as(?win32_taskbar_progress.ProgressReport, .{ .state = .@"error", .progress = 100 }),
+                w.host.taskbar_report,
+            );
+
+            // The user looks at that tab: the failure is acknowledged, the
+            // badge goes, and so does the taskbar color.
+            w.host.active_tab = 1;
+            w.app.acknowledgeTabWithForeground(&w.host, 1, hwnd);
+            try std.testing.expectEqual(win32_program_status.TaskbarAttention.none, w.host.taskbar_attention);
+            try std.testing.expect(w.host.taskbar_report == null);
+        }
+    }.body);
+}
+
+test "win32 the taskbar keeps a pane's own value when it gets its config after a blocked background pane" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var w: ToastTestWindow = .{};
+    try w.init(false);
+    defer w.deinit();
+    defer w.front.program_status.deinit(std.testing.allocator);
+    // The app-wide reload that turns `progress-style` on: every pane is told
+    // in turn, and the window's panes of that reload skip the window step.
+    w.app.app_wide_config_change = true;
+    defer w.app.app_wide_config_change = false;
+    w.front.core().config.progress_style = false;
+    w.p.core().config.progress_style = false;
+    w.host.active_tab = 0;
+    try sendProgramStatusForTest(&w.app, &w.front, "7501;state=working:progress=30");
+    try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
+    try std.testing.expect(w.host.taskbar_report == null);
+
+    // The background pane is told first: blocked, over an active pane that
+    // does not show its value yet.
+    w.p.core().config.progress_style = true;
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.p.core() }, .config_change, .{ .config = &w.app.config }));
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 100 }),
+        w.host.taskbar_report,
+    );
+
+    // Then the active pane: the attention is the same and its own value is
+    // eligible, which is a different report.
+    w.front.core().config.progress_style = true;
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.front.core() }, .config_change, .{ .config = &w.app.config }));
+    try std.testing.expectEqual(win32_program_status.TaskbarAttention.blocked, w.host.taskbar_attention);
+    try std.testing.expectEqual(
+        @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 30 }),
+        w.host.taskbar_report,
+    );
+}
+
+test "win32 a window that something else shows brings its taskbar button up to date" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var w: ToastTestWindow = .{};
+            try w.init(false);
+            defer w.deinit();
+            w.front.core().config.progress_style = true;
+            w.p.core().config.progress_style = true;
+            const hwnd = try createTestHostWindow();
+            defer _ = sys.DestroyWindow(hwnd);
+            w.host.hwnd = hwnd;
+            defer w.host.hwnd = null;
+            setWindowData(hwnd, &w.host);
+            defer setWindowData(hwnd, null);
+            w.host.active_tab = 0;
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
+
+            // Hidden for `toggle_visibility`, a tab behind the front one
+            // blocks: nothing is worked out for a window that is not shown.
+            w.host.hideForToggle();
+            try std.testing.expectEqual(@as(BOOL, 0), sys.IsWindowVisible(hwnd));
+            try std.testing.expect(w.host.hidden_by_toggle);
+            try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
+            try std.testing.expect(w.host.taskbar_report == null);
+
+            // Shown by a path that is not `showAfterToggle`, such as a
+            // maximize binding. Windows tells the window's procedure; here
+            // the notification is made by hand, with the flags a show
+            // carries, since the fixture's window is not a host window.
+            _ = sys.ShowWindow(hwnd, c.SW_MAXIMIZE);
+            try std.testing.expect(sys.IsWindowVisible(hwnd) != 0);
+            try std.testing.expect(w.host.taskbar_report == null);
+            var pos: WINDOWPOS = .{
+                .hwnd = hwnd,
+                .hwndInsertAfter = null,
+                .x = 0,
+                .y = 0,
+                .cx = 0,
+                .cy = 0,
+                .flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE,
+            };
+            const lparam: LPARAM = @bitCast(@intFromPtr(&pos));
+            // A change of place or size alone is not a show.
+            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, lparam);
+            try std.testing.expect(w.host.taskbar_report == null);
+            pos.flags |= c.SWP_SHOWWINDOW;
+            _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, lparam);
+            try std.testing.expectEqual(
+                @as(?win32_taskbar_progress.ProgressReport, .{ .state = .pause, .progress = 100 }),
+                w.host.taskbar_report,
+            );
+        }
+    }.body);
+}
+
+const TaskbarFixture = struct {
+    w: ToastTestWindow = .{},
+    recorder: win32_taskbar_progress.testing.Recorder = .{},
+
+    fn init(self: *TaskbarFixture, two_windows: bool) !void {
+        return self.initWindows(if (two_windows) 2 else 1);
+    }
+
+    fn initWindows(self: *TaskbarFixture, window_count: u8) !void {
+        const w = &self.w;
+        try w.initWindows(window_count);
+        errdefer self.deinit();
+        w.app.taskbar_button_created_msg = sys.RegisterWindowMessageW(std.unicode.utf8ToUtf16LeStringLiteral("TaskbarButtonCreated"));
+        try std.testing.expect(w.app.taskbar_button_created_msg != 0);
+        w.front.core().config.progress_style = true;
+        w.p.core().config.progress_style = true;
+        for (w.app.registry.hosts.items) |host| {
+            const hwnd = try createTestHostWindow();
+            host.hwnd = hwnd;
+            host.active_tab = 0;
+            setWindowData(hwnd, host);
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE);
+        }
+        // Two distinct window handles stand in for successive shells.
+        self.recorder.shell = w.host.hwnd;
+        self.recorder.tray = w.host.hwnd;
+        win32_taskbar_progress.testing.current = &self.recorder;
+        w.app.taskbar_progress = self.recorder.progress();
+    }
+
+    fn deinit(self: *TaskbarFixture) void {
+        for (self.w.app.registry.hosts.items) |host| {
+            const hwnd = host.hwnd orelse continue;
+            setWindowData(hwnd, null);
+            _ = sys.DestroyWindow(hwnd);
+            host.hwnd = null;
+        }
+        self.w.app.taskbar_progress = null;
+        win32_taskbar_progress.testing.current = null;
+        self.w.deinit();
+    }
+
+    fn created(host: *Host) void {
+        _ = hostWindowProc(host.hwnd.?, host.app.taskbar_button_created_msg, 0, 0);
+    }
+
+    // Advance only a live deadline. The normal WM_TIMER handler still has
+    // to reject stale ticks, disarm the HWND timer and decide what to send.
+    fn retry(host: *Host) void {
+        if (host.taskbar_retry_at != null) host.taskbar_retry_at = 0;
+        _ = hostWindowProc(host.hwnd.?, c.WM_TIMER, c.TASKBAR_RETRY_TIMER_ID, 0);
+    }
+
+    // STATIC does not run the host wndproc. Deliver the position change
+    // after ShowWindow has changed IsWindowVisible.
+    fn show(host: *Host, visible: bool) void {
+        const hwnd = host.hwnd.?;
+        _ = sys.ShowWindow(hwnd, if (visible) c.SW_SHOWNOACTIVATE else c.SW_HIDE);
+        const flag: UINT = if (visible) c.SWP_SHOWWINDOW else c.SWP_HIDEWINDOW;
+        const pos: WINDOWPOS = .{
+            .hwnd = hwnd,
+            .hwndInsertAfter = null,
+            .x = 0,
+            .y = 0,
+            .cx = 0,
+            .cy = 0,
+            .flags = c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE | flag,
+        };
+        _ = hostWindowProc(hwnd, c.WM_WINDOWPOSCHANGED, 0, @bitCast(@intFromPtr(&pos)));
+    }
+};
+
+test "win32 a taskbar button is told nothing until Explorer says it exists, then what the window shows" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            const recorder = &f.recorder;
+            const hwnd = w.host.hwnd.?;
+            const button_created = w.app.taskbar_button_created_msg;
+
+            // Shown, and a tab behind the front one blocks, before Explorer
+            // has made the button: the sync records what the button should
+            // show and calls nothing, and so does the show-time sync.
+            try sendProgramStatusForTest(&w.app, &w.p, "7501;state=blocked");
+            const blocked: ?win32_taskbar_progress.ProgressReport = .{ .state = .pause, .progress = 100 };
+            try std.testing.expectEqual(blocked, w.host.taskbar_report);
+            TaskbarFixture.show(&w.host, true);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            try std.testing.expectEqual(@as(usize, 0), recorder.state_calls);
+            try std.testing.expectEqual(@as(usize, 0), recorder.value_calls);
+
+            // The button exists: the report the sync recorded is applied,
+            // though nothing changed since it was recorded.
+            try std.testing.expectEqual(@as(LRESULT, 0), hostWindowProc(hwnd, button_created, 0, 0));
+            try std.testing.expect(w.host.taskbar_button_ready);
+            try std.testing.expectEqual(@as(usize, 1), recorder.state_calls);
+            try std.testing.expectEqual(@as(?HWND, hwnd), recorder.last_hwnd);
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .paused), recorder.last_state);
+            try std.testing.expectEqual(
+                @as(?win32_taskbar_progress.ProgressValue, .{ .completed = 100, .total = 100 }),
+                recorder.last_value,
+            );
+            try std.testing.expectEqual(blocked, w.host.taskbar_report);
+
+            // Explorer makes the button again (it restarted): the same
+            // report goes to the new button.
+            _ = hostWindowProc(hwnd, button_created, 0, 0);
+            try std.testing.expectEqual(@as(usize, 2), recorder.state_calls);
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .paused), recorder.last_state);
+
+            // Hidden, which takes the button, then shown again: the
+            // show-time sync waits for the new button's message as the
+            // first show did, and that message applies the report. A
+            // message that comes while the window is hidden (queued before
+            // the hide) makes nothing ready. The test window's class is not
+            // the host's, so the position changes are handed to the host's
+            // procedure as `ShowWindow` would.
+            TaskbarFixture.show(&w.host, false);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            _ = hostWindowProc(hwnd, button_created, 0, 0);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            try std.testing.expectEqual(@as(usize, 2), recorder.state_calls);
+            TaskbarFixture.show(&w.host, true);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            try std.testing.expectEqual(@as(usize, 2), recorder.state_calls);
+            _ = hostWindowProc(hwnd, button_created, 0, 0);
+            try std.testing.expect(w.host.taskbar_button_ready);
+            try std.testing.expectEqual(@as(usize, 3), recorder.state_calls);
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .paused), recorder.last_state);
+
+            // Hidden again, and the block ends while it is: the show records
+            // the cleared report before the new button is ready, and that
+            // button's message still applies the clear, since the button
+            // last showed the block. Even a successful first clear can
+            // be a post to a missing button after a late notification.
+            TaskbarFixture.show(&w.host, false);
+            try sendProgramStatusForTest(&w.app, &w.p, "7501;state=idle");
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.ProgressReport, null), w.host.taskbarReportNow());
+            TaskbarFixture.show(&w.host, true);
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.ProgressReport, null), w.host.taskbar_report);
+            try std.testing.expectEqual(@as(usize, 3), recorder.state_calls);
+            _ = hostWindowProc(hwnd, button_created, 0, 0);
+            try std.testing.expectEqual(@as(usize, 4), recorder.state_calls);
+            try std.testing.expectEqual(@as(?win32_taskbar_progress.TBPFLAG, .no_progress), recorder.last_state);
+            w.app.syncTaskbarProgressForHost(w.host.id);
+            try std.testing.expectEqual(4, recorder.state_calls);
+            // The actual new button receives the clear too.
+            _ = hostWindowProc(hwnd, button_created, 0, 0);
+            try std.testing.expectEqual(5, recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, recorder.last_state.?);
+        }
+    }.body);
+}
+
+test "win32 taskbar keeps a clear across a second hide after an early success" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 30 };
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_button_shows);
+
+            // A queued announcement after re-show accepts the clear before
+            // the replacement button exists. Hide again before it arrives.
+            TaskbarFixture.show(&w.host, false);
+            w.front.taskbar_progress = null;
+            TaskbarFixture.show(&w.host, true);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+            TaskbarFixture.show(&w.host, false);
+            TaskbarFixture.show(&w.host, true);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+
+            // Progress posted and cleared after a stale announcement may
+            // both have missed the replacement button, so neither settles
+            // the owed clear: the real announcement still sends it
+            // (Greptile on #801).
+            w.front.taskbar_progress = .{ .state = .set, .progress = 60 };
+            w.host.syncTaskbarAttention();
+            w.front.taskbar_progress = null;
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(5, f.recorder.state_calls);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(6, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+        }
+    }.body);
+}
+
+test "win32 taskbar waits through a missing shell and replays only to replacement buttons" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 10 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 20 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+
+            f.recorder.shell = null;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 30 };
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expect(!w.host.taskbar_button_ready and !w.other_host.taskbar_button_ready);
+            try std.testing.expectEqual(w.front.taskbar_progress, w.host.taskbar_report);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+
+            f.recorder.shell = w.other_host.hwnd;
+            w.app.syncTaskbarProgressForHost(w.host.id);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(30, f.recorder.last_value.?.completed);
+            try std.testing.expect(!w.other_host.taskbar_button_ready);
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(4, f.recorder.state_calls);
+            try std.testing.expectEqual(20, f.recorder.last_value.?.completed);
+
+            // A replacement button can itself be the first sign of restart.
+            f.recorder.shell = w.host.hwnd;
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            w.app.syncTaskbarProgressForHost(w.host.id);
+            try std.testing.expectEqual(5, f.recorder.state_calls);
+            try std.testing.expectEqual(w.other_host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
+test "win32 taskbar tracks taskbar replacement independently of the desktop and DPI" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 10 };
+            TaskbarFixture.created(&w.host);
+            const broadcast = sys.RegisterWindowMessageW(std.unicode.utf8ToUtf16LeStringLiteral("TaskbarCreated"));
+            try std.testing.expect(broadcast != 0);
+            _ = hostWindowProc(w.host.hwnd.?, broadcast, 0, 0);
+            w.app.syncTaskbarProgressForHost(w.host.id);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+
+            // Same desktop, different tray, with no observation of the gap.
+            f.recorder.tray = w.other_host.hwnd;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(40, f.recorder.last_value.?.completed);
+
+            f.recorder.tray = null;
+            w.app.syncTaskbarProgressForHost(w.host.id);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            f.recorder.tray = w.host.hwnd;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(4, f.recorder.state_calls);
+        }
+    }.body);
+}
+
+test "win32 taskbar retries a failed clear without another report or button and stops on success" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 10 };
+            TaskbarFixture.created(&w.host);
+            f.recorder.fail_clear = true;
+            w.front.taskbar_progress = null;
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expect(w.host.taskbar_retry_at != null);
+
+            // A queued tick can belong to an older deadline.
+            const deadline = w.host.taskbar_retry_at;
+            w.host.taskbar_retry_at = std.math.maxInt(u64);
+            const hwnd = w.host.hwnd.?;
+            _ = hostWindowProc(hwnd, c.WM_TIMER, c.TASKBAR_RETRY_TIMER_ID, 0);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            w.host.taskbar_retry_at = deadline;
+            f.recorder.fail_clear = false;
+
+            // Take the actual HWND timer message from the private thread.
+            // STATIC needs the same manual forwarding as for position changes.
+            const until = sys.GetTickCount64() + 2000;
+            while (w.host.taskbar_retry_at != null and sys.GetTickCount64() < until) {
+                var msg: MSG = undefined;
+                if (sys.PeekMessageW(&msg, hwnd, c.WM_TIMER, c.WM_TIMER, c.PM_REMOVE) == 0) {
+                    try std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
+                    continue;
+                }
+                if (msg.message == c.WM_QUIT) {
+                    sys.PostQuitMessage(@bitCast(@as(u32, @truncate(msg.wParam))));
+                    break;
+                }
+                try std.testing.expectEqual(c.TASKBAR_RETRY_TIMER_ID, msg.wParam);
+                _ = hostWindowProc(hwnd, msg.message, msg.wParam, msg.lParam);
+            }
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+            try std.testing.expectEqual(0, sys.KillTimer(w.host.hwnd.?, c.TASKBAR_RETRY_TIMER_ID));
+            TaskbarFixture.retry(&w.host);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(0, f.recorder.init_calls);
+        }
+    }.body);
+}
+
+test "win32 taskbar caps failed deliveries and starts fresh for a changed report" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 60 };
+            f.recorder.fail_state = true;
+            TaskbarFixture.created(&w.host);
+            for (0..6) |_| TaskbarFixture.retry(&w.host);
+            try std.testing.expectEqual(4, f.recorder.state_calls);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+
+            w.front.taskbar_progress = .{ .state = .set, .progress = 70 };
+            w.host.syncTaskbarAttention();
+            f.recorder.fail_state = false;
+            TaskbarFixture.retry(&w.host);
+            try std.testing.expectEqual(6, f.recorder.state_calls);
+            try std.testing.expectEqual(70, f.recorder.last_value.?.completed);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+        }
+    }.body);
+}
+
+test "win32 taskbar cancels a retry on hide, shell loss and host destruction" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            const hwnd = w.host.hwnd.?;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 60 };
+            f.recorder.fail_state = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_retry_at != null);
+            TaskbarFixture.show(&w.host, false);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+            try std.testing.expectEqual(0, sys.KillTimer(hwnd, c.TASKBAR_RETRY_TIMER_ID));
+            TaskbarFixture.show(&w.host, true);
+            TaskbarFixture.retry(&w.host);
+            try std.testing.expectEqual(1, f.recorder.state_calls);
+
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_retry_at != null);
+            f.recorder.shell = null;
+            TaskbarFixture.retry(&w.host);
+            try std.testing.expect(!w.host.taskbar_button_ready);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+
+            f.recorder.shell = hwnd;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_retry_at != null);
+            // Only deliver the host's teardown. The fixture still owns STATIC.
+            defer w.host.hwnd = hwnd;
+            _ = hostWindowProc(hwnd, c.WM_DESTROY, 0, 0);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+            try std.testing.expectEqual(0, sys.KillTimer(hwnd, c.TASKBAR_RETRY_TIMER_ID));
+        }
+    }.body);
+}
+
+test "win32 taskbar failed reconnect serves only the announcing window and coalesces failures" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 15 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 30 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.created(&w.other_host);
+            f.recorder.fail_state = true;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 50 };
+            w.host.syncTaskbarAttention();
+            w.other.taskbar_progress = .{ .state = .set, .progress = 65 };
+            w.other_host.syncTaskbarAttention();
+            try std.testing.expectEqual(4, f.recorder.state_calls);
+
+            f.recorder.fail_state = false;
+            f.recorder.fail_init = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(5, f.recorder.state_calls);
+            try std.testing.expectEqual(w.host.hwnd, f.recorder.last_hwnd);
+            try std.testing.expect(w.other_host.taskbar_retry_at != null);
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(0, f.recorder.release_calls);
+            TaskbarFixture.retry(&w.other_host);
+            try std.testing.expectEqual(65, f.recorder.last_value.?.completed);
+        }
+    }.body);
+}
+
+test "win32 taskbar a failed peer replay retries locally without another shared replacement" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 15 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 30 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.created(&w.other_host);
+            f.recorder.fail_clear = true;
+            w.front.taskbar_progress = null;
+            w.host.syncTaskbarAttention();
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(5, f.recorder.state_calls);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(6, f.recorder.state_calls);
+            f.recorder.fail_clear = false;
+            TaskbarFixture.retry(&w.host);
+            try std.testing.expectEqual(7, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+            try std.testing.expectEqual(w.host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
+test "win32 taskbar successful rollback clears the button and keeps the desired report" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 10 };
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_button_shows);
+            f.recorder.fail_value = true;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 80 };
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+            try std.testing.expectEqual(w.front.taskbar_progress, w.host.taskbar_report);
+
+            f.recorder.fail_value = false;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(w.host.taskbar_button_shows);
+            try std.testing.expectEqual(3, f.recorder.value_calls);
+            try std.testing.expectEqual(80, f.recorder.last_value.?.completed);
+        }
+    }.body);
+}
+
+test "win32 taskbar failed rollback owes a clear even on the first value" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 35 };
+            f.recorder.fail_value = true;
+            f.recorder.fail_clear = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expect(w.host.taskbar_button_shows);
+            w.front.taskbar_progress = null;
+            f.recorder.fail_clear = false;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(.no_progress, f.recorder.last_state.?);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+        }
+    }.body);
+}
+
+test "win32 taskbar failed clear leaves peers live and reconnect replays every ready window" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 10 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 20 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.created(&w.other_host);
+            f.recorder.fail_clear = true;
+            w.front.taskbar_progress = null;
+            w.host.syncTaskbarAttention();
+            try std.testing.expect(w.host.taskbar_button_shows);
+            try std.testing.expect(w.host.taskbar_report == null);
+            w.other.taskbar_progress = .{ .state = .set, .progress = 45 };
+            w.other_host.syncTaskbarAttention();
+            try std.testing.expectEqual(45, f.recorder.last_value.?.completed);
+
+            f.recorder.fail_clear = false;
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(1, f.recorder.release_calls);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(6, f.recorder.state_calls);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+            try std.testing.expectEqual(4, f.recorder.value_calls);
+            try std.testing.expectEqual(45, f.recorder.last_value.?.completed);
+        }
+    }.body);
+}
+
+test "win32 taskbar late pre-hide message after re-show cannot consume the real replay" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 25 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.show(&w.host, false);
+            TaskbarFixture.show(&w.host, true);
+            try std.testing.expectEqual(1, f.recorder.state_calls);
+
+            // The message from the previous show arrives too early.
+            f.recorder.fail_state = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(2, f.recorder.state_calls);
+            try std.testing.expect(w.host.taskbar_button_shows);
+            f.recorder.fail_state = false;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(3, f.recorder.state_calls);
+            try std.testing.expectEqual(2, f.recorder.value_calls);
+            try std.testing.expectEqual(25, f.recorder.last_value.?.completed);
+        }
+    }.body);
+}
+
+test "win32 taskbar retries an unavailable interface on a later button message" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.app.taskbar_progress = null;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 75 };
+            f.recorder.fail_init = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(0, f.recorder.state_calls);
+            f.recorder.fail_init = false;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(2, f.recorder.init_calls);
+            try std.testing.expectEqual(75, f.recorder.last_value.?.completed);
+        }
+    }.body);
+}
+
+test "win32 taskbar retries an unavailable interface on its own timer" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.app.taskbar_progress = null;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 75 };
+            f.recorder.fail_init = true;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(0, f.recorder.state_calls);
+            try std.testing.expect(w.host.taskbar_retry_at != null);
+
+            // No second button message: the host's own retry starts the
+            // interface and applies the report (CodeRabbit on #801).
+            f.recorder.fail_init = false;
+            TaskbarFixture.retry(&w.host);
+            try std.testing.expectEqual(2, f.recorder.init_calls);
+            try std.testing.expectEqual(75, f.recorder.last_value.?.completed);
+            try std.testing.expect(w.host.taskbar_retry_at == null);
+        }
+    }.body);
+}
+
+test "win32 taskbar interface started by a sync replays every ready window" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 60 };
+            TaskbarFixture.created(&w.host);
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(&w.other_host, w.app.registry.hosts.items[1]);
+
+            // The interface is gone and no retry is left (a replacement
+            // whose successor failed to start). A report change in one
+            // window starts a new one, and the other window, whose report
+            // has not changed, is replayed to it too (CodeRabbit on #801).
+            w.app.taskbar_progress = null;
+            const before = f.recorder.state_calls;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 45 };
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(1, f.recorder.init_calls);
+            try std.testing.expectEqual(before + 2, f.recorder.state_calls);
+            try std.testing.expectEqual(60, f.recorder.last_value.?.completed);
+            try std.testing.expectEqual(w.other_host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
+test "win32 taskbar peer replay skips a window closed during an earlier post" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        var closing_app: ?*App = null;
+        var closing_host: ?*Host = null;
+
+        // A real ITaskbarList3 can wait on Explorer and let a sent message
+        // close a window. `App.removeHost` swap-removes its host from the
+        // registry before freeing it; the test host is only detached.
+        fn close() void {
+            const closing = closing_host orelse return;
+            closing_host = null;
+            _ = closing_app.?.registry.detachHost(closing);
+        }
+
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(true);
+            defer f.deinit();
+            const w = &f.w;
+            defer if (std.mem.indexOfScalar(*Host, w.app.registry.hosts.items, &w.other_host) == null)
+                w.app.registry.addHost(std.testing.allocator, &w.other_host) catch {};
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 60 };
+            TaskbarFixture.created(&w.other_host);
+            try std.testing.expectEqual(&w.host, w.app.registry.hosts.items[0]);
+            try std.testing.expectEqual(&w.other_host, w.app.registry.hosts.items[1]);
+
+            // A released interface: the next announcement reconnects and
+            // replays every ready window in registry order. The last one
+            // closes during the first one's post, so a slice captured
+            // before the loop would still visit it (Greptile on #801).
+            w.app.taskbar_progress = null;
+            closing_app = &w.app;
+            closing_host = &w.other_host;
+            f.recorder.on_state = &close;
+            defer f.recorder.on_state = null;
+            const before = f.recorder.state_calls;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(closing_host == null);
+            try std.testing.expectEqual(before + 1, f.recorder.state_calls);
+            try std.testing.expectEqual(40, f.recorder.last_value.?.completed);
+            try std.testing.expectEqual(w.host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
+test "win32 taskbar replay reaches a window an earlier close moved back" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        var closing_app: ?*App = null;
+        var closing_host: ?*Host = null;
+        var closing_during: ?HWND = null;
+
+        // Close `closing_host` during the post to the window `closing_during`.
+        fn close() void {
+            const recorder = win32_taskbar_progress.testing.current orelse return;
+            if (recorder.last_hwnd != closing_during) return;
+            const closing = closing_host orelse return;
+            closing_host = null;
+            _ = closing_app.?.registry.detachHost(closing);
+        }
+
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.initWindows(3);
+            defer f.deinit();
+            const w = &f.w;
+            defer if (std.mem.indexOfScalar(*Host, w.app.registry.hosts.items, &w.host) == null)
+                w.app.registry.addHost(std.testing.allocator, &w.host) catch {};
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+            w.other.taskbar_progress = .{ .state = .set, .progress = 60 };
+            w.third.taskbar_progress = .{ .state = .set, .progress = 80 };
+            TaskbarFixture.created(&w.other_host);
+            TaskbarFixture.created(&w.third_host);
+            try std.testing.expect(std.mem.eql(*Host, &.{ &w.host, &w.other_host, &w.third_host }, w.app.registry.hosts.items));
+
+            // [A, B, C]: the reconnect replays A, then A closes during B's
+            // post, which swaps C into A's slot. C is still replayed
+            // (Greptile and CodeRabbit on #801).
+            w.app.taskbar_progress = null;
+            closing_app = &w.app;
+            closing_host = &w.host;
+            closing_during = w.other_host.hwnd;
+            f.recorder.on_state = &close;
+            defer f.recorder.on_state = null;
+            const before = f.recorder.state_calls;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(closing_host == null);
+            try std.testing.expectEqual(before + 3, f.recorder.state_calls);
+            try std.testing.expectEqual(80, f.recorder.last_value.?.completed);
+            try std.testing.expectEqual(w.third_host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
+test "win32 taskbar post records nothing for a window closed during it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        var closing_app: ?*App = null;
+        var closing_host: ?*Host = null;
+
+        fn close() void {
+            const closing = closing_host orelse return;
+            closing_host = null;
+            _ = closing_app.?.registry.detachHost(closing);
+        }
+
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            defer if (std.mem.indexOfScalar(*Host, w.app.registry.hosts.items, &w.host) == null)
+                w.app.registry.addHost(std.testing.allocator, &w.host) catch {};
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+
+            // The window closes while its own post runs. A freed host must
+            // not get the result (Greptile on #801).
+            closing_app = &w.app;
+            closing_host = &w.host;
+            f.recorder.on_state = &close;
+            defer f.recorder.on_state = null;
+            TaskbarFixture.created(&w.host);
+            try std.testing.expect(closing_host == null);
+            try std.testing.expectEqual(1, f.recorder.state_calls);
+            try std.testing.expect(!w.host.taskbar_button_shows);
+        }
+    }.body);
+}
+
+test "win32 taskbar missing registered message keeps a visible window on title only" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            w.app.taskbar_button_created_msg = 0;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 50 };
+            w.host.syncTaskbarAttention();
+            try std.testing.expectEqual(w.front.taskbar_progress, w.host.taskbar_report);
+            try std.testing.expectEqual(0, f.recorder.state_calls);
+            try std.testing.expectEqual(0, f.recorder.value_calls);
+        }
+    }.body);
+}
+
 /// Put `q` beside `p` in the second tab, the tab's focused pane staying
 /// `p`. The returned tree is freed by the caller.
 pub fn toastTestSplit(w: *ToastTestWindow) !SplitTreeSurface {
@@ -23301,7 +29620,7 @@ pub fn toastTestSplit(w: *ToastTestWindow) !SplitTreeSurface {
     var prev_tree = tab.tree;
     tab.tree = try prev_tree.split(std.testing.allocator, tab.focused, .right, 0.5, &inserted);
     prev_tree.deinit();
-    tab.focused = @enumFromInt(2);
+    tab.focused = @fromBackingInt(@intCast(2));
     return inserted;
 }
 
@@ -24201,6 +30520,7 @@ test "win32 host activation keeps focus within transient UI" {
         HostOverlayMode.search,
         HostOverlayMode.surface_title,
         HostOverlayMode.tab_title,
+        HostOverlayMode.save_layout,
         HostOverlayMode.tab_overview,
     }) |mode| {
         try std.testing.expectEqual(edit, hostActivationFocusTarget(mode, edit, accept, cancel, surface).?);
@@ -24280,7 +30600,7 @@ test "win32 confirm prompt UIA name reports only a live prompt" {
     // Outside `.confirm` the control is hidden and still holds the
     // previous overlay's label. Reporting it would have a reader announce
     // a prompt that is not open.
-    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title }) |mode| {
+    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title, .save_layout }) |mode| {
         try std.testing.expectEqualStrings("", confirmPromptUiaName(mode, title, &buf, "Confirm"));
     }
 
@@ -24336,7 +30656,7 @@ test "win32 confirm prompt lines fall back to paint independently" {
 
     // Never in any other mode: those paint their own label and feedback
     // line and keep both controls hidden.
-    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title }) |mode| {
+    for ([_]HostOverlayMode{ .none, .command_palette, .search, .profile, .tab_overview, .surface_title, .tab_title, .save_layout }) |mode| {
         try std.testing.expect(!confirmPromptLineOwnedByChild(mode, hwnd, shown));
     }
 }
@@ -24564,8 +30884,8 @@ test "win32 safe mode theme selection and acceptance preserve recovery" {
     try configpkg.pane_launch.useRecovery(&app.config);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "config", .data = "command = pwsh.exe\n" });
-    const target = try tmp.dir.realpathAlloc(alloc, "config");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "command = pwsh.exe\n" });
+    const target = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
     defer alloc.free(target);
     // A trap for accidental user-config loading, without touching a profile
     // or an arbitrary drive: this owned file cannot be a cwd directory.
@@ -24584,7 +30904,7 @@ test "win32 safe mode theme selection and acceptance preserve recovery" {
     try std.testing.expectEqualStrings("/D", app.config.command.?.direct[1]);
     try std.testing.expect(app.config.theme == null);
     try std.testing.expectEqualStrings("Theme saved; restart noctty to apply it.", host.banner_text.?);
-    const saved = try tmp.dir.readFileAlloc(alloc, "config", 4096);
+    const saved = try tmp.dir.readFileAlloc(std.testing.io, "config", alloc, .limited(4096));
     defer alloc.free(saved);
     try std.testing.expect(std.mem.indexOf(u8, saved, "theme = 0x96f") != null);
     try std.testing.expect(std.mem.indexOf(u8, saved, "command = pwsh.exe") != null);
@@ -24598,10 +30918,10 @@ test "win32 desiredTabIndex cycles and clamps" {
     try std.testing.expectEqual(@as(?usize, 2), desiredTabIndex(3, 1, .next));
     try std.testing.expectEqual(@as(?usize, 0), desiredTabIndex(3, 2, .next));
     try std.testing.expectEqual(@as(?usize, 2), desiredTabIndex(3, 0, .last));
-    try std.testing.expectEqual(@as(?usize, 0), desiredTabIndex(3, 1, @enumFromInt(1)));
-    try std.testing.expectEqual(@as(?usize, 1), desiredTabIndex(3, 0, @enumFromInt(2)));
-    try std.testing.expectEqual(@as(?usize, 2), desiredTabIndex(3, 1, @enumFromInt(9)));
-    try std.testing.expectEqual(@as(?usize, null), desiredTabIndex(3, 1, @enumFromInt(0)));
+    try std.testing.expectEqual(@as(?usize, 0), desiredTabIndex(3, 1, @fromBackingInt(@intCast(1))));
+    try std.testing.expectEqual(@as(?usize, 1), desiredTabIndex(3, 0, @fromBackingInt(@intCast(2))));
+    try std.testing.expectEqual(@as(?usize, 2), desiredTabIndex(3, 1, @fromBackingInt(@intCast(9))));
+    try std.testing.expectEqual(@as(?usize, null), desiredTabIndex(3, 1, @fromBackingInt(@intCast(0))));
 }
 
 test "win32 tab button mouse-up still activates tab after capture release" {
@@ -25008,4 +31328,643 @@ test "win32 tab overview parser accepts one-based tab numbers" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
     try std.testing.expectEqual(@as(usize, 2), try std.fmt.parseUnsigned(usize, "2", 10));
+}
+
+test "win32 a split window's host procedure gives the dividers their press, move, release and capture loss through the caption Close arms, and a held Close its own (council round 11 L1)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    // A hidden desktop of its own, as the other window tests: the test host
+    // it makes goes nowhere near the runner's desktop (council round 12).
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host: Host = undefined;
+            var surface_a: Surface = undefined;
+            var surface_b: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{.{ .storage = &host, .register = true }},
+                .surfaces = &.{
+                    .{ .storage = &surface_a, .host = &host, .register = true },
+                    .{ .storage = &surface_b, .host = &host },
+                },
+                .tabs = &.{.{ .host = &host, .surface = &surface_a, .id = 1 }},
+            });
+            defer session.deinit();
+            try paneDividerTestSplit(&host, &surface_a, &surface_b, .right, 0.5);
+            host.test_pane_divider_content = pane_divider_test_content;
+            const window = try test_support.createTestHostWindow();
+            defer _ = sys.DestroyWindow(window);
+            setWindowData(window, &host);
+            defer setWindowData(window, null);
+
+            // Close not held: press, move and release through the window procedure.
+            try std.testing.expect(!host.caption_close_held);
+            _ = hostWindowProc(window, c.WM_LBUTTONDOWN, c.MK_LBUTTON, paneDividerTestLParam(400, 300));
+            try std.testing.expect(host.pane_divider_drag != null);
+            _ = hostWindowProc(window, c.WM_MOUSEMOVE, c.MK_LBUTTON, paneDividerTestLParam(200, 300));
+            const moved = paneDividerTestRatio(&host, .root);
+            try std.testing.expect(moved < 0.4);
+            _ = hostWindowProc(window, c.WM_LBUTTONUP, 0, paneDividerTestLParam(200, 300));
+            try std.testing.expect(host.pane_divider_drag == null);
+            try std.testing.expect(!host.pane_divider_button_held);
+            try std.testing.expectEqual(moved, paneDividerTestRatio(&host, .root));
+
+            // A capture loss through the procedure ends a drag where it is.
+            host.pane_divider_press = null;
+            _ = hostWindowProc(window, c.WM_LBUTTONDOWN, c.MK_LBUTTON, paneDividerTestLParam(200, 300));
+            try std.testing.expect(host.pane_divider_drag != null);
+            _ = hostWindowProc(window, c.WM_MOUSEMOVE, c.MK_LBUTTON, paneDividerTestLParam(300, 300));
+            _ = hostWindowProc(window, c.WM_CAPTURECHANGED, 0, 0);
+            try std.testing.expect(host.pane_divider_drag == null);
+            try std.testing.expect(!host.pane_divider_button_held);
+            const after_loss = paneDividerTestRatio(&host, .root);
+            try std.testing.expect(after_loss > moved);
+
+            // While Close holds the pointer, its moves and release are Close's: no
+            // hover, no drag, the ratio as it was, and the hold ends at the release.
+            host.pane_divider_press = null;
+            host.pane_divider_hover = null;
+            host.caption_close_held = true;
+            _ = hostWindowProc(window, c.WM_MOUSEMOVE, c.MK_LBUTTON, paneDividerTestLParam(300, 300));
+            try std.testing.expect(host.pane_divider_hover == null);
+            try std.testing.expect(host.pane_divider_drag == null);
+            _ = hostWindowProc(window, c.WM_LBUTTONUP, 0, paneDividerTestLParam(300, 300));
+            try std.testing.expect(!host.caption_close_held);
+            try std.testing.expect(host.pane_divider_drag == null);
+            try std.testing.expect(!host.pane_divider_button_held);
+            try std.testing.expectEqual(after_loss, paneDividerTestRatio(&host, .root));
+            // The hover is the dividers' again once the hold is over.
+            _ = hostWindowProc(window, c.WM_MOUSEMOVE, 0, paneDividerTestLParam(300, 300));
+            try std.testing.expect(host.pane_divider_hover != null);
+
+            // A Close hold that a capture change ended: the change reaches the
+            // dividers too, and the next divider press drags.
+            host.caption_close_held = true;
+            _ = hostWindowProc(window, c.WM_CAPTURECHANGED, 0, 0);
+            try std.testing.expect(!host.caption_close_held);
+            _ = hostWindowProc(window, c.WM_LBUTTONDOWN, c.MK_LBUTTON, paneDividerTestLParam(300, 300));
+            try std.testing.expect(host.pane_divider_drag != null);
+            _ = hostWindowProc(window, c.WM_MOUSEMOVE, c.MK_LBUTTON, paneDividerTestLParam(400, 300));
+            _ = hostWindowProc(window, c.WM_LBUTTONUP, 0, paneDividerTestLParam(400, 300));
+            try std.testing.expect(host.pane_divider_drag == null);
+            try std.testing.expect(paneDividerTestRatio(&host, .root) > after_loss);
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout validates names with 64-byte limit and keeps prompt open on error" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host: Host = undefined;
+            var surface: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{.{ .storage = &host, .id = 1, .register = true }},
+                .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+                .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+            });
+            defer session.deinit();
+
+            const parent = try createTestHostWindow();
+            defer _ = sys.DestroyWindow(parent);
+            host.overlay_label_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+            host.overlay_hint_hwnd = try createTestChromeChild(parent, child_window.prompt_label_class);
+            host.overlay_edit_hwnd = try createTestChromeChild(parent, child_window.prompt_edit_class);
+            host.overlay_accept_hwnd = try createTestChromeChild(parent, prompt_button_class);
+            host.overlay_cancel_hwnd = try createTestChromeChild(parent, prompt_button_class);
+            defer {
+                host.hideOverlay();
+                host.overlay_label_hwnd = null;
+                host.overlay_hint_hwnd = null;
+                host.overlay_edit_hwnd = null;
+                host.overlay_accept_hwnd = null;
+                host.overlay_cancel_hwnd = null;
+                freeOverlayTestCaches(&host);
+            }
+
+            try std.testing.expect(try app.performAction(.{ .surface = surface.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+
+            var uia_name_buf: [64]u8 = undefined;
+            const edit_uia = host.overlayEditUiaState();
+            try std.testing.expectEqualStrings("Layout name", edit_uia.name(edit_uia.ctx, &uia_name_buf));
+            try expectControlText(host.overlay_label_hwnd.?, "Save layout:");
+            try expectControlText(host.overlay_accept_hwnd.?, "Save");
+            try expectControlText(host.overlay_cancel_hwnd.?, "Cancel");
+
+            const exact_64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            comptime std.debug.assert(exact_64.len == 64);
+            const invalid_cases = [_]struct { input: []const u8, expected: []const u8 }{
+                .{ .input = "", .expected = "Enter a layout name." },
+                .{ .input = " demo", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = "demo ", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = ".hidden", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = "demo.", .expected = "Layout name cannot start or end with a space or period." },
+                .{ .input = "bad/name", .expected = "Layout name can use only ASCII letters, digits, spaces, '.', '_', and '-'." },
+                .{ .input = "CON", .expected = "Layout name cannot use a reserved Windows device name." },
+                // 64 code points, 65 UTF-8 bytes: `validateName` checks the 64-byte cap first.
+                .{ .input = exact_64[0..63] ++ "\u{00e9}", .expected = "Layout name is too long (maximum 64 bytes)." },
+                // 63 code points, 64 UTF-8 bytes: fits the 64-byte cap, rejected as non-ASCII.
+                .{ .input = exact_64[0..62] ++ "\u{00e9}", .expected = "Layout name can use only ASCII letters, digits, spaces, '.', '_', and '-'." },
+            };
+            for (invalid_cases) |case| {
+                _ = try host.setOverlayEditText(case.input);
+                try std.testing.expect(!try host.submitOverlay());
+                try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+                try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+                try std.testing.expectEqualStrings(case.expected, host.banner_text orelse "");
+            }
+
+            // Escape / cancel dismisses without writing a file.
+            host.hideOverlay();
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+
+            // Exact 64-byte ASCII name succeeds.
+            try std.testing.expect(try app.performAction(.{ .surface = surface.core() }, .prompt_save_layout, {}));
+            _ = try host.setOverlayEditText(exact_64);
+            try std.testing.expect(try host.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expectEqual(HostBannerKind.info, host.banner_kind);
+            try std.testing.expectEqualStrings("Layout saved.", host.banner_text orelse "");
+
+            const saved_path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", exact_64 ++ ".json" });
+            defer std.testing.allocator.free(saved_path);
+            var loaded = win32_session_persistence.loadLayoutAlloc(
+                std.testing.allocator,
+                saved_path,
+                win32_session_persistence.default_max_state_bytes,
+            );
+            defer loaded.deinit();
+            try std.testing.expect(loaded == .loaded);
+            try std.testing.expectEqual(@as(usize, 1), loaded.loaded.value.windows.len);
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout saves the source window captured at open even after focus moves" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host_a: Host = undefined;
+            var host_b: Host = undefined;
+            var surface_a1: Surface = undefined;
+            var surface_a2: Surface = undefined;
+            var surface_b1: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{
+                    .{ .storage = &host_b, .id = 2, .register = true, .next_tab_id = 2 },
+                    .{ .storage = &host_a, .id = 1, .register = true, .next_tab_id = 3 },
+                },
+                .surfaces = &.{
+                    .{ .storage = &surface_a1, .host = &host_a, .register = true },
+                    .{ .storage = &surface_a2, .host = &host_a, .register = true },
+                    .{ .storage = &surface_b1, .host = &host_b, .register = true },
+                },
+                .tabs = &.{
+                    .{ .host = &host_a, .surface = &surface_a1, .id = 1 },
+                    .{ .host = &host_a, .surface = &surface_a2, .id = 2 },
+                    .{ .host = &host_b, .surface = &surface_b1, .id = 1 },
+                },
+            });
+            defer session.deinit();
+            surface_a1.tab_title_override = "Alpha";
+            surface_a2.tab_title_override = "Beta";
+            surface_b1.tab_title_override = "Other";
+            defer {
+                surface_a1.tab_title_override = null;
+                surface_a2.tab_title_override = null;
+                surface_b1.tab_title_override = null;
+            }
+
+            const controls_a = try TestOverlayControls.init(&host_a);
+            defer controls_a.deinit(&host_a);
+
+            // Open the prompt on Window A (2 tabs), then move focus to Window B (1 tab)
+            // before submitting Window A's prompt.
+            surface_a1.window_focused = true;
+            surface_b1.window_focused = false;
+            core_app.focused_surface = surface_a1.core();
+            defer core_app.focused_surface = null;
+            app.activateSurface(&surface_a1);
+            try std.testing.expect(try app.performAction(.{ .surface = surface_a1.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host_a.overlay_mode);
+            try std.testing.expectEqual(@as(?u32, host_a.id), host_a.save_layout_source_host_id);
+
+            surface_a1.window_focused = false;
+            surface_b1.window_focused = true;
+            core_app.focused_surface = surface_b1.core();
+            app.activateSurface(&surface_b1);
+            try std.testing.expectEqual(@as(?*Surface, &surface_b1), app.registry.primarySurface());
+            try std.testing.expectEqual(@as(?*Surface, &surface_b1), app.registry.focusedSurfaceForUndoRedo());
+            try std.testing.expectEqual(surface_b1.core(), core_app.focused_surface.?);
+
+            _ = try host_a.setOverlayEditText("Project Alpha");
+            try std.testing.expect(try host_a.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
+
+            const saved_path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", "Project Alpha.json" });
+            defer std.testing.allocator.free(saved_path);
+            var loaded = win32_session_persistence.loadLayoutAlloc(
+                std.testing.allocator,
+                saved_path,
+                win32_session_persistence.default_max_state_bytes,
+            );
+            defer loaded.deinit();
+            try std.testing.expect(loaded == .loaded);
+            try std.testing.expectEqual(@as(usize, 1), loaded.loaded.value.windows.len);
+            const saved_window = loaded.loaded.value.windows[0];
+            try std.testing.expectEqual(@as(usize, 2), saved_window.tabs.len);
+            try std.testing.expectEqualStrings("Alpha", saved_window.tabs[0].layout.nodes[0].pane.tab_title_override.?);
+            try std.testing.expectEqualStrings("Beta", saved_window.tabs[1].layout.nodes[0].pane.tab_title_override.?);
+
+            // The saved layout immediately appears in the palette's layout launcher (`^`).
+            host_b.palette_catalog = try PaletteCatalog.init(&host_b.palette_catalog_items, &host_b.palette_catalog_payloads);
+            defer host_b.palette_catalog = null;
+            host_b.palette_catalog_label_count = 0;
+            defer host_b.clearPaletteLayoutNames();
+            host_b.appendSavedLayoutsToPalette(&host_b.palette_catalog.?);
+            var ranked_buf: [8]PaletteRanked = undefined;
+            const ranked = host_b.palette_catalog.?.rank("^Project Alpha", .{}, &ranked_buf);
+            try std.testing.expectEqual(@as(usize, 1), ranked.len);
+            const descriptor = host_b.palette_catalog.?.descriptorFor(ranked[0]).?;
+            try std.testing.expectEqualStrings("Launch layout: Project Alpha", descriptor.item.title);
+            try std.testing.expectEqualStrings("Project Alpha", descriptor.payload.layout);
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout asks once via confirm overlay before replacing an existing layout" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host_a: Host = undefined;
+            var host_b: Host = undefined;
+            var surface_a1: Surface = undefined;
+            var surface_b1: Surface = undefined;
+            var surface_b2: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{
+                    .{ .storage = &host_a, .id = 1, .register = true, .next_tab_id = 2 },
+                    .{ .storage = &host_b, .id = 2, .register = true, .next_tab_id = 3 },
+                },
+                .surfaces = &.{
+                    .{ .storage = &surface_a1, .host = &host_a, .register = true },
+                    .{ .storage = &surface_b1, .host = &host_b, .register = true },
+                    .{ .storage = &surface_b2, .host = &host_b, .register = true },
+                },
+                .tabs = &.{
+                    .{ .host = &host_a, .surface = &surface_a1, .id = 1 },
+                    .{ .host = &host_b, .surface = &surface_b1, .id = 1 },
+                    .{ .host = &host_b, .surface = &surface_b2, .id = 2 },
+                },
+            });
+            defer session.deinit();
+            surface_a1.tab_title_override = "First";
+            surface_b1.tab_title_override = "Second-1";
+            surface_b2.tab_title_override = "Second-2";
+            defer {
+                surface_a1.tab_title_override = null;
+                surface_b1.tab_title_override = null;
+                surface_b2.tab_title_override = null;
+            }
+
+            const controls_a = try TestOverlayControls.init(&host_a);
+            defer controls_a.deinit(&host_a);
+            const controls_b = try TestOverlayControls.init(&host_b);
+            defer controls_b.deinit(&host_b);
+
+            const saved_path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", "daily.json" });
+            defer std.testing.allocator.free(saved_path);
+
+            // First save of "daily" writes right away with no confirmation prompt.
+            try std.testing.expect(try app.performAction(.{ .surface = surface_a1.core() }, .prompt_save_layout, {}));
+            _ = try host_a.setOverlayEditText("daily");
+            try std.testing.expect(try host_a.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.none, host_a.overlay_mode);
+            try std.testing.expectEqualStrings("Layout saved.", host_a.banner_text orelse "");
+
+            // Saving "daily" again from Window B asks once through the confirm overlay
+            // instead of overwriting the file immediately.
+            app.activateSurface(&surface_b1);
+            try std.testing.expect(try app.performAction(.{ .surface = surface_b1.core() }, .prompt_save_layout, {}));
+            _ = try host_b.setOverlayEditText("daily");
+            try std.testing.expect(try host_b.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
+            try std.testing.expectEqualStrings("Replace saved layout?", host_b.confirm_payload.?.title);
+            try std.testing.expectEqualStrings("Replace", host_b.confirm_payload.?.accept_label);
+
+            {
+                var before_cancel = win32_session_persistence.loadLayoutAlloc(
+                    std.testing.allocator,
+                    saved_path,
+                    win32_session_persistence.default_max_state_bytes,
+                );
+                defer before_cancel.deinit();
+                try std.testing.expectEqual(@as(usize, 1), before_cancel.loaded.value.windows[0].tabs.len);
+            }
+
+            // Cancelling the confirm overlay leaves the existing file untouched.
+            host_b.invokeConfirmCancel();
+            try std.testing.expectEqual(HostOverlayMode.none, host_b.overlay_mode);
+            {
+                var after_cancel = win32_session_persistence.loadLayoutAlloc(
+                    std.testing.allocator,
+                    saved_path,
+                    win32_session_persistence.default_max_state_bytes,
+                );
+                defer after_cancel.deinit();
+                try std.testing.expectEqual(@as(usize, 1), after_cancel.loaded.value.windows[0].tabs.len);
+                try std.testing.expectEqualStrings("First", after_cancel.loaded.value.windows[0].tabs[0].layout.nodes[0].pane.tab_title_override.?);
+            }
+
+            // Accepting the confirm overlay replaces the file with Window B's 2-tab layout,
+            // even if focus moved back to Window A while the confirm prompt was open.
+            surface_a1.window_focused = false;
+            surface_b1.window_focused = true;
+            core_app.focused_surface = surface_b1.core();
+            defer core_app.focused_surface = null;
+            try std.testing.expect(try app.performAction(.{ .surface = surface_b1.core() }, .prompt_save_layout, {}));
+            _ = try host_b.setOverlayEditText("daily");
+            try std.testing.expect(try host_b.submitOverlay());
+            try std.testing.expectEqual(HostOverlayMode.confirm, host_b.overlay_mode);
+            surface_b1.window_focused = false;
+            surface_a1.window_focused = true;
+            core_app.focused_surface = surface_a1.core();
+            app.activateSurface(&surface_a1);
+            host_b.invokeConfirmAccept();
+            try std.testing.expectEqual(HostOverlayMode.none, host_b.overlay_mode);
+            try std.testing.expectEqualStrings("Layout saved.", host_b.banner_text orelse "");
+
+            {
+                var after_accept = win32_session_persistence.loadLayoutAlloc(
+                    std.testing.allocator,
+                    saved_path,
+                    win32_session_persistence.default_max_state_bytes,
+                );
+                defer after_accept.deinit();
+                const replaced = after_accept.loaded.value.windows[0];
+                try std.testing.expectEqual(@as(usize, 2), replaced.tabs.len);
+                try std.testing.expectEqualStrings("Second-1", replaced.tabs[0].layout.nodes[0].pane.tab_title_override.?);
+                try std.testing.expectEqualStrings("Second-2", replaced.tabs[1].layout.nodes[0].pane.tab_title_override.?);
+            }
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout button-focused Escape dismisses prompt and restores pane space" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            try host.layout();
+            const closed_rect = pane.placement.rect;
+            const closed_height = closed_rect.bottom - closed_rect.top;
+
+            for ([_]bool{ true, false }) |use_accept| {
+                try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+                try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+                try std.testing.expect(pane.placement.rect.top > closed_rect.top);
+                try std.testing.expect((pane.placement.rect.bottom - pane.placement.rect.top) < closed_height);
+
+                const button = if (use_accept) host.overlay_accept_hwnd.? else host.overlay_cancel_hwnd.?;
+                _ = sys.SendMessageW(button, c.WM_KEYDOWN, c.VK_ESCAPE, 0);
+                try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+                try std.testing.expectEqual(closed_rect.top, pane.placement.rect.top);
+                try std.testing.expectEqual(closed_height, pane.placement.rect.bottom - pane.placement.rect.top);
+            }
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout refuses in quick terminal before opening prompt" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host: Host = undefined;
+            var surface: Surface = undefined;
+            var session: TestSession = .{};
+            try session.init(.{
+                .core_app = &core_app,
+                .app = &app,
+                .hosts = &.{.{ .storage = &host, .id = 1, .register = true }},
+                .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+                .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+            });
+            defer session.deinit();
+            host.quick_terminal = true;
+
+            const controls = try TestOverlayControls.init(&host);
+            defer controls.deinit(&host);
+
+            try std.testing.expect(try app.performAction(.{ .surface = surface.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expectEqual(@as(?u32, null), host.save_layout_source_host_id);
+            try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+            try std.testing.expectEqualStrings("Named layouts save regular windows only.", host.banner_text orelse "");
+        }
+    }.body);
+}
+
+/// Whether `name` (with `.json`) was saved under `root`'s `layouts` folder.
+fn testLayoutSaved(root: []const u8, comptime name: []const u8) !bool {
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "layouts", name ++ ".json" });
+    defer std.testing.allocator.free(path);
+    var loaded = win32_session_persistence.loadLayoutAlloc(
+        std.testing.allocator,
+        path,
+        win32_session_persistence.default_max_state_bytes,
+    );
+    defer loaded.deinit();
+    return switch (loaded) {
+        .loaded => true,
+        .missing => false,
+        else => error.TestUnexpectedLayoutFile,
+    };
+}
+
+test "win32 prompt_save_layout opens after a failed overlay control creation, which leaves no control behind" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        const WH_CBT: c_int = 5;
+        const HCBT_CREATEWND: c_int = 3;
+        const HookProc = *const fn (c_int, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+        /// `CBT_CREATEWNDW` (winuser.h, default packing): what an
+        /// `HCBT_CREATEWND` hook's lParam points at.
+        const CbtCreateWnd = extern struct {
+            lpcs: *const CREATESTRUCTW,
+            hwndInsertAfter: ?HWND,
+        };
+        extern "user32" fn SetWindowsHookExW(id: c_int, proc: HookProc, module: ?HINSTANCE, thread: u32) callconv(.winapi) ?*anyopaque;
+        extern "user32" fn UnhookWindowsHookEx(hook: *anyopaque) callconv(.winapi) BOOL;
+        extern "user32" fn CallNextHookEx(hook: ?*anyopaque, code: c_int, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT;
+
+        /// The child ID whose creation the hook refuses (a nonzero return
+        /// from `HCBT_CREATEWND` makes `CreateWindowExW` return NULL), or 0.
+        threadlocal var refused_id: usize = 0;
+        threadlocal var refusals: u32 = 0;
+
+        fn cbt(code: c_int, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+            if (code == HCBT_CREATEWND and refused_id != 0) {
+                const info: *const CbtCreateWnd = @ptrFromInt(@as(usize, @bitCast(lParam)));
+                if (@intFromPtr(info.lpcs.hMenu) == refused_id) {
+                    refusals += 1;
+                    return 1;
+                }
+            }
+            return CallNextHookEx(null, code, wParam, lParam);
+        }
+
+        fn body() !void {
+            try std.testing.expectEqual(@as(usize, 2 * @sizeOf(usize)), @sizeOf(CbtCreateWnd));
+            try std.testing.expectEqual(@as(usize, @sizeOf(usize)), @offsetOf(CbtCreateWnd, "hwndInsertAfter"));
+
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            // The overlay's controls are made at its first open.
+            try std.testing.expect(host.overlay_edit_hwnd == null);
+
+            const hook = SetWindowsHookExW(WH_CBT, &cbt, null, sys.GetCurrentThreadId()) orelse return error.TestExpectedHook;
+            defer _ = UnhookWindowsHookEx(hook);
+            defer refused_id = 0;
+            // The accept button (2003) comes after the label, the edit, the
+            // hint and the preview, so those exist when it fails.
+            refused_id = 2003;
+            refusals = 0;
+            if (app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {})) |_| {
+                return error.TestExpectedFailure;
+            } else |_| {}
+            try std.testing.expectEqual(@as(u32, 1), refusals);
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            // Nothing is left for the guard on `overlay_edit_hwnd` to take
+            // for a whole set, and no saved wndproc or provider outlives
+            // its control.
+            for ([_]?HWND{
+                host.overlay_label_hwnd,
+                host.overlay_edit_hwnd,
+                host.overlay_hint_hwnd,
+                host.overlay_preview_hwnd,
+                host.overlay_accept_hwnd,
+                host.overlay_cancel_hwnd,
+                host.palette_list_hwnd,
+            }) |control| try std.testing.expect(control == null);
+            for ([_]?*const anyopaque{
+                host.overlay_label_prev_proc,
+                host.overlay_edit_prev_proc,
+                host.overlay_hint_prev_proc,
+                host.overlay_preview_prev_proc,
+                host.overlay_button_prev_proc,
+            }) |proc| try std.testing.expect(proc == null);
+            try std.testing.expect(host.overlay_title_uia_provider == null);
+            try std.testing.expect(host.overlay_body_uia_provider == null);
+            try std.testing.expect(host.overlay_edit_uia_provider == null);
+
+            // The next open builds the whole set and opens the prompt.
+            refused_id = 0;
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+            for ([_]?HWND{ host.overlay_edit_hwnd, host.overlay_accept_hwnd, host.overlay_cancel_hwnd }) |control| {
+                const hwnd = control orelse return error.TestExpectedControl;
+                const style: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWL_STYLE))));
+                try std.testing.expect((style & c.WS_VISIBLE) != 0);
+            }
+            host.hideOverlay();
+        }
+    }.body);
+}
+
+test "win32 prompt_save_layout Enter on a focused button presses it once, and a held Enter presses nothing" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            App.test_named_layouts_root = root;
+            defer App.test_named_layouts_root = null;
+
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            // Enter's scan code, first press and auto-repeat (KF_REPEAT).
+            const enter_press: LPARAM = 0x001C0001;
+            const enter_repeat: LPARAM = enter_press | @as(LPARAM, c.KF_REPEAT);
+
+            // Save: a held Enter reaching the button presses nothing; a
+            // fresh one saves and closes the prompt.
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+            _ = try host.setOverlayEditText("held");
+            const accept = host.overlay_accept_hwnd.?;
+            _ = sys.SendMessageW(accept, c.WM_KEYDOWN, c.VK_RETURN, enter_repeat);
+            try std.testing.expectEqual(HostOverlayMode.save_layout, host.overlay_mode);
+            try std.testing.expect(!try testLayoutSaved(root, "held"));
+            _ = sys.SendMessageW(accept, c.WM_KEYDOWN, c.VK_RETURN, enter_press);
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expectEqualStrings("Layout saved.", host.banner_text orelse "");
+            try std.testing.expect(try testLayoutSaved(root, "held"));
+
+            // Cancel: Enter closes the prompt and writes nothing.
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .prompt_save_layout, {}));
+            _ = try host.setOverlayEditText("dropped");
+            _ = sys.SendMessageW(host.overlay_cancel_hwnd.?, c.WM_KEYDOWN, c.VK_RETURN, enter_press);
+            try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+            try std.testing.expect(!try testLayoutSaved(root, "dropped"));
+        }
+    }.body);
 }

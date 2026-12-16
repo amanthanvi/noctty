@@ -491,7 +491,9 @@ pub const BannerActions = enum {
     mode,
     /// A message set through `Host.setBanner`: a close button.
     close,
-    /// The update notice: Open Release and Dismiss.
+    /// A download is stopping. Only Dismiss is actionable.
+    update_cancelling,
+    /// The update notice: Open Release, Download or Cancel, plus Dismiss.
     update,
     /// The update notice for a verified staged update: Install and Dismiss.
     update_staged,
@@ -516,6 +518,7 @@ fn bannerButtonWidths(actions: BannerActions) BannerButtonWidths {
         .mode => .{},
         .close => .{ .dismiss = banner_close_width_base },
         .update => .{ .dismiss = banner_dismiss_width_base, .primary = banner_open_release_width_base },
+        .update_cancelling => .{ .dismiss = banner_dismiss_width_base },
         .update_staged => .{ .dismiss = banner_dismiss_width_base, .primary = banner_install_width_base },
     };
 }

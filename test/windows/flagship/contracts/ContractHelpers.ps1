@@ -126,6 +126,35 @@ function Get-YamlStepBlock {
     $stepMatches[0].Value
 }
 
+# A job's `steps:` sequence: the lines after its one job-level `steps:` key, up
+# to the next job-level key or the job's end. Get-YamlStepBlock alone scans
+# whatever text it is given, so over a whole job it also finds a `- name:` line
+# that sits in a block scalar of job metadata (`env:`, `concurrency:`), where
+# no step runs.
+function Get-YamlJobStepsText {
+    param(
+        [Parameter(Mandatory)] [string] $JobText,
+        [Parameter(Mandatory)] [string] $Source
+    )
+
+    $sequences = [regex]::Matches($JobText, '(?ms)^    steps:[ \t]*(?:#[^\r\n]*)?\r?\n(?<items>.*?)(?=^ {0,4}[^\s#]|\z)')
+    if ($sequences.Count -ne 1) {
+        throw "Expected exactly one job-level steps sequence; found $($sequences.Count): $Source"
+    }
+    $sequences[0].Groups['items'].Value
+}
+
+# Get-YamlStepBlock within the job's steps sequence only.
+function Get-YamlJobStepBlock {
+    param(
+        [Parameter(Mandatory)] [string] $JobText,
+        [Parameter(Mandatory)] [string] $Name,
+        [Parameter(Mandatory)] [string] $Source
+    )
+
+    Get-YamlStepBlock -Content (Get-YamlJobStepsText -JobText $JobText -Source $Source) -Name $Name -Source $Source
+}
+
 function Assert-DeferredZigFixtureExecution {
     param(
         [Parameter(Mandatory)] [string] $WorkflowText,
@@ -169,7 +198,7 @@ function Assert-DeferredZigFixtureExecution {
             '(?m)^        uses: mlugg/setup-zig@[^\s]+(?:\s+#.*)?\s*$' -or
         $setupStep -match $conditionalStepPattern -or
         $fullSuiteStep -notmatch
-            '(?m)^        run: zig build test -Demit-test-exe=true -Dcustom-shaders=true --summary all\s*$' -or
+            '(?m)^        run: zig build test -Demit-test-exe=true -Dcustom-shaders=true -Dtest-shards=4 --summary all --test-timeout 240s\s*$' -or
         $fullSuiteStep -match $conditionalStepPattern -or
         $setupIndex -lt 0 -or
         $fullSuiteIndex -le $setupIndex) {
@@ -179,7 +208,7 @@ function Assert-DeferredZigFixtureExecution {
         -Content $WorkflowText `
         -Name 'windows' `
         -Source $Source
-    if ($gateJob -notmatch '(?m)^    needs: \[[^\]]*\bchecks\b[^\]]*\btests\b[^\]]*\]\s*$' -or
+    if ($gateJob -notmatch '(?m)^    needs:\s*\[[^\]]*\bchecks\b[^\]]*\btests\b[^\]]*\]\s*$' -or
         $gateJob -notmatch '-Expect [^\r\n]*\bchecks:always\b[^\r\n]*\btests:tests\b') {
         throw 'The gate job must require both the checks job and the tests job.'
     }
@@ -616,161 +645,6 @@ function Assert-NamedReleasePreflightSplat {
     }
 }
 
-function Test-ReleaseInteractiveResultSelectionContract {
-    param([Parameter(Mandatory)] [string] $ScriptText)
-
-    $tokens = $null
-    $errors = $null
-    [void][System.Management.Automation.Language.Parser]::ParseInput(
-        $ScriptText,
-        [ref]$tokens,
-        [ref]$errors
-    )
-    if ($errors.Count -ne 0) { return $false }
-
-    $probeRoot = Join-Path ([System.IO.Path]::GetTempPath()) (
-        'noctty-release-selection-' + [Guid]::NewGuid().ToString('N')
-    )
-    $priorRunnerTemp = $env:RUNNER_TEMP
-    $priorRepository = $env:GH_REPOSITORY
-    $priorLastExitCode = $global:LASTEXITCODE
-    $script:releaseSelectionRunJson = $null
-    $script:releaseSelectionGitCalls = 0
-    $script:releaseSelectionGhCalls = 0
-    $script:releaseSelectionDownloadCalls = 0
-    $script:releaseSelectionHostCalls = 0
-
-    function git {
-        $script:releaseSelectionGitCalls++
-        $global:LASTEXITCODE = 0
-        'abc123'
-    }
-    function gh {
-        $script:releaseSelectionGhCalls++
-        $global:LASTEXITCODE = 0
-        if ($args.Count -ge 2 -and $args[0] -eq 'run' -and $args[1] -eq 'list') {
-            return $script:releaseSelectionRunJson
-        }
-        if ($args.Count -ge 1 -and $args[0] -eq 'api') {
-            return (@{
-                jobs = @(
-                    @{
-                        name = 'Windows 11 Interactive Composite'
-                        conclusion = 'success'
-                    }
-                )
-            } | ConvertTo-Json -Depth 5 -Compress)
-        }
-        if ($args.Count -ge 2 -and $args[0] -eq 'run' -and $args[1] -eq 'download') {
-            $script:releaseSelectionDownloadCalls++
-            return
-        }
-        throw "Unexpected gh probe arguments: $($args -join ' ')"
-    }
-    function Write-Host {
-        $script:releaseSelectionHostCalls++
-    }
-
-    function Write-SelectionResultFixture {
-        param(
-            [Parameter(Mandatory)] [string] $Directory,
-            [Parameter(Mandatory)] [string] $ScenarioId,
-            [Parameter(Mandatory)] [string] $Status
-        )
-        [System.IO.Directory]::CreateDirectory($Directory) | Out-Null
-        $payloadPath = Join-Path $Directory 'payload.bin'
-        [System.IO.File]::WriteAllBytes($payloadPath, [byte[]](1, 3, 5, 7))
-        $payloadHash = (Get-FileHash -LiteralPath $payloadPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        $result = [ordered]@{
-            scenario_id = $ScenarioId
-            status = $Status
-            implementation_commit = 'abc123'
-            workflow_run_id = '123'
-            artifacts = @(
-                [ordered]@{
-                    path = 'payload.bin'
-                    sha256 = $payloadHash
-                }
-            )
-        }
-        [System.IO.File]::WriteAllText(
-            (Join-Path $Directory 'result.json'),
-            ($result | ConvertTo-Json -Depth 8 -Compress)
-        )
-    }
-
-    function Invoke-SelectionFixture {
-        param([Parameter(Mandatory)] [bool] $DuplicateComposite)
-        $artifactRoot = Join-Path $probeRoot 'flagship-release-evidence-123'
-        if ([System.IO.Directory]::Exists($artifactRoot)) {
-            [System.IO.Directory]::Delete($artifactRoot, $true)
-        }
-        [System.IO.Directory]::CreateDirectory($artifactRoot) | Out-Null
-        Write-SelectionResultFixture -Directory (Join-Path $artifactRoot 'valid') -ScenarioId 'windows.interactive-win11.composite' -Status 'pass'
-        if ($DuplicateComposite) {
-            Write-SelectionResultFixture -Directory (Join-Path $artifactRoot 'duplicate') -ScenarioId 'windows.interactive-win11.composite' -Status 'pass'
-        } else {
-            Write-SelectionResultFixture -Directory (Join-Path $artifactRoot 'unrelated') -ScenarioId 'windows.interactive-win11.other' -Status 'fail'
-            $malformedDirectory = Join-Path $artifactRoot 'malformed'
-            [System.IO.Directory]::CreateDirectory($malformedDirectory) | Out-Null
-            [System.IO.File]::WriteAllText((Join-Path $malformedDirectory 'result.json'), '{')
-        }
-        $script:releaseSelectionRunJson = @(
-            @{
-                databaseId = 123
-                headSha = 'abc123'
-                conclusion = 'success'
-                status = 'completed'
-            }
-        ) | ConvertTo-Json -Depth 4 -Compress
-        $script:releaseSelectionGitCalls = 0
-        $script:releaseSelectionGhCalls = 0
-        $script:releaseSelectionDownloadCalls = 0
-        $script:releaseSelectionHostCalls = 0
-        $message = $null
-        try {
-            & ([scriptblock]::Create($ScriptText))
-        }
-        catch {
-            $message = $_.Exception.Message
-        }
-        return [pscustomobject]@{
-            Message = $message
-            GitCalls = $script:releaseSelectionGitCalls
-            GhCalls = $script:releaseSelectionGhCalls
-            DownloadCalls = $script:releaseSelectionDownloadCalls
-            HostCalls = $script:releaseSelectionHostCalls
-        }
-    }
-
-    try {
-        [System.IO.Directory]::CreateDirectory($probeRoot) | Out-Null
-        $env:RUNNER_TEMP = $probeRoot
-        $env:GH_REPOSITORY = 'amanthanvi/noctty'
-        $single = Invoke-SelectionFixture -DuplicateComposite $false
-        $duplicate = Invoke-SelectionFixture -DuplicateComposite $true
-        return $null -eq $single.Message -and
-            $single.GitCalls -eq 1 -and
-            $single.GhCalls -ge 3 -and
-            $single.DownloadCalls -eq 1 -and
-            $single.HostCalls -eq 1 -and
-            $duplicate.Message -like 'Release SHA abc123 has no successful interactive Win11 Test run*' -and
-            $duplicate.GitCalls -eq 1 -and
-            $duplicate.GhCalls -ge 3 -and
-            $duplicate.DownloadCalls -eq 1 -and
-            $duplicate.HostCalls -eq 0
-    }
-    finally {
-        $env:RUNNER_TEMP = $priorRunnerTemp
-        $env:GH_REPOSITORY = $priorRepository
-        $global:LASTEXITCODE = $priorLastExitCode
-        if ([System.IO.Directory]::Exists($probeRoot)) {
-            [System.IO.Directory]::Delete($probeRoot, $true)
-        }
-        Remove-Variable -Scope Script -Name releaseSelectionRunJson, releaseSelectionGitCalls, releaseSelectionGhCalls, releaseSelectionDownloadCalls, releaseSelectionHostCalls -ErrorAction SilentlyContinue
-    }
-}
-
 function Get-LogicalAndLeaves {
     param([Parameter(Mandatory)] [System.Management.Automation.Language.Ast] $Node)
 
@@ -828,7 +702,7 @@ function Test-CommandArgumentPair {
         @($Elements | Where-Object { $_ -ceq $Name }).Count -eq 1
 }
 
-function Test-ReleaseInteractiveSuccessPredicates {
+function Test-ReleaseTestRunGateScript {
     param(
         [Parameter(Mandatory)] [string] $ScriptText,
         [Parameter(Mandatory)] [string] $ExpectedScriptSha256
@@ -1668,7 +1542,16 @@ function Test-ForbiddenScriptMutationNode {
             $Node.Extent.Text -match '(?i)(?:alias|function|variable):'
     }
     if ($Node -is [System.Management.Automation.Language.AssignmentStatementAst]) {
-        return $Node.Left.Extent.Text -match '(?i)^\$(?:\{)?(?:global:|script:|local:|private:)?(?:alias|function|variable):'
+        # Any alias:, function: or variable: target, not only one at the start
+        # of the left-hand side: a type constraint ([scriptblock]${function:...})
+        # or a destructuring list puts it further in.
+        $providerTargets = @($Node.Left.FindAll({
+            param($target)
+            $target -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                $target.Extent.Text -match '(?i)^\$(?:\{)?(?:global:|script:|local:|private:)?(?:alias|function|variable):'
+        }, $true))
+        return $providerTargets.Count -ne 0 -or
+            $Node.Left.Extent.Text -match '(?i)^\$(?:\{)?(?:global:|script:|local:|private:)?(?:alias|function|variable):'
     }
     return $false
 }
@@ -1685,7 +1568,7 @@ function Assert-CommandResolutionContract {
     $mutators = @($Ast.FindAll({ param($node) Test-ForbiddenScriptMutationNode -Node $node }, $true))
     if ($mutators.Count -ne 0) { throw "Command resolution mutation is forbidden: $Context" }
     if (Test-CommandLoadingRequirement -Ast $Ast -Tokens $Tokens) {
-        throw "Command-loading #requires directive is forbidden: $Context"
+        throw "Command-loading #requires directive or using statement is forbidden: $Context"
     }
     $dotSources = @($Ast.FindAll({
         param($node)
@@ -1719,6 +1602,18 @@ function Test-CommandLoadingRequirement {
 
     if ($null -ne $Ast.ScriptRequirements -and
         @($Ast.ScriptRequirements.RequiredModules).Count -ne 0) {
+        return $true
+    }
+    # `using module` and `using assembly` load commands and types when the
+    # script is parsed, like #requires -Modules; `using namespace` loads nothing.
+    $loadingUsingKinds = @(
+        [System.Management.Automation.Language.UsingStatementKind]::Module,
+        [System.Management.Automation.Language.UsingStatementKind]::Assembly
+    )
+    if (@($Ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.UsingStatementAst] -and $node.UsingStatementKind -in $loadingUsingKinds
+    }, $true)).Count -ne 0) {
         return $true
     }
 
@@ -1835,4 +1730,17 @@ function Invoke-ContractScriptWithDeadline {
         return @($output)
     }
     finally { $shell.Dispose() }
+}
+
+# The text of a script without its comments, so a comment cannot satisfy or trip a pattern. Comments are found by
+# the PowerShell tokenizer, never by a regular expression, so a `#` inside a string stays.
+function Remove-PowerShellComments([string] $Text) {
+    $tokens = $null; $errors = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -ne 0) { throw 'A script does not parse.' }
+    $builder = [Text.StringBuilder]::new($Text)
+    foreach ($token in @($tokens | Where-Object { $_.Kind -eq 'Comment' } | Sort-Object { $_.Extent.StartOffset } -Descending)) {
+        [void]$builder.Remove($token.Extent.StartOffset, $token.Extent.EndOffset - $token.Extent.StartOffset)
+    }
+    return $builder.ToString()
 }
