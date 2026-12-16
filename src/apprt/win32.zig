@@ -31266,6 +31266,103 @@ test "win32 ordered tab reorder keeps active identity" {
     try std.testing.expectEqual(@as(usize, 0), movedIndexAfterReorder(0, 1, 3));
 }
 
+test "win32 swap_split moves a live pane across a nested split without moving its dividers" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host, .register = true },
+            .{ .storage = &surface_c, .host = &host, .register = true },
+        },
+        .shell_runtime_initialized = true,
+    });
+    defer session.deinit();
+
+    const Step = ShellProjectionSteps;
+    var window = try Step.openWindow(&app, &host, &.{&surface_a});
+    defer window.deinit();
+    const tab = &host.tabs.items[0];
+    const target: apprt.Target = .{ .surface = surface_a.core() };
+    try pushUndoAndRedoBranch(&surface_a.undo_stack, std.testing.allocator, 80);
+    try std.testing.expect(!try app.performAction(target, .swap_split, .left));
+    try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.redoDepth());
+
+    try Step.split(&app, tab, &surface_a, .right, &surface_b);
+    try Step.split(&app, tab, &surface_b, .down, &surface_c);
+    Step.focus(&app, &surface_a);
+    tab.tree.resizeInPlace(.root, 0.375);
+    const left = tab.findHandle(&surface_a).?;
+    const top = tab.findHandle(&surface_b).?;
+    const bottom = tab.findHandle(&surface_c).?;
+    const sequence = try paneDividerTestRecordNow(&host, &app, &surface_a, &surface_b);
+    {
+        const parent = try createTestHostWindow();
+        defer _ = sys.DestroyWindow(parent);
+        host.hwnd = parent;
+        defer host.hwnd = null;
+        var failing = std.testing.FailingAllocator.init(core_app.alloc, .{ .fail_index = 0 });
+        host.test_layout_alloc = failing.allocator();
+        defer host.test_layout_alloc = null;
+        try std.testing.expectError(error.OutOfMemory, app.performAction(target, .swap_split, .right));
+        try std.testing.expect(failing.has_induced_failure);
+        try Step.expectEqual(&app, &host, &surface_a);
+        try std.testing.expectEqual(left, tab.findHandle(&surface_a).?);
+        try std.testing.expectEqual(sequence, host.structural_undo_entries.items[0].sequence_id);
+        try std.testing.expect(host.history_floor <= sequence);
+        try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.redoDepth());
+        host.test_layout_alloc = null;
+
+        host.tab_buttons_dirty = false;
+        surface_a.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer surface_a.hwnd = null;
+        surface_b.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer surface_b.hwnd = null;
+        surface_c.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer surface_c.hwnd = null;
+        try host.layout();
+        const old_left = surface_a.placement.rect;
+        const old_top = surface_b.placement.rect;
+        try std.testing.expect(old_left.right <= old_top.left);
+        Surface.test_scrollbar_refresh_fails = &surface_a;
+        defer Surface.test_scrollbar_refresh_fails = null;
+        try std.testing.expect(try app.performAction(target, .swap_split, .right));
+        try std.testing.expect(surface_a.window_visible and surface_b.window_visible);
+        try std.testing.expectEqual(old_left, surface_b.placement.rect);
+        try std.testing.expectEqual(old_top, surface_a.placement.rect);
+    }
+    try std.testing.expectEqual(@as(usize, 0), host.structural_undo_entries.items.len);
+    try std.testing.expect(host.history_floor > sequence);
+    try Step.expectEqual(&app, &host, &surface_a);
+    try std.testing.expectEqual(top, tab.findHandle(&surface_a).?);
+    try std.testing.expectEqual(left, tab.findHandle(&surface_b).?);
+    try std.testing.expectEqual(bottom, tab.findHandle(&surface_c).?);
+    try std.testing.expectEqual(@as(f16, 0.375), tab.tree.nodes[0].split.ratio);
+    try std.testing.expectEqual(@as(usize, 0), surface_a.undo_stack.redoDepth());
+
+    tab.tree.zoom(top);
+    try std.testing.expect(try app.performAction(target, .swap_split, .down));
+    try Step.expectEqual(&app, &host, &surface_a);
+    try std.testing.expectEqual(bottom, tab.tree.zoomed.?);
+    try std.testing.expectEqual(top, tab.findHandle(&surface_c).?);
+    tab.tree.zoom(null);
+    // At the bottom edge, goto_split:down wraps back to the top.
+    try std.testing.expect(try app.performAction(target, .swap_split, .down));
+    try std.testing.expectEqual(top, tab.findHandle(&surface_a).?);
+    try Step.closePane(&app, tab, &surface_a);
+    try Step.expectEqual(&app, &host, &surface_c);
+}
+
 test "win32 goto_split out of a zoomed pane unzooms, or moves the zoom" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 

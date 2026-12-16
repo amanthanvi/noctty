@@ -8863,6 +8863,14 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             },
         ),
 
+        .swap_split => |direction| return try self.rt_app.performAction(
+            .{ .surface = self },
+            .swap_split,
+            switch (direction) {
+                inline else => |tag| @field(apprt.action.SplitDirection, @tagName(tag)),
+            },
+        ),
+
         .goto_window => |direction| return try self.rt_app.performAction(
             .{ .surface = self },
             .goto_window,

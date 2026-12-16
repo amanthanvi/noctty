@@ -5320,6 +5320,8 @@ pub const App = struct {
                 return try self.gotoSplitFallback(target, value);
             },
 
+            .swap_split => return try self.swapSplit(target, value),
+
             .resize_split => {
                 return try self.resizeSplitFallback(target, value);
             },
@@ -8624,6 +8626,43 @@ pub const App = struct {
         return true;
     }
 
+    fn swapSplit(self: *App, target: apprt.Target, direction: apprt.action.SplitDirection) !bool {
+        const surface = self.registry.findSurfaceForTarget(target) orelse return false;
+        const found = Host.findTabForSurface(surface) orelse return false;
+        const tree = &found.tab.tree;
+        if (!tree.isSplit()) return false;
+        const from = found.tab.findHandle(surface) orelse return false;
+        const to = (try tree.goto(self.core_app.alloc, from, .{ .spatial = switch (direction) {
+            inline else => |tag| @field(SplitTreeSurface.Spatial.Direction, @tagName(tag)),
+        } })) orelse return false;
+        const other = tree.nodes[to.idx()].leaf;
+        var next = try tree.swapLeaves(self.core_app.alloc, from, to);
+        defer next.deinit();
+        var prepared = if (self.shell_runtime_initialized) try self.shell_runtime.prepare(.{ .swap_panes = .{
+            .first = surface.shell_id orelse return error.MissingShellPane,
+            .second = other.shell_id orelse return error.MissingShellPane,
+        } }) else null;
+        defer if (prepared) |*txn| txn.deinit();
+
+        const host = found.host;
+        const tab = found.tab;
+        const focused = tab.focusedSurface() orelse return false;
+        // A swap changes the occupants, not the slots. Reserve them before committing.
+        var plan = try host.preparePaneLayout();
+        defer plan.deinit();
+        if (prepared) |*txn| try txn.commit(&self.shell_runtime);
+        std.mem.swap(SplitTreeSurface, &tab.tree, &next);
+        tab.focused = tab.findHandle(focused).?;
+        host.history_floor = @max(host.history_floor, self.next_undo_sequence);
+        const host_id = host.id;
+        defer if (self.registry.findHostById(host_id)) |live| retireHostHistory(live);
+        tab.clearRedoHistory();
+        if (prepared) |*txn| self.applyShellEffects(txn.effects(), .{});
+        self.auditShellNativeMapping("swap_split");
+        if (host.activeTab() == tab) host.layoutAfterSwap(plan, if (focused == other) surface else other);
+        return true;
+    }
+
     fn gotoSplitFallbackDirection(to: apprt.action.GotoSplit) ?apprt.action.GotoWindow {
         return switch (to) {
             .previous => .previous,
@@ -9536,7 +9575,7 @@ pub const App = struct {
 
     fn retireHostHistory(host: *Host) void {
         if (host.tryClearStructuralHistory(.normal)) return;
-        log.warn("tab move left undo history it could not dispose; it will not replay", .{});
+        log.warn("layout change left undo history it could not dispose; it will not replay", .{});
     }
 
     /// Before the move, for the `InvalidTransfer` retry only: a failure here

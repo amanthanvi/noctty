@@ -393,6 +393,7 @@ pub const Action = union(Key) {
     /// and apprts may ignore it, for example if the surface is in a
     /// split or the window is fullscreen.
     resize_window: ResizeWindow,
+    swap_split: SplitDirection,
 
     /// Sync with: ghostty_action_tag_e
     pub const Key = enum(c_int) {
@@ -475,6 +476,7 @@ pub const Action = union(Key) {
         program_status,
         goto_attention,
         resize_window,
+        swap_split,
 
         test "ghostty.h Action.Key" {
             try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
