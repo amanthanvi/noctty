@@ -641,6 +641,7 @@ fn messageSafeDuringModal(message: Message) bool {
             .report_title,
             .password_input,
             .selection_scroll_tick,
+            .viewport_changed,
             .present_surface,
             .window_visibility,
             .search_viewport_matches,
