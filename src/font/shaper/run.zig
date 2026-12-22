@@ -42,6 +42,7 @@ pub const TextRun = struct {
 pub const RunIterator = struct {
     hooks: font.Shaper.RunIteratorHook,
     opts: shape.RunOptions,
+    font_cache: ?*font.SharedGrid.FrameCache = null,
     i: usize = 0,
 
     pub fn next(self: *RunIterator, alloc: Allocator) !?TextRun {
@@ -232,7 +233,7 @@ pub const RunIterator = struct {
 
                 // Otherwise we need a fallback character. Prefer the
                 // official replacement character.
-                if (try self.opts.grid.getIndex(
+                if (try self.getIndex(
                     alloc,
                     0xFFFD, // replacement char
                     font_style,
@@ -240,7 +241,7 @@ pub const RunIterator = struct {
                 )) |idx| break :font_info .{ .idx = idx, .fallback = 0xFFFD };
 
                 // Fallback to space
-                if (try self.opts.grid.getIndex(
+                if (try self.getIndex(
                     alloc,
                     ' ',
                     font_style,
@@ -313,6 +314,20 @@ pub const RunIterator = struct {
         try self.hooks.addCodepoint(cp, cluster);
     }
 
+    fn getIndex(
+        self: *RunIterator,
+        alloc: Allocator,
+        cp: u32,
+        style: font.Style,
+        presentation: ?font.Presentation,
+    ) !?font.Collection.Index {
+        if (self.font_cache) |cache| {
+            assert(cache.grid == self.opts.grid);
+            return cache.getIndex(alloc, cp, style, presentation);
+        }
+        return self.opts.grid.getIndex(alloc, cp, style, presentation);
+    }
+
     /// Find a font index that supports the grapheme for the given cell,
     /// or null if no such font exists.
     ///
@@ -334,7 +349,7 @@ pub const RunIterator = struct {
             cell.codepoint() == 0 or
             cell.codepoint() == terminal.kitty.graphics.unicode.placeholder)
         {
-            return try self.opts.grid.getIndex(
+            return try self.getIndex(
                 alloc,
                 ' ',
                 style,
@@ -344,7 +359,7 @@ pub const RunIterator = struct {
 
         // Get the font index for the primary codepoint.
         const primary_cp: u32 = cell.codepoint();
-        const primary = try self.opts.grid.getIndex(
+        const primary = try self.getIndex(
             alloc,
             primary_cp,
             style,
@@ -371,7 +386,7 @@ pub const RunIterator = struct {
                     // to support the base presentation, since it is common for emoji
                     // fonts to support the base emoji with emoji presentation but not
                     // certain ZWJ-combined characters like the male and female signs.
-                    break :idx try self.opts.grid.getIndex(
+                    break :idx try self.getIndex(
                         alloc,
                         cp,
                         style,
@@ -393,7 +408,7 @@ pub const RunIterator = struct {
             // indexForCell stays inlined into next.
             if (search_presentation != .emoji or graphemes[0] == 0xFE0F) return null;
             search_presentation = null;
-            search_primary = try self.opts.grid.getIndex(
+            search_primary = try self.getIndex(
                 alloc,
                 primary_cp,
                 style,

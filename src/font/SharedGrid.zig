@@ -494,6 +494,46 @@ pub fn renderGlyph(
     return gop.value_ptr.*;
 }
 
+/// One cell rebuild can request the same font and glyph thousands of times.
+/// Keep copies of recent results on the renderer thread for this call only.
+/// The shared maps retain their entries for the life of the grid. A miss
+/// still goes through the usual locking, fallback and atlas growth paths.
+pub const FrameCache = struct {
+    const CacheTable = @import("../datastruct/main.zig").CacheTable;
+
+    grid: *SharedGrid,
+    indices: CacheTable(CodepointKey, ?Collection.Index, CodepointKey.Context, 128, 1) = .{ .context = .{} },
+    glyphs: CacheTable(GlyphKey, Render, GlyphKey.Context, 128, 1) = .{ .context = .{} },
+
+    pub fn getIndex(
+        self: *FrameCache,
+        alloc: Allocator,
+        cp: u32,
+        style: Style,
+        p: ?Presentation,
+    ) !?Collection.Index {
+        const key = CodepointKey.from(.{ .style = style, .codepoint = cp, .presentation = p });
+        if (self.indices.get(key)) |cached| return cached;
+        const index = try self.grid.getIndex(alloc, cp, style, p);
+        _ = self.indices.put(key, index);
+        return index;
+    }
+
+    pub fn renderGlyph(
+        self: *FrameCache,
+        alloc: Allocator,
+        index: Collection.Index,
+        glyph_index: u32,
+        opts: RenderOptions,
+    ) RenderGlyphError!Render {
+        const key = GlyphKey.from(.{ .index = index, .glyph = glyph_index, .opts = opts });
+        if (self.glyphs.get(key)) |cached| return cached;
+        const rendered = try self.grid.renderGlyph(alloc, index, glyph_index, opts);
+        _ = self.glyphs.put(key, rendered);
+        return rendered;
+    }
+};
+
 const CodepointKey = packed struct(u64) {
     codepoint: u32,
     style: Style,
@@ -753,6 +793,51 @@ test "getIndex: a Windows fallback face whose file is gone is treated as no font
     const key = CodepointKey.from(.{ .style = .regular, .codepoint = cp, .presentation = null });
     try testing.expectEqual(@as(??Collection.Index, @as(?Collection.Index, null)), grid.codepoints.get(key));
     try testing.expectEqual(null, try grid.getIndex(alloc, cp, .regular, null));
+}
+
+test "frame lookups distinguish colliding keys and retry a failed glyph" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+    var grid = try testGrid(.normal, alloc, lib);
+    defer grid.deinit(alloc);
+    var frame: FrameCache = .{ .grid = &grid };
+
+    const idx = (try frame.getIndex(alloc, 'A', .regular, null)).?;
+    // This key and 'A' map to the same slot. Keep a negative result
+    // distinct from a cache miss and never reuse the other key's value.
+    const missing = CodepointKey.from(.{ .codepoint = 'A' + 128, .style = .regular, .presentation = null });
+    try grid.codepoints.put(alloc, missing, null);
+    try testing.expectEqual(null, try frame.getIndex(alloc, missing.codepoint, .regular, null));
+    try testing.expect(frame.indices.get(missing) != null);
+    try testing.expectEqual(idx, (try frame.getIndex(alloc, 'A', .regular, null)).?);
+    try testing.expect(frame.indices.get(missing) == null);
+
+    const glyph = glyph: {
+        grid.lock.lockSharedUncancelable(testing.io);
+        defer grid.lock.unlockShared(testing.io);
+        const face = try grid.resolver.collection.getFace(idx);
+        break :glyph face.glyphIndex('A').?;
+    };
+    var opts: RenderOptions = .{ .grid_metrics = grid.metrics };
+    const key = GlyphKey.from(.{ .index = idx, .glyph = glyph, .opts = opts });
+    {
+        const tw = renderGlyph_tw;
+        defer tw.end(.reset) catch {};
+        tw.errorAlways(.get_presentation, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, frame.renderGlyph(alloc, idx, glyph, opts));
+        try testing.expect(frame.glyphs.get(key) == null);
+    }
+    const normal = try frame.renderGlyph(alloc, idx, glyph, opts);
+    try testing.expectEqual(normal, frame.glyphs.get(key).?);
+    try testing.expectEqual(try grid.renderGlyph(alloc, idx, glyph, opts), normal);
+    const count = grid.glyphs.count();
+    opts.thicken = true;
+    _ = try frame.renderGlyph(alloc, idx, glyph, opts);
+    try testing.expectEqual(count + 1, grid.glyphs.count());
+    opts.thicken = false;
+    try testing.expectEqual(normal, try frame.renderGlyph(alloc, idx, glyph, opts));
 }
 
 test "renderGlyph error after cache insert rolls back cache entry" {

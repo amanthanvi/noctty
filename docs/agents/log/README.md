@@ -172,7 +172,9 @@ Each item names an area file and the paths and symbols its entries cover.
   synchronized output, vsync, `RenderPass` viewport, cursor sprites,
   search highlights after a resize, the IME preedit and composition caret in
   `rebuildCells` and `State.Preedit.layout`, the glyph options `addGlyph` and
-  `addPreeditCell` pass), the unfocused-split dim
+  `addPreeditCell` pass), the per-rebuild font lookups
+  (`src/font/SharedGrid.zig` `FrameCache`, `src/font/shaper/run.zig`
+  `RunIterator`, `rebuildRow` in `src/renderer/generic.zig`), the unfocused-split dim
   (`split_dim`, `Host.syncSplitDim`), `win32/pixel_format.zig`, Windows font
   discovery (`src/font/discovery_windows.zig`: the registry scan, variable
   `wght` bounds, bold matching, `DiscoverIterator.nextForListing` and the
