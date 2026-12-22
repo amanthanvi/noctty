@@ -31296,6 +31296,7 @@ test "win32 swap_split moves a live pane across a nested split without moving it
     const target: apprt.Target = .{ .surface = surface_a.core() };
     try pushUndoAndRedoBranch(&surface_a.undo_stack, std.testing.allocator, 80);
     try std.testing.expect(!try app.performAction(target, .swap_split, .left));
+    try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.undoDepth());
     try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.redoDepth());
 
     try Step.split(&app, tab, &surface_a, .right, &surface_b);
@@ -31306,6 +31307,12 @@ test "win32 swap_split moves a live pane across a nested split without moving it
     const top = tab.findHandle(&surface_b).?;
     const bottom = tab.findHandle(&surface_c).?;
     const sequence = try paneDividerTestRecordNow(&host, &app, &surface_a, &surface_b);
+    try host.structural_redo_entries.append(std.testing.allocator, .{
+        .kind = .split_create,
+        .timestamp_ms = sys.GetTickCount64(),
+        .sequence_id = app.nextUndoSequence(),
+        .payload = .{ .split_create = .{ .source_surface = &surface_b, .created_surface = &surface_c, .detached = false } },
+    });
     {
         const parent = try createTestHostWindow();
         defer _ = sys.DestroyWindow(parent);
@@ -31319,7 +31326,9 @@ test "win32 swap_split moves a live pane across a nested split without moving it
         try Step.expectEqual(&app, &host, &surface_a);
         try std.testing.expectEqual(left, tab.findHandle(&surface_a).?);
         try std.testing.expectEqual(sequence, host.structural_undo_entries.items[0].sequence_id);
+        try std.testing.expectEqual(@as(usize, 1), host.structural_redo_entries.items.len);
         try std.testing.expect(host.history_floor <= sequence);
+        try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.undoDepth());
         try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.redoDepth());
         host.test_layout_alloc = null;
 
@@ -31342,12 +31351,16 @@ test "win32 swap_split moves a live pane across a nested split without moving it
         try std.testing.expectEqual(old_top, surface_a.placement.rect);
     }
     try std.testing.expectEqual(@as(usize, 0), host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), host.structural_redo_entries.items.len);
     try std.testing.expect(host.history_floor > sequence);
     try Step.expectEqual(&app, &host, &surface_a);
     try std.testing.expectEqual(top, tab.findHandle(&surface_a).?);
     try std.testing.expectEqual(left, tab.findHandle(&surface_b).?);
     try std.testing.expectEqual(bottom, tab.findHandle(&surface_c).?);
     try std.testing.expectEqual(@as(f16, 0.375), tab.tree.nodes[0].split.ratio);
+    // As a resize: a terminal's own undo (`clear_screen`, `reset`) does not
+    // depend on where its pane is, and only its redo goes.
+    try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.undoDepth());
     try std.testing.expectEqual(@as(usize, 0), surface_a.undo_stack.redoDepth());
 
     tab.tree.zoom(top);
@@ -31510,6 +31523,79 @@ test "win32 swap_split in a tab behind the front one swaps without a layout" {
     // The tab in front and its focused pane stay, and nothing behind it shows.
     try ShellProjectionSteps.expectEqual(&w.app, &w.host, &w.other);
     try std.testing.expect(!w.a.window_visible and !w.b.window_visible);
+}
+
+test "win32 swap_split goes where goto_split goes, and a pane in no live tab nowhere" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var w: SwapSplitTestTab = undefined;
+    try w.init();
+    defer w.deinit();
+    const sequence = try paneDividerTestRecordNow(&w.host, &w.app, &w.a, &w.b);
+    try std.testing.expect(!try w.app.performAction(.{ .surface = w.other.core() }, .swap_split, .right));
+    try w.expectOrder(&w.a, &w.b);
+    try std.testing.expectEqual(@as(usize, 1), w.host.structural_undo_entries.items.len);
+    try std.testing.expect(w.host.history_floor <= sequence);
+
+    // [A | (B / C)]: every direction from every pane, each from the same tab.
+    try ShellProjectionSteps.split(&w.app, w.tab(), &w.b, .down, &w.other);
+    const goto = [_]apprt.action.GotoSplit{ .left, .right, .up, .down };
+    const swap = [_]apprt.action.SplitDirection{ .left, .right, .up, .down };
+    for ([_]*Surface{ &w.a, &w.b, &w.other }) |pane| for (goto, swap) |to, direction| {
+        ShellProjectionSteps.focus(&w.app, pane);
+        const from = w.tab().focused;
+        try std.testing.expect(try w.app.performAction(.{ .surface = pane.core() }, .goto_split, to));
+        const neighbor = w.tab().focusedSurface().?;
+        const slot = w.tab().focused;
+        try std.testing.expect(neighbor != pane);
+
+        ShellProjectionSteps.focus(&w.app, pane);
+        try std.testing.expect(try w.app.performAction(.{ .surface = pane.core() }, .swap_split, direction));
+        try std.testing.expectEqual(slot, w.tab().findHandle(pane).?);
+        try std.testing.expectEqual(from, w.tab().findHandle(neighbor).?);
+        try ShellProjectionSteps.expectEqual(&w.app, &w.host, pane);
+        // Back again: the neighbor's own swap may go to another pane.
+        var back = try w.tab().tree.swapLeaves(std.testing.allocator, from, slot);
+        std.mem.swap(SplitTreeSurface, &w.tab().tree, &back);
+        back.deinit();
+        w.tab().focused = from;
+        var prepared = try w.app.shell_runtime.prepare(.{ .swap_panes = .{ .first = pane.shell_id.?, .second = neighbor.shell_id.? } });
+        defer prepared.deinit();
+        try prepared.commit(&w.app.shell_runtime);
+        try w.app.validateShellNativeMapping();
+    };
+}
+
+test "win32 undo history a swap_split could not dispose never replays" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var w: SwapSplitTestTab = undefined;
+    try w.init();
+    defer w.deinit();
+    // A closed tab, whose sessions its history entry keeps, that the model
+    // refuses to discard.
+    try ShellProjectionSteps.newTab(&w.app, &w.host, 2, &w.other, null);
+    ShellProjectionSteps.focus(&w.app, &w.a);
+    try std.testing.expect(w.host.closeTabInPlace(1));
+    const closed = &w.host.structural_undo_entries.items[0].payload.close_tab.tab.?;
+    const shell_id = closed.shell_id;
+    closed.shell_id = null;
+
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.a.core() }, .swap_split, .right));
+    try w.expectOrder(&w.b, &w.a);
+    try std.testing.expectEqual(@as(usize, 1), w.host.structural_undo_entries.items.len);
+    // Undo says so, and brings nothing back.
+    try std.testing.expect((try w.host.applyLatestStructuralUndo()) != null);
+    try std.testing.expectEqual(@as(usize, 1), w.host.tabs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), w.host.structural_undo_entries.items.len);
+
+    // Once the disposal can finish, an undo disposes the entry instead of
+    // replaying it.
+    w.host.structural_undo_entries.items[0].payload.close_tab.tab.?.shell_id = shell_id;
+    try std.testing.expect((try w.host.applyLatestStructuralUndo()) == null);
+    try std.testing.expectEqual(@as(usize, 1), w.host.tabs.items.len);
+    try std.testing.expect(!w.host.hasStructuralHistory());
+    try w.expectOrder(&w.b, &w.a);
 }
 
 test "win32 swap_split moves the tab's status to the pane now first in its tree" {
