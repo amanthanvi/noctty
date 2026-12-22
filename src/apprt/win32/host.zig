@@ -4405,6 +4405,14 @@ pub const Host = struct {
         try std.testing.expect(source.link_preview_surface == null);
         try std.testing.expect(source.link_preview_text == null);
         try std.testing.expect(pane.host == &target);
+
+        const closing = try std.testing.allocator.create(Surface);
+        closing.* = .{ .app = &app, .host = &source, .undo_stack = .init(std.testing.allocator), .docked_search = .{ .alloc = std.testing.allocator } };
+        app.session_restore_rollback_host = &source;
+        source.link_hover_surface = closing;
+        source.link_preview_surface = closing;
+        closing.destroy();
+        try std.testing.expect(source.link_hover_surface == null and source.link_preview_surface == null);
     }
 
     /// `surface`'s pane and the controls it keeps in its window (the
@@ -7261,8 +7269,10 @@ pub const Host = struct {
     const PreviewStamp = struct {
         output: u64,
         offset: usize,
-        width: u32,
-        height: u32,
+        size: @import("../../renderer.zig").Size,
+        cols: u32,
+        rows: u32,
+        epoch: u64,
         reporting: bool,
         shift: bool,
 
@@ -7272,8 +7282,10 @@ pub const Host = struct {
             return .{
                 .output = core.renderer_state.process_output_generation,
                 .offset = t.screens.active.pages.scrollbar().offset,
-                .width = core.size.screen.width,
-                .height = core.size.screen.height,
+                .size = core.size,
+                .cols = t.cols,
+                .rows = t.rows,
+                .epoch = t.screens.active.pages.page_serial_epoch,
                 .reporting = t.flags.mouse_event != .none,
                 .shift = t.flags.mouse_shift_capture == .true,
             };
@@ -7330,23 +7342,25 @@ pub const Host = struct {
             }
             if (self.link_preview_suspended) return self.hideLinkPreview();
         }
-        const pane = self.link_preview_surface orelse {
-            if (self.link_preview_pending) self.hideLinkPreview();
-            return;
-        };
-        if (self.overlay_mode != .none or pane.quick_select_session != null or
-            self.link_hover_surface != pane or self.link_preview_suspended or !pane.core_initialized)
-            return self.clearLinkHover(pane);
-
-        const state = &pane.core_surface.renderer_state;
-        if (!state.mutex.tryLock()) return;
-        const stamp = PreviewStamp.read(pane);
-        state.mutex.unlock();
-        if (!std.meta.eql(stamp, self.link_preview_stamp)) {
-            pane.core_surface.cancelLinkHover() catch |err| log.warn("link hover clear failed err={}", .{err});
-            return self.hideLinkPreview();
+        if (self.link_hover_surface) |hovered| {
+            if (self.overlay_mode != .none or hovered.quick_select_session != null)
+                return self.clearLinkHover(hovered);
         }
         if (!self.link_preview_pending) return;
+        const pane = self.link_preview_surface orelse return self.hideLinkPreview();
+        if (self.link_hover_surface != pane or self.link_preview_suspended or !pane.core_initialized)
+            return self.clearLinkHover(pane);
+
+        // Never drop a pending show. There is no timer to retry it until
+        // the child is visible. Recheck the link only when its inputs change.
+        const state = &pane.core_surface.renderer_state;
+        state.lockDemand();
+        const stamp = PreviewStamp.read(pane);
+        state.unlockDemand();
+        if (!std.meta.eql(stamp, self.link_preview_stamp)) {
+            pane.core_surface.refreshCurrentLink();
+            if (self.link_preview_surface == null) return self.hideLinkPreview();
+        }
         self.link_preview_pending = false;
         const changed = self.link_preview_changed;
         self.link_preview_changed = false;
@@ -7480,10 +7494,7 @@ pub const Host = struct {
         }
         if (rect_changed or !was_on_screen or side_changed)
             setLinkPreviewRegion(hwnd, self.previewCorner(rect.width(), rect.height()));
-        const became_visible = showLinkPreview(host_hwnd, hwnd, &self.link_preview_placement);
-        // A mode-only escape can arrive without an app wake or frame. While
-        // visible, wake the outer loop to compare the stamp even in that case.
-        if (became_visible and sys.SetTimer(hwnd, 1, 125, null) == 0) return self.hideLinkPreview();
+        const became_visible = showLinkPreview(host_hwnd, hwnd, &self.link_preview_placement) catch return self.hideLinkPreview();
         if (text_changed or rect_changed or became_visible or side_changed) {
             _ = sys.InvalidateRect(hwnd, null, 0);
         }
@@ -7491,8 +7502,9 @@ pub const Host = struct {
 
     // Once above the pane, leave the preview there. Otherwise each
     // layout raises the error banner and then the preview over it again.
-    fn showLinkPreview(parent: HWND, hwnd: HWND, placement: *ChildPlacement) bool {
+    fn showLinkPreview(parent: HWND, hwnd: HWND, placement: *ChildPlacement) !bool {
         if (!applyChildVisibility(hwnd, placement, true)) return false;
+        if (sys.SetTimer(hwnd, 1, 125, null) == 0) return lastError();
         raiseChildToTop(parent, hwnd);
         return true;
     }
@@ -7511,15 +7523,22 @@ pub const Host = struct {
         var placement: ChildPlacement = .{};
         _ = applyChildVisibility(preview, &placement, false);
         raiseChildToTop(parent, banner);
-        try std.testing.expect(showLinkPreview(parent, preview, &placement));
+        try std.testing.expect(try showLinkPreview(parent, preview, &placement));
         try std.testing.expect(sys.GetWindow(parent, c.GW_CHILD) == preview);
 
         raiseChildToTop(parent, banner);
-        try std.testing.expect(!showLinkPreview(parent, preview, &placement));
+        try std.testing.expect(!try showLinkPreview(parent, preview, &placement));
         try std.testing.expect(sys.GetWindow(parent, c.GW_CHILD) == banner);
         _ = applyChildVisibility(preview, &placement, false);
-        try std.testing.expect(showLinkPreview(parent, preview, &placement));
+        try std.testing.expect(try showLinkPreview(parent, preview, &placement));
         try std.testing.expect(sys.GetWindow(parent, c.GW_CHILD) == preview);
+        try std.testing.expect(sys.KillTimer(preview, 1) != 0);
+        try std.testing.expect(sys.SetTimer(preview, 1, 125, null) != 0);
+        host.link_preview_hwnd = preview;
+        host.link_preview_placement = placement;
+        host.link_preview_text = null;
+        host.hideLinkPreview();
+        try std.testing.expect(sys.KillTimer(preview, 1) == 0);
     }
 
     // Only the top corner toward the centre of the pane is rounded. GDI
@@ -7571,6 +7590,11 @@ pub const Host = struct {
         thread_role.assertWindowProc();
         if (child_window.windowData(Host, hwnd)) |host| {
             switch (msg) {
+                // A mode-only escape can arrive without an app wake or frame.
+                c.WM_TIMER => {
+                    if (host.link_preview_placement.visible) host.link_preview_pending = true;
+                    return 0;
+                },
                 c.WM_GETOBJECT => {
                     if (host.link_preview_uia_provider) |provider| {
                         if (win32_uia.returnChromeControlProvider(hwnd, wParam, lParam, provider)) |lr| return lr;
