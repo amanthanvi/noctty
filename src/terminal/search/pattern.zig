@@ -147,13 +147,15 @@ pub const Pattern = struct {
         if (comptime !build_options.oniguruma) unreachable;
         if (self.failed != null) return null;
 
+        var backwards = false;
         var search_start: usize = 0;
         var found: ?Span = null;
+        // Oniguruma resets the captures on every search. Reuse their
+        // storage while scanning overlapping candidates for the last hit.
+        var region: oni.Region = .{};
+        defer region.deinit();
         while (search_start <= h.text.len) {
-            var region: oni.Region = .{};
-            defer region.deinit();
-
-            self.search(h.text, search_start, &region) catch |err| switch (err) {
+            self.search(h.text, search_start, backwards, &region) catch |err| switch (err) {
                 error.Mismatch => break,
                 else => |failure_| {
                     log.warn("search pattern failed err={}", .{failure_});
@@ -169,12 +171,24 @@ pub const Pattern = struct {
             const start: usize = @intCast(starts[0]);
             const end: usize = @intCast(ends[0]);
             if (end <= start or self.touchesSyntheticEdge(h, start, end)) {
+                // A synthetic word edge may hide a valid earlier match.
+                // In that case let the forward scan apply the usual rules.
+                if (backwards) {
+                    backwards = false;
+                    continue;
+                }
                 search_start = start + 1;
                 continue;
             }
 
-            found = .{ .start = start, .len = end - start };
-            if (h.pick == .first) break;
+            const span: Span = .{ .start = start, .len = end - start };
+            if (backwards or h.pick == .first) return span;
+
+            // Keep Oniguruma's fast forward scan for misses. After the
+            // first hit, try a single backward search for the last literal.
+            // Regexes can depend on the search start (e.g. \G).
+            backwards = found == null and !self.options.regex;
+            found = span;
             search_start = start + 1;
         }
 
@@ -209,10 +223,13 @@ pub const Pattern = struct {
         self: *Pattern,
         text: []const u8,
         start: usize,
+        backwards: bool,
         region: *oni.Region,
     ) (Failure || error{Mismatch})!void {
         try find_tw.check(.search);
-        _ = self.regex.searchAdvancedWithParam(text, start, text.len, region, .{
+        const from = if (backwards) text.len else start;
+        const to = if (backwards) 0 else text.len;
+        _ = self.regex.searchAdvancedWithParam(text, from, to, region, .{
             .find_not_empty = true,
         }, &self.match_param) catch |err| return switch (err) {
             error.Mismatch => error.Mismatch,
@@ -557,6 +574,58 @@ test "whole-word regex edge sensitivity preserves embedded anchors" {
     try testing.expectEqual(null, testFind(p, "boo", .unknown, .none));
     try testing.expectEqual(null, testFind(p, "boo", .none, .{ .byte = 'x' }));
     try testing.expectEqual(null, testFind(p, "boo", .none, .unknown));
+}
+
+test "last literal preserves overlaps, word edges and UTF-8 byte offsets" {
+    if (comptime !build_options.oniguruma) return error.SkipZigTest;
+
+    const exact = try testPattern(.{ .needle = "éé", .options = .{ .case_sensitive = true } });
+    defer exact.destroy(testing.allocator);
+    const overlap: Pattern.Haystack = .{ .text = "ééé", .before = .none, .after = .none, .pick = .last };
+    try testing.expectEqual(Pattern.Span{ .start = 2, .len = 4 }, exact.find(overlap).?);
+    // A reverse window can end inside the last code point.
+    var truncated = overlap;
+    truncated.text = overlap.text[0..5];
+    try testing.expectEqual(Pattern.Span{ .start = 0, .len = 4 }, exact.find(truncated).?);
+
+    const word = try testPattern(.{ .needle = "cat", .options = .{ .whole_word = true } });
+    defer word.destroy(testing.allocator);
+    var edge: Pattern.Haystack = .{ .text = "CAT cat", .before = .none, .after = .unknown, .pick = .last };
+    try testing.expectEqual(Pattern.Span{ .start = 0, .len = 3 }, word.find(edge).?);
+    edge.before = .{ .byte = 'a' };
+    try testing.expectEqual(null, word.find(edge));
+    edge.after = .{ .byte = ' ' };
+    try testing.expectEqual(Pattern.Span{ .start = 4, .len = 3 }, word.find(edge).?);
+    edge.text = "CAT cat Cat";
+    edge.before = .none;
+    edge.after = .unknown;
+    try testing.expectEqual(Pattern.Span{ .start = 4, .len = 3 }, word.find(edge).?);
+
+    // An arbitrary regex still starts its first search at byte zero.
+    const anchored = try testPattern(.{ .needle = "\\Gcat", .options = .{ .regex = true } });
+    defer anchored.destroy(testing.allocator);
+    try testing.expectEqual(Pattern.Span{ .start = 0, .len = 3 }, anchored.find(.{
+        .text = "cat cat",
+        .before = .none,
+        .after = .none,
+        .pick = .last,
+    }).?);
+
+    // The rejected right edge falls back to a scan that hits a real
+    // retry limit. The failure must latch just as in the forward path.
+    const limited = try testPattern(.{ .needle = "a", .options = .{ .whole_word = true } });
+    defer limited.destroy(testing.allocator);
+    try limited.testSetSearchRetryLimit(1);
+    const text = "a ab ab a";
+    try testing.expectEqual(Pattern.Span{ .start = 0, .len = 1 }, testFind(limited, text, .none, .unknown).?);
+    try testing.expectEqual(null, limited.find(.{
+        .text = text,
+        .before = .none,
+        .after = .unknown,
+        .pick = .last,
+    }));
+    try testing.expectEqual(@as(?Pattern.Failure, error.RetryLimit), limited.failure());
+    try testing.expectEqual(null, testFind(limited, "a", .none, .none));
 }
 
 test "a run-time failure latches and finds nothing" {

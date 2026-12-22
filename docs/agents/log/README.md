@@ -115,7 +115,8 @@ Each item names an area file and the paths and symbols its entries cover.
   (`Page.moveCells`, `Page.clonePartialRowFrom`,
   `Row.SemanticPrompt.combine`), the scrollback search thread and its cached
   results (`ScreenSearch.pruneHistory`, `LiveNodes`), what a search window
-  copies at append (`SlidingWindow.append`, `AppendResult`), the regex,
+  copies at append (`SlidingWindow.append`, `AppendResult`), retained
+  search text (`SlidingWindow.pruneRetainingSuffix`), the regex,
   whole-word and case matcher and its run-time failure latch
   (`search/pattern.zig`: `Pattern`), one query over a terminal and its
   reports (`search/query_search.zig`: `QuerySearch.step`), the selection

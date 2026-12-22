@@ -80,8 +80,9 @@ pub const SlidingWindow = struct {
     /// ends on another. The length is always `needle.len * 2`.
     overlap_buf: []u8,
 
-    /// A linear copy of the unsearched data for `Pattern.find`, which
-    /// needs one contiguous haystack. `append` reserves it.
+    /// When nonempty, the last contiguous copy made for `Pattern.find`.
+    /// Matches only shrink the remaining range. Appending data or
+    /// resetting the offset must clear the copy. `append` reserves it.
     haystack_buf: std.ArrayListUnmanaged(u8) = .empty,
 
     /// The matcher for non-default query options, borrowed. Null runs the
@@ -186,6 +187,7 @@ pub const SlidingWindow = struct {
         while (meta_it.next()) |meta| meta.deinit(self.alloc);
         self.meta.clear();
         self.data.clear();
+        self.haystack_buf.clearRetainingCapacity();
         self.data_offset = 0;
     }
 
@@ -357,6 +359,8 @@ pub const SlidingWindow = struct {
             return null;
         }
 
+        // The retained suffix can include already searched bytes.
+        self.haystack_buf.clearRetainingCapacity();
         self.pruneRetainingSuffix(retain_len);
 
         self.assertIntegrity();
@@ -423,14 +427,25 @@ pub const SlidingWindow = struct {
         };
     }
 
-    /// The unsearched data in screen order, in the buffer `append`
-    /// reserved.
+    /// The unsearched data in screen order. Borrow contiguous forward
+    /// data directly, otherwise use the buffer reserved by `append`.
     fn buildHaystack(
         self: *SlidingWindow,
         first: []const u8,
         second: []const u8,
     ) []const u8 {
-        self.haystack_buf.clearRetainingCapacity();
+        // Until another append or a failed search, each match only
+        // advances the start in search order. The remaining range is a
+        // suffix in screen order for forward searches, a prefix for reverse.
+        if (self.direction == .forward and second.len == 0) return first;
+        const cached = self.haystack_buf.items;
+        if (cached.len > 0) {
+            const len = first.len + second.len;
+            return switch (self.direction) {
+                .forward => cached[cached.len - len ..],
+                .reverse => cached[0..len],
+            };
+        }
 
         switch (self.direction) {
             .forward => {
@@ -879,6 +894,7 @@ pub const SlidingWindow = struct {
         try self.chunk_buf.ensureTotalCapacity(self.alloc, self.meta.capacity());
         if (self.pattern != null) {
             try self.haystack_buf.ensureTotalCapacity(self.alloc, self.data.len() + written.len);
+            self.haystack_buf.clearRetainingCapacity();
         }
 
         // Append our new node to the circular buffer.
@@ -1369,23 +1385,28 @@ test "SlidingWindow reverse pattern haystack preserves offset across circular sp
     const alloc = testing.allocator;
     const p = try testPattern(.{ .needle = "abc", .options = .{ .regex = true } });
     defer p.destroy(alloc);
-    var w: SlidingWindow = try .initPattern(alloc, .reverse, "abc", p);
-    defer w.deinit();
+    for ([_]SlidingWindow.Direction{ .reverse, .forward }) |direction| {
+        var w: SlidingWindow = try .initPattern(alloc, direction, "abc", p);
+        defer w.deinit();
+        try w.data.ensureUnusedCapacity(alloc, 8);
+        w.data.appendSliceAssumeCapacity("123456");
+        w.data.deleteOldest(4);
+        w.data.appendSliceAssumeCapacity("abcdef");
 
-    try w.data.ensureUnusedCapacity(alloc, 8);
-    w.data.appendSliceAssumeCapacity("123456");
-    w.data.deleteOldest(4);
-    w.data.appendSliceAssumeCapacity("abcdef");
-    w.data_offset = 2;
-
-    const slices = w.data.getPtrSlice(w.data_offset, w.data.len() - w.data_offset);
-    try testing.expect(slices[0].len > 0);
-    try testing.expect(slices[1].len > 0);
-
-    // append reserves this; the data here was written directly.
-    try w.haystack_buf.ensureTotalCapacity(alloc, w.data.len());
-    const haystack = w.buildHaystack(slices[0], slices[1]);
-    try testing.expectEqualStrings("fedcba", haystack);
+        // append reserves this; the data here was written directly.
+        try w.haystack_buf.ensureTotalCapacity(alloc, w.data.len());
+        for (2..5) |offset| {
+            w.data_offset = offset;
+            const len = w.data.len() - offset;
+            const slices = w.data.getPtrSlice(offset, len);
+            if (offset == 2) try testing.expect(slices[0].len > 0 and slices[1].len > 0);
+            const expected = switch (direction) {
+                .forward => "abcdef"[offset - 2 ..],
+                .reverse => "fedcba"[0..len],
+            };
+            try testing.expectEqualStrings(expected, w.buildHaystack(slices[0], slices[1]));
+        }
+    }
 }
 
 test "SlidingWindow edge decision uses the page state captured at append" {
@@ -1496,6 +1517,43 @@ test "SlidingWindow reverse regex searches UTF-8 haystack in forward order" {
         .x = 12,
         .y = 0,
     } }, s.pages.pointFromPin(.active, sel.end).?);
+
+    const earlier = w.next().?.untracked();
+    try testing.expectEqual(0, earlier.start.x);
+    try testing.expectEqual(3, earlier.end.x);
+
+    // Refill before exhausting the previous scan.
+    w.clearAndRetainCapacity();
+    try s.testWriteString(" caf\xc3\xa9");
+    _ = try w.append(node);
+    try testing.expectEqual(14, w.next().?.untracked().start.x);
+}
+
+test "SlidingWindow reverse regex refreshes the haystack on append and after a miss" {
+    if (comptime !build_options.oniguruma) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const p = try testPattern(.{ .needle = "hit", .options = .{ .regex = true } });
+    defer p.destroy(alloc);
+    var w: SlidingWindow = try .initPattern(alloc, .reverse, "hit", p);
+    defer w.deinit();
+
+    var s = try Screen.init(testing.io, alloc, .{ .cols = 80, .rows = 24, .max_scrollback_bytes = 1000 });
+    defer s.deinit();
+    const rows = s.pages.pages.first.?.capacity().rows;
+    for (0..rows - 1) |_| try s.testWriteString("\n");
+    for (0..s.pages.cols) |_| try s.testWriteString("x");
+    try s.testWriteString("hit");
+    const first = s.pages.pages.first.?;
+    const second = first.next.?;
+    _ = try w.append(second);
+    try testing.expectEqual(second, w.next().?.startPin().node);
+
+    // Append before a miss, while the cached range is still populated.
+    _ = try w.append(first);
+    try testing.expect(w.next() == null);
+    // The retained suffix includes the hit again after the offset resets.
+    try testing.expectEqual(second, w.next().?.startPin().node);
 }
 
 test "SlidingWindow next does not allocate once pages are appended" {

@@ -64,6 +64,10 @@ pub const ScreenSearch = struct {
     history_results: std.ArrayList(FlattenedHighlight),
     active_results: std.ArrayList(FlattenedHighlight),
 
+    /// The pages against which we last validated history_results. Both
+    /// history writers discard this before changing any results.
+    validated_pages: ?LiveNodes = null,
+
     /// Monotonic marker for result-set changes that affect match-row markers.
     match_rows_revision: u64 = 0,
 
@@ -186,6 +190,7 @@ pub const ScreenSearch = struct {
 
     fn deinitInternal(self: *ScreenSearch, screen_valid: bool) void {
         const alloc = self.allocator();
+        self.forgetValidation();
         self.active.deinit();
         if (self.history) |*h| {
             if (screen_valid) {
@@ -515,13 +520,23 @@ pub const ScreenSearch = struct {
         self.selected = null;
     }
 
+    fn forgetValidation(self: *ScreenSearch) void {
+        if (self.validated_pages) |*live| live.deinit(self.allocator());
+        self.validated_pages = null;
+    }
+
     fn pruneHistory(self: *ScreenSearch) Allocator.Error!void {
         const results = self.history_results.items;
         if (results.len == 0) return;
 
         const alloc = self.allocator();
-        var live: LiveNodes = try .init(alloc, &self.screen.pages);
-        defer live.deinit(alloc);
+        const pages = &self.screen.pages;
+        if (self.validated_pages) |*live| {
+            if (live.unchanged(pages)) return;
+            self.forgetValidation();
+        }
+        self.validated_pages = try .init(alloc, pages);
+        const live = &self.validated_pages.?;
 
         // The selected match's index into the history results, if any. It
         // is cleared once that result is kept, so one left over was dropped.
@@ -563,7 +578,8 @@ pub const ScreenSearch = struct {
     /// Live page generations, answering `PageList.nodeIsValid` for many
     /// results at once. `nodeIsValid` walks the page list for every chunk,
     /// and pruneHistory runs on every refresh of a complete search under
-    /// the terminal lock, so this walks the list once, as NodeRows does.
+    /// the terminal lock. Recheck the live set once per refresh so unchanged
+    /// history needs no allocations or per-match work.
     const LiveNodes = struct {
         page_serial_epoch: u64,
         serials: std.AutoHashMapUnmanaged(*const PageList.List.Node, u64),
@@ -588,6 +604,19 @@ pub const ScreenSearch = struct {
 
         fn deinit(self: *LiveNodes, alloc: Allocator) void {
             self.serials.deinit(alloc);
+        }
+
+        /// Walk only live nodes. Stored keys may already have been freed
+        /// or reused, and the count alone misses replacements and renewals.
+        fn unchanged(self: *const LiveNodes, pages: *const PageList) bool {
+            if (self.page_serial_epoch != pages.page_serial_epoch) return false;
+            var count: usize = 0;
+            var it = pages.pages.first;
+            while (it) |node| : (it = node.next) {
+                if (self.serials.get(node) != node.serial) return false;
+                count += 1;
+            }
+            return count == self.serials.count();
         }
 
         fn isValid(self: *LiveNodes, node: *const PageList.List.Node, serial: u64) bool {
@@ -631,6 +660,7 @@ pub const ScreenSearch = struct {
     }
 
     fn tickHistory(self: *ScreenSearch) Allocator.Error!void {
+        self.forgetValidation();
         const history: *HistorySearch = if (self.history) |*h| h else {
             // No history to search, we're done.
             self.state = .complete;
@@ -670,6 +700,7 @@ pub const ScreenSearch = struct {
     ///
     /// The caller must hold the necessary locks to access the screen state.
     pub fn reloadActive(self: *ScreenSearch) Allocator.Error!void {
+        self.forgetValidation();
         // This check must precede all inspection of cached highlights and
         // searchers: column reflow may have freed every node they reference.
         if (try self.resetIfDimensionsChanged()) return;
@@ -2132,12 +2163,23 @@ test "prune keeps an older selected history match when a newer page is replaced"
     try testing.expectEqual(1, search.selected.?.idx);
     const older = search.history_results.items[1].startPin();
 
+    // A refresh can reuse this validation, but replacing a node without
+    // changing the number of pages must invalidate it.
+    try search.feed();
+    try testing.expect(search.validated_pages.?.unchanged(list));
     _ = try list.increaseCapacity(newer, null);
+    try testing.expect(!search.validated_pages.?.unchanged(list));
     try search.pruneHistory();
     try testing.expectEqual(1, search.history_results.items.len);
     try testing.expectEqual(0, search.selected.?.idx);
     try testing.expect(search.selectedMatch().?.startPin().eql(older));
     try testing.expect(search.selected.?.highlight.start.eql(older));
+
+    // Removing a complete page leaves the remaining generations alone.
+    list.eraseHistory(.{ .history = .{ .y = list.pages.first.?.rows() - 1 } });
+    try search.feed();
+    try testing.expectEqual(0, search.history_results.items.len);
+    try testing.expect(search.selected == null);
 }
 
 test "LiveNodes agrees with PageList.nodeIsValid" {
@@ -2179,10 +2221,14 @@ test "LiveNodes rejects a renewed layout on the same page" {
     const epoch = list.page_serial_epoch;
     const first_serial = first.serial;
     const old_serial = later.serial;
+    var previous: ScreenSearch.LiveNodes = try .init(alloc, &list);
+    defer previous.deinit(alloc);
+    try testing.expect(previous.unchanged(&list));
 
     try list.eraseRowBounded(.{ .active = .{} }, 1);
     try testing.expectEqual(later, list.pages.last.?);
     try testing.expectEqual(epoch, list.page_serial_epoch);
+    try testing.expect(!previous.unchanged(&list));
 
     var live: ScreenSearch.LiveNodes = try .init(alloc, &list);
     defer live.deinit(alloc);
@@ -2751,4 +2797,24 @@ test "feed after complete discovers prepended history pages" {
     try search.feed();
     try testing.expect(search.state.isComplete());
     try testing.expectEqual(5, search.matchesLen());
+
+    // A restored page may disappear between the locked feed and the
+    // unlocked scan. The live pages are then exactly as before, but the
+    // newly copied match still needs to be pruned.
+    {
+        var allocation = try list.allocatePage(.{ .cols = 10, .rows = 2 });
+        defer allocation.deinit();
+        const page = allocation.page();
+        page.size.rows = 2;
+        for ("Test", 0..) |c, x| page.getRowAndCell(x, 0).cell.* = .init(c);
+        try allocation.finalize(.prepend, .{});
+    }
+    try search.feed();
+    list.eraseHistory(.{ .history = .{ .y = 1 } });
+    try testing.expect(search.validated_pages.?.unchanged(list));
+    try search.tick();
+    try testing.expectEqual(6, search.matchesLen());
+    try search.searchAll();
+    try testing.expectEqual(5, search.matchesLen());
+    try testing.expectEqual(selected_idx, search.selected.?.idx);
 }
