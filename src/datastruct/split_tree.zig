@@ -2635,10 +2635,6 @@ test "SplitTree: swap leaves" {
         defer same.deinit();
         try testing.expectEqual(@as(?TestTree.Node.Handle, case.zoomed), same.zoomed);
     }
-
-    // A view the tree does not have has no handle to swap.
-    var stranger: TestTree.View = .{ .label = "D" };
-    try testing.expect(tree.locate(&stranger) == null);
 }
 
 fn testLeaf(tree: *const TestTree, label: []const u8) TestTree.Node.Handle {

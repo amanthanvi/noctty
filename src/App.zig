@@ -1385,18 +1385,11 @@ pub fn performAllAction(
     // A named layout is always a snapshot of the focused window. Global
     // bindings normally fan surface actions out to every surface, which would
     // rewrite the same layout once per pane and make iteration order observable.
-    if (action == .save_layout or action == .prompt_save_layout) {
-        if (self.focusedSurface()) |surface| {
-            _ = try surface.performBindingAction(action);
-        }
-        return;
-    }
-
     // `swap_split` moves the focused pane. Fanned out, every other pane would
     // swap as well: in a tab of two the second swap puts both back, with the
-    // undo history, and the sessions it kept, already gone. With no focused
-    // pane there is nothing to swap.
-    if (action == .swap_split) {
+    // undo history, and the sessions it kept, already gone. Without a focused
+    // surface there is nothing to save or to swap.
+    if (action == .save_layout or action == .prompt_save_layout or action == .swap_split) {
         if (self.focusedSurface()) |surface| {
             _ = try surface.performBindingAction(action);
         }
