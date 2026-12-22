@@ -31438,9 +31438,9 @@ test "win32 a global: swap_split from a key press at the app swaps the focused p
 }
 
 /// A `swap_split:right` binding with an `all:` or `global:` prefix, run the
-/// way `route` runs one, in a tab split A | B. Once per pane, the second swap
-/// would wrap and put the tab back as it was, with the undo history, and the
-/// sessions it kept, gone.
+/// way `route` runs one, in a tab split A | B. Once per pane, B, on the left
+/// after A's swap, would swap right with A and put the tab back as it was,
+/// with the undo history, and the sessions it kept, gone.
 fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
@@ -31466,8 +31466,10 @@ fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
         .hotkey, .app_key => "global:ctrl+shift+f9=swap_split:right",
     });
     const entry = bindings.getEvent(key).?;
-    const flags = entry.value_ptr.leaf.flags;
-    try std.testing.expect(if (route == .all) flags.all else flags.global);
+    // A single action's slice points into the generic leaf, so it needs a
+    // place of its own, as in `handleGlobalHotkey`.
+    const leaf = entry.value_ptr.leaf.generic();
+    try std.testing.expect(if (route == .all) leaf.flags.all else leaf.flags.global);
     try w.app.global_hotkeys.append(w.core_app.alloc, .{
         .id = 1,
         .trigger = entry.key_ptr.*,
@@ -31481,7 +31483,7 @@ fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
         w.core_app.focused_surface = focused;
         switch (route) {
             // What `Surface.dispatchLeaf` runs a prefixed binding through.
-            .all => w.core_app.performAllOwnedChain(&w.app, entry.value_ptr.leaf.generic().actionsSlice()),
+            .all => w.core_app.performAllOwnedChain(&w.app, leaf.actionsSlice()),
             // `WM_HOTKEY`.
             .hotkey => try std.testing.expect(w.app.takeGlobalHotkey(1)),
             // A key press while the app does not have the keyboard.

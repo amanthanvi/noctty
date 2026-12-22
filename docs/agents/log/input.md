@@ -23,7 +23,7 @@ See also:
 
 - 2026-12-22: SWAP-FANOUT: an action that works in every test can still cancel itself under `all:` or `global:`. `App.performAllAction` (`src/App.zig`)
   runs a `.surface`-scoped action once for each live pane, which suits an action that changes only its own pane. `swap_split` (#820) trades
-  two panes: in a tab split [A | B], A's `swap_split:right` gave [B | A], then B's own wrapped (`SplitTree.goto` wraps at the edge) and gave
+  two panes: in a tab split [A | B], A's `swap_split:right` gave [B | A], then B's own, now from the left, took A as its right neighbor and gave
   [A | B] back, and the first swap had already cleared the window's undo history, whose closed tabs' programs end with it. #820's test and CI
   passed because the test called `App.performAction` with a surface target, which skips the fan-out. Measured in unit tests on [A | B]: a
   `swap_split:right` run through `App.performAllOwnedChain` (what `Surface.dispatchLeaf` calls for either prefix), `takeGlobalHotkey` and the
