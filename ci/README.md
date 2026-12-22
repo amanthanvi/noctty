@@ -71,7 +71,8 @@ prefix into an undetected repeat.
 Both lints tokenize complete files before intersecting matches with added diff
 lines. Comments and string/character literals are opaque. A multiline match
 counts when any of its participating code tokens is on an added line. The
-tokenizer is the plan's measured `zigtok.py`, copied without changes.
+shared tokenizer in `zigtok.py` groups operators by their first character
+and checks the longest spellings first within each group.
 The separate span helper indexes brackets once, peels nested groups without
 repeated suffix scans, and keeps overlapping line spans compact. Malformed
 unclosed `@hasDecl` calls remain review flags; syntax validation belongs to Zig.

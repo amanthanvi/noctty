@@ -150,16 +150,19 @@ import bisect
 import bisect
 import collections
 import functools
-import importlib.util
+import gc
 import os
 import re
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True   # r32: loading zigtok.py writes no __pycache__ beside the installed tools
-_zspec = importlib.util.spec_from_file_location("zigtok", os.path.join(os.path.dirname(os.path.abspath(__file__)), "zigtok.py"))
-zigtok = importlib.util.module_from_spec(_zspec)
-_zspec.loader.exec_module(zigtok)   # r32: the one shared Zig token stream (zigtok.py), installed beside this tool
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zigtok
+from zig_sources import read_sources
+
+if __name__ == "__main__":
+    # Millions of acyclic tokens make frequent cycle scans expensive.
+    gc.set_threshold(100_000)
 
 for _stream in (sys.stdout, sys.stderr):   # r23: the report in UTF-8 whatever the console's code page
     _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -195,10 +198,6 @@ SKIP = re.compile(r"/gtk|macos|apprt/embedded\.zig")
 KW = {"if", "while", "for", "switch", "return", "try", "catch", "orelse", "fn", "struct", "union", "enum",
       "const", "var", "pub", "and", "or", "defer", "errdefer", "comptime", "inline", "test", "break", "continue",
       "unreachable", "undefined", "null", "true", "false", "error", "anytype", "type", "void", "bool", "self"}
-
-
-def git(*a):
-    return subprocess.run(["git", "-C", repo, *a], capture_output=True).stdout.decode("utf-8", "replace")
 
 
 def zig_unescape(s):
@@ -1624,21 +1623,10 @@ UNREADABLE = []   # r28 (round 27's lead note): spellings the normalizer cannot 
 TOOL_ERRORS = []  # r29: a lock-op token that landed in no bucket; any fails the run (exit 3)
 TOKENS = {}       # r29: per revision, every lock-op token by bucket
 for rev in revs:
-    files = [f for f in git("ls-tree", "-r", "--name-only", rev, "--", "src").splitlines()
-             if f.endswith(".zig") and not SKIP.search(f)]
-    if OVERLAY:
-        import os
-        for _root, _, _names in os.walk(OVERLAY):
-            for _n in _names:
-                _rel = os.path.relpath(os.path.join(_root, _n), OVERLAY).replace("\\", "/")
-                if _rel.endswith(".zig") and _rel not in files:
-                    files.append(_rel)
-    texts, unreadable = {}, []
-    for f in files:
-        _op = os.path.join(OVERLAY, f) if OVERLAY else None
+    texts, unreadable = read_sources(repo, rev, OVERLAY, SKIP, match_tracked=True), []
+    for f in texts:
         try:   # r27, r28: the one normalizer, before any pass reads a name; a spelling it cannot read fails the run
-            texts[f] = norm_quoted_idents(
-                open(_op, encoding="utf-8").read() if _op and os.path.exists(_op) else git("show", f"{rev}:{f}"), f)
+            texts[f] = norm_quoted_idents(texts[f], f)
         except Unreadable as e_:
             unreadable.append(f"{e_} (at {rev})")
     if unreadable:
@@ -1657,7 +1645,9 @@ for rev in revs:
 
     def toks_of(f_):
         if f_ not in ftoks:
-            tk_ = zigtok.split_lines_tokens(texts[f_])[0]
+            # The resolver needs the same normalized tokens for the site
+            # pass. It drops each file once its sites have been checked.
+            tk_ = resolver._toks(f_)
             ftoks[f_] = (tk_, tok_starts(tk_))
         return ftoks[f_]
     # ---- aliases (handles, struct flow, call flow)

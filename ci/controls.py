@@ -288,7 +288,7 @@ def read_fixture(d):
 
 INSTALL = ("controls.py", "role_compare3.py", "role_supervisor.py", "lock_inventory20.py", "thread_gate15.py",
            "soak_judge4.py", "residue_gate17.py", "zigtok.py", "bindcheck41.py", "zigast.py", "astdump.zig",
-           "selftest_jobs.py", "ciyaml.py")   # r23 (AL1) to r35: what 1A.5 installs in ci/, with the run spec, the reviewed table and
+           "selftest_jobs.py", "ciyaml.py", "zig_sources.py")   # r23 (AL1) to r35: what 1A.5 installs in ci/, with the run spec, the reviewed table and
 #                                the frozen fixture set (ci/fixture/, r28)
 SOAK_OK = [(m, "720", "134070000000000720", "yes") for m in range(1, 9)]
 SOAK_CLASS = "noctty-interactive-zig017-0123456789ab-soak-fast"   # r25: the launch helper's shape (Muse L2)

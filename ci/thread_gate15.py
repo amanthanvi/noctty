@@ -96,17 +96,20 @@ RENDERER-PLAIN-LOCK.
 """
 import collections
 import functools
+import gc
 import hashlib
-import importlib.util
 import os
 import re
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True   # r32: loading zigtok.py writes no __pycache__ beside the installed tools
-_zspec = importlib.util.spec_from_file_location("zigtok", os.path.join(os.path.dirname(os.path.abspath(__file__)), "zigtok.py"))
-zigtok = importlib.util.module_from_spec(_zspec)
-_zspec.loader.exec_module(zigtok)   # r32: the one shared Zig token stream (zigtok.py), installed beside this tool
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zigtok
+from zig_sources import read_sources
+
+if __name__ == "__main__":
+    # Millions of acyclic tokens make frequent cycle scans expensive.
+    gc.set_threshold(100_000)
 
 for _stream in (sys.stdout, sys.stderr):   # r23: the report in UTF-8 whatever the console's code page
     _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -130,25 +133,7 @@ LOOKUP = {"fork": ("fork", "all"), "1a": ("merged", "fork", "all"), "1b": ("merg
 ENFORCED = ("fork", "1a", "1b")
 
 
-def git(*a):
-    return subprocess.run(["git", "-C", repo, *a], capture_output=True).stdout.decode("utf-8", "replace")
-
-
-files = [f for f in git("ls-tree", "-r", "--name-only", rev, "--", "src").splitlines()
-         if f.endswith(".zig") and not SKIP.search(f)]
-if overlay:
-    for root, _, names in os.walk(overlay):
-        for n in names:
-            rel = os.path.relpath(os.path.join(root, n), overlay).replace("\\", "/")
-            if rel.endswith(".zig") and rel not in files:
-                files.append(rel)
-texts = {}
-for f in files:
-    op = os.path.join(overlay, f) if overlay else None
-    if op and os.path.exists(op):
-        texts[f] = open(op, encoding="utf-8").read()
-    else:
-        texts[f] = git("show", f"{rev}:{f}")
+texts = read_sources(repo, rev, overlay, SKIP, match_tracked=True)
 
 
 PLAIN_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -897,6 +882,10 @@ def thread_entries():
     io_arg = re.compile(r"(?<![\w.])(?:\w+\.)*io(?:\(\))?$|^io$")
     out = set()
     for (f, fn), spans in bodies.items():
+        # The index includes every word in the file. Avoid tokenizing an
+        # evicted file again if none can be a thread creation call.
+        if tokens[f].isdisjoint(ENTRY_WORDS):
+            continue
         for a, b, _ in spans:
             toks = file_toks(f)   # r35: the body's runs of the file's tokens, read with the file's tokens around them
             if not any(toks[q].text in ENTRY_WORDS for q in range(a, b + 1)):

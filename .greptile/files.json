@@ -505,6 +505,9 @@
         "scripts/ci-script-closure.ps1",
         "ci/role_compare3.py",
         "ci/controls.py",
+        "ci/zigast.py",
+        "ci/residue_gate17.py",
+        "ci/thread_gate_smoke.py",
         "src/os/xdg.zig"
       ]
     },
