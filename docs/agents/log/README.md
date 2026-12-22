@@ -777,7 +777,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `Io` task entries `spawn_targets` binds, `task_target`) with its
   controls `ci/test_thread_role_points.py`, the
   thread-role dumps' symboliser and the in-process compare
-  (`src/sync/symbolise.zig`, DbgHelp's `SymFromAddrW` and inline frames,
+  (`src/role_symboliser.zig` for the hidden GUI job, `src/sync/symbolise.zig`,
+  DbgHelp's `SymFromAddrW` and inline frames,
   `Session.locateSite` and `wrapper_skip`; `src/sync/compare.zig`, and the
   run compare `ci/role_compare3.py` with its controls in `ci/controls.py`;
   the table they read, `ci/lock-inventory-threads.tsv`, what its static

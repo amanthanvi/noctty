@@ -487,6 +487,7 @@
         "src/main.zig",
         "src/sync/isolated.zig",
         "src/apprt/win32/ipc_server.zig",
+        "src/role_symboliser.zig",
         "src/sync/symbolise.zig",
         "src/sync/compare.zig",
         "src/sync/io_tasks.zig",
