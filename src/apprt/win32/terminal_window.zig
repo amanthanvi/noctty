@@ -6215,9 +6215,10 @@ test "win32 link preview rechecks placement on font recreation without a layout"
     try session.init(.{ .core_app = &core_app, .app = &app, .hosts = &.{.{ .storage = &host }} });
     defer session.deinit();
     defer {
-        inline for (.{ "chrome_font", "preview_font", "titlebar_caption_icon_font", "titlebar_action_icon_font" }) |name| {
-            if (@field(host, name)) |font| _ = sys.DeleteObject(font);
-        }
+        if (host.chrome_font) |font| _ = sys.DeleteObject(font);
+        if (host.preview_font) |font| _ = sys.DeleteObject(font);
+        if (host.titlebar_caption_icon_font) |font| _ = sys.DeleteObject(font);
+        if (host.titlebar_action_icon_font) |font| _ = sys.DeleteObject(font);
     }
     const parent = try createTestHostWindow();
     defer _ = sys.DestroyWindow(parent);

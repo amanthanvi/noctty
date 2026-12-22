@@ -36,24 +36,56 @@ try {
     $surfaces = @([InteractiveWin11HostedLaunch]::SurfaceWindows($hosts[0], $process.Id))
     if ($surfaces.Count -ne 1) { throw 'The role-pairs terminal surface disappeared or is ambiguous.' }
 
-    # Posted WM_MOUSEMOVE with MK_CONTROL exercises the actual core and host.
-    # Moving onto blank space must fail the same visibility probe. Repeat the
-    # positive before testing WM_MOUSELEAVE so a missing child cannot pass.
-    foreach ($step in @(
-        @{ Msg = 0x200; Y = 8; Shown = $true },
-        @{ Msg = 0x200; Y = 120; Shown = $false },
-        @{ Msg = 0x200; Y = 8; Shown = $true },
-        @{ Msg = 0x2A3; Y = 0; Shown = $false }
-    )) {
-        $description = "link preview visible=$($step.Shown) after message $($step.Msg)"
-        $move = $step.Msg -eq 0x200
-        $keys = if ($move) { 8 } else { 0 }
-        $position = if ($move) { ($step.Y -shl 16) + 24 } else { 0 }
-        Invoke-InteractiveWin11PostMessage -Hwnd $surfaces[0] -Message $step.Msg -WParam ([UIntPtr]$keys) `
-            -LParam ([IntPtr]$position) -Deadline $deadline -Description $description -Process $process
-        Wait-InteractiveWin11Until -Deadline $deadline -Description $description -Process $process -Condition {
-            [InteractiveWin11HostedLaunch]::LinkPreviewVisible($hosts[0], $process.Id) -eq $step.Shown
+    # A posted move doesn't move the physical pointer. TrackMouseEvent can
+    # send WM_MOUSELEAVE before a poll sees the child. Observe SHOW and HIDE
+    # in order for this process and just this host's preview (control 1916).
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class LinkPreviewProbe {
+    delegate void Event(IntPtr hook, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time);
+    [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, Event callback, uint pid, uint tid, uint flags);
+    [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr parent, int id);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    static readonly Event callback = Observe;
+    static IntPtr host;
+    public static IntPtr Preview;
+    public static bool Hidden;
+    public static IntPtr Watch(IntPtr parent, uint pid) {
+        host = parent;
+        return SetWinEventHook(0x8002, 0x8003, IntPtr.Zero, callback, pid, 0, 0);
+    }
+    static void Observe(IntPtr hook, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time) {
+        if (obj != 0 || child != 0 || hwnd == IntPtr.Zero || hwnd != GetDlgItem(host, 1916)) return;
+        if (kind == 0x8002) { Preview = hwnd; Hidden = false; }
+        if (kind == 0x8003 && hwnd == Preview) Hidden = true;
+    }
+}
+'@
+    $hook = [LinkPreviewProbe]::Watch($hosts[0], $process.Id)
+    if ($hook -eq [IntPtr]::Zero) { throw 'Cannot observe link preview window events.' }
+    try {
+        # No preview can satisfy the positive oracle over a blank row.
+        Invoke-InteractiveWin11PostMessage -Hwnd $surfaces[0] -Message 0x200 -WParam ([UIntPtr]8) `
+            -LParam ([IntPtr]((120 -shl 16) + 65)) -Deadline $deadline -Description 'Ctrl over blank row' -Process $process
+        Start-Sleep -Milliseconds 300
+        [System.Windows.Forms.Application]::DoEvents()
+        if ([LinkPreviewProbe]::Preview -ne [IntPtr]::Zero) { throw 'Blank space showed a link preview.' }
+        Invoke-InteractiveWin11PostMessage -Hwnd $surfaces[0] -Message 0x200 -WParam ([UIntPtr]8) `
+            -LParam ([IntPtr]((8 -shl 16) + 65)) -Deadline $deadline -Description 'Ctrl over URL' -Process $process
+        Wait-InteractiveWin11Until -Deadline $deadline -Description 'link preview show' -Process $process -Condition {
+            [System.Windows.Forms.Application]::DoEvents()
+            [LinkPreviewProbe]::Preview -ne [IntPtr]::Zero
         }
+        Invoke-InteractiveWin11PostMessage -Hwnd $surfaces[0] -Message 0x2A3 -Deadline $deadline -Description 'leave pane' -Process $process
+        Wait-InteractiveWin11Until -Deadline $deadline -Description 'link preview hide' -Process $process -Condition {
+            [System.Windows.Forms.Application]::DoEvents()
+            [LinkPreviewProbe]::Hidden -and -not [LinkPreviewProbe]::IsWindowVisible([LinkPreviewProbe]::Preview)
+        }
+    } finally {
+        [void][LinkPreviewProbe]::UnhookWinEvent($hook)
     }
 
     if (-not $NoKey) {

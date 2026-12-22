@@ -2012,6 +2012,7 @@ test "isolated: surface key demand records every key callback acquisition from .
         };
         // Exercise the KAM read, modifier and hover update, encoder read
         // and post-encode typing path without writing to a child process.
+        surface.mouse.link_point = .{ .x = 0, .y = 0 };
         surface.readonly = true;
         try std.testing.expectEqual(.consumed, try surface.keyCallback(.{
             .key = .key_a,
@@ -2022,7 +2023,8 @@ test "isolated: surface key demand records every key callback acquisition from .
         return;
     }
     try expectKeyDemandPairs(@src(), &.{
-        .{ .key = "src/Surface.zig:keyCallback ui\n", .count = 3 },
+        .{ .key = "src/Surface.zig:keyCallback ui\n", .count = 2 },
+        .{ .key = "src/Surface.zig:refreshCurrentLink ui\n", .count = 1 },
         .{ .key = "src/Surface.zig:encodeKeyOpts ui\n", .count = 1 },
         .{ .key = "src/Surface.zig:modsChanged ui\n", .count = 1 },
     });
