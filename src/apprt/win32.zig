@@ -31512,6 +31512,26 @@ test "win32 swap_split in a tab behind the front one swaps without a layout" {
     try std.testing.expect(!w.a.window_visible and !w.b.window_visible);
 }
 
+test "win32 swap_split moves the tab's status to the pane now first in its tree" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var w: SwapSplitTestTab = undefined;
+    try w.init();
+    defer w.deinit();
+    defer w.a.program_status.deinit(std.testing.allocator);
+    defer w.b.program_status.deinit(std.testing.allocator);
+    // Both panes block: a tie, which the first leaf of the tree wins.
+    try sendProgramStatusForTest(&w.app, &w.a, "7501;state=blocked:app=claude");
+    try sendProgramStatusForTest(&w.app, &w.b, "7501;state=blocked:app=codex");
+    const before = tabStatusHeadline(w.tab()).?.surface;
+    const other = if (before == &w.a) &w.b else &w.a;
+    try std.testing.expectEqual(tabStatusKey(tabStatusHeadline(w.tab()).?), w.tab().status_key);
+
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.a.core() }, .swap_split, .right));
+    try std.testing.expectEqual(other, tabStatusHeadline(w.tab()).?.surface);
+    try std.testing.expectEqual(tabStatusKey(tabStatusHeadline(w.tab()).?), w.tab().status_key);
+}
+
 test "win32 a layout stops at the first pane whose control fails, and only a swap's goes on" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
