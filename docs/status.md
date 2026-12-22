@@ -391,8 +391,10 @@ Ctrl+hovering a link (or Ctrl+Shift+hovering while the program is
 receiving mouse reports) shows its URL at the bottom-left of that pane,
 moving to the bottom-right while the pointer covers that left-hand
 footprint. It leaves as soon as the pointer leaves the link or Ctrl is
-released. `link-previews` chooses whether the preview happens for every
-matched URL, only OSC 8 hyperlinks, or never.
+released. Output, scrolling or resizing can dismiss the preview to avoid
+showing an outdated URL. Move the pointer over the link to show it again.
+`link-previews` chooses whether to preview every matched URL, only OSC 8
+hyperlinks, or none.
 
 ### Status bar
 

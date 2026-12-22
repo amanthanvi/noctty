@@ -371,6 +371,13 @@ public static class InteractiveWin11HostedLaunch {
         return found.ToArray();
     }
 
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr host, int id);
+    public static bool LinkPreviewVisible(IntPtr host, int pid) {
+        if (!IsWindowOf(host, pid, "noctty.win32.host")) throw new InvalidOperationException("Lost preview host");
+        IntPtr child = GetDlgItem(host, 1916);
+        return child != IntPtr.Zero && IsWindowVisible(child);
+    }
+
     public static IntPtr[] SurfaceWindows(IntPtr host, int pid) {
         var found = new System.Collections.Generic.List<IntPtr>();
         if (IsWindowOf(host, pid, "noctty.win32.host")) {

@@ -19,7 +19,7 @@ $launchArgs = @(Get-InteractiveWin11LaunchArguments -Layout $layout) + @('--conf
 # cmd expands $E to ESC and $G to >. Its prompt changes the host title through the PTY,
 # so seeing the private marker proves shell output reached noctty before the key is posted.
 $promptTitle = 'noctty-role-prompt-' + $layout.SandboxId
-$env:PROMPT = '$E]2;' + $promptTitle + '$E\$G'
+$env:PROMPT = '$E[2J$E[Hhttps://preview.invalid/link $E]2;' + $promptTitle + '$E\$G'
 $process = Start-InteractiveWin11HostedProcess -FilePath $exePath -ArgumentList $launchArgs -WorkingDirectory $repoRoot `
     -RedirectStandardError (Join-Path $layout.Logs 'role-pairs-stderr.log')
 $processHandle = $process.Handle
@@ -35,6 +35,26 @@ try {
     if ($hosts.Count -ne 1) { throw 'The role-pairs host disappeared or is ambiguous.' }
     $surfaces = @([InteractiveWin11HostedLaunch]::SurfaceWindows($hosts[0], $process.Id))
     if ($surfaces.Count -ne 1) { throw 'The role-pairs terminal surface disappeared or is ambiguous.' }
+
+    # Posted WM_MOUSEMOVE with MK_CONTROL exercises the actual core and host.
+    # Moving onto blank space must fail the same visibility probe. Repeat the
+    # positive before testing WM_MOUSELEAVE so a missing child cannot pass.
+    foreach ($step in @(
+        @{ Msg = 0x200; Y = 8; Shown = $true },
+        @{ Msg = 0x200; Y = 120; Shown = $false },
+        @{ Msg = 0x200; Y = 8; Shown = $true },
+        @{ Msg = 0x2A3; Y = 0; Shown = $false }
+    )) {
+        $description = "link preview visible=$($step.Shown) after message $($step.Msg)"
+        $move = $step.Msg -eq 0x200
+        $keys = if ($move) { 8 } else { 0 }
+        $position = if ($move) { ($step.Y -shl 16) + 24 } else { 0 }
+        Invoke-InteractiveWin11PostMessage -Hwnd $surfaces[0] -Message $step.Msg -WParam ([UIntPtr]$keys) `
+            -LParam ([IntPtr]$position) -Deadline $deadline -Description $description -Process $process
+        Wait-InteractiveWin11Until -Deadline $deadline -Description $description -Process $process -Condition {
+            [InteractiveWin11HostedLaunch]::LinkPreviewVisible($hosts[0], $process.Id) -eq $step.Shown
+        }
+    }
 
     if (-not $NoKey) {
         Invoke-InteractiveWin11PostLetter -Hwnd $surfaces[0] -VirtualKey 0x41 -Deadline $deadline -Process $process
