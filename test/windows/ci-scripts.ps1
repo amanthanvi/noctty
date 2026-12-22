@@ -1245,9 +1245,9 @@ try {
         Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/$file") -Destination (Join-Path $ranRepo 'scripts')
     }
     [IO.File]::WriteAllText((Join-Path $ranRepo 'AGENTS.md'), 'fixture')
-    foreach ($file in 'one.json', 'two.json') {
-        [IO.File]::WriteAllText((Join-Path $ranRepo $file), '{"DX_MARKER":?}')
-    }
+    [IO.File]::WriteAllText((Join-Path $ranRepo 'one.json'), '{"DX_MARKER":?}')
+    # Node can quote this input in the error. It is not a parser offset.
+    [IO.File]::WriteAllText((Join-Path $ranRepo 'two.json'), 'position 97431')
     foreach ($fallback in $false, $true) {
         if ($fallback) {
             # Hide Node only inside the disposable checker's process.
@@ -1255,7 +1255,7 @@ try {
         }
         $output = & pwsh -NoProfile -NonInteractive -File (Join-Path $ranRepo 'scripts/check-source-format.ps1') 2>&1
         $report = Join-RanOutput $output
-        Assert-True ($LASTEXITCODE -eq 1 -and $report -like '*one.json: invalid JSON*' -and $report -like '*two.json: invalid JSON*' -and $report -notlike '*DX_MARKER*') "The format check must name both invalid files without printing their contents (fallback=$fallback)."
+        Assert-True ($LASTEXITCODE -eq 1 -and $report -like '*one.json: invalid JSON*' -and $report -like '*two.json: invalid JSON*' -and $report -notmatch 'DX_MARKER|97431') "The format check must name both invalid files without printing their contents (fallback=$fallback)."
     }
 
     Assert-True (@($ranHere.Keys) -contains 'temp-makes-8dot3-names' -and @($ranHere.Keys) -contains 'font:Noto Serif Tibetan' -and $ranHere['env:NOCTTY_RUN_LOCAL_PATH_SWEEP'] -cin @('unset', '1', 'other')) 'The capture records the facts the environment-dependent tests read.'

@@ -40,8 +40,8 @@ const failures = [];
 paths.forEach((path, index) => {
     try { JSON.parse(fs.readFileSync(path, 'utf8')); }
     catch (err) {
-        // Some Node versions include file contents in the syntax error.
-        const position = err.message.match(/position \d+(?: \(line \d+ column \d+\))?/);
+        // Quoted input can mimic a position. Only use a trailing parser location.
+        const position = err.message.match(/position \d+(?: \(line \d+ column \d+\))?$/);
         const reason = err.code || (position ? position[0] : 'invalid syntax');
         failures.push({ index, reason });
     }
