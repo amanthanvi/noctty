@@ -8659,7 +8659,7 @@ pub const App = struct {
         const host = found.host;
         const tab = found.tab;
         const focused = tab.focusedSurface() orelse return false;
-        var layout = try host.prepareSwapLayout(if (focused == other) surface else other);
+        var layout = try host.prepareSwapLayout();
         defer if (layout) |*plan| plan.deinit();
         if (prepared) |*txn| try txn.commit(&self.shell_runtime);
         std.mem.swap(SplitTreeSurface, &tab.tree, &next);

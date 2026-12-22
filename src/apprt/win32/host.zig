@@ -5510,16 +5510,20 @@ pub const Host = struct {
     /// each other (`WM_SHOWWINDOW` comes before the change, at the rect the
     /// window still has). And when one on screen has moved over the other.
     const PaneShowRecorder = struct {
-        var panes: [2]?HWND = .{ null, null };
-        var previous: [2]?*const anyopaque = .{ null, null };
+        var panes: [3]?HWND = @splat(null);
+        var previous: [3]?*const anyopaque = @splat(null);
         var overlapped: bool = false;
+        /// Which of them were hidden, by their order in `install`.
+        var hidden: [3]bool = @splat(false);
 
-        fn install(first: HWND, second: HWND) void {
-            panes = .{ first, second };
+        fn install(stand_ins: []const HWND) void {
+            panes = @splat(null);
             overlapped = false;
-            for (panes, 0..) |pane, i| {
+            hidden = @splat(false);
+            for (stand_ins, 0..) |pane, i| {
+                panes[i] = pane;
                 const old = sys.SetWindowLongPtrW(
-                    pane.?,
+                    pane,
                     c.GWLP_WNDPROC,
                     @as(LONG_PTR, @intCast(@intFromPtr(&proc))),
                 );
@@ -5534,20 +5538,185 @@ pub const Host = struct {
             {
                 var mine: RECT = undefined;
                 _ = sys.GetWindowRect(hwnd, &mine);
-                for (panes) |other| {
-                    if (other.? == hwnd or sys.IsWindowVisible(other.?) == 0) continue;
+                for (panes) |pane| {
+                    const other = pane orelse continue;
+                    if (other == hwnd or sys.IsWindowVisible(other) == 0) continue;
                     var theirs: RECT = undefined;
-                    _ = sys.GetWindowRect(other.?, &theirs);
+                    _ = sys.GetWindowRect(other, &theirs);
                     if (mine.left < theirs.right and theirs.left < mine.right and
                         mine.top < theirs.bottom and theirs.top < mine.bottom) overlapped = true;
                 }
             }
             for (panes, 0..) |pane, i| {
-                if (pane.? == hwnd) return sys.CallWindowProcW(previous[i], hwnd, msg, wParam, lParam);
+                if (pane == hwnd and msg == c.WM_SHOWWINDOW and wParam == 0) hidden[i] = true;
+                if (pane == hwnd) return sys.CallWindowProcW(previous[i], hwnd, msg, wParam, lParam);
             }
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         }
     };
+
+    /// A tab split C | A | B, made by splitting B off A to the right and then
+    /// C to the left, on screen with every pane in its slot.
+    const SwapOrderTest = struct {
+        core_app: CoreApp = undefined,
+        app: App = undefined,
+        host: Host = undefined,
+        a: Surface = undefined,
+        b: Surface = undefined,
+        c_pane: Surface = undefined,
+        session: TestSession = .{},
+        window: BannerTestWindow = undefined,
+
+        fn init(self: *SwapOrderTest) !void {
+            self.* = .{};
+            try self.session.init(.{
+                .core_app = &self.core_app,
+                .app = &self.app,
+                .hosts = &.{.{ .storage = &self.host, .register = true }},
+                .surfaces = &.{
+                    .{ .storage = &self.a, .host = &self.host, .register = true },
+                    .{ .storage = &self.b, .host = &self.host, .register = true },
+                    .{ .storage = &self.c_pane, .host = &self.host, .register = true },
+                },
+                .tabs = &.{.{ .host = &self.host, .surface = &self.a, .id = 1 }},
+            });
+            errdefer self.session.deinit();
+            self.window = try BannerTestWindow.init(&self.host);
+            errdefer self.window.deinit(&self.host);
+            _ = sys.ShowWindow(self.window.parent, c.SW_SHOWNOACTIVATE);
+            const panes = self.surfaces();
+            for (panes) |surface| surface.hwnd = try createTestChromeChild(self.window.parent, prompt_label_class);
+            try self.split(&self.b, .right);
+            try self.split(&self.c_pane, .left);
+            self.focus(&self.a);
+            try self.host.layout();
+            PaneShowRecorder.install(&.{ self.a.hwnd.?, self.b.hwnd.?, self.c_pane.hwnd.? });
+        }
+
+        fn deinit(self: *SwapOrderTest) void {
+            Surface.test_scrollbar_refresh_fails = null;
+            self.host.test_layout_alloc = null;
+            for (self.surfaces()) |surface| surface.hwnd = null;
+            if (self.host.cached_window_title) |value| std.testing.allocator.free(value);
+            self.host.cached_window_title = null;
+            self.window.deinit(&self.host);
+            self.session.deinit();
+        }
+
+        fn surfaces(self: *SwapOrderTest) [3]*Surface {
+            return .{ &self.a, &self.b, &self.c_pane };
+        }
+
+        fn split(self: *SwapOrderTest, view: *Surface, direction: SplitTreeSurface.Split.Direction) !void {
+            var inserted = try SplitTreeSurface.init(std.testing.allocator, view);
+            defer inserted.deinit();
+            const tab = &self.host.tabs.items[0];
+            const next = try tab.tree.split(std.testing.allocator, tab.findHandle(&self.a).?, direction, 0.5, &inserted);
+            tab.tree.deinit();
+            tab.tree = next;
+        }
+
+        fn focus(self: *SwapOrderTest, pane: *Surface) void {
+            const tab = &self.host.tabs.items[0];
+            tab.focused = tab.findHandle(pane).?;
+        }
+
+        fn setWidth(self: *SwapOrderTest, width: i32) !void {
+            try std.testing.expect(sys.SetWindowPos(self.window.parent, null, 0, 0, width, 240, c.SWP_NOMOVE | c.SWP_NOZORDER | c.SWP_NOACTIVATE) != 0);
+        }
+
+        fn swap(self: *SwapOrderTest, pane: *Surface, direction: apprt.action.SplitDirection) !void {
+            try std.testing.expect(try self.app.performAction(.{ .surface = pane.core() }, .swap_split, direction));
+        }
+
+        /// Every pane on screen in its slot, left to right, and none over
+        /// another now or on the way.
+        fn expectSettled(self: *SwapOrderTest, panes: [3]*Surface) !void {
+            try std.testing.expect(!PaneShowRecorder.overlapped);
+            var client: RECT = undefined;
+            _ = sys.GetClientRect(self.window.parent, &client);
+            for (panes, 0..) |pane, i| {
+                try std.testing.expect(sys.IsWindowVisible(pane.hwnd.?) != 0);
+                const right = if (i + 1 < panes.len) panes[i + 1].placement.rect.left else client.right;
+                try std.testing.expect(pane.placement.rect.right <= right);
+            }
+            try std.testing.expectEqual(client.right, panes[2].placement.rect.right);
+            // Nothing is left for the next layout to move.
+            const before = [_]RECT{ self.a.placement.rect, self.b.placement.rect, self.c_pane.placement.rect };
+            Surface.test_scrollbar_refresh_fails = null;
+            try self.host.layout();
+            for (self.surfaces(), before) |pane, rect| try std.testing.expectEqual(rect, pane.placement.rect);
+        }
+    };
+
+    test "a pane swap in a window shrunk since its last layout shows no pane over another" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(struct {
+            fn body() !void {
+                var w: SwapOrderTest = undefined;
+                try w.init();
+                defer w.deinit();
+                try w.setWidth(240);
+                var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+                w.host.test_layout_alloc = failing.allocator();
+                try std.testing.expectError(error.OutOfMemory, w.host.layout());
+                w.host.test_layout_alloc = null;
+                // B is no part of the swap, and has to move all the same.
+                try w.swap(&w.a, .left);
+                try w.expectSettled(.{ &w.a, &w.c_pane, &w.b });
+                // The focused pane is never off screen, which would take the
+                // keyboard from it.
+                try std.testing.expectEqual([3]bool{ false, true, true }, PaneShowRecorder.hidden);
+
+                // With every pane in its slot, one that stays put stays up.
+                PaneShowRecorder.hidden = @splat(false);
+                try w.swap(&w.a, .right);
+                try w.expectSettled(.{ &w.c_pane, &w.a, &w.b });
+                try std.testing.expectEqual([3]bool{ false, false, true }, PaneShowRecorder.hidden);
+            }
+        }.body);
+    }
+
+    test "a pane swap after a layout stopped half way shows no pane over another" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(struct {
+            fn body() !void {
+                var w: SwapOrderTest = undefined;
+                try w.init();
+                defer w.deinit();
+                w.focus(&w.b);
+                try w.setWidth(480);
+                Surface.test_scrollbar_refresh_fails = &w.b;
+                try std.testing.expectError(error.TestScrollbarRefreshFailed, w.host.layout());
+                Surface.test_scrollbar_refresh_fails = null;
+                // To the right of B is C, around the edge.
+                try w.swap(&w.b, .right);
+                try w.expectSettled(.{ &w.b, &w.a, &w.c_pane });
+            }
+        }.body);
+    }
+
+    test "a pane swap while zoomed leaves no pane over another when the zoom ends" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(struct {
+            fn body() !void {
+                for ([_]bool{ false, true }) |swaps| {
+                    var w: SwapOrderTest = undefined;
+                    try w.init();
+                    defer w.deinit();
+                    const tab = &w.host.tabs.items[0];
+                    tab.tree.zoom(tab.focused);
+                    try w.host.layout();
+                    if (swaps) try w.swap(&w.a, .right);
+                    // `goto_split` ends the zoom. Its layout stops at A, and
+                    // it brings up the others all the same, where they are.
+                    Surface.test_scrollbar_refresh_fails = &w.a;
+                    try std.testing.expect(try w.app.performAction(.{ .surface = w.a.core() }, .goto_split, .left));
+                    try w.expectSettled(if (swaps) .{ &w.c_pane, &w.b, &w.a } else .{ &w.c_pane, &w.a, &w.b });
+                }
+            }
+        }.body);
+    }
 
     fn zoomMoveOrderTestBody() !void {
         var core_app: CoreApp = undefined;
@@ -5595,7 +5764,7 @@ pub const Host = struct {
         // = navigation`. A is reached first, so B has to be hidden before A
         // is shown, or two GL windows overlap for the length of the pass
         // (the hazard `prepareActiveTabVisibility` is there for).
-        PaneShowRecorder.install(surface_a.hwnd.?, surface_b.hwnd.?);
+        PaneShowRecorder.install(&.{ surface_a.hwnd.?, surface_b.hwnd.? });
         tab.tree.zoom(handle_a);
         try host.layout();
         try std.testing.expect(!PaneShowRecorder.overlapped);
@@ -12560,9 +12729,6 @@ pub const Host = struct {
         rect: RECT,
         spatial: SplitTreeSurface.Spatial,
         alloc: Allocator,
-        /// The swapped pane without the keyboard, hidden until the other one
-        /// has left its slot: two GL child windows must not overlap.
-        displaced: *Surface,
 
         pub fn deinit(self: *SwapLayout) void {
             self.spatial.deinit(self.alloc);
@@ -12575,16 +12741,14 @@ pub const Host = struct {
 
     /// `SwapLayout` for the active tab, or null when `layout` would place
     /// nothing: the window has had no client area yet.
-    pub fn prepareSwapLayout(self: *Host, displaced: *Surface) !?SwapLayout {
+    pub fn prepareSwapLayout(self: *Host) !?SwapLayout {
         const tab = self.activeTab() orelse return null;
         const rect = (try self.layoutClientRect()) orelse return null;
         const alloc = self.paneLayoutAlloc();
         return .{
             .rect = rect,
-            // A zoomed pane fills the tab, whichever slot it has.
-            .spatial = if (tab.tree.zoomed == null) try tab.tree.spatial(alloc) else .empty,
+            .spatial = try tab.tree.spatial(alloc),
             .alloc = alloc,
-            .displaced = displaced,
         };
     }
 
@@ -12601,6 +12765,12 @@ pub const Host = struct {
     pub fn layoutAfterSwap(self: *Host, plan: SwapLayout) void {
         defer self.syncSplitDim();
         runUiActionOrLog("swap_split control layout failed", self.layoutPanes(plan));
+    }
+
+    /// Where a pane of the swapped tab goes when the tab is not zoomed.
+    fn swapSlot(self: *const Host, content_rect: RECT, plan: SwapLayout, entry: SplitTreeSurface.ViewEntry) RECT {
+        const search_open = entry.view.docked_search.view().open;
+        return layoutRectToWin32(self.splitPanePlacement(content_rect, plan.spatial, entry.handle, true, search_open).pane_rect);
     }
 
     fn layoutPanes(self: *Host, swap: ?SwapLayout) !void {
@@ -12646,6 +12816,11 @@ pub const Host = struct {
                 if (visibility_changed) {
                     entry.view.refreshScrollbarWindow() catch |err| try control_errors.note(err);
                 }
+                // A swap also moves the panes the zoom hides, so that none
+                // comes up in a slot that is another pane's by then.
+                if (swap) |plan| if (entry.view.hwnd) |pane_hwnd| {
+                    _ = applyChildRect(pane_hwnd, &entry.view.placement, self.swapSlot(content_rect, plan, entry));
+                };
             }
             var it = active_tab.tree.iterator();
             while (it.next()) |entry| {
@@ -12675,8 +12850,20 @@ pub const Host = struct {
             var spatial = if (swap) |plan| plan.spatial else try active_tab.tree.spatial(alloc);
             defer if (swap == null) spatial.deinit(alloc);
             const has_multi_panes = active_tab.leafCount() > 1;
-            // Vacate one slot before moving the other GL child into it.
-            if (swap) |plan| plan.displaced.setVisible(false);
+            // A swap puts panes in slots that others are still in, and after
+            // a layout that failed any pane may be out of its own. Two GL
+            // child windows must not overlap, so every pane that has to move
+            // is hidden until its slot is free. The focused one is not, which
+            // would take the keyboard from it: it moves first.
+            if (swap) |plan| {
+                var moving = active_tab.tree.iterator();
+                while (moving.next()) |entry| {
+                    if (entry.handle == active_tab.focused) continue;
+                    const now = entry.view.placement;
+                    if (now.rect_known and std.meta.eql(now.rect, self.swapSlot(content_rect, plan, entry))) continue;
+                    entry.view.setVisible(false);
+                }
+            }
             // Panes already on screen are placed before the hidden ones are
             // shown: leaving a zoom, the zoomed pane shrinks to its slot first,
             // so the others do not come up over it.
