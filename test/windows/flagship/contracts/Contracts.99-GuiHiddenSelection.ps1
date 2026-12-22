@@ -141,8 +141,9 @@ $guiHiddenProblems = & {
         $symboliserAt = $suite.IndexOf('      - name: Build the thread-role symboliser', [StringComparison]::Ordinal)
         $compareAt = $suite.IndexOf('      - name: Composite thread-role pairs and controls', [StringComparison]::Ordinal)
         if ($symboliserAt -le $runnerAt -or $compareAt -le $symboliserAt -or $compareAt -ge $publishAt -or
-            $symboliser -notmatch '(?m)^        run: \./scripts/dev-windows\.cmd zig build -Demit-exe=false -Demit-test-exe=true --summary all\s*$' -or
+            $symboliser -cnotmatch '(?m)^        run: \./scripts/dev-windows\.cmd zig test src/role_symboliser\.zig --test-filter role_symboliser --test-no-exec -fllvm "-femit-bin=\$env:RUNNER_TEMP/role-symboliser\.exe"\s*$' -or
             $symboliser -match '(?m)^        (?:if|continue-on-error):' -or $compare -match '(?m)^        (?:if|continue-on-error):' -or
+            $compare -cnotmatch '(?m)^          \$symboliser = Join-Path \$env:RUNNER_TEMP ''role-symboliser\.exe''\s*$' -or
             $compare -notmatch '(?m)^          \$env:NOCTTY_THREAD_ROLE_IMAGES = Split-Path -Parent \$measure\.Exe\s*$' -or
             -not $compare.Contains('$env:NOCTTY_THREAD_ROLE_SOURCE_ROOT = $measure.Source + ''\''') -or
             $compare -notmatch 'python -I ci/role_compare3\.py --runs ci/role-runs\.tsv --run composite --compiler 0\.17 \$manifest ci/lock-inventory-threads\.tsv \$symbolised --table-scope 1b 2>&1\)' -or
@@ -205,6 +206,9 @@ $guiHiddenProblems = & {
         @{ Name = 'the self-test without the id the error step reads'; Old = "        id: selftest`n"; New = '' }
         @{ Name = 'the role comparison outside the gate'; Old = "      - name: Composite thread-role pairs and controls`n"; New = "      - name: Composite thread-role pairs and controls`n        continue-on-error: true`n" }
         @{ Name = 'the role comparison against non-measurement images'; Old = '$env:NOCTTY_THREAD_ROLE_IMAGES = Split-Path -Parent $measure.Exe'; New = '$env:NOCTTY_THREAD_ROLE_IMAGES = Split-Path -Parent $symboliser' }
+        @{ Name = 'the symboliser build without its test filter'; Old = '--test-filter role_symboliser '; New = '' }
+        @{ Name = 'the symboliser run at compile time'; Old = '--test-no-exec '; New = '' }
+        @{ Name = 'the role comparison looking in the wrong directory'; Old = '$symboliser = Join-Path $env:RUNNER_TEMP'; New = '$symboliser = Join-Path $env:GITHUB_WORKSPACE' }
         @{ Name = 'the role comparison with a source prefix ending before the separator'; Old = '$env:NOCTTY_THREAD_ROLE_SOURCE_ROOT = $measure.Source + ''\'''; New = '$env:NOCTTY_THREAD_ROLE_SOURCE_ROOT = $measure.Source' }
         @{ Name = 'the role comparison without its no-key control'; Old = "            NoKey = 'gui-hidden-role-no-key'`n"; New = '' }
         @{ Name = 'the role comparison without its no-launch control'; Old = "            NoLaunch = 'gui-hidden-role-no-launch'`n"; New = '' }
