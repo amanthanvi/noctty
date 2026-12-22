@@ -342,8 +342,7 @@ Each item names an area file and the paths and symbols its entries cover.
   split divider: `Surface.scrollbarBandAtScreen`).
 - [tabs-panes.md](tabs-panes.md): tabs, splits and windows as
   a structure: `Surface.init` ordering, `activateSurface`, showing and hiding
-  pane surfaces (occlusion, overlapping WGL children,
-  `Host.showTabPanes`), `windowDestroyed`,
+  pane surfaces (occlusion, overlapping WGL children), `windowDestroyed`,
   close and close-confirm flows (`Host.closeConfirmed` and its
   `Host.closing`), quit teardown (`destroyAllWindows`,
   `App.destroyPaneOf`, both in `win32/app.zig`; host and surface lookups in

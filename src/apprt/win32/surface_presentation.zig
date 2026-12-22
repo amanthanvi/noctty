@@ -594,7 +594,7 @@ pub fn applyDpiChange(self: *Surface) void {
 /// that was hidden while its window moved to another DPI gets its new
 /// size and its new font as separate resizes when it is shown, in either
 /// order (`Host.layout` places it, then `setVisible` puts the font in;
-/// a zoomed pane gets the font first). On its
+/// a zoomed pane and `Host.showTabPanes` put the font in first). On its
 /// own the first is the wrong grid, the new pixel size in the old cells or
 /// the old one in the new cells (66x18 where the pane ends at 93x29,
 /// measured on a move from 144 to 96 DPI), which termio applies when the
