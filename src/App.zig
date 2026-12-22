@@ -1392,6 +1392,17 @@ pub fn performAllAction(
         return;
     }
 
+    // `swap_split` moves the focused pane. Fanned out, every other pane would
+    // swap as well: in a tab of two the second swap puts both back, with the
+    // undo history, and the sessions it kept, already gone. With no focused
+    // pane there is nothing to swap.
+    if (action == .swap_split) {
+        if (self.focusedSurface()) |surface| {
+            _ = try surface.performBindingAction(action);
+        }
+        return;
+    }
+
     // `goto_attention` moves on from the current tab, so fanned out to every
     // surface it would jump once per pane and could end where it started.
     // A global binding runs it once, from the last focused surface.
