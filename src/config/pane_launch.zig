@@ -105,6 +105,7 @@ pub const Stamp = struct {
 /// - `windowed()`: whether the pane opens in a window, whose list `listed`
 ///   reads;
 /// - `listed(key)`: that window's profile for `key`, or null;
+/// - `shell_host`: fresh executable lookups for a saved local shell;
 /// - `discover(alloc)`: every profile, listed for a pane with no window
 ///   (discovery starts WSL probes); `prepare` frees the list;
 /// - `automatic(alloc)`: the automatic default command.
@@ -182,11 +183,11 @@ fn startRestored(pane: *Config, saved: ?[]const u8, context: anytype) !Stamp {
 
 /// A Session Layout pane's own profile, by its saved key: `default-profile`'s
 /// with no list, else its window's, else, with no window yet, the one
-/// discovery lists. Restore relaunches a pane unattended at startup, and an
-/// SSH profile would dial out with no interaction, so it is refused: by the
-/// key's prefix in any case before any lookup (a state file's case variant
-/// misses the exact SSH lookup, and so would slip past a refusal by kind),
-/// and by its kind after. Null when nothing restorable has the key.
+/// detected on this machine. Restore can run unattended at startup, so an
+/// SSH profile is refused by the key's prefix in any case before any
+/// lookup and by its kind after. A case variant in a state file misses
+/// the exact SSH lookup and would slip past a refusal by kind alone.
+/// Null when nothing restorable has the key.
 fn startSavedKey(pane: *Config, key: []const u8, context: anytype) !?Stamp {
     if (std.ascii.startsWithIgnoreCase(key, "ssh:")) return null;
     if (defaultProfileForKey(pane, key)) |profile| return try startSaved(pane, profile);
@@ -195,6 +196,20 @@ fn startSavedKey(pane: *Config, key: []const u8, context: anytype) !?Stamp {
     // app's, for `apprt.surface.newConfig`): the list is freed before this
     // returns, and the Stamp borrows nothing from it.
     const alloc = pane._arena.?.child_allocator;
+    // These exact keys only need the executable lookup discovery uses.
+    // Saved keys are not aliases. WSL needs discovery to confirm the
+    // distribution exists, which resolving a reference alone cannot do.
+    for ([_][]const u8{ "pwsh.exe", "powershell.exe", "cmd.exe", "git-bash" }) |shell| {
+        if (!std.ascii.eqlIgnoreCase(key, shell)) continue;
+        var profile = (try windows_shell.resolveProfileReference(
+            alloc,
+            shell,
+            &.{},
+            context.shell_host,
+        )) orelse return null;
+        defer profile.deinit(alloc);
+        return try startSaved(pane, &profile);
+    }
     const profiles = try context.discover(alloc);
     defer windows_shell.deinitProfiles(alloc, profiles);
     for (profiles) |*profile| {
@@ -205,7 +220,9 @@ fn startSavedKey(pane: *Config, key: []const u8, context: anytype) !?Stamp {
 
 fn startSaved(pane: *Config, profile: *const windows_shell.Profile) !?Stamp {
     if (profile.kind == .ssh) return null;
-    return try startChosen(pane, profile);
+    // The temporary profile can be freed before startRestored supplies
+    // the saved key. Only the pane-owned user launch survives that free.
+    return .{ .user = (try startChosen(pane, profile)).user };
 }
 
 /// Whether a pane nothing chose a launch for runs `default-profile`'s
@@ -1005,6 +1022,8 @@ pub const fixtures = struct {
     /// Fixed lookups for `default-profile` in tests: no PATH search, and
     /// one Visual Studio 18 instead of the machine's.
     pub const Machine = struct {
+        /// Direct shell profiles installed on this fixture.
+        shells: []const windows_shell.Profile = &.{},
         visual_studio: windows_shell.VisualStudioProfiles = .newest,
         /// False: Setup Configuration fails, and lists nothing.
         visual_studio_answers: bool = true,
@@ -1044,14 +1063,17 @@ pub const fixtures = struct {
             return try windows_shell.appendVisualStudioProfiles(alloc, try alloc.alloc(windows_shell.Profile, 0), self.visual_studio, .x64, fixed, fixed, complete);
         }
 
-        pub fn lookup(_: Machine, alloc: Allocator, exe: []const u8) !?[]u8 {
+        pub fn lookup(self: Machine, alloc: Allocator, exe: []const u8) !?[]u8 {
+            for (self.shells) |shell| {
+                if (std.mem.eql(u8, shell.key, exe)) return try alloc.dupe(u8, shell.command.direct[0]);
+            }
             if (std.mem.eql(u8, exe, "pwsh.exe")) return try alloc.dupe(u8, "C:\\Program Files\\PowerShell\\7\\pwsh.exe");
             if (std.mem.eql(u8, exe, "wsl.exe")) return try alloc.dupe(u8, "C:\\Windows\\System32\\wsl.exe");
             return null;
         }
 
-        pub fn gitBash(_: Machine, _: Allocator) !?[]u8 {
-            return null;
+        pub fn gitBash(self: Machine, alloc: Allocator) !?[]u8 {
+            return self.lookup(alloc, "git-bash");
         }
 
         pub fn sshExecutable(self: Machine, alloc: Allocator) !?[]u8 {
@@ -1075,6 +1097,7 @@ pub const fixtures = struct {
     /// often `prepare` asked for a list.
     pub const Context = struct {
         first: bool = false,
+        shell_host: Machine = .{},
         /// The profiles the pane's window lists; null for no window.
         window: ?[]const windows_shell.Profile = null,
         /// What a discovery lists.
@@ -2352,6 +2375,18 @@ test "prepare: a chosen profile starts in home unless it pins a directory or inh
         try testing.expect(stamp.user == null and stamp.title == null);
         const wsl = profile.kind == .wsl_default or profile.kind == .wsl_distro;
         try testing.expectEqualStrings(if (wsl) "~" else home, testDirectory(&pane));
+        if (wsl) continue;
+
+        // A saved local shell in the first pane must produce the same
+        // command (including Git Bash's arguments) without listing profiles.
+        var restored = try testPane(alloc, &cfg);
+        defer restored.deinit();
+        var first: fixtures.Context = .{ .first = true, .shell_host = .{ .shells = &detected } };
+        const saved = try prepare(&restored, .{ .restored = profile.key }, &first);
+        try testing.expectEqual(0, first.discover_count);
+        try testing.expectEqualStrings(profile.key, saved.key orelse "");
+        try testing.expectEqualDeep(profile.command.direct, try testDirectCommand(restored.command));
+        try testing.expectEqualStrings(home, testDirectory(&restored));
     }
     for ([_]struct { key: []const u8, directory: []const u8 }{
         .{ .key = "user:plain", .directory = home },
@@ -2628,6 +2663,12 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
     for ([_]Row{
         // Its own profile, by the saved key, whose case it keeps; in home.
         .{ .config = &cfg, .saved = "PWSH.EXE", .window = &window, .key = "PWSH.EXE", .directory = home, .listed = 1 },
+        // Without a window only an exact local shell key can skip the
+        // list. A missing shell still uses the default.
+        .{ .config = &plain, .saved = "PWSH.EXE", .window = null, .key = "PWSH.EXE", .directory = home },
+        .{ .config = &cfg, .saved = "git-bash", .window = null, .key = "user:py", .directory = "D:\\pinned", .line = "cmd.exe /k py" },
+        .{ .config = &plain, .saved = "pwsh", .window = null, .discovered = &window, .key = null, .discovered_count = 1 },
+        .{ .config = &plain, .saved = "wsl:gone", .window = null, .key = null, .discovered_count = 1 },
         // `default-profile`'s, from the config, with or without a window,
         // and listing nothing.
         .{ .config = &cfg, .saved = "USER:PY", .window = &window, .key = "USER:PY", .directory = "D:\\pinned", .line = "cmd.exe /k py" },
@@ -2635,6 +2676,7 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         // With no window, from a discovery, in any case.
         .{ .config = &plain, .saved = "USER:VS18-CMD", .window = null, .discovered = user, .key = "USER:VS18-CMD", .directory = home, .line = "cmd.exe /k VsDevCmd.bat", .discovered_count = 1 },
         // With a window, from its list only: no discovery (WSL probes).
+        .{ .config = &plain, .saved = "pwsh.exe", .window = &.{}, .key = null, .listed = 1 },
         .{ .config = &plain, .saved = "user:vs18-cmd", .window = &window, .discovered = user, .key = null, .listed = 1 },
         // Visual Studio's, hidden or not, with and without a window.
         .{ .config = &plain, .saved = "vs:6bb7cfd9:pwsh", .window = &window, .key = "vs:6bb7cfd9:pwsh", .directory = home, .listed = 1 },
@@ -2693,13 +2735,14 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
     }
 
     // The pane's own profile alone: none of the default profile's variables.
-    {
+    for ([_]?[]const windows_shell.Profile{ &window, null }) |profiles| {
         var pane = try testPane(alloc, &cfg);
         defer pane.deinit();
-        var context: fixtures.Context = .{ .window = &window };
-        _ = try prepare(&pane, .{ .restored = "pwsh.exe" }, &context);
+        var context: fixtures.Context = .{ .window = profiles };
+        _ = try prepare(&pane, .{ .restored = "PWSH.EXE" }, &context);
         try testing.expectEqualStrings(pwsh_argv[0], (try testDirectCommand(pane.command))[0]);
         try testing.expect(pane.env.map.get("MODE") == null);
+        try testing.expectEqual(0, context.discover_count);
     }
 
     // An SSH default: the automatic shell instead, marked as noctty's.
