@@ -387,15 +387,22 @@ proves, and per-reader results are in
 
 ### Link previews
 
-Ctrl+hovering a link (or Ctrl+Shift+hovering while the program is
-receiving mouse reports) shows its URL at the bottom-left of that pane,
-moving to the bottom-right while the pointer covers that left-hand
-footprint. Moving off the link or releasing Ctrl hides the preview.
+Ctrl+hover shows a link's URL at the bottom-left of its pane. The preview
+moves to the bottom-right when the pointer covers it. Moving off the link
+or releasing Ctrl hides the preview.
+
+While the program receives mouse reports, hold Ctrl+Shift to preview a
+link. This works only when the terminal keeps Shift for selection. If the
+program captures Shift, for example with `mouse-shift-capture = always`
+or an allowed request from the program, Ctrl+Shift cannot show a preview.
+
 After output, scrolling, zooming or a reset, noctty checks the link again.
 If it is gone, both the preview and the highlight disappear.
 `link-previews` chooses whether to preview every matched URL, only OSC 8
-hyperlinks, or none. UI Automation exposes the URL as the tooltip's name.
-Whether a screen reader announces it depends on the reader and its settings.
+hyperlinks, or none. UI Automation exposes the escaped preview text as
+the tooltip's name. If the text exceeds 2,048 UTF-8 bytes, noctty shortens
+it in the middle. Whether a screen reader announces it depends on the
+reader and its settings.
 
 ### Status bar
 
