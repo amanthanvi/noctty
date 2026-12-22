@@ -427,7 +427,15 @@ pub const Page = struct {
         var hyperlinks_seen = std.AutoHashMap(hyperlink.Id, usize).init(alloc);
         defer hyperlinks_seen.deinit();
 
-        const grapheme_count = self.graphemeCount();
+        // Adjacent cells often share an ID. Each map can grow only in
+        // the getOrPutValue call that replaces its cached entry.
+        var last_style: ?@TypeOf(styles_seen).Entry = null;
+        var last_link: ?@TypeOf(hyperlinks_seen).Entry = null;
+
+        const grapheme_map = self.grapheme_map.map(self.memory);
+        const hyperlink_map = self.hyperlink_map.map(self.memory);
+        const grapheme_count = grapheme_map.count();
+        const hyperlink_count = hyperlink_map.count();
 
         const rows = self.rows.ptr(self.memory)[0..self.size.rows];
         for (rows, 0..) |*row, y| {
@@ -450,7 +458,7 @@ pub const Page = struct {
                     // It should not have grapheme data if it isn't marked.
                     // The grapheme_count check above is just an optimization
                     // to speed up integrity checks.
-                    if (self.lookupGrapheme(cell) != null) {
+                    if (grapheme_map.contains(getOffset(Cell, self.memory, cell))) {
                         log.warn(
                             "page integrity violation y={} x={} cell not marked as grapheme",
                             .{ y, x },
@@ -475,9 +483,10 @@ pub const Page = struct {
                         return IntegrityError.UnmarkedStyleRow;
                     }
 
-                    const gop = try styles_seen.getOrPut(cell.style_id);
-                    if (!gop.found_existing) gop.value_ptr.* = 0;
-                    gop.value_ptr.* += 1;
+                    if (last_style == null or last_style.?.key_ptr.* != cell.style_id) {
+                        last_style = try styles_seen.getOrPutValue(cell.style_id, 0);
+                    }
+                    last_style.?.value_ptr.* += 1;
                 }
 
                 if (cell.hyperlink) {
@@ -497,16 +506,18 @@ pub const Page = struct {
                         return IntegrityError.UnmarkedHyperlinkRow;
                     }
 
-                    const gop = try hyperlinks_seen.getOrPut(id);
-                    if (!gop.found_existing) gop.value_ptr.* = 0;
-                    gop.value_ptr.* += 1;
+                    if (last_link == null or last_link.?.key_ptr.* != id) {
+                        last_link = try hyperlinks_seen.getOrPutValue(id, 0);
+                    }
+                    last_link.?.value_ptr.* += 1;
 
                     // Hyperlink ID should be valid. This just straight crashes
                     // if this fails due to assertions.
                     _ = self.hyperlink_set.get(self.memory, id);
-                } else {
-                    // It should not have hyperlink data if it isn't marked
-                    if (self.lookupHyperlink(cell) != null) {
+                } else if (hyperlink_count > 0) {
+                    // As with graphemes, only a nonempty map can hide an
+                    // entry for an unmarked cell.
+                    if (hyperlink_map.contains(getOffset(Cell, self.memory, cell))) {
                         log.warn(
                             "page integrity violation y={} x={} cell not marked as hyperlink",
                             .{ y, x },
@@ -4023,6 +4034,11 @@ test "Page verifyIntegrity graphemes good" {
     });
     defer page.deinit();
 
+    const first = page.getRowAndCell(0, 0).cell;
+    first.content_tag = .codepoint_grapheme;
+    try testing.expectError(Page.IntegrityError.MissingGraphemeData, page.verifyIntegrity(testing.allocator));
+    first.content_tag = .codepoint;
+
     // Write
     for (0..page.size.cols) |x| {
         const rac = page.getRowAndCell(x, 0);
@@ -4034,6 +4050,9 @@ test "Page verifyIntegrity graphemes good" {
     }
 
     try page.verifyIntegrity(testing.allocator);
+
+    first.content_tag = .codepoint;
+    try testing.expectError(Page.IntegrityError.UnmarkedGraphemeCell, page.verifyIntegrity(testing.allocator));
 }
 
 test "Page verifyIntegrity grapheme row not marked" {
@@ -4065,6 +4084,80 @@ test "Page verifyIntegrity grapheme row not marked" {
         Page.IntegrityError.UnmarkedGraphemeRow,
         page.verifyIntegrity(testing.allocator),
     );
+}
+
+test "Page verifyIntegrity checks both directions of the hyperlink mapping" {
+    if (std.valgrind.runningOnValgrind() > 0) return error.SkipZigTest;
+
+    var page = try Page.init(.{ .cols = 10, .rows = 10 });
+    defer page.deinit();
+    const rac = page.getRowAndCell(2, 3);
+    rac.cell.* = .init('X');
+
+    // A marked cell still needs a lookup when the map is empty.
+    rac.cell.hyperlink = true;
+    try testing.expectError(Page.IntegrityError.MissingHyperlinkData, page.verifyIntegrity(testing.allocator));
+    rac.cell.hyperlink = false;
+
+    const id = try page.insertHyperlink(.{ .id = .{ .implicit = 0 }, .uri = "https://example.com" });
+    try page.setHyperlink(rac.row, rac.cell, id);
+    try page.verifyIntegrity(testing.allocator);
+    rac.cell.hyperlink = false;
+    rac.row.hyperlink = false;
+    try testing.expectError(Page.IntegrityError.UnmarkedHyperlinkCell, page.verifyIntegrity(testing.allocator));
+}
+
+test "Page verifyIntegrity counts repeated and interleaved style and hyperlink IDs" {
+    if (std.valgrind.runningOnValgrind() > 0) return error.SkipZigTest;
+    var page = try Page.init(.{
+        .cols = 4,
+        .rows = 2,
+        .styles = 4,
+        .hyperlink_bytes = 4 * @sizeOf(hyperlink.Set.Item),
+    });
+    defer page.deinit();
+    try page.verifyIntegrity(testing.failing_allocator);
+
+    // Each set fits two entries plus the reserved ID.
+    const styles = [_]StyleId{
+        try page.styles.add(page.memory, .{ .flags = .{ .bold = true } }),
+        try page.styles.add(page.memory, .{ .flags = .{ .italic = true } }),
+    };
+    const links = [_]hyperlink.Id{
+        try page.insertHyperlink(.{ .id = .{ .implicit = 1 }, .uri = "a" }),
+        try page.insertHyperlink(.{ .id = .{ .implicit = 2 }, .uri = "b" }),
+    };
+    try testing.expectEqual(page.styles.layout.cap - 1, styles[1]);
+    try testing.expectEqual(page.hyperlink_set.layout.cap - 1, links[1]);
+    for (0..2) |y| {
+        for (0..4) |x| {
+            const style = styles[x / 2];
+            const link = links[x / 2];
+            const rac = page.getRowAndCell(x, y);
+            if (y != 0 or x % 2 != 0) {
+                page.styles.use(page.memory, style);
+                page.hyperlink_set.use(page.memory, link);
+            }
+            rac.row.styled = true;
+            rac.cell.style_id = style;
+            try page.setHyperlink(rac.row, rac.cell, link);
+        }
+    }
+
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn check(alloc: Allocator, p: *const Page) !void {
+            try p.verifyIntegrity(alloc);
+        }
+    }.check, .{&page});
+    for (styles, links) |style, link| {
+        page.styles.release(page.memory, style);
+        try testing.expectError(Page.IntegrityError.MismatchedStyleRef, page.verifyIntegrity(testing.allocator));
+        page.styles.use(page.memory, style);
+        page.hyperlink_set.release(page.memory, link);
+        try testing.expectError(Page.IntegrityError.MismatchedHyperlinkRef, page.verifyIntegrity(testing.allocator));
+        page.hyperlink_set.use(page.memory, link);
+    }
+    try page.verifyIntegrity(testing.allocator);
 }
 
 test "Page verifyIntegrity styles good" {
