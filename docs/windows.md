@@ -1839,11 +1839,24 @@ a DWM dark caption; high-contrast palette switching; IME support;
 drag-and-drop of files, plain text, URLs, and HTML into a pane; and native
 right-click context menus.
 
-Use `swap_split` to trade places with another pane in the same tab. It selects the same pane as `goto_split`, including wrapping at the edge. The dividers stay put and both programs keep running. Keyboard focus and zoom follow the terminal you move.
+Use `swap_split` to trade places with another pane in the same tab. It selects
+the same pane as `goto_split`, including wrapping at the edge. The dividers stay
+put and both programs keep running. Keyboard focus follows the terminal you
+move. A zoomed terminal stays zoomed, as it does for `resize_split` and
+`equalize_splits`, and is in its new place when you leave the zoom.
 
-A swap clears the window's undo and redo history for tab and pane changes. With only one pane, the action does nothing and keeps that history.
+A swap clears what a resize clears: the window's undo and redo history for tabs
+and panes, and the redo of `clear_screen` and `reset` in the tab's terminals
+(their undo stays). A closed tab or an undone split that the history kept can
+then no longer be brought back, and the programs in it end. A swap that does
+nothing, such as in a tab with one pane, keeps the history. A swap itself cannot
+be undone; swap the pane back instead.
 
-Search for `Swap Split` in the command palette or add your own shortcuts. No keys are bound by default. For example:
+An `all:` or `global:` binding swaps the focused pane once. It does not repeat
+the swap in every pane.
+
+Search for `Swap Split` in the command palette or add your own shortcuts. No
+keys are bound by default. For example:
 
 ```ini
 keybind = ctrl+alt+shift+left=swap_split:left
