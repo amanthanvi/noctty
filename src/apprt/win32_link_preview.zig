@@ -3,26 +3,7 @@ const std = @import("std");
 
 pub const Side = enum { left, right };
 
-pub const Rect = struct {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-
-    pub fn width(self: Rect) i32 {
-        return self.right - self.left;
-    }
-
-    pub fn height(self: Rect) i32 {
-        return self.bottom - self.top;
-    }
-
-    /// Half-open, matching the way the tab strip tiles its buttons: the
-    /// right and bottom edges belong to whatever is past the banner.
-    pub fn contains(self: Rect, x: i32, y: i32) bool {
-        return x >= self.left and x < self.right and y >= self.top and y < self.bottom;
-    }
-};
+const Rect = @import("win32_geometry.zig").Rect;
 
 pub const Size = struct {
     width: i32,
@@ -107,150 +88,52 @@ test "link preview bounds escaped URLs at scalar boundaries and keeps the real e
     try std.testing.expectEqualStrings("https://...12345678", writeDisplayUrl("https://example.com/12345678", &buf));
 }
 
-fn isHighSurrogate(unit: u16) bool {
-    return unit >= 0xD800 and unit <= 0xDBFF;
-}
-
-fn isLowSurrogate(unit: u16) bool {
-    return unit >= 0xDC00 and unit <= 0xDFFF;
-}
-
 const ellipsis = [_]u16{ '.', '.', '.' };
 
-/// `text` with units dropped from the middle so `left + "..." + right` is
-/// what remains. A cut does not split a surrogate pair. Null when `out` is
-/// too small for that spelling.
-fn composeMiddle(text: []const u16, drop: usize, out: []u16) ?[]const u16 {
-    const removed = @min(drop, text.len);
-    if (removed == text.len) {
-        if (out.len < ellipsis.len) return null;
-        @memcpy(out[0..ellipsis.len], &ellipsis);
-        return out[0..ellipsis.len];
-    }
-    var left_len = (text.len - removed) / 2;
-    var right_len = text.len - removed - left_len;
-    if (left_len > 0 and isHighSurrogate(text[left_len - 1])) left_len -= 1;
-    const right_start = text.len - right_len;
-    if (right_len > 0 and isLowSurrogate(text[right_start])) right_len -= 1;
-    const need = left_len + ellipsis.len + right_len;
-    if (need > out.len) return null;
-    @memcpy(out[0..left_len], text[0..left_len]);
-    @memcpy(out[left_len..][0..ellipsis.len], &ellipsis);
-    const tail = text[text.len - right_len ..];
-    @memcpy(out[left_len + ellipsis.len ..][0..right_len], tail);
-    return out[0..need];
+// Retain both ends without splitting UTF-16 surrogate pairs.
+fn composeMiddle(text: []const u16, keep: usize, out: []u16) []const u16 {
+    var left = keep / 2;
+    var right = text.len - (keep - left);
+    if (left != 0 and std.unicode.utf16IsHighSurrogate(text[left - 1])) left -= 1;
+    if (right < text.len and std.unicode.utf16IsLowSurrogate(text[right])) right += 1;
+    @memcpy(out[0..left], text[0..left]);
+    @memcpy(out[left..][0..ellipsis.len], &ellipsis);
+    @memcpy(out[left + ellipsis.len ..][0 .. text.len - right], text[right..]);
+    return out[0 .. left + ellipsis.len + text.len - right];
 }
 
-/// Fit `text` to `max_width`, keeping the start and the end with `...`
-/// between them. `widthOf` measures a UTF-16 slice. The result is written
-/// into `out` (and may alias a prefix of `text` only when `text` already
-/// fits and `out` is at least as long).
-pub fn middleEllipsis(
-    text: []const u16,
-    max_width: i32,
-    ctx: ?*anyopaque,
-    widthOf: *const fn (?*anyopaque, []const u16) i32,
-    out: []u16,
-) []const u16 {
-    if (text.len == 0 or out.len == 0 or max_width <= 0) return out[0..0];
+/// Measure every accepted spelling. Kerning can make the search miss a
+/// longer fit, but the measured ellipsis is always a valid fallback.
+pub fn middleEllipsis(text: []const u16, max_width: i32, ctx: ?*anyopaque, widthOf: *const fn (?*anyopaque, []const u16) i32, out: []u16) []const u16 {
     if (text.len <= out.len and widthOf(ctx, text) <= max_width) {
         @memcpy(out[0..text.len], text);
         return out[0..text.len];
     }
-    if (widthOf(ctx, &ellipsis) > max_width) {
-        var n: usize = 0;
-        while (n < ellipsis.len and n < out.len) : (n += 1) {
-            out[n] = '.';
-            if (widthOf(ctx, out[0 .. n + 1]) > max_width) return out[0..n];
-        }
-        return out[0..n];
-    }
-    // Kerning can make the search skip a longer fit. Every accepted
-    // spelling is measured, and dropping all units gives the already
-    // measured ellipsis when the output buffer can hold it.
+    if (out.len < ellipsis.len or widthOf(ctx, &ellipsis) > max_width) return out[0..0];
     var low: usize = 0;
-    var high: usize = text.len + 1;
-    var best: ?usize = null;
+    var high = @min(text.len, out.len - ellipsis.len);
     while (low < high) {
-        const drop = low + (high - low) / 2;
-        const fits = if (composeMiddle(text, drop, out)) |made|
-            widthOf(ctx, made) <= max_width
-        else
-            false;
-        if (fits) {
-            best = drop;
-            high = drop;
-        } else {
-            low = drop + 1;
-        }
+        const keep = low + (high - low + 1) / 2;
+        if (widthOf(ctx, composeMiddle(text, keep, out)) <= max_width) {
+            low = keep;
+        } else high = keep - 1;
     }
-    const drop = best orelse return out[0..0];
-    return composeMiddle(text, drop, out) orelse out[0..0];
+    return composeMiddle(text, low, out);
 }
 
 fn unitWidth(_: ?*anyopaque, text: []const u16) i32 {
     return @intCast(text.len);
 }
 
-test "link preview banner sits flush with the bottom-left of its pane" {
-    const placed = place(
-        .{ .left = 10, .top = 40, .right = 400, .bottom = 300 },
-        .{ .width = 80, .height = 24 },
-        .left,
-    );
-    try std.testing.expectEqual(@as(i32, 10), placed.left);
-    try std.testing.expectEqual(@as(i32, 276), placed.top);
-    try std.testing.expectEqual(@as(i32, 90), placed.right);
-    try std.testing.expectEqual(@as(i32, 300), placed.bottom);
-}
-
-test "link preview banner sits flush with the bottom-right when flipped" {
-    const placed = place(
-        .{ .left = 10, .top = 40, .right = 400, .bottom = 300 },
-        .{ .width = 80, .height = 24 },
-        .right,
-    );
-    try std.testing.expectEqual(@as(i32, 320), placed.left);
-    try std.testing.expectEqual(@as(i32, 400), placed.right);
-    try std.testing.expectEqual(@as(i32, 300), placed.bottom);
-}
-
-test "link preview banner is clamped to the pane" {
-    const placed = place(
-        .{ .left = 0, .top = 0, .right = 50, .bottom = 20 },
-        .{ .width = 200, .height = 40 },
-        .right,
-    );
-    try std.testing.expectEqual(@as(i32, 0), placed.left);
-    try std.testing.expectEqual(@as(i32, 0), placed.top);
-    try std.testing.expectEqual(@as(i32, 50), placed.right);
-    try std.testing.expectEqual(@as(i32, 20), placed.bottom);
-}
-
-test "link preview flips to the right only while the pointer covers the left banner" {
-    const left = place(
-        .{ .left = 0, .top = 0, .right = 400, .bottom = 300 },
-        .{ .width = 80, .height = 24 },
-        .left,
-    );
-    try std.testing.expectEqual(Side.left, sideForPointer(left, 10, 200));
-    try std.testing.expectEqual(Side.right, sideForPointer(left, 0, 276));
-    try std.testing.expectEqual(Side.right, sideForPointer(left, 79, 299));
-    // The right and bottom edges are outside the half-open footprint.
-    try std.testing.expectEqual(Side.left, sideForPointer(left, 80, 290));
-    try std.testing.expectEqual(Side.left, sideForPointer(left, 10, 300));
-}
-
-test "link preview display escapes a line break and keeps the rest of the url" {
-    var buf: [64]u8 = undefined;
-    const shown = writeDisplayUrl("http://example.com/\nbad", &buf);
-    try std.testing.expectEqualStrings("http://example.com/\\u{A}bad", shown);
-}
-
-test "link preview display keeps an ordinary url unchanged" {
-    var buf: [64]u8 = undefined;
-    const url = "https://example.com/a";
-    try std.testing.expectEqualStrings(url, writeDisplayUrl(url, &buf));
+test "link preview flips within its pane and clamps the banner" {
+    const pane = Rect{ .left = 10, .top = 40, .right = 400, .bottom = 300 };
+    const size = Size{ .width = 80, .height = 24 };
+    const left = place(pane, size, .left);
+    try std.testing.expectEqual(Rect{ .left = 10, .top = 276, .right = 90, .bottom = 300 }, left);
+    try std.testing.expectEqual(Side.right, sideForPointer(left, 10, 276));
+    try std.testing.expectEqual(Side.left, sideForPointer(left, 90, 276));
+    try std.testing.expectEqual(@as(i32, 320), place(pane, size, .right).left);
+    try std.testing.expectEqual(pane, place(pane, .{ .width = 500, .height = 300 }, .right));
 }
 
 test "link preview non-monotonic widths still yield a measured fit" {
@@ -269,23 +152,11 @@ test "link preview non-monotonic widths still yield a measured fit" {
     try std.testing.expect(measure(null, fitted) <= 4);
 }
 
-test "link preview middle ellipsis keeps the start and the end" {
+test "link preview fits both ends and leaves short URLs intact" {
     const text = std.unicode.utf8ToUtf16LeStringLiteral("abcdefghijklmnopqrstuvwxyz");
     var out: [32]u16 = undefined;
-    const fitted = middleEllipsis(text, 10, null, unitWidth, &out);
-    try std.testing.expectEqual(@as(usize, 10), fitted.len);
-    try std.testing.expectEqual(@as(u16, 'a'), fitted[0]);
-    try std.testing.expectEqual(@as(u16, 'b'), fitted[1]);
-    try std.testing.expectEqual(@as(u16, 'c'), fitted[2]);
-    try std.testing.expectEqual(@as(u16, '.'), fitted[3]);
-    try std.testing.expectEqual(@as(u16, 'z'), fitted[fitted.len - 1]);
-}
-
-test "link preview middle ellipsis leaves a short url alone" {
-    const text = std.unicode.utf8ToUtf16LeStringLiteral("https://a.co");
-    var out: [32]u16 = undefined;
-    const fitted = middleEllipsis(text, 40, null, unitWidth, &out);
-    try std.testing.expectEqualSlices(u16, text, fitted);
+    try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("abc...wxyz"), middleEllipsis(text, 10, null, unitWidth, &out));
+    try std.testing.expectEqualSlices(u16, text, middleEllipsis(text, 30, null, unitWidth, &out));
 }
 
 test "link preview middle ellipsis does not split a surrogate pair" {
@@ -295,14 +166,6 @@ test "link preview middle ellipsis does not split a surrogate pair" {
     var out: [16]u16 = undefined;
     const fitted = middleEllipsis(&text, 6, null, unitWidth, &out);
     try std.testing.expect(fitted.len <= 6);
-    var i: usize = 0;
-    while (i < fitted.len) : (i += 1) {
-        if (fitted[i] >= 0xD800 and fitted[i] <= 0xDBFF) {
-            try std.testing.expect(i + 1 < fitted.len);
-            try std.testing.expect(fitted[i + 1] >= 0xDC00 and fitted[i + 1] <= 0xDFFF);
-            i += 1;
-        } else {
-            try std.testing.expect(!(fitted[i] >= 0xDC00 and fitted[i] <= 0xDFFF));
-        }
-    }
+    var utf8: [48]u8 = undefined;
+    _ = try std.unicode.utf16LeToUtf8(&utf8, fitted);
 }

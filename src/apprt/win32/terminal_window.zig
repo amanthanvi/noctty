@@ -3722,14 +3722,10 @@ pub const Surface = struct {
     }
 
     fn handleScrollbarMouseMoveLocal(self: *Surface, tracking_hwnd: HWND, x: f32, y: f32) void {
-        // Both the proxy band and the scrollbar child consume movement.
-        // Leave the bar's own hover and drag tracking intact.
+        // A captured selection still needs the real y for auto-scroll.
         if (self.core_initialized) {
+            self.cursor_pos = .{ .x = x, .y = y };
             if (self.host) |host| host.clearLinkHover(self);
-            self.cursor_pos = .{ .x = -1, .y = -1 };
-            self.core_surface.cancelLinkHover() catch |err| {
-                log.warn("win32 scrollbar link clear failed err={}", .{err});
-            };
         }
         const now_ms = sys.GetTickCount64();
         _ = self.updateScrollbarFromLocalCursor(tracking_hwnd, x, y, now_ms);
@@ -4643,9 +4639,11 @@ pub const Surface = struct {
         if (!self.core_initialized) return;
         // WM_MOUSELEAVE from another pane may arrive after this move.
         if (self.host) |host| {
+            if (host.link_hover_surface) |old| {
+                if (old != self) host.clearLinkHover(old);
+            }
+            if (host.overlay_mode != .none or self.quick_select_session != null or host.link_preview_suspended) return;
             host.link_hover_surface = self;
-            if (host.link_preview_surface != null and host.link_preview_surface != self)
-                host.hideLinkPreview();
         }
         self.cursor_pos = cursorPosFromLParam(lParam);
         self.core_surface.cursorPosCallback(self.cursor_pos, mods) catch |err| {
@@ -4706,6 +4704,7 @@ pub const Surface = struct {
         hovered.core_initialized = true;
         defer hovered.core_initialized = false;
         host.link_hover_surface = &hovered;
+        defer host.hideLinkPreview();
         hovered.cursor_pos = .{ .x = 5, .y = 5 };
         const hover_core = &hovered.core_surface;
         @memset(std.mem.asBytes(hover_core), 0);
@@ -4765,6 +4764,59 @@ pub const Surface = struct {
         hover_core.mouse = .{ .mods = .{ .ctrl = true } };
         hover_core.refreshLinkModifiers(.{ .ctrl = true }, .activation);
         try std.testing.expect(hover_core.mouse.over_link);
+        // The action only staged text while the core held its lock.
+        try std.testing.expect(host.link_preview_hwnd == null);
+        try std.testing.expectEqualStrings("https://example.com/", host.link_preview_text.?);
+        const Change = enum { output, reporting, shift, overlay, quick, hidden, deactivate, resize, scroll };
+        for (std.enums.values(Change)) |scenario| {
+            host.link_hover_surface = &hovered;
+            if (scenario == .scroll) {
+                var stream = hover_core.io.terminal.vtStream();
+                defer stream.deinit();
+                for (0..10) |_| stream.nextSlice("\r\n");
+                hover_core.io.terminal.scrollViewport(.top);
+            }
+            const reporting = scenario == .reporting or scenario == .shift;
+            hover_core.io.terminal.flags.mouse_event = if (reporting) .normal else .none;
+            hover_core.io.terminal.flags.mouse_shift_capture = .null;
+            hover_core.config.mouse_shift_capture = .false;
+            hover_core.refreshLinkModifiers(.{ .ctrl = true, .shift = reporting }, .activation);
+            try std.testing.expect(hover_core.mouse.over_link);
+            try std.testing.expect(host.link_preview_surface == &hovered);
+            switch (scenario) {
+                .output => {
+                    var stream = hover_core.io.terminal.vtStream();
+                    defer stream.deinit();
+                    stream.nextSlice("\r\x1b]8;;https://other.invalid/\x1b\\link\x1b]8;;\x1b\\");
+                    hover_core.renderer_state.noteProcessOutput(1, 0);
+                },
+                .scroll => hover_core.io.terminal.scrollViewport(.bottom),
+                .reporting => {
+                    hover_core.io.terminal.flags.mouse_event = .none;
+                    const before = hover_core.renderer_state.handoff_gen.load(.monotonic);
+                    try hover_core.handleMessage(.{ .set_mouse_shape = .text });
+                    try std.testing.expectEqual(before, hover_core.renderer_state.handoff_gen.load(.monotonic));
+                },
+                .shift => hover_core.io.terminal.flags.mouse_shift_capture = .true,
+                .overlay => host.overlay_mode = .command_palette,
+                .quick => hovered.quick_select_session = @as(QuickSelectSession, undefined),
+                .hidden => host.clearLinkHover(&hovered),
+                .deactivate => {
+                    host.link_preview_suspended = true;
+                    host.link_activation_pending = true;
+                },
+                .resize => hover_core.size.screen.height += 10,
+            }
+            host.flushLinkPreview();
+            try std.testing.expect(!hover_core.mouse.over_link);
+            try std.testing.expect(hover_core.renderer_state.mouse.point == null);
+            try std.testing.expect(host.link_preview_surface == null);
+            host.overlay_mode = .none;
+            hovered.quick_select_session = null;
+            host.link_preview_suspended = false;
+            hover_core.size.screen.height = 100;
+        }
+
         // KAM consumes a key delivered to the hovered pane itself before
         // keyCallback reaches its usual hover update.
         hovered.hwnd = try createTestChromeChild(parent, prompt_label_class);
@@ -4791,7 +4843,7 @@ pub const Surface = struct {
         try std.testing.expect(hovered.handleScrollbarProxyMouseMove(hovered.hwnd.?, (5 << 16) | 99));
         try std.testing.expect(host.link_hover_surface == null);
         try std.testing.expect(host.link_preview_surface == null);
-        try std.testing.expect(hovered.cursor_pos.x < 0);
+        try std.testing.expectEqual(@as(f32, 5), hovered.cursor_pos.y);
         try std.testing.expect(!hover_core.mouse.over_link);
         try std.testing.expect(hover_core.mouse.link_point == null);
         try std.testing.expect(hover_core.renderer_state.mouse.point == null);

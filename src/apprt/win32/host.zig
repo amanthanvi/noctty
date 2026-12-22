@@ -958,11 +958,17 @@ pub const Host = struct {
     link_preview_uia_provider: ?*win32_uia.ChromeControlProvider = null,
     link_preview_text: ?[:0]const u8 = null,
     link_preview_surface: ?*Surface = null,
+    link_preview_stamp: PreviewStamp = undefined,
+    link_preview_changed: bool = false,
+    link_preview_fitted: [preview_capacity]u16 = undefined,
+    link_preview_units: usize = 0,
+    link_preview_pending: bool = false,
     /// Survives Ctrl release so another press can rediscover a stationary link.
     link_hover_surface: ?*Surface = null,
     link_preview_suspended: bool = false,
+    link_activation_pending: bool = false,
     link_preview_side: win32_link_preview.Side = .left,
-    link_preview_left_rect: win32_link_preview.Rect = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
+    link_preview_left_rect: RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
     /// The current update action (control 1914) and the close button or
     /// Dismiss (1915): BUTTON children of the banner, indexed by
     /// `BannerButton`.
@@ -7243,10 +7249,36 @@ pub const Host = struct {
     pub fn clearLinkHover(self: *Host, pane: *Surface) void {
         if (self.link_hover_surface == pane) {
             self.link_hover_surface = null;
-            pane.cursor_pos = .{ .x = -1, .y = -1 };
+            if (pane.core_initialized) pane.core_surface.cancelLinkHover() catch |err| {
+                log.warn("link hover clear failed err={}", .{err});
+            };
         }
-        if (self.link_preview_surface == pane) self.hideLinkPreview();
+        if (self.link_preview_surface == pane or (self.link_preview_pending and self.link_preview_surface == null)) self.hideLinkPreview();
     }
+
+    // Sample under the renderer mutex. An output batch can overwrite the
+    // hovered cell or change mouse reporting without moving the pointer.
+    const PreviewStamp = struct {
+        output: u64,
+        offset: usize,
+        width: u32,
+        height: u32,
+        reporting: bool,
+        shift: bool,
+
+        fn read(pane: *Surface) PreviewStamp {
+            const core = &pane.core_surface;
+            const t = &core.io.terminal;
+            return .{
+                .output = core.renderer_state.process_output_generation,
+                .offset = t.screens.active.pages.scrollbar().offset,
+                .width = core.size.screen.width,
+                .height = core.size.screen.height,
+                .reporting = t.flags.mouse_event != .none,
+                .shift = t.flags.mouse_shift_capture == .true,
+            };
+        }
+    };
 
     const preview_capacity = 2048;
     const PreviewWide = [preview_capacity + 1]u16;
@@ -7267,43 +7299,69 @@ pub const Host = struct {
         try std.testing.expectEqual(@as(u16, 0), wide[units.len]);
     }
 
-    /// Show `url` at the bottom of `surface`, or hide the preview when `url`
-    /// is empty. A clear from another pane does not take this pane's preview
-    /// down. The URL is not logged.
+    /// The core lends the URL under its renderer lock. Copy only. Native
+    /// window operations and UIA callbacks belong to the outer message loop.
     pub fn setLinkPreview(self: *Host, surface: *Surface, url: []const u8) void {
-        if (url.len == 0 or surface.host != self) {
-            if (url.len == 0 and (self.link_preview_surface == null or self.link_preview_surface == surface)) {
-                self.hideLinkPreview();
+        if (surface.host != self) return;
+        if (url.len != 0 and (self.link_hover_surface != surface or self.link_preview_suspended)) return;
+        if (url.len == 0 and self.link_preview_surface != surface) return;
+        self.link_preview_pending = true;
+        self.link_preview_surface = null;
+        var buf: [preview_capacity]u8 = undefined;
+        const shown = win32_link_preview.writeDisplayUrl(url, &buf);
+        if (shown.len == 0) return;
+        if (!ownedStringEquals(self.link_preview_text, shown)) {
+            appendOwnedString(self.app.core_app.alloc, &self.link_preview_text, shown) catch return;
+            self.link_preview_changed = true;
+        }
+        self.link_preview_stamp = PreviewStamp.read(surface);
+        self.link_preview_surface = surface;
+    }
+
+    pub fn flushLinkPreview(self: *Host) void {
+        if (self.link_activation_pending) {
+            self.link_activation_pending = false;
+            if (self.link_hover_surface) |hovered| {
+                if (hovered.core_initialized) {
+                    if (self.link_preview_suspended) {
+                        hovered.core_surface.cancelLinkHover() catch |err| log.warn("link hover clear failed err={}", .{err});
+                    } else hovered.core_surface.refreshLinkModifiers(@import("input.zig").currentMods(), .activation);
+                }
             }
-            return;
+            if (self.link_preview_suspended) return self.hideLinkPreview();
         }
-        // A late reload or resize can run before the old pane gets WM_MOUSELEAVE.
-        if (self.link_preview_suspended or self.link_hover_surface != surface) return;
-        var shown_buf: [preview_capacity]u8 = undefined;
-        const shown = win32_link_preview.writeDisplayUrl(url, &shown_buf);
-        if (shown.len == 0) {
-            if (self.link_preview_surface == surface) self.hideLinkPreview();
+        const pane = self.link_preview_surface orelse {
+            if (self.link_preview_pending) self.hideLinkPreview();
             return;
+        };
+        if (self.overlay_mode != .none or pane.quick_select_session != null or
+            self.link_hover_surface != pane or self.link_preview_suspended or !pane.core_initialized)
+            return self.clearLinkHover(pane);
+
+        const state = &pane.core_surface.renderer_state;
+        if (!state.mutex.tryLock()) return;
+        const stamp = PreviewStamp.read(pane);
+        state.mutex.unlock();
+        if (!std.meta.eql(stamp, self.link_preview_stamp)) {
+            pane.core_surface.cancelLinkHover() catch |err| log.warn("link hover clear failed err={}", .{err});
+            return self.hideLinkPreview();
         }
+        if (!self.link_preview_pending) return;
+        self.link_preview_pending = false;
+        const changed = self.link_preview_changed;
+        self.link_preview_changed = false;
+        if (!changed and self.link_preview_placement.visible and self.linkPreviewSideFor(pane) == self.link_preview_side) return;
         self.ensureLinkPreviewWindow() catch |err| {
             log.warn("link preview window creation failed err={}", .{err});
             return self.hideLinkPreview();
         };
-        const changed = !ownedStringEquals(self.link_preview_text, shown);
-        const same_surface = self.link_preview_surface == surface;
-        if (!changed and same_surface and self.link_preview_placement.visible) {
-            if (self.linkPreviewSideFor(surface) == self.link_preview_side) return;
-        }
-        if (changed) appendOwnedString(self.app.core_app.alloc, &self.link_preview_text, shown) catch |err| {
-            log.warn("link preview text allocation failed err={}", .{err});
-            return self.hideLinkPreview();
-        };
-        self.link_preview_surface = surface;
         self.placeLinkPreview(changed);
         if (changed) if (self.link_preview_uia_provider) |provider| provider.raiseNameChanged();
     }
 
     pub fn hideLinkPreview(self: *Host) void {
+        self.link_preview_pending = false;
+        self.link_preview_changed = false;
         self.link_preview_surface = null;
         self.link_preview_side = .left;
         self.link_preview_left_rect = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
@@ -7312,7 +7370,7 @@ pub const Host = struct {
             self.link_preview_text = null;
         }
         if (self.link_preview_hwnd) |hwnd| {
-            _ = applyChildVisibility(hwnd, &self.link_preview_placement, false);
+            if (applyChildVisibility(hwnd, &self.link_preview_placement, false)) _ = sys.KillTimer(hwnd, 1);
         }
     }
 
@@ -7333,13 +7391,11 @@ pub const Host = struct {
             self.app.hinstance,
             null,
         ) orelse return lastError();
-        setWindowData(created, self);
-        const previous = sys.SetWindowLongPtrW(
-            created,
-            c.GWLP_WNDPROC,
-            @as(LONG_PTR, @intCast(@intFromPtr(&hostLinkPreviewProc))),
-        );
-        self.link_preview_prev_proc = if (previous == 0) null else @ptrFromInt(@as(usize, @intCast(previous)));
+        self.subclassButton(created, &hostLinkPreviewProc, &self.link_preview_prev_proc);
+        if (self.link_preview_prev_proc == null) {
+            _ = sys.DestroyWindow(created);
+            return error.SubclassFailed;
+        }
         self.link_preview_hwnd = created;
         self.link_preview_uia_provider = self.createChromeUiaProvider(created, .{
             .ctx = @ptrCast(self),
@@ -7367,19 +7423,8 @@ pub const Host = struct {
     }
 
     fn linkPreviewSideFor(self: *const Host, surface: *const Surface) win32_link_preview.Side {
-        const host_hwnd = self.hwnd orelse return .left;
-        const surface_hwnd = surface.hwnd orelse return .left;
-        const pane = windowRectInClient(host_hwnd, surface_hwnd) orelse return .left;
-        const pt = surfacePointInHost(pane, surface) orelse return .left;
-        return win32_link_preview.sideForPointer(self.link_preview_left_rect, pt.x, pt.y);
-    }
-
-    fn surfacePointInHost(pane: RECT, surface: *const Surface) ?POINT {
-        if (surface.cursor_pos.x < 0 or surface.cursor_pos.y < 0) return null;
-        return .{
-            .x = pane.left + @as(i32, @intFromFloat(@floor(surface.cursor_pos.x))),
-            .y = pane.top + @as(i32, @intFromFloat(@floor(surface.cursor_pos.y))),
-        };
+        const pane = surface.placement.rect;
+        return win32_link_preview.sideForPointer(self.link_preview_left_rect, pane.left + @as(i32, @intFromFloat(surface.cursor_pos.x)), pane.top + @as(i32, @intFromFloat(surface.cursor_pos.y)));
     }
 
     /// Move the preview to the bottom-left of its pane, or to the bottom-right
@@ -7390,10 +7435,10 @@ pub const Host = struct {
         const text = self.link_preview_text orelse return self.hideLinkPreview();
         const surface_hwnd = surface.hwnd orelse return self.hideLinkPreview();
         const host_hwnd = self.hwnd orelse return self.hideLinkPreview();
-        if (sys.IsWindowVisible(surface_hwnd) == 0) return self.hideLinkPreview();
-        const pane = windowRectInClient(host_hwnd, surface_hwnd) orelse return self.hideLinkPreview();
-        const pane_w = pane.right - pane.left;
-        const pane_h = pane.bottom - pane.top;
+        if (!surface.placement.rect_known or sys.IsWindowVisible(surface_hwnd) == 0) return self.hideLinkPreview();
+        const pane = surface.placement.rect;
+        const pane_w = pane.width();
+        const pane_h = pane.height();
         if (pane_w <= 0 or pane_h <= 0) return self.hideLinkPreview();
 
         const hdc = sys.GetDC(hwnd) orelse {
@@ -7412,35 +7457,19 @@ pub const Host = struct {
         const pad_cap = @min(@divFloor(pane_w, 4), @divFloor(pane_h, 4));
         const pad = @max(0, @min(self.scaled(5), pad_cap));
         const max_text_w = @max(0, pane_w - pad * 2);
-        var fitted: [preview_capacity]u16 = undefined;
-        const shown = win32_link_preview.middleEllipsis(wide_text, max_text_w, hdc, linkPreviewTextWidth, &fitted);
+        const shown = win32_link_preview.middleEllipsis(wide_text, max_text_w, hdc, linkPreviewTextWidth, &self.link_preview_fitted);
+        self.link_preview_units = shown.len;
         if (shown.len == 0) return self.hideLinkPreview();
         const text_w = linkPreviewTextWidth(hdc, shown);
         const size = win32_link_preview.Size{
             .width = text_w + pad * 2,
             .height = text_h + pad * 2,
         };
-        const pane_rect = win32_link_preview.Rect{
-            .left = pane.left,
-            .top = pane.top,
-            .right = pane.right,
-            .bottom = pane.bottom,
-        };
-        const left_placed = win32_link_preview.place(pane_rect, size, .left);
-        self.link_preview_left_rect = left_placed;
-        const side: win32_link_preview.Side = if (surfacePointInHost(pane, surface)) |pt|
-            win32_link_preview.sideForPointer(left_placed, pt.x, pt.y)
-        else
-            .left;
-        const placed = if (side == .left) left_placed else win32_link_preview.place(pane_rect, size, .right);
+        self.link_preview_left_rect = win32_link_preview.place(pane, size, .left);
+        const side = self.linkPreviewSideFor(surface);
         const side_changed = self.link_preview_side != side;
         self.link_preview_side = side;
-        const rect = RECT{
-            .left = placed.left,
-            .top = placed.top,
-            .right = placed.right,
-            .bottom = placed.bottom,
-        };
+        const rect = win32_link_preview.place(pane, size, side);
         const old_rect = self.link_preview_placement.rect;
         const was_on_screen = self.link_preview_placement.visible and self.link_preview_placement.rect_known;
         const rect_changed = applyChromeChildRect(hwnd, &self.link_preview_placement, rect);
@@ -7449,15 +7478,12 @@ pub const Host = struct {
             // the terminal when a shorter URL replaces a longer one.
             if (self.hwnd) |parent| _ = sys.RedrawWindow(parent, &old_rect, null, c.RDW_INVALIDATE | c.RDW_ALLCHILDREN);
         }
-        const size_changed = !was_on_screen or
-            side_changed or
-            (old_rect.right - old_rect.left) != placed.width() or
-            (old_rect.bottom - old_rect.top) != placed.height();
-        if (size_changed) {
-            const radius = @min(self.scaled(9), @min(@divFloor(placed.width(), 2), @divFloor(placed.height(), 2)));
-            setLinkPreviewRegion(hwnd, placed.width(), placed.height(), radius, side);
-        }
+        if (rect_changed or !was_on_screen or side_changed)
+            setLinkPreviewRegion(hwnd, self.previewCorner(rect.width(), rect.height()));
         const became_visible = showLinkPreview(host_hwnd, hwnd, &self.link_preview_placement);
+        // A mode-only escape can arrive without an app wake or frame. While
+        // visible, wake the outer loop to compare the stamp even in that case.
+        if (became_visible and sys.SetTimer(hwnd, 1, 125, null) == 0) return self.hideLinkPreview();
         if (text_changed or rect_changed or became_visible or side_changed) {
             _ = sys.InvalidateRect(hwnd, null, 0);
         }
@@ -7474,6 +7500,12 @@ pub const Host = struct {
     test "win32 link preview only rises above a banner when becoming visible" {
         const parent = try createTestHostWindow();
         defer _ = sys.DestroyWindow(parent);
+        var host: Host = undefined;
+        host.current_dpi = 96;
+        host.link_preview_side = .left;
+        const corner = host.previewCorner(200, 24);
+        try std.testing.expectEqual(@as(i32, 18), corner.diameter);
+        try std.testing.expectEqual(@as(i32, -9), corner.rect.left);
         const banner = try createTestChromeChild(parent, prompt_label_class);
         const preview = try createTestChromeChild(parent, prompt_label_class);
         var placement: ChildPlacement = .{};
@@ -7490,33 +7522,24 @@ pub const Host = struct {
         try std.testing.expect(sys.GetWindow(parent, c.GW_CHILD) == preview);
     }
 
-    fn windowRectInClient(parent: HWND, child: HWND) ?RECT {
-        var rect: RECT = undefined;
-        if (sys.GetWindowRect(child, &rect) == 0) return null;
-        var top_left = POINT{ .x = rect.left, .y = rect.top };
-        var bottom_right = POINT{ .x = rect.right, .y = rect.bottom };
-        if (sys.ScreenToClient(parent, &top_left) == 0) return null;
-        if (sys.ScreenToClient(parent, &bottom_right) == 0) return null;
-        return .{
-            .left = top_left.x,
-            .top = top_left.y,
-            .right = bottom_right.x,
-            .bottom = bottom_right.y,
-        };
+    // Only the top corner toward the centre of the pane is rounded. GDI
+    // takes the diameter for both the clipping region and the paint stroke.
+    const Corner = struct { rect: RECT, diameter: i32 };
+
+    fn previewCorner(self: *const Host, width: i32, height: i32) Corner {
+        const r = @min(self.scaled(9), @divFloor(@min(width, height), 2));
+        return .{ .rect = .{
+            .left = if (self.link_preview_side == .left) -r else 0,
+            .top = 0,
+            .right = if (self.link_preview_side == .left) width else width + r,
+            .bottom = height + r,
+        }, .diameter = r * 2 };
     }
 
-    /// One rounded corner, the outer top one: the round rect extends past
-    /// the window on the other three corners, and the window region keeps
-    /// only the intersection. The terminal shows through the cut corner.
-    fn setLinkPreviewRegion(hwnd: HWND, width: i32, height: i32, radius: i32, side: win32_link_preview.Side) void {
-        if (width <= 1 or height <= 1 or radius <= 0) {
-            _ = sys.SetWindowRgn(hwnd, null, 0);
-            return;
-        }
-        const region = switch (side) {
-            .left => sys.CreateRoundRectRgn(-radius, 0, width, height + radius, radius * 2, radius * 2),
-            .right => sys.CreateRoundRectRgn(0, 0, width + radius, height + radius, radius * 2, radius * 2),
-        } orelse return;
+    fn setLinkPreviewRegion(hwnd: HWND, corner: Corner) void {
+        const r = corner.rect;
+        const d = corner.diameter;
+        const region = sys.CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, d, d) orelse return;
         if (sys.SetWindowRgn(hwnd, region, 0) == 0) _ = sys.DeleteObject(region);
     }
 
@@ -7583,43 +7606,17 @@ pub const Host = struct {
         fillSolidRect(hdc, client, bg);
         const width = client.right - client.left;
         const height = client.bottom - client.top;
-        const radius = @min(self.scaled(9), @min(@divFloor(width, 2), @divFloor(height, 2)));
-        if (radius > 0) {
-            const extend: RECT = switch (self.link_preview_side) {
-                .left => .{
-                    .left = client.left - radius,
-                    .top = client.top,
-                    .right = client.right,
-                    .bottom = client.bottom + radius,
-                },
-                .right => .{
-                    .left = client.left,
-                    .top = client.top,
-                    .right = client.right + radius,
-                    .bottom = client.bottom + radius,
-                },
-            };
-            drawRoundedRect(hdc, extend, bg, border, radius);
-        }
-        const text = self.link_preview_text orelse return;
+        const corner = self.previewCorner(width, height);
+        drawRoundedRect(hdc, corner.rect, bg, border, corner.diameter);
+        if (self.link_preview_text == null) return;
         const prev_font = self.selectChromeFont(hdc);
         defer restoreFont(hdc, prev_font);
         const prev_bk_mode = sys.SetBkMode(hdc, c.TRANSPARENT);
         defer _ = sys.SetBkMode(hdc, prev_bk_mode);
         const prev_color = sys.SetTextColor(hdc, theme.overlay_label_fg);
         defer _ = sys.SetTextColor(hdc, prev_color);
-        var wide: PreviewWide = undefined;
-        const wide_text = previewWideText(&wide, text);
-        const pad = @max(0, @min(self.scaled(5), @min(@divFloor(width, 4), @divFloor(height, 4))));
-        var fitted: [preview_capacity]u16 = undefined;
-        const shown = win32_link_preview.middleEllipsis(
-            wide_text,
-            @max(0, width - pad * 2),
-            hdc,
-            linkPreviewTextWidth,
-            &fitted,
-        );
-        if (shown.len == 0) return;
+        const pad = @min(self.scaled(5), @divFloor(@min(width, height), 4));
+        const shown = self.link_preview_fitted[0..self.link_preview_units];
         var text_rect = RECT{
             .left = client.left + pad,
             .top = client.top,
@@ -9325,7 +9322,7 @@ pub const Host = struct {
         // Both children measure their text in this font, even when a
         // system font change leaves the rest of the layout unchanged.
         self.placeBanner(true);
-        if (self.link_preview_text != null) self.placeLinkPreview(true);
+        if (self.link_preview_text != null and !self.link_preview_pending) self.placeLinkPreview(true);
     }
 
     fn ensureSearchTimer(self: *Host) void {
@@ -12976,7 +12973,7 @@ pub const Host = struct {
         // Every structural change ends in a layout, including the ones that
         // fail or return before placing panes.
         defer self.syncSplitDim();
-        defer if (self.link_preview_text != null) self.placeLinkPreview(false);
+        defer if (self.link_preview_text != null and !self.link_preview_pending) self.placeLinkPreview(false);
         self.refreshPaneDividerOffStart();
         const rect = (try self.layoutClientRect()) orelse return;
         var chrome_layout_changed = false;

@@ -3021,19 +3021,11 @@ fn mouseRefreshLinks(
             .pointer,
         );
 
-        if (preview) {
-            _ = try self.rt_app.performAction(
-                .{ .surface = self },
-                .mouse_over_link,
-                link,
-            );
-        } else {
-            _ = try self.rt_app.performAction(
-                .{ .surface = self },
-                .mouse_over_link,
-                .{ .url = "" },
-            );
-        }
+        _ = try self.rt_app.performAction(
+            .{ .surface = self },
+            .mouse_over_link,
+            if (preview) link else apprt.action.MouseOverLink{ .url = "" },
+        );
 
         try self.queueRender();
         return;
@@ -4942,16 +4934,11 @@ pub fn keyCallback(
     // If our mouse modifiers change we may need to change our
     // link highlight state. With Num Lock on, a raw comparison took this
     // branch for every key, ahead of its pty write (see `mouseModsChanged`).
-    if (mouseModsChanged(self.mouse.mods, event.mods)) mouse_mods: {
-        // Update our modifiers, this will update mouse mods too
+    if (mouseModsChanged(self.mouse.mods, event.mods)) {
         self.modsChanged(event.mods);
-
-        const pos = self.rt_surface.getCursorPos() catch break :mouse_mods;
-        self.renderer_state.lockDemand();
-        defer self.renderer_state.unlockDemand();
-        self.mouseRefreshLinks(pos, self.posToViewport(pos.x, pos.y), self.mouse.over_link) catch |err| {
-            log.warn("failed to refresh links err={}", .{err});
-        };
+        // A native control can own the pointer while selection still uses
+        // its position. Only the hovered pane gets the pre-dispatch lookup.
+        if (self.mouse.over_link or self.mouse.link_point != null) self.refreshCurrentLink();
     }
 
     // Process the cursor state logic. This will update the cursor shape if

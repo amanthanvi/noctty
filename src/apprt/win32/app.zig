@@ -1791,6 +1791,9 @@ pub const App = struct {
             self.applyPendingProfileDiscovery();
             self.recoverLostUpdateCompletion();
 
+            // Only here, outside core input handlers and nested modal pumps,
+            // may a link action create a window or call into accessibility.
+            for (self.registry.hosts.items) |host| host.flushLinkPreview();
             const result = sys.GetMessageW(&msg, null, 0, 0);
             if (result == -1) return lastError();
             if (result == 0) break;
