@@ -7,10 +7,19 @@ import sys
 from unittest.mock import patch
 
 
-def check_dump_reader(ci, work):
+def check_overlay(work):
+    """A dangling link is listed by walk but fails the tracked path's existence check."""
+    import zig_sources
+
+    # Model the directory entry without requiring Windows symlink privileges.
+    with patch.object(zig_sources, "_revision", return_value={"worker.zig": "tracked"}), \
+            patch("os.walk", return_value=[(work, [], ["worker.zig"])]):
+        texts = zig_sources.read_sources(work, "HEAD", work, match_tracked=True)
+        assert texts["worker.zig"] == "tracked"
+
+
+def check_dump_reader(work):
     """Check both ways of reading a dump, including cleanup while unwinding on Windows."""
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, str(ci))
     import zigast
 
     path = work / "short-dump.txt"
@@ -47,7 +56,10 @@ def main():
     work = Path(sys.argv[1]).resolve()
     tools, draft = work / "scratch/tools", work / "scratch/ci-draft"
     work.mkdir(parents=True)
-    check_dump_reader(ci, work)
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(ci))
+    check_overlay(work)
+    check_dump_reader(work)
     tools.mkdir(parents=True)
     draft.mkdir()
     for path in (*ci.glob("*.py"), ci / "astdump.zig"):

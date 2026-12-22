@@ -49,7 +49,11 @@ def read_sources(repo, rev, overlay=None, skip=None, *, match_tracked=False):
             for name in names:
                 if name.endswith(".zig"):
                     path = os.path.join(directory, name)
-                    paths[os.path.relpath(path, base).replace("\\", "/")] = path
+                    relative = os.path.relpath(path, base).replace("\\", "/")
+                    # Tracked paths were resolved above. A dangling link
+                    # listed by walk must not displace the Git blob.
+                    if relative not in tracked:
+                        paths[relative] = path
         for name, path in paths.items():
             with open(path, encoding="utf-8") as f:
                 texts[name] = f.read()
