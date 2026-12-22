@@ -31497,6 +31497,103 @@ fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
     }
 }
 
+test "win32 a swap_split chained after next_tab under all: swaps in the tab in front by then" {
+    try testPrefixedSwapChain("all:");
+}
+
+test "win32 a swap_split chained after next_tab under global: swaps in the tab in front by then" {
+    try testPrefixedSwapChain("global:");
+}
+
+/// `next_tab` then `swap_split:right` under `prefix`, from the split tab
+/// A | B with a tab of one pane behind it. Each terminal goes on from its own
+/// tab, so the last one the app visits decides which tab is in front when
+/// the swap runs.
+fn testPrefixedSwapChain(comptime prefix: []const u8) !void {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            for ([_]bool{ true, false }) |split_tab_ends_in_front| {
+                var w: SwapSplitTestTab = undefined;
+                try w.init();
+                defer w.deinit();
+                try ShellProjectionSteps.newTab(&w.app, &w.host, 2, &w.other, null);
+                const window = try Host.BannerTestWindow.init(&w.host);
+                defer window.deinit(&w.host);
+                _ = sys.ShowWindow(window.parent, c.SW_SHOWNOACTIVATE);
+                defer if (w.host.cached_window_title) |value| {
+                    std.testing.allocator.free(value);
+                    w.host.cached_window_title = null;
+                };
+                const panes = [_]*Surface{ &w.a, &w.b, &w.other };
+                for (panes, 0..) |surface, i| {
+                    surface.core_surface.app = &w.core_app;
+                    surface.core_surface.rt_app = &w.app;
+                    surface.core_surface.rt_surface = surface;
+                    surface.core_surface.id = 0x1111 * (i + 1);
+                    surface.hwnd = try createTestChromeChild(window.parent, prompt_label_class);
+                }
+                defer for (panes) |surface| {
+                    surface.hwnd = null;
+                };
+                CoreFocusStandIn.install(&panes);
+                try w.core_app.surfaces.appendSlice(w.core_app.alloc, if (split_tab_ends_in_front)
+                    &.{ &w.a, &w.b, &w.other }
+                else
+                    &.{ &w.other, &w.a, &w.b });
+                // Before `session.deinit`, whose core App teardown would deinit them.
+                defer w.core_app.surfaces.clearRetainingCapacity();
+                defer w.core_app.focused_surface = null;
+                w.app.activateSurface(&w.a);
+                try std.testing.expectEqual(@as(?*CoreSurface, w.a.core()), w.core_app.focusedSurface());
+                const sequence = try paneDividerTestRecordNow(&w.host, &w.app, &w.a, &w.b);
+
+                const bindings = &w.app.config.keybind.set;
+                const config_alloc = w.app.config._arena.?.allocator();
+                try bindings.parseAndPut(config_alloc, prefix ++ "ctrl+shift+f9=next_tab");
+                try bindings.parseAndPut(config_alloc, "chain=swap_split:right");
+                const entry = bindings.getEvent(.{ .action = .press, .key = .f9, .mods = .{ .ctrl = true, .shift = true } }).?;
+                const leaf = entry.value_ptr.leaf_chained.generic();
+                try std.testing.expect(leaf.flags.all or leaf.flags.global);
+                w.core_app.performAllOwnedChain(&w.app, leaf.actionsSlice());
+
+                if (split_tab_ends_in_front) {
+                    try ShellProjectionSteps.expectEqual(&w.app, &w.host, &w.a);
+                    try w.expectOrder(&w.b, &w.a);
+                    try std.testing.expect(w.host.history_floor > sequence);
+                } else {
+                    try ShellProjectionSteps.expectEqual(&w.app, &w.host, &w.other);
+                    try w.expectOrder(&w.a, &w.b);
+                    try std.testing.expect(w.host.history_floor <= sequence);
+                    try std.testing.expectEqual(@as(usize, 1), w.host.structural_undo_entries.items.len);
+                }
+            }
+        }
+    }.body);
+}
+
+/// Stand-in panes that tell the core App which of them has the keyboard, as
+/// `Surface.focusChanged` does for a pane whose core runs.
+const CoreFocusStandIn = struct {
+    var panes: []const *Surface = &.{};
+
+    fn install(surfaces: []const *Surface) void {
+        panes = surfaces;
+        for (surfaces) |surface| {
+            _ = sys.SetWindowLongPtrW(surface.hwnd.?, c.GWLP_WNDPROC, @as(LONG_PTR, @intCast(@intFromPtr(&proc))));
+        }
+    }
+
+    fn proc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
+        thread_role.assertWindowProc();
+        if (msg == c.WM_SETFOCUS) for (panes) |surface| if (surface.hwnd == hwnd) {
+            _ = surface.app.noteSurfaceFocused(surface);
+            surface.app.core_app.focusSurface(surface.core());
+        };
+        return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+};
+
 test "win32 swap_split in a tab behind the front one changes nothing" {
     try testSwapSplitRefused(.behind);
 }

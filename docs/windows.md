@@ -1854,11 +1854,14 @@ be undone; swap the pane back instead.
 zoomed, so leave the zoom first. When it cannot swap, there or in a tab with one
 pane, it changes nothing and keeps the history.
 
-A chained binding runs on the terminal that received the key, so after an action
-that goes to another tab, such as `next_tab`, it does nothing.
+An ordinary chained binding runs every action on the terminal that received the
+key. After an action that goes to another tab, such as `next_tab`, a `swap_split`
+in the chain does nothing.
 
-An `all:` or `global:` binding swaps the focused pane once. It does not repeat
-the swap in every pane.
+An `all:` or `global:` binding swaps once, not in every pane. It swaps the pane
+that is focused when its turn comes, and in a chain that can be a pane in another
+tab. For example, `next_tab` with one of these prefixes runs from every terminal
+in turn, and the last one decides which tab ends up in front.
 
 Search for `Swap Split` in the command palette or add your own shortcuts. No
 keys are bound by default. For example:

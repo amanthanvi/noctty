@@ -702,10 +702,12 @@ pub const Action = union(enum) {
     /// brought back, and the programs in it end.
     ///
     /// It does nothing while a terminal in the tab is zoomed, or in a tab
-    /// that is not in front, for example in a chain after `next_tab`.
+    /// that is not in front. An ordinary chain runs on the terminal that
+    /// received the key, so after `next_tab` the swap does nothing.
     ///
-    /// With an `all:` or `global:` prefix this still runs once, on the
-    /// focused terminal.
+    /// With an `all:` or `global:` prefix it runs once, on the terminal that
+    /// is focused when its turn comes. In a chain after `next_tab`, that can
+    /// be a terminal in another tab.
     ///
     /// This is only implemented on Windows.
     swap_split: SplitSpatialDirection,
