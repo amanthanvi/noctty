@@ -3349,11 +3349,11 @@ pub const Host = struct {
     /// Show the panes of `tab`, the active one (only its zoomed pane when it
     /// has one), and lay the window out, with each pane's terminal resizes
     /// held until the whole tab is placed.
-    /// `setVisible` puts a pane hidden during a DPI change into the new font
-    /// at its old size, and the layout gives it its new size later, after the
-    /// other panes' fonts; on their own the first resize is the old pixel
-    /// size in the new cells (measured: 32x18 before 49x28 for a split pane
-    /// shown by `goto_tab` at a higher DPI, with a slow font build).
+    /// A pane hidden during a DPI change takes its new size from the layout
+    /// and the new font from `setVisible`; on their own the first resize is
+    /// a grid neither monitor uses (measured when every font went in before
+    /// the layout: 32x18 before 49x28 for a split pane shown by `goto_tab`
+    /// at a higher DPI, with a slow font build).
     pub fn showTabPanes(self: *Host, tab: *Tab) void {
         // Nothing here starts a core, so a pane whose core runs at the end
         // is one whose batch was opened.
@@ -3363,17 +3363,28 @@ pub const Host = struct {
             var end_it = tab.tree.iterator();
             while (end_it.next()) |entry| entry.view.endCoreResizeBatch(entry.view.core_initialized);
         }
+        // The layout comes first: it puts a hidden pane in its slot before it
+        // shows it. The slot a pane had when the tab was last in front can be
+        // another pane's by now (`swap_split` in a tab behind the front one, a
+        // window resized meanwhile), and two GL child windows must not
+        // overlap. For such a swap this is the layout that places its panes,
+        // so a control that fails does not stop it half way.
+        {
+            defer self.syncSplitDim();
+            runUiActionOrLog("tab activation layout failed", self.layoutPanes(null, .finish));
+        }
+        // What a layout that could not run (no client area yet, out of
+        // memory) left hidden, in the slots the panes had.
         var show_it = tab.tree.iterator();
         while (show_it.next()) |entry| {
             // A zoomed tab shows its zoomed pane alone. Showing the others
             // would put the new DPI's font into them at their old size, and
-            // the layout hides them again without placing them, so that grid
-            // would stay until the zoom ends; hidden, they take the font when
-            // a layout places and shows them.
+            // the next layout hides them again without placing them, so that
+            // grid would stay until the zoom ends; hidden, they take the font
+            // when a layout places and shows them.
             if (tab.tree.zoomed) |zoomed| if (entry.handle != zoomed) continue;
             entry.view.setVisible(true);
         }
-        runUiActionOrLog("tab activation layout failed", self.layout());
     }
 
     pub fn invalidateActiveSearchBarLayoutCaches(self: *Host) void {
@@ -5425,7 +5436,7 @@ pub const Host = struct {
         try startTestPane(&surface_b, &host, window.parent);
         defer stopTestPane(&surface_b);
 
-        // [A | B]: the layout places A, then B.
+        // [A | B]
         var inserted = try SplitTreeSurface.init(std.testing.allocator, &surface_b);
         defer inserted.deinit();
         const tab = &host.tabs.items[0];
@@ -5439,11 +5450,14 @@ pub const Host = struct {
         surface_a.split_dimmed_sent = win32_chrome_state.splitDimmed(2, true, high_contrast);
         surface_b.split_dimmed_sent = win32_chrome_state.splitDimmed(2, false, high_contrast);
 
-        // `showTabPanes` puts every pane's font in (`setVisible`) before the
-        // layout gives any pane its size, so B's font build comes between
-        // A's font and A's size. When B's layout step runs, A's resize must
-        // still be held.
-        PaneQueueRecorder.install(surface_b.hwnd.?, &surface_a);
+        // `showTabPanes` holds every pane's resizes until the whole tab is
+        // placed. When the layout gets to the second pane, the first one has
+        // its size, and its resize must still be held. They come in the order
+        // of the tree's nodes, not from left to right.
+        var panes = tab.tree.iterator();
+        const first = panes.next().?.view;
+        const second = panes.next().?.view;
+        PaneQueueRecorder.install(second.hwnd.?, first);
         host.showTabPanes(tab);
         try std.testing.expect(PaneQueueRecorder.sizes > 0);
         try std.testing.expectEqual(@as(usize, 0), PaneQueueRecorder.at_size);
@@ -5622,19 +5636,182 @@ pub const Host = struct {
             try std.testing.expect(sys.IsWindowVisible(surface_a.hwnd.?) != 0);
             try std.testing.expect(sys.IsWindowVisible(surface_b.hwnd.?) != 0);
         }
+    }
 
-        // `swap_split` puts each pane in the slot the other is in, so the
-        // other one is off screen until the slot is free, whichever moves
-        // first.
-        for ([_]*Surface{ &surface_a, &surface_b }) |pane| {
-            tab.focused = tab.findHandle(pane).?;
-            const before = pane.placement.rect;
-            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .swap_split, .right));
-            try std.testing.expect(!std.meta.eql(before, pane.placement.rect));
-            try std.testing.expect(!PaneShowRecorder.overlapped);
-            try std.testing.expect(sys.IsWindowVisible(surface_a.hwnd.?) != 0);
-            try std.testing.expect(sys.IsWindowVisible(surface_b.hwnd.?) != 0);
+    /// A tab split A | B, in front, and the tab of `other` behind it, for the
+    /// swap and tab-switch order tests.
+    const PaneOrderTest = struct {
+        core_app: CoreApp = undefined,
+        app: App = undefined,
+        host: Host = undefined,
+        a: Surface = undefined,
+        b: Surface = undefined,
+        other: Surface = undefined,
+        session: TestSession = .{},
+        window: BannerTestWindow = undefined,
+
+        fn init(self: *PaneOrderTest) !void {
+            self.* = .{};
+            try self.session.init(.{
+                .core_app = &self.core_app,
+                .app = &self.app,
+                .hosts = &.{.{ .storage = &self.host, .register = true, .next_tab_id = 3 }},
+                .surfaces = &.{
+                    .{ .storage = &self.a, .host = &self.host, .register = true },
+                    .{ .storage = &self.b, .host = &self.host, .register = true },
+                    .{ .storage = &self.other, .host = &self.host, .register = true, .window_visible = false },
+                },
+                .tabs = &.{
+                    .{ .host = &self.host, .surface = &self.a, .id = 1 },
+                    .{ .host = &self.host, .surface = &self.other, .id = 2 },
+                },
+            });
+            errdefer self.session.deinit();
+            self.window = try BannerTestWindow.init(&self.host);
+            errdefer self.window.deinit(&self.host);
+            _ = sys.ShowWindow(self.window.parent, c.SW_SHOWNOACTIVATE);
+            for ([_]*Surface{ &self.a, &self.b, &self.other }) |surface| {
+                surface.hwnd = try createTestChromeChild(self.window.parent, prompt_label_class);
+            }
+            var inserted = try SplitTreeSurface.init(std.testing.allocator, &self.b);
+            defer inserted.deinit();
+            const next = try self.tab().tree.split(std.testing.allocator, .root, .right, 0.5, &inserted);
+            self.tab().tree.deinit();
+            self.tab().tree = next;
+            self.tab().focused = self.tab().findHandle(&self.a).?;
+            try self.host.layout();
+            PaneShowRecorder.install(self.a.hwnd.?, self.b.hwnd.?);
         }
+
+        fn deinit(self: *PaneOrderTest) void {
+            for ([_]*Surface{ &self.a, &self.b, &self.other }) |surface| surface.hwnd = null;
+            if (self.host.cached_window_title) |value| std.testing.allocator.free(value);
+            self.host.cached_window_title = null;
+            self.window.deinit(&self.host);
+            self.session.deinit();
+        }
+
+        fn tab(self: *PaneOrderTest) *Tab {
+            return &self.host.tabs.items[0];
+        }
+
+        fn perform(self: *PaneOrderTest, pane: *Surface, comptime action: apprt.Action.Key, value: apprt.Action.Value(action)) !void {
+            try std.testing.expect(try self.app.performAction(.{ .surface = pane.core() }, action, value));
+        }
+
+        /// `next_tab` then `swap_split:right` in one chain from `pane`, whose
+        /// tab the first action leaves, then back to that tab.
+        fn swapBehindAndReturn(self: *PaneOrderTest, pane: *Surface) !void {
+            self.tab().focused = self.tab().findHandle(pane).?;
+            try self.perform(pane, .goto_tab, .next);
+            try self.perform(pane, .swap_split, .right);
+            try std.testing.expect(!self.a.window_visible and !self.b.window_visible);
+            try self.perform(&self.other, .goto_tab, .previous);
+        }
+
+        /// Both panes on screen, neither over the other, now or on the way.
+        fn expectSideBySide(self: *PaneOrderTest, left: *Surface, right: *Surface) !void {
+            try std.testing.expect(!PaneShowRecorder.overlapped);
+            try std.testing.expect(left.placement.rect.right <= right.placement.rect.left);
+            for ([_]*Surface{ &self.a, &self.b }) |surface| {
+                try std.testing.expect(surface.window_visible);
+                try std.testing.expect(sys.IsWindowVisible(surface.hwnd.?) != 0);
+            }
+        }
+    };
+
+    test "pane-order: a swap in the front tab hides one pane until the other has left its slot" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(struct {
+            fn body() !void {
+                var w: PaneOrderTest = undefined;
+                try w.init();
+                defer w.deinit();
+                // Whichever pane the tree visits first.
+                try w.perform(&w.a, .swap_split, .right);
+                try w.expectSideBySide(&w.b, &w.a);
+                w.tab().focused = w.tab().findHandle(&w.b).?;
+                try w.perform(&w.b, .swap_split, .right);
+                try w.expectSideBySide(&w.a, &w.b);
+            }
+        }.body);
+    }
+
+    test "pane-order: going back to a tab whose panes swapped behind the front one shows neither over the other" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(struct {
+            fn body() !void {
+                var w: PaneOrderTest = undefined;
+                try w.init();
+                defer w.deinit();
+                // Nothing changed meanwhile: what the rest is measured against.
+                try w.perform(&w.a, .goto_tab, .next);
+                try std.testing.expect(!w.a.window_visible and !w.b.window_visible);
+                try w.perform(&w.other, .goto_tab, .previous);
+                try w.expectSideBySide(&w.a, &w.b);
+
+                // From either pane, so that each is the first to move once.
+                try w.swapBehindAndReturn(&w.a);
+                try w.expectSideBySide(&w.b, &w.a);
+                try w.swapBehindAndReturn(&w.b);
+                try w.expectSideBySide(&w.a, &w.b);
+            }
+        }.body);
+    }
+
+    test "pane-order: going back to a tab with swapped panes places both when a pane's scrollbar fails" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(struct {
+            fn body() !void {
+                var w: PaneOrderTest = undefined;
+                try w.init();
+                defer w.deinit();
+                defer Surface.test_scrollbar_refresh_fails = null;
+                Surface.test_scrollbar_refresh_fails = &w.a;
+                try w.swapBehindAndReturn(&w.a);
+                try w.expectSideBySide(&w.b, &w.a);
+                Surface.test_scrollbar_refresh_fails = &w.b;
+                try w.swapBehindAndReturn(&w.a);
+                try w.expectSideBySide(&w.a, &w.b);
+            }
+        }.body);
+    }
+
+    test "pane-order: going back to a tab in a window resized meanwhile shows neither pane over the other" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(struct {
+            fn body() !void {
+                var w: PaneOrderTest = undefined;
+                try w.init();
+                defer w.deinit();
+                // Narrower and wider: a pane's new slot reaches into the
+                // other's old one either way.
+                for ([_]i32{ 160, 320 }) |width| {
+                    try w.perform(&w.a, .goto_tab, .next);
+                    try std.testing.expect(sys.SetWindowPos(w.window.parent, null, 0, 0, width, 240, c.SWP_NOMOVE | c.SWP_NOZORDER | c.SWP_NOACTIVATE) != 0);
+                    try w.perform(&w.other, .goto_tab, .previous);
+                    try w.expectSideBySide(&w.a, &w.b);
+                }
+            }
+        }.body);
+    }
+
+    test "pane-order: a tab whose layout cannot run still shows its panes" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(struct {
+            fn body() !void {
+                var w: PaneOrderTest = undefined;
+                try w.init();
+                defer w.deinit();
+                try w.perform(&w.a, .goto_tab, .next);
+                var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+                w.host.test_layout_alloc = failing.allocator();
+                defer w.host.test_layout_alloc = null;
+                try w.perform(&w.other, .goto_tab, .previous);
+                try std.testing.expect(failing.has_induced_failure);
+                try w.expectSideBySide(&w.a, &w.b);
+            }
+        }.body);
     }
 
     /// Recompute what tab `index` shows for its programs' status (OSC 7501)
@@ -11887,13 +12064,15 @@ pub const Host = struct {
 
     /// What a layout does when a pane's scrollbar or search controls fail.
     const ControlErrors = struct {
-        /// Whether to place the other panes first and report the error after
-        /// (`SwapLayout`), instead of stopping at it.
-        finish: bool,
+        /// `finish` places the other panes first and reports the error after:
+        /// for panes a swap has already given new slots.
+        const Then = enum { stop, finish };
+
+        then: Then,
         first: ?anyerror = null,
 
         fn note(self: *ControlErrors, err: anyerror) !void {
-            if (!self.finish) return err;
+            if (self.then == .stop) return err;
             if (self.first == null) self.first = err;
         }
     };
@@ -12592,7 +12771,7 @@ pub const Host = struct {
         // Every structural change ends in a layout, including the ones that
         // fail or return before placing panes.
         defer self.syncSplitDim();
-        try self.layoutPanes(null);
+        try self.layoutPanes(null, .stop);
     }
 
     /// `layout` for the active tab once two of its panes have swapped slots.
@@ -12600,10 +12779,10 @@ pub const Host = struct {
     /// in place, so none stays hidden or in the slot it left.
     pub fn layoutAfterSwap(self: *Host, plan: SwapLayout) void {
         defer self.syncSplitDim();
-        runUiActionOrLog("swap_split control layout failed", self.layoutPanes(plan));
+        runUiActionOrLog("swap_split control layout failed", self.layoutPanes(plan, .finish));
     }
 
-    fn layoutPanes(self: *Host, swap: ?SwapLayout) !void {
+    fn layoutPanes(self: *Host, swap: ?SwapLayout, on_control_error: ControlErrors.Then) !void {
         self.refreshPaneDividerOffStart();
         const rect = if (swap) |plan| plan.rect else (try self.layoutClientRect()) orelse return;
         var chrome_layout_changed = false;
@@ -12622,7 +12801,7 @@ pub const Host = struct {
         // A host whose last tab is detached for undo still shows its banner.
         const active_tab = self.activeTab() orelse return self.layoutBanner(content_rect, content_rect.top);
         var content_layout_changed = false;
-        var control_errors: ControlErrors = .{ .finish = swap != null };
+        var control_errors: ControlErrors = .{ .then = on_control_error };
         // The banner goes below a docked search frame at the top of the
         // content area rather than over the search field.
         var banner_top = content_rect.top;
