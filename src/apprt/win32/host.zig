@@ -1114,8 +1114,11 @@ pub const Host = struct {
     resize_settle_until_ms: u64 = 0,
     structural_history_disposing: bool = false,
     destroy_after_structural_dispose: bool = false,
-    /// Entries below this sequence refer to slots before a tab move or pane swap.
-    /// If disposal failed, undo and redo retry disposal instead of replaying them.
+    /// Structural history with a lower sequence (`sequence_id`) is from
+    /// before a tab move (`App.retireMoveHistory`) or a pane swap
+    /// (`App.swapSplit`) that could not dispose it: it keeps tab indices and
+    /// panes of the windows as they were, so it never replays. An undo or
+    /// redo that reaches it disposes it instead.
     history_floor: u64 = 0,
     structural_undo_entries: win32_structural_history.List(StructuralUndoEntry) = .empty,
     structural_redo_entries: win32_structural_history.List(StructuralUndoEntry) = .empty,
@@ -2135,10 +2138,15 @@ pub const Host = struct {
         return true;
     }
 
+    /// What an undo or redo says when history from before a tab move or a
+    /// pane swap (`history_floor`) could not be disposed yet; the prune tries
+    /// again.
     const history_floor_message = "Undo history from before the layout change is still being cleared.";
 
     pub fn applyLatestStructuralUndo(self: *Host) !?[]const u8 {
-        // Disposal changes no live tab. Avoid an audit while a move is in progress.
+        // From before a tab move or a pane swap: disposed, never replayed. No
+        // live tab changes, so nothing to refresh or audit, which also holds
+        // when a move is still under way.
         if (self.peekStructuralUndo()) |newest| if (newest.sequence_id < self.history_floor) {
             return if (self.discardNewestStructuralUndo()) null else history_floor_message;
         };
@@ -5500,7 +5508,7 @@ pub const Host = struct {
     /// Stand-in pane windows that note when one is about to be shown over
     /// the other, which is on screen: for a moment both would be, on top of
     /// each other (`WM_SHOWWINDOW` comes before the change, at the rect the
-    /// window still has).
+    /// window still has). And when one on screen has moved over the other.
     const PaneShowRecorder = struct {
         var panes: [2]?HWND = .{ null, null };
         var previous: [2]?*const anyopaque = .{ null, null };
@@ -5521,7 +5529,9 @@ pub const Host = struct {
 
         fn proc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
             thread_role.assertWindowProc();
-            if (msg == c.WM_SHOWWINDOW and wParam != 0) {
+            if ((msg == c.WM_SHOWWINDOW and wParam != 0) or
+                (msg == c.WM_WINDOWPOSCHANGED and sys.IsWindowVisible(hwnd) != 0))
+            {
                 var mine: RECT = undefined;
                 _ = sys.GetWindowRect(hwnd, &mine);
                 for (panes) |other| {
@@ -5608,6 +5618,19 @@ pub const Host = struct {
             try host.layout();
             tab.tree.zoom(null);
             try host.layout();
+            try std.testing.expect(!PaneShowRecorder.overlapped);
+            try std.testing.expect(sys.IsWindowVisible(surface_a.hwnd.?) != 0);
+            try std.testing.expect(sys.IsWindowVisible(surface_b.hwnd.?) != 0);
+        }
+
+        // `swap_split` puts each pane in the slot the other is in, so the
+        // other one is off screen until the slot is free, whichever moves
+        // first.
+        for ([_]*Surface{ &surface_a, &surface_b }) |pane| {
+            tab.focused = tab.findHandle(pane).?;
+            const before = pane.placement.rect;
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .swap_split, .right));
+            try std.testing.expect(!std.meta.eql(before, pane.placement.rect));
             try std.testing.expect(!PaneShowRecorder.overlapped);
             try std.testing.expect(sys.IsWindowVisible(surface_a.hwnd.?) != 0);
             try std.testing.expect(sys.IsWindowVisible(surface_b.hwnd.?) != 0);
@@ -11862,6 +11885,19 @@ pub const Host = struct {
         );
     }
 
+    /// What a layout does when a pane's scrollbar or search controls fail.
+    const ControlErrors = struct {
+        /// Whether to place the other panes first and report the error after
+        /// (`SwapLayout`), instead of stopping at it.
+        finish: bool,
+        first: ?anyerror = null,
+
+        fn note(self: *ControlErrors, err: anyerror) !void {
+            if (!self.finish) return err;
+            if (self.first == null) self.first = err;
+        }
+    };
+
     /// Put `surface` where `placement` says: its docked search frame (or
     /// none), its pane, then what a moved or newly shown pane needs
     /// (`surfaceLayoutRuntimeSync`). A search frame at the top of the
@@ -11873,12 +11909,12 @@ pub const Host = struct {
         content_top: i32,
         visibility_changed: bool,
         banner_top: *i32,
-        control_error: *?anyerror,
-    ) bool {
+        control_errors: *ControlErrors,
+    ) !bool {
         var changed = false;
         if (placement.search_frame_rect) |search_frame_rect| {
             changed = surface.layoutSearchBarControls(layoutRectToWin32(search_frame_rect), true) catch |err| blk: {
-                control_error.* = err;
+                try control_errors.note(err);
                 break :blk surface.hideSearchBarControls();
             };
             if (search_frame_rect.top == content_top) banner_top.* = @max(banner_top.*, search_frame_rect.bottom);
@@ -11890,9 +11926,7 @@ pub const Host = struct {
             pane_rect_changed = applyChildRect(surface_hwnd, &surface.placement, layoutRectToWin32(placement.pane_rect));
         }
         const runtime_sync = surfaceLayoutRuntimeSync(visibility_changed, pane_rect_changed);
-        if (runtime_sync.scrollbar_refresh) surface.refreshScrollbarWindow() catch |err| {
-            control_error.* = err;
-        };
+        if (runtime_sync.scrollbar_refresh) surface.refreshScrollbarWindow() catch |err| try control_errors.note(err);
         if (runtime_sync.core_size_sync) surface.syncCoreSizeFromClientRect();
         return changed or pane_rect_changed;
     }
@@ -12518,43 +12552,62 @@ pub const Host = struct {
         self.settlePaneDividerRepaints();
     }
 
-    pub const PaneLayout = struct {
-        rect: ?RECT,
+    /// What the layout after a pane swap (`App.swapSplit`) works from, made
+    /// before the swap commits. A swap changes what is in the slots, not the
+    /// slots, and once it has committed its panes have to follow: nothing
+    /// that can stop them may be left to the layout.
+    pub const SwapLayout = struct {
+        rect: RECT,
+        spatial: SplitTreeSurface.Spatial,
         alloc: Allocator,
-        spatial: SplitTreeSurface.Spatial = .empty,
+        /// The swapped pane without the keyboard, hidden until the other one
+        /// has left its slot: two GL child windows must not overlap.
+        displaced: *Surface,
 
-        pub fn deinit(self: *PaneLayout) void {
+        pub fn deinit(self: *SwapLayout) void {
             self.spatial.deinit(self.alloc);
         }
     };
 
-    pub fn preparePaneLayout(self: *Host) !PaneLayout {
-        const alloc = if (builtin.is_test) self.test_layout_alloc orelse self.app.core_app.alloc else self.app.core_app.alloc;
-        var plan: PaneLayout = .{ .rect = try self.layoutClientRect(), .alloc = alloc };
-        const tab = self.activeTab() orelse return plan;
-        if (plan.rect != null and tab.tree.zoomed == null) plan.spatial = try tab.tree.spatial(alloc);
-        return plan;
+    fn paneLayoutAlloc(self: *const Host) Allocator {
+        return if (builtin.is_test) self.test_layout_alloc orelse self.app.core_app.alloc else self.app.core_app.alloc;
+    }
+
+    /// `SwapLayout` for the active tab, or null when `layout` would place
+    /// nothing: the window has had no client area yet.
+    pub fn prepareSwapLayout(self: *Host, displaced: *Surface) !?SwapLayout {
+        const tab = self.activeTab() orelse return null;
+        const rect = (try self.layoutClientRect()) orelse return null;
+        const alloc = self.paneLayoutAlloc();
+        return .{
+            .rect = rect,
+            // A zoomed pane fills the tab, whichever slot it has.
+            .spatial = if (tab.tree.zoomed == null) try tab.tree.spatial(alloc) else .empty,
+            .alloc = alloc,
+            .displaced = displaced,
+        };
     }
 
     pub fn layout(self: *Host) !void {
         // Every structural change ends in a layout, including the ones that
         // fail or return before placing panes.
         defer self.syncSplitDim();
-        var plan = try self.preparePaneLayout();
-        defer plan.deinit();
-        try self.applyPaneLayout(plan, null);
+        try self.layoutPanes(null);
     }
 
-    pub fn layoutAfterSwap(self: *Host, plan: PaneLayout, displaced: *Surface) void {
+    /// `layout` for the active tab once two of its panes have swapped slots.
+    /// A scrollbar or search control that fails is logged after every pane is
+    /// in place, so none stays hidden or in the slot it left.
+    pub fn layoutAfterSwap(self: *Host, plan: SwapLayout) void {
         defer self.syncSplitDim();
-        runUiActionOrLog("swap_split control layout failed", self.applyPaneLayout(plan, displaced));
+        runUiActionOrLog("swap_split control layout failed", self.layoutPanes(plan));
     }
 
-    fn applyPaneLayout(self: *Host, plan: PaneLayout, displaced: ?*Surface) !void {
+    fn layoutPanes(self: *Host, swap: ?SwapLayout) !void {
         self.refreshPaneDividerOffStart();
-        const rect = plan.rect orelse return;
+        const rect = if (swap) |plan| plan.rect else (try self.layoutClientRect()) orelse return;
         var chrome_layout_changed = false;
-        if (!self.layoutChromeForRect(rect, &chrome_layout_changed) and displaced == null) return;
+        if (!self.layoutChromeForRect(rect, &chrome_layout_changed) and swap == null) return;
         // Resize and DPI changes also change label truncation and tooltip policy.
         if (chrome_layout_changed or self.tab_buttons_dirty) _ = chromeSyncOrLog("layout tab label sync failed", self.syncTabButtonsWithLayout(false));
 
@@ -12569,8 +12622,7 @@ pub const Host = struct {
         // A host whose last tab is detached for undo still shows its banner.
         const active_tab = self.activeTab() orelse return self.layoutBanner(content_rect, content_rect.top);
         var content_layout_changed = false;
-        // A control failure must not strand a hidden GL child between slots.
-        var control_error: ?anyerror = null;
+        var control_errors: ControlErrors = .{ .finish = swap != null };
         // The banner goes below a docked search frame at the top of the
         // content area rather than over the search field.
         var banner_top = content_rect.top;
@@ -12592,9 +12644,7 @@ pub const Host = struct {
                 entry.view.setVisible(false);
                 content_layout_changed = entry.view.hideSearchBarControls() or content_layout_changed;
                 if (visibility_changed) {
-                    entry.view.refreshScrollbarWindow() catch |err| {
-                        control_error = err;
-                    };
+                    entry.view.refreshScrollbarWindow() catch |err| try control_errors.note(err);
                 }
             }
             var it = active_tab.tree.iterator();
@@ -12610,20 +12660,23 @@ pub const Host = struct {
                     entry.view.docked_search.view().open,
                     search_bar_height,
                 );
-                content_layout_changed = applySurfacePlacement(
+                content_layout_changed = (try applySurfacePlacement(
                     entry.view,
                     placement,
                     content_rect.top,
                     visibility_changed,
                     &banner_top,
-                    &control_error,
-                ) or content_layout_changed;
+                    &control_errors,
+                )) or content_layout_changed;
                 entry.view.syncContentScaleToHostDpi();
             }
         } else {
+            const alloc = self.paneLayoutAlloc();
+            var spatial = if (swap) |plan| plan.spatial else try active_tab.tree.spatial(alloc);
+            defer if (swap == null) spatial.deinit(alloc);
             const has_multi_panes = active_tab.leafCount() > 1;
             // Vacate one slot before moving the other GL child into it.
-            if (displaced) |pane| pane.setVisible(false);
+            if (swap) |plan| plan.displaced.setVisible(false);
             // Panes already on screen are placed before the hidden ones are
             // shown: leaving a zoom, the zoomed pane shrinks to its slot first,
             // so the others do not come up over it.
@@ -12638,19 +12691,19 @@ pub const Host = struct {
                     if (entry.view.hwnd != null) {
                         const placement = self.splitPanePlacement(
                             content_rect,
-                            plan.spatial,
+                            spatial,
                             entry.handle,
                             has_multi_panes,
                             entry.view.docked_search.view().open,
                         );
-                        content_layout_changed = applySurfacePlacement(
+                        content_layout_changed = (try applySurfacePlacement(
                             entry.view,
                             placement,
                             content_rect.top,
                             visibility_changed,
                             &banner_top,
-                            &control_error,
-                        ) or content_layout_changed;
+                            &control_errors,
+                        )) or content_layout_changed;
                     }
                     // In its slot first: shown at the rect it had before, a pane
                     // that came out of a zoom would cover its neighbours.
@@ -12673,7 +12726,7 @@ pub const Host = struct {
                 );
             }
         }
-        if (control_error) |err| return err;
+        if (control_errors.first) |err| return err;
     }
 
     pub const drawTitlebarGlyph = chrome_scene.HostScene.drawTitlebarGlyph;

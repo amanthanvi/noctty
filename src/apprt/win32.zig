@@ -31482,6 +31482,84 @@ fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
     }
 }
 
+test "win32 swap_split in a tab behind the front one swaps without a layout" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var w: SwapSplitTestTab = undefined;
+    try w.init();
+    defer w.deinit();
+    // A chain such as `next_tab` then `swap_split:right` ends here: the pane
+    // whose key ran it is in the tab the first action left.
+    try ShellProjectionSteps.newTab(&w.app, &w.host, 2, &w.other, null);
+    ShellProjectionSteps.focus(&w.app, &w.other);
+    w.a.window_visible = false;
+    w.b.window_visible = false;
+
+    const parent = try createTestHostWindow();
+    defer _ = sys.DestroyWindow(parent);
+    w.host.hwnd = parent;
+    defer w.host.hwnd = null;
+    // The front tab's slots are not the swap's to compute, and running out
+    // of memory for them is no reason to refuse it.
+    var failing = std.testing.FailingAllocator.init(w.core_app.alloc, .{ .fail_index = 0 });
+    w.host.test_layout_alloc = failing.allocator();
+    defer w.host.test_layout_alloc = null;
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.a.core() }, .swap_split, .right));
+    try std.testing.expect(!failing.has_induced_failure);
+    try w.expectOrder(&w.b, &w.a);
+    // The tab in front and its focused pane stay, and nothing behind it shows.
+    try ShellProjectionSteps.expectEqual(&w.app, &w.host, &w.other);
+    try std.testing.expect(!w.a.window_visible and !w.b.window_visible);
+}
+
+test "win32 a layout stops at the first pane whose control fails, and only a swap's goes on" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var w: SwapSplitTestTab = undefined;
+    try w.init();
+    defer w.deinit();
+    const parent = try createTestHostWindow();
+    defer _ = sys.DestroyWindow(parent);
+    w.host.hwnd = parent;
+    defer w.host.hwnd = null;
+    w.host.tab_buttons_dirty = false;
+    w.a.hwnd = try createTestChromeChild(parent, prompt_label_class);
+    defer w.a.hwnd = null;
+    w.b.hwnd = try createTestChromeChild(parent, prompt_label_class);
+    defer w.b.hwnd = null;
+    try w.host.layout();
+    const small_a = w.a.placement.rect;
+    const small_b = w.b.placement.rect;
+
+    // The window grows, and the scrollbar of B, the tree's first leaf, fails:
+    // the error reaches the caller before A is placed, as it did before
+    // `swap_split` existed.
+    try std.testing.expect(sys.SetWindowPos(parent, null, 0, 0, 640, 480, c.SWP_NOZORDER | c.SWP_NOACTIVATE) != 0);
+    Surface.test_scrollbar_refresh_fails = &w.b;
+    defer Surface.test_scrollbar_refresh_fails = null;
+    try std.testing.expectError(error.TestScrollbarRefreshFailed, w.host.layout());
+    try std.testing.expect(!std.meta.eql(small_b, w.b.placement.rect));
+    try std.testing.expectEqual(small_a, w.a.placement.rect);
+
+    // Once it works again the same layout places both.
+    Surface.test_scrollbar_refresh_fails = null;
+    try w.host.layout();
+    const big_a = w.a.placement.rect;
+    const big_b = w.b.placement.rect;
+    try std.testing.expect(!std.meta.eql(small_a, big_a));
+
+    // A swap has committed by the time its panes move, so it places both
+    // whichever one fails, and leaves neither hidden.
+    for ([_]*Surface{ &w.a, &w.b }, 0..) |fails, swaps| {
+        Surface.test_scrollbar_refresh_fails = fails;
+        try std.testing.expect(try w.app.performAction(.{ .surface = w.a.core() }, .swap_split, .right));
+        const swapped = swaps % 2 == 0;
+        try std.testing.expectEqual(if (swapped) big_b else big_a, w.a.placement.rect);
+        try std.testing.expectEqual(if (swapped) big_a else big_b, w.b.placement.rect);
+        try std.testing.expect(w.a.window_visible and w.b.window_visible);
+    }
+}
+
 test "win32 goto_split out of a zoomed pane unzooms, or moves the zoom" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 

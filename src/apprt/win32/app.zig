@@ -8626,6 +8626,12 @@ pub const App = struct {
         return true;
     }
 
+    /// The pane trades slots with the one `goto_split` would go to, and keeps
+    /// the focus and the zoom it has: like `resize_split` and
+    /// `equalize_splits`, a swap does not leave a zoom. It clears what they
+    /// clear, the window's structural history and the tab's terminal redo,
+    /// but after its commit, so a swap that fails keeps the history and the
+    /// sessions it holds.
     fn swapSplit(self: *App, target: apprt.Target, direction: apprt.action.SplitDirection) !bool {
         const surface = self.registry.findSurfaceForTarget(target) orelse return false;
         const found = Host.findTabForSurface(surface) orelse return false;
@@ -8647,19 +8653,25 @@ pub const App = struct {
         const host = found.host;
         const tab = found.tab;
         const focused = tab.focusedSurface() orelse return false;
-        // A swap changes the occupants, not the slots. Reserve them before committing.
-        var plan = try host.preparePaneLayout();
-        defer plan.deinit();
+        // Only the tab in front has a layout to run; one behind it (a chain
+        // that went to another tab first) is laid out when it is shown.
+        var layout = if (host.activeTab() == tab)
+            try host.prepareSwapLayout(if (focused == other) surface else other)
+        else
+            null;
+        defer if (layout) |*plan| plan.deinit();
         if (prepared) |*txn| try txn.commit(&self.shell_runtime);
         std.mem.swap(SplitTreeSurface, &tab.tree, &next);
         tab.focused = tab.findHandle(focused).?;
+        // From here on no undo replays what came before, whatever runs until
+        // the history is disposed.
         host.history_floor = @max(host.history_floor, self.next_undo_sequence);
         const host_id = host.id;
         defer if (self.registry.findHostById(host_id)) |live| retireHostHistory(live);
         tab.clearRedoHistory();
         if (prepared) |*txn| self.applyShellEffects(txn.effects(), .{});
         self.auditShellNativeMapping("swap_split");
-        if (host.activeTab() == tab) host.layoutAfterSwap(plan, if (focused == other) surface else other);
+        if (layout) |plan| host.layoutAfterSwap(plan);
         return true;
     }
 
