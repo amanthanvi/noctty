@@ -31363,12 +31363,10 @@ test "win32 swap_split moves a live pane across a nested split without moving it
     try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.undoDepth());
     try std.testing.expectEqual(@as(usize, 0), surface_a.undo_stack.redoDepth());
 
-    tab.tree.zoom(top);
     try std.testing.expect(try app.performAction(target, .swap_split, .down));
     try Step.expectEqual(&app, &host, &surface_a);
-    try std.testing.expectEqual(bottom, tab.tree.zoomed.?);
+    try std.testing.expectEqual(bottom, tab.findHandle(&surface_a).?);
     try std.testing.expectEqual(top, tab.findHandle(&surface_c).?);
-    tab.tree.zoom(null);
     // At the bottom edge, goto_split:down wraps back to the top.
     try std.testing.expect(try app.performAction(target, .swap_split, .down));
     try std.testing.expectEqual(top, tab.findHandle(&surface_a).?);
@@ -31500,16 +31498,31 @@ fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
 }
 
 test "win32 swap_split in a tab behind the front one changes nothing" {
+    try testSwapSplitRefused(.behind);
+}
+
+test "win32 swap_split in a zoomed tab changes nothing" {
+    try testSwapSplitRefused(.zoomed);
+}
+
+fn testSwapSplitRefused(why: enum { behind, zoomed }) !void {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
     var w: SwapSplitTestTab = undefined;
     try w.init();
     defer w.deinit();
+    defer w.a.program_status.deinit(std.testing.allocator);
+    defer w.b.program_status.deinit(std.testing.allocator);
     // Window history on both stacks: a closed tab, whose program undo keeps,
-    // and an undone change. Terminal history on both of A's stacks.
+    // and an undone change. Terminal history on both of A's stacks. And a
+    // status that a swap would pass to the other pane.
     try ShellProjectionSteps.newTab(&w.app, &w.host, 2, &w.kept, null);
     ShellProjectionSteps.focus(&w.app, &w.a);
     try std.testing.expect(w.host.closeTabInPlace(1));
+    try ShellProjectionSteps.newTab(&w.app, &w.host, 3, &w.other, null);
+    ShellProjectionSteps.focus(&w.app, &w.a);
+    const target: apprt.Target = .{ .surface = w.a.core() };
+    if (why == .zoomed) try std.testing.expect(try w.app.performAction(target, .toggle_split_zoom, {}));
     try w.host.structural_redo_entries.append(std.testing.allocator, .{
         .kind = .split_create,
         .timestamp_ms = sys.GetTickCount64(),
@@ -31517,21 +31530,26 @@ test "win32 swap_split in a tab behind the front one changes nothing" {
         .payload = .{ .split_create = .{ .source_surface = &w.a, .created_surface = &w.b, .detached = false } },
     });
     try pushUndoAndRedoBranch(&w.a.undo_stack, std.testing.allocator, 80);
-    try ShellProjectionSteps.newTab(&w.app, &w.host, 3, &w.other, null);
-    ShellProjectionSteps.focus(&w.app, &w.a);
+    try sendProgramStatusForTest(&w.app, &w.a, "7501;state=blocked:app=claude");
+    try sendProgramStatusForTest(&w.app, &w.b, "7501;state=blocked:app=codex");
 
     // `next_tab` then `swap_split:right` in one chain: the pane whose key ran
     // it is in the tab the first action left.
-    const target: apprt.Target = .{ .surface = w.a.core() };
-    try std.testing.expect(try w.app.performAction(target, .goto_tab, .next));
-    try ShellProjectionSteps.expectEqual(&w.app, &w.host, &w.other);
+    if (why == .behind) try std.testing.expect(try w.app.performAction(target, .goto_tab, .next));
+    const front = if (why == .behind) &w.other else &w.a;
+    try ShellProjectionSteps.expectEqual(&w.app, &w.host, front);
     const generation = w.tab().tree.generation;
+    const zoomed = w.tab().tree.zoomed;
+    const status = w.tab().status_key;
     const revision = w.app.shell_runtime.revision;
     const floor = w.host.history_floor;
     try std.testing.expect(!try w.app.performAction(target, .swap_split, .right));
 
     try w.expectOrder(&w.a, &w.b);
     try std.testing.expectEqual(generation, w.tab().tree.generation);
+    try std.testing.expectEqual(zoomed, w.tab().tree.zoomed);
+    try std.testing.expectEqual(@as(?*Surface, &w.a), w.tab().focusedSurface());
+    try std.testing.expectEqual(status, w.tab().status_key);
     // No commit to the model, so no effect that would save the session.
     try std.testing.expectEqual(revision, w.app.shell_runtime.revision);
     try std.testing.expectEqual(floor, w.host.history_floor);
@@ -31543,10 +31561,16 @@ test "win32 swap_split in a tab behind the front one changes nothing" {
     try std.testing.expect(Host.findTabForSurface(&w.kept) == null);
     try std.testing.expect((try w.host.applyLatestStructuralUndo()) != null);
     try std.testing.expect(Host.findTabForSurface(&w.kept) != null);
-    try ShellProjectionSteps.expectEqual(&w.app, &w.host, &w.other);
+    try ShellProjectionSteps.expectEqual(&w.app, &w.host, front);
 
-    // In front again, the same pane swaps.
+    // Whichever pane has the zoom.
     ShellProjectionSteps.focus(&w.app, &w.a);
+    if (why == .zoomed) {
+        w.tab().tree.zoom(w.tab().findHandle(&w.b).?);
+        try std.testing.expect(!try w.app.performAction(target, .swap_split, .right));
+        w.tab().tree.zoom(null);
+    }
+    // In front and not zoomed, the same pane swaps.
     try std.testing.expect(try w.app.performAction(target, .swap_split, .right));
     try w.expectOrder(&w.b, &w.a);
 }

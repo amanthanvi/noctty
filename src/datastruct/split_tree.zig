@@ -181,18 +181,17 @@ pub fn SplitTree(comptime V: type) type {
         }
 
         /// A clone of this tree in which the views at `a` and `b` have traded
-        /// places. The splits and their ratios do not change, and a zoomed
-        /// view stays zoomed in its new place. Both handles must be leaves of
-        /// this tree; they may be the same one, which gives a plain clone.
+        /// places. The splits and their ratios do not change. The tree must
+        /// not be zoomed. Both handles must be leaves of it; they may be the
+        /// same one, which gives a plain clone.
         pub fn swapLeaves(self: *const Self, gpa: Allocator, a: Node.Handle, b: Node.Handle) Allocator.Error!Self {
+            assert(self.zoomed == null);
             assert(self.nodes[a.idx()] == .leaf);
             assert(self.nodes[b.idx()] == .leaf);
 
-            var result = try self.clone(gpa);
+            const result = try self.clone(gpa);
             const nodes: []Node = @constCast(result.nodes);
             std.mem.swap(*View, &nodes[a.idx()].leaf, &nodes[b.idx()].leaf);
-            if (self.zoomed == a) result.zoomed = b;
-            if (self.zoomed == b) result.zoomed = a;
             return result;
         }
 
@@ -2617,23 +2616,6 @@ test "SplitTree: swap leaves" {
             \\    leaf: C
             \\
         );
-    }
-
-    // The zoom goes with the view that has it, whichever side that is, and
-    // stays on a view the swap leaves alone.
-    for ([_]struct { zoomed: TestTree.Node.Handle, after: TestTree.Node.Handle }{
-        .{ .zoomed = a, .after = c },
-        .{ .zoomed = c, .after = a },
-        .{ .zoomed = b, .after = b },
-    }) |case| {
-        tree.zoom(case.zoomed);
-        defer tree.zoom(null);
-        var swapped = try tree.swapLeaves(alloc, a, c);
-        defer swapped.deinit();
-        try testing.expectEqual(@as(?TestTree.Node.Handle, case.after), swapped.zoomed);
-        var same = try tree.swapLeaves(alloc, a, a);
-        defer same.deinit();
-        try testing.expectEqual(@as(?TestTree.Node.Handle, case.zoomed), same.zoomed);
     }
 }
 

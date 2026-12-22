@@ -5696,28 +5696,6 @@ pub const Host = struct {
         }.body);
     }
 
-    test "a pane swap while zoomed leaves no pane over another when the zoom ends" {
-        if (builtin.os.tag != .windows) return error.SkipZigTest;
-        try runOnPrivateDesktop(struct {
-            fn body() !void {
-                for ([_]bool{ false, true }) |swaps| {
-                    var w: SwapOrderTest = undefined;
-                    try w.init();
-                    defer w.deinit();
-                    const tab = &w.host.tabs.items[0];
-                    tab.tree.zoom(tab.focused);
-                    try w.host.layout();
-                    if (swaps) try w.swap(&w.a, .right);
-                    // `goto_split` ends the zoom. Its layout stops at A, and
-                    // it brings up the others all the same, where they are.
-                    Surface.test_scrollbar_refresh_fails = &w.a;
-                    try std.testing.expect(try w.app.performAction(.{ .surface = w.a.core() }, .goto_split, .left));
-                    try w.expectSettled(if (swaps) .{ &w.c_pane, &w.b, &w.a } else .{ &w.c_pane, &w.a, &w.b });
-                }
-            }
-        }.body);
-    }
-
     fn zoomMoveOrderTestBody() !void {
         var core_app: CoreApp = undefined;
         var app: App = undefined;
@@ -12767,12 +12745,6 @@ pub const Host = struct {
         runUiActionOrLog("swap_split control layout failed", self.layoutPanes(plan));
     }
 
-    /// Where a pane of the swapped tab goes when the tab is not zoomed.
-    fn swapSlot(self: *const Host, content_rect: RECT, plan: SwapLayout, entry: SplitTreeSurface.ViewEntry) RECT {
-        const search_open = entry.view.docked_search.view().open;
-        return layoutRectToWin32(self.splitPanePlacement(content_rect, plan.spatial, entry.handle, true, search_open).pane_rect);
-    }
-
     fn layoutPanes(self: *Host, swap: ?SwapLayout) !void {
         self.refreshPaneDividerOffStart();
         const rect = if (swap) |plan| plan.rect else (try self.layoutClientRect()) orelse return;
@@ -12814,13 +12786,8 @@ pub const Host = struct {
                 entry.view.setVisible(false);
                 content_layout_changed = entry.view.hideSearchBarControls() or content_layout_changed;
                 if (visibility_changed) {
-                    entry.view.refreshScrollbarWindow() catch |err| try control_errors.note(err);
+                    try entry.view.refreshScrollbarWindow();
                 }
-                // A swap also moves the panes the zoom hides, so that none
-                // comes up in a slot that is another pane's by then.
-                if (swap) |plan| if (entry.view.hwnd) |pane_hwnd| {
-                    _ = applyChildRect(pane_hwnd, &entry.view.placement, self.swapSlot(content_rect, plan, entry));
-                };
             }
             var it = active_tab.tree.iterator();
             while (it.next()) |entry| {
@@ -12855,12 +12822,14 @@ pub const Host = struct {
             // child windows must not overlap, so every pane that has to move
             // is hidden until its slot is free. The focused one is not, which
             // would take the keyboard from it: it moves first.
-            if (swap) |plan| {
+            if (swap != null) {
                 var moving = active_tab.tree.iterator();
                 while (moving.next()) |entry| {
                     if (entry.handle == active_tab.focused) continue;
+                    const search_open = entry.view.docked_search.view().open;
+                    const slot = self.splitPanePlacement(content_rect, spatial, entry.handle, has_multi_panes, search_open).pane_rect;
                     const now = entry.view.placement;
-                    if (now.rect_known and std.meta.eql(now.rect, self.swapSlot(content_rect, plan, entry))) continue;
+                    if (now.rect_known and std.meta.eql(now.rect, layoutRectToWin32(slot))) continue;
                     entry.view.setVisible(false);
                 }
             }

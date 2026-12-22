@@ -8627,22 +8627,21 @@ pub const App = struct {
     }
 
     /// The pane trades slots with the one `goto_split` would go to, and keeps
-    /// the focus and the zoom it has: like `resize_split` and
-    /// `equalize_splits`, a swap does not leave a zoom. It clears what they
-    /// clear, the window's structural history and the tab's terminal redo,
-    /// but after its commit, so a swap that fails keeps the history and the
-    /// sessions it holds.
+    /// the focus. It clears what `resize_split` and `equalize_splits` clear,
+    /// the window's structural history and the tab's terminal redo, but after
+    /// its commit, so a swap that fails keeps the history and the sessions it
+    /// holds.
     ///
-    /// Only in the tab in front, where a layout puts the panes in their new
-    /// slots at once. In a tab behind it (a chain that went to another tab
-    /// first) they would keep their old ones until the tab is shown again,
-    /// which shows its panes before it places them.
+    /// Only in the tab in front, and not while it is zoomed: there a layout
+    /// puts every pane in its new slot at once. Panes that are off screen (a
+    /// chain went to another tab first, or a zoom hides them) would keep the
+    /// slots they had, and could come up over one another later.
     fn swapSplit(self: *App, target: apprt.Target, direction: apprt.action.SplitDirection) !bool {
         const surface = self.registry.findSurfaceForTarget(target) orelse return false;
         const found = Host.findTabForSurface(surface) orelse return false;
         if (found.index != found.host.active_tab) return false;
         const tree = &found.tab.tree;
-        if (!tree.isSplit()) return false;
+        if (!tree.isSplit() or tree.zoomed != null) return false;
         const from = found.tab.findHandle(surface) orelse return false;
         const to = (try tree.goto(self.core_app.alloc, from, .{ .spatial = switch (direction) {
             inline else => |tag| @field(SplitTreeSurface.Spatial.Direction, @tagName(tag)),

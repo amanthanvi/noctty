@@ -1842,8 +1842,7 @@ right-click context menus.
 Use `swap_split` to trade places with another pane in the same tab. It selects
 the same pane as `goto_split`, including wrapping at the edge. The dividers stay
 put and both programs keep running. Keyboard focus follows the terminal you
-move. A zoomed terminal stays zoomed, as it does for `resize_split` and
-`equalize_splits`, and is in its new place when you leave the zoom.
+move.
 
 A swap clears what a resize clears: the window's undo and redo history for tabs
 and panes, and the redo of `clear_screen` and `reset` in the tab's terminals
@@ -1851,10 +1850,12 @@ and panes, and the redo of `clear_screen` and `reset` in the tab's terminals
 then no longer be brought back, and the programs in it end. A swap itself cannot
 be undone; swap the pane back instead.
 
-`swap_split` works only in the tab in front. A chained binding runs on the
-terminal that received the key, so after an action that goes to another tab, such
-as `next_tab`, it does nothing. A swap that does nothing, there or in a tab with
-one pane, keeps the history.
+`swap_split` works only in the tab in front, and not while a pane in that tab is
+zoomed, so leave the zoom first. When it cannot swap, there or in a tab with one
+pane, it changes nothing and keeps the history.
+
+A chained binding runs on the terminal that received the key, so after an action
+that goes to another tab, such as `next_tab`, it does nothing.
 
 An `all:` or `global:` binding swaps the focused pane once. It does not repeat
 the swap in every pane.
