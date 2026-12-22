@@ -31383,8 +31383,9 @@ const SwapSplitTestTab = struct {
     host: Host = undefined,
     a: Surface = undefined,
     b: Surface = undefined,
-    /// In no tab until a test puts it in one.
+    /// In no tab until a test puts them in one.
     other: Surface = undefined,
+    kept: Surface = undefined,
     session: TestSession = .{},
     window: win32_shell.runtime.Prepared = undefined,
 
@@ -31398,6 +31399,7 @@ const SwapSplitTestTab = struct {
                 .{ .storage = &self.a, .host = &self.host, .register = true },
                 .{ .storage = &self.b, .host = &self.host, .register = true },
                 .{ .storage = &self.other, .host = &self.host, .register = true },
+                .{ .storage = &self.kept, .host = &self.host, .register = true },
             },
             .shell_runtime_initialized = true,
         });
@@ -31497,34 +31499,56 @@ fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
     }
 }
 
-test "win32 swap_split in a tab behind the front one swaps without a layout" {
+test "win32 swap_split in a tab behind the front one changes nothing" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
     var w: SwapSplitTestTab = undefined;
     try w.init();
     defer w.deinit();
-    // A chain such as `next_tab` then `swap_split:right` ends here: the pane
-    // whose key ran it is in the tab the first action left.
-    try ShellProjectionSteps.newTab(&w.app, &w.host, 2, &w.other, null);
-    ShellProjectionSteps.focus(&w.app, &w.other);
-    w.a.window_visible = false;
-    w.b.window_visible = false;
+    // Window history on both stacks: a closed tab, whose program undo keeps,
+    // and an undone change. Terminal history on both of A's stacks.
+    try ShellProjectionSteps.newTab(&w.app, &w.host, 2, &w.kept, null);
+    ShellProjectionSteps.focus(&w.app, &w.a);
+    try std.testing.expect(w.host.closeTabInPlace(1));
+    try w.host.structural_redo_entries.append(std.testing.allocator, .{
+        .kind = .split_create,
+        .timestamp_ms = sys.GetTickCount64(),
+        .sequence_id = w.app.nextUndoSequence(),
+        .payload = .{ .split_create = .{ .source_surface = &w.a, .created_surface = &w.b, .detached = false } },
+    });
+    try pushUndoAndRedoBranch(&w.a.undo_stack, std.testing.allocator, 80);
+    try ShellProjectionSteps.newTab(&w.app, &w.host, 3, &w.other, null);
+    ShellProjectionSteps.focus(&w.app, &w.a);
 
-    const parent = try createTestHostWindow();
-    defer _ = sys.DestroyWindow(parent);
-    w.host.hwnd = parent;
-    defer w.host.hwnd = null;
-    // The front tab's slots are not the swap's to compute, and running out
-    // of memory for them is no reason to refuse it.
-    var failing = std.testing.FailingAllocator.init(w.core_app.alloc, .{ .fail_index = 0 });
-    w.host.test_layout_alloc = failing.allocator();
-    defer w.host.test_layout_alloc = null;
-    try std.testing.expect(try w.app.performAction(.{ .surface = w.a.core() }, .swap_split, .right));
-    try std.testing.expect(!failing.has_induced_failure);
-    try w.expectOrder(&w.b, &w.a);
-    // The tab in front and its focused pane stay, and nothing behind it shows.
+    // `next_tab` then `swap_split:right` in one chain: the pane whose key ran
+    // it is in the tab the first action left.
+    const target: apprt.Target = .{ .surface = w.a.core() };
+    try std.testing.expect(try w.app.performAction(target, .goto_tab, .next));
     try ShellProjectionSteps.expectEqual(&w.app, &w.host, &w.other);
-    try std.testing.expect(!w.a.window_visible and !w.b.window_visible);
+    const generation = w.tab().tree.generation;
+    const revision = w.app.shell_runtime.revision;
+    const floor = w.host.history_floor;
+    try std.testing.expect(!try w.app.performAction(target, .swap_split, .right));
+
+    try w.expectOrder(&w.a, &w.b);
+    try std.testing.expectEqual(generation, w.tab().tree.generation);
+    // No commit to the model, so no effect that would save the session.
+    try std.testing.expectEqual(revision, w.app.shell_runtime.revision);
+    try std.testing.expectEqual(floor, w.host.history_floor);
+    try std.testing.expectEqual(@as(usize, 1), w.host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), w.host.structural_redo_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), w.a.undo_stack.undoDepth());
+    try std.testing.expectEqual(@as(usize, 1), w.a.undo_stack.redoDepth());
+    // The closed tab still comes back, behind the front one as it was.
+    try std.testing.expect(Host.findTabForSurface(&w.kept) == null);
+    try std.testing.expect((try w.host.applyLatestStructuralUndo()) != null);
+    try std.testing.expect(Host.findTabForSurface(&w.kept) != null);
+    try ShellProjectionSteps.expectEqual(&w.app, &w.host, &w.other);
+
+    // In front again, the same pane swaps.
+    ShellProjectionSteps.focus(&w.app, &w.a);
+    try std.testing.expect(try w.app.performAction(target, .swap_split, .right));
+    try w.expectOrder(&w.b, &w.a);
 }
 
 test "win32 swap_split goes where goto_split goes, and a pane in no live tab nowhere" {

@@ -8632,9 +8632,15 @@ pub const App = struct {
     /// clear, the window's structural history and the tab's terminal redo,
     /// but after its commit, so a swap that fails keeps the history and the
     /// sessions it holds.
+    ///
+    /// Only in the tab in front, where a layout puts the panes in their new
+    /// slots at once. In a tab behind it (a chain that went to another tab
+    /// first) they would keep their old ones until the tab is shown again,
+    /// which shows its panes before it places them.
     fn swapSplit(self: *App, target: apprt.Target, direction: apprt.action.SplitDirection) !bool {
         const surface = self.registry.findSurfaceForTarget(target) orelse return false;
         const found = Host.findTabForSurface(surface) orelse return false;
+        if (found.index != found.host.active_tab) return false;
         const tree = &found.tab.tree;
         if (!tree.isSplit()) return false;
         const from = found.tab.findHandle(surface) orelse return false;
@@ -8653,12 +8659,7 @@ pub const App = struct {
         const host = found.host;
         const tab = found.tab;
         const focused = tab.focusedSurface() orelse return false;
-        // Only the tab in front has a layout to run; one behind it (a chain
-        // that went to another tab first) is laid out when it is shown.
-        var layout = if (host.activeTab() == tab)
-            try host.prepareSwapLayout(if (focused == other) surface else other)
-        else
-            null;
+        var layout = try host.prepareSwapLayout(if (focused == other) surface else other);
         defer if (layout) |*plan| plan.deinit();
         if (prepared) |*txn| try txn.commit(&self.shell_runtime);
         std.mem.swap(SplitTreeSurface, &tab.tree, &next);

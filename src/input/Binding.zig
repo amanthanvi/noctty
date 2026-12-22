@@ -702,7 +702,8 @@ pub const Action = union(enum) {
     /// brought back, and the programs in it end.
     ///
     /// With an `all:` or `global:` prefix this still runs once, on the
-    /// focused terminal.
+    /// focused terminal. It does nothing in a tab that is not in front, for
+    /// example in a chain after `next_tab`.
     ///
     /// This is only implemented on Windows.
     swap_split: SplitSpatialDirection,

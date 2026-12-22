@@ -1848,9 +1848,13 @@ move. A zoomed terminal stays zoomed, as it does for `resize_split` and
 A swap clears what a resize clears: the window's undo and redo history for tabs
 and panes, and the redo of `clear_screen` and `reset` in the tab's terminals
 (their undo stays). A closed tab or an undone split that the history kept can
-then no longer be brought back, and the programs in it end. A swap that does
-nothing, such as in a tab with one pane, keeps the history. A swap itself cannot
+then no longer be brought back, and the programs in it end. A swap itself cannot
 be undone; swap the pane back instead.
+
+`swap_split` works only in the tab in front. A chained binding runs on the
+terminal that received the key, so after an action that goes to another tab, such
+as `next_tab`, it does nothing. A swap that does nothing, there or in a tab with
+one pane, keeps the history.
 
 An `all:` or `global:` binding swaps the focused pane once. It does not repeat
 the swap in every pane.
