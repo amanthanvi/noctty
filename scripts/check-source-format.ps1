@@ -79,7 +79,7 @@ else {
 }
 
 if ($failures.Count -gt 0) {
-    $failures | Sort-Object -Unique | ForEach-Object { Write-Error $_ }
+    $failures | Sort-Object -Unique | ForEach-Object { Write-Error $_ -ErrorAction Continue }
     exit 1
 }
 Write-Host 'PowerShell syntax, JSON validity and agent instruction size checks passed.' -ForegroundColor Green

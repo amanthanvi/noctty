@@ -1239,6 +1239,19 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $ranRepo 'README'), "changed`n")
     $output = & pwsh -NoProfile -NonInteractive -File $ranCapture -Checkout $ranRepo -BuildOptions none -OutFile (Join-Path $ranTemp 'dirty-build.tsv') 2>&1
     Assert-True ($LASTEXITCODE -eq 1 -and (Join-RanOutput $output) -like '*has tracked changes*' -and -not (Test-Path -LiteralPath $ranStubRan)) "Build mode refuses a dirty checkout before it builds ($($output -join ' | '))."
+
+    # Reuse the disposable checkout to exercise the format check's error loop.
+    foreach ($file in 'common.ps1', 'check-source-format.ps1') {
+        Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/$file") -Destination (Join-Path $ranRepo 'scripts')
+    }
+    [IO.File]::WriteAllText((Join-Path $ranRepo 'AGENTS.md'), 'fixture')
+    foreach ($file in 'one.json', 'two.json') {
+        [IO.File]::WriteAllText((Join-Path $ranRepo $file), '{"broken":')
+    }
+    $output = & pwsh -NoProfile -NonInteractive -File (Join-Path $ranRepo 'scripts/check-source-format.ps1') 2>&1
+    $report = Join-RanOutput $output
+    Assert-True ($LASTEXITCODE -eq 1 -and $report -like '*one.json: invalid JSON*' -and $report -like '*two.json: invalid JSON*') 'The format check must report both invalid JSON files in one run.'
+
     Assert-True (@($ranHere.Keys) -contains 'temp-makes-8dot3-names' -and @($ranHere.Keys) -contains 'font:Noto Serif Tibetan' -and $ranHere['env:NOCTTY_RUN_LOCAL_PATH_SWEEP'] -cin @('unset', '1', 'other')) 'The capture records the facts the environment-dependent tests read.'
     # Without LOCALAPPDATA there is no per-user font directory, and the probe still
     # records every fact (Greptile on #731).
