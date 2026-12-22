@@ -156,6 +156,8 @@ pub fn listFromDirectories(alloc: Allocator, dirs: []const Directory) ![]Entry {
         themes.deinit(alloc);
     }
 
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
     const io = global.io();
     for (dirs) |loc| {
         var dir = std.Io.Dir.cwd().openDir(io, loc.dir, .{ .iterate = true }) catch |err| switch (err) {
@@ -174,12 +176,20 @@ pub fn listFromDirectories(alloc: Allocator, dirs: []const Directory) ![]Entry {
                 else => continue,
             }
             if (std.mem.eql(u8, entry.name, ".DS_Store")) continue;
-            if (containsThemeName(themes.items, entry.name)) continue;
+            if (seen.contains(entry.name)) continue;
 
-            try themes.append(alloc, .{
+            // The iterator reuses its buffer, so the table borrows the
+            // name owned by the list entry.
+            const name = try alloc.dupe(u8, entry.name);
+            errdefer alloc.free(name);
+            const path = try std.fs.path.join(alloc, &.{ loc.dir, name });
+            errdefer alloc.free(path);
+            try themes.ensureUnusedCapacity(alloc, 1);
+            try seen.putNoClobber(alloc, name, {});
+            themes.appendAssumeCapacity(.{
                 .location = loc.location,
-                .path = try std.fs.path.join(alloc, &.{ loc.dir, entry.name }),
-                .name = try alloc.dupe(u8, entry.name),
+                .path = path,
+                .name = name,
             });
         }
     }
@@ -194,13 +204,6 @@ pub fn freeList(alloc: Allocator, themes: []Entry) void {
         alloc.free(entry.name);
     }
     alloc.free(themes);
-}
-
-fn containsThemeName(themes: []const Entry, name: []const u8) bool {
-    for (themes) |theme| {
-        if (std.mem.eql(u8, theme.name, name)) return true;
-    }
-    return false;
 }
 
 /// Open the given named theme. If there are any errors then messages
@@ -419,6 +422,9 @@ test "theme list keeps first duplicate by directory priority" {
         var file = try tmp.dir.createFile(std.testing.io, "resources/LegacyWins", .{});
         file.close(std.testing.io);
     }
+    // Listing compares names byte for byte. Opening a theme on Windows
+    // may match a different case on disk.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "user/legacywins", .data = "" });
 
     var user_buf: [std.fs.max_path_bytes]u8 = undefined;
     var legacy_user_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -426,16 +432,19 @@ test "theme list keeps first duplicate by directory priority" {
     const user_dir = user_buf[0..try tmp.dir.realPathFile(std.testing.io, "user", &user_buf)];
     const legacy_user_dir = legacy_user_buf[0..try tmp.dir.realPathFile(std.testing.io, "legacy-user", &legacy_user_buf)];
     const resources_dir = resources_buf[0..try tmp.dir.realPathFile(std.testing.io, "resources", &resources_buf)];
-    const entries = try listFromDirectories(std.testing.allocator, &.{
+    const dirs = [_]Directory{
         .{ .location = .user, .dir = user_dir },
+        .{ .location = .legacy_user, .dir = user_dir },
         .{ .location = .legacy_user, .dir = legacy_user_dir },
         .{ .location = .resources, .dir = resources_dir },
-    });
+    };
+    const entries = try listFromDirectories(std.testing.allocator, &dirs);
     defer freeList(std.testing.allocator, entries);
 
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
     var found_user = false;
     var found_legacy_user = false;
+    var found_variant = false;
     for (entries) |entry| {
         if (std.mem.eql(u8, entry.name, "Dupe")) {
             try std.testing.expectEqual(Location.user, entry.location);
@@ -443,10 +452,22 @@ test "theme list keeps first duplicate by directory priority" {
         } else if (std.mem.eql(u8, entry.name, "LegacyWins")) {
             try std.testing.expectEqual(Location.legacy_user, entry.location);
             found_legacy_user = true;
+        } else if (std.mem.eql(u8, entry.name, "legacywins")) {
+            try std.testing.expectEqual(Location.user, entry.location);
+            found_variant = true;
         }
     }
     try std.testing.expect(found_user);
     try std.testing.expect(found_legacy_user);
+    try std.testing.expect(found_variant);
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn check(alloc: Allocator, locations: []const Directory) !void {
+            const list_entries = try listFromDirectories(alloc, locations);
+            defer freeList(alloc, list_entries);
+            try std.testing.expectEqual(@as(usize, 3), list_entries.len);
+        }
+    }.check, .{&dirs});
 }
 
 test "issue149 user theme locations prefer noctty before legacy ghostty" {

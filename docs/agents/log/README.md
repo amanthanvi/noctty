@@ -287,8 +287,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `win32/child_window.zig`), tweens.
 - [chrome-overlays.md](chrome-overlays.md): the command
   palette (`win32_palette.zig`, `win32/palette_controller.zig`, the
-  commands it leaves out of upstream's defaults: `listsAction` in
-  `win32_palette_catalog.zig`, its live
+  commands it leaves out of upstream's defaults and the installed theme
+  batch (`listsAction` and `Catalog.appendThemesBounded` in
+  `win32_palette_catalog.zig`), its live
   theme preview, one window's at a time (`Host.showOverlay`, which closes
   every other window's palette; `Surface.toggleTabOverview`, which closes
   what is open first like every overlay's open; the error
@@ -546,7 +547,8 @@ Each item names an area file and the paths and symbols its entries cover.
   and its C mirror (`value_c`, `Command.cval`), UTF-16 themes
   (`Config.textReader`, `_undecodable_theme`), the default config files and
   their paths (`Config.loadDefaultFiles`, `src/config/file_load.zig`), the
-  user theme directories (`theme.Location.dir`), and the root a test build
+  user theme directories (`theme.Location.dir`), enumerating themes
+  (`src/config/theme.zig`, `listFromDirectories`), and the root a test build
   reads both under (`file_load.test_config_root`, `hasConfigHome`,
   `configHomePath`), `+edit-config` and opening
   the config file, adding config keys.
