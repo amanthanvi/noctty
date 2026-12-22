@@ -12,15 +12,26 @@ or interaction changes.
 
 ## Build and test
 
-Use the standard Zig workflow from the repository root:
+Run these commands from the repository root in a shell with the Windows
+toolchain. From a regular PowerShell prompt, prefix a command with
+`.\scripts\dev-windows.cmd`.
 
-| Command                                             | Description                                    |
-| --------------------------------------------------- | ---------------------------------------------- |
-| `zig build`                                         | Build the Win32 app and bundled resources      |
-| `zig build -Demit-exe=true`                         | Force-install `zig-out/bin/noctty.exe`         |
-| `zig build test -Demit-test-exe=true --summary all` | Run the full test suite (about 5,300 tests)    |
-| `zig build test -Dtest-filter=<name> --summary all` | Run matching tests while iterating (see below) |
-| `zig build -Demit-lib-vt`                           | Build the retained `libghostty-vt` library     |
+| Command                                                                 | Description                                    |
+| ----------------------------------------------------------------------- | ---------------------------------------------- |
+| `zig build`                                                             | Build the Win32 app and bundled resources      |
+| `zig build -Demit-exe=true`                                             | Force-install `zig-out/bin/noctty.exe`         |
+| `zig build test -Demit-test-exe=true --summary all --test-timeout 120s` | Run the full test suite                        |
+| `zig build test "-Dtest-filter=<name>" --summary all`                   | Run matching tests while iterating (see below) |
+| `zig build -Demit-lib-vt`                                               | Build the retained `libghostty-vt` library     |
+
+On a machine with spare cores and memory, split the full suite across four
+processes to finish sooner. They share one test executable and run the same
+tests in total. Start with CI's four-minute timeout per test and allow more
+time on a busy machine. Leave out `-Dtest-shards` when running with `--fuzz`.
+
+```powershell
+.\scripts\dev-windows.cmd zig build test -Demit-test-exe=true -Dtest-shards=4 --summary all --test-timeout 240s
+```
 
 Bare `zig build test` errors in this fork; pass `-Demit-test-exe=true` or
 `-Dtest-filter=<name>` (enforced in `build.zig`).
@@ -43,11 +54,10 @@ succeeded` counts build steps, not tests.
 `-Dtest-filter=<name>` runs the tests whose fully qualified name (file path,
 `.test.`, test name) contains `<name>`; it is a local convenience, not
 evidence. Repeat the flag to match several names. The `N/M tests passed` line
-counts the matching tests plus about 70 unnamed `test { ... }` blocks that no
-filter excludes, so a name that matches nothing still reports about 70
-passes. Subtract that baseline before you trust the number, and expect a
-filtered build to compile the whole tree (about a minute). Then run the full
-suite and `zig build` before you finish.
+includes unnamed `test { ... }` blocks even when the filter matches nothing.
+Compare with a deliberately unmatched filter to find that baseline. A
+filtered build still compiles the whole tree. Run the full suite and
+`zig build` before you finish.
 
 A `run test ghostty-test cached` line has no count. Zig prints it when it
 reuses an earlier test run instead of running the tests again: under
