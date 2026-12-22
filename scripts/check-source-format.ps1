@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Get-RepoRoot
 $failures = [System.Collections.Generic.List[string]]::new()
 $node = Get-Command node -ErrorAction SilentlyContinue
+$jsonPaths = [System.Collections.Generic.List[string]]::new()
 $tracked = @(& git -C $repoRoot ls-files --cached --others --exclude-standard -- '*.ps1' '*.psm1' '*.json')
 if ($LASTEXITCODE -ne 0) { throw 'git ls-files failed' }
 
@@ -18,23 +19,43 @@ foreach ($relative in $tracked) {
         foreach ($parseError in $errors) { $failures.Add("${relative}: $($parseError.Message)") }
     }
     elseif ($relative.EndsWith('.json')) {
-        try {
-            $json = [System.IO.File]::ReadAllText($path)
-            if ($null -ne $node) {
-                $encodedPath = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($path))
-                $script = @"
-const fs = require('fs');
-const path = Buffer.from(process.argv[2], 'base64').toString('utf8');
-JSON.parse(fs.readFileSync(path, 'utf8'));
-"@
-                $encodedScript = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($script))
-                & $node.Source -e "eval(Buffer.from(process.argv[1], 'base64').toString('utf8'))" $encodedScript $encodedPath
-                if ($LASTEXITCODE -ne 0) { throw "node JSON.parse failed" }
-            } else {
-                [void]($json | ConvertFrom-Json)
-            }
+        if ($null -ne $node) {
+            $jsonPaths.Add($relative)
+        } else {
+            try { [void]([System.IO.File]::ReadAllText($path) | ConvertFrom-Json) }
+            catch { $failures.Add("${relative}: invalid JSON: $($_.Exception.Message)") }
         }
-        catch { $failures.Add("${relative}: invalid JSON: $($_.Exception.Message)") }
+    }
+}
+
+# Check all files in one Node process. Use a single JSON document on stdin
+# so paths need no shell quoting and cannot exceed the command-line limit.
+if ($jsonPaths.Count -gt 0) {
+    # Use single quotes in the JavaScript. Windows PowerShell 5.1 strips
+    # embedded double quotes from native arguments.
+    $validate = @'
+const fs = require('fs');
+const paths = JSON.parse(fs.readFileSync(0, 'utf8'));
+const failures = [];
+paths.forEach((path, index) => {
+    try { JSON.parse(fs.readFileSync(path, 'utf8')); }
+    catch (err) {
+        // Some Node versions include file contents in the syntax error.
+        const position = err.message.match(/position \d+(?: \(line \d+ column \d+\))?/);
+        const reason = err.code || (position ? position[0] : 'invalid syntax');
+        failures.push({ index, reason });
+    }
+});
+console.log(JSON.stringify(failures));
+'@
+    $paths = foreach ($relative in $jsonPaths) { Join-Path $repoRoot $relative }
+    $invalid = & {
+        $OutputEncoding = [Text.UTF8Encoding]::new($false)
+        ConvertTo-Json -InputObject @($paths) -Compress | & $node.Source -e $validate
+        if ($LASTEXITCODE -ne 0) { throw 'node JSON validation failed' }
+    }
+    foreach ($item in ($invalid | ConvertFrom-Json)) {
+        $failures.Add("$($jsonPaths[$item.index]): invalid JSON: $($item.reason)")
     }
 }
 
