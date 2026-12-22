@@ -7272,6 +7272,7 @@ pub const Host = struct {
         size: @import("../../renderer.zig").Size,
         cols: u32,
         rows: u32,
+        cursor_y: u32,
         epoch: u64,
         reporting: bool,
         shift: bool,
@@ -7285,6 +7286,8 @@ pub const Host = struct {
                 .size = core.size,
                 .cols = t.cols,
                 .rows = t.rows,
+                // A local clear can erase rows above the cursor without PTY output.
+                .cursor_y = t.screens.active.cursor.y,
                 .epoch = t.screens.active.pages.page_serial_epoch,
                 .reporting = t.flags.mouse_event != .none,
                 .shift = t.flags.mouse_shift_capture == .true,
@@ -7359,6 +7362,9 @@ pub const Host = struct {
         state.unlockDemand();
         if (!std.meta.eql(stamp, self.link_preview_stamp)) {
             pane.core_surface.refreshCurrentLink();
+            // A recheck can fall between erase and redraw. Let the next
+            // click in the same cell look up the restored link.
+            if (!pane.core_surface.mouse.over_link) pane.core_surface.mouse.link_point = null;
             if (self.link_preview_surface == null) return self.hideLinkPreview();
         }
         self.link_preview_pending = false;
@@ -7537,8 +7543,14 @@ pub const Host = struct {
         host.link_preview_hwnd = preview;
         host.link_preview_placement = placement;
         host.link_preview_text = null;
+        host.subclassButton(preview, &hostLinkPreviewProc, &host.link_preview_prev_proc);
+        host.link_preview_pending = false;
+        _ = sys.SendMessageW(preview, c.WM_TIMER, 1, 0);
+        try std.testing.expect(host.link_preview_pending);
         host.hideLinkPreview();
         try std.testing.expect(sys.KillTimer(preview, 1) == 0);
+        _ = sys.SendMessageW(preview, c.WM_TIMER, 1, 0);
+        try std.testing.expect(!host.link_preview_pending);
     }
 
     // Only the top corner toward the centre of the pane is rounded. GDI

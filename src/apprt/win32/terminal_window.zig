@@ -4805,10 +4805,10 @@ pub const Surface = struct {
         hovered.cursor_pos = .{ .x = 5, .y = 5 };
         hovered.hwnd = try createTestChromeChild(parent, prompt_label_class);
         defer hovered.hwnd = null;
-        const Change = enum { output, reporting, shift, overlay, quick, hidden, deactivate, resize, zoom, scroll, reset, overwrite };
+        const Change = enum { output, reporting, shift, overlay, quick, hidden, deactivate, resize, zoom, scroll, reset, cols, rows, overwrite };
         for (std.enums.values(Change)) |scenario| {
             host.link_hover_surface = &hovered;
-            if (scenario == .overwrite) {
+            if (scenario == .cols) {
                 var stream = hover_core.io.terminal.vtStream();
                 defer stream.deinit();
                 stream.nextSlice(link);
@@ -4851,12 +4851,17 @@ pub const Surface = struct {
                     host.link_activation_pending = true;
                 },
                 .resize => hover_core.size.screen.height += 10,
+                // The IO thread can finish resizing after the UI has
+                // already sampled its new pixel size.
+                .cols => try hover_core.io.terminal.resize(hover_core.alloc, .{ .cols = 11, .rows = 10 }),
+                .rows => try hover_core.io.terminal.resize(hover_core.alloc, .{ .cols = 11, .rows = 11 }),
             }
             const prior = hover_core.renderer_state.handoff_gen.load(.monotonic);
             host.flushLinkPreview();
-            // A queued show must demand the lock even before it has a timer.
-            if (scenario == .output) try std.testing.expectEqual(prior + 2, hover_core.renderer_state.handoff_gen.load(.monotonic));
-            const kept = scenario == .output or scenario == .resize;
+            // A queued show demands the lock, then a changed stamp takes
+            // it once more for lookup, even before the timer starts.
+            const kept = scenario == .output or scenario == .resize or scenario == .cols or scenario == .rows;
+            if (kept) try std.testing.expectEqual(prior + 2, hover_core.renderer_state.handoff_gen.load(.monotonic));
             try std.testing.expectEqual(kept, hover_core.mouse.over_link);
             try std.testing.expectEqual(kept, hover_core.renderer_state.mouse.point != null);
             try std.testing.expect(host.link_preview_surface == null);
@@ -4867,6 +4872,22 @@ pub const Surface = struct {
             hover_core.size.cell.width = 10;
             if (scenario == .scroll) hover_core.io.terminal.scrollViewport(.top);
         }
+
+        // The last recheck fell between the erase and the redraw. A click
+        // at the same pixel runs cursorPosCallback before its button event.
+        {
+            var stream = hover_core.io.terminal.vtStream();
+            defer stream.deinit();
+            stream.nextSlice("\r" ++ link ++ "\r\n");
+        }
+        try hover_core.cursorPosCallback(hovered.cursor_pos, .{ .ctrl = true });
+        try std.testing.expect(hover_core.mouse.over_link and host.link_preview_surface == &hovered);
+
+        // Off a prompt, clear_screen erases rows above the cursor locally.
+        try std.testing.expectEqual(1, hover_core.io.terminal.screens.active.cursor.y);
+        hover_core.io.terminal.screens.active.eraseActive(0);
+        host.flushLinkPreview();
+        try std.testing.expect(!hover_core.mouse.over_link and host.link_preview_surface == null);
 
         // KAM consumes a key delivered to the hovered pane itself before
         // keyCallback reaches its usual hover update.
