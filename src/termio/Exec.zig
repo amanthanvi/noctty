@@ -49,6 +49,7 @@ const darwin = if (builtin.os.tag.isDarwin()) struct {
 /// The termios poll rate in milliseconds.
 const TERMIOS_POLL_MS = 200;
 const WRITE_BUF_SIZE = 4 * 1024;
+const WRITE_POOL_RETAIN_LIMIT = 256 * 1024;
 // ConPTY hands back large bursts; a 16 KiB batch made the reader the
 // bottleneck on high-throughput output. 64 KiB is the product default.
 const WINDOWS_READ_BUF_SIZE = 64 * 1024;
@@ -679,7 +680,7 @@ pub fn queueWrite(
     var i: usize = 0;
     while (i < data.len) {
         const w = try exec.write_pool.create(alloc);
-        w.td = exec;
+        w.td = td;
         const buf = &w.buf;
         const slice = slice: {
             // The maximum end index is either the end of our data or
@@ -740,7 +741,17 @@ fn ttyWrite(
     // xev has already popped this request off the write queue and does
     // not touch it again after a `.disarm`, so it can go back now.
     const w = w_.?;
-    w.td.write_pool.destroy(w);
+    const td = w.td;
+    const exec = &td.backend.exec;
+    exec.write_pool.destroy(w);
+
+    // Only the final completion can release buffers. Keep small writes
+    // warm without holding a large paste's peak for the life of the pane.
+    if (builtin.os.tag == .windows and exec.write_queue.empty()) {
+        if (exec.write_pool.arena_state.promote(td.alloc).queryCapacity() > WRITE_POOL_RETAIN_LIMIT) {
+            _ = exec.write_pool.reset(td.alloc, .free_all);
+        }
+    }
 
     const d = r catch |err| {
         log.err("write error: {}", .{err});
@@ -768,9 +779,8 @@ pub const ThreadData = struct {
     /// typed into Neovim as base64 (#261). Upstream Ghostty replaced the
     /// same pool with `std.heap.MemoryPool` in e0ef934f7.
     pub const Write = struct {
-        /// Back-pointer so the completion callback can return this
-        /// write to the pool it came from.
-        td: *ThreadData,
+        /// The thread owns the write pool and its allocator.
+        td: *termio.Termio.ThreadData,
 
         /// The libxev write request.
         req: xev.WriteRequest,
@@ -3777,7 +3787,8 @@ test "Windows pty writes stay whole and in order when large writes overlap" {
     if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
 
     const testing = std.testing;
-    const alloc = testing.allocator;
+    var meter = testing.FailingAllocator.init(testing.allocator, .{});
+    const alloc = meter.allocator();
     const k32 = windows_ext.kernel32;
 
     // The same shape as the ConPTY input pipe in `pty.zig`: an overlapped,
@@ -3928,8 +3939,12 @@ test "Windows pty writes stay whole and in order when large writes overlap" {
             }
         }
 
-        /// Let the wait timer expire so the loop can be torn down.
-        fn settle(self: *@This()) !void {
+        /// The last bytes can arrive before their IOCP completion.
+        fn settle(self: *@This(), queue: *xev.WriteQueue) !void {
+            for (0..200) |_| {
+                if (queue.empty()) break;
+                try self.waitOnce();
+            } else return error.PtyWriteStalled;
             while (self.timer_armed) try self.loop.run(.once);
         }
     };
@@ -3955,10 +3970,23 @@ test "Windows pty writes stay whole and in order when large writes overlap" {
     try queueWrite(undefined, alloc, &td, big_a, false);
     try reader.readTo(small.len + 3 * WRITE_BUF_SIZE);
     try queueWrite(undefined, alloc, &td, big_b, false);
+    const exec = &td.backend.exec;
+    try testing.expect(exec.write_pool.arena_state.promote(alloc).queryCapacity() > WRITE_POOL_RETAIN_LIMIT);
     try reader.readTo(expected.items.len);
-    try reader.settle();
-
+    try reader.settle(&exec.write_queue);
     try testing.expectEqualSlices(u8, expected.items, received);
+    try testing.expectEqual(0, exec.write_pool.arena_state.promote(alloc).queryCapacity());
+
+    // The next small burst must reuse its buffers on the second pass.
+    const batch = big_a[0 .. 32 * WRITE_BUF_SIZE];
+    for (0..2) |_| {
+        reader.len = 0;
+        try queueWrite(undefined, alloc, &td, batch, false);
+        try reader.readTo(batch.len);
+        try reader.settle(&exec.write_queue);
+        try testing.expectEqualSlices(u8, batch, received[0..batch.len]);
+        meter.fail_index = meter.alloc_index;
+    }
 }
 
 test "init frees the env when it fails" {
