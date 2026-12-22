@@ -390,11 +390,12 @@ proves, and per-reader results are in
 Ctrl+hovering a link (or Ctrl+Shift+hovering while the program is
 receiving mouse reports) shows its URL at the bottom-left of that pane,
 moving to the bottom-right while the pointer covers that left-hand
-footprint. It leaves as soon as the pointer leaves the link or Ctrl is
-released. Output, scrolling or resizing can dismiss the preview to avoid
-showing an outdated URL. Move the pointer over the link to show it again.
+footprint. Moving off the link or releasing Ctrl hides the preview.
+After output, scrolling, zooming or a reset, noctty checks the link again.
+If it is gone, both the preview and the highlight disappear.
 `link-previews` chooses whether to preview every matched URL, only OSC 8
-hyperlinks, or none.
+hyperlinks, or none. UI Automation exposes the URL as the tooltip's name.
+Whether a screen reader announces it depends on the reader and its settings.
 
 ### Status bar
 

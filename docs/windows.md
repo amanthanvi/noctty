@@ -1977,9 +1977,8 @@ with the value in effect, so a field an included file sets is marked too, and
 after a reset and Save the include still wins: Settings then says the saved
 value is overridden, as it does for any edit. A reset made after the file changed under
 an edit is measured against the file as it is now, so Save writes the
-default over the file's value. Background blur and link
-previews, which Windows does not support, keep whatever the file says and
-offer no reset.
+default over the file's value. Background blur is unsupported on Windows,
+so Settings keeps its value from the file and offers no reset.
 
 A field's label also says, at its right end, where the saved value comes from
 when a line sets it: "Set in noctty.conf, line 4" for a line of a config file
