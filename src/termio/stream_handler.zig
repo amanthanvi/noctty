@@ -915,21 +915,40 @@ pub const StreamHandler = struct {
                 .focused = self.terminal.flags.focused,
             }),
 
-            .mouse_event_x10, .mouse_event_normal, .mouse_event_button, .mouse_event_any => {
-                const starting = enabled and self.terminal.flags.mouse_event == .none;
-                self.terminal.flags.mouse_event = if (!enabled) .none else switch (mode) {
-                    .mouse_event_x10 => .x10,
-                    .mouse_event_normal => .normal,
-                    .mouse_event_button => .button,
-                    .mouse_event_any => .any,
-                    else => unreachable,
-                };
-                // Starting reporting invalidates a stationary link hover
-                // even if OSC 22 already selected the default shape.
-                if (starting and self.terminal.mouse_shape == .default) {
-                    self.surfaceMessageWriter(.{ .set_mouse_shape = .default });
+            .mouse_event_x10 => {
+                if (enabled) {
+                    self.terminal.flags.mouse_event = .x10;
+                    try self.setMouseShape(.default);
                 } else {
-                    try self.setMouseShape(if (enabled) .default else .text);
+                    self.terminal.flags.mouse_event = .none;
+                    try self.setMouseShape(.text);
+                }
+            },
+            .mouse_event_normal => {
+                if (enabled) {
+                    self.terminal.flags.mouse_event = .normal;
+                    try self.setMouseShape(.default);
+                } else {
+                    self.terminal.flags.mouse_event = .none;
+                    try self.setMouseShape(.text);
+                }
+            },
+            .mouse_event_button => {
+                if (enabled) {
+                    self.terminal.flags.mouse_event = .button;
+                    try self.setMouseShape(.default);
+                } else {
+                    self.terminal.flags.mouse_event = .none;
+                    try self.setMouseShape(.text);
+                }
+            },
+            .mouse_event_any => {
+                if (enabled) {
+                    self.terminal.flags.mouse_event = .any;
+                    try self.setMouseShape(.default);
+                } else {
+                    self.terminal.flags.mouse_event = .none;
+                    try self.setMouseShape(.text);
                 }
             },
 
@@ -3379,8 +3398,6 @@ test "OSC 22 with an empty shape gives the pointer back" {
 
     // While a program tracks the mouse it goes back to the shape that
     // turning tracking on set.
-    h.stream.nextSlice("\x1b]22;default\x1b\\");
-    try std.testing.expectEqual(@as(?terminal.MouseShape, .default), S.nextShape(h.app_queue));
     h.stream.nextSlice("\x1b[?1000h");
     try std.testing.expectEqual(@as(?terminal.MouseShape, .default), S.nextShape(h.app_queue));
     h.stream.nextSlice("\x1b]22;crosshair\x1b\\");

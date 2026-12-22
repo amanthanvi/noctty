@@ -249,7 +249,6 @@ const win32_config_problems = @import("config_problems.zig");
 const win32_elevation = @import("../win32_elevation.zig");
 const win32_jump_list = @import("../win32_jump_list.zig");
 const win32_layouts = @import("../win32_layouts.zig");
-const win32_link_preview = @import("../win32_link_preview.zig");
 const win32_power = @import("../win32_power.zig");
 const win32_powershell_install = @import("../win32_powershell_install.zig");
 const win32_program_status = @import("../win32_program_status.zig");
@@ -1062,10 +1061,6 @@ pub const App = struct {
     /// Whether the current core-app tick already spent its one synchronous
     /// renderer paint. See `rendererTickRepaintMode`.
     renderer_sync_paint_spent: bool = false,
-    /// Unused hover-dwell tracker. The preview macOS shows, and Windows now
-    /// shows, is immediate: `Host.setLinkPreview` from `mouse_over_link`.
-    /// Nothing calls `onMouseMove`, `tick` or `dismiss`.
-    link_hover_tracker: win32_link_preview.HoverTracker = undefined,
     /// Windows Action Center toast notifier. `null` when WinRT init
     /// fails (e.g. corporate lockdown, missing combase.dll), in which
     /// case `notifications` falls back to the in-app banner path. One
@@ -1443,7 +1438,6 @@ pub const App = struct {
             .queryEndSession = &settingsQueryEndSessionThunk,
             .endSession = &settingsEndSessionThunk,
         });
-        self.link_hover_tracker = win32_link_preview.HoverTracker.init();
         // The D3D11/DirectComposition/DirectWrite shell compositor is not
         // started: the backend gets no driver and no capability probe, so it
         // stays in its fallback state and the attach, resize and render

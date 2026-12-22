@@ -7,7 +7,6 @@ const CoreSurface = @import("../../Surface.zig");
 const apprt = @import("../../apprt.zig");
 const configpkg = @import("../../config.zig");
 const win32_settings = @import("../win32_settings.zig");
-const win32_link_preview = @import("../win32_link_preview.zig");
 const win32_compositor_native = @import("../win32_compositor_native.zig");
 const win32_compositor = @import("../win32_compositor.zig");
 const win32_shell = @import("../win32_shell.zig");
@@ -390,7 +389,6 @@ pub fn Fixtures(comptime runtime: anytype) type {
                         .deferUiaDisconnect = &settingsDeferUiaDisconnectThunk,
                         .onClosed = &settingsOnClosedThunk,
                     }),
-                    .link_hover_tracker = win32_link_preview.HoverTracker.init(),
                     .shell_compositor_driver = win32_compositor_native.NativeDriver.init(self.allocator),
                     .shell_compositor = win32_compositor.Backend.init(.{}, null),
                     .shell_runtime = win32_shell.runtime.Runtime.init(self.allocator),

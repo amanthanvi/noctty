@@ -325,16 +325,7 @@ Each item names an area file and the paths and symbols its entries cover.
   `syncOverlayHint` and `syncOverlayButtons`, in
   `win32/overlay_session.zig`), overlay EDIT writes
   (`setOverlayEditText`, and `syncWindowTextUtf8CachedAfterSet` in
-  `win32/child_window.zig`), link previews
-  (`Host.setLinkPreview`, `hostLinkPreviewProc`, `win32_link_preview.place`),
-  viewport changes (`mouseRefreshLinks`, `refreshLinkModifiers`,
-  `refreshScrolledLinkLocked`, `scrollToBottom`, `selectionScrollTick`,
-  `notifyViewport`, `scheduleCoalesce`,
-  `viewport_changed` in `apprt/surface.zig`, `termio/Thread.zig` and
-  `App.zig`), `linkPreviewUiaName`,
-  and the UI-thread lock inventory for `src/Surface.zig` (`cancelLinkHover`,
-  `refreshCurrentLink`, `handleMessage`, `ci/lock-inventory-threads.tsv`
-  and `ci/lock-inventory-threads.callers.tsv`).
+  `win32/child_window.zig`).
 - [search-scrollbar.md](search-scrollbar.md): the docked
   search bar (`win32/docked_search.zig`: `DockedSearch.apply`, its
   `Outcome` and `view`; the adapter `Surface.dockedSearch`,

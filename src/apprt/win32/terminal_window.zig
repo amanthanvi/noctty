@@ -4765,58 +4765,6 @@ pub const Surface = struct {
         hover_core.mouse = .{ .mods = .{ .ctrl = true } };
         hover_core.refreshLinkModifiers(.{ .ctrl = true }, .activation);
         try std.testing.expect(hover_core.mouse.over_link);
-        hover_core.size.cell.width = 20;
-        try hover_core.handleMessage(.viewport_changed);
-        try std.testing.expect(!hover_core.mouse.over_link);
-        hover_core.size.cell.width = 10;
-        try hover_core.handleMessage(.viewport_changed);
-        try std.testing.expect(hover_core.mouse.over_link);
-
-        // A delivered viewport notification can still fail to copy the URI.
-        host.link_preview_surface = &hovered;
-        {
-            const alloc = hover_core.alloc;
-            defer hover_core.alloc = alloc;
-            hover_core.alloc = std.testing.failing_allocator;
-            try hover_core.handleMessage(.viewport_changed);
-        }
-        try std.testing.expect(host.link_preview_surface == null);
-        try std.testing.expect(!hover_core.mouse.over_link);
-        try std.testing.expect(hover_core.mouse.link_point == null);
-        try std.testing.expect(hover_core.renderer_state.mouse.point == null);
-        hover_core.refreshLinkModifiers(.{ .ctrl = true }, .activation);
-        try std.testing.expect(hover_core.mouse.over_link);
-
-        // Move the link into history, then wheel it under the fixed pointer.
-        {
-            var stream = hover_core.io.terminal.vtStream();
-            defer stream.deinit();
-            stream.nextSlice("\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n");
-        }
-        try hover_core.handleMessage(.viewport_changed);
-        try std.testing.expect(!hover_core.mouse.over_link);
-        hover_core.config.mouse_scroll_multiplier.discrete = 1;
-        try hover_core.scrollCallback(0, 1, .{});
-        try std.testing.expect(hover_core.mouse.over_link);
-        try hover_core.scrollCallback(0, -1, .{});
-        try std.testing.expect(!hover_core.mouse.over_link);
-
-        // Adjusting the selection into history also scrolls without motion.
-        const screen = hover_core.io.terminal.screens.active;
-        const start = screen.pages.pin(.{ .viewport = .{} }).?;
-        try screen.select(terminal.Selection.init(start, start, false));
-        try std.testing.expect(try hover_core.performBindingAction(.{ .adjust_selection = .up }));
-        try std.testing.expect(hover_core.mouse.over_link);
-        screen.clearSelection();
-
-        // A consumed text binding jumps to the bottom. Suppress the PTY
-        // write in this fixture while exercising the real binding path.
-        hover_core.readonly = true;
-        try std.testing.expect(try hover_core.performBindingAction(.{ .text = "x" }));
-        hover_core.readonly = false;
-        try std.testing.expect(screen.viewportIsBottom());
-        try std.testing.expect(!hover_core.mouse.over_link);
-
         // KAM consumes a key delivered to the hovered pane itself before
         // keyCallback reaches its usual hover update.
         hovered.hwnd = try createTestChromeChild(parent, prompt_label_class);
@@ -4831,14 +4779,6 @@ pub const Surface = struct {
         try std.testing.expect(!hover_core.mouse.over_link);
         try std.testing.expect(host.link_preview_surface == null);
         hover_core.io.terminal.modes.set(.disable_keyboard, false);
-
-        // The program can start reporting with no motion or key event.
-        hover_core.io.terminal.flags.mouse_event = .normal;
-        host.link_preview_surface = &hovered;
-        hover_core.mouse = .{ .over_link = true, .mods = .{ .ctrl = true } };
-        try hover_core.handleMessage(.{ .set_mouse_shape = .default });
-        try std.testing.expect(host.link_preview_surface == null);
-        try std.testing.expect(!hover_core.mouse.over_link);
 
         // Right-edge movement belongs to the scrollbar even with reporting
         // active. The next modifier must not rediscover the previous link.

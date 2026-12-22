@@ -2192,14 +2192,6 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         },
 
         .set_mouse_shape => |shape| {
-            if (self.mouse.over_link) {
-                self.renderer_state.lockDemand();
-                defer self.renderer_state.unlockDemand();
-                if (!self.canHoverLinks()) {
-                    self.mouse.link_point = null;
-                    return self.clearLinkHover(true);
-                }
-            }
             log.debug("changing mouse shape: {}", .{shape});
             _ = try self.rt_app.performAction(
                 .{ .surface = self },
@@ -2266,9 +2258,6 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         .renderer_health => |health| self.updateRendererHealth(health),
 
         .scrollbar => |scrollbar| self.updateScrollbar(scrollbar),
-        .viewport_changed => {
-            if (self.mouse.over_link or self.mouse.link_point != null) self.refreshCurrentLink();
-        },
 
         .present_surface => try self.presentSurface(),
 
@@ -2368,9 +2357,6 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
                 return;
             }
 
-            // Selecting an off-screen match can scroll the viewport.
-            if (payload.match != null and (self.mouse.over_link or self.mouse.link_point != null))
-                self.refreshCurrentLink();
             self.renderer_thread.send(
                 .{ .search_selected_match = payload },
             );
@@ -2440,7 +2426,6 @@ fn selectionScrollTick(self: *Surface) !void {
 
     // Scroll the viewport as required
     t.scrollViewport(.{ .delta = delta });
-    self.refreshScrolledLinkLocked();
 
     // Next, trigger our drag behavior
     const pin = t.screens.active.pages.pin(.{
@@ -2931,16 +2916,6 @@ fn refreshCurrentLink(self: *Surface) void {
     };
 }
 
-/// The viewport has moved under the renderer lock. A failed lookup must
-/// leave the caller free to repaint, with no stale URL or cached miss.
-fn refreshScrolledLinkLocked(self: *Surface) void {
-    if (!self.mouse.over_link and self.mouse.link_point == null) return;
-    const pos = self.rt_surface.getCursorPos() catch return;
-    self.mouseRefreshLinks(pos, self.posToViewport(pos.x, pos.y), self.mouse.over_link) catch |err| {
-        log.warn("failed to refresh scrolled link err={}", .{err});
-    };
-}
-
 /// Call this whenever the mouse moves or mods changed. The time
 /// at which this is called may matter for the correctness of other
 /// mouse events (see cursorPosCallback) but this is shared logic
@@ -2960,17 +2935,14 @@ fn mouseRefreshLinks(
         return self.clearLinkHover(over_link);
     }
 
-    // A pending coalesced resize can leave the old terminal grid under
-    // new pixel coordinates. Keep the point for the completion message.
+    // Do not match new pixel coordinates against the old grid during reflow.
     const grid = self.size.grid();
     if (grid.columns != self.io.terminal.cols or grid.rows != self.io.terminal.rows) {
-        self.mouse.link_point = pos_vp;
+        self.mouse.link_point = null;
         return self.clearLinkHover(over_link);
     }
 
-    // Direct scrolls and queued viewport updates can both replace the URL
-    // under a stationary pointer. Never leave the previous URL or cache a
-    // failed lookup. Cursor motion may already have reset mouse.over_link.
+    // A lookup failure must not leave the previous destination on screen.
     errdefer {
         self.mouse.link_point = null;
         self.clearLinkHover(over_link or self.mouse.over_link) catch {};
@@ -6205,7 +6177,6 @@ pub fn scrollCallback(
             // rendering. We have to switch signs here because our delta
             // is negative down but our viewport is positive down.
             self.io.terminal.scrollViewport(.{ .delta = y.delta * -1 });
-            self.refreshScrolledLinkLocked();
         }
     }
 
@@ -8190,7 +8161,6 @@ pub fn posToViewport(self: Surface, xpos: f64, ypos: f64) terminal.point.Coordin
 fn scrollToBottom(self: *Surface) !void {
     if (self.io.terminal.screens.active.viewportIsBottom()) return;
     self.io.terminal.scrollViewport(.{ .bottom = {} });
-    self.refreshScrolledLinkLocked();
     try self.queueRender();
 }
 
@@ -8382,7 +8352,6 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 // The pty does not see this reset; it keeps the Win32 input
                 // mode ConPTY asked for (`StreamHandler.resetFromBinding`).
                 self.io.terminal_stream.handler.resetFromBinding();
-                self.refreshScrolledLinkLocked();
             }
             // ConPTY's own buffer still holds the old screen and cursor.
             self.queueIo(.{ .pty_clear = .{ .keep_cursor_row = false } }, .unlocked);
@@ -8775,7 +8744,6 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 defer self.renderer_state.mutex.unlock();
                 const t: *terminal.Terminal = self.renderer_state.terminal;
                 t.screens.active.scroll(.{ .row = n });
-                self.refreshScrolledLinkLocked();
             }
 
             try self.queueRender();
@@ -8788,7 +8756,6 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 const sel = self.io.terminal.screens.active.selection orelse return false;
                 const tl = sel.topLeft(self.io.terminal.screens.active);
                 self.io.terminal.screens.active.scroll(.{ .pin = tl });
-                self.refreshScrolledLinkLocked();
             }
 
             try self.queueRender();
@@ -9248,7 +9215,6 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                     sel.end().up(screen.pages.rows - 1) orelse sel.end();
 
                 screen.scroll(.{ .pin = target });
-                self.refreshScrolledLinkLocked();
             }
 
             // Queue a render so its shown

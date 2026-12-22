@@ -39,7 +39,6 @@ const Coalesce = struct {
     const min_ms = 25;
 
     resize: ?renderer.Size = null,
-    viewport_pending: bool = false,
 };
 
 /// The number of milliseconds before we reset the synchronized output flag
@@ -473,14 +472,8 @@ fn drainMailbox(
             .inspector => |v| self.flags.has_inspector = v,
             .resize => |v| self.handleResize(cb, v),
             .size_report => |v| try io.sizeReport(data, v),
-            .clear_screen => |v| {
-                defer self.notifyViewport(cb);
-                try io.clearScreen(data, v.history);
-            },
-            .scroll_viewport => |v| {
-                io.scrollViewport(v);
-                self.notifyViewport(cb);
-            },
+            .clear_screen => |v| try io.clearScreen(data, v.history),
+            .scroll_viewport => |v| io.scrollViewport(v),
             .selection_scroll => |v| {
                 if (v) {
                     self.startScrollTimer(cb);
@@ -488,10 +481,7 @@ fn drainMailbox(
                     self.stopScrollTimer();
                 }
             },
-            .jump_to_prompt => |v| {
-                try io.jumpToPrompt(v);
-                self.notifyViewport(cb);
-            },
+            .jump_to_prompt => |v| try io.jumpToPrompt(v),
             .kitty_clipboard_grant_read => |v| {
                 defer v.alloc.free(v.pw);
                 try io.kittyClipboardGrant(v.pw, .read);
@@ -627,17 +617,7 @@ fn startSynchronizedOutput(self: *Thread, cb: *CallbackData) void {
 
 fn handleResize(self: *Thread, cb: *CallbackData, resize: renderer.Size) void {
     self.coalesce_data.resize = resize;
-    self.scheduleCoalesce(cb);
-}
 
-fn notifyViewport(self: *Thread, cb: *CallbackData) void {
-    // Never block the IO thread behind the UI. A successful notification
-    // covers all earlier scrolls because the UI reads the current grid.
-    self.coalesce_data.viewport_pending = cb.io.surface_mailbox.push(.viewport_changed, .{ .instant = {} }) == 0;
-    if (self.coalesce_data.viewport_pending) self.scheduleCoalesce(cb);
-}
-
-fn scheduleCoalesce(self: *Thread, cb: *CallbackData) void {
     // If the timer is already active we just return. In the future we want
     // to reset the timer up to a maximum wait time but for now this ensures
     // relatively smooth resizing.
@@ -694,9 +674,7 @@ fn coalesceCallback(
         cb.io.resize(&cb.data, v) catch |err| {
             log.warn("error during resize err={}", .{err});
         };
-        cb.self.coalesce_data.viewport_pending = true;
     }
-    if (cb.self.coalesce_data.viewport_pending) cb.self.notifyViewport(cb);
 
     return .disarm;
 }
