@@ -1246,11 +1246,17 @@ try {
     }
     [IO.File]::WriteAllText((Join-Path $ranRepo 'AGENTS.md'), 'fixture')
     foreach ($file in 'one.json', 'two.json') {
-        [IO.File]::WriteAllText((Join-Path $ranRepo $file), '{"broken":')
+        [IO.File]::WriteAllText((Join-Path $ranRepo $file), '{"DX_MARKER":?}')
     }
-    $output = & pwsh -NoProfile -NonInteractive -File (Join-Path $ranRepo 'scripts/check-source-format.ps1') 2>&1
-    $report = Join-RanOutput $output
-    Assert-True ($LASTEXITCODE -eq 1 -and $report -like '*one.json: invalid JSON*' -and $report -like '*two.json: invalid JSON*') 'The format check must report both invalid JSON files in one run.'
+    foreach ($fallback in $false, $true) {
+        if ($fallback) {
+            # Hide Node only inside the disposable checker's process.
+            Add-Content -LiteralPath (Join-Path $ranRepo 'scripts/common.ps1') -Value 'function Get-Command { }'
+        }
+        $output = & pwsh -NoProfile -NonInteractive -File (Join-Path $ranRepo 'scripts/check-source-format.ps1') 2>&1
+        $report = Join-RanOutput $output
+        Assert-True ($LASTEXITCODE -eq 1 -and $report -like '*one.json: invalid JSON*' -and $report -like '*two.json: invalid JSON*' -and $report -notlike '*DX_MARKER*') "The format check must name both invalid files without printing their contents (fallback=$fallback)."
+    }
 
     Assert-True (@($ranHere.Keys) -contains 'temp-makes-8dot3-names' -and @($ranHere.Keys) -contains 'font:Noto Serif Tibetan' -and $ranHere['env:NOCTTY_RUN_LOCAL_PATH_SWEEP'] -cin @('unset', '1', 'other')) 'The capture records the facts the environment-dependent tests read.'
     # Without LOCALAPPDATA there is no per-user font directory, and the probe still

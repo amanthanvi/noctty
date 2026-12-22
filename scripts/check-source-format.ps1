@@ -23,7 +23,7 @@ foreach ($relative in $tracked) {
             $jsonPaths.Add($relative)
         } else {
             try { [void]([System.IO.File]::ReadAllText($path) | ConvertFrom-Json) }
-            catch { $failures.Add("${relative}: invalid JSON: $($_.Exception.Message)") }
+            catch { $failures.Add("${relative}: invalid JSON") }
         }
     }
 }
