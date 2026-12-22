@@ -1,4 +1,4 @@
-# Modified from kitty's shell integration by Ghostty and noctty (2026-11-21).
+# Modified from kitty's shell integration by Ghostty and noctty (2026-12-19).
 # Parts of this script are based on Kitty's bash integration. Kitty is
 # distributed under GPLv3, so this file is also distributed under GPLv3.
 # The license header is reproduced below:
@@ -335,7 +335,13 @@ function __ghostty_preexec() {
 if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
   __ghostty_preexec_hook() {
     builtin local cmd
-    cmd=$(LC_ALL=C HISTTIMEFORMAT='' builtin history 1)
+    # Match PS0's use of function substitution. Forking just to read the
+    # last command adds a delay before every command on Git for Windows.
+    if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+      cmd=${ LC_ALL=C HISTTIMEFORMAT='' builtin history 1; }
+    else
+      cmd=$(LC_ALL=C HISTTIMEFORMAT='' builtin history 1)
+    fi
     cmd="${cmd#*[[:digit:]][* ] }"  # remove leading history number
     [[ -n "$cmd" ]] && __ghostty_preexec "$cmd"
   }
