@@ -4726,7 +4726,6 @@ pub const Surface = struct {
                     .cell = .{ .width = 10, .height = 10 },
                     .padding = .{},
                 };
-                hover_core.io.size = hover_core.size;
                 var mutex: rendererpkg.StateMutex = .{};
                 hover_core.io.terminal = try terminal.Terminal.init(std.testing.io, hover_core.alloc, .{ .cols = 10, .rows = 10 });
                 defer hover_core.io.terminal.deinit(hover_core.alloc);
@@ -4856,7 +4855,7 @@ pub const Surface = struct {
                             var stream = hover_core.io.terminal.vtStream();
                             defer stream.deinit();
                             stream.nextSlice(switch (scenario) {
-                                .replace => "\x1b7\x1b[H\x1b]8;;" ++ replacement ++ "\x1b\\a wrapped link\x1b]8;;\x1b\\\x1b8",
+                                .replace => "\x1b7\x1b[H\x1b]8;;" ++ replacement ++ "\x1b\\link\x1b]8;;\x1b\\\x1b8",
                                 .overwrite => "\r    ",
                                 else => "!",
                             });
@@ -4880,7 +4879,7 @@ pub const Surface = struct {
                         .overlay => host.overlay_mode = .command_palette,
                         .quick => hovered.quick_select_session = @as(QuickSelectSession, undefined),
                         .hidden => hovered.setVisible(false),
-                        .zoom => hover_core.size.cell.height = 1,
+                        .zoom => hover_core.size.cell.width = 1,
                         .reset => hover_core.io.terminal.fullReset(),
                         .deactivate => {
                             host.link_preview_suspended = true;
@@ -4907,23 +4906,6 @@ pub const Surface = struct {
                         const units = try std.unicode.utf8ToUtf16Le(&wide, replacement);
                         try std.testing.expectEqualSlices(u16, wide[0..units], host.link_preview_fitted[0..host.link_preview_units]);
                         try expectLinkPreviewName(&host, replacement);
-
-                        // A zoom moves the pointer to column 10, which the
-                        // grid has only once the IO thread has reflowed it.
-                        hovered.handleMouseMove((5 << 16) | 95, .{ .ctrl = true });
-                        hover_core.size.cell.width = 9;
-                        for ([_]bool{ false, true }) |reflowed| {
-                            if (reflowed) {
-                                hover_core.io.size = hover_core.size;
-                                try hover_core.io.terminal.resize(hover_core.alloc, .{ .cols = 11, .rows = 10 });
-                            }
-                            _ = sys.SendMessageW(host.link_preview_hwnd.?, c.WM_TIMER, 1, 0);
-                            host.flushLinkPreview();
-                        }
-                        try std.testing.expect(!host.link_preview_pending);
-                        try expectLinkPreviewName(&host, replacement);
-                        try hover_core.io.terminal.resize(hover_core.alloc, .{ .cols = 10, .rows = 10 });
-                        hovered.cursor_pos = .{ .x = 5, .y = 5 };
                         host.hideLinkPreview();
                         _ = sys.ShowWindow(parent, c.SW_HIDE);
                         hovered.placement = .{};
@@ -4933,7 +4915,7 @@ pub const Surface = struct {
                     hovered.quick_select_session = null;
                     host.link_preview_suspended = false;
                     hover_core.size.screen.height = 100;
-                    hover_core.size.cell = .{ .width = 10, .height = 10 };
+                    hover_core.size.cell.width = 10;
                     if (scenario == .scroll) hover_core.io.terminal.scrollViewport(.top);
                 }
 

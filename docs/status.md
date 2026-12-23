@@ -398,8 +398,9 @@ or an allowed request from the program, Ctrl+Shift cannot show a preview.
 
 After output, scrolling, zooming or a reset, noctty checks the link again.
 If it is gone, both the preview and the highlight disappear. If the check
-lands while a program is redrawing the line, the preview stays hidden until
-the pointer moves or a modifier key changes.
+lands while a program is redrawing the line, or right after a zoom or a
+font-size change, the preview can stay hidden. It comes back when the pointer
+moves or a modifier key changes.
 `link-previews` chooses whether to preview every matched URL, only OSC 8
 hyperlinks, or none. UI Automation exposes the escaped preview text as
 the tooltip's name. If the text exceeds 2,048 UTF-8 bytes, noctty shortens

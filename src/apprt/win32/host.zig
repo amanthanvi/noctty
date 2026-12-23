@@ -7353,12 +7353,8 @@ pub const Host = struct {
         const state = &pane.core_surface.renderer_state;
         state.lockDemand();
         const stamp = PreviewStamp.read(pane);
-        const reflowed = pane.core_surface.io.size;
         state.unlockDemand();
         if (!std.meta.eql(stamp, self.link_preview_stamp)) {
-            // The UI adopts a new size before the IO thread reflows the grid.
-            // The pointer's cell is wrong until then: let the timer ask again.
-            if (self.link_preview_placement.visible and !stamp.size.grid().equals(reflowed.grid())) return;
             pane.core_surface.refreshCurrentLink();
             // A recheck can fall between erase and redraw. Let the next
             // click in the same cell look up the restored link.
