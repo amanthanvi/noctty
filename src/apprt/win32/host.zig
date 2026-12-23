@@ -12836,7 +12836,7 @@ pub const Host = struct {
                     var it = active_tab.tree.iterator();
                     while (it.next()) |entry| {
                         const pane = entry.view;
-                        if (pane.hwnd == hwnd or pane.quick_select_hwnd == hwnd or pane.ownsSearchBarControl(hwnd)) {
+                        if (pane.hwnd == hwnd or pane.quick_select_hwnd == hwnd) {
                             keep_visible = entry.handle;
                             break;
                         }
