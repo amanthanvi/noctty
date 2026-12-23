@@ -8660,6 +8660,7 @@ pub const App = struct {
         defer if (layout) |*plan| plan.deinit();
         if (prepared) |*txn| try txn.commit(&self.shell_runtime);
         tree.swapLeaves(from, to);
+        if (layout) |*plan| plan.generation = tree.generation;
         tab.focused = tab.findHandle(focused).?;
         // Block older undo now, but keep entries written during layout or status refresh.
         const cutoff = self.next_undo_sequence;

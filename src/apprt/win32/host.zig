@@ -12698,7 +12698,7 @@ pub const Host = struct {
     /// slots, and once it has committed its panes have to follow: nothing
     /// that can stop them may be left to the layout.
     pub const SwapLayout = struct {
-        tab_id: u32,
+        generation: u64 = 0, // Set by swapSplit once the leaves trade places.
         rect: RECT,
         spatial: SplitTreeSurface.Spatial,
         alloc: Allocator,
@@ -12719,7 +12719,6 @@ pub const Host = struct {
         const rect = (try self.layoutClientRect()) orelse return null;
         const alloc = self.paneLayoutAlloc();
         return .{
-            .tab_id = tab.id,
             .rect = rect,
             .spatial = try tab.tree.spatial(alloc),
             .alloc = alloc,
@@ -12759,8 +12758,8 @@ pub const Host = struct {
         const search_bar_height = self.scaled(host_search_bar_height);
         // A host whose last tab is detached for undo still shows its banner.
         const active_tab = self.activeTab() orelse return self.layoutBanner(content_rect, content_rect.top);
-        // A label change during chrome sync can activate a different tab.
-        if (swap != null and swap.?.tab_id != active_tab.id) swap = null;
+        // A label change during chrome sync can switch tabs or change this tree.
+        if (swap != null and swap.?.generation != active_tab.tree.generation) swap = null;
         var content_layout_changed = false;
         // The banner goes below a docked search frame at the top of the
         // content area rather than over the search field.

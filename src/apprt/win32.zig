@@ -31564,19 +31564,34 @@ fn testSwapSplitRefused(why: enum { behind, zoomed, detached }) !void {
     try std.testing.expectEqual(@as(usize, 1), w.host.structural_undo_entries.items.len);
 }
 
-test "win32 swap_split switches to the new tab's slots when a label change activates it" {
+test "win32 swap_split recomputes slots when a label change switches tabs or splits a pane" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {
+        const Change = enum { switch_tab, split };
+        var pending: ?Change = null;
         var previous: ?*const anyopaque = null;
+
+        fn splitPane(host: *Host, tab: *Tab) !void {
+            _ = try host.app.createWindowSurface(&host.app.config, default_title, .{
+                .host_id = host.id,
+                .tab_id = tab.id,
+                .clone_state_from = tab.focusedSurface().?,
+                .split_direction = .right,
+            });
+        }
 
         fn proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRESULT {
             thread_role.assertWindowProc();
             if (msg == 0x000C) { // WM_SETTEXT
-                const host = getHost(hwnd).?;
-                if (host.active_tab == 0) {
-                    _ = host.activateTabIndex(1);
+                if (pending) |change| {
+                    pending = null;
+                    const host = getHost(hwnd).?;
+                    switch (change) {
+                        .switch_tab => _ = host.activateTabIndex(1),
+                        .split => splitPane(host, &host.tabs.items[0]) catch unreachable,
+                    }
                     // History written during layout is newer than the swap.
-                    var it = host.tabs.items[1].tree.iterator();
+                    var it = host.activeTab().?.tree.iterator();
                     _ = paneDividerTestRecordNow(host, host.app, it.next().?.view, it.next().?.view) catch unreachable;
                 }
             }
@@ -31590,32 +31605,29 @@ test "win32 swap_split switches to the new tab's slots when a label change activ
             const app = &fixture.app;
             try app.createWindow(default_title);
             const host = fixture.newest().host.?;
-            // The second tab has more slots than the swap prepared for the first.
-            for (0..2) |i| {
-                if (i != 0) _ = try app.createWindowSurface(&app.config, default_title, .{ .host_id = host.id });
-                const tab = &host.tabs.items[i];
-                for (0..i + 1) |_| {
-                    _ = try app.createWindowSurface(&app.config, default_title, .{
-                        .host_id = host.id,
-                        .tab_id = tab.id,
-                        .clone_state_from = tab.focusedSurface().?,
-                        .split_direction = .right,
-                    });
-                }
-            }
-            try std.testing.expect(host.activateTabIndex(0));
+            try splitPane(host, &host.tabs.items[0]);
+            _ = try app.createWindowSurface(&app.config, default_title, .{ .host_id = host.id });
+            try splitPane(host, &host.tabs.items[1]);
+            try splitPane(host, &host.tabs.items[1]);
             const front = &host.tabs.items[0];
-            const pane = front.focusedSurface().?;
             host.subclassButton(front.button_hwnd.?, &proc, &previous);
-            try appendOwnedString(std.testing.allocator, &pane.title, "changed");
-            host.tab_buttons_dirty = true;
 
-            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .swap_split, .right));
-            try std.testing.expectEqual(@as(usize, 1), host.active_tab);
-            try std.testing.expect(!pane.window_visible);
-            var it = host.tabs.items[1].tree.iterator();
-            while (it.next()) |entry| try std.testing.expect(entry.view.window_visible);
-            try std.testing.expectEqual(@as(usize, 1), host.structural_undo_entries.items.len);
+            // Either callback leaves three panes to place with a plan made for two.
+            for ([_]Change{ .switch_tab, .split }) |change| {
+                try std.testing.expect(host.activateTabIndex(0));
+                const pane = front.focusedSurface().?;
+                try appendOwnedString(std.testing.allocator, &pane.title, @tagName(change));
+                host.tab_buttons_dirty = true;
+                pending = change;
+                try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .swap_split, .right));
+                try std.testing.expectEqual(@as(usize, if (change == .switch_tab) 1 else 0), host.active_tab);
+                try std.testing.expectEqual(change == .split, pane.window_visible);
+                const active = host.activeTab().?;
+                try std.testing.expectEqual(@as(usize, 3), active.leafCount());
+                var it = active.tree.iterator();
+                while (it.next()) |entry| try std.testing.expect(entry.view.window_visible);
+                try std.testing.expectEqual(@as(usize, 1), host.structural_undo_entries.items.len);
+            }
         }
     }.body);
 }
