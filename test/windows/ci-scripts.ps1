@@ -1239,6 +1239,34 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $ranRepo 'README'), "changed`n")
     $output = & pwsh -NoProfile -NonInteractive -File $ranCapture -Checkout $ranRepo -BuildOptions none -OutFile (Join-Path $ranTemp 'dirty-build.tsv') 2>&1
     Assert-True ($LASTEXITCODE -eq 1 -and (Join-RanOutput $output) -like '*has tracked changes*' -and -not (Test-Path -LiteralPath $ranStubRan)) "Build mode refuses a dirty checkout before it builds ($($output -join ' | '))."
+
+    # Reuse the disposable checkout to exercise the format check's error loop.
+    foreach ($file in 'common.ps1', 'check-source-format.ps1') {
+        Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/$file") -Destination (Join-Path $ranRepo 'scripts')
+    }
+    [IO.File]::WriteAllText((Join-Path $ranRepo 'AGENTS.md'), 'fixture')
+    [IO.File]::WriteAllText((Join-Path $ranRepo 'one.json'), '{"DX_MARKER":?}')
+    # Node can quote this input in the error. It is not a parser offset.
+    [IO.File]::WriteAllText((Join-Path $ranRepo 'two.json'), 'position 97431')
+    foreach ($transport in 'node', 'bom', 'fallback') {
+        if ($transport -eq 'bom') {
+            # Model Windows PowerShell's UTF-8 pipe in the disposable checker.
+            Add-Content -LiteralPath (Join-Path $ranRepo 'scripts/common.ps1') -Value @'
+function ConvertTo-Json {
+    param($InputObject, [switch]$Compress)
+    ([string][char]0xFEFF) + (Microsoft.PowerShell.Utility\ConvertTo-Json @PSBoundParameters)
+}
+'@
+        }
+        if ($transport -eq 'fallback') {
+            # Hide Node only inside the disposable checker's process.
+            Add-Content -LiteralPath (Join-Path $ranRepo 'scripts/common.ps1') -Value 'function Get-Command { }'
+        }
+        $output = & pwsh -NoProfile -NonInteractive -File (Join-Path $ranRepo 'scripts/check-source-format.ps1') 2>&1
+        $report = Join-RanOutput $output
+        Assert-True ($LASTEXITCODE -eq 1 -and $report -like '*one.json: invalid JSON*' -and $report -like '*two.json: invalid JSON*' -and $report -notmatch 'DX_MARKER|97431') "The format check must name both invalid files without printing their contents (transport=$transport)."
+    }
+
     Assert-True (@($ranHere.Keys) -contains 'temp-makes-8dot3-names' -and @($ranHere.Keys) -contains 'font:Noto Serif Tibetan' -and $ranHere['env:NOCTTY_RUN_LOCAL_PATH_SWEEP'] -cin @('unset', '1', 'other')) 'The capture records the facts the environment-dependent tests read.'
     # Without LOCALAPPDATA there is no per-user font directory, and the probe still
     # records every fact (Greptile on #731).
