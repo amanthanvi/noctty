@@ -100,12 +100,25 @@ test "link preview bounds escaped URLs at scalar boundaries and keeps the real e
 
 const ellipsis = [_]u16{ '.', '.', '.' };
 
-// Retain both ends without splitting UTF-16 surrogate pairs.
+/// Both ends of the `\u{...}` escape that a cut at `cut` would split, or
+/// `cut` twice.
+fn escapeAround(text: []const u16, cut: usize) [2]usize {
+    const start = std.mem.findScalarLast(u16, text[0..cut], '\\') orelse return .{ cut, cut };
+    // The longest one is `\u{FEFF}`.
+    const escape = text[start..@min(text.len, start + 8)];
+    const end = start + 1 + (std.mem.findScalar(u16, escape, '}') orelse return .{ cut, cut });
+    if (end <= cut or !std.mem.startsWith(u16, escape, std.unicode.utf8ToUtf16LeStringLiteral("\\u{"))) return .{ cut, cut };
+    return .{ start, end };
+}
+
+// Retain both ends without splitting UTF-16 surrogate pairs or escapes.
 fn composeMiddle(text: []const u16, keep: usize, out: []u16) []const u16 {
     var left = keep / 2;
     var right = text.len - (keep - left);
     if (left != 0 and std.unicode.utf16IsHighSurrogate(text[left - 1])) left -= 1;
     if (right < text.len and std.unicode.utf16IsLowSurrogate(text[right])) right += 1;
+    left = escapeAround(text, left)[0];
+    right = escapeAround(text, right)[1];
     @memcpy(out[0..left], text[0..left]);
     @memcpy(out[left..][0..ellipsis.len], &ellipsis);
     @memcpy(out[left + ellipsis.len ..][0 .. text.len - right], text[right..]);
@@ -175,6 +188,14 @@ test "link preview fits both ends and leaves short URLs intact" {
     var out: [32]u16 = undefined;
     try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("abc...wxyz"), middleEllipsis(text, 10, null, unitWidth, &out));
     try std.testing.expectEqualSlices(u16, text, middleEllipsis(text, 30, null, unitWidth, &out));
+}
+
+test "link preview middle ellipsis does not split an escape" {
+    const lit = std.unicode.utf8ToUtf16LeStringLiteral;
+    var out: [32]u16 = undefined;
+    // The first cuts the escape from the left end, the second from the right.
+    try std.testing.expectEqualSlices(u16, lit("a...hijklmnop"), middleEllipsis(lit("a\\u{202E}bcdefghijklmnop"), 13, null, unitWidth, &out));
+    try std.testing.expectEqualSlices(u16, lit("abcdefgh.../b"), middleEllipsis(lit("abcdefghi\\u{202E}/b"), 13, null, unitWidth, &out));
 }
 
 test "link preview middle ellipsis does not split a surrogate pair" {
