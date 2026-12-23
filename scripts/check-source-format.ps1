@@ -35,7 +35,9 @@ if ($jsonPaths.Count -gt 0) {
     # embedded double quotes from native arguments.
     $validate = @'
 const fs = require('fs');
-const paths = JSON.parse(fs.readFileSync(0, 'utf8'));
+// Windows PowerShell 5.1 can prepend a UTF-8 BOM to the pipe.
+// Strip it only from the path list. Parse each file unchanged.
+const paths = JSON.parse(fs.readFileSync(0, 'utf8').replace(/^\uFEFF/, ''));
 const failures = [];
 paths.forEach((path, index) => {
     try { JSON.parse(fs.readFileSync(path, 'utf8')); }
