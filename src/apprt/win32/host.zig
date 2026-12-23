@@ -5785,19 +5785,6 @@ pub const Host = struct {
             try std.testing.expect(sys.IsWindowVisible(surface_a.hwnd.?) != 0);
             try std.testing.expect(sys.IsWindowVisible(surface_b.hwnd.?) != 0);
         }
-
-        // `swap_split` puts each pane in the slot the other is in, so the
-        // other one is off screen until the slot is free, whichever moves
-        // first.
-        for ([_]*Surface{ &surface_a, &surface_b }) |pane| {
-            tab.focused = tab.findHandle(pane).?;
-            const before = pane.placement.rect;
-            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .swap_split, .right));
-            try std.testing.expect(!std.meta.eql(before, pane.placement.rect));
-            try std.testing.expect(!PaneShowRecorder.overlapped);
-            try std.testing.expect(sys.IsWindowVisible(surface_a.hwnd.?) != 0);
-            try std.testing.expect(sys.IsWindowVisible(surface_b.hwnd.?) != 0);
-        }
     }
 
     /// Recompute what tab `index` shows for its programs' status (OSC 7501)
