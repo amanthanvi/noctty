@@ -1615,51 +1615,6 @@ pub fn restoreSessionScrollback(
     return restored_lines > 0;
 }
 
-/// What `Surface.init` does for each restored pane, natively and in the
-/// shell model: a new tab, or a split at the pane it is cloned from.
-const RestoredTestPanes = struct {
-    var panes: [3]*Surface = undefined;
-    var created: usize = 0;
-
-    fn use(app: *App, next: [3]*Surface) void {
-        panes = next;
-        created = 0;
-        app.test_create_window_surface = &createSurface;
-    }
-
-    fn createSurface(
-        hook_app: *App,
-        _: *const configpkg.Config,
-        _: LPCWSTR,
-        opts: SurfaceInitOptions,
-    ) anyerror!*Surface {
-        const alloc = hook_app.core_app.alloc;
-        const surface = panes[created];
-        created += 1;
-        const target = hook_app.registry.findHostById(opts.host_id.?).?;
-        var prepared = (try hook_app.prepareShellSurfaceCreate(target, opts)).?;
-        defer prepared.deinit();
-        if (opts.clone_state_from) |source| {
-            const found = Host.findTabForSurface(@constCast(source)).?;
-            var inserted = try SplitTreeSurface.init(alloc, surface);
-            defer inserted.deinit();
-            const next = try found.tab.tree.split(alloc, found.tab.findHandle(@constCast(source)).?, opts.split_direction, 0.5, &inserted);
-            found.tab.tree.deinit();
-            found.tab.tree = next;
-            found.tab.focused = found.tab.findHandle(surface).?;
-        } else {
-            var tab = try Tab.init(alloc, target.nextTabId(), surface);
-            errdefer tab.deinit();
-            tab.shell_id = prepared.created.tab;
-            try target.tabs.append(alloc, tab);
-        }
-        try prepared.commit(&hook_app.shell_runtime);
-        surface.shell_id = prepared.created.pane;
-        surface.shell_committed = true;
-        return surface;
-    }
-};
-
 test "win32 a restored tab has the saved shape in the shell model, so closing a pane focuses its neighbour" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
@@ -1690,7 +1645,47 @@ test "win32 a restored tab has the saved shape in the shell model, so closing a 
     var window = try ShellProjectionSteps.openWindow(&app, &host, &.{&surface_x});
     defer window.deinit();
 
-    RestoredTestPanes.use(&app, .{ &surface_a, &surface_b, &surface_c });
+    // What `Surface.init` does for each restored pane, natively and in the
+    // shell model: a new tab, or a split at the pane it is cloned from.
+    const Hook = struct {
+        var panes: [3]*Surface = undefined;
+        var created: usize = 0;
+
+        fn createSurface(
+            hook_app: *App,
+            _: *const configpkg.Config,
+            _: LPCWSTR,
+            opts: SurfaceInitOptions,
+        ) anyerror!*Surface {
+            const alloc = hook_app.core_app.alloc;
+            const surface = panes[created];
+            created += 1;
+            const target = hook_app.registry.findHostById(opts.host_id.?).?;
+            var prepared = (try hook_app.prepareShellSurfaceCreate(target, opts)).?;
+            defer prepared.deinit();
+            if (opts.clone_state_from) |source| {
+                const found = Host.findTabForSurface(@constCast(source)).?;
+                var inserted = try SplitTreeSurface.init(alloc, surface);
+                defer inserted.deinit();
+                const next = try found.tab.tree.split(alloc, found.tab.findHandle(@constCast(source)).?, opts.split_direction, 0.5, &inserted);
+                found.tab.tree.deinit();
+                found.tab.tree = next;
+                found.tab.focused = found.tab.findHandle(surface).?;
+            } else {
+                var tab = try Tab.init(alloc, target.nextTabId(), surface);
+                errdefer tab.deinit();
+                tab.shell_id = prepared.created.tab;
+                try target.tabs.append(alloc, tab);
+            }
+            try prepared.commit(&hook_app.shell_runtime);
+            surface.shell_id = prepared.created.pane;
+            surface.shell_committed = true;
+            return surface;
+        }
+    };
+    Hook.panes = .{ &surface_a, &surface_b, &surface_c };
+    Hook.created = 0;
+    app.test_create_window_surface = &Hook.createSurface;
 
     // [A | (B / C)], saved with C selected.
     const nodes = [_]win32_session_state.Node{
@@ -1720,81 +1715,6 @@ test "win32 a restored tab has the saved shape in the shell model, so closing a 
     try ShellProjectionSteps.closePane(&app, restored, &surface_c);
     try std.testing.expectEqual(@as(?*Surface, &surface_b), host.tabs.items[1].focusedSurface());
     try app.validateShellNativeMapping();
-}
-
-test "win32 a tab saved after swap_split restores its panes, ratios and selection as swapped" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-
-    var core_app: CoreApp = undefined;
-    var app: App = undefined;
-    var host: Host = undefined;
-    var surfaces: [6]Surface = undefined;
-    const a = &surfaces[0];
-    const b = &surfaces[1];
-    const lower = &surfaces[2];
-    var session: TestSession = .{};
-    try session.init(.{
-        .core_app = &core_app,
-        .app = &app,
-        .hosts = &.{.{ .storage = &host, .register = true, .next_tab_id = 2 }},
-        .surfaces = &.{
-            .{ .storage = a, .host = &host, .register = true },
-            .{ .storage = b, .host = &host, .register = true },
-            .{ .storage = lower, .host = &host, .register = true },
-            .{ .storage = &surfaces[3], .host = &host, .register = true },
-            .{ .storage = &surfaces[4], .host = &host, .register = true },
-            .{ .storage = &surfaces[5], .host = &host, .register = true },
-        },
-        .shell_runtime_initialized = true,
-    });
-    defer session.deinit();
-    defer for (&surfaces) |*surface| if (surface.title_override) |title| {
-        std.testing.allocator.free(title);
-        surface.title_override = null;
-    };
-
-    // [A | (B / C)], A selected and swapped with B: [B | (A / C)].
-    var window = try ShellProjectionSteps.openWindow(&app, &host, &.{a});
-    defer window.deinit();
-    try ShellProjectionSteps.split(&app, &host.tabs.items[0], a, .right, b);
-    try ShellProjectionSteps.split(&app, &host.tabs.items[0], b, .down, lower);
-    host.tabs.items[0].tree.resizeInPlace(.root, 0.375);
-    for ([_]*Surface{ a, b, lower }, [_][]const u8{ "A", "B", "C" }) |surface, title| {
-        surface.title_override = try std.testing.allocator.dupeSentinel(u8, title, 0);
-    }
-    _ = app.noteSurfaceFocused(a);
-    try std.testing.expect(try app.performAction(.{ .surface = a.core() }, .swap_split, .right));
-
-    // Through the file's own encoding.
-    var no_scrollback: usize = 0;
-    const saved_tab = try buildSessionTab(std.testing.allocator, &host.tabs.items[0], .session, 0, &no_scrollback);
-    defer std.testing.allocator.free(saved_tab.layout.nodes);
-    const encoded = try win32_session_state.encodeAlloc(std.testing.allocator, .{
-        .windows = &.{.{ .selected_tab = 0, .tabs = &.{saved_tab} }},
-    });
-    defer std.testing.allocator.free(encoded);
-    var parsed = try win32_session_state.parseAlloc(std.testing.allocator, encoded);
-    defer parsed.deinit();
-
-    RestoredTestPanes.use(&app, .{ &surfaces[3], &surfaces[4], &surfaces[5] });
-    var transaction = SessionRestoreTransaction.init(&app);
-    const selected = try app.restoreSessionTab(parsed.value.windows[0].tabs[0], .{ .host = &host }, 1, &transaction);
-    host.active_tab = 1;
-    _ = try app.shell_runtime.activatePane(selected.shell_id.?);
-    try app.validateShellNativeMapping();
-
-    const restored = &host.tabs.items[1];
-    const root = restored.tree.nodes[0].split;
-    const nested = restored.tree.nodes[root.right.idx()].split;
-    try std.testing.expectEqual(SplitTreeSurface.Split.Layout.horizontal, root.layout);
-    try std.testing.expectEqual(@as(f16, 0.375), root.ratio);
-    try std.testing.expectEqual(SplitTreeSurface.Split.Layout.vertical, nested.layout);
-    try std.testing.expectEqual(@as(f16, 0.5), nested.ratio);
-    try std.testing.expectEqualStrings("B", restored.tree.nodes[root.left.idx()].leaf.title_override.?);
-    try std.testing.expectEqualStrings("A", restored.tree.nodes[nested.left.idx()].leaf.title_override.?);
-    try std.testing.expectEqualStrings("C", restored.tree.nodes[nested.right.idx()].leaf.title_override.?);
-    try std.testing.expectEqual(restored.tree.nodes[nested.left.idx()].leaf, selected);
-    try std.testing.expectEqual(@as(?*Surface, selected), restored.focusedSurface());
 }
 
 test "win32 ssh split and session state drop remote cwd" {

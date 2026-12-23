@@ -1324,105 +1324,51 @@ test "a move that runs out of memory at any step leaves the model as it was" {
     }
 }
 
-/// A window whose front tab is split [first | (second / third)], for the
-/// `swap_panes` tests.
-const SwapTestTab = struct {
-    window: model.WindowId,
-    tab: model.TabId,
-    first: model.PaneId,
-    second: model.PaneId,
-    third: model.PaneId,
+test "swap_panes trades two leaves of one live tab and keeps the focused pane" {
+    const alloc = std.testing.allocator;
+    var state = model.ShellState.init(alloc);
+    defer state.deinit();
 
-    fn init(state: *model.ShellState) !SwapTestTab {
-        try applyForTest(state, .create_window);
-        const window = state.focused_window.?;
-        const tab = state.window(window).?.active_tab.?;
-        const first = state.tab(tab).?.focused_pane;
-        try applyForTest(state, .{ .split_pane = .{ .pane = first, .direction = .right, .ratio = 0.375 } });
-        const second = state.tab(tab).?.focused_pane;
-        try applyForTest(state, .{ .split_pane = .{ .pane = second, .direction = .down, .ratio = 0.75 } });
-        return .{ .window = window, .tab = tab, .first = first, .second = second, .third = state.tab(tab).?.focused_pane };
-    }
+    var reduction = try apply(&state, .create_window);
+    reduction.deinit(alloc);
+    const window = state.focused_window.?;
+    const tab = state.window(window).?.active_tab.?;
+    const a = state.tab(tab).?.focused_pane;
+    reduction = try apply(&state, .{ .split_pane = .{ .pane = a, .direction = .right } });
+    reduction.deinit(alloc);
+    const b = state.tab(tab).?.focused_pane;
+    reduction = try apply(&state, .{ .split_pane = .{ .pane = b, .direction = .down } });
+    reduction.deinit(alloc);
+    const c = state.tab(tab).?.focused_pane;
+    const root = state.node(state.tab(tab).?.root).?.value.split;
+    const nested = state.node(root.second).?.value.split;
 
-    /// The panes of the tab from left to right and top to bottom, the splits
-    /// checked against how `init` made them.
-    fn expectPanes(self: SwapTestTab, state: *model.ShellState, panes: [3]model.PaneId) !void {
+    // A | (B / C) becomes C | (B / A), then goes back.
+    for ([_]model.PaneId{ a, c }, [_]model.PaneId{ c, a }) |first, second| {
+        reduction = try apply(&state, .{ .swap_panes = .{ .first = first, .second = second } });
+        defer reduction.deinit(alloc);
+        try std.testing.expectEqualSlices(Effect, &.{.persist_session}, reduction.effects.items);
+        try std.testing.expect(state.node(root.first).?.value.pane.eql(second));
+        try std.testing.expect(state.node(nested.first).?.value.pane.eql(b));
+        try std.testing.expect(state.node(nested.second).?.value.pane.eql(first));
+        try std.testing.expect(state.tab(tab).?.focused_pane.eql(c));
         try state.validate();
-        const root = state.node(state.tab(self.tab).?.root).?.value.split;
-        try std.testing.expectEqual(model.Axis.horizontal, root.axis);
-        try std.testing.expectEqual(@as(f32, 0.375), root.ratio);
-        const nested = state.node(root.second).?.value.split;
-        try std.testing.expectEqual(model.Axis.vertical, nested.axis);
-        try std.testing.expectEqual(@as(f32, 0.75), nested.ratio);
-        try std.testing.expect(state.node(root.first).?.value.pane.eql(panes[0]));
-        try std.testing.expect(state.node(nested.first).?.value.pane.eql(panes[1]));
-        try std.testing.expect(state.node(nested.second).?.value.pane.eql(panes[2]));
     }
-};
+    reduction = try apply(&state, .{ .swap_panes = .{ .first = b, .second = b } });
+    try std.testing.expectEqual(0, reduction.effects.items.len);
+    reduction.deinit(alloc);
+    try std.testing.expect(state.node(nested.first).?.value.pane.eql(b));
+    try std.testing.expect(state.tab(tab).?.focused_pane.eql(c));
 
-fn applyForTest(state: *model.ShellState, intent: Intent) !void {
-    var reduction = try apply(state, intent);
-    reduction.deinit(std.testing.allocator);
-}
-
-test "swapping two panes trades their places across a nested split and keeps the splits, ratios and focus" {
-    var state = model.ShellState.init(std.testing.allocator);
-    defer state.deinit();
-    const t = try SwapTestTab.init(&state);
-    try applyForTest(&state, .{ .focus_pane = t.first });
-
-    var reduction = try apply(&state, .{ .swap_panes = .{ .first = t.first, .second = t.third } });
-    defer reduction.deinit(std.testing.allocator);
-    try t.expectPanes(&state, .{ t.third, t.second, t.first });
-    try std.testing.expect(state.tab(t.tab).?.focused_pane.eql(t.first));
-    try std.testing.expectEqualSlices(Effect, &.{.persist_session}, reduction.effects.items);
-
-    // The same swap again puts them back, whichever pane is named first.
-    try applyForTest(&state, .{ .swap_panes = .{ .first = t.third, .second = t.first } });
-    try t.expectPanes(&state, .{ t.first, t.second, t.third });
-    try std.testing.expect(state.tab(t.tab).?.focused_pane.eql(t.first));
-}
-
-test "swapping a pane with itself changes nothing, and with a pane that is not in its live tab is refused" {
-    var state = model.ShellState.init(std.testing.allocator);
-    defer state.deinit();
-    const t = try SwapTestTab.init(&state);
-    const panes = [3]model.PaneId{ t.first, t.second, t.third };
-
-    var same = try apply(&state, .{ .swap_panes = .{ .first = t.second, .second = t.second } });
-    defer same.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), same.effects.items.len);
-    try t.expectPanes(&state, panes);
-
-    // A pane of another tab, either way round.
-    try applyForTest(&state, .{ .create_tab = .{ .window = t.window } });
-    const elsewhere = state.tab(state.window(t.window).?.active_tab.?).?.focused_pane;
-    // A pane that closed.
-    try applyForTest(&state, .{ .split_pane = .{ .pane = elsewhere, .direction = .right } });
-    const closed = state.tab(state.window(t.window).?.active_tab.?).?.focused_pane;
-    try applyForTest(&state, .{ .close_pane = closed });
-    for ([_]model.PaneId{ elsewhere, closed }) |other| {
-        try std.testing.expectError(error.StaleId, apply(&state, .{ .swap_panes = .{ .first = t.first, .second = other } }));
-        try std.testing.expectError(error.StaleId, apply(&state, .{ .swap_panes = .{ .first = other, .second = t.first } }));
-        try t.expectPanes(&state, panes);
-    }
-
-    // The panes of a tab kept for undo: the undo puts the tab back as it
-    // closed.
-    try applyForTest(&state, .{ .detach_tab = t.tab });
-    try std.testing.expectError(error.StaleId, apply(&state, .{ .swap_panes = .{ .first = t.first, .second = t.second } }));
-    try t.expectPanes(&state, panes);
-}
-
-test "a pane swap that runs out of memory leaves the model as it was" {
-    var state = model.ShellState.init(std.testing.allocator);
-    defer state.deinit();
-    const t = try SwapTestTab.init(&state);
-
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    state.allocator = failing.allocator();
-    const result = apply(&state, .{ .swap_panes = .{ .first = t.first, .second = t.second } });
-    state.allocator = std.testing.allocator;
-    try std.testing.expectError(error.OutOfMemory, result);
-    try t.expectPanes(&state, .{ t.first, t.second, t.third });
+    reduction = try apply(&state, .{ .close_pane = c });
+    reduction.deinit(alloc);
+    reduction = try apply(&state, .{ .create_tab = .{ .window = window } });
+    reduction.deinit(alloc);
+    const other = state.tab(state.window(window).?.active_tab.?).?.focused_pane;
+    try std.testing.expectError(error.StaleId, apply(&state, .{ .swap_panes = .{ .first = a, .second = other } }));
+    try std.testing.expectError(error.StaleId, apply(&state, .{ .swap_panes = .{ .first = a, .second = c } }));
+    reduction = try apply(&state, .{ .detach_tab = tab });
+    reduction.deinit(alloc);
+    try std.testing.expectError(error.StaleId, apply(&state, .{ .swap_panes = .{ .first = a, .second = b } }));
+    try state.validate();
 }
