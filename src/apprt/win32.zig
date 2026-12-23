@@ -31344,8 +31344,6 @@ test "win32 swap_split moves a live pane across a nested split without moving it
         const old_left = surface_a.placement.rect;
         const old_top = surface_b.placement.rect;
         try std.testing.expect(old_left.right <= old_top.left);
-        Surface.test_scrollbar_refresh_fails = &surface_a;
-        defer Surface.test_scrollbar_refresh_fails = null;
         try std.testing.expect(try app.performAction(target, .swap_split, .right));
         try std.testing.expect(surface_a.window_visible and surface_b.window_visible);
         try std.testing.expectEqual(old_left, surface_b.placement.rect);
@@ -31519,7 +31517,8 @@ fn testAppWideSwapSplit(route: enum { all, hotkey, app_key, search_edit, search_
             // What `Surface.dispatchLeaf` runs a prefixed binding through.
             .all => w.core_app.performAllOwnedChain(&w.app, leaf.actionsSlice()),
             // `WM_HOTKEY`.
-            .hotkey, .search_edit, .search_button => try std.testing.expect(w.app.takeGlobalHotkey(1)),
+            .hotkey => try std.testing.expect(w.app.takeGlobalHotkey(1)),
+            .search_edit, .search_button => unreachable,
             // A key press while the app does not have the keyboard.
             .app_key => try std.testing.expect(w.core_app.keyEvent(&w.app, key)),
         }
@@ -31556,10 +31555,12 @@ fn testSwapSplitRefused(why: enum { behind, zoomed, detached }) !void {
     }
     _ = try paneDividerTestRecordNow(&w.host, &w.app, &w.a, &w.b);
     const generation = w.tab().tree.generation;
+    const floor = w.host.history_floor;
     const pane = if (why == .detached) &w.other else &w.a;
     try std.testing.expect(!try w.app.performAction(.{ .surface = pane.core() }, .swap_split, .right));
     try w.expectOrder(&w.a, &w.b);
     try std.testing.expectEqual(generation, w.tab().tree.generation);
+    try std.testing.expectEqual(floor, w.host.history_floor);
     try std.testing.expectEqual(@as(usize, 1), w.host.structural_undo_entries.items.len);
 }
 

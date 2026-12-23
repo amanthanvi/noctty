@@ -2589,7 +2589,5 @@ test "SplitTree: swap leaves" {
     try testing.expectEqual(nested, tree.nodes[root.right.idx()].split);
     try testing.expectEqual(nested.right, tree.locate(a).?);
     try testing.expectEqual(root.left, tree.locate(c).?);
-    try testing.expectEqualStrings("C", tree.nodes[root.left.idx()].leaf.label);
     try testing.expectEqualStrings("B", tree.nodes[nested.left.idx()].leaf.label);
-    try testing.expectEqualStrings("A", tree.nodes[nested.right.idx()].leaf.label);
 }

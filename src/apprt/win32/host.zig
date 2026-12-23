@@ -5643,7 +5643,6 @@ pub const Host = struct {
             try std.testing.expectEqual(client.right, panes[2].placement.rect.right);
             // Nothing is left for the next layout to move.
             const before = [_]RECT{ self.a.placement.rect, self.b.placement.rect, self.c_pane.placement.rect };
-            Surface.test_scrollbar_refresh_fails = null;
             try self.host.layout();
             for (self.surfaces(), before) |pane, rect| try std.testing.expectEqual(rect, pane.placement.rect);
         }
