@@ -5649,6 +5649,24 @@ pub const Host = struct {
         }
     };
 
+    test "a pane swap keeps keyboard focus after a scrollbar selects another pane" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(struct {
+            fn body() !void {
+                var w: SwapOrderTest = undefined;
+                try w.init();
+                defer w.deinit();
+                _ = sys.SetFocus(w.a.hwnd.?);
+                w.app.activateSurfaceNoFocus(&w.b);
+                try std.testing.expectEqual(&w.b, w.host.activeSurface().?);
+                try std.testing.expectEqual(w.a.hwnd, sys.GetFocus());
+                try w.swap(&w.a, .right);
+                try std.testing.expectEqual(w.a.hwnd, sys.GetFocus());
+                try w.expectSettled(.{ &w.c_pane, &w.b, &w.a });
+            }
+        }.body);
+    }
+
     test "a pane swap in a window shrunk since its last layout shows no pane over another" {
         if (builtin.os.tag != .windows) return error.SkipZigTest;
         try runOnPrivateDesktop(struct {
@@ -5664,8 +5682,7 @@ pub const Host = struct {
                 // B is no part of the swap, and has to move all the same.
                 try w.swap(&w.a, .left);
                 try w.expectSettled(.{ &w.a, &w.c_pane, &w.b });
-                // The focused pane is never off screen, which would take the
-                // keyboard from it.
+                // No pane has the keyboard, so the selected pane stays up.
                 try std.testing.expectEqual([3]bool{ false, true, true }, PaneShowRecorder.hidden);
 
                 // With every pane in its slot, one that stays put stays up.
@@ -12806,15 +12823,24 @@ pub const Host = struct {
             var spatial = if (swap) |plan| plan.spatial else try active_tab.tree.spatial(alloc);
             defer if (swap == null) spatial.deinit(alloc);
             const has_multi_panes = active_tab.leafCount() > 1;
-            // A swap puts panes in slots that others are still in, and after
-            // a layout that failed any pane may be out of its own. Two GL
-            // child windows must not overlap, so every pane that has to move
-            // is hidden until its slot is free. The focused one is not, which
-            // would take the keyboard from it: it moves first.
+            // After a failed layout any pane can be in another's slot.
+            // Hide moving panes to avoid overlapping GL windows, but keep the
+            // keyboard owner visible even if a scrollbar selected another pane.
             if (swap != null) {
+                var keep_visible = active_tab.focused;
+                if (sys.GetFocus()) |hwnd| {
+                    var it = active_tab.tree.iterator();
+                    while (it.next()) |entry| {
+                        const pane = entry.view;
+                        if (pane.hwnd == hwnd or pane.quick_select_hwnd == hwnd or pane.ownsSearchBarControl(hwnd)) {
+                            keep_visible = entry.handle;
+                            break;
+                        }
+                    }
+                }
                 var moving = active_tab.tree.iterator();
                 while (moving.next()) |entry| {
-                    if (entry.handle == active_tab.focused) continue;
+                    if (entry.handle == keep_visible) continue;
                     const search_open = entry.view.docked_search.view().open;
                     const slot = self.splitPanePlacement(content_rect, spatial, entry.handle, has_multi_panes, search_open).pane_rect;
                     const now = entry.view.placement;
