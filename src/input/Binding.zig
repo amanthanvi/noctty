@@ -692,6 +692,21 @@ pub const Action = union(enum) {
     /// (`previous` and `next`).
     goto_split: SplitFocusDirection,
 
+    /// Swap places with the split `goto_split` would focus in the specified
+    /// direction (`right`, `down`, `left` and `up`), wrapping at the edge.
+    /// Split sizes do not change, and the terminal keeps its focus in its new
+    /// place.
+    ///
+    /// This clears the window's undo and redo history for tabs and splits.
+    /// A closed tab, or a split taken back by `undo`, can then no longer be
+    /// brought back, and the programs in it end.
+    ///
+    /// It does nothing in a background or zoomed tab, and with an `all:` or
+    /// `global:` prefix it runs once on the focused pane.
+    ///
+    /// This is only implemented on Windows.
+    swap_split: SplitResizeDirection,
+
     /// Focus on either the previous window or the next one ('previous', 'next')
     goto_window: GotoWindow,
 
@@ -1543,6 +1558,7 @@ pub const Action = union(enum) {
             .toggle_tab_overview,
             .new_split,
             .goto_split,
+            .swap_split,
             .goto_window,
             .goto_attention,
             .cycle_focus_region,

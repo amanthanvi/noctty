@@ -37,6 +37,10 @@ pub const Intent = union(enum) {
         tab: model.TabId,
         index: usize,
     },
+    swap_panes: struct {
+        first: model.PaneId,
+        second: model.PaneId,
+    },
     split_pane: struct {
         pane: model.PaneId,
         direction: model.Direction,

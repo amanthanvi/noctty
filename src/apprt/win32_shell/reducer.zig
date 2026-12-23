@@ -39,6 +39,7 @@ pub fn apply(state: *model.ShellState, intent: Intent) ReduceError!Reduction {
         .discard_detached_tab => |id| try discardDetachedTab(state, id),
         .move_tab_to_window => |move| try moveTabToWindow(state, &reduction, move.tab, move.window, move.index),
         .reorder_tab => |reorder| try reorderTab(state, &reduction, reorder.tab, reorder.index),
+        .swap_panes => |swap| try swapPanes(state, &reduction, swap.first, swap.second),
         .split_pane => |split| try splitPane(state, &reduction, split.pane, split.direction, split.ratio),
         .transfer_subtree => |transfer| try transferSubtree(state, &reduction, transfer.source_root, transfer.target_pane, transfer.direction, transfer.ratio),
         .set_transfer_applied => |transfer| try setTransferApplied(state, &reduction, transfer.source_root, transfer.applied),
@@ -115,6 +116,19 @@ fn createTab(state: *model.ShellState, out: *Reduction, window_id: model.WindowI
     out.effects.appendAssumeCapacity(.{ .create_surface = pane_id });
     out.effects.appendAssumeCapacity(.{ .focus_surface = pane_id });
     out.effects.appendAssumeCapacity(.persist_session);
+}
+
+/// Two panes of one live tab trade leaves. The splits, their ratios and the
+/// tab's focused pane stay. A tab kept for undo comes back as it closed, so
+/// its panes are refused.
+fn swapPanes(state: *model.ShellState, out: *Reduction, first: model.PaneId, second: model.PaneId) !void {
+    const pane = state.pane(first) orelse return error.StaleId;
+    if (activeWindowForTab(state, pane.tab) == null) return error.StaleId;
+    const a = findPaneNode(state, pane.tab, first) orelse return error.StaleId;
+    const b = findPaneNode(state, pane.tab, second) orelse return error.StaleId;
+    if (a == b) return;
+    try out.effects.append(state.allocator, .persist_session);
+    std.mem.swap(model.PaneId, &a.value.pane, &b.value.pane);
 }
 
 fn splitPane(state: *model.ShellState, out: *Reduction, pane_id: model.PaneId, direction: model.Direction, ratio: f32) !void {
@@ -1308,4 +1322,53 @@ test "a move that runs out of memory at any step leaves the model as it was" {
             }
         } else return error.TestMoveNeverSucceeded;
     }
+}
+
+test "swap_panes trades two leaves of one live tab and keeps the focused pane" {
+    const alloc = std.testing.allocator;
+    var state = model.ShellState.init(alloc);
+    defer state.deinit();
+
+    var reduction = try apply(&state, .create_window);
+    reduction.deinit(alloc);
+    const window = state.focused_window.?;
+    const tab = state.window(window).?.active_tab.?;
+    const a = state.tab(tab).?.focused_pane;
+    reduction = try apply(&state, .{ .split_pane = .{ .pane = a, .direction = .right } });
+    reduction.deinit(alloc);
+    const b = state.tab(tab).?.focused_pane;
+    reduction = try apply(&state, .{ .split_pane = .{ .pane = b, .direction = .down } });
+    reduction.deinit(alloc);
+    const c = state.tab(tab).?.focused_pane;
+    const root = state.node(state.tab(tab).?.root).?.value.split;
+    const nested = state.node(root.second).?.value.split;
+
+    // A | (B / C) becomes C | (B / A), then goes back.
+    for ([_]model.PaneId{ a, c }, [_]model.PaneId{ c, a }) |first, second| {
+        reduction = try apply(&state, .{ .swap_panes = .{ .first = first, .second = second } });
+        defer reduction.deinit(alloc);
+        try std.testing.expectEqualSlices(Effect, &.{.persist_session}, reduction.effects.items);
+        try std.testing.expect(state.node(root.first).?.value.pane.eql(second));
+        try std.testing.expect(state.node(nested.first).?.value.pane.eql(b));
+        try std.testing.expect(state.node(nested.second).?.value.pane.eql(first));
+        try std.testing.expect(state.tab(tab).?.focused_pane.eql(c));
+        try state.validate();
+    }
+    reduction = try apply(&state, .{ .swap_panes = .{ .first = b, .second = b } });
+    try std.testing.expectEqual(0, reduction.effects.items.len);
+    reduction.deinit(alloc);
+    try std.testing.expect(state.node(nested.first).?.value.pane.eql(b));
+    try std.testing.expect(state.tab(tab).?.focused_pane.eql(c));
+
+    reduction = try apply(&state, .{ .close_pane = c });
+    reduction.deinit(alloc);
+    reduction = try apply(&state, .{ .create_tab = .{ .window = window } });
+    reduction.deinit(alloc);
+    const other = state.tab(state.window(window).?.active_tab.?).?.focused_pane;
+    try std.testing.expectError(error.StaleId, apply(&state, .{ .swap_panes = .{ .first = a, .second = other } }));
+    try std.testing.expectError(error.StaleId, apply(&state, .{ .swap_panes = .{ .first = a, .second = c } }));
+    reduction = try apply(&state, .{ .detach_tab = tab });
+    reduction.deinit(alloc);
+    try std.testing.expectError(error.StaleId, apply(&state, .{ .swap_panes = .{ .first = a, .second = b } }));
+    try state.validate();
 }

@@ -5320,6 +5320,8 @@ pub const App = struct {
                 return try self.gotoSplitFallback(target, value);
             },
 
+            .swap_split => return try self.swapSplit(target, value),
+
             .resize_split => {
                 return try self.resizeSplitFallback(target, value);
             },
@@ -8621,6 +8623,61 @@ pub const App = struct {
         }
         const next_surface = found.tab.focusedSurface() orelse return false;
         self.activateSurface(next_surface);
+        return true;
+    }
+
+    /// The pane trades slots with the one `goto_split` would go to, and keeps
+    /// the focus. It clears what `resize_split` and `equalize_splits` clear,
+    /// the window's structural history and the tab's terminal redo, but after
+    /// its commit, so a swap that fails keeps the history and the sessions it
+    /// holds.
+    ///
+    /// Only in the tab in front, and not while it is zoomed: there a layout
+    /// puts every pane in its new slot at once. Panes that are off screen (a
+    /// chain went to another tab first, or a zoom hides them) would keep the
+    /// slots they had, and could come up over one another later.
+    fn swapSplit(self: *App, target: apprt.Target, direction: apprt.action.SplitDirection) !bool {
+        const surface = self.registry.findSurfaceForTarget(target) orelse return false;
+        const found = Host.findTabForSurface(surface) orelse return false;
+        if (found.index != found.host.active_tab) return false;
+        const tree = &found.tab.tree;
+        if (tree.zoomed != null) return false;
+        const from = found.tab.findHandle(surface) orelse return false;
+        const to = (try tree.goto(self.core_app.alloc, from, .{ .spatial = switch (direction) {
+            inline else => |tag| @field(SplitTreeSurface.Spatial.Direction, @tagName(tag)),
+        } })) orelse return false;
+        const other = tree.nodes[to.idx()].leaf;
+        var prepared = if (self.shell_runtime_initialized) try self.shell_runtime.prepare(.{ .swap_panes = .{
+            .first = surface.shell_id orelse return error.MissingShellPane,
+            .second = other.shell_id orelse return error.MissingShellPane,
+        } }) else null;
+        defer if (prepared) |*txn| txn.deinit();
+
+        const host = found.host;
+        const tab = found.tab;
+        const focused = tab.focusedSurface() orelse return false;
+        var layout = try host.prepareSwapLayout();
+        defer if (layout) |*plan| plan.deinit();
+        if (prepared) |*txn| try txn.commit(&self.shell_runtime);
+        tree.swapLeaves(from, to);
+        if (layout) |*plan| plan.generation = tree.generation;
+        tab.focused = tab.findHandle(focused).?;
+        // Block older undo now, but keep entries written during layout or status refresh.
+        const cutoff = self.next_undo_sequence;
+        host.history_floor = @max(host.history_floor, cutoff);
+        const host_id = host.id;
+        const tab_id = tab.id;
+        defer if (self.registry.findHostById(host_id)) |live| {
+            if (!live.pruneStructuralHistoryBeforeSequence(cutoff))
+                log.warn("swap_split could not dispose of old undo history. It will not replay.", .{});
+        };
+        tab.clearRedoHistory();
+        if (prepared) |*txn| self.applyShellEffects(txn.effects(), .{});
+        self.auditShellNativeMapping("swap_split");
+        if (layout) |plan| host.layoutAfterSwap(plan);
+        // Layout can raise UIA events that let a close free the host or shift the tab.
+        const live = self.registry.findHostById(host_id) orelse return true;
+        if (live.findTabIndexById(tab_id)) |index| live.refreshTabStatus(index);
         return true;
     }
 

@@ -63,9 +63,9 @@ pub fn SplitTree(comptime V: type) type {
 
         /// Unique to this tree value among those made in the process (by
         /// `init`, `clone`, `split`, `remove`, `equalize`, `resize`, or a
-        /// restore that builds one): a tree that replaced another has a new
-        /// one even at the same address and length, while in-place changes
-        /// (`resizeInPlace`, `zoom`) keep it. 0 for `empty`.
+        /// restore that builds one). Replacing the tree or swapping leaves
+        /// changes it even at the same address and length. `resizeInPlace`
+        /// and `zoom` keep it. 0 for `empty`.
         generation: u64 = 0,
 
         var generation_counter: std.atomic.Value(u64) = .init(1);
@@ -178,6 +178,17 @@ pub fn SplitTree(comptime V: type) type {
                 .zoomed = self.zoomed,
                 .generation = nextGeneration(),
             };
+        }
+
+        /// Exchange two leaves in place without moving their dividers.
+        pub fn swapLeaves(self: *Self, a: Node.Handle, b: Node.Handle) void {
+            assert(self.zoomed == null);
+            assert(self.nodes[a.idx()] == .leaf);
+            assert(self.nodes[b.idx()] == .leaf);
+
+            const nodes: []Node = @constCast(self.nodes);
+            std.mem.swap(*View, &nodes[a.idx()].leaf, &nodes[b.idx()].leaf);
+            self.generation = nextGeneration();
         }
 
         /// Returns true if this is an empty tree.
@@ -2545,4 +2556,38 @@ test "SplitTree: remove and zoom" {
             \\
         );
     }
+}
+
+test "SplitTree: swap leaves" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var v1: TestTree.View = .{ .label = "A" };
+    var t1: TestTree = try .init(alloc, &v1);
+    defer t1.deinit();
+    var v2: TestTree.View = .{ .label = "B" };
+    var t2: TestTree = try .init(alloc, &v2);
+    defer t2.deinit();
+    var v3: TestTree.View = .{ .label = "C" };
+    var t3: TestTree = try .init(alloc, &v3);
+    defer t3.deinit();
+
+    // A | (B / C)
+    var splitAB = try t1.split(alloc, .root, .right, 0.375, &t2);
+    defer splitAB.deinit();
+    var tree = try splitAB.split(alloc, splitAB.nodes[0].split.right, .down, 0.75, &t3);
+    defer tree.deinit();
+    const root = tree.nodes[0].split;
+    const nested = tree.nodes[root.right.idx()].split;
+    const a = tree.nodes[root.left.idx()].leaf;
+    const c = tree.nodes[nested.right.idx()].leaf;
+    const generation = tree.generation;
+
+    tree.swapLeaves(root.left, nested.right);
+    try testing.expect(tree.generation != generation);
+    try testing.expectEqual(root, tree.nodes[0].split);
+    try testing.expectEqual(nested, tree.nodes[root.right.idx()].split);
+    try testing.expectEqual(nested.right, tree.locate(a).?);
+    try testing.expectEqual(root.left, tree.locate(c).?);
+    try testing.expectEqualStrings("B", tree.nodes[nested.left.idx()].leaf.label);
 }
