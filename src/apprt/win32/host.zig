@@ -7353,8 +7353,12 @@ pub const Host = struct {
         // the child is visible. Recheck the link only when its inputs change.
         const state = &pane.core_surface.renderer_state;
         state.lockDemand();
+        const reflowed = pane.core_surface.io.size;
         const stamp = PreviewStamp.read(pane);
         state.unlockDemand();
+            // The UI adopts a new size before the IO thread reflows the grid.
+            // The pointer's cell is wrong until then: let the timer ask again.
+            if (self.link_preview_placement.visible and !stamp.size.grid().equals(reflowed.grid())) return;
         if (!std.meta.eql(stamp, self.link_preview_stamp)) {
             pane.core_surface.refreshCurrentLink();
             // A recheck can fall between erase and redraw. Let the next
