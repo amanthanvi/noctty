@@ -778,6 +778,7 @@ def main(argv):
     if ROOT not in texts:
         die(f"{ROOT} is not in the tree")
     files = {p: File(p, t) for p, t in texts.items()}
+    del texts   # The role checks only need the tokens from here.
 
     # artifacts: the files src/main.zig reaches, the app exe through imports outside test code
     reach = {}
