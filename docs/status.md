@@ -408,7 +408,7 @@ reader and its settings.
 
 A preview that does not fit the pane, or the room beside the pointer, is
 also shortened in the middle. That can leave out part of the address,
-including the host.
+including the host. If not even an ellipsis fits, the preview hides.
 
 ### Status bar
 
