@@ -31573,7 +31573,12 @@ test "win32 swap_split switches to the new tab's slots when a label change activ
             thread_role.assertWindowProc();
             if (msg == 0x000C) { // WM_SETTEXT
                 const host = getHost(hwnd).?;
-                if (host.active_tab == 0) _ = host.activateTabIndex(1);
+                if (host.active_tab == 0) {
+                    _ = host.activateTabIndex(1);
+                    // History written during layout is newer than the swap.
+                    var it = host.tabs.items[1].tree.iterator();
+                    _ = paneDividerTestRecordNow(host, host.app, it.next().?.view, it.next().?.view) catch unreachable;
+                }
             }
             return sys.CallWindowProcW(previous, hwnd, msg, wp, lp);
         }
@@ -31610,6 +31615,7 @@ test "win32 swap_split switches to the new tab's slots when a label change activ
             try std.testing.expect(!pane.window_visible);
             var it = host.tabs.items[1].tree.iterator();
             while (it.next()) |entry| try std.testing.expect(entry.view.window_visible);
+            try std.testing.expectEqual(@as(usize, 1), host.structural_undo_entries.items.len);
         }
     }.body);
 }

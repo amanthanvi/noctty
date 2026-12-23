@@ -8661,12 +8661,15 @@ pub const App = struct {
         if (prepared) |*txn| try txn.commit(&self.shell_runtime);
         tree.swapLeaves(from, to);
         tab.focused = tab.findHandle(focused).?;
-        // From here on no undo replays what came before, whatever runs until
-        // the history is disposed.
-        host.history_floor = @max(host.history_floor, self.next_undo_sequence);
+        // Block older undo now, but keep entries written during layout or status refresh.
+        const cutoff = self.next_undo_sequence;
+        host.history_floor = @max(host.history_floor, cutoff);
         const host_id = host.id;
         const tab_id = tab.id;
-        defer if (self.registry.findHostById(host_id)) |live| retireHostHistory(live);
+        defer if (self.registry.findHostById(host_id)) |live| {
+            if (!live.pruneStructuralHistoryBeforeSequence(cutoff))
+                log.warn("swap_split could not dispose of old undo history. It will not replay.", .{});
+        };
         tab.clearRedoHistory();
         if (prepared) |*txn| self.applyShellEffects(txn.effects(), .{});
         self.auditShellNativeMapping("swap_split");
@@ -9589,7 +9592,7 @@ pub const App = struct {
 
     fn retireHostHistory(host: *Host) void {
         if (host.tryClearStructuralHistory(.normal)) return;
-        log.warn("layout change left undo history it could not dispose; it will not replay", .{});
+        log.warn("tab move left undo history it could not dispose; it will not replay", .{});
     }
 
     /// Before the move, for the `InvalidTransfer` retry only: a failure here
