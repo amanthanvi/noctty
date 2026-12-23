@@ -12231,6 +12231,7 @@ pub fn hostButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                     v.syncBannerExpiry();
                 }
                 if (v.searchControlSurface(hwnd)) |surface| {
+                    v.app.core_app.focusSurface(surface.core());
                     v.app.activateSurfaceNoFocus(surface);
                 }
                 if (v.chromeUiaProviderForHwnd(hwnd)) |provider| {
@@ -31437,11 +31438,21 @@ test "win32 a global: swap_split from a key press at the app swaps the focused p
     try testAppWideSwapSplit(.app_key);
 }
 
+test "win32 a global: swap_split follows focus into another pane's search edit or button" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            try testAppWideSwapSplit(.search_edit);
+            try testAppWideSwapSplit(.search_button);
+        }
+    }.body);
+}
+
 /// A `swap_split:right` binding with an `all:` or `global:` prefix, run the
 /// way `route` runs one, in a tab split A | B. Once per pane, B, on the left
 /// after A's swap, would swap right with A and put the tab back as it was,
 /// with the undo history, and the sessions it kept, gone.
-fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
+fn testAppWideSwapSplit(route: enum { all, hotkey, app_key, search_edit, search_button }) !void {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
     var w: SwapSplitTestTab = undefined;
@@ -31463,7 +31474,7 @@ fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
     const bindings = &w.app.config.keybind.set;
     try bindings.parseAndPut(w.app.config._arena.?.allocator(), switch (route) {
         .all => "all:ctrl+shift+f9=swap_split:right",
-        .hotkey, .app_key => "global:ctrl+shift+f9=swap_split:right",
+        else => "global:ctrl+shift+f9=swap_split:right",
     });
     const entry = bindings.getEvent(key).?;
     // A single action's slice points into the generic leaf, so it needs a
@@ -31478,6 +31489,29 @@ fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
     });
     defer w.app.global_hotkeys.deinit(w.core_app.alloc);
 
+    if (route == .search_edit or route == .search_button) {
+        // A | B | C. Focus A's terminal, then B's search bar.
+        try ShellProjectionSteps.split(&w.app, w.tab(), &w.b, .right, &w.other);
+        const window = try Host.BannerTestWindow.init(&w.host);
+        defer window.deinit(&w.host);
+        _ = sys.ShowWindow(window.parent, c.SW_SHOWNOACTIVATE);
+        for ([_]*Surface{ &w.a, &w.b, &w.other }) |pane|
+            pane.hwnd = try createTestChromeChild(window.parent, prompt_label_class);
+        defer w.b.destroySearchBarControls();
+        _ = try w.b.docked_search.apply(.{ .open = "" }, 0);
+        try w.host.layout();
+        ShellProjectionSteps.focus(&w.app, &w.a);
+        w.core_app.focusSurface(w.a.core());
+        const control = if (route == .search_edit) w.b.search_bar_edit_hwnd.? else w.b.search_bar_close_hwnd.?;
+        _ = sys.SetFocus(control);
+        try std.testing.expectEqual(control, sys.GetFocus().?);
+        try ShellProjectionSteps.expectEqual(&w.app, &w.host, &w.b);
+        const right = w.tab().findHandle(&w.other).?;
+        try std.testing.expect(w.app.takeGlobalHotkey(1));
+        try std.testing.expectEqual(right, w.tab().findHandle(&w.b).?);
+        return;
+    }
+
     // With no focused pane there is nothing to swap; with one, one swap.
     for ([_]?*CoreSurface{ null, w.a.core() }) |focused| {
         w.core_app.focused_surface = focused;
@@ -31485,7 +31519,7 @@ fn testAppWideSwapSplit(route: enum { all, hotkey, app_key }) !void {
             // What `Surface.dispatchLeaf` runs a prefixed binding through.
             .all => w.core_app.performAllOwnedChain(&w.app, leaf.actionsSlice()),
             // `WM_HOTKEY`.
-            .hotkey => try std.testing.expect(w.app.takeGlobalHotkey(1)),
+            .hotkey, .search_edit, .search_button => try std.testing.expect(w.app.takeGlobalHotkey(1)),
             // A key press while the app does not have the keyboard.
             .app_key => try std.testing.expect(w.core_app.keyEvent(&w.app, key)),
         }
