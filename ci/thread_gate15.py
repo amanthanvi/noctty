@@ -37,7 +37,8 @@ SCOPES: fork (the fork head); 1a (the merged 1A trees: fork rows plus `merged` r
 the merged trees); 1b (the merged 1B trees: fork, `merged` and `merged-1b` rows); upstream (the stone, v1.4.0: counts
 only; no fingerprints are approved there, so none is compared).
 
-SITES come from lock_inventory17.py's <inv-prefix>-sites.tsv (kinds renderer-state, demand, relock, handoff-internal):
+Use the same revision label for the inventory and for sites, approve, chains or check.
+SITES come from lock_inventory20.py's <inv-prefix>-sites.tsv (kinds renderer-state, demand, relock, handoff-internal):
 ONE recogniser. Production sites are checked against the scope's rows; test-code sites against `test` rows (M-f). A site no parsed function owns is attributed to "(container)" and is unreviewed.
 The site count must equal the inventory's acquisitions + relocks + handoff-internal for the revision.
 
@@ -90,7 +91,8 @@ a function whose quoted name decodes to no plain identifier, r26; at test-code a
 a name that decodes to a Zig keyword or primitive, such as `@"defer"` or `@"type"`, is no plain identifier, r28),
 UNREADABLE-IDENTIFIER (an `@"` with no closing quote on its line, r28) and QUOTED-TOKEN-COLLISION (source that
 already holds the tools' token prefix, r28): the gate reads nothing of the tree then and fails; and the inventory's
-UNREADABLE-RECEIVER (a lock call on an expression the tools cannot name, r28), reported from its summary,
+UNREADABLE-RECEIVER (a lock call on an expression the tools cannot name, r28) or UNREADABLE-SOURCE (an incomplete
+inventory), reported from its summary,
 and with --arm-renderer-demand
 RENDERER-PLAIN-LOCK.
 """
@@ -105,6 +107,7 @@ import sys
 sys.dont_write_bytecode = True   # r32: loading zigtok.py writes no __pycache__ beside the installed tools
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import zigtok
+from inventory_summary import read_summary
 from zig_sources import read_sources
 
 if __name__ == "__main__":
@@ -855,18 +858,6 @@ def trimmed_payload(chain):
     return c[len("test:"):].strip() if c.startswith("test:") else None
 
 
-def inv_summary(prefix):
-    if not os.path.exists(prefix + "-summary.tsv"):
-        return None
-    with open(prefix + "-summary.tsv", encoding="utf-8") as rows:
-        next(rows, None)  # Skip the header. A Git ref can itself be named "rev".
-        for l in rows:
-            u = l.rstrip("\n").split("\t")
-            if u[0] == rev:
-                return dict(acquisitions=int(u[1]), relocks=int(u[2]), internal=int(u[3]))
-    return None
-
-
 SPAWN_APIS = r"CreateThread|_beginthreadex|CreateThreadpoolWork|CreateThreadpoolTimer|CreateThreadpoolWait|" \
              r"TrySubmitThreadpoolCallback|QueueUserWorkItem|CreateTimerQueueTimer|RegisterWaitForSingleObject"
 
@@ -948,6 +939,13 @@ def load_entries(path):
     return out
 
 
+# A completed inventory with no sites still has a row for this revision.
+if mode in ("sites", "approve", "chains"):
+    prefix = args[2] if mode == "sites" else args[4]
+    summary, _ = read_summary(prefix)
+    if rev not in summary:
+        sys.exit("No inventory result for this revision")
+
 if mode == "sites":
     for s in inv_sites(args[2]):
         print("\t".join(map(str, s)))
@@ -1004,11 +1002,6 @@ if mode == "edges":
                 print(f"    {c}\t{ln}: {sc(lines_of[g][ln - 1]).strip()[:120]}")
     print(f"# {sum(len(v) for v in false_edges.values())} false-edge lines over {len(false_edges)} edges")
     sys.exit(0)
-
-# An unreadable inventory has empty site files but no revision summary.
-# A valid inventory with zero sites still has a summary.
-if mode in ("approve", "chains") and inv_summary(args[4]) is None:
-    sys.exit("No inventory result for this revision")
 
 if mode == "chains":
     inv_prefix, out_path = args[4], args[5]
@@ -1089,10 +1082,11 @@ if mode == "approve":
 # ---------------------------------------------------------------- check
 allow_path, inv_prefix, entries_path = args[4], args[5], args[6]
 ANCHORS = load_anchors(args[7])   # r29 (round 28's Opus M2)
-_inv_fail = [l_[2:].rstrip("\n") for l_ in open(inv_prefix + "-summary.tsv", encoding="utf-8")
-             if l_.startswith(("# UNREADABLE-", "# QUOTED-TOKEN-COLLISION", "# TOOL-ERROR"))] \
-    if os.path.exists(inv_prefix + "-summary.tsv") else []
-if _inv_fail:   # r28 (round 27's lead note): the inventory could not read a spelling, so it gave no result to check
+summary, _inv_fail = read_summary(inv_prefix)
+summ = summary.get(rev)
+if summ is None and not _inv_fail:
+    _inv_fail = [f"SITE-COUNT-MISMATCH no inventory summary for {rev}"]
+if _inv_fail:
     for _x in _inv_fail:
         print("FAIL " + _x)
     _k = collections.Counter(_x.split(" ", 1)[0] for _x in _inv_fail)
@@ -1117,12 +1111,9 @@ if enforced:
             if not anchor_proof_ok(node, proof):
                 failures.append(f"ANCHOR-MOVED {th} {node[0]}:{node[1]}: {proof} not found")
 site_list = inv_sites(inv_prefix)
-summ = inv_summary(inv_prefix)
-if summ is None:
-    failures.append(f"SITE-COUNT-MISMATCH no inventory summary for {rev}")
-elif len(site_list) != summ["acquisitions"] + summ["relocks"] + summ["internal"]:
+if len(site_list) != summ["acquisitions"] + summ["relocks"] + summ["handoff_internal"]:
     failures.append(f"SITE-COUNT-MISMATCH gate {len(site_list)} != acquisitions {summ['acquisitions']} + relocks "
-                    f"{summ['relocks']} + handoff-internal {summ['internal']}")
+                    f"{summ['relocks']} + handoff-internal {summ['handoff_internal']}")
 reported_hops = set()   # a failing hop is reported once per row, not once per function the row covers
 inline_of = inv_inline(inv_prefix)
 inline_rows = collections.defaultdict(lambda: ([], []))   # row key -> (flags of its functions, its annotations)

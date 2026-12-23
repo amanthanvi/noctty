@@ -158,6 +158,7 @@ import sys
 sys.dont_write_bytecode = True   # r32: loading zigtok.py writes no __pycache__ beside the installed tools
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import zigtok
+from inventory_summary import SUMMARY_HEADER
 from zig_sources import read_sources
 
 if __name__ == "__main__":
@@ -177,8 +178,6 @@ repo, out, table_path = _argv[0], _argv[1], _argv[2]
 
 # Invalidate the previous run before reading any input. Only a completed
 # inventory has a revision row, written after all seven data files.
-SUMMARY_HEADER = ("rev\tacquisitions\trelocks\thandoff_internal\tlive\tnever\tmulti\tunclassified\tcarriers\tunreviewed"
-                  "\tinline_flagged\ttest_sites\tsame_name\n")
 with open(out + "-summary.tsv", "w", encoding="utf-8", newline="\n") as fh:
     fh.write(SUMMARY_HEADER + "# UNREADABLE-SOURCE inventory incomplete\n")
 for _sfx in ("-sites.tsv", "-unclassified.tsv", "-carriers.tsv", "-distinct.tsv", "-other.tsv",
@@ -2196,11 +2195,20 @@ with open(out + "-carriers.tsv", "w", encoding="utf-8", newline="\n") as fh:
             continue
         _seen.add((r[0], r[1], r[2]))
         fh.write(untok("\t".join(str(x) for x in r)) + "\n")
-with open(out + "-summary.tsv", "w", encoding="utf-8", newline="\n") as fh:
-    fh.write(SUMMARY_HEADER)
-    for rev, s in summary.items():
-        fh.write(f"{rev}\t{s['n']}\t{s['relock']}\t{s['internal']}\t{s['live']}\t{s['never']}\t{s['multi']}\t"
-                 f"{s['unc']}\t{s['carriers']}\t{s['unreviewed']}\t{s['inline']}\t{s['tests']}\t{len(s['same_name'])}\n")
+# Stage beside the reports to inherit the same directory permissions. Leave
+# the incomplete marker in place until every write and close has succeeded.
+pending = os.path.join(os.path.dirname(out), f".summary-{os.urandom(8).hex()}.tmp")
+staged = open(pending, "x", encoding="utf-8", newline="\n")
+try:
+    with staged as fh:
+        fh.write(SUMMARY_HEADER)
+        for rev, s in summary.items():
+            fh.write(f"{rev}\t{s['n']}\t{s['relock']}\t{s['internal']}\t{s['live']}\t{s['never']}\t{s['multi']}\t"
+                     f"{s['unc']}\t{s['carriers']}\t{s['unreviewed']}\t{s['inline']}\t{s['tests']}\t{len(s['same_name'])}\n")
+    os.replace(pending, out + "-summary.tsv")
+except BaseException:
+    os.unlink(pending)
+    raise
 for rev, s in summary.items():
     print(f"{rev}: acquisitions {s['n']} in {s['files']} files (ops {s['ops']}); live on Win32 {s['live']}, never/no caller {s['never']}; "
           f"multi-thread sites {s['multi']}; thread memberships {s['threads']}; yields {s['yields']}; relocks {s['relock']}; "

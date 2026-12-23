@@ -2,10 +2,11 @@
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 def check_overlay(work):
@@ -20,7 +21,7 @@ def check_overlay(work):
 
 
 def check_inventory_failure(ci, work):
-    """Approval must not write from a previous inventory after a failed read."""
+    """Consumers must distinguish a completed empty inventory from a failed run."""
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
 
     def run(*args, check=True):
@@ -39,9 +40,15 @@ def check_inventory_failure(ci, work):
     args = (repo, rev, "fork", table, prefix)
     chains, anchors = work / "chains.tsv", work / "anchors.tsv"
     anchors.write_bytes(b"")
+    bind = (sys.executable, "-I", ci / "bindcheck41.py", repo, prefix, "--astdump", work / "unused")
+    missing = run(*bind, check=False)
+    assert missing.returncode == 1 and b"No inventory result" in missing.stderr
+    commands = ((*gate, "approve", *args), (*gate, "chains", *args, chains, anchors),
+                (*gate, "sites", repo, rev, prefix), bind)
+    check = (*gate, "check", repo, rev, "fork", table, "-", prefix, "-", anchors)
     run(*inv, repo, prefix, table, rev)
-    run(*gate, "approve", *args)  # A valid zero-site inventory is approvable.
-    run(*gate, "chains", *args, chains, anchors)
+    for cmd in (*commands, check):
+        run(*cmd)  # All five accept a completed inventory with zero sites.
     assert side.is_file() and chains.is_file()
     # A failure before source loading must also invalidate the result.
     failed = run(*inv, repo, prefix, work / "missing.tsv", rev, check=False)
@@ -53,10 +60,51 @@ def check_inventory_failure(ci, work):
     failed = run(*inv, work / "absent", prefix, table, rev, check=False)
     assert failed.returncode == 2 and not (work / "inv-sites.tsv").read_bytes()
     assert not (work / "inv-tokens.tsv").read_bytes()
-    for mode, extra in (("approve", ()), ("chains", (chains, anchors))):
-        refused = run(*gate, mode, *args, *extra, check=False)
-        assert refused.returncode == 1 and b"No inventory result" in refused.stderr
-    assert table.read_bytes() == side.read_bytes() == chains.read_bytes() == b"# unchanged"
+
+    def assert_incomplete():
+        for cmd in commands:
+            refused = run(*cmd, check=False)
+            assert refused.returncode == 1 and b"No inventory result" in refused.stderr
+        refused = run(*check, check=False)
+        assert refused.returncode == 1 and b"RESULT FAIL" in refused.stdout
+        assert table.read_bytes() == side.read_bytes() == chains.read_bytes() == b"# unchanged"
+
+    assert_incomplete()
+    summary = work / "inv-summary.tsv"
+    real_open = open
+
+    def fail_write(path, mode="r", *rest, **kw):
+        if target == "data" and mode == "w" and str(path).endswith("-carriers.tsv"):
+            raise fault
+        f = real_open(path, mode, *rest, **kw)
+        if target == "summary" and mode == "x":
+            f.write("rev\t0\t0\t0")
+            f.write = Mock(side_effect=fault)
+        return f
+
+    # Fail the last data file and the staged summary, each after a healthy run.
+    for target in ("data", "summary"):
+        fault = OSError(f"injected partial write to {target}")
+        run(*inv, repo, prefix, table, rev)
+        with patch.dict(os.environ, env, clear=True), patch.object(sys, "path", sys.path[:]), \
+                patch.object(sys, "argv", list(map(str, (inv[-1], repo, prefix, table, rev)))), \
+                patch("builtins.open", fail_write):
+            try:
+                runpy.run_path(str(inv[-1]))
+            except (OSError, SystemExit) as exc:
+                # An untriggered fault must not let sys.exit(0) end the smoke test early.
+                assert exc is fault
+            else:
+                sys.exit("expected an inventory write failure")
+        assert b"UNREADABLE-SOURCE" in summary.read_bytes()
+        assert not list(work.glob(".summary-*.tmp"))
+        assert_incomplete()
+
+    # Reject a torn summary left by a previous version, including a bad later row.
+    run(*inv, repo, prefix, table, rev)
+    with summary.open("ab") as f:
+        f.write(b"other\t0\t0\t0")
+    assert_incomplete()
 
     import zig_sources
     for sep in "\t\r\n":

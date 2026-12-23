@@ -779,7 +779,8 @@ Each item names an area file and the paths and symbols its entries cover.
   (`ci/residue_gate17.py`, `ci/zigast.py` `ordered_dump` and `read_dump`,
   `ci/thread_gate_smoke.py` `check_dump_reader`), the inventory reports
   (`ci/zig_sources.py` `read_sources`, `ci/lock_inventory20.py`,
-  `ci/thread_gate15.py` `inv_summary`, `ci/controls.py` `summary_of` and
+  `ci/inventory_summary.py` `read_summary`, `ci/thread_gate15.py`,
+  `ci/bindcheck41.py`, `ci/controls.py` `summary_of` and
   `ci/thread_gate_smoke.py` `check_inventory_failure`), the
   thread-role dumps' symboliser and the in-process compare
   (`src/sync/symbolise.zig`, DbgHelp's `SymFromAddrW` and inline frames,

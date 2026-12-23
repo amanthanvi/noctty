@@ -30,13 +30,13 @@ identifier, a backslash in a literal, a multiline string, a duplicate root field
 one root field holding one plain version string is BAD-SETUP, with its reason).
 Reads <inv-prefix>-distinct.tsv (rev, file, line, function, op, receiver), -other.tsv (the same, then the type) and
 -fieldreads.tsv (rev, file, line, chain, op, field or container-var; lock_inventory20.py) and each named file at its
-revision (git show), or from --overlay DIR as the inventory read it. Prints one line per revision and every failure;
+revision (git show), or from --overlay DIR as the inventory read it. Generated reports require a completed summary.
+Standalone binding rows are accepted without an inventory. Prints one line per revision and every failure;
 exit 1 when any fails, 0 otherwise. Read-only on the repository; writes astdump's list and dump in --work (default: a
 temporary directory).
 Usage: python -I bindcheck41.py <repo> <inv-prefix> --astdump <exe> [--astdump-rev REV=EXE]... [--overlay DIR]
        [--overlay-rev REV=DIR]... [--work DIR]"""
 import collections
-import importlib.util
 import os
 import subprocess
 import sys
@@ -46,9 +46,10 @@ for _s in (sys.stdout, sys.stderr):
     _s.reconfigure(encoding="utf-8", errors="backslashreplace")
 sys.dont_write_bytecode = True   # r32: loading zigtok.py writes no __pycache__ beside the installed tools
 _here = os.path.dirname(os.path.abspath(__file__))
-_aspec = importlib.util.spec_from_file_location("zigast", os.path.join(_here, "zigast.py"))
-zigast = importlib.util.module_from_spec(_aspec)
-_aspec.loader.exec_module(zigast)
+sys.path.insert(0, _here)
+import zigast
+from inventory_summary import read_summary
+
 zigtok = zigast.zigtok
 argv = sys.argv[1:]
 overlay = work = astdump = None
@@ -259,16 +260,30 @@ def text_of(rev, f):
     return subprocess.run(["git", "-C", repo, "show", f"{rev}:{f}"], capture_output=True).stdout
 
 
+# Some controls supply a single binding report without running the inventory.
+# A generated bundle, even a zero-row one, must have a completed summary.
+standalone = not any(os.path.lexists(prefix + s) for s in ("-summary.tsv", "-sites.tsv"))
+summary, _ = read_summary(prefix)
+if not standalone and not summary:
+    sys.exit("No inventory result for binding checks")
+
+
 def read_rows(suffix, kind):
     p_ = prefix + suffix
     if not os.path.exists(p_):
+        if not standalone:
+            sys.exit("Missing inventory binding report")
         return []
     return [(kind, l.rstrip("\n").split("\t")) for l in open(p_, encoding="utf-8") if l.strip()]
 
 
 rows = read_rows("-distinct.tsv", "distinct") + read_rows("-other.tsv", "other") + read_rows("-fieldreads.tsv", "fieldread")
+if standalone and not rows:
+    sys.exit("No inventory result for binding checks")
 by_file = collections.defaultdict(list)
 for kind_, r in rows:
+    if not standalone and r[0] not in summary:
+        sys.exit("No inventory result for this revision")
     by_file[(r[0], r[1])].append((kind_, r))
 # every file each revision's rows name, parsed by that revision's compiler in one astdump run per executable
 srcs, groups = {}, collections.defaultdict(list)
