@@ -6277,8 +6277,12 @@ test "win32 rollbackFailedSurfaceAttach restores split tree after failed attach"
 }
 
 test "win32 link preview rechecks placement on font recreation without a layout" {
-    const role = thread_role.fixture(.ui);
-    defer role.exit();
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    // A pane that isn't on screen is never measured.
+    try runOnHiddenDesktop(linkPreviewPlacementTestBody);
+}
+
+fn linkPreviewPlacementTestBody() !void {
     var core_app: CoreApp = undefined;
     var app: App = undefined;
     var host: Host = undefined;
@@ -6301,8 +6305,20 @@ test "win32 link preview rechecks placement on font recreation without a layout"
     host.link_preview_surface = &pane;
     defer host.hideLinkPreview();
     try appendOwnedString(app.core_app.alloc, &host.link_preview_text, "https://example.com");
-    // A placement pass must discard the stale preview for a hidden host.
+    pane.placement = .{ .rect_known = true, .rect = .{ .left = 0, .top = 0, .right = 2000, .bottom = 200 } };
+    _ = sys.ShowWindow(parent, c.SW_SHOWNOACTIVATE);
     host.recreateChromeFont();
+    const narrow = host.link_preview_placement.rect.width();
+    try std.testing.expect(narrow > 0);
+    // A pending recheck finds the same text, so it would not measure again.
+    host.current_dpi *= 2;
+    host.link_preview_pending = true;
+    host.recreateChromeFont();
+    try std.testing.expect(host.link_preview_placement.rect.width() > narrow);
+
+    // A placement pass must discard the stale preview for a hidden host.
+    host.hwnd = null;
+    try host.layout();
     try std.testing.expect(host.link_preview_text == null);
 }
 

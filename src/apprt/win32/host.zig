@@ -9358,7 +9358,7 @@ pub const Host = struct {
         // Both children measure their text in this font, even when a
         // system font change leaves the rest of the layout unchanged.
         self.placeBanner(true);
-        if (self.link_preview_text != null and !self.link_preview_pending) self.placeLinkPreview(true);
+        if (self.link_preview_text != null) self.placeLinkPreview(true);
     }
 
     fn ensureSearchTimer(self: *Host) void {
@@ -13009,7 +13009,7 @@ pub const Host = struct {
         // Every structural change ends in a layout, including the ones that
         // fail or return before placing panes.
         defer self.syncSplitDim();
-        defer if (self.link_preview_text != null and !self.link_preview_pending) self.placeLinkPreview(false);
+        defer if (self.link_preview_text != null) self.placeLinkPreview(false);
         self.refreshPaneDividerOffStart();
         const rect = (try self.layoutClientRect()) orelse return;
         var chrome_layout_changed = false;
