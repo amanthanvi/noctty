@@ -7503,6 +7503,11 @@ pub const Host = struct {
     }
 
     test "win32 link preview only rises above a banner when becoming visible" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        try runOnPrivateDesktop(linkPreviewRiseTestBody);
+    }
+
+    fn linkPreviewRiseTestBody() !void {
         const parent = try createTestHostWindow();
         defer _ = sys.DestroyWindow(parent);
         var host: Host = undefined;
