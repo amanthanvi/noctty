@@ -127,6 +127,70 @@ pub fn For(comptime Tree: type) type {
             };
         }
 
+        pub const Line = struct {
+            axis: Layout,
+            position: i32,
+            first: i32,
+            last: i32,
+
+            pub fn from(d: Divider) Line {
+                const x = d.layout == .horizontal;
+                return .{
+                    .axis = d.layout,
+                    .position = d.position,
+                    .first = if (x) d.split.top else d.split.left,
+                    .last = if (x) d.split.bottom else d.split.right,
+                };
+            }
+        };
+
+        pub fn origin(d: Divider) i32 {
+            return if (d.layout == .horizontal) d.split.left else d.split.top;
+        }
+
+        /// A parallel divider can be aligned only across a perpendicular
+        /// split. Overlapping spans include ancestors, moving descendants,
+        /// and parallel siblings separated by a pane that cannot collapse.
+        pub const Magnet = struct {
+            held: ?i32 = null,
+
+            /// Keep the current target until the pointer leaves the wider
+            /// release band. Alt clears the lock for fine positioning.
+            pub fn target(
+                self: *Magnet,
+                tree: *const Tree,
+                spatial: Spatial,
+                content: Rect,
+                line: Line,
+                raw: i32,
+                dpi: u32,
+                bypass: bool,
+            ) ?i32 {
+                const previous = self.held;
+                self.held = null;
+                if (bypass) return null;
+                const enter = win32_chrome_state.scaled(6, dpi);
+                const leave = win32_chrome_state.scaled(10, dpi);
+                var best: u32 = @intCast(enter + 1);
+                for (tree.nodes, 0..) |node, i| {
+                    if (node != .split or node.split.layout != line.axis) continue;
+                    const handle: Tree.Node.Handle = @fromBackingInt(@intCast(i));
+                    const candidate = Line.from(divider(tree, spatial, content, handle, 0) orelse continue);
+                    if (candidate.first < line.last and line.first < candidate.last) continue;
+                    const dist = @abs(candidate.position - raw);
+                    if (previous == candidate.position and dist <= leave) {
+                        self.held = previous;
+                        return previous;
+                    }
+                    if (dist < best) {
+                        best = dist;
+                        self.held = candidate.position;
+                    }
+                }
+                return self.held;
+            }
+        };
+
         /// The innermost divider whose grab zone holds `point`. None while
         /// a pane is zoomed: the zoomed pane covers the content and no
         /// divider is shown.
@@ -1077,4 +1141,54 @@ test "pane divider: a pane already below the minimum keeps its size" {
     const tight = Dividers.divider(&even, even_spatial, narrow, .root, 3).?;
     try testing.expectEqual(@as(f16, 0.5), Dividers.dragRatio(&even, even_spatial, narrow, tight, 0, 40).?);
     try testing.expectEqual(@as(f16, 0.5), Dividers.dragRatio(&even, even_spatial, narrow, tight, 60, 40).?);
+}
+
+test "pane divider magnet uses screen pixels, hysteresis, Alt and DPI" {
+    var views = [_]TestView{ .{ .label = "A" }, .{ .label = "B" }, .{ .label = "C" } };
+    var tree = try buildTree(&views, &.{.{ .at = .root, .direction = .down, .ratio = 0.5 }});
+    defer tree.deinit();
+    var extra = try TestTree.init(testing.allocator, &views[2]);
+    defer extra.deinit();
+    const next = try tree.split(testing.allocator, handleOfView(&tree, "A"), .right, 0.5, &extra);
+    tree.deinit();
+    tree = next;
+    var spatial = try tree.spatial(testing.allocator);
+    defer spatial.deinit(testing.allocator);
+    const line: Dividers.Line = .{ .axis = .horizontal, .position = 320, .first = 300, .last = 600 };
+    var magnet: Dividers.Magnet = .{};
+    const area: Rect = .{ .left = 100, .top = 0, .right = 900, .bottom = 600 };
+    for ([_]i32{ 493, 494, 510, 511 }, [_]?i32{ null, 500, 500, null }) |raw, expected| {
+        try testing.expectEqual(expected, magnet.target(&tree, spatial, area, line, raw, 96, false));
+    }
+    try testing.expectEqual(@as(?i32, 500), magnet.target(&tree, spatial, area, line, 511, 192, false));
+    try testing.expectEqual(@as(?i32, null), magnet.target(&tree, spatial, area, line, 500, 96, true));
+    var ancestor = line;
+    ancestor.first = 0;
+    try testing.expectEqual(@as(?i32, null), magnet.target(&tree, spatial, area, ancestor, 500, 96, false));
+}
+
+test "pane divider magnet aligns nested splits with different origins" {
+    // [A | C] above [B | (D | E)]. D and E share a narrower parent.
+    var views = [_]TestView{ .{ .label = "A" }, .{ .label = "B" }, .{ .label = "C" }, .{ .label = "D" }, .{ .label = "E" } };
+    var tree = try buildTree(&views, &.{.{ .at = .root, .direction = .down, .ratio = 0.5 }});
+    defer tree.deinit();
+    for ([_][]const u8{ "A", "B", "D" }, [_]f16{ 0.625, 0.25, 0.75 }, views[2..]) |label, ratio, *view| {
+        var extra = try TestTree.init(testing.allocator, view);
+        defer extra.deinit();
+        const next = try tree.split(testing.allocator, handleOfView(&tree, label), .right, ratio, &extra);
+        tree.deinit();
+        tree = next;
+    }
+    const area: Rect = .{ .left = 100, .top = 30, .right = 900, .bottom = 630 };
+    var spatial = try tree.spatial(testing.allocator);
+    defer spatial.deinit(testing.allocator);
+    const handle = parentOf(&tree, handleOfView(&tree, "E"));
+    const found = Dividers.divider(&tree, spatial, area, handle, 0).?;
+    var magnet: Dividers.Magnet = .{};
+    const pixel = magnet.target(&tree, spatial, area, .from(found), 605, 96, false).?;
+    try testing.expectEqual(@as(i32, 600), pixel);
+    const bounds = Dividers.ratioBounds(&tree, spatial, area, found, 40).?;
+    const want = @as(f32, @floatFromInt(pixel - Dividers.origin(found))) / @as(f32, @floatFromInt(bounds.extent));
+    const actual = try Dividers.stepRatio(testing.allocator, &tree, area, found, want, bounds, 0.75, 40);
+    try testing.expectEqual(@as(f16, 0.5), actual);
 }
