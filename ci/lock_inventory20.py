@@ -466,6 +466,10 @@ def _strip_type_groups(toks):
 
 
 def file_structure(text, stem):
+    return structure_of_tokens(zigtok.split_lines_tokens(text)[0], stem)
+
+
+def structure_of_tokens(toks, stem):
     """r34, r35 (round 34's Opus M1 and the lead's direction): one file's structure, read from its code tokens once,
     every position a TOKEN INDEX into zigtok.split_lines_tokens(text) (the resolver's own token list of the same text):
     (res_index's (scopes, aliases, returns), structs()'s list, functions()'s (defs, def_toks, owner_tok)).
@@ -482,7 +486,6 @@ def file_structure(text, stem):
     same list's (start token, end token, functions_of_tokens' dict); owner_tok[q] the innermost def holding token q
     (a def inside a test block is test code). r34 named every container but kept only struct and union bodies as
     scopes, and filed declarations and owners by line."""
-    toks, nlines = zigtok.split_lines_tokens(text)
     n = len(toks)
     fns = zigtok.functions_of_tokens(toks)
     conts = zigtok.containers_of_tokens(toks, fns)
@@ -607,7 +610,7 @@ class Resolver:
         return tk
 
     def forget(self, f):
-        """r32: drop one file's caches once its sites are read (the resolver reads no other file's)."""
+        """Drop one file's cached data when the next pass will not need it."""
         for c in self._cache.values():
             c.pop(f, None)
 
@@ -1632,13 +1635,19 @@ for rev in revs:
     if unreadable:
         UNREADABLE.extend(unreadable)
         continue
-    stx = {f: file_structure(t, f.rsplit("/", 1)[-1][:-4]) for f, t in texts.items()}   # r34: one token pass a file
-    decls = {f: stx[f][1] for f, t in texts.items() if "utex" in t}
-    # r29: the resolver's own struct index, for "distinct" only
-    ridx = {f: stx[f][0] for f in texts}
+    # Keep the first tokenization for files the site pass will read.
+    # A file naming no lock operation and no @field cannot have a site.
+    site_files = {f for f, t in texts.items() if any(op in t for op in ACQ_OPS) or "@field" in t}
     mtypes_by_file = {}
-    resolver = Resolver(ridx, lambda f_: mtypes_by_file.get(f_, {"Mutex"}))
+    resolver = Resolver({}, lambda f_: mtypes_by_file.get(f_, {"Mutex"}))
     resolver.texts = texts
+    stx = {}
+    for f in texts:
+        stx[f] = structure_of_tokens(resolver._toks(f), resolver.stem(f))
+        resolver.idx[f] = stx[f][0]
+        if f not in site_files:
+            resolver.forget(f)
+    decls = {f: stx[f][1] for f, t in texts.items() if "utex" in t}
     # r35: the flow passes read the tokens of the files their names occur in, each tokenized once (ftoks)
     ftoks = {}
 
@@ -1842,7 +1851,8 @@ for rev in revs:
                         and args_[0][1].text == "always_inline" and args_[1]
                         and all(y_.kind == "identifier" or zigtok.is_op(y_, ".") for y_ in args_[1])):
                     always_targets[args_[1][-1].text].append(f"{f}:{x_.line + 1}")
-        resolver.forget(f)
+        if f not in site_files:
+            resolver.forget(f)
 
     def test_name(f, q):
         """r35: the outermost test block holding token q, by its name (M-f identity), from its tokens."""
@@ -1873,7 +1883,7 @@ for rev in revs:
     for f, t in texts.items():
         fs = funcs[f]
         own_tok = owner_tok_of[f]
-        if not (any(op_ in t for op_ in ACQ_OPS) or "@field" in t):   # r32: a file naming no op and no @field has no token
+        if f not in site_files:
             resolver.forget(f)
             continue
         src = ("(?:" + "|".join(sorted(alias[f])) + ")") if alias.get(f) else None
