@@ -257,13 +257,14 @@ pub fn build(b: *std.Build) !void {
     acrylic_fixture.addOption(bool, "bundled_conpty", config.bundled_conpty);
     if (config.target.result.os.tag == .windows and config.xaml_acrylic) {
         const acrylic_test = b.addTest(.{ .name = "acrylic-test", .root_module = b.createModule(.{
-            .root_source_file = b.path("src/apprt/win32_acrylic.zig"),
+            .root_source_file = b.path("src/acrylic_test.zig"),
             .target = config.target,
             .optimize = .debug,
             .link_libc = true,
         }) });
         inline for (.{ "user32", "gdi32", "comctl32", "uxtheme", "dwmapi" }) |library| acrylic_test.root_module.linkSystemLibrary(library, .{});
         acrylic_test.root_module.addOptions("acrylic_fixture", acrylic_fixture);
+        acrylic_test.root_module.addOptions("build_options", deps.thread_role_options.?);
         try SharedDeps.addAcrylicImport(b, acrylic_test.root_module);
         try @import("src/build/GhosttyExe.zig").addWindowsResource(b, &config, acrylic_test);
         const files = b.addWriteFiles();

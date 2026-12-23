@@ -1,5 +1,6 @@
 //! Windows Terminal's Backdrop Acrylic material and GPU frames in one XAML scene.
 const std = @import("std");
+const thread_role = @import("../sync/thread_role.zig");
 const abi = @import("win32_acrylic_abi.zig");
 const gpu = @import("win32_acrylic_gpu.zig");
 const c = gpu.c;
@@ -217,6 +218,7 @@ fn restoreControls(hwnd: c.HWND, _: isize) callconv(.winapi) c.BOOL {
     return 1;
 }
 fn sourceProc(hwnd: c.HWND, msg: u32, wp: usize, lp: isize, _: usize, _: usize) callconv(.winapi) isize {
+    thread_role.assertWindowProc();
     if (msg == c.WM_NCHITTEST) return c.HTTRANSPARENT;
     if (msg == c.WM_NCDESTROY) _ = c.RemoveWindowSubclass(hwnd, sourceProc, subclass_id);
     return c.DefSubclassProc(hwnd, msg, wp, lp);
@@ -590,6 +592,7 @@ fn getPane(hwnd: HWND) ?*Pane {
     return @ptrCast(@alignCast(c.GetPropW(hwnd, pane_property)));
 }
 fn paneProc(raw: c.HWND, msg: u32, wp: usize, lp: isize, _: usize, _: usize) callconv(.winapi) isize {
+    thread_role.assertWindowProc();
     const hwnd: HWND = @ptrCast(raw.?);
     if (configure_message != 0 and msg == configure_message) {
         const pane = (getPane(hwnd) orelse return 0).retain();
@@ -687,6 +690,7 @@ fn configureChrome(hwnd: HWND, expected: u64) Error!void {
     transferred = true;
 }
 fn hostProc(raw: c.HWND, msg: u32, wp: usize, lp: isize, _: usize, _: usize) callconv(.winapi) isize {
+    thread_role.assertWindowProc();
     const hwnd: HWND = @ptrCast(raw.?);
     if (configure_message != 0 and msg == configure_message) {
         configureHost(hwnd);
@@ -991,6 +995,8 @@ fn finishProbe(frame: *gpu.Frame, dc: HDC, context: ?*anyopaque) gpu.Error!void 
 
 const NativeTest = struct {
     fn run(desktop: c.HDESK, outcome: *anyerror!void) void {
+        const role_scope = thread_role.fixture(.ui);
+        defer role_scope.exit();
         if (c.SetThreadDesktop(desktop) == 0) {
             outcome.* = error.PrivateDesktopUnavailable;
             return;
