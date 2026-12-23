@@ -558,11 +558,9 @@ pub const PaneDividerDrag = struct {
     handle: SplitTreeSurface.Node.Handle,
     layout: SplitTreeSurface.Split.Layout,
     start_ratio: f16,
-    /// The pointer's coordinate along the split's axis at the press. A move
-    /// puts the split at `start_ratio` plus the pointer's distance from here
-    /// over the split's extent, so the divider keeps its offset from the
-    /// pointer, and a pointer back at the press gives `start_ratio` exactly,
-    /// which a round trip through the rounded pixel position would not.
+    /// Moves normally follow the pointer delta from the press. While
+    /// snapped, the target pixel determines the ratio instead. Returning
+    /// to the press before a re-anchor restores start_ratio exactly.
     press_along: i32,
     magnet: PaneDividers.Magnet = .{},
     /// The pointer's distance from the divider's position at the press,
@@ -12315,7 +12313,7 @@ pub const Host = struct {
             }
             const raw = along - drag.grab_offset;
             const bypass = sys.GetKeyState(c.VK_MENU) < 0;
-            const want = if (drag.magnet.target(&tab.tree, spatial, area, .from(found), raw, self.current_dpi, bypass)) |pixel|
+            const want = if (drag.magnet.target(&tab.tree, spatial, area, found, raw, self.current_dpi, bypass)) |pixel|
                 @as(f32, @floatFromInt(pixel - PaneDividers.origin(found))) / span
             else
                 drag.anchor_ratio + @as(f32, @floatFromInt(along - drag.anchor_along)) / span;
