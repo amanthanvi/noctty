@@ -249,6 +249,7 @@ const win32_config_problems = @import("config_problems.zig");
 const win32_elevation = @import("../win32_elevation.zig");
 const win32_jump_list = @import("../win32_jump_list.zig");
 const win32_layouts = @import("../win32_layouts.zig");
+const win32_link_preview = @import("../win32_link_preview.zig");
 const win32_power = @import("../win32_power.zig");
 const win32_powershell_install = @import("../win32_powershell_install.zig");
 const win32_program_status = @import("../win32_program_status.zig");
@@ -11249,17 +11250,13 @@ pub const App = struct {
         return try prepareWin32LocalFile(alloc, local_path);
     }
 
-    /// Upstream's UntrustedURL.isUnsafeCharacter set: controls, and the
-    /// invisible, bidi and line-separator characters that can disguise part
-    /// of a target. Check the raw target, before percent-encoding can hide
+    /// No `isUnsafeDisplayScalar` character, which can disguise part of a
+    /// target. Check the raw target, before percent-encoding can hide
     /// them, and a decoded file path. Invalid UTF-8 is refused too.
     fn isSafeLinkText(text: []const u8) bool {
         const view = std.unicode.Utf8View.init(text) catch return false;
         var it = view.iterator();
-        while (it.nextCodepoint()) |cp| switch (cp) {
-            0x00...0x1F, 0x7F...0x9F, 0x061C, 0x200B...0x200F, 0x202A...0x202E, 0x2066...0x2069, 0x2028...0x2029, 0x2060, 0xFEFF => return false,
-            else => {},
-        };
+        while (it.nextCodepoint()) |cp| if (win32_link_preview.isUnsafeDisplayScalar(cp)) return false;
         return true;
     }
 

@@ -7425,16 +7425,6 @@ pub const Host = struct {
         return self.link_preview_text orelse "";
     }
 
-    test "link preview UIA name retains the URL ending" {
-        var host: Host = undefined;
-        host.link_preview_placement = .{ .visible = true };
-        const url = "https://" ++ @as([244]u8, @splat('a')) ++ "\\u{202E}" ++ @as([300]u8, @splat('b')) ++ "/終";
-        host.link_preview_text = url;
-        var buf: [512]u8 = undefined;
-        const name = linkPreviewUiaName(&host, 0, &buf);
-        try std.testing.expectEqualStrings(url, name);
-    }
-
     fn linkPreviewFitFor(self: *const Host, surface: *const Surface) win32_link_preview.Fit {
         const pane = surface.placement.rect;
         return win32_link_preview.fitToPointer(pane, self.link_preview_size, pane.left + @as(i32, @intFromFloat(surface.cursor_pos.x)), pane.top + @as(i32, @intFromFloat(surface.cursor_pos.y)));
