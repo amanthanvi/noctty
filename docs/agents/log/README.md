@@ -777,7 +777,10 @@ Each item names an area file and the paths and symbols its entries cover.
   `Io` task entries `spawn_targets` binds, `task_target`) with its
   controls `ci/test_thread_role_points.py`, the residue gate's AST reader
   (`ci/residue_gate17.py`, `ci/zigast.py` `ordered_dump` and `read_dump`,
-  `ci/thread_gate_smoke.py` `check_dump_reader`), the
+  `ci/thread_gate_smoke.py` `check_dump_reader`), the inventory reports
+  (`ci/zig_sources.py` `read_sources`, `ci/lock_inventory20.py`,
+  `ci/thread_gate15.py` `inv_summary`, `ci/controls.py` `summary_of` and
+  `ci/thread_gate_smoke.py` `check_inventory_failure`), the
   thread-role dumps' symboliser and the in-process compare
   (`src/sync/symbolise.zig`, DbgHelp's `SymFromAddrW` and inline frames,
   `Session.locateSite` and `wrapper_skip`; `src/sync/compare.zig`, and the

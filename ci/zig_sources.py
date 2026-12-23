@@ -58,15 +58,19 @@ def read_sources(repo, rev, overlay=None, skip=None, *, match_tracked=False):
             with open(path, encoding="utf-8") as f:
                 texts[name] = f.read()
 
-    if rev is None:
-        texts = {}
-        read_dir(repo, os.path.join(repo, "src"))
-    else:
-        try:
+    try:
+        if rev is None:
+            texts = {}
+            read_dir(repo, os.path.join(repo, "src"))
+        else:
             texts = _revision(repo, rev, skip)
-        except (OSError, subprocess.CalledProcessError, ValueError) as err:
-            print(f"ERROR reading Zig sources from Git ({type(err).__name__})")
-            sys.exit(2)
-    if overlay:
-        read_dir(overlay, overlay, texts if match_tracked else ())
+        if overlay:
+            read_dir(overlay, overlay, texts if match_tracked else ())
+    except (OSError, subprocess.CalledProcessError, ValueError) as err:
+        print(f"ERROR reading Zig sources ({type(err).__name__})")
+        sys.exit(2)
+    # The inventory writes these paths verbatim in tab-separated rows.
+    if any("\t" in p or "\r" in p or "\n" in p for p in texts):
+        print("ERROR Zig source path contains a tab or line break")
+        sys.exit(2)
     return texts

@@ -1,4 +1,5 @@
 """Exercise the installed and scratch self-test layouts under the fast Test gate."""
+import os
 from pathlib import Path
 import re
 import shutil
@@ -16,6 +17,56 @@ def check_overlay(work):
             patch("os.walk", return_value=[(work, [], ["worker.zig"])]):
         texts = zig_sources.read_sources(work, "HEAD", work, match_tracked=True)
         assert texts["worker.zig"] == "tracked"
+
+
+def check_inventory_failure(ci, work):
+    """Approval must not write from a previous inventory after a failed read."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+    def run(*args, check=True):
+        return subprocess.run(args, env=env, capture_output=True, check=check)
+
+    repo = work / "empty"
+    run("git", "init", "-q", repo)
+    tree = run("git", "-C", repo, "write-tree").stdout.decode().strip()
+    rev = "rev"  # Also the first column of the inventory header.
+    run("git", "-C", repo, "update-ref", "refs/tags/" + rev, tree)
+    prefix, table = work / "inv", work / "table.tsv"
+    side = work / "table.callers.tsv"
+    table.write_bytes(b"# empty\n")
+    inv = (sys.executable, "-I", ci / "lock_inventory20.py")
+    gate = (sys.executable, "-I", ci / "thread_gate15.py")
+    args = (repo, rev, "fork", table, prefix)
+    chains, anchors = work / "chains.tsv", work / "anchors.tsv"
+    anchors.write_bytes(b"")
+    run(*inv, repo, prefix, table, rev)
+    run(*gate, "approve", *args)  # A valid zero-site inventory is approvable.
+    run(*gate, "chains", *args, chains, anchors)
+    assert side.is_file() and chains.is_file()
+    # A failure before source loading must also invalidate the result.
+    failed = run(*inv, repo, prefix, work / "missing.tsv", rev, check=False)
+    assert failed.returncode and b"UNREADABLE-SOURCE" in (work / "inv-summary.tsv").read_bytes()
+    run(*inv, repo, prefix, table, rev)
+    for path in (table, side, chains):
+        path.write_bytes(b"# unchanged")
+    (work / "inv-sites.tsv").write_bytes(b"old\n")
+    failed = run(*inv, work / "absent", prefix, table, rev, check=False)
+    assert failed.returncode == 2 and not (work / "inv-sites.tsv").read_bytes()
+    assert not (work / "inv-tokens.tsv").read_bytes()
+    for mode, extra in (("approve", ()), ("chains", (chains, anchors))):
+        refused = run(*gate, mode, *args, *extra, check=False)
+        assert refused.returncode == 1 and b"No inventory result" in refused.stderr
+    assert table.read_bytes() == side.read_bytes() == chains.read_bytes() == b"# unchanged"
+
+    import zig_sources
+    for sep in "\t\r\n":
+        with patch.object(zig_sources, "_revision", return_value={f"src/a{sep}b.zig": ""}), patch("builtins.print"):
+            try:
+                zig_sources.read_sources(work, "HEAD")
+            except SystemExit as err:
+                assert err.code == 2
+            else:
+                sys.exit("accepted an ambiguous TSV path")
 
 
 def check_dump_reader(work):
@@ -59,6 +110,7 @@ def main():
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(ci))
     check_overlay(work)
+    check_inventory_failure(ci, work)
     check_dump_reader(work)
     tools.mkdir(parents=True)
     draft.mkdir()

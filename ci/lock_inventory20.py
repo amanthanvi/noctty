@@ -174,6 +174,17 @@ if "--overlay" in _argv:   # files under DIR replace the revision's copies (nega
     OVERLAY = _argv[_k + 1]
     _argv = _argv[:_k] + _argv[_k + 2:]
 repo, out, table_path = _argv[0], _argv[1], _argv[2]
+
+# Invalidate the previous run before reading any input. Only a completed
+# inventory has a revision row, written after all seven data files.
+SUMMARY_HEADER = ("rev\tacquisitions\trelocks\thandoff_internal\tlive\tnever\tmulti\tunclassified\tcarriers\tunreviewed"
+                  "\tinline_flagged\ttest_sites\tsame_name\n")
+with open(out + "-summary.tsv", "w", encoding="utf-8", newline="\n") as fh:
+    fh.write(SUMMARY_HEADER + "# UNREADABLE-SOURCE inventory incomplete\n")
+for _sfx in ("-sites.tsv", "-unclassified.tsv", "-carriers.tsv", "-distinct.tsv", "-other.tsv",
+             "-fieldreads.tsv", "-tokens.tsv"):
+    open(out + _sfx, "wb").close()
+
 revs, SCOPE = [], {}
 for _a in _argv[3:]:
     _r, _, _s = _a.partition("=")
@@ -2150,23 +2161,14 @@ for rev in revs:
                                  for f_, n_, d_ in nameless))
 
 if UNREADABLE or TOOL_ERRORS:   # r28, r29: a spelling no pass can read fails the run explicitly, never zero rows
-    for _sfx in ("-sites.tsv", "-unclassified.tsv", "-carriers.tsv", "-distinct.tsv", "-other.tsv", "-fieldreads.tsv"):
-        open(out + _sfx, "w", encoding="utf-8", newline="\n").close()
     with open(out + "-summary.tsv", "w", encoding="utf-8", newline="\n") as fh:   # the header only: no result at all
-        fh.write("rev\tacquisitions\trelocks\thandoff_internal\tlive\tnever\tmulti\tunclassified\tcarriers\tunreviewed"
-             "\tinline_flagged\ttest_sites\tsame_name\n")
+        fh.write(SUMMARY_HEADER)
         fh.write("".join(f"# {_u}\n" for _u in TOOL_ERRORS + UNREADABLE))   # what the gate reports, explicitly
     for _u in TOOL_ERRORS + UNREADABLE:
         print(_u)
     print(f"RESULT {'TOOL-ERROR' if TOOL_ERRORS else 'UNREADABLE'} ({len(TOOL_ERRORS) + len(UNREADABLE)}): "
           f"no inventory was written")
     sys.exit(3 if TOOL_ERRORS else 2)
-with open(out + "-summary.tsv", "w", encoding="utf-8", newline="\n") as fh:
-    fh.write("rev\tacquisitions\trelocks\thandoff_internal\tlive\tnever\tmulti\tunclassified\tcarriers\tunreviewed"
-             "\tinline_flagged\ttest_sites\tsame_name\n")
-    for rev, s in summary.items():
-        fh.write(f"{rev}\t{s['n']}\t{s['relock']}\t{s['internal']}\t{s['live']}\t{s['never']}\t{s['multi']}\t"
-                 f"{s['unc']}\t{s['carriers']}\t{s['unreviewed']}\t{s['inline']}\t{s['tests']}\t{len(s['same_name'])}\n")
 with open(out + "-sites.tsv", "w", encoding="utf-8", newline="\n") as fh:
     for r in all_rows:
         fh.write(untok("\t".join(str(x) for x in r)) + "\n")
@@ -2194,6 +2196,11 @@ with open(out + "-carriers.tsv", "w", encoding="utf-8", newline="\n") as fh:
             continue
         _seen.add((r[0], r[1], r[2]))
         fh.write(untok("\t".join(str(x) for x in r)) + "\n")
+with open(out + "-summary.tsv", "w", encoding="utf-8", newline="\n") as fh:
+    fh.write(SUMMARY_HEADER)
+    for rev, s in summary.items():
+        fh.write(f"{rev}\t{s['n']}\t{s['relock']}\t{s['internal']}\t{s['live']}\t{s['never']}\t{s['multi']}\t"
+                 f"{s['unc']}\t{s['carriers']}\t{s['unreviewed']}\t{s['inline']}\t{s['tests']}\t{len(s['same_name'])}\n")
 for rev, s in summary.items():
     print(f"{rev}: acquisitions {s['n']} in {s['files']} files (ops {s['ops']}); live on Win32 {s['live']}, never/no caller {s['never']}; "
           f"multi-thread sites {s['multi']}; thread memberships {s['threads']}; yields {s['yields']}; relocks {s['relock']}; "

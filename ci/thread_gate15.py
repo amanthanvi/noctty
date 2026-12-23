@@ -856,10 +856,14 @@ def trimmed_payload(chain):
 
 
 def inv_summary(prefix):
-    for l in open(prefix + "-summary.tsv", encoding="utf-8"):
-        u = l.rstrip("\n").split("\t")
-        if u[0] == rev:
-            return dict(acquisitions=int(u[1]), relocks=int(u[2]), internal=int(u[3]))
+    if not os.path.exists(prefix + "-summary.tsv"):
+        return None
+    with open(prefix + "-summary.tsv", encoding="utf-8") as rows:
+        next(rows, None)  # Skip the header. A Git ref can itself be named "rev".
+        for l in rows:
+            u = l.rstrip("\n").split("\t")
+            if u[0] == rev:
+                return dict(acquisitions=int(u[1]), relocks=int(u[2]), internal=int(u[3]))
     return None
 
 
@@ -1000,6 +1004,11 @@ if mode == "edges":
                 print(f"    {c}\t{ln}: {sc(lines_of[g][ln - 1]).strip()[:120]}")
     print(f"# {sum(len(v) for v in false_edges.values())} false-edge lines over {len(false_edges)} edges")
     sys.exit(0)
+
+# An unreadable inventory has empty site files but no revision summary.
+# A valid inventory with zero sites still has a summary.
+if mode in ("approve", "chains") and inv_summary(args[4]) is None:
+    sys.exit("No inventory result for this revision")
 
 if mode == "chains":
     inv_prefix, out_path = args[4], args[5]

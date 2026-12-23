@@ -298,10 +298,12 @@ findings and timings after every commit, and writes a separate summary JSON.
 Test runs the live armed gate, the Python tests and the fast self-test. On a
 pull request the fast step uses `selftest_jobs.py` to select changes under
 `ci/` or to the two workflow files. On other Test events it runs directly.
-The fast step runs `--check-layout` and 19 controls in both the installed
+The fast step runs `--check-layout` and 21 controls in both the installed
 and scratch layouts, with an eight-minute step timeout. These controls cover
 fixture integrity, path selection, dump headers, container names and sealed
-process exits. The live armed gate checks the current source and table.
+process exits. The smoke test also checks that a failed source read
+invalidates the inventory before approval can use a previous run's rows.
+The live armed gate checks the current source and table.
 On the hosted Windows runner, the fast step completed in 10 seconds. The
 Python suites and the live gate run in their existing steps.
 [Test run 45002393799](https://github.com/amanthanvi/noctty/actions/runs/45002393799)

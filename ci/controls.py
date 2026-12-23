@@ -506,12 +506,14 @@ def run(cmd):
 
 
 def summary_of(prefix):
-    for l in open(prefix + "-summary.tsv", encoding="utf-8"):
-        u = l.rstrip("\n").split("\t")
-        if u[0] == rev:
-            keys = ["acquisitions", "relocks", "handoff_internal", "live", "never", "multi", "unclassified",
-                    "carriers", "unreviewed", "inline_flagged", "test_sites", "same_name"]
-            return dict(zip(keys, map(int, u[1:])))
+    with open(prefix + "-summary.tsv", encoding="utf-8") as rows:
+        next(rows, None)  # Skip the header. A Git ref can itself be named "rev".
+        for l in rows:
+            u = l.rstrip("\n").split("\t")
+            if u[0] == rev:
+                keys = ["acquisitions", "relocks", "handoff_internal", "live", "never", "multi", "unclassified",
+                        "carriers", "unreviewed", "inline_flagged", "test_sites", "same_name"]
+                return dict(zip(keys, map(int, u[1:])))
     return None
 
 
