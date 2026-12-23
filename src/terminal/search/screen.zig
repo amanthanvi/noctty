@@ -700,7 +700,6 @@ pub const ScreenSearch = struct {
     ///
     /// The caller must hold the necessary locks to access the screen state.
     pub fn reloadActive(self: *ScreenSearch) Allocator.Error!void {
-        self.forgetValidation();
         // This check must precede all inspection of cached highlights and
         // searchers: column reflow may have freed every node they reference.
         if (try self.resetIfDimensionsChanged()) return;
@@ -750,6 +749,7 @@ pub const ScreenSearch = struct {
                 if (h.start_pin.garbage) {
                     h.deinit(self.screen);
                     self.history = null;
+                    self.forgetValidation();
                     const had_results = self.history_results.items.len > 0;
                     for (self.history_results.items) |*hl| hl.deinit(alloc);
                     self.history_results.clearRetainingCapacity();
@@ -840,6 +840,7 @@ pub const ScreenSearch = struct {
             std.mem.reverse(FlattenedHighlight, results.items);
             try tw.check(.history_append_existing);
             try results.appendSlice(alloc, self.history_results.items);
+            self.forgetValidation();
             self.history_results.deinit(alloc);
             self.history_results = results;
             results = .empty;
@@ -864,6 +865,7 @@ pub const ScreenSearch = struct {
             if (self.history) |*h| {
                 h.deinit(self.screen);
                 self.history = null;
+                self.forgetValidation();
                 const had_results = self.history_results.items.len > 0;
                 for (self.history_results.items) |*hl| hl.deinit(alloc);
                 self.history_results.clearRetainingCapacity();
@@ -1368,6 +1370,20 @@ test "reload active with history change" {
             } }, t.screens.active.pages.pointFromPin(.active, sel.end).?);
         }
     }
+
+    // Updating just the active page keeps the history validation. Once
+    // another result enters history, the next feed must check it too.
+    try search.feed();
+    try testing.expect(search.validated_pages != null);
+    s.nextSlice("!");
+    try search.reloadActive();
+    try testing.expect(search.validated_pages != null);
+    while (list.totalPages() < 3) s.nextSlice("\r\n");
+    for (0..list.rows) |_| s.nextSlice("\r\n");
+    try search.reloadActive();
+    try testing.expect(search.validated_pages == null);
+    try search.feed();
+    try testing.expectEqual(2, search.history_results.items.len);
 
     // Reset the screen which will make our pin garbage.
     t.fullReset();
