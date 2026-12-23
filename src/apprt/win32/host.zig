@@ -4398,7 +4398,6 @@ pub const Host = struct {
         try appendOwnedString(std.testing.allocator, &source.link_preview_text, "https://example.com");
         defer source.hideLinkPreview();
         source.setLinkPreview(&other, "https://stale.example");
-        source.setLinkPreview(&other, "\xff");
         try std.testing.expect(source.link_preview_surface == &pane);
         try std.testing.expectEqualStrings("https://example.com", source.link_preview_text.?);
         reparentSurface(&other, &target);
@@ -7353,13 +7352,13 @@ pub const Host = struct {
         // the child is visible. Recheck the link only when its inputs change.
         const state = &pane.core_surface.renderer_state;
         state.lockDemand();
-        const reflowed = pane.core_surface.io.size;
         const stamp = PreviewStamp.read(pane);
+        const reflowed = pane.core_surface.io.size;
         state.unlockDemand();
+        if (!std.meta.eql(stamp, self.link_preview_stamp)) {
             // The UI adopts a new size before the IO thread reflows the grid.
             // The pointer's cell is wrong until then: let the timer ask again.
             if (self.link_preview_placement.visible and !stamp.size.grid().equals(reflowed.grid())) return;
-        if (!std.meta.eql(stamp, self.link_preview_stamp)) {
             pane.core_surface.refreshCurrentLink();
             // A recheck can fall between erase and redraw. Let the next
             // click in the same cell look up the restored link.
@@ -7439,7 +7438,7 @@ pub const Host = struct {
     }
 
     /// The font or the layout changed. Only the flush may show staged text,
-    /// so a pending preview is placed there.
+    /// so a pending preview is placed there. It hides one under an overlay.
     fn linkPreviewMoved(self: *Host, font_changed: bool) void {
         if (self.link_preview_text == null or self.overlay_mode != .none) return;
         if (self.link_preview_pending) self.link_preview_moved = true else self.placeLinkPreview(font_changed);
@@ -7525,9 +7524,7 @@ pub const Host = struct {
     fn linkPreviewRiseTestBody() !void {
         const parent = try createTestHostWindow();
         defer _ = sys.DestroyWindow(parent);
-        var host: Host = undefined;
-        host.current_dpi = 96;
-        host.link_preview_fit = .{ .side = .left, .width = 0 };
+        var host: Host = .{ .app = undefined, .id = 1 };
         const corner = host.previewCorner(200, 24);
         try std.testing.expectEqual(@as(i32, 18), corner.diameter);
         try std.testing.expectEqual(@as(i32, -9), corner.rect.left);
@@ -7549,9 +7546,7 @@ pub const Host = struct {
         try std.testing.expect(sys.SetTimer(preview, 1, 125, null) != 0);
         host.link_preview_hwnd = preview;
         host.link_preview_placement = placement;
-        host.link_preview_text = null;
         host.subclassButton(preview, &hostLinkPreviewProc, &host.link_preview_prev_proc);
-        host.link_preview_pending = false;
         _ = sys.SendMessageW(preview, c.WM_TIMER, 1, 0);
         try std.testing.expect(host.link_preview_pending);
         host.hideLinkPreview();

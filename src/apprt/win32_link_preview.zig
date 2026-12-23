@@ -96,6 +96,7 @@ test "link preview bounds escaped URLs at scalar boundaries and keeps the real e
     var buf: [19]u8 = undefined;
     try std.testing.expectEqualStrings("https://...\\u{A}終", writeDisplayUrl("https://" ++ @as([2050]u8, @splat('a')) ++ "\n終", &buf));
     try std.testing.expectEqualStrings("https://...12345678", writeDisplayUrl("https://example.com/12345678", &buf));
+    try std.testing.expectEqualStrings("", writeDisplayUrl("\xff", &buf));
 }
 
 const ellipsis = [_]u16{ '.', '.', '.' };
