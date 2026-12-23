@@ -12032,19 +12032,6 @@ pub const Host = struct {
         );
     }
 
-    /// What a layout does when a pane's scrollbar or search controls fail.
-    const ControlErrors = struct {
-        /// Whether to place the other panes first and report the error after
-        /// (`SwapLayout`), instead of stopping at it.
-        finish: bool,
-        first: ?anyerror = null,
-
-        fn note(self: *ControlErrors, err: anyerror) !void {
-            if (!self.finish) return err;
-            if (self.first == null) self.first = err;
-        }
-    };
-
     /// Put `surface` where `placement` says: its docked search frame (or
     /// none), its pane, then what a moved or newly shown pane needs
     /// (`surfaceLayoutRuntimeSync`). A search frame at the top of the
@@ -12056,12 +12043,13 @@ pub const Host = struct {
         content_top: i32,
         visibility_changed: bool,
         banner_top: *i32,
-        control_errors: *ControlErrors,
+        keep_going: bool,
     ) !bool {
         var changed = false;
         if (placement.search_frame_rect) |search_frame_rect| {
             changed = surface.layoutSearchBarControls(layoutRectToWin32(search_frame_rect), true) catch |err| blk: {
-                try control_errors.note(err);
+                if (!keep_going) return err;
+                logUiActionError("swap_split search bar layout failed", err);
                 break :blk surface.hideSearchBarControls();
             };
             if (search_frame_rect.top == content_top) banner_top.* = @max(banner_top.*, search_frame_rect.bottom);
@@ -12073,7 +12061,10 @@ pub const Host = struct {
             pane_rect_changed = applyChildRect(surface_hwnd, &surface.placement, layoutRectToWin32(placement.pane_rect));
         }
         const runtime_sync = surfaceLayoutRuntimeSync(visibility_changed, pane_rect_changed);
-        if (runtime_sync.scrollbar_refresh) surface.refreshScrollbarWindow() catch |err| try control_errors.note(err);
+        if (runtime_sync.scrollbar_refresh) surface.refreshScrollbarWindow() catch |err| {
+            if (!keep_going) return err;
+            logUiActionError("swap_split scrollbar refresh failed", err);
+        };
         if (runtime_sync.core_size_sync) surface.syncCoreSizeFromClientRect();
         return changed or pane_rect_changed;
     }
@@ -12738,8 +12729,7 @@ pub const Host = struct {
     }
 
     /// `layout` for the active tab once two of its panes have swapped slots.
-    /// A scrollbar or search control that fails is logged after every pane is
-    /// in place, so none stays hidden or in the slot it left.
+    /// Keep placing panes after a control fails so none stays hidden.
     pub fn layoutAfterSwap(self: *Host, plan: SwapLayout) void {
         defer self.syncSplitDim();
         runUiActionOrLog("swap_split control layout failed", self.layoutPanes(plan));
@@ -12764,7 +12754,6 @@ pub const Host = struct {
         // A host whose last tab is detached for undo still shows its banner.
         const active_tab = self.activeTab() orelse return self.layoutBanner(content_rect, content_rect.top);
         var content_layout_changed = false;
-        var control_errors: ControlErrors = .{ .finish = swap != null };
         // The banner goes below a docked search frame at the top of the
         // content area rather than over the search field.
         var banner_top = content_rect.top;
@@ -12808,7 +12797,7 @@ pub const Host = struct {
                     content_rect.top,
                     visibility_changed,
                     &banner_top,
-                    &control_errors,
+                    false,
                 )) or content_layout_changed;
                 entry.view.syncContentScaleToHostDpi();
             }
@@ -12858,7 +12847,7 @@ pub const Host = struct {
                             content_rect.top,
                             visibility_changed,
                             &banner_top,
-                            &control_errors,
+                            swap != null,
                         )) or content_layout_changed;
                     }
                     // In its slot first: shown at the rect it had before, a pane
@@ -12882,7 +12871,6 @@ pub const Host = struct {
                 );
             }
         }
-        if (control_errors.first) |err| return err;
     }
 
     pub const drawTitlebarGlyph = chrome_scene.HostScene.drawTitlebarGlyph;
