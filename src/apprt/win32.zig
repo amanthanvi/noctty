@@ -5417,9 +5417,7 @@ test "split-divider-color recolors the pane gap" {
 /// value parses and other platforms honour it.
 pub fn logBackgroundBlurUnsupported() void {
     log.warn(
-        "background-blur has no effect on Windows in this build: noctty asks DWM for " ++
-            "no backdrop material, so a translucent background-opacity shows what is " ++
-            "behind the window without blur",
+        "background-blur requires Windows 11 build 22621 or later; background-opacity remains available",
         .{},
     );
 }
@@ -5650,21 +5648,30 @@ test "TABLINE the active tab's label reads on mid-tone terminal backgrounds" {
 pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *const configpkg.Config, os_build: u32) void {
     const caption_color = titlebarCaptionColor(theme, config);
     const text_color = titlebarTextColor(theme, config);
+    const high_contrast = isHighContrastActive();
+    const supported = supportsDwmSystemBackdropAttribute(os_build);
+    const requested = config.@"background-blur".win32BlurRequested() and !high_contrast;
+    const acrylic_native = @import("win32_acrylic.zig");
+    const native = build_config.xaml_acrylic and !builtin.is_test and supported and acrylic_native.composesHost(hwnd);
     win32_theme.WindowThemeAdapter.applyHost(
         hwnd,
         theme.*,
-        isHighContrastActive(),
+        high_contrast,
         caption_color,
         text_color,
-        // No backdrop material, so `background-blur` has no effect
-        // (window-frame.md, 2026-09-14). Since #640 a translucent OpenGL
-        // window has blur-behind with an empty region, under which
-        // `DWMSBT_TRANSIENTWINDOW` would show acrylic; with it Windows lays a
-        // light layer over the theme's background (the #640 contributor's
-        // observation, not measured here): a change of its own.
-        c.DWMSBT_NONE,
-        supportsDwmSystemBackdropAttribute(os_build),
+        if (!native and requested) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE,
+        supported,
     );
+    if (build_config.xaml_acrylic and native) {
+        const hr = acrylic_native.apply(hwnd, .{
+            .enabled = requested,
+            .dark = theme.is_dark,
+            .color = rgb(config.background.r, config.background.g, config.background.b),
+            .tint = config.@"background-blur-tint-opacity",
+            .luminosity = config.@"background-blur-luminosity-opacity",
+        });
+        if (hr < 0) log.warn("Acrylic scene configuration failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
+    }
 }
 
 pub fn quickSelectNameThunk(ctx: *anyopaque, buf: []u8) []const u8 {
@@ -9526,10 +9533,9 @@ test "win32 settings a reset of each kind of field saves its default and leaves 
         }
         try std.testing.expect(!defaults.changed(&reloaded, row.descriptor.key) or row.descriptor.kind == .notifications);
     };
-    // Every kind of field was reset but background blur, the only field of
-    // its kind, which Windows does not support.
+    // Every editable field kind participates in reset.
     inline for (comptime std.enums.values(field_model.Kind)) |kind| {
-        try std.testing.expectEqual(kind != .blur, kinds.contains(kind));
+        try std.testing.expect(kinds.contains(kind));
     }
 }
 
@@ -23898,7 +23904,7 @@ test "win32 supportsDwmSystemBackdropAttribute gates unsupported builds" {
     try std.testing.expect(supportsDwmSystemBackdropAttribute(c.OS_BUILD_WIN11_22H2));
 }
 
-test "win32 host backdrop stays DWMSBT_NONE with background blur configured" {
+test "win32 host backdrop enables Acrylic and clears it when blur is disabled" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     // `windowThemePolicy` forces `DWMSBT_NONE` on its own under High
     // Contrast, so on such a machine this assertion would hold even with the
@@ -23942,20 +23948,19 @@ test "win32 host backdrop stays DWMSBT_NONE with background blur configured" {
     ) != 0) return error.SkipZigTest;
     try std.testing.expectEqual(c.DWMSBT_TABBEDWINDOW, backdrop);
 
-    // The configuration that used to request `DWMSBT_TABBEDWINDOW`.
     var config: configpkg.Config = .{};
     config.@"background-opacity" = 0.85;
-    config.@"background-blur" = .true;
-
-    applyDwmThemeWithBuild(hwnd, &theme, &config, c.OS_BUILD_WIN11_22H2);
-
-    try std.testing.expectEqual(@as(i32, 0), dwm.DwmGetWindowAttribute(
-        hwnd,
-        dwm.DWMWA_SYSTEMBACKDROP_TYPE,
-        @ptrCast(&backdrop),
-        @sizeOf(u32),
-    ));
-    try std.testing.expectEqual(c.DWMSBT_NONE, backdrop);
+    for ([_]configpkg.Config.BackgroundBlur{ .true, .false, .{ .radius = 20 }, .{ .radius = 0 } }) |blur| {
+        config.@"background-blur" = blur;
+        applyDwmThemeWithBuild(hwnd, &theme, &config, c.OS_BUILD_WIN11_22H2);
+        try std.testing.expectEqual(@as(i32, 0), dwm.DwmGetWindowAttribute(
+            hwnd,
+            dwm.DWMWA_SYSTEMBACKDROP_TYPE,
+            @ptrCast(&backdrop),
+            @sizeOf(u32),
+        ));
+        try std.testing.expectEqual(if (blur.enabled()) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE, backdrop);
+    }
 }
 
 test "win32 configuredHostWindowPosition requires both coordinates" {

@@ -125,7 +125,37 @@ pub const Pending = struct {
     reached: ?Stage = null,
     /// Where a torn-off tab was dropped (`Origin.tear_off`).
     drop: ?window_start.Drop = null,
+
+    pub fn acrylicTarget(self: *const Pending, works: []const RECT) ?RECT {
+        if (self.drop) |drop| return drop.work;
+        if (self.restore) |restore| if (restore.saved.rect) |rect| {
+            return window_start.restoredRectOnScreen(rect, works, window_start.restore_grab);
+        };
+        if (self.plan.position != null) return null;
+        const source = self.plan.source orelse return null;
+        return source.monitor.info.rcWork;
+    }
 };
+
+test "Acrylic preflight follows the drop and restored window instead of the source" {
+    const source: RECT = .{ .left = 0, .top = 0, .right = 1600, .bottom = 900 };
+    const other: RECT = .{ .left = -1200, .top = 0, .right = 0, .bottom = 900 };
+    const works = [_]RECT{ source, other };
+    const snapshot: window_start.Snapshot = .{
+        .state = .{},
+        .rect = source,
+        .monitor = .{ .id = 1, .dpi = 96, .info = .{ .cbSize = @sizeOf(MONITORINFO), .rcMonitor = source, .rcWork = source, .dwFlags = 0 } },
+    };
+    var pending: Pending = .{ .plan = window_start.plan(.tear_off, .{}, .{}, &snapshot, .activate, 22621) };
+    try std.testing.expectEqualDeep(source, pending.acrylicTarget(&works).?);
+    pending.drop = .{ .at = .{ .x = -500, .y = 100 }, .grab = .{ .x = 20, .y = 10 }, .work = other };
+    try std.testing.expectEqualDeep(other, pending.acrylicTarget(&works).?);
+    pending = .{ .plan = window_start.plan(.restore, .{}, .{}, null, .activate, 22621), .restore = .{ .saved = .{ .rect = other, .maximized = false }, .enter = .{} } };
+    try std.testing.expectEqualDeep(other, pending.acrylicTarget(&works).?);
+    try std.testing.expectEqual(@as(i32, 0), pending.acrylicTarget(works[0..1]).?.left);
+    pending.restore.?.saved.rect = null;
+    try std.testing.expect(pending.acrylicTarget(&works) == null);
+}
 
 /// What `config` asks of how its window starts.
 fn wants(config: *const configpkg.Config) window_start.Wants {
@@ -1149,6 +1179,8 @@ fn applyWindowStyle(host: *Host) !void {
 /// fail, and it is applied last, after everything the window shows is set.
 fn applyBackgroundOpacity(host: *Host) !void {
     const hwnd = host.hwnd orelse return;
+    const composed = acrylicComposesHost(hwnd);
+    if (composed) _ = setBlurBehind(hwnd, false);
     if (builtin.is_test) {
         test_background_opacity_applies += 1;
         test_background_opacity_applied = host.top_level.opacity;
@@ -1166,7 +1198,7 @@ fn applyBackgroundOpacity(host: *Host) !void {
         // Asserted again while it is on, a DWM call per apply while
         // translucent: nothing is known to reset it, but a window that
         // lost it would draw its panes' alpha dark.
-        const kept = if (host.chrome_alpha != null) setBlurBehind(hwnd, true) else beginBackgroundAlpha(hwnd);
+        const kept = if (composed and host.chrome_alpha != null) true else if (host.chrome_alpha != null) setBlurBehind(hwnd, true) else beginBackgroundAlpha(hwnd);
         if (!kept) {
             host.blur_behind_failed = true;
             log.warn("win32 blur-behind failed; this window's background-opacity fades it whole until the system theme changes", .{});
@@ -1250,10 +1282,15 @@ pub const SystemInputs = struct {
 /// change a system input without changing the system.
 var test_system_inputs: ?SystemInputs = null;
 
+fn needsSolidChildren(host: *const Host) bool {
+    if (host.chrome_alpha != null) return true;
+    return acrylicComposesHost(host.hwnd orelse return false);
+}
+
 /// A child control `host`'s window made: made solid while the window's
 /// background alone is translucent (`solidChild`).
 pub fn childCreated(host: *const Host, child: HWND) void {
-    if (host.chrome_alpha != null) _ = solidChild(child, 1);
+    if (needsSolidChildren(host)) _ = solidChild(child, 1);
 }
 
 /// A child control a tab move brought to `host`'s window: solid while that
@@ -1261,7 +1298,7 @@ pub fn childCreated(host: *const Host, child: HWND) void {
 /// (only what `solidChild` 1 layered; a child layered for its own sake keeps
 /// its layering).
 pub fn childReparented(host: *const Host, child: HWND) void {
-    _ = solidChild(child, if (host.chrome_alpha != null) 1 else 0);
+    _ = solidChild(child, @intFromBool(needsSolidChildren(host)));
 }
 
 /// Whether every pane of `host` whose renderer runs draws with OpenGL
@@ -1285,12 +1322,18 @@ fn panesDrawAlpha(host: *Host) bool {
 /// changed, if it cannot.
 fn beginBackgroundAlpha(hwnd: HWND) bool {
     if (sys.BufferedPaintInit() < 0) return false;
-    if (!setBlurBehind(hwnd, true)) {
+    if (!acrylicComposesHost(hwnd) and !setBlurBehind(hwnd, true)) {
         _ = sys.BufferedPaintUnInit();
         return false;
     }
     _ = sys.EnumChildWindows(hwnd, solidChild, 1);
     return true;
+}
+
+fn acrylicComposesHost(hwnd: HWND) bool {
+    if (!build_config.xaml_acrylic or builtin.is_test) return false;
+    const acrylic_native = @import("../win32_acrylic.zig");
+    return acrylic_native.composesHost(hwnd);
 }
 
 fn endBackgroundAlpha(hwnd: HWND) void {
@@ -1354,6 +1397,10 @@ fn setLayered(hwnd: HWND, alpha: ?u8) !void {
 /// `chrome_scene.AlphaPaint` gives their `WM_DRAWITEM` its alpha
 /// (`solidifies`).
 fn solidChild(child: HWND, solid: LPARAM) callconv(.winapi) BOOL {
+    if (build_config.xaml_acrylic and !builtin.is_test) {
+        const acrylic_native = @import("../win32_acrylic.zig");
+        if (acrylic_native.preserveChild(child)) return 1;
+    }
     var name: [64]u16 = undefined;
     const len = sys.GetClassNameW(child, &name, name.len);
     const style: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(child, c.GWL_STYLE))));
@@ -1391,6 +1438,9 @@ fn solidChild(child: HWND, solid: LPARAM) callconv(.winapi) BOOL {
 /// alpha, and not a terminal pane, which draws its own alpha.
 fn solidifies(class: []const u16, style: u32) bool {
     if (std.mem.eql(u16, class, win32.class_name)) return false;
+    // XAML owns these composition surfaces; they do not paint with GDI.
+    const xaml_prefix = "WINDOWS.UI.";
+    if (class.len >= xaml_prefix.len and classIs(class[0..xaml_prefix.len], xaml_prefix)) return false;
     if (classIs(class, "BUTTON")) return style & 0xF != c.BS_OWNERDRAW;
     if (classIs(class, "STATIC")) return style & 0x1F != c.SS_OWNERDRAW;
     return true;
@@ -4198,6 +4248,8 @@ test "win32 a translucent background makes solid the child controls that paint t
     try std.testing.expect(!solidifies(ascii("Static"), c.SS_OWNERDRAW));
     try std.testing.expect(!solidifies(ascii("STATIC"), c.SS_OWNERDRAW | c.WS_CHILD));
     try std.testing.expect(!solidifies(win32.class_name, 0));
+    try std.testing.expect(!solidifies(ascii("Windows.UI.Composition.DesktopWindowContentBridge"), c.WS_CHILD));
+    try std.testing.expect(!solidifies(ascii("Windows.UI.Input.InputSite.WindowClass"), c.WS_CHILD));
 }
 
 test "win32 a size limit on the active pane of a minimized window leaves it minimized" {

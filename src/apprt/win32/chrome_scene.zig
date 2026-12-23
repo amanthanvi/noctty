@@ -872,14 +872,53 @@ pub const HostScene = struct {
 
     pub fn paintChrome(self: *Host) void {
         const hwnd = self.hwnd orelse return;
+        var update_rect: RECT = undefined;
+        const xaml = @import("../../build_config.zig").xaml_acrylic and !@import("builtin").is_test;
+        const acrylic_native = @import("../win32_acrylic.zig");
+        const composed = xaml and acrylic_native.composesHost(hwnd);
+        const has_update_rect = composed and sys.GetUpdateRect(hwnd, &update_rect, 0) != 0;
+        const dirty = if (xaml and has_update_rect) acrylic_native.DirtyRegion.capture(hwnd) else null;
+        defer if (xaml) {
+            if (dirty) |region| region.deinit();
+        };
         var ps: PAINTSTRUCT = undefined;
-        const target_hdc = sys.BeginPaint(hwnd, &ps) orelse return;
+        const window_hdc = sys.BeginPaint(hwnd, &ps) orelse return;
         defer _ = sys.EndPaint(hwnd, &ps);
+        const target_hdc = if (xaml) acrylic_native.beginChrome(hwnd, window_hdc) else window_hdc;
+        // The XAML child clips the parent DC. Its GDI raster needs the
+        // original dirty region, or the full client for an internal paint.
+        var paint_rect = ps.rcPaint;
+        if (target_hdc != window_hdc) {
+            if (has_update_rect) paint_rect = update_rect else _ = sys.GetClientRect(hwnd, &paint_rect);
+        }
+        defer if (xaml) {
+            const hr = acrylic_native.endChrome(hwnd);
+            if (hr < 0) log.warn("Acrylic chrome presentation failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
+        };
 
+        // A separate buffer per dirty rectangle also bounds direct alpha writes.
+        if (xaml and target_hdc != window_hdc) {
+            if (dirty) |region| {
+                for (region.rects) |rect| paintChromeRect(self, hwnd, target_hdc, .{
+                    .left = rect.left,
+                    .top = rect.top,
+                    .right = rect.right,
+                    .bottom = rect.bottom,
+                }, true);
+                return;
+            }
+        }
+        paintChromeRect(self, hwnd, target_hdc, paint_rect, target_hdc != window_hdc);
+    }
+
+    fn paintChromeRect(self: *Host, hwnd: HWND, target_hdc: HDC, paint_rect: RECT, composed: bool) void {
         const alloc = self.app.core_app.alloc;
         const theme = &self.app.resolved_theme;
 
-        var alpha_paint = AlphaPaint.begin(self, target_hdc, ps.rcPaint);
+        var alpha_paint = if (composed)
+            AlphaPaint.beginBuffered(target_hdc, paint_rect, theme.chrome_bg, self.chrome_alpha orelse 255)
+        else
+            AlphaPaint.begin(self, target_hdc, paint_rect);
         defer alpha_paint.end();
         const hdc = alpha_paint.hdc;
 
@@ -904,8 +943,8 @@ pub const HostScene = struct {
             .bottom = @max(client_rect.top, content_rect.top),
         };
         // The window's update region, which a buffer's DC does not have.
-        const paint_top = paintRectVisible(target_hdc, ps.rcPaint, top_rect);
-        const paint_content = paintRectVisible(target_hdc, ps.rcPaint, content_rect);
+        const paint_top = paintRectVisible(target_hdc, paint_rect, top_rect);
+        const paint_content = paintRectVisible(target_hdc, paint_rect, content_rect);
 
         self.paintChromeTabBar(hdc, client_rect, tab_h, bands.overlay_top, paint_top, theme);
         if (!self.paintChromeOverlay(hdc, alloc, client_rect, tab_h, bands, paint_top, theme)) return;
