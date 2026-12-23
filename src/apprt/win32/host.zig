@@ -963,6 +963,8 @@ pub const Host = struct {
     link_preview_fitted: [preview_capacity]u16 = undefined,
     link_preview_units: usize = 0,
     link_preview_pending: bool = false,
+    /// The font or the layout changed while a recheck was pending.
+    link_preview_moved: bool = false,
     /// Survives Ctrl release so another press can rediscover a stationary link.
     link_hover_surface: ?*Surface = null,
     link_preview_suspended: bool = false,
@@ -7362,19 +7364,22 @@ pub const Host = struct {
         }
         self.link_preview_pending = false;
         const changed = self.link_preview_changed;
+        const moved = self.link_preview_moved;
         self.link_preview_changed = false;
-        if (!changed and self.link_preview_placement.visible and std.meta.eql(self.linkPreviewFitFor(pane), self.link_preview_fit)) return;
+        self.link_preview_moved = false;
+        if (!changed and !moved and self.link_preview_placement.visible and std.meta.eql(self.linkPreviewFitFor(pane), self.link_preview_fit)) return;
         self.ensureLinkPreviewWindow() catch |err| {
             log.warn("link preview window creation failed err={}", .{err});
             return self.hideLinkPreview();
         };
-        self.placeLinkPreview(changed);
-        if (changed) if (self.link_preview_uia_provider) |provider| provider.raiseNameChanged();
+        self.placeLinkPreview(changed or moved);
+        if (changed and self.link_preview_placement.visible) if (self.link_preview_uia_provider) |provider| provider.raiseNameChanged();
     }
 
     pub fn hideLinkPreview(self: *Host) void {
         self.link_preview_pending = false;
         self.link_preview_changed = false;
+        self.link_preview_moved = false;
         self.link_preview_surface = null;
         self.link_preview_size = .{ .width = 0, .height = 0 };
         self.link_preview_fit = .{ .side = .left, .width = 0 };
@@ -7417,9 +7422,10 @@ pub const Host = struct {
         });
     }
 
-    pub fn linkPreviewUiaName(ctx: *anyopaque, _: usize, _: []u8) []const u8 {
+    fn linkPreviewUiaName(ctx: *anyopaque, _: usize, _: []u8) []const u8 {
         const self: *const Host = @ptrCast(@alignCast(ctx));
-        if (!self.link_preview_placement.visible) return "";
+        // Staged text is not on screen until the flush paints it.
+        if (!self.link_preview_placement.visible or self.link_preview_changed) return "";
         // The provider copies this slice into a BSTR immediately. The host
         // already bounded the display text without splitting visible escapes.
         return self.link_preview_text orelse "";
@@ -7428,6 +7434,13 @@ pub const Host = struct {
     fn linkPreviewFitFor(self: *const Host, surface: *const Surface) win32_link_preview.Fit {
         const pane = surface.placement.rect;
         return win32_link_preview.fitToPointer(pane, self.link_preview_size, pane.left + @as(i32, @intFromFloat(surface.cursor_pos.x)), pane.top + @as(i32, @intFromFloat(surface.cursor_pos.y)));
+    }
+
+    /// The font or the layout changed. Only the flush may show staged text,
+    /// so a pending preview is placed there.
+    fn linkPreviewMoved(self: *Host, font_changed: bool) void {
+        if (self.link_preview_text == null) return;
+        if (self.link_preview_pending) self.link_preview_moved = true else self.placeLinkPreview(font_changed);
     }
 
     /// Move the preview to the bottom-left of its pane, or to where
@@ -9350,7 +9363,7 @@ pub const Host = struct {
         // Both children measure their text in this font, even when a
         // system font change leaves the rest of the layout unchanged.
         self.placeBanner(true);
-        if (self.link_preview_text != null) self.placeLinkPreview(true);
+        self.linkPreviewMoved(true);
     }
 
     fn ensureSearchTimer(self: *Host) void {
@@ -13001,7 +13014,7 @@ pub const Host = struct {
         // Every structural change ends in a layout, including the ones that
         // fail or return before placing panes.
         defer self.syncSplitDim();
-        defer if (self.link_preview_text != null) self.placeLinkPreview(false);
+        defer self.linkPreviewMoved(false);
         self.refreshPaneDividerOffStart();
         const rect = (try self.layoutClientRect()) orelse return;
         var chrome_layout_changed = false;

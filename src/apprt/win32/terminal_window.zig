@@ -4688,6 +4688,11 @@ pub const Surface = struct {
                     },
                 });
                 defer session.deinit();
+                // The preview gets a UIA provider only with COM, as in the app.
+                app.initComApartment();
+                if (!app.com_initialized) return error.SkipZigTest;
+                defer sys.OleUninitialize();
+                defer releaseLinkPreviewProvider(&host);
                 const parent = try createTestHostWindow();
                 defer _ = sys.DestroyWindow(parent);
                 host.hwnd = parent;
@@ -4835,6 +4840,14 @@ pub const Surface = struct {
                     hover_core.refreshLinkModifiers(.{ .ctrl = true, .shift = reporting }, .activation);
                     try std.testing.expect(hover_core.mouse.over_link);
                     try std.testing.expect(host.link_preview_surface == &hovered);
+                    if (scenario == .replace) {
+                        // Only a visible pane gets a banner.
+                        hovered.placement = .{ .rect_known = true, .rect = .{ .left = 0, .top = 0, .right = 20_000, .bottom = 100 } };
+                        _ = sys.ShowWindow(parent, c.SW_SHOWNOACTIVATE);
+                        host.flushLinkPreview();
+                        try expectLinkPreviewName(&host, "https://example.com/");
+                    }
+                    const names = win32_uia.events.testing_property_changes;
                     switch (scenario) {
                         .replace, .output, .unreported, .overwrite => {
                             var stream = hover_core.io.terminal.vtStream();
@@ -4845,11 +4858,8 @@ pub const Surface = struct {
                                 else => "!",
                             });
                             hover_core.renderer_state.noteProcessOutput(1, 0);
-                            if (scenario == .replace) {
-                                // Only a visible pane gets a banner.
-                                hovered.placement = .{ .rect_known = true, .rect = .{ .left = 0, .top = 0, .right = 2000, .bottom = 100 } };
-                                _ = sys.ShowWindow(parent, c.SW_SHOWNOACTIVATE);
-                            }
+                            // Its own timer rechecks a banner on screen.
+                            if (scenario == .replace) _ = sys.SendMessageW(host.link_preview_hwnd.?, c.WM_TIMER, 1, 0);
                         },
                         .clear_history => hover_core.io.terminal.eraseDisplay(.scrollback, false),
                         .scroll => hover_core.io.terminal.scrollViewport(.bottom),
@@ -4887,11 +4897,12 @@ pub const Surface = struct {
                     if (kept) try std.testing.expectEqual(prior + 2, hover_core.renderer_state.handoff_gen.load(.monotonic));
                     try std.testing.expectEqual(kept, hover_core.mouse.over_link);
                     try std.testing.expectEqual(kept, hover_core.renderer_state.mouse.point != null);
+                    // A banner that is not on screen has no name to announce.
+                    try std.testing.expectEqual(names + @intFromBool(scenario == .replace), win32_uia.events.testing_property_changes);
                     if (scenario == .replace) {
                         const shown = host.link_preview_fitted[0..host.link_preview_units];
                         try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("https://example.org/new"), shown);
-                        var name: [64]u8 = undefined;
-                        try std.testing.expectEqualStrings("https://example.org/new", Host.linkPreviewUiaName(&host, 0, &name));
+                        try expectLinkPreviewName(&host, "https://example.org/new");
                         host.hideLinkPreview();
                         _ = sys.ShowWindow(parent, c.SW_HIDE);
                         hovered.placement = .{};
@@ -6310,62 +6321,118 @@ test "win32 rollbackFailedSurfaceAttach restores split tree after failed attach"
     try std.testing.expectEqual(@as(?SplitTreeSurface.Node.Handle, null), tabs.items[0].findHandle(&surface_b));
 }
 
+/// Checks what UI Automation reads as the preview's name.
+fn expectLinkPreviewName(host: *Host, expected: []const u8) !void {
+    const com = @import("../win32_uia/com.zig");
+    const constants = @import("../win32_uia/constants.zig");
+    const provider = host.link_preview_uia_provider.?;
+    var value = com.VARIANT.empty();
+    try std.testing.expectEqual(com.S_OK, provider.base.vtbl.GetPropertyValue(&provider.base, constants.UIA_NamePropertyId, &value));
+    defer _ = com.VariantClear(&value);
+    const bstr = value.value.bstr.?;
+    const name = try std.unicode.utf16LeToUtf8Alloc(std.testing.allocator, bstr[0..com.SysStringLen(bstr)]);
+    defer std.testing.allocator.free(name);
+    try std.testing.expectEqualStrings(expected, name);
+}
+
+fn releaseLinkPreviewProvider(host: *Host) void {
+    const provider = host.link_preview_uia_provider orelse return;
+    host.link_preview_uia_provider = null;
+    provider.detach();
+    _ = win32_uia.ChromeControlProvider.Release(&provider.base);
+}
+
 test "win32 link preview rechecks placement on font recreation without a layout" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     // A pane that isn't on screen is never measured.
-    try runOnHiddenDesktop(linkPreviewPlacementTestBody);
-}
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var core_app: CoreApp = undefined;
+            var app: App = undefined;
+            var host: Host = undefined;
+            var session: TestSession = .{};
+            try session.init(.{ .core_app = &core_app, .app = &app, .hosts = &.{.{ .storage = &host }} });
+            defer session.deinit();
+            app.initComApartment();
+            if (!app.com_initialized) return error.SkipZigTest;
+            defer sys.OleUninitialize();
+            defer {
+                if (host.chrome_font) |font| _ = sys.DeleteObject(font);
+                if (host.preview_font) |font| _ = sys.DeleteObject(font);
+                if (host.titlebar_caption_icon_font) |font| _ = sys.DeleteObject(font);
+                if (host.titlebar_action_icon_font) |font| _ = sys.DeleteObject(font);
+            }
+            const parent = try createTestHostWindow();
+            defer _ = sys.DestroyWindow(parent);
+            host.hwnd = parent;
+            defer host.hwnd = null;
+            var pane: Surface = .{ .app = &app, .host = &host };
+            pane.hwnd = try createTestChromeChild(parent, prompt_label_class);
+            pane.placement = .{ .rect_known = true, .rect = .{ .left = 0, .top = 0, .right = 2000, .bottom = 220 } };
+            _ = sys.ShowWindow(parent, c.SW_SHOWNOACTIVATE);
+            var mutex: rendererpkg.StateMutex = .{};
+            const core = &pane.core_surface;
+            @memset(std.mem.asBytes(core), 0);
+            core.io.terminal = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{ .cols = 10, .rows = 10 });
+            defer core.io.terminal.deinit(std.testing.allocator);
+            core.renderer_state.mutex = &mutex;
+            core.renderer_state.terminal = &core.io.terminal;
+            pane.core_initialized = true;
+            defer pane.core_initialized = false;
+            host.link_hover_surface = &pane;
+            defer releaseLinkPreviewProvider(&host);
+            defer host.hideLinkPreview();
+            host.setLinkPreview(&pane, "https://example.com");
+            host.flushLinkPreview();
+            try std.testing.expect(host.link_preview_placement.visible);
+            host.hideLinkPreview();
 
-fn linkPreviewPlacementTestBody() !void {
-    var core_app: CoreApp = undefined;
-    var app: App = undefined;
-    var host: Host = undefined;
-    var session: TestSession = .{};
-    try session.init(.{ .core_app = &core_app, .app = &app, .hosts = &.{.{ .storage = &host }} });
-    defer session.deinit();
-    defer {
-        if (host.chrome_font) |font| _ = sys.DeleteObject(font);
-        if (host.preview_font) |font| _ = sys.DeleteObject(font);
-        if (host.titlebar_caption_icon_font) |font| _ = sys.DeleteObject(font);
-        if (host.titlebar_action_icon_font) |font| _ = sys.DeleteObject(font);
-    }
-    const parent = try createTestHostWindow();
-    defer _ = sys.DestroyWindow(parent);
-    host.hwnd = parent;
-    defer host.hwnd = null;
-    var pane: Surface = .{ .app = &app, .host = &host };
-    pane.hwnd = try createTestChromeChild(parent, prompt_label_class);
-    host.link_preview_hwnd = try createTestChromeChild(parent, prompt_label_class);
-    host.link_preview_surface = &pane;
-    defer host.hideLinkPreview();
-    try appendOwnedString(app.core_app.alloc, &host.link_preview_text, "https://example.com");
-    pane.placement = .{ .rect_known = true, .rect = .{ .left = 0, .top = 0, .right = 2000, .bottom = 200 } };
-    _ = sys.ShowWindow(parent, c.SW_SHOWNOACTIVATE);
-    host.recreateChromeFont();
-    const narrow = host.link_preview_placement.rect.width();
-    try std.testing.expect(narrow > 0);
-    // A pending recheck finds the same text, so it would not measure again.
-    host.current_dpi *= 2;
-    host.link_preview_pending = true;
-    host.recreateChromeFont();
-    const wide = host.link_preview_placement.rect.width();
-    try std.testing.expect(wide > narrow);
+            // Only the flush may show staged text, or name it.
+            host.setLinkPreview(&pane, "https://example.com");
+            host.recreateChromeFont();
+            try host.layout();
+            try std.testing.expect(!host.link_preview_placement.visible and host.link_preview_text != null);
+            host.flushLinkPreview();
+            try std.testing.expect(host.link_preview_placement.visible);
+            host.setLinkPreview(&pane, "https://example.org");
+            try expectLinkPreviewName(&host, "");
+            host.flushLinkPreview();
+            try expectLinkPreviewName(&host, "https://example.org");
 
-    // A banner as wide as its pane covers the pointer on either side.
-    pane.placement.rect.right = wide;
-    host.recreateChromeFont();
-    try std.testing.expectEqual(wide, host.link_preview_placement.rect.width());
-    _ = sys.ValidateRect(parent, null);
-    pane.cursor_pos = .{ .x = 50, .y = 199 };
-    host.recreateChromeFont();
-    var uncovered: RECT = undefined;
-    try std.testing.expect(sys.GetUpdateRect(parent, &uncovered, 0) != 0);
-    try std.testing.expect(!host.link_preview_placement.rect.contains(50, 199));
+            // A pending recheck finds the same text, so without the font or layout
+            // change it would not measure again. Neither is a new name.
+            const names = win32_uia.events.testing_property_changes;
+            const narrow = host.link_preview_placement.rect.width();
+            host.current_dpi *= 2;
+            host.link_preview_pending = true;
+            host.recreateChromeFont();
+            host.flushLinkPreview();
+            const wide = host.link_preview_placement.rect.width();
+            try std.testing.expect(wide > narrow);
+            pane.placement.rect.bottom = 200;
+            host.link_preview_pending = true;
+            try host.layout();
+            host.flushLinkPreview();
+            try std.testing.expectEqual(200, host.link_preview_placement.rect.bottom);
+            try std.testing.expectEqual(names, win32_uia.events.testing_property_changes);
 
-    // A placement pass must discard the stale preview for a hidden host.
-    host.hwnd = null;
-    try host.layout();
-    try std.testing.expect(host.link_preview_text == null);
+            // A banner as wide as its pane covers the pointer on either side.
+            pane.placement.rect.right = wide;
+            host.recreateChromeFont();
+            try std.testing.expectEqual(wide, host.link_preview_placement.rect.width());
+            _ = sys.ValidateRect(parent, null);
+            pane.cursor_pos = .{ .x = 50, .y = 199 };
+            host.recreateChromeFont();
+            var uncovered: RECT = undefined;
+            try std.testing.expect(sys.GetUpdateRect(parent, &uncovered, 0) != 0);
+            try std.testing.expect(!host.link_preview_placement.rect.contains(50, 199));
+
+            // A placement pass must discard the stale preview for a hidden host.
+            host.hwnd = null;
+            try host.layout();
+            try std.testing.expect(host.link_preview_text == null);
+        }
+    }.body);
 }
 
 test "win32 output starts the scrollbar's heartbeat, and a hidden bar hides its window" {
