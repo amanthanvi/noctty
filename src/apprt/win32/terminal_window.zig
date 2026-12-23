@@ -4816,6 +4816,8 @@ pub const Surface = struct {
                 hovered.cursor_pos = .{ .x = 5, .y = 5 };
                 hovered.hwnd = try createTestChromeChild(parent, prompt_label_class);
                 defer hovered.hwnd = null;
+                // Longer than the buffer the provider lends the name callback.
+                const replacement = "https://example.org/" ++ @as([600]u8, @splat('b')) ++ "/new";
                 const Change = enum { replace, output, unreported, reporting, shift, overlay, quick, hidden, deactivate, resize, zoom, scroll, reset, cols, rows, overwrite, clear_history };
                 for (std.enums.values(Change)) |scenario| {
                     errdefer std.debug.print("case {t}\n", .{scenario});
@@ -4853,7 +4855,7 @@ pub const Surface = struct {
                             var stream = hover_core.io.terminal.vtStream();
                             defer stream.deinit();
                             stream.nextSlice(switch (scenario) {
-                                .replace => "\x1b7\x1b[H\x1b]8;;https://example.org/new\x1b\\link\x1b]8;;\x1b\\\x1b8",
+                                .replace => "\x1b7\x1b[H\x1b]8;;" ++ replacement ++ "\x1b\\link\x1b]8;;\x1b\\\x1b8",
                                 .overwrite => "\r    ",
                                 else => "!",
                             });
@@ -4900,9 +4902,10 @@ pub const Surface = struct {
                     // A banner that is not on screen has no name to announce.
                     try std.testing.expectEqual(names + @intFromBool(scenario == .replace), win32_uia.events.testing_property_changes);
                     if (scenario == .replace) {
-                        const shown = host.link_preview_fitted[0..host.link_preview_units];
-                        try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("https://example.org/new"), shown);
-                        try expectLinkPreviewName(&host, "https://example.org/new");
+                        var wide: [replacement.len]u16 = undefined;
+                        const units = try std.unicode.utf8ToUtf16Le(&wide, replacement);
+                        try std.testing.expectEqualSlices(u16, wide[0..units], host.link_preview_fitted[0..host.link_preview_units]);
+                        try expectLinkPreviewName(&host, replacement);
                         host.hideLinkPreview();
                         _ = sys.ShowWindow(parent, c.SW_HIDE);
                         hovered.placement = .{};
