@@ -334,7 +334,6 @@ if _unreadable:   # r28 (round 27's lead note): explicitly, in every mode, and b
     print(f"RESULT FAIL ({len(_unreadable)} failures) " + " ".join(f"{k}={v}" for k, v in sorted(_k.items())))
     sys.exit(1)
 lines_of = {f: t.splitlines() for f, t in texts.items()}
-clean_of = {f: [sc(x) for x in ls] for f, ls in lines_of.items()}   # false-edge texts and reviewed evidence read these
 # r35 (round 34's Opus L3 and the lead's direction): every structure from the code tokens. Each function's body is
 # the runs of tokens between its body's braces that no nested function holds (r34: the lines it owned, its first
 # line left out, so a one-line function had none and a line two spans shared went to one); the file's container
@@ -533,7 +532,7 @@ def caller_detail(f, name):
                 continue
             ls = ref_lines(f, name, g, bodies[(g, cn)])
             if ls:
-                out[f"{g}:{cn}"] = [(i + 1, norm(clean_of[g][i])) for i in ls]
+                out[f"{g}:{cn}"] = [(i + 1, norm(sc(lines_of[g][i]))) for i in ls]
         _detail_cache[ck] = out
     return _detail_cache[ck]
 
@@ -600,7 +599,7 @@ def row_for(rows, f, name, scope):
 @functools.lru_cache(maxsize=None)
 def body_text(path, fn):
     """r35: each body run's cleaned lines (the lines its tokens stand on), joined: the text reviewed evidence reads."""
-    return tuple("\n".join(clean_of[path][i] for i in run_lines(path, a, b)) for a, b, _ in body_runs(path, fn))
+    return tuple("\n".join(sc(lines_of[path][i]) for i in run_lines(path, a, b)) for a, b, _ in body_runs(path, fn))
 
 
 def body_runs(path, fn):
@@ -616,7 +615,7 @@ def token_line(path, fn, token):
     rx = token_rx(token)
     for a, b, _ in body_runs(path, fn):
         for i in run_lines(path, a, b):
-            if rx.search(clean_of[path][i]):
+            if rx.search(sc(lines_of[path][i])):
                 return i + 1
     return None
 
@@ -625,7 +624,7 @@ def regex_line(path, fn, rx):
     rx = re.compile(rx)
     for a, b, _ in body_runs(path, fn):
         for i in run_lines(path, a, b):
-            if rx.search(clean_of[path][i]):
+            if rx.search(sc(lines_of[path][i])):
                 return i + 1
     return None
 
@@ -998,7 +997,7 @@ if mode == "edges":
             print(f"{r['file']}:{n}\t[{r['threads']}]\t{len(cs)} callers")
             for c, ln in cs.items():
                 g = c.split(":", 1)[0]
-                print(f"    {c}\t{ln}: {clean_of[g][ln - 1].strip()[:120]}")
+                print(f"    {c}\t{ln}: {sc(lines_of[g][ln - 1]).strip()[:120]}")
     print(f"# {sum(len(v) for v in false_edges.values())} false-edge lines over {len(false_edges)} edges")
     sys.exit(0)
 
