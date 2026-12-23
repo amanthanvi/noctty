@@ -1632,7 +1632,6 @@ for rev in revs:
     if unreadable:
         UNREADABLE.extend(unreadable)
         continue
-    lines_of = {f: t.splitlines() for f, t in texts.items()}
     stx = {f: file_structure(t, f.rsplit("/", 1)[-1][:-4]) for f, t in texts.items()}   # r34: one token pass a file
     decls = {f: stx[f][1] for f, t in texts.items() if "utex" in t}
     # r29: the resolver's own struct index, for "distinct" only
@@ -1750,7 +1749,7 @@ for rev in revs:
         rel_ = any(d_[0] in relock_fns for d_ in stx[f][2][0])
         if not lit_ and not rel_ and f != "src/renderer/State.zig":
             continue
-        lns = lines_of[f]
+        lns = t.splitlines()
         tk, _ = toks_of(f) if (lit_ or rel_) else ([], [])
         n_ = len(tk)
         best_ = {}   # one row a line, as r34's: an allocation, else a free, else a literal
@@ -1828,11 +1827,11 @@ for rev in revs:
     ftoks.clear()
     # ---- functions (token-matched; innermost owner by token)
     funcs, def_toks_of, owner_tok_of = {}, {}, {}
-    for f in lines_of:
+    for f in texts:
         funcs[f], def_toks_of[f], owner_tok_of[f] = stx[f][2]
     # M-b: functions called through a literal `@call(.always_inline, ...)`, by their last name component
     always_targets = collections.defaultdict(list)
-    for f in lines_of:   # r32: read from the code tokens, the callee argument structurally
+    for f in texts:   # r32: read from the code tokens, the callee argument structurally
         if "always_inline" not in texts[f]:
             continue
         toks_ = resolver._toks(f)
@@ -1872,13 +1871,13 @@ for rev in revs:
             headers[(f_, k_)] = test_header_toks(resolver._toks(f_), def_toks_of[f_][k_][2]["fn"])
         return headers[(f_, k_)]
     for f, t in texts.items():
-        lines = lines_of[f]
         fs = funcs[f]
         own_tok = owner_tok_of[f]
         if not (any(op_ in t for op_ in ACQ_OPS) or "@field" in t):   # r32: a file naming no op and no @field has no token
             resolver.forget(f)
             continue
         src = ("(?:" + "|".join(sorted(alias[f])) + ")") if alias.get(f) else None
+        lines = t.splitlines()
         toks_f = resolver._toks(f)
         declarations = [d for _, _, d in def_toks_of[f]]
         containers = zigtok.containers_of_tokens(toks_f, declarations)
