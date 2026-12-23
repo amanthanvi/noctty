@@ -18563,18 +18563,17 @@ test "CHROME unsupported settings are disabled and UIA names explain why" {
             const settings = &fixture.settings;
             dialog_test.makeAllSections(settings);
 
-            for ([_]HWND{settings.fields.chk_bg_blur.?}) |control| {
-                try std.testing.expect(sys.IsWindowEnabled(control) == 0);
-                const provider = settings.control_uia_providers[settings.controlIndex(control).?].?;
-                var name = com.VARIANT.empty();
-                try std.testing.expectEqual(com.S_OK, provider.base.vtbl.GetPropertyValue(&provider.base, constants.UIA_NamePropertyId, &name));
-                defer _ = com.VariantClear(&name);
-                try std.testing.expectEqual(@as(u16, com.VT_BSTR), name.vt);
-                const bstr = name.value.bstr.?;
-                var utf8: [256]u8 = undefined;
-                const len = try std.unicode.utf16LeToUtf8(&utf8, bstr[0..com.SysStringLen(bstr)]);
-                try std.testing.expect(std.mem.indexOf(u8, utf8[0..len], "not supported on Windows") != null);
-            }
+            const control = settings.fields.chk_bg_blur.?;
+            try std.testing.expect(sys.IsWindowEnabled(control) == 0);
+            const provider = settings.control_uia_providers[settings.controlIndex(control).?].?;
+            var name = com.VARIANT.empty();
+            try std.testing.expectEqual(com.S_OK, provider.base.vtbl.GetPropertyValue(&provider.base, constants.UIA_NamePropertyId, &name));
+            defer _ = com.VariantClear(&name);
+            try std.testing.expectEqual(@as(u16, com.VT_BSTR), name.vt);
+            const bstr = name.value.bstr.?;
+            var utf8: [256]u8 = undefined;
+            const len = try std.unicode.utf16LeToUtf8(&utf8, bstr[0..com.SysStringLen(bstr)]);
+            try std.testing.expect(std.mem.indexOf(u8, utf8[0..len], "not supported on Windows") != null);
         }
     }.body);
 }
