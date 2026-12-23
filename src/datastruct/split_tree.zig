@@ -63,9 +63,9 @@ pub fn SplitTree(comptime V: type) type {
 
         /// Unique to this tree value among those made in the process (by
         /// `init`, `clone`, `split`, `remove`, `equalize`, `resize`, or a
-        /// restore that builds one): a tree that replaced another has a new
-        /// one even at the same address and length, while in-place changes
-        /// (`resizeInPlace`, `zoom`) keep it. 0 for `empty`.
+        /// restore that builds one). Replacing the tree or swapping leaves
+        /// changes it even at the same address and length. `resizeInPlace`
+        /// and `zoom` keep it. 0 for `empty`.
         generation: u64 = 0,
 
         var generation_counter: std.atomic.Value(u64) = .init(1);
@@ -180,19 +180,15 @@ pub fn SplitTree(comptime V: type) type {
             };
         }
 
-        /// A clone of this tree in which the views at `a` and `b` have traded
-        /// places. The splits and their ratios do not change. The tree must
-        /// not be zoomed. Both handles must be leaves of it; they may be the
-        /// same one, which gives a plain clone.
-        pub fn swapLeaves(self: *const Self, gpa: Allocator, a: Node.Handle, b: Node.Handle) Allocator.Error!Self {
+        /// Exchange two leaves in place without moving their dividers.
+        pub fn swapLeaves(self: *Self, a: Node.Handle, b: Node.Handle) void {
             assert(self.zoomed == null);
             assert(self.nodes[a.idx()] == .leaf);
             assert(self.nodes[b.idx()] == .leaf);
 
-            const result = try self.clone(gpa);
-            const nodes: []Node = @constCast(result.nodes);
+            const nodes: []Node = @constCast(self.nodes);
             std.mem.swap(*View, &nodes[a.idx()].leaf, &nodes[b.idx()].leaf);
-            return result;
+            self.generation = nextGeneration();
         }
 
         /// Returns true if this is an empty tree.
@@ -2579,56 +2575,21 @@ test "SplitTree: swap leaves" {
     // A | (B / C)
     var splitAB = try t1.split(alloc, .root, .right, 0.375, &t2);
     defer splitAB.deinit();
-    var tree = try splitAB.split(alloc, testLeaf(&splitAB, "B"), .down, 0.75, &t3);
+    var tree = try splitAB.split(alloc, splitAB.nodes[0].split.right, .down, 0.75, &t3);
     defer tree.deinit();
-    const a = testLeaf(&tree, "A");
-    const b = testLeaf(&tree, "B");
-    const c = testLeaf(&tree, "C");
+    const root = tree.nodes[0].split;
+    const nested = tree.nodes[root.right.idx()].split;
+    const a = tree.nodes[root.left.idx()].leaf;
+    const c = tree.nodes[nested.right.idx()].leaf;
+    const generation = tree.generation;
 
-    // Across the nested split: only the views move.
-    {
-        var swapped = try tree.swapLeaves(alloc, a, c);
-        defer swapped.deinit();
-        try expectTestText(&swapped,
-            \\split (layout: horizontal, ratio: 0.38)
-            \\  leaf: C
-            \\  split (layout: vertical, ratio: 0.75)
-            \\    leaf: B
-            \\    leaf: A
-            \\
-        );
-        for (tree.nodes, swapped.nodes) |before, after| switch (before) {
-            .split => |split| try testing.expectEqual(split, after.split),
-            .leaf => {},
-        };
-        try testing.expect(swapped.generation != tree.generation);
-    }
-
-    // A leaf with itself: a clone.
-    {
-        var same = try tree.swapLeaves(alloc, b, b);
-        defer same.deinit();
-        try expectTestText(&same,
-            \\split (layout: horizontal, ratio: 0.38)
-            \\  leaf: A
-            \\  split (layout: vertical, ratio: 0.75)
-            \\    leaf: B
-            \\    leaf: C
-            \\
-        );
-    }
-}
-
-fn testLeaf(tree: *const TestTree, label: []const u8) TestTree.Node.Handle {
-    var it = tree.iterator();
-    while (it.next()) |entry| {
-        if (std.mem.eql(u8, entry.view.label, label)) return entry.handle;
-    }
-    unreachable;
-}
-
-fn expectTestText(tree: *const TestTree, expected: []const u8) !void {
-    const str = try std.testing.allocator.print("{f}", .{std.fmt.alt(tree.*, .formatText)});
-    defer std.testing.allocator.free(str);
-    try std.testing.expectEqualStrings(expected, str);
+    tree.swapLeaves(root.left, nested.right);
+    try testing.expect(tree.generation != generation);
+    try testing.expectEqual(root, tree.nodes[0].split);
+    try testing.expectEqual(nested, tree.nodes[root.right.idx()].split);
+    try testing.expectEqual(nested.right, tree.locate(a).?);
+    try testing.expectEqual(root.left, tree.locate(c).?);
+    try testing.expectEqualStrings("C", tree.nodes[root.left.idx()].leaf.label);
+    try testing.expectEqualStrings("B", tree.nodes[nested.left.idx()].leaf.label);
+    try testing.expectEqualStrings("A", tree.nodes[nested.right.idx()].leaf.label);
 }

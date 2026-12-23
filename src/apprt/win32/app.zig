@@ -8641,14 +8641,12 @@ pub const App = struct {
         const found = Host.findTabForSurface(surface) orelse return false;
         if (found.index != found.host.active_tab) return false;
         const tree = &found.tab.tree;
-        if (!tree.isSplit() or tree.zoomed != null) return false;
+        if (tree.zoomed != null) return false;
         const from = found.tab.findHandle(surface) orelse return false;
         const to = (try tree.goto(self.core_app.alloc, from, .{ .spatial = switch (direction) {
             inline else => |tag| @field(SplitTreeSurface.Spatial.Direction, @tagName(tag)),
         } })) orelse return false;
         const other = tree.nodes[to.idx()].leaf;
-        var next = try tree.swapLeaves(self.core_app.alloc, from, to);
-        defer next.deinit();
         var prepared = if (self.shell_runtime_initialized) try self.shell_runtime.prepare(.{ .swap_panes = .{
             .first = surface.shell_id orelse return error.MissingShellPane,
             .second = other.shell_id orelse return error.MissingShellPane,
@@ -8661,7 +8659,7 @@ pub const App = struct {
         var layout = try host.prepareSwapLayout();
         defer if (layout) |*plan| plan.deinit();
         if (prepared) |*txn| try txn.commit(&self.shell_runtime);
-        std.mem.swap(SplitTreeSurface, &tab.tree, &next);
+        tree.swapLeaves(from, to);
         tab.focused = tab.findHandle(focused).?;
         // From here on no undo replays what came before, whatever runs until
         // the history is disposed.
