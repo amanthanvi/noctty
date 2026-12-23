@@ -7385,8 +7385,6 @@ pub const Host = struct {
         self.link_preview_changed = false;
         self.link_preview_moved = false;
         self.link_preview_surface = null;
-        self.link_preview_size = .{ .width = 0, .height = 0 };
-        self.link_preview_fit = .{ .side = .left, .width = 0 };
         if (self.link_preview_text) |value| {
             self.app.core_app.alloc.free(value);
             self.link_preview_text = null;
@@ -7443,7 +7441,7 @@ pub const Host = struct {
     /// The font or the layout changed. Only the flush may show staged text,
     /// so a pending preview is placed there.
     fn linkPreviewMoved(self: *Host, font_changed: bool) void {
-        if (self.link_preview_text == null) return;
+        if (self.link_preview_text == null or self.overlay_mode != .none) return;
         if (self.link_preview_pending) self.link_preview_moved = true else self.placeLinkPreview(font_changed);
     }
 
