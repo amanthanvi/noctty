@@ -118,8 +118,9 @@ Each item names an area file and the paths and symbols its entries cover.
   copies at append (`SlidingWindow.append`, `AppendResult`), retained
   search text (`SlidingWindow.pruneRetainingSuffix`), the regex,
   whole-word and case matcher and its run-time failure latch
-  (`search/pattern.zig`: `Pattern`), one query over a terminal and its
-  reports (`search/query_search.zig`: `QuerySearch.step`), the selection
+  (`search/pattern.zig`: `Pattern.find`, `Pattern.canSearchTail`),
+  one query over a terminal and its reports (`search/query_search.zig`:
+  `QuerySearch.step`), the selection
   and search-highlight rows of `RenderState` (`render.zig`),
   `TerminalFormatter`/`ScreenFormatter` output for undo snapshots (the
   snapshot's own page walk: `captureTerminalUndoStateBytes`,

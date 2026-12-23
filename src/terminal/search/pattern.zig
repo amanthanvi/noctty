@@ -32,6 +32,7 @@ pub const Pattern = struct {
 
     needle_len: usize,
     options: QueryOptions,
+    search_tail: bool,
 
     /// The first run-time failure. From then on `find` finds nothing.
     failed: ?Failure = null,
@@ -121,6 +122,7 @@ pub const Pattern = struct {
             .match_param = match_param,
             .needle_len = query.needle.len,
             .options = query.options,
+            .search_tail = query.options.regex and canSearchTail(query.needle),
             .sensitivity = .parse(source),
         };
         return self;
@@ -147,8 +149,45 @@ pub const Pattern = struct {
         if (comptime !build_options.oniguruma) unreachable;
         if (self.failed != null) return null;
 
+        // Try about a line, then a small block, before scanning all the
+        // text. Keep the full haystack for word boundaries and anchors.
+        // Widen on a miss so a match spanning the cut is still found.
+        if (h.pick == .last and self.search_tail) {
+            for ([_]usize{ 160, 2048 }) |width| {
+                if (h.text.len <= width) break;
+                var start = h.text.len - width;
+                while (start > 0 and h.text[start] & 0xc0 == 0x80) start -= 1;
+                if (start == 0) break;
+                if (self.findFrom(h, start)) |span| return span;
+                if (self.failed != null) return null;
+            }
+        }
+        return self.findFrom(h, 0);
+    }
+
+    // Only flat patterns with at most one trailing repetition. Starting
+    // late can change the match (\G or \K) or skip a retry-limit failure
+    // before the last hit. Treat unfamiliar syntax conservatively.
+    fn canSearchTail(needle: []const u8) bool {
+        const body = std.mem.cutSuffix(u8, needle, "+") orelse needle;
+        const has_class = std.mem.findScalar(u8, body, '[') != null;
+        for (body, 0..) |c, i| switch (c) {
+            '(', '*', '+', '?', '{' => return false,
+            // Case folding can turn a class into overlapping alternatives
+            // (e.g. [sß] matches s or ss). Only allow plain ASCII classes.
+            ':', '^', 0x80...0xff => if (has_class) return false,
+            '\\' => {
+                if (has_class or i + 1 == body.len or
+                    std.mem.findScalar(u8, "dDwWsS", body[i + 1]) == null) return false;
+            },
+            else => {},
+        };
+        return true;
+    }
+
+    fn findFrom(self: *Pattern, h: Haystack, from: usize) ?Span {
         var backwards = false;
-        var search_start: usize = 0;
+        var search_start = from;
         var found: ?Span = null;
         // Oniguruma resets the captures on every search. Reuse their
         // storage while scanning overlapping candidates for the last hit.
@@ -186,7 +225,7 @@ pub const Pattern = struct {
 
             // Keep Oniguruma's fast forward scan for misses. After the
             // first hit, try a single backward search for the last literal.
-            // Regexes can depend on the search start (e.g. \G).
+            // Keep regex enumeration in forward order within each range.
             backwards = found == null and !self.options.regex;
             found = span;
             search_start = start + 1;
@@ -601,6 +640,29 @@ test "last literal preserves overlaps, word edges and UTF-8 byte offsets" {
     edge.after = .unknown;
     try testing.expectEqual(Pattern.Span{ .start = 4, .len = 3 }, word.find(edge).?);
 
+    // A late hit, then one beginning before the first search range.
+    const pad: [256]u8 = @splat(' ');
+    const flat = try testPattern(.{ .needle = "req[a-z]+", .options = .{ .regex = true } });
+    defer flat.destroy(testing.allocator);
+    try testing.expect(flat.search_tail);
+    try testing.expectEqual(Pattern.regex_no_match_retain_len, flat.retainLen());
+    var hay: Pattern.Haystack = .{
+        .text = "request" ++ pad ++ "request",
+        .before = .none,
+        .after = .none,
+        .pick = .last,
+    };
+    try testing.expectEqual(Pattern.Span{ .start = 263, .len = 7 }, flat.find(hay).?);
+    hay.text = hay.text[0..263];
+    try testing.expectEqual(Pattern.Span{ .start = 0, .len = 7 }, flat.find(hay).?);
+
+    // \K can report a start after a later alternative. A scan starting
+    // inside the padding would see only the y.
+    const reset = try testPattern(.{ .needle = "a" ++ pad ++ "y\\Kz|y", .options = .{ .regex = true } });
+    defer reset.destroy(testing.allocator);
+    hay.text = "a" ++ pad ++ "yz";
+    try testing.expectEqual(Pattern.Span{ .start = 258, .len = 1 }, reset.find(hay).?);
+
     // An arbitrary regex still starts its first search at byte zero.
     const anchored = try testPattern(.{ .needle = "\\Gcat", .options = .{ .regex = true } });
     defer anchored.destroy(testing.allocator);
@@ -660,6 +722,25 @@ test "a run-time failure latches and finds nothing" {
     // Latched: text the pattern does match now finds nothing too.
     try testing.expectEqual(null, testFind(p, "aaa", .none, .none));
     try testing.expectEqual(@as(?Pattern.Failure, error.RetryLimit), p.failure());
+
+    // The last z must not mask an earlier failure. Even a flat class
+    // can backtrack when case folding gives it more than one spelling.
+    const suffix: [256]u8 = @splat(' ');
+    for ([_][]const u8{ "(s+)+$|z", "z|[sß]+", "z|[\\D]+", "z|[[:alpha:]]+" }) |needle| {
+        const later = try testPattern(.{
+            .needle = needle,
+            .options = .{ .regex = true, .whole_word = true },
+        });
+        defer later.destroy(alloc);
+        try later.testSetSearchRetryLimit(5000);
+        try testing.expectEqual(null, later.find(.{
+            .text = "ssssssssssssssssssssssssssssss1" ++ suffix ++ "z",
+            .before = .none,
+            .after = .none,
+            .pick = .last,
+        }));
+        try testing.expectEqual(@as(?Pattern.Failure, error.RetryLimit), later.failure());
+    }
 
     // The same limit leaves a pattern that does not backtrack matching.
     const simple = try testPattern(.{ .needle = "a*b", .options = .{ .regex = true } });
