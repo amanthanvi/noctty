@@ -8665,13 +8665,15 @@ pub const App = struct {
         // the history is disposed.
         host.history_floor = @max(host.history_floor, self.next_undo_sequence);
         const host_id = host.id;
+        const tab_id = tab.id;
         defer if (self.registry.findHostById(host_id)) |live| retireHostHistory(live);
         tab.clearRedoHistory();
         if (prepared) |*txn| self.applyShellEffects(txn.effects(), .{});
         self.auditShellNativeMapping("swap_split");
         if (layout) |plan| host.layoutAfterSwap(plan);
-        // Refresh last because UIA or the taskbar can reenter and close the host.
-        host.refreshTabStatus(found.index);
+        // Layout can raise UIA events that let a close free the host or shift the tab.
+        const live = self.registry.findHostById(host_id) orelse return true;
+        if (live.findTabIndexById(tab_id)) |index| live.refreshTabStatus(index);
         return true;
     }
 
