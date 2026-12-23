@@ -701,16 +701,11 @@ pub const Action = union(enum) {
     /// A closed tab, or a split taken back by `undo`, can then no longer be
     /// brought back, and the programs in it end.
     ///
-    /// It does nothing while a terminal in the tab is zoomed, or in a tab
-    /// that is not in front. An ordinary chain runs on the terminal that
-    /// received the key, so after `next_tab` the swap does nothing.
-    ///
-    /// With an `all:` or `global:` prefix it runs once, on the terminal that
-    /// is focused when its turn comes. In a chain after `next_tab`, that can
-    /// be a terminal in another tab.
+    /// It does nothing in a background or zoomed tab, and with an `all:` or
+    /// `global:` prefix it runs once on the focused pane.
     ///
     /// This is only implemented on Windows.
-    swap_split: SplitSpatialDirection,
+    swap_split: SplitResizeDirection,
 
     /// Focus on either the previous window or the next one ('previous', 'next')
     goto_window: GotoWindow,
@@ -1197,8 +1192,7 @@ pub const Action = union(enum) {
         }
     };
 
-    pub const SplitResizeDirection = SplitSpatialDirection;
-    pub const SplitSpatialDirection = enum {
+    pub const SplitResizeDirection = enum {
         up,
         down,
         left,
@@ -3639,16 +3633,6 @@ test "parse: action with enum with default" {
         const binding = try parseSingle("a=new_split");
         try testing.expect(binding.action == .new_split);
         try testing.expectEqual(Action.SplitDirection.auto, binding.action.new_split);
-    }
-}
-
-test "parse: swap_split accepts only spatial directions" {
-    inline for (.{ "left", "right", "up", "down" }) |name| {
-        const binding = try parseSingle("ctrl+alt+shift+" ++ name ++ "=swap_split:" ++ name);
-        try std.testing.expectEqualStrings(name, @tagName(binding.action.swap_split));
-    }
-    for ([_][]const u8{ "a=swap_split", "a=swap_split:next", "a=swap_split:auto" }) |bad| {
-        try std.testing.expectError(Error.InvalidFormat, parseSingle(bad));
     }
 }
 

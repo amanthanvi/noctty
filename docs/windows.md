@@ -1844,27 +1844,17 @@ the same pane as `goto_split`, including wrapping at the edge. The dividers stay
 put and both programs keep running. Keyboard focus follows the terminal you
 move.
 
-A swap clears what a resize clears: the window's undo and redo history for tabs
-and panes, and the redo of `clear_screen` and `reset` in the tab's terminals
-(their undo stays). A closed tab or an undone split that the history kept can
-then no longer be brought back, and the programs in it end. A swap itself cannot
-be undone; swap the pane back instead.
+`swap_split` works only in the front tab while no pane is zoomed. With an
+`all:` or `global:` prefix it runs once on the focused pane. If the swap cannot
+run, it leaves the panes and their history unchanged.
 
-`swap_split` works only in the tab in front, and not while a pane in that tab is
-zoomed, so leave the zoom first. When it cannot swap, there or in a tab with one
-pane, it changes nothing and keeps the history.
-
-An ordinary chained binding runs every action on the terminal that received the
-key. After an action that goes to another tab, such as `next_tab`, a `swap_split`
-in the chain does nothing.
-
-An `all:` or `global:` binding swaps once, not in every pane. It swaps the pane
-that is focused when its turn comes, and in a chain that can be a pane in another
-tab. For example, `next_tab` with one of these prefixes runs from every terminal
-in turn, and the last one decides which tab ends up in front.
+You cannot undo a swap. Like a resize, it clears the window's undo and redo
+history for tabs and panes. Programs kept alive for undo in a closed tab or an
+undone split then exit. Each terminal in the tab keeps its `clear_screen` and
+`reset` undo history but loses its redo history.
 
 Search for `Swap Split` in the command palette or add your own shortcuts. No
-keys are bound by default. For example:
+keys are bound by default. Here are bindings for all four directions.
 
 ```ini
 keybind = ctrl+alt+shift+left=swap_split:left
