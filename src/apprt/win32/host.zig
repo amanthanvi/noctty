@@ -12748,7 +12748,7 @@ pub const Host = struct {
     /// Keep placing panes after a control fails so none stays hidden.
     pub fn layoutAfterSwap(self: *Host, plan: SwapLayout) void {
         defer self.syncSplitDim();
-        runUiActionOrLog("swap_split control layout failed", self.layoutPanes(plan));
+        runUiActionOrLog("zoomed pane layout after swap_split failed", self.layoutPanes(plan));
     }
 
     fn layoutPanes(self: *Host, swap: ?SwapLayout) !void {
