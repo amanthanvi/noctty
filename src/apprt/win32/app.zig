@@ -8671,10 +8671,9 @@ pub const App = struct {
         tab.clearRedoHistory();
         if (prepared) |*txn| self.applyShellEffects(txn.effects(), .{});
         self.auditShellNativeMapping("swap_split");
-        // Of panes with equally urgent statuses, the tab shows the one whose
-        // leaf comes first in the tree.
-        host.refreshTabStatus(found.index);
         if (layout) |plan| host.layoutAfterSwap(plan);
+        // Refresh last because UIA or the taskbar can reenter and close the host.
+        host.refreshTabStatus(found.index);
         return true;
     }
 
