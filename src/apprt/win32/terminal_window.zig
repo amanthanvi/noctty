@@ -4801,6 +4801,11 @@ pub const Surface = struct {
         hovered.handleMouseMove((55 << 16) | 45, .{});
         try std.testing.expect(!hover_core.mouse.hidden and !hover_core.mouse.over_link);
         try std.testing.expectEqual(@as(f32, 45), hovered.cursor_pos.x);
+        // The move looked for a link and found none, so there is nothing to clear.
+        const unhovered = hover_core.renderer_state.handoff_gen.load(.monotonic);
+        host.flushLinkPreview();
+        try std.testing.expect(host.link_hover_surface == null and hover_core.mouse.link_point == null);
+        try std.testing.expectEqual(unhovered, hover_core.renderer_state.handoff_gen.load(.monotonic));
         host.overlay_mode = .none;
         hovered.cursor_pos = .{ .x = 5, .y = 5 };
         hovered.hwnd = try createTestChromeChild(parent, prompt_label_class);

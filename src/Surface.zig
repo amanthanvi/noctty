@@ -2893,11 +2893,12 @@ fn mouseModsChanged(current: input.Mods, incoming: input.Mods) bool {
 /// A native control took the pointer. Clear the highlight without sending
 /// a synthetic motion report or changing a terminal selection.
 pub fn cancelLinkHover(self: *Surface) !void {
-    if (!self.mouse.over_link and self.mouse.link_point == null) return;
     self.mouse.link_point = null;
+    // The renderer has a mouse point only while a link is hovered.
+    if (!self.mouse.over_link) return;
     self.renderer_state.lockDemand();
     defer self.renderer_state.unlockDemand();
-    try self.clearLinkHover(self.mouse.over_link);
+    try self.clearLinkHover(true);
 }
 
 /// Refresh hover before dispatch, even if the key will be consumed.
