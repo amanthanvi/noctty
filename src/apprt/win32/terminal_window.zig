@@ -4805,18 +4805,20 @@ pub const Surface = struct {
         hovered.cursor_pos = .{ .x = 5, .y = 5 };
         hovered.hwnd = try createTestChromeChild(parent, prompt_label_class);
         defer hovered.hwnd = null;
-        const Change = enum { output, reporting, shift, overlay, quick, hidden, deactivate, resize, zoom, scroll, reset, cols, rows, overwrite };
+        const Change = enum { replace, output, reporting, shift, overlay, quick, hidden, deactivate, resize, zoom, scroll, reset, cols, rows, overwrite, clear_history };
         for (std.enums.values(Change)) |scenario| {
+            errdefer std.debug.print("case {t}\n", .{scenario});
             host.link_hover_surface = &hovered;
-            if (scenario == .cols) {
+            if (scenario == .cols or scenario == .clear_history) {
                 var stream = hover_core.io.terminal.vtStream();
                 defer stream.deinit();
-                stream.nextSlice(link);
+                stream.nextSlice("\r" ++ link);
             }
-            if (scenario == .scroll) {
+            if (scenario == .scroll or scenario == .clear_history) {
                 var stream = hover_core.io.terminal.vtStream();
                 defer stream.deinit();
-                for (0..10) |_| stream.nextSlice("\r\n");
+                for (0..hover_core.io.terminal.rows) |_| stream.nextSlice("\r\n");
+                stream.nextSlice("\x1b[H");
                 hover_core.io.terminal.scrollViewport(.top);
             }
             const reporting = scenario == .reporting or scenario == .shift;
@@ -4827,20 +4829,37 @@ pub const Surface = struct {
             try std.testing.expect(hover_core.mouse.over_link);
             try std.testing.expect(host.link_preview_surface == &hovered);
             switch (scenario) {
-                .output, .overwrite => {
+                .replace, .output, .overwrite => {
                     var stream = hover_core.io.terminal.vtStream();
                     defer stream.deinit();
-                    stream.nextSlice(if (scenario == .output) "!" else "\r    ");
+                    stream.nextSlice(switch (scenario) {
+                        .replace => "\x1b7\x1b[H\x1b]8;;https://example.org/new\x1b\\link\x1b]8;;\x1b\\\x1b8",
+                        .overwrite => "\r    ",
+                        else => "!",
+                    });
                     hover_core.renderer_state.noteProcessOutput(1, 0);
+                    if (scenario == .replace) {
+                        // The banner is placed only over a visible pane: show
+                        // it off screen, out of the taskbar and not activated.
+                        hovered.placement = .{ .rect_known = true, .rect = .{ .left = 0, .top = 0, .right = 2000, .bottom = 100 } };
+                        _ = sys.SetWindowLongPtrW(parent, c.GWL_EXSTYLE, c.WS_EX_TOOLWINDOW);
+                        _ = sys.MoveWindow(parent, -32_000, -32_000, 320, 240, 0);
+                        _ = sys.ShowWindow(parent, c.SW_SHOWNOACTIVATE);
+                    }
                 },
+                .clear_history => hover_core.io.terminal.eraseDisplay(.scrollback, false),
                 .scroll => hover_core.io.terminal.scrollViewport(.bottom),
                 .reporting => {
                     hover_core.io.terminal.flags.mouse_event = .none;
+                    hover_core.renderer_state.noteProcessOutput(1, 0);
                     const before = hover_core.renderer_state.handoff_gen.load(.monotonic);
                     try hover_core.handleMessage(.{ .set_mouse_shape = .text });
                     try std.testing.expectEqual(before, hover_core.renderer_state.handoff_gen.load(.monotonic));
                 },
-                .shift => hover_core.io.terminal.flags.mouse_shift_capture = .true,
+                .shift => {
+                    hover_core.io.terminal.flags.mouse_shift_capture = .true;
+                    hover_core.renderer_state.noteProcessOutput(1, 0);
+                },
                 .overlay => host.overlay_mode = .command_palette,
                 .quick => hovered.quick_select_session = @as(QuickSelectSession, undefined),
                 .hidden => hovered.setVisible(false),
@@ -4860,10 +4879,19 @@ pub const Surface = struct {
             host.flushLinkPreview();
             // A queued show demands the lock, then a changed stamp takes
             // it once more for lookup, even before the timer starts.
-            const kept = scenario == .output or scenario == .resize or scenario == .cols or scenario == .rows;
+            const kept = scenario == .replace or scenario == .output or scenario == .resize or scenario == .cols or scenario == .rows;
             if (kept) try std.testing.expectEqual(prior + 2, hover_core.renderer_state.handoff_gen.load(.monotonic));
             try std.testing.expectEqual(kept, hover_core.mouse.over_link);
             try std.testing.expectEqual(kept, hover_core.renderer_state.mouse.point != null);
+            if (scenario == .replace) {
+                const shown = host.link_preview_fitted[0..host.link_preview_units];
+                try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("https://example.org/new"), shown);
+                var name: [64]u8 = undefined;
+                try std.testing.expectEqualStrings("https://example.org/new", Host.linkPreviewUiaName(&host, 0, &name));
+                host.hideLinkPreview();
+                _ = sys.ShowWindow(parent, c.SW_HIDE);
+                hovered.placement = .{};
+            }
             try std.testing.expect(host.link_preview_surface == null);
             host.overlay_mode = .none;
             hovered.quick_select_session = null;

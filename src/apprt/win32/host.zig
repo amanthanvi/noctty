@@ -7270,12 +7270,9 @@ pub const Host = struct {
         output: u64,
         offset: usize,
         size: @import("../../renderer.zig").Size,
-        cols: u32,
-        rows: u32,
-        cursor_y: u32,
+        // A resize or a local clear moves rows without PTY output.
+        rows: u64,
         epoch: u64,
-        reporting: bool,
-        shift: bool,
 
         fn read(pane: *Surface) PreviewStamp {
             const core = &pane.core_surface;
@@ -7284,13 +7281,8 @@ pub const Host = struct {
                 .output = core.renderer_state.process_output_generation,
                 .offset = t.screens.active.pages.scrollbar().offset,
                 .size = core.size,
-                .cols = t.cols,
-                .rows = t.rows,
-                // A local clear can erase rows above the cursor without PTY output.
-                .cursor_y = t.screens.active.cursor.y,
+                .rows = t.screens.active.pages.row_generation,
                 .epoch = t.screens.active.pages.page_serial_epoch,
-                .reporting = t.flags.mouse_event != .none,
-                .shift = t.flags.mouse_shift_capture == .true,
             };
         }
     };
@@ -7424,7 +7416,7 @@ pub const Host = struct {
         });
     }
 
-    fn linkPreviewUiaName(ctx: *anyopaque, _: usize, _: []u8) []const u8 {
+    pub fn linkPreviewUiaName(ctx: *anyopaque, _: usize, _: []u8) []const u8 {
         const self: *const Host = @ptrCast(@alignCast(ctx));
         if (!self.link_preview_placement.visible) return "";
         // The provider copies this slice into a BSTR immediately. The host
