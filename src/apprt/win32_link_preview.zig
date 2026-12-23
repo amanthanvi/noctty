@@ -25,16 +25,26 @@ pub fn place(pane: Rect, size: Size, side: Side) Rect {
     return .{ .left = left, .top = top, .right = left + w, .bottom = top + h };
 }
 
+pub const Fit = struct { side: Side, width: i32 };
+
 /// Left, unless the pointer is inside the banner's left-hand footprint.
 /// That is the macOS flip: the banner moves to the right only while the
-/// pointer covers where the left banner would be.
-pub fn sideForPointer(left_banner: Rect, x: i32, y: i32) Side {
-    return if (left_banner.contains(x, y)) .right else .left;
+/// pointer covers where the left banner would be. A banner that would cover
+/// the pointer there too gets the room on the pointer's wider side.
+pub fn fitToPointer(pane: Rect, size: Size, x: i32, y: i32) Fit {
+    for ([_]Side{ .left, .right }) |side| {
+        if (!place(pane, size, side).contains(x, y)) return .{ .side = side, .width = size.width };
+    }
+    const left = x - pane.left;
+    const right = pane.right - x - 1;
+    return if (left > right) .{ .side = .left, .width = left } else .{ .side = .right, .width = right };
 }
 
-/// Characters that can disguise a URL on one line. The same set
-/// `App.isSafeLinkText` refuses before a link is opened.
-fn isUnsafeDisplayScalar(cp: u21) bool {
+/// Upstream's UntrustedURL.isUnsafeCharacter set: controls, and the
+/// invisible, bidi and line-separator characters that can disguise part of a
+/// link. The preview escapes them, and `App.isSafeLinkText` refuses to open
+/// a link that has one.
+pub fn isUnsafeDisplayScalar(cp: u21) bool {
     return switch (cp) {
         0x00...0x1F, 0x7F...0x9F, 0x061C, 0x200B...0x200F, 0x202A...0x202E, 0x2066...0x2069, 0x2028...0x2029, 0x2060, 0xFEFF => true,
         else => false,
@@ -130,8 +140,16 @@ test "link preview flips within its pane and clamps the banner" {
     const size = Size{ .width = 80, .height = 24 };
     const left = place(pane, size, .left);
     try std.testing.expectEqual(Rect{ .left = 10, .top = 276, .right = 90, .bottom = 300 }, left);
-    try std.testing.expectEqual(Side.right, sideForPointer(left, 10, 276));
-    try std.testing.expectEqual(Side.left, sideForPointer(left, 90, 276));
+    try std.testing.expectEqual(Fit{ .side = .right, .width = 80 }, fitToPointer(pane, size, 10, 276));
+    try std.testing.expectEqual(Fit{ .side = .left, .width = 80 }, fitToPointer(pane, size, 90, 276));
+    // Wide enough to cover the pointer on both sides.
+    for ([_]i32{ 100, 300 }, [_]Rect{
+        .{ .left = 101, .top = 276, .right = 400, .bottom = 300 },
+        .{ .left = 10, .top = 276, .right = 300, .bottom = 300 },
+    }) |x, beside| {
+        const fit = fitToPointer(pane, .{ .width = 380, .height = 24 }, x, 290);
+        try std.testing.expectEqual(beside, place(pane, .{ .width = fit.width, .height = 24 }, fit.side));
+    }
     try std.testing.expectEqual(@as(i32, 320), place(pane, size, .right).left);
     try std.testing.expectEqual(pane, place(pane, .{ .width = 500, .height = 300 }, .right));
 }

@@ -6348,7 +6348,19 @@ fn linkPreviewPlacementTestBody() !void {
     host.current_dpi *= 2;
     host.link_preview_pending = true;
     host.recreateChromeFont();
-    try std.testing.expect(host.link_preview_placement.rect.width() > narrow);
+    const wide = host.link_preview_placement.rect.width();
+    try std.testing.expect(wide > narrow);
+
+    // A banner as wide as its pane covers the pointer on either side.
+    pane.placement.rect.right = wide;
+    host.recreateChromeFont();
+    try std.testing.expectEqual(wide, host.link_preview_placement.rect.width());
+    _ = sys.ValidateRect(parent, null);
+    pane.cursor_pos = .{ .x = 50, .y = 199 };
+    host.recreateChromeFont();
+    var uncovered: RECT = undefined;
+    try std.testing.expect(sys.GetUpdateRect(parent, &uncovered, 0) != 0);
+    try std.testing.expect(!host.link_preview_placement.rect.contains(50, 199));
 
     // A placement pass must discard the stale preview for a hidden host.
     host.hwnd = null;

@@ -967,8 +967,9 @@ pub const Host = struct {
     link_hover_surface: ?*Surface = null,
     link_preview_suspended: bool = false,
     link_activation_pending: bool = false,
-    link_preview_side: win32_link_preview.Side = .left,
-    link_preview_left_rect: RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
+    /// The banner's size before it makes room for the pointer.
+    link_preview_size: win32_link_preview.Size = .{ .width = 0, .height = 0 },
+    link_preview_fit: win32_link_preview.Fit = .{ .side = .left, .width = 0 },
     /// The current update action (control 1914) and the close button or
     /// Dismiss (1915): BUTTON children of the banner, indexed by
     /// `BannerButton`.
@@ -7362,7 +7363,7 @@ pub const Host = struct {
         self.link_preview_pending = false;
         const changed = self.link_preview_changed;
         self.link_preview_changed = false;
-        if (!changed and self.link_preview_placement.visible and self.linkPreviewSideFor(pane) == self.link_preview_side) return;
+        if (!changed and self.link_preview_placement.visible and std.meta.eql(self.linkPreviewFitFor(pane), self.link_preview_fit)) return;
         self.ensureLinkPreviewWindow() catch |err| {
             log.warn("link preview window creation failed err={}", .{err});
             return self.hideLinkPreview();
@@ -7375,8 +7376,8 @@ pub const Host = struct {
         self.link_preview_pending = false;
         self.link_preview_changed = false;
         self.link_preview_surface = null;
-        self.link_preview_side = .left;
-        self.link_preview_left_rect = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+        self.link_preview_size = .{ .width = 0, .height = 0 };
+        self.link_preview_fit = .{ .side = .left, .width = 0 };
         if (self.link_preview_text) |value| {
             self.app.core_app.alloc.free(value);
             self.link_preview_text = null;
@@ -7434,13 +7435,13 @@ pub const Host = struct {
         try std.testing.expectEqualStrings(url, name);
     }
 
-    fn linkPreviewSideFor(self: *const Host, surface: *const Surface) win32_link_preview.Side {
+    fn linkPreviewFitFor(self: *const Host, surface: *const Surface) win32_link_preview.Fit {
         const pane = surface.placement.rect;
-        return win32_link_preview.sideForPointer(self.link_preview_left_rect, pane.left + @as(i32, @intFromFloat(surface.cursor_pos.x)), pane.top + @as(i32, @intFromFloat(surface.cursor_pos.y)));
+        return win32_link_preview.fitToPointer(pane, self.link_preview_size, pane.left + @as(i32, @intFromFloat(surface.cursor_pos.x)), pane.top + @as(i32, @intFromFloat(surface.cursor_pos.y)));
     }
 
-    /// Move the preview to the bottom-left of its pane, or to the bottom-right
-    /// while the pointer covers that left-hand footprint.
+    /// Move the preview to the bottom-left of its pane, or to where
+    /// `fitToPointer` puts it while the pointer covers that footprint.
     fn placeLinkPreview(self: *Host, text_changed: bool) void {
         const hwnd = self.link_preview_hwnd orelse return;
         const surface = self.link_preview_surface orelse return self.hideLinkPreview();
@@ -7469,25 +7470,29 @@ pub const Host = struct {
         const pad_cap = @min(@divFloor(pane_w, 4), @divFloor(pane_h, 4));
         const pad = @max(0, @min(self.scaled(5), pad_cap));
         const max_text_w = @max(0, pane_w - pad * 2);
-        const shown = win32_link_preview.middleEllipsis(wide_text, max_text_w, hdc, linkPreviewTextWidth, &self.link_preview_fitted);
-        self.link_preview_units = shown.len;
-        if (shown.len == 0) return self.hideLinkPreview();
-        const text_w = linkPreviewTextWidth(hdc, shown);
-        const size = win32_link_preview.Size{
-            .width = text_w + pad * 2,
+        var shown = win32_link_preview.middleEllipsis(wide_text, max_text_w, hdc, linkPreviewTextWidth, &self.link_preview_fitted);
+        var size = win32_link_preview.Size{
+            .width = linkPreviewTextWidth(hdc, shown) + pad * 2,
             .height = text_h + pad * 2,
         };
-        self.link_preview_left_rect = win32_link_preview.place(pane, size, .left);
-        const side = self.linkPreviewSideFor(surface);
-        const side_changed = self.link_preview_side != side;
-        self.link_preview_side = side;
-        const rect = win32_link_preview.place(pane, size, side);
+        self.link_preview_size = size;
+        const fit = self.linkPreviewFitFor(surface);
+        if (fit.width < size.width) {
+            shown = win32_link_preview.middleEllipsis(wide_text, fit.width - pad * 2, hdc, linkPreviewTextWidth, &self.link_preview_fitted);
+            size.width = linkPreviewTextWidth(hdc, shown) + pad * 2;
+        }
+        self.link_preview_units = shown.len;
+        if (shown.len == 0) return self.hideLinkPreview();
+        const side_changed = self.link_preview_fit.side != fit.side;
+        self.link_preview_fit = fit;
+        const rect = win32_link_preview.place(pane, size, fit.side);
         const old_rect = self.link_preview_placement.rect;
         const was_on_screen = self.link_preview_placement.visible and self.link_preview_placement.rect_known;
         const rect_changed = applyChromeChildRect(hwnd, &self.link_preview_placement, rect);
-        if (rect_changed and was_on_screen) {
+        if ((rect_changed or side_changed) and was_on_screen) {
             // `MoveWindow` without repaint leaves the preview's old tail on
-            // the terminal when a shorter URL replaces a longer one.
+            // the terminal when a shorter URL replaces a longer one. A new
+            // side uncovers the other corner, even in the same rectangle.
             if (self.hwnd) |parent| _ = sys.RedrawWindow(parent, &old_rect, null, c.RDW_INVALIDATE | c.RDW_ALLCHILDREN);
         }
         if (rect_changed or !was_on_screen or side_changed)
@@ -7512,7 +7517,7 @@ pub const Host = struct {
         defer _ = sys.DestroyWindow(parent);
         var host: Host = undefined;
         host.current_dpi = 96;
-        host.link_preview_side = .left;
+        host.link_preview_fit = .{ .side = .left, .width = 0 };
         const corner = host.previewCorner(200, 24);
         try std.testing.expectEqual(@as(i32, 18), corner.diameter);
         try std.testing.expectEqual(@as(i32, -9), corner.rect.left);
@@ -7552,9 +7557,9 @@ pub const Host = struct {
     fn previewCorner(self: *const Host, width: i32, height: i32) Corner {
         const r = @min(self.scaled(9), @divFloor(@min(width, height), 2));
         return .{ .rect = .{
-            .left = if (self.link_preview_side == .left) -r else 0,
+            .left = if (self.link_preview_fit.side == .left) -r else 0,
             .top = 0,
-            .right = if (self.link_preview_side == .left) width else width + r,
+            .right = if (self.link_preview_fit.side == .left) width else width + r,
             .bottom = height + r,
         }, .diameter = r * 2 };
     }
