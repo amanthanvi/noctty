@@ -3030,7 +3030,7 @@ fn mouseRefreshLinks(
 }
 
 fn canHoverLinks(self: *const Surface) bool {
-    return self.io.terminal.flags.mouse_event == .none or
+    return !self.isMouseReporting() or
         (self.mouse.mods.shift and !self.mouseShiftCapture(false));
 }
 

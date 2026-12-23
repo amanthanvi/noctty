@@ -4810,7 +4810,7 @@ pub const Surface = struct {
         hovered.cursor_pos = .{ .x = 5, .y = 5 };
         hovered.hwnd = try createTestChromeChild(parent, prompt_label_class);
         defer hovered.hwnd = null;
-        const Change = enum { replace, output, reporting, shift, overlay, quick, hidden, deactivate, resize, zoom, scroll, reset, cols, rows, overwrite, clear_history };
+        const Change = enum { replace, output, unreported, reporting, shift, overlay, quick, hidden, deactivate, resize, zoom, scroll, reset, cols, rows, overwrite, clear_history };
         for (std.enums.values(Change)) |scenario| {
             errdefer std.debug.print("case {t}\n", .{scenario});
             host.link_hover_surface = &hovered;
@@ -4827,14 +4827,15 @@ pub const Surface = struct {
                 hover_core.io.terminal.scrollViewport(.top);
             }
             const reporting = scenario == .reporting or scenario == .shift;
-            hover_core.io.terminal.flags.mouse_event = if (reporting) .normal else .none;
+            hover_core.io.terminal.flags.mouse_event = if (reporting or scenario == .unreported) .normal else .none;
             hover_core.io.terminal.flags.mouse_shift_capture = .null;
-            hover_core.config.mouse_shift_capture = .false;
+            hover_core.config.mouse_shift_capture = if (scenario == .unreported) .always else .false;
+            hover_core.config.mouse_reporting = scenario != .unreported;
             hover_core.refreshLinkModifiers(.{ .ctrl = true, .shift = reporting }, .activation);
             try std.testing.expect(hover_core.mouse.over_link);
             try std.testing.expect(host.link_preview_surface == &hovered);
             switch (scenario) {
-                .replace, .output, .overwrite => {
+                .replace, .output, .unreported, .overwrite => {
                     var stream = hover_core.io.terminal.vtStream();
                     defer stream.deinit();
                     stream.nextSlice(switch (scenario) {
@@ -4884,7 +4885,7 @@ pub const Surface = struct {
             host.flushLinkPreview();
             // A queued show demands the lock, then a changed stamp takes
             // it once more for lookup, even before the timer starts.
-            const kept = scenario == .replace or scenario == .output or scenario == .resize or scenario == .cols or scenario == .rows;
+            const kept = scenario == .replace or scenario == .output or scenario == .unreported or scenario == .resize or scenario == .cols or scenario == .rows;
             if (kept) try std.testing.expectEqual(prior + 2, hover_core.renderer_state.handoff_gen.load(.monotonic));
             try std.testing.expectEqual(kept, hover_core.mouse.over_link);
             try std.testing.expectEqual(kept, hover_core.renderer_state.mouse.point != null);
