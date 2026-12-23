@@ -28,9 +28,13 @@ const Runtime = struct {
     fn load() gpu.Error!Runtime {
         const module = c.LoadLibraryExW(wide("combase.dll"), null, c.LOAD_LIBRARY_SEARCH_SYSTEM32) orelse return gpu.lastError();
         defer _ = c.FreeLibrary(module);
-        var api: Runtime = undefined;
-        const names = .{ "RoInitialize", "RoUninitialize", "WindowsCreateString", "WindowsDeleteString", "RoGetActivationFactory" };
-        inline for (@typeInfo(Runtime).@"struct".field_names, names) |field, name| @field(api, field) = try gpu.load(@FieldType(Runtime, field), module, name);
+        const api: Runtime = .{
+            .initialize = try gpu.load(@FieldType(Runtime, "initialize"), module, "RoInitialize"),
+            .uninitialize = try gpu.load(@FieldType(Runtime, "uninitialize"), module, "RoUninitialize"),
+            .string = try gpu.load(@FieldType(Runtime, "string"), module, "WindowsCreateString"),
+            .delete_string = try gpu.load(@FieldType(Runtime, "delete_string"), module, "WindowsDeleteString"),
+            .factory = try gpu.load(@FieldType(Runtime, "factory"), module, "RoGetActivationFactory"),
+        };
         try gpu.pin(module);
         return api;
     }
@@ -1194,8 +1198,6 @@ const AppTest = struct {
     }
 
     fn checkTearOff(process: c.HANDLE, window: c.HWND, first: c.HWND) !enum { presented, occluded } {
-        const source = c.GetPropW(first, pane_property) orelse return error.FixturePaneMissing;
-        const source_status = try read(i32, process, @intFromPtr(source), @offsetOf(Pane, "present_status"));
         key(first, c.VK_F8);
         const second = for (0..100) |_| {
             c.Sleep(50);
@@ -1222,7 +1224,10 @@ const AppTest = struct {
             status = try read(i32, process, @intFromPtr(pane), @offsetOf(Pane, "present_status"));
             if (c.GetParent(second) != target or c.GetPropW(second, pane_property) != pane) continue;
             if (status != 0) {
-                if (attempt + 1 != attempts or failure != 0 or status != c.DXGI_STATUS_OCCLUDED or source_status != status) continue;
+                if (attempt + 1 != attempts or failure != 0 or status != c.DXGI_STATUS_OCCLUDED) continue;
+                const source = c.GetPropW(first, pane_property) orelse continue;
+                const source_status = try read(i32, process, @intFromPtr(source), @offsetOf(Pane, "present_status"));
+                if (source_status != status or c.GetPropW(first, pane_property) != source) continue;
                 std.debug.print("tear-off: both swap chains returned DXGI_STATUS_OCCLUDED; no content present observed\n", .{});
                 _ = c.PostMessageW(target, c.WM_CLOSE, 0, 0);
                 return .occluded;

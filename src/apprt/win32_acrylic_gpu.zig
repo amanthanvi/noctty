@@ -63,9 +63,21 @@ pub fn ensureGL() Error!void {
     if (gl != null) return;
     const module = c.LoadLibraryExW(std.unicode.utf8ToUtf16LeStringLiteral("opengl32.dll"), null, c.LOAD_LIBRARY_SEARCH_SYSTEM32) orelse return lastError();
     defer _ = c.FreeLibrary(module);
-    var api: GL = undefined;
-    const names = .{ "wglGetProcAddress", "wglGetCurrentDC", "wglGetCurrentContext", "wglMakeCurrent", "wglCreateContext", "wglDeleteContext", "glGetIntegerv", "glIsEnabled", "glDisable", "glEnable", "glReadBuffer", "glFlush", "glGetError" };
-    inline for (@typeInfo(GL).@"struct".field_names, names) |field, name| @field(api, field) = try load(@FieldType(GL, field), module, name);
+    const api: GL = .{
+        .proc = try load(@FieldType(GL, "proc"), module, "wglGetProcAddress"),
+        .dc = try load(@FieldType(GL, "dc"), module, "wglGetCurrentDC"),
+        .context = try load(@FieldType(GL, "context"), module, "wglGetCurrentContext"),
+        .current = try load(@FieldType(GL, "current"), module, "wglMakeCurrent"),
+        .create = try load(@FieldType(GL, "create"), module, "wglCreateContext"),
+        .destroy = try load(@FieldType(GL, "destroy"), module, "wglDeleteContext"),
+        .integer = try load(@FieldType(GL, "integer"), module, "glGetIntegerv"),
+        .enabled = try load(@FieldType(GL, "enabled"), module, "glIsEnabled"),
+        .disable = try load(@FieldType(GL, "disable"), module, "glDisable"),
+        .enable = try load(@FieldType(GL, "enable"), module, "glEnable"),
+        .read = try load(@FieldType(GL, "read"), module, "glReadBuffer"),
+        .flush = try load(@FieldType(GL, "flush"), module, "glFlush"),
+        .get_error = try load(@FieldType(GL, "get_error"), module, "glGetError"),
+    };
     try pin(module);
     gl = api;
 }
@@ -91,10 +103,22 @@ const Interop = struct {
     status: *const fn (u32) callconv(.winapi) u32,
     blit: *const fn (i32, i32, i32, i32, i32, i32, i32, i32, u32, u32) callconv(.winapi) void,
     fn init() Error!Interop {
-        var api: Interop = undefined;
-        const names = .{ "wglDXOpenDeviceNV", "wglDXRegisterObjectNV", "wglDXUnregisterObjectNV", "wglDXLockObjectsNV", "wglDXUnlockObjectsNV", "wglDXCloseDeviceNV", "glGenRenderbuffers", "glGenFramebuffers", "glDeleteRenderbuffers", "glDeleteFramebuffers", "glBindFramebuffer", "glFramebufferRenderbuffer", "glCheckFramebufferStatus", "glBlitFramebuffer" };
-        inline for (@typeInfo(Interop).@"struct".field_names, names) |field, name| @field(api, field) = try proc(@FieldType(Interop, field), name);
-        return api;
+        return .{
+            .open = try proc(@FieldType(Interop, "open"), "wglDXOpenDeviceNV"),
+            .register = try proc(@FieldType(Interop, "register"), "wglDXRegisterObjectNV"),
+            .unregister = try proc(@FieldType(Interop, "unregister"), "wglDXUnregisterObjectNV"),
+            .lockObjects = try proc(@FieldType(Interop, "lockObjects"), "wglDXLockObjectsNV"),
+            .unlockObjects = try proc(@FieldType(Interop, "unlockObjects"), "wglDXUnlockObjectsNV"),
+            .close = try proc(@FieldType(Interop, "close"), "wglDXCloseDeviceNV"),
+            .genR = try proc(@FieldType(Interop, "genR"), "glGenRenderbuffers"),
+            .genF = try proc(@FieldType(Interop, "genF"), "glGenFramebuffers"),
+            .deleteR = try proc(@FieldType(Interop, "deleteR"), "glDeleteRenderbuffers"),
+            .deleteF = try proc(@FieldType(Interop, "deleteF"), "glDeleteFramebuffers"),
+            .bindF = try proc(@FieldType(Interop, "bindF"), "glBindFramebuffer"),
+            .attach = try proc(@FieldType(Interop, "attach"), "glFramebufferRenderbuffer"),
+            .status = try proc(@FieldType(Interop, "status"), "glCheckFramebufferStatus"),
+            .blit = try proc(@FieldType(Interop, "blit"), "glBlitFramebuffer"),
+        };
     }
 };
 const iid_device = std.os.windows.GUID.parse("{54ec77fa-1377-44e6-8c32-88fd5f44c84c}");

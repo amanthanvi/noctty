@@ -270,11 +270,12 @@ pub fn build(b: *std.Build) !void {
         const test_exe = files.addCopyFile(acrylic_test.getEmittedBin(), "acrylic-test.exe");
         if (acrylic_test.producesPdbFile()) _ = files.addCopyFile(acrylic_test.getEmittedPdb(), "acrylic-test.pdb");
         _ = files.addCopyFile(@import("src/build/AcrylicRuntime.zig").artifact(b, config.target), "TerminalThemeHelpers.dll");
-        const run = std.Build.Step.Run.create(b, "run native Acrylic tests");
+        const run = b.addRunArtifact(@import("src/build/AcrylicRuntime.zig").hostTool(b));
+        run.setName("run native Acrylic tests");
         run.has_side_effects = true;
         run.stdio = .inherit;
-        run.addFileArg(test_exe);
-        run.setEnvironmentVariable("NOCTTY_ACRYLIC_NATIVE_TEST", "1");
+        run.addArg("test-native");
+        run.addFileArg2(test_exe, .{ .make_absolute = true });
         run.step.dependOn(&files.step);
         const native_step = b.step("test-acrylic", "Test the native Acrylic scene on a private desktop");
         native_step.dependOn(&run.step);

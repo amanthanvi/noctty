@@ -19,10 +19,15 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     // Install paths are only resolved by Zig's make process, not configure.
-    if (args.len == 4 and std.mem.eql(u8, args[1], "test-app")) {
+    const test_app = args.len == 4 and std.mem.eql(u8, args[1], "test-app");
+    if (test_app or (args.len == 3 and std.mem.eql(u8, args[1], "test-native"))) {
         var environ = try init.environ_map.clone(allocator);
         try environ.put("NOCTTY_ACRYLIC_NATIVE_TEST", "1");
-        try environ.put("NOCTTY_ACRYLIC_TEST_APP", args[3]);
+        if (test_app) {
+            try environ.put("NOCTTY_ACRYLIC_TEST_APP", args[3]);
+        } else {
+            _ = environ.swapRemove("NOCTTY_ACRYLIC_TEST_APP");
+        }
         var child = try std.process.spawn(io, .{
             .argv = &.{args[2]},
             .environ_map = &environ,
@@ -64,7 +69,7 @@ pub fn main(init: std.process.Init) !void {
         temporary.close(io);
         cache.deleteTree(io, temporary_name) catch {};
     }
-    const archive = try cache.openFile(io, package_name, .{});
+    const archive = try cache.openFile(io, package_name, .{ .allow_directory = false });
     defer archive.close(io);
     var input_buffer: [4096]u8 = undefined;
     var reader = archive.reader(io, &input_buffer);
