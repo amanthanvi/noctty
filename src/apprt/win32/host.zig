@@ -7468,7 +7468,7 @@ pub const Host = struct {
         _ = sys.DrawTextW(hdc, std.unicode.utf8ToUtf16LeStringLiteral("A"), 1, &line, c.DT_CALCRECT | c.DT_SINGLELINE | c.DT_NOPREFIX);
         const text_h = @max(1, line.bottom - line.top);
         const pad_cap = @min(@divFloor(pane_w, 4), @divFloor(pane_h, 4));
-        const pad = @max(0, @min(self.scaled(5), pad_cap));
+        const pad = @max(0, @min(self.scaled(4), pad_cap));
         const max_text_w = @max(0, pane_w - pad * 2);
         var shown = win32_link_preview.middleEllipsis(wide_text, max_text_w, hdc, linkPreviewTextWidth, &self.link_preview_fitted);
         var size = win32_link_preview.Size{
@@ -7522,8 +7522,8 @@ pub const Host = struct {
         defer _ = sys.DestroyWindow(parent);
         var host: Host = .{ .app = undefined, .id = 1 };
         const corner = host.previewCorner(200, 24);
-        try std.testing.expectEqual(@as(i32, 18), corner.diameter);
-        try std.testing.expectEqual(@as(i32, -9), corner.rect.left);
+        try std.testing.expectEqual(@as(i32, 12), corner.diameter);
+        try std.testing.expectEqual(@as(i32, -6), corner.rect.left);
         const banner = try createTestChromeChild(parent, prompt_label_class);
         const preview = try createTestChromeChild(parent, prompt_label_class);
         var placement: ChildPlacement = .{};
@@ -7556,7 +7556,8 @@ pub const Host = struct {
     const Corner = struct { rect: RECT, diameter: i32 };
 
     fn previewCorner(self: *const Host, width: i32, height: i32) Corner {
-        const r = @min(self.scaled(9), @divFloor(@min(width, height), 2));
+        // DESIGN.md: 6 px corners for overlays.
+        const r = @min(self.scaled(6), @divFloor(@min(width, height), 2));
         return .{ .rect = .{
             .left = if (self.link_preview_fit.side == .left) -r else 0,
             .top = 0,
@@ -7649,7 +7650,7 @@ pub const Host = struct {
         defer _ = sys.SetBkMode(hdc, prev_bk_mode);
         const prev_color = sys.SetTextColor(hdc, theme.overlay_label_fg);
         defer _ = sys.SetTextColor(hdc, prev_color);
-        const pad = @min(self.scaled(5), @divFloor(@min(width, height), 4));
+        const pad = @min(self.scaled(4), @divFloor(@min(width, height), 4));
         const shown = self.link_preview_fitted[0..self.link_preview_units];
         var text_rect = RECT{
             .left = client.left + pad,
