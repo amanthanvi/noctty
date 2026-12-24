@@ -564,6 +564,9 @@ pub const PaneDividerDrag = struct {
     /// pointer, and a pointer back at the press gives `start_ratio` exactly,
     /// which a round trip through the rounded pixel position would not.
     press_along: i32,
+    /// The pointer's coordinate at the last step. A release there takes no
+    /// further one, which would read Alt again and move what is on screen.
+    last_along: i32,
     /// While it holds another divider, that one's pixel decides instead.
     magnet: PaneDividers.Magnet = .{},
     /// The pointer's distance from the divider's position at the press,
@@ -12143,9 +12146,10 @@ pub const Host = struct {
             },
             c.WM_LBUTTONUP => {
                 if (self.pane_divider_drag == null and !self.pane_divider_button_held) return false;
-                if (self.pane_divider_drag != null) {
+                if (self.pane_divider_drag) |drag| {
                     const content = self.paneDividerContent();
-                    if (content) |area| self.dragPaneDivider(area, paneDividerClientPoint(lParam));
+                    const point = paneDividerClientPoint(lParam);
+                    if (content) |area| if (paneDividerAlong(drag.layout, point) != drag.last_along) self.dragPaneDivider(area, point);
                     self.finishPaneDividerDrag(content);
                 }
                 // Before the capture goes: `ReleaseCapture` sends
@@ -12213,6 +12217,7 @@ pub const Host = struct {
             .layout = found.layout,
             .start_ratio = start_ratio,
             .press_along = along,
+            .last_along = along,
             .press_sequence = self.app.next_undo_sequence,
             .generation = tab.tree.generation,
             .grab_offset = along - found.position,
@@ -12291,6 +12296,7 @@ pub const Host = struct {
             return;
         }
         const along = paneDividerAlong(drag.layout, point);
+        drag.last_along = along;
         const same_content = paneDividerSameRect(content, drag.anchor_content);
         const at_press = same_content and along == drag.press_along and drag.anchor_along == drag.press_along;
         if (at_press or !same_content) drag.magnet = .{};

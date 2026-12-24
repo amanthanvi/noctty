@@ -20037,6 +20037,20 @@ test "win32 pane divider drag snaps, lets go for Alt, and gets its start back at
     try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&w.host, w.lower));
 }
 
+test "win32 pane divider release keeps what is on screen when Alt changed after the last move" {
+    for ([_]bool{ true, false }, [_]i32{ 405, 400 }) |alt, shown| {
+        var w: PaneSnapTest = undefined;
+        try w.init(0.5, 0.25, 200);
+        defer w.deinit();
+        w.host.test_pane_divider_content = w.content;
+        w.alt(alt);
+        try w.expectMove(405, shown);
+        w.alt(!alt);
+        try std.testing.expect(w.host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, 405 | (450 << 16)));
+        try std.testing.expectEqual(shown, w.position());
+    }
+}
+
 test "win32 pane divider holds its snap at the press once the content moved" {
     var w: PaneSnapTest = undefined;
     // The target is at 408, the press at 400.
