@@ -1062,15 +1062,6 @@ pub const App = struct {
     /// Whether the current core-app tick already spent its one synchronous
     /// renderer paint. See `rendererTickRepaintMode`.
     renderer_sync_paint_spent: bool = false,
-    /// Hyperlink hover-dwell tracker, meant to be reset via `dismiss()`
-    /// whenever focus leaves a surface or a click arrives.
-    ///
-    /// Not driven yet: initialized here and in a test, but nothing calls
-    /// `onMouseMove`, `tick` or `dismiss` outside its own tests, and the
-    /// core's `mouse_over_link` action is a no-op in `performAction`. There is
-    /// no link-preview tooltip on Windows (docs/status.md, "Link previews");
-    /// wiring one is the work this field waits for.
-    link_hover_tracker: win32_link_preview.HoverTracker = undefined,
     /// Windows Action Center toast notifier. `null` when WinRT init
     /// fails (e.g. corporate lockdown, missing combase.dll), in which
     /// case `notifications` falls back to the in-app banner path. One
@@ -1448,7 +1439,6 @@ pub const App = struct {
             .queryEndSession = &settingsQueryEndSessionThunk,
             .endSession = &settingsEndSessionThunk,
         });
-        self.link_hover_tracker = win32_link_preview.HoverTracker.init();
         // The D3D11/DirectComposition/DirectWrite shell compositor is not
         // started: the backend gets no driver and no capability probe, so it
         // stays in its fallback state and the attach, resize and render
@@ -1802,6 +1792,9 @@ pub const App = struct {
             self.applyPendingProfileDiscovery();
             self.recoverLostUpdateCompletion();
 
+            // Only here, outside core input handlers and nested modal pumps,
+            // may a link action create a window or call into accessibility.
+            for (self.registry.hosts.items) |host| host.flushLinkPreview();
             const result = sys.GetMessageW(&msg, null, 0, 0);
             if (result == -1) return lastError();
             if (result == 0) break;
@@ -1900,6 +1893,31 @@ pub const App = struct {
         dispatched,
     };
 
+    // Search edits and other native controls bypass the terminal key path.
+    // Observe modifier transitions before dispatch can move or close a pane.
+    pub fn refreshHoveredLink(self: *App, hwnd: ?HWND, message: UINT, vk: WPARAM) void {
+        switch (message) {
+            c.WM_KEYDOWN, c.WM_KEYUP, c.WM_SYSKEYDOWN, c.WM_SYSKEYUP => {},
+            else => return,
+        }
+        switch (vk) {
+            c.VK_SHIFT, c.VK_CONTROL, c.VK_MENU, c.VK_LWIN, c.VK_RWIN, c.VK_LSHIFT...c.VK_RMENU => {},
+            else => return,
+        }
+        if (hwnd == null) return;
+        // A different top-level window can own keyboard focus. Sample
+        // the modifiers once, only if a hovered pane needs them.
+        var mods: ?input.Mods = null;
+        for (self.registry.hosts.items) |host| {
+            const pane = host.link_hover_surface orelse continue;
+            // Even the recipient can consume the key before its normal
+            // modifier update (a binding or keyboard action mode).
+            if (!pane.core_initialized) continue;
+            if (mods == null) mods = @import("input.zig").currentMods();
+            pane.core_surface.refreshLinkModifiers(mods.?, .key);
+        }
+    }
+
     /// What the loop does with a message once its thread timers had theirs:
     /// global hotkeys, the keys of a split divider drag, a tab drag's Esc
     /// and a tab's held release, the Settings window's dialog manager, and
@@ -1907,6 +1925,7 @@ pub const App = struct {
     /// `DispatchMessageW`. Everything before translation sees the message
     /// with its window (`msg.hwnd`), as an IME's key lookup needs.
     pub fn routeLoopMessage(self: *App, msg: *MSG) LoopRoute {
+        self.refreshHoveredLink(msg.hwnd, msg.message, msg.wParam);
         if (msg.message == c.WM_HOTKEY) {
             _ = self.takeGlobalHotkey(@intCast(msg.wParam));
             return .taken;
@@ -5274,7 +5293,7 @@ pub const App = struct {
                 return true;
             },
 
-            .present_terminal, .color_change, .mouse_over_link => {
+            .present_terminal, .color_change => {
                 if (action == .present_terminal) {
                     if (self.registry.findSurfaceForTarget(target)) |surface| {
                         surface.present();
@@ -5282,6 +5301,13 @@ pub const App = struct {
                     }
                     return false;
                 }
+                return true;
+            },
+
+            .mouse_over_link => {
+                const surface = self.registry.findSurfaceForTarget(target) orelse return false;
+                const host = surface.host orelse return false;
+                host.setLinkPreview(surface, value.url);
                 return true;
             },
 
@@ -11224,17 +11250,13 @@ pub const App = struct {
         return try prepareWin32LocalFile(alloc, local_path);
     }
 
-    /// Upstream's UntrustedURL.isUnsafeCharacter set: controls, and the
-    /// invisible, bidi and line-separator characters that can disguise part
-    /// of a target. Check the raw target, before percent-encoding can hide
+    /// No `isUnsafeDisplayScalar` character, which can disguise part of a
+    /// target. Check the raw target, before percent-encoding can hide
     /// them, and a decoded file path. Invalid UTF-8 is refused too.
     fn isSafeLinkText(text: []const u8) bool {
         const view = std.unicode.Utf8View.init(text) catch return false;
         var it = view.iterator();
-        while (it.nextCodepoint()) |cp| switch (cp) {
-            0x00...0x1F, 0x7F...0x9F, 0x061C, 0x200B...0x200F, 0x202A...0x202E, 0x2066...0x2069, 0x2028...0x2029, 0x2060, 0xFEFF => return false,
-            else => {},
-        };
+        while (it.nextCodepoint()) |cp| if (win32_link_preview.isUnsafeDisplayScalar(cp)) return false;
         return true;
     }
 
