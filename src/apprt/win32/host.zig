@@ -12317,9 +12317,8 @@ pub const Host = struct {
             }
             const raw = along - drag.grab_offset;
             const bypass = keyPressed(c.VK_MENU);
-            if (drag.magnet.target(&tab.tree, spatial, area, found, raw, self.current_dpi, bypass)) |pixel| {
-                if (PaneDividers.snapRatio(alloc, &tab.tree, area, found, pixel, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return) |snapped| break :ratio snapped;
-                drag.magnet = .{};
+            if (drag.magnet.target(&tab.tree, spatial, area, found, drag.bounds, raw, self.current_dpi, bypass)) |pixel| {
+                break :ratio PaneDividers.snapRatio(alloc, &tab.tree, area, found, pixel, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return;
             }
             const want = drag.anchor_ratio + @as(f32, @floatFromInt(along - drag.anchor_along)) / span;
             break :ratio PaneDividers.stepRatio(alloc, &tab.tree, area, found, want, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return;

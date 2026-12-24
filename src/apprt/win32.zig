@@ -20048,14 +20048,6 @@ test "win32 pane divider holds its snap at the press once the content moved" {
     try w.expectMove(400, 408);
 }
 
-test "win32 pane divider does not snap to one past its smallest pane" {
-    var w: PaneSnapTest = undefined;
-    // The target is at 36, and a drag leaves a pane 40 px.
-    try w.init(0.045, 0.25, 200);
-    defer w.deinit();
-    try w.expectMove(42, 42);
-}
-
 test "win32 pane divider drag resizes the split live and its release clears the history once" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
