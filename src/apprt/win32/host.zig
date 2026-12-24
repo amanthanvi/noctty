@@ -5363,6 +5363,19 @@ pub const Host = struct {
         try std.testing.expectEqual(@as(f16, 0.25), ratio.*);
     }
 
+    test "a snapped divider holds at the press coordinate once the content moved under the drag" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var w: SnapDragTest = undefined;
+        // The target is at 408, the press at 400.
+        try w.init(0.51, 0.5, 400);
+        defer w.deinit();
+        // An overlay opens above the panes, and the drag re-anchors.
+        w.content.top = 58;
+        try std.testing.expectEqual(@as(i32, 408), try w.move(404));
+        try std.testing.expectEqual(@as(i32, 408), try w.move(400));
+        try std.testing.expectEqual(@as(i32, 408), try w.move(399));
+    }
+
     test "showing a zoomed tab keeps its other panes hidden until a layout places them" {
         if (builtin.os.tag != .windows) return error.SkipZigTest;
         try runOnPrivateDesktop(shownZoomedTabTestBody);
@@ -12377,8 +12390,9 @@ pub const Host = struct {
         }
         const along = paneDividerAlong(drag.layout, point);
         const same_content = paneDividerSameRect(content, drag.anchor_content);
-        if (along == drag.press_along or !same_content) drag.magnet = .{};
-        const ratio = if (same_content and along == drag.press_along and drag.anchor_along == drag.press_along) drag.start_ratio else ratio: {
+        const at_press = same_content and along == drag.press_along and drag.anchor_along == drag.press_along;
+        if (at_press or !same_content) drag.magnet = .{};
+        const ratio = if (at_press) drag.start_ratio else ratio: {
             // 0.15's `stackFallback(2048, ...)`: 0.17's BufferFirstAllocator.
             var fallback_buf: [2048]u8 = undefined;
             var fallback: std.heap.BufferFirstAllocator = .init(&fallback_buf, self.app.core_app.alloc);
