@@ -734,6 +734,9 @@ Each item names an area file and the paths and symbols its entries cover.
   build mode the soak, working-set, PKG-23 and frame-pacing harnesses read
   from a copy's own `+version` (`Get-VersionBuildMode`, its contract
   `Contracts.98-HarnessBuildMode.ps1`),
+  the direct-update contract's syntax checks
+  (`test/windows/direct-update-contract.ps1` `Get-AstTypeCheck` and
+  `Get-DirectUpdateProblems`),
   the hidden-desktop GUI suite
   (`test/windows/gui-hidden-runner.ps1` and its process audit: `JobWatch`
   and its stop, `NoteStop` and `StopRunJob`; `OpenJoiner`, `GoneBeforeStop`,
