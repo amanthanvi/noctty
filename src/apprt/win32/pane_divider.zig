@@ -164,7 +164,8 @@ pub fn For(comptime Tree: type) type {
         /// (`alignable`).
         pub const Magnet = struct {
             held: ?i32 = null,
-            /// The divider's position at the press.
+            /// The divider's position at the press, until the pointer leaves
+            /// it, Alt bypasses or the drag re-anchors.
             start: ?i32 = null,
 
             /// Keep the current target until the pointer leaves the wider
@@ -184,11 +185,12 @@ pub fn For(comptime Tree: type) type {
             ) ?i32 {
                 const previous = self.held;
                 self.held = null;
+                const slip = if (self.start) |at| !bypass and @abs(raw - at) <= win32_chrome_state.scaled(snap_slip_dip, dpi) else false;
+                if (!slip) self.start = null;
                 if (bypass) return null;
                 const lowest = origin(dragged) + win32_layout.roundedSlotPixel(bounds.lo, bounds.extent);
                 const highest = origin(dragged) + win32_layout.roundedSlotPixel(bounds.hi, bounds.extent);
                 const leave = win32_chrome_state.scaled(snap_hold_dip, dpi);
-                const slip = if (self.start) |at| @abs(raw - at) <= win32_chrome_state.scaled(snap_slip_dip, dpi) else false;
                 var best: u32 = if (slip) 0 else @intCast(win32_chrome_state.scaled(snap_dip, dpi) + 1);
                 for (tree.nodes, 0..) |node, i| {
                     if (node != .split or node.split.layout != dragged.layout) continue;

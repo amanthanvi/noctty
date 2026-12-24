@@ -20077,6 +20077,33 @@ test "win32 pane divider press that slips neither snaps the divider nor frees on
     }
 }
 
+test "win32 pane divider start is a target again once the pointer left the press" {
+    var w: PaneSnapTest = undefined;
+    try w.init(0.5, 0.5, 400);
+    defer w.deinit();
+    try w.expectMove(500, 500);
+    try w.expectMove(402, 400);
+    // Back at the press itself, the divider that lined up there is held.
+    try w.expectMove(500, 500);
+    try w.expectMove(400, 400);
+    try w.expectMove(407, 400);
+}
+
+test "win32 pane divider press is over once Alt or a re-anchor ends it" {
+    for ([_]bool{ true, false }) |alt| {
+        var w: PaneSnapTest = undefined;
+        // The target is at 404.
+        try w.init(0.505, 0.5, 400);
+        defer w.deinit();
+        if (alt) {
+            w.alt(true);
+            try w.expectMove(401, 401);
+            w.alt(false);
+        } else w.content.top = 58;
+        try w.expectMove(402, 404);
+    }
+}
+
 test "win32 pane divider drag resizes the split live and its release clears the history once" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 

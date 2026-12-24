@@ -12301,7 +12301,7 @@ pub const Host = struct {
         drag.last_along = along;
         const same_content = paneDividerSameRect(content, drag.anchor_content);
         const at_press = same_content and along == drag.press_along;
-        if (at_press) drag.magnet.held = drag.magnet.start;
+        if (at_press) drag.magnet.held = along - drag.grab_offset;
         const ratio = if (at_press) drag.start_ratio else ratio: {
             // 0.15's `stackFallback(2048, ...)`: 0.17's BufferFirstAllocator.
             var fallback_buf: [2048]u8 = undefined;
@@ -12323,6 +12323,7 @@ pub const Host = struct {
                 drag.anchor_along = along;
                 drag.anchor_content = content;
                 drag.press_along = null;
+                drag.magnet.start = null;
             }
             const raw = along - drag.grab_offset;
             const bypass = keyPressed(c.VK_MENU);
