@@ -5376,6 +5376,16 @@ pub const Host = struct {
         try std.testing.expectEqual(@as(i32, 408), try w.move(399));
     }
 
+    test "a divider does not snap to one past its smallest pane" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var w: SnapDragTest = undefined;
+        // The target is at 36, and a drag leaves a pane 40 px.
+        try w.init(0.045, 0.25, 200);
+        defer w.deinit();
+        try std.testing.expectEqual(@as(i32, 42), try w.move(42));
+        try std.testing.expectEqual(@as(i32, 46), try w.move(46));
+    }
+
     test "showing a zoomed tab keeps its other panes hidden until a layout places them" {
         if (builtin.os.tag != .windows) return error.SkipZigTest;
         try runOnPrivateDesktop(shownZoomedTabTestBody);
@@ -12416,7 +12426,8 @@ pub const Host = struct {
             const raw = along - drag.grab_offset;
             const bypass = keyPressed(c.VK_MENU);
             if (drag.magnet.target(&tab.tree, spatial, area, found, raw, self.current_dpi, bypass)) |pixel| {
-                break :ratio PaneDividers.snapRatio(alloc, &tab.tree, area, found, pixel, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return;
+                if (PaneDividers.snapRatio(alloc, &tab.tree, area, found, pixel, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return) |snapped| break :ratio snapped;
+                drag.magnet = .{};
             }
             const want = drag.anchor_ratio + @as(f32, @floatFromInt(along - drag.anchor_along)) / span;
             break :ratio PaneDividers.stepRatio(alloc, &tab.tree, area, found, want, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return;

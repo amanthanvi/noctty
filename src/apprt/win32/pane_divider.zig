@@ -310,11 +310,14 @@ pub fn For(comptime Tree: type) type {
         /// The ratio that puts `found`'s divider on `pixel`, a `Magnet`
         /// target, or as near as an f16 gets. The layout rounds the slots to
         /// f16 again, which can land the first ratio pixels off, so this
-        /// steps on toward the target and keeps the closest.
-        pub fn snapRatio(alloc: std.mem.Allocator, tree: *Tree, content: Rect, found: Divider, pixel: i32, bounds: Bounds, start_ratio: f16, min_px: i32) std.mem.Allocator.Error!f16 {
+        /// steps on toward the target and keeps the closest. Null when the
+        /// pixel is out of `bounds`: held there, the divider would stick to
+        /// its wall while the pointer moves.
+        pub fn snapRatio(alloc: std.mem.Allocator, tree: *Tree, content: Rect, found: Divider, pixel: i32, bounds: Bounds, start_ratio: f16, min_px: i32) std.mem.Allocator.Error!?f16 {
             const entry = tree.nodes[found.handle.idx()].split.ratio;
             defer tree.resizeInPlace(found.handle, entry);
             var want = @as(f32, @floatFromInt(pixel - origin(found))) / @as(f32, @floatFromInt(splitExtent(found)));
+            if (want < bounds.lo or want > bounds.hi) return null;
             var closest = entry;
             var least: u32 = std.math.maxInt(u32);
             for (0..snap_tries) |_| {
@@ -1385,7 +1388,7 @@ test "pane divider snap lands on the target's pixel, or as near as an f16 ratio 
         defer spatial.deinit(testing.allocator);
         const found = Dividers.divider(&tree, spatial, content, inner, 0).?;
         const bounds = Dividers.ratioBounds(&tree, spatial, content, found, 40).?;
-        const ratio = try Dividers.snapRatio(testing.allocator, &tree, content, found, case.target, bounds, 0.5, 40);
+        const ratio = try Dividers.snapRatio(testing.allocator, &tree, content, found, case.target, bounds, 0.5, 40) orelse return error.TestOutOfReach;
         try testing.expectEqual(@as(f16, 0.5), tree.nodes[inner.idx()].split.ratio);
         tree.resizeInPlace(inner, ratio);
         defer tree.resizeInPlace(inner, 0.5);
