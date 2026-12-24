@@ -3865,7 +3865,9 @@ pub const App = struct {
     /// once, which heals a list that was slow once, then one per interval.
     /// The jump list's retries, a directory report and the menu or palette
     /// opening all ask, so a slow file costs at most seven in any minute.
+    /// One that is running is joined, which starts nothing and costs none.
     pub fn profileRetryDue(self: *App, now_ms: u64) bool {
+        if (self.delivery) |delivery| if (delivery.profiles_running.load(.acquire)) return true;
         const spent_until = @max(self.profile_retries_spent_until_ms, now_ms);
         if (spent_until - now_ms > (profile_retry_burst - 1) * profile_retry_interval_ms) return false;
         self.profile_retries_spent_until_ms = spent_until + profile_retry_interval_ms;

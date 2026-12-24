@@ -2864,6 +2864,14 @@ test "win32 an incomplete discovery does not take profiles away from the list a 
 test "win32 an incomplete profile list is asked for again three times at once, then once every 15 seconds" {
     var app: App = undefined;
     app.profile_retries_spent_until_ms = 0;
+    // While a discovery runs, asking joins it: that starts nothing, so it
+    // costs no retry, however often the jump list's timer or a window asks.
+    const delivery = try AppDelivery.create();
+    defer delivery.release();
+    app.delivery = delivery;
+    delivery.profiles_running.store(true, .release);
+    for (0..9) |_| try std.testing.expect(app.profileRetryDue(1_000_000));
+    delivery.profiles_running.store(false, .release);
     // The jump list's start-up retries, 500 ms apart, all run: a list that
     // was slow once heals in a couple of seconds.
     var ms: u64 = 500;

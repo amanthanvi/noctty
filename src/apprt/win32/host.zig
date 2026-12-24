@@ -5968,9 +5968,7 @@ pub const Host = struct {
     pub fn retryIncompleteProfilesAt(self: *Host, now_ms: u64) void {
         if (self.profiles == null or self.profiles_complete or self.profiles_requested) return;
         if (self.adoptProfilesFromAnotherHost(true)) return;
-        // A discovery that is running is joined, which starts nothing.
-        const running = if (self.app.delivery) |delivery| delivery.profiles_running.load(.acquire) else false;
-        if (!running and !self.app.profileRetryDue(now_ms)) return;
+        if (!self.app.profileRetryDue(now_ms)) return;
         self.profiles_requested = self.app.startProfileDiscovery(false);
     }
 
