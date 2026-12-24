@@ -4,12 +4,18 @@
 [CmdletBinding()]
 param()
 $ErrorActionPreference='Stop'
+# FindAll calls its predicate for every node below the one searched. Bind the type
+# check in .NET, so PowerShell runs only for the nodes of the type asked for.
+function Get-AstTypeCheck([type] $Type) {
+    return [type].GetMethod('IsInstanceOfType').CreateDelegate([Func[Management.Automation.Language.Ast,bool]],$Type)
+}
 function Get-DirectUpdateProblems([string] $Text) {
     $tokens=$null; $errors=$null
     $null=[Management.Automation.Language.Parser]::ParseInput($Text,[ref]$tokens,[ref]$errors)
     if($errors.Count){throw 'The acceptance harness does not parse'}
     $active=[Text.StringBuilder]::new($Text)
-    foreach($token in @($tokens | Where-Object { $_.Kind -in @('Comment','HereStringLiteral','HereStringExpandable') } | Sort-Object { $_.Extent.StartOffset } -Descending)){
+    $inert=foreach($token in $tokens){if($token.Kind -in @('Comment','HereStringLiteral','HereStringExpandable')){$token}}
+    foreach($token in @($inert | Sort-Object { $_.Extent.StartOffset } -Descending)){
         $null=$active.Remove($token.Extent.StartOffset,$token.Extent.EndOffset-$token.Extent.StartOffset)
     }
     $code=$active.ToString()
@@ -49,6 +55,9 @@ function Get-DirectUpdateProblems([string] $Text) {
     # Fixture here-strings are later written as scripts: scan ALL original text.
     if($Text -match '(?i)\b(?:Start-Process|Invoke-Item|Invoke-Expression|iex|Set-Clipboard|Get-Clipboard|Import-Certificate|Set-AuthenticodeSignature)\b|--clobber|gh\s+release\s+(?:create|edit|upload)|Remove-Item|\[System\.Windows\.Forms\.Clipboard\]'){ $problems.Add('ForbiddenOperation') }
     $ast=[Management.Automation.Language.Parser]::ParseInput($Text,[ref]$tokens,[ref]$errors)
+    function NodesOf([type] $Type){return $ast.FindAll((Get-AstTypeCheck $Type),$true)}
+    $isVariable=Get-AstTypeCheck ([Management.Automation.Language.VariableExpressionAst])
+    function NamesVariable($Node,[string] $Pattern){foreach($v in $Node.FindAll($isVariable,$true)){if($v.VariablePath.UserPath -imatch $Pattern){return $true}};return $false}
     function Shape($Node) {
         if($null -eq $Node){return ''}
         return [regex]::Replace($Node.Extent.Text,'[ \t\r\n]+',' ').Trim([char[]]" `t`r`n")
@@ -86,9 +95,9 @@ function Get-DirectUpdateProblems([string] $Text) {
         StubLoadApi=@('Get-StubLoadError','[DirectUpdateUi]::StubLoadError($Path)')
     }
     foreach($entry in $guardStatements.GetEnumerator()){Need $entry.Key (Direct (Function-Statements $entry.Value[0]) $entry.Value[1])}
-    $functions=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst]},$true))
+    $functions=@(NodesOf ([Management.Automation.Language.FunctionDefinitionAst]))
     Need FunctionDefinitions (@($functions | Where-Object {-not [object]::ReferenceEquals($_.Parent,$ast.EndBlock)}).Count -eq 0 -and @($functions | Group-Object { $_.Name -replace '^(?i:global|script|local|private):','' } | Where-Object Count -GT 1).Count -eq 0)
-    $traps=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.TrapStatementAst]},$true))
+    $traps=@(NodesOf ([Management.Automation.Language.TrapStatementAst]))
     Need TrapExit ($traps.Count -eq 1 -and [object]::ReferenceEquals($traps[0].Parent,$ast.EndBlock) -and (Same $traps[0].Body.Statements[-1] 'break') -and @($traps[0].FindAll({param($n) $n -is [Management.Automation.Language.ContinueStatementAst] -or $n -is [Management.Automation.Language.ReturnStatementAst] -or $n -is [Management.Automation.Language.ExitStatementAst]},$true)).Count -eq 0)
     Need RejectedJournal (Direct (Function-Statements 'Assert-RejectedCopy') '$State=Get-UpdateState $Root -RequireReadable')
     $clipboardTry=@((Function-Statements 'Invoke-ClipboardPositive') | Where-Object {$_ -is [Management.Automation.Language.TryStatementAst]}) | Select-Object -First 1
@@ -106,20 +115,21 @@ function Get-DirectUpdateProblems([string] $Text) {
     Need MesaPins (Direct (Function-Statements 'Add-HostedMesa') '$pins=@{ x64=''11dc079e356f33ce2ff84aa399c975da1a7bdd4c470f6eef4cf359ad8b9ca80f'' arm64=''067f3aca687fbf5afc8a1f41487bd051487d964d6c1686757a4d8ee6a2d3b901'' }')
     $mesaParameter=@($ast.ParamBlock.Parameters | Where-Object {$_.Name.VariablePath.UserPath -ieq 'HostedMesa'})
     Need MesaOptIn ($mesaParameter.Count -eq 1 -and $null -eq $mesaParameter[0].DefaultValue -and @($mesaParameter[0].Attributes | Where-Object {$_.TypeName.FullName -ieq 'switch'}).Count -eq 1)
-    $definitions=@($ast.FindAll({param($n)
-        ($n -is [Management.Automation.Language.AssignmentStatementAst] -and @($n.Left.FindAll({param($v) $v -is [Management.Automation.Language.VariableExpressionAst] -and $v.VariablePath.UserPath -imatch '(^|:)ephemeral$'},$true)).Count -gt 0) -or
-        ($n -is [Management.Automation.Language.ForEachStatementAst] -and $n.Variable.VariablePath.UserPath -imatch '(^|:)ephemeral$') -or
-        ($n -is [Management.Automation.Language.ParameterAst] -and $n.Name.VariablePath.UserPath -imatch '(^|:)ephemeral$') -or
-        ($n -is [Management.Automation.Language.UnaryExpressionAst] -and $n.TokenKind -in @('PostfixPlusPlus','PostfixMinusMinus','PlusPlus','MinusMinus') -and $n.Child.Extent.Text -imatch 'ephemeral')
-    },$true))
+    $definitions=@(
+        NodesOf ([Management.Automation.Language.AssignmentStatementAst]) | Where-Object {NamesVariable $_.Left '(^|:)ephemeral$'}
+        NodesOf ([Management.Automation.Language.ForEachStatementAst]) | Where-Object {$_.Variable.VariablePath.UserPath -imatch '(^|:)ephemeral$'}
+        NodesOf ([Management.Automation.Language.ParameterAst]) | Where-Object {$_.Name.VariablePath.UserPath -imatch '(^|:)ephemeral$'}
+        NodesOf ([Management.Automation.Language.UnaryExpressionAst]) | Where-Object {$_.TokenKind -in @('PostfixPlusPlus','PostfixMinusMinus','PlusPlus','MinusMinus') -and $_.Child.Extent.Text -imatch 'ephemeral'}
+    )
     Need EphemeralDefinition ($definitions.Count -eq 1 -and [object]::ReferenceEquals($definitions[0].Parent,$ast.EndBlock) -and (Same $definitions[0] "`$ephemeral=`$env:GITHUB_ACTIONS -ceq 'true' -and `$env:RUNNER_ENVIRONMENT -ceq 'github-hosted'"))
     # The harness has no variable-mutator cmdlets/provider or PSVariable/ref use.
     # Refuse these indirect write mechanisms rather than guessing their arguments.
-    $references=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.ConvertExpressionAst] -and $n.Type.TypeName.FullName -ieq 'ref' -and @($n.Child.FindAll({param($v) $v -is [Management.Automation.Language.VariableExpressionAst] -and $v.VariablePath.UserPath -imatch '(^|:)ephemeral$'},$true)).Count -gt 0},$true))
-    Need EphemeralWrites ($references.Count -eq 0 -and $code -inotmatch '\b(?:Get|Set|New|Clear|Remove)-Variable\b|\b(?:gv|sv|set|nv|clv|rv)\s+|\bPSVariable\b|variable:' -and @($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandParameterAst] -and $n.ParameterName -imatch '^(?:OutVariable|PipelineVariable|ErrorVariable|WarningVariable|InformationVariable|ov|pv|ev|wv|iv)$'},$true)).Count -eq 0)
+    $references=@(NodesOf ([Management.Automation.Language.ConvertExpressionAst]) | Where-Object {$_.Type.TypeName.FullName -ieq 'ref' -and (NamesVariable $_.Child '(^|:)ephemeral$')})
+    $parameters=@(NodesOf ([Management.Automation.Language.CommandParameterAst]))
+    Need EphemeralWrites ($references.Count -eq 0 -and $code -inotmatch '\b(?:Get|Set|New|Clear|Remove)-Variable\b|\b(?:gv|sv|set|nv|clv|rv)\s+|\bPSVariable\b|variable:' -and @($parameters | Where-Object {$_.ParameterName -imatch '^(?:OutVariable|PipelineVariable|ErrorVariable|WarningVariable|InformationVariable|ov|pv|ev|wv|iv)$'}).Count -eq 0)
     function OutputBindingName([string] $Name){ -not [string]::IsNullOrEmpty($Name) -and ('OutVariable'.StartsWith($Name,[StringComparison]::OrdinalIgnoreCase) -or $Name -ieq 'ov') }
-    $bindings=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandParameterAst] -and (OutputBindingName $n.ParameterName)},$true))
-    $splatBindings=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.HashtableAst] -and @($n.KeyValuePairs | Where-Object {$_.Item1 -is [Management.Automation.Language.StringConstantExpressionAst] -and (OutputBindingName $_.Item1.Value)}).Count -gt 0},$true))
+    $bindings=@($parameters | Where-Object {OutputBindingName $_.ParameterName})
+    $splatBindings=@(NodesOf ([Management.Automation.Language.HashtableAst]) | Where-Object {@($_.KeyValuePairs | Where-Object {$_.Item1 -is [Management.Automation.Language.StringConstantExpressionAst] -and (OutputBindingName $_.Item1.Value)}).Count -gt 0})
     Need OutputVariableBinding ($bindings.Count -eq 0 -and $splatBindings.Count -eq 0)
     Need LegacyStatement (Direct $ast.EndBlock.Statements "if ([version]`$FromVersion -lt [version]'1.3.136' -and -not `$ephemeral) { throw 'Historical portable identity requires an ephemeral hosted runner' }")
     Need MesaStatement (Direct $ast.EndBlock.Statements "if(`$HostedMesa -and (-not `$ephemeral -or `$FromVersion -cne '1.3.125' -or `$TargetVersion -cne '1.3.137' -or `$Expected -cne 'Stub')){throw 'Mesa fixture requires hosted 1.3.125 to 1.3.137 stub acceptance'}")
@@ -148,10 +158,7 @@ function Get-DirectUpdateProblems([string] $Text) {
         (Direct $controllerWait.Body.Statements 'if([HiddenWin]::WaitForSingleObject($launch.process,250) -eq 0) { break }') -and
         (Direct $controllerWait.Body.Statements 'if([datetime]::UtcNow -ge $deadline) { throw ''Private driver timed out'' }') -and
         @($controllerWait.Body.FindAll({param($n) $n -is [Management.Automation.Language.ReturnStatementAst] -or $n -is [Management.Automation.Language.ExitStatementAst]},$true)).Count -eq 0)
-    $exitWrites=@($controller.FindAll({param($node)
-        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
-        @($node.Left.FindAll({param($target) $target -is [Management.Automation.Language.VariableExpressionAst] -and $target.VariablePath.UserPath -imatch '(^|:)exitCode$'},$true)).Count -gt 0
-    },$true))
+    $exitWrites=@($controller.FindAll((Get-AstTypeCheck ([Management.Automation.Language.AssignmentStatementAst])),$true) | Where-Object {NamesVariable $_.Left '(^|:)exitCode$'})
     Need ControllerExitSource ($exitReadIndex -ge 2 -and $exitReadIndex+1 -lt $controllerTryStatements.Count -and
         $controllerWait -is [Management.Automation.Language.DoWhileStatementAst] -and
         (Same $controllerTryStatements[$exitReadIndex-1] '[uint32]$code=1') -and
@@ -171,7 +178,7 @@ function Get-DirectUpdateProblems([string] $Text) {
     Need MesaCancellation (Direct (Function-Statements 'Add-HostedMesa') '$cancel=[Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSeconds))')
     $mesaTry=@((Function-Statements 'Add-HostedMesa') | Where-Object {$_ -is [Management.Automation.Language.TryStatementAst]}) | Select-Object -First 1
     Need MesaTimeout ((Direct $mesaTry.Body.Statements '$client.Timeout=[TimeSpan]::FromSeconds($TimeoutSeconds)') -and (Direct $mesaTry.Body.Statements '$bytes=$client.GetByteArrayAsync([Uri]$url,$cancel.Token).GetAwaiter().GetResult()'))
-    $loops=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.DoWhileStatementAst] -and (OutsideFunction $n)},$true))
+    $loops=@(NodesOf ([Management.Automation.Language.DoWhileStatementAst]) | Where-Object {OutsideFunction $_})
     $loop=if($loops.Count -eq 1){$loops[0]}else{$null}
     Need DefaultCall ($null -ne $loop -and (Same $loop.Body.Statements[0] 'Assert-NoDefaultWindows $job'))
     $ready=Find-If $loop.Body.Statements "Test-Path -LiteralPath (Join-Path `$Run 'driver-ready.json')"
@@ -196,21 +203,23 @@ function Get-DirectUpdateProblems([string] $Text) {
     Need FinalizeCall (Direct $rejected.ElseClause.Statements "Wait-Check 'target confirmed and helper finalized' { Test-FinalizedUpdate (Get-UpdateState `$script:install) `$script:states `$exe (Join-Path `$target 'noctty.exe') }")
     $stub=Find-If $rejected.ElseClause.Statements "`$Expected -ceq 'Stub'"
     Need InstalledStubCall (Direct $stub.Clauses[0].Item2.Statements "Assert-InstalledStub `$result (Join-Path `$script:install 'ghostty-vt.dll')")
-    $clipboardCalls=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Assert-ClipboardSequence' -and (OutsideFunction $n)},$true))
+    $commands=@(NodesOf ([Management.Automation.Language.CommandAst]))
+    $clipboardCalls=@($commands | Where-Object {$_.GetCommandName() -ceq 'Assert-ClipboardSequence' -and (OutsideFunction $_)})
     Need ClipboardCall ($clipboardCalls.Count -eq 1 -and (Same $clipboardCalls[0] 'Assert-ClipboardSequence $clipboardBefore $clipboardAfter') -and (InFinally $clipboardCalls[0].Parent))
-    $receiptCalls=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Write-IsolationReceipt' -and (OutsideFunction $n)},$true))
+    $receiptCalls=@($commands | Where-Object {$_.GetCommandName() -ceq 'Write-IsolationReceipt' -and (OutsideFunction $_)})
     Need HistoryReceiptCall ($receiptCalls.Count -eq 1 -and (Same $receiptCalls[0] 'Write-IsolationReceipt $historyGuard $isolation') -and (InFinally $receiptCalls[0].Parent))
-    $writer=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Write-IsolationReceipt'},$true)) | Select-Object -First 1
+    $writer=@($functions | Where-Object {$_.Name -ceq 'Write-IsolationReceipt'}) | Select-Object -First 1
     Need HistoryCall (Direct $writer.Body.EndBlock.Statements 'try { Assert-WindowsHarnessHistoryGuard -Guard $historyGuard } catch { $historyFailure=$_ }')
-    $hostedIfs=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and (Same $n.Clauses[0].Item1 '$ephemeral') -and (OutsideFunction $n)},$true))
+    $hostedIfs=@(NodesOf ([Management.Automation.Language.IfStatementAst]) | Where-Object {(Same $_.Clauses[0].Item1 '$ephemeral') -and (OutsideFunction $_)})
     $hostedIf=if($hostedIfs.Count -eq 1){$hostedIfs[0]}else{$null}
     Need HostedWinSta0Call ($null -ne $hostedIf -and (InFinally $hostedIf) -and (Direct $hostedIf.Clauses[0].Item2.Statements '$isolation.HostedClipboardPositive=Invoke-HostedClipboardPositive $pwsh'))
-    $hostedFunction=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-HostedClipboardPositive'},$true)) | Select-Object -First 1
+    $hostedFunction=@($functions | Where-Object {$_.Name -ceq 'Invoke-HostedClipboardPositive'}) | Select-Object -First 1
     $hostedTry=@($hostedFunction.Body.EndBlock.Statements | Where-Object {$_ -is [Management.Automation.Language.TryStatementAst]}) | Select-Object -First 1
     Need HostedParentReader ((Direct $hostedTry.Body.Statements '$parentBefore=[HiddenWin]::GetClipboardSequenceNumber()') -and (Direct $hostedTry.Body.Statements '$parentAfter=[HiddenWin]::GetClipboardSequenceNumber()'))
     Need HostedVerdictCall (Direct $hostedTry.Body.Statements 'Assert-HostedClipboardControl $fact $parentBefore $parentAfter')
+    $called=@($commands | ForEach-Object {$_.GetCommandName()})
     foreach($name in @('Assert-NativeArchitecture','Assert-NewRun','Assert-DriverProfile','Assert-NoDefaultWindows','Assert-ClipboardSequence','Add-UpdateSample','Test-FinalizedUpdate','Assert-InstalledStub','Assert-RejectedCopy','Assert-SourceStub','Assert-LocalState')){
-        if(@($ast.FindAll({param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq $name},$true)).Count -eq 0){$problems.Add("MissingCall:$name")}
+        if($called -cnotcontains $name){$problems.Add("MissingCall:$name")}
     }
     return @($problems.ToArray())
 }
@@ -274,8 +283,9 @@ function Invoke-DirectUpdateVerdicts([string] $Text,[string] $Root) {
     $ast=[Management.Automation.Language.Parser]::ParseInput($Text,[ref]$tokens,[ref]$errors)
     if($errors.Count){throw 'Behavioural fixture must parse'}
     $names=@('Get-RunPath','New-DriverEnvironment','Test-WorkflowCredentialsAbsent','Get-UpdaterLogFact','Save-Receipt','Get-Sha','Get-Listing','Get-Stub','Assert-NativeArchitecture','Assert-NewRun','Assert-DriverProfile','Assert-NoDefaultWindows','Assert-ClipboardSequence','Add-UpdateSample','Test-FinalizedUpdate','Assert-InstalledStub','Get-SourceSnapshot','Assert-JournalKeys','Assert-JournalSchema','Get-JournalField','Get-UpdateState','Assert-RejectedCopy','Assert-SourceStub','Get-NocttyJumpList','Assert-LocalState','Write-IsolationReceipt','Assert-HostedClipboardControl')
+    $functions=@($ast.FindAll((Get-AstTypeCheck ([Management.Automation.Language.FunctionDefinitionAst])),$true))
     $definitions=foreach($name in $names){
-        $found=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true))
+        $found=@($functions | Where-Object {$_.Name -ceq $name})
         if($found.Count -ne 1){throw "Verdict definition is absent or ambiguous: $name"}
         $found[0].Extent.Text
     }
