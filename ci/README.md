@@ -319,8 +319,8 @@ Python suites and the live gate run in their existing steps.
 `Thread Gate Self-test` runs the full and appending modes on dispatch and on
 selected pull requests. Run 44983555494 cancelled the appending job at its
 185-minute limit and both full jobs at five hours. Since the shared source
-readers and tokens, both finish on a hosted runner (run 51264061830: 80 and
-242 minutes), but the full job has little margin under its 295-minute limit.
+readers and tokens, both finish on a hosted runner (run 51264061830: 84 and
+257 minutes), but the full job has little margin under its 295-minute limit.
 There is still no schedule; it returns with the sharding follow-up. A
 hosted run of these jobs that is cancelled measured nothing. The appending
 job alone is selected for a change confined to the live thread table,

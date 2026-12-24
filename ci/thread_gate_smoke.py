@@ -74,7 +74,8 @@ def check_inventory_failure(ci, work):
     real_open = open
 
     def fail_write(path, mode="r", *rest, **kw):
-        hit = mode in ("w", "x") and str(path).endswith(target)
+        # The staged summary must be created exclusively, so it fails only in "x" mode.
+        hit = mode == ("x" if target == ".tmp" else "w") and str(path).endswith(target)
         if hit and target == "-carriers.tsv":
             raise fault  # An inventory with no sites writes nothing to the last data file.
         f = real_open(path, mode, *rest, **kw)
@@ -86,7 +87,7 @@ def check_inventory_failure(ci, work):
     # Stop partway through a data file, at the last one, and partway through the
     # staged summary, each after a healthy run.
     for target in ("-tokens.tsv", "-carriers.tsv", ".tmp"):
-        fault = OSError(f"injected partial write to {target}")
+        fault = OSError(f"injected write failure in {target}")
         run(*inv, repo, prefix, table, rev)
         with patch.dict(os.environ, env, clear=True), patch.object(sys, "path", sys.path[:]), \
                 patch.object(sys, "argv", list(map(str, (inv[-1], repo, prefix, table, rev)))), \
