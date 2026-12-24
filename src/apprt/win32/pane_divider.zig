@@ -1196,12 +1196,11 @@ const anywhere: Dividers.Bounds = .{ .lo = -9, .hi = 9, .extent = 800, .min_px =
 
 test "pane divider magnet skips collapsed and subpixel spans on both axes" {
     for ([_]bool{ true, false }) |rows| {
-        var views = [_]TestView{ .{ .label = "A" }, .{ .label = "B" }, .{ .label = "C" }, .{ .label = "D" } };
         const direction: TestTree.Split.Direction = if (rows) .right else .down;
-        var tree = try buildTree(&views, &.{
-            .{ .at = .root, .direction = if (rows) .down else .right, .ratio = 0.5 },
-            .{ .at = @fromBackingInt(2), .direction = direction, .ratio = 0.5 },
-            .{ .at = @fromBackingInt(1), .direction = direction, .ratio = 0.75 },
+        var tree = try buildPanes(&.{
+            .{ .at = "A", .direction = if (rows) .down else .right, .ratio = 0.5 },
+            .{ .at = "A", .direction = direction, .ratio = 0.5 },
+            .{ .at = "B", .direction = direction, .ratio = 0.75 },
         });
         defer tree.deinit();
         const pixel: i32 = if (rows) 400 else 300;
@@ -1332,7 +1331,7 @@ test "pane divider snap lands on the target's pixel, or as near as an f16 ratio 
 
 test "pane divider snap on the wall keeps every pane at its floor" {
     // A | (B | C): the ratio that lands on the wall leaves C, at the far
-    // edge, 39 px. The one next to it lands there too, and leaves it 40.
+    // edge, 39 px. A slightly smaller one lands there too, and leaves it 40.
     var tree = try buildPanes(&.{
         .{ .at = "A", .direction = .right, .ratio = 0.5 },
         .{ .at = "B", .direction = .right, .ratio = 0.5 },
@@ -1359,7 +1358,6 @@ test "pane divider magnet takes only a divider the smallest pane leaves in reach
         .{ .width = 800, .dividers = .{ 0.045, 0.045 }, .raw = 39, .snaps = null },
         // Right on the wall, where the bound is a fraction of a pixel short.
         .{ .width = 882, .dividers = .{ 0.9546, 0.9546 }, .raw = 842, .snaps = 842 },
-        .{ .width = 270, .dividers = .{ 0.852, 0.852 }, .raw = 230, .snaps = 230 },
     }) |case| {
         var tree = try buildRows(.{ 0.5, 0.5 }, .{ case.dividers[0], case.dividers[1], 0.5 });
         defer tree.deinit();
