@@ -36,6 +36,11 @@ pub const grab_margin_dip: i32 = 3;
 /// never pushes it out to this minimum either (`minExtent`).
 pub const min_pane_dip: i32 = 40;
 
+/// How near (96 DPI) a dragged divider snaps to another, and how far the
+/// pointer then goes before it lets go: past the first, so it does not jitter.
+const snap_dip: i32 = 6;
+const snap_hold_dip: i32 = 10;
+
 pub fn grabMargin(dpi: u32) i32 {
     return win32_chrome_state.scaled(grab_margin_dip, dpi);
 }
@@ -179,8 +184,8 @@ pub fn For(comptime Tree: type) type {
                 const span = if (horizontal) content.height() else content.width();
                 const extent = if (horizontal) content.width() else content.height();
                 const offset = if (horizontal) content.left else content.top;
-                const enter = win32_chrome_state.scaled(6, dpi);
-                const leave = win32_chrome_state.scaled(10, dpi);
+                const enter = win32_chrome_state.scaled(snap_dip, dpi);
+                const leave = win32_chrome_state.scaled(snap_hold_dip, dpi);
                 var best: u32 = @intCast(enter + 1);
                 for (tree.nodes, slots, 0..) |node, candidate, i| {
                     if (node != .split or node.split.layout != dragged.layout) continue;

@@ -558,10 +558,13 @@ pub const PaneDividerDrag = struct {
     handle: SplitTreeSurface.Node.Handle,
     layout: SplitTreeSurface.Split.Layout,
     start_ratio: f16,
-    /// Moves normally follow the pointer delta from the press. While
-    /// snapped, the target pixel determines the ratio instead. Returning
-    /// to the press before a re-anchor restores start_ratio exactly.
+    /// The pointer's coordinate along the split's axis at the press. A move
+    /// puts the split at `start_ratio` plus the pointer's distance from here
+    /// over the split's extent, so the divider keeps its offset from the
+    /// pointer, and a pointer back at the press gives `start_ratio` exactly,
+    /// which a round trip through the rounded pixel position would not.
     press_along: i32,
+    /// While it holds another divider, that one's pixel decides instead.
     magnet: PaneDividers.Magnet = .{},
     /// The pointer's distance from the divider's position at the press,
     /// along the axis: where a re-anchor puts the divider.
