@@ -4,7 +4,7 @@ that binary sets its role when it runs, and every role-setting point in the bina
 on `main`'s first line, or a test edit point. An entry not in the binary is reported, not counted.
 
 Usage: python -I ci/thread_role_points.py <repo> <rev|-> <thread-entries.tsv> [--overlay DIR] [--verbose]
-  <rev> is read with `git show`; `-` reads the working tree under <repo>. The registry is the gate's reviewed
+  <rev> is read from Git blobs; `-` reads the working tree under <repo>. The registry is the gate's reviewed
   thread-entry list (file, function, api, target, runtime role, why), as `thread_gate15.py check` reads it.
 
 What it reads, from zigtok.py's token stream (installed beside it), so a comment or a line break hides nothing:
@@ -56,16 +56,15 @@ What it reads, from zigtok.py's token stream (installed beside it), so a comment
   spelling that name different functions).
 Exit 0 with RESULT PASS, 1 with RESULT FAIL, 2 on bad input.
 """
-import importlib.util
+import gc
 import os
 import re
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-_spec = importlib.util.spec_from_file_location("zigtok", os.path.join(os.path.dirname(os.path.abspath(__file__)), "zigtok.py"))
-zigtok = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(zigtok)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zigtok
+from zig_sources import read_sources
 
 for _stream in (sys.stdout, sys.stderr):
     _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -93,32 +92,6 @@ def die(msg):
     sys.exit(2)
 
 
-def read_tree(repo, rev, overlay):
-    texts = {}
-    if rev == "-":
-        base = os.path.join(repo, "src")
-        for root, _, names in os.walk(base):
-            for n in names:
-                if n.endswith(".zig"):
-                    p = os.path.join(root, n)
-                    texts[os.path.relpath(p, repo).replace("\\", "/")] = open(p, encoding="utf-8").read()
-    else:
-        out = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "--name-only", rev, "--", "src"], capture_output=True)
-        if out.returncode != 0:
-            die(f"git ls-tree {rev} failed")
-        for f in out.stdout.decode("utf-8").splitlines():
-            if f.endswith(".zig"):
-                texts[f] = subprocess.run(["git", "-C", repo, "show", f"{rev}:{f}"],
-                                          capture_output=True).stdout.decode("utf-8", "replace")
-    if overlay:
-        for root, _, names in os.walk(overlay):
-            for n in names:
-                if n.endswith(".zig"):
-                    p = os.path.join(root, n)
-                    texts[os.path.relpath(p, overlay).replace("\\", "/")] = open(p, encoding="utf-8").read()
-    return texts
-
-
 class File:
     """One file's tokens, functions and the facts the passes read."""
 
@@ -128,7 +101,8 @@ class File:
         self.fns = sorted(zigtok.functions_of_tokens(self.toks), key=lambda d: d["start"])
         n = len(self.toks)
         self.owner = [None] * n
-        self.in_test = [False] * n
+        # Each code token needs two flags, including in large source files.
+        self.in_test = bytearray(n)
         for k, d in enumerate(self.fns):
             lo, hi = max(d["start"], 0), min(d["end"], n - 1)
             if lo > hi:
@@ -137,7 +111,7 @@ class File:
             for q in range(lo, hi + 1):
                 self.owner[q] = k
                 self.in_test[q] = nested_in_test or d["kind"] == "test"
-        self.in_test_block = list(self.in_test)   # test blocks and what they nest, before the is_test gates
+        self.in_test_block = self.in_test.copy()   # test blocks and what they nest, before the is_test gates
         self.mark_test_gated()
         self.containers = zigtok.containers_of_tokens(self.toks, self.fns)
         self.test_only = None
@@ -350,7 +324,7 @@ class File:
                 v = zigtok.string_value(self.toks[q + 2])
                 if v and v.endswith(".zig"):
                     target = os.path.normpath(os.path.join(os.path.dirname(self.path), v)).replace("\\", "/")
-                    out.append((target, self.in_test[q], self.in_test_block[q]))
+                    out.append((target, bool(self.in_test[q]), bool(self.in_test_block[q])))
         return out
 
 
@@ -800,10 +774,11 @@ def main(argv):
         print(__doc__)
         sys.exit(2)
     repo, rev, entries_path = argv
-    texts = read_tree(repo, rev, overlay)
+    texts = read_sources(repo, None if rev == "-" else rev, overlay)
     if ROOT not in texts:
         die(f"{ROOT} is not in the tree")
     files = {p: File(p, t) for p, t in texts.items()}
+    del texts   # The role checks only need the tokens from here.
 
     # artifacts: the files src/main.zig reaches, the app exe through imports outside test code
     reach = {}
@@ -850,7 +825,7 @@ def main(argv):
                 failures.append(f"UNREADABLE-POINT {p}:{t.line + 1} {f.fn_name(k)}: {r.text}.{t.text}( with a role "
                                 f"that is no literal")
                 continue
-            points.append(dict(file=p, k=k, fn=f.fn_name(k), role=role, line=t.line + 1, q=q, test=f.in_test[q],
+            points.append(dict(file=p, k=k, fn=f.fn_name(k), role=role, line=t.line + 1, q=q, test=bool(f.in_test[q]),
                                op=t.text, form=recv[r.text]))
 
     # the registry
@@ -1121,8 +1096,10 @@ def test_only_containers(f):
 
 def test_only_code(f, q):
     """Whether token q of f is compiled only into a test build: test code, or inside a test-only span."""
-    return f.in_test[q] or any(lo <= q <= hi for lo, hi, _ in test_only_spans(f))
+    return bool(f.in_test[q]) or any(lo <= q <= hi for lo, hi, _ in test_only_spans(f))
 
 
 if __name__ == "__main__":
+    # Millions of acyclic tokens make frequent cycle scans expensive.
+    gc.set_threshold(100_000)
     sys.exit(main(sys.argv[1:]))

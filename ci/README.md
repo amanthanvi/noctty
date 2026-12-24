@@ -71,7 +71,8 @@ prefix into an undetected repeat.
 Both lints tokenize complete files before intersecting matches with added diff
 lines. Comments and string/character literals are opaque. A multiline match
 counts when any of its participating code tokens is on an added line. The
-tokenizer is the plan's measured `zigtok.py`, copied without changes.
+shared tokenizer in `zigtok.py` groups operators by their first character
+and checks the longest spellings first within each group.
 The separate span helper indexes brackets once, peels nested groups without
 repeated suffix scans, and keeps overlapping line spans compact. Malformed
 unclosed `@hasDecl` calls remain review flags; syntax validation belongs to Zig.
@@ -297,22 +298,32 @@ findings and timings after every commit, and writes a separate summary JSON.
 Test runs the live armed gate, the Python tests and the fast self-test. On a
 pull request the fast step uses `selftest_jobs.py` to select changes under
 `ci/` or to the two workflow files. On other Test events it runs directly.
-The fast step runs `--check-layout` and 19 controls in both the installed
+The fast step runs `--check-layout` and 21 controls in both the installed
 and scratch layouts, with an eight-minute step timeout. These controls cover
 fixture integrity, path selection, dump headers, container names and sealed
-process exits. The live armed gate checks the current source and table.
+process exits. The smoke test also interrupts source reads, data writes and
+summary publication. The live armed gate checks the current source and table.
+
+Use a separate writable output prefix for each concurrent inventory. Check
+the producer's exit status. Exit 1 can indicate review findings or an
+uncaught error. Stop on a traceback, since a locked summary can prevent
+invalidation. The inventory replaces the incomplete marker only after all
+reports close. Use the same revision label for `sites`, `check`,
+`approve` and `chains`. `bindcheck41.py` checks the summary for generated
+reports and also accepts standalone binding rows for isolated tests.
+
 On the hosted Windows runner, the fast step completed in 10 seconds. The
 Python suites and the live gate run in their existing steps.
 [Test run 45002393799](https://github.com/amanthanvi/noctty/actions/runs/45002393799)
 
 `Thread Gate Self-test` runs the full and appending modes on dispatch and on
-selected pull requests. It has no schedule: neither job finishes within a
-hosted job's limit (run 44983555494 cancelled the appending job at its
-185-minute limit and both full jobs at five hours), so a nightly could only
-be cancelled. The schedule returns with the sharding follow-up; until then
-the exhaustive modes are evidence only from a workstation run, and a hosted
-run of these jobs that is cancelled measured nothing. The appending job alone
-is selected for a change confined to the live thread table, sidecars, allow-list
-or registry. That workflow has its own job budgets and PR concurrency group.
-The release reader uses Test's full-matrix result at the exact SHA, so the
-long jobs live in the independent workflow.
+selected pull requests. Run 44983555494 cancelled the appending job at its
+185-minute limit and both full jobs at five hours. Since the shared source
+readers and tokens, both finish on a hosted runner (run 51264061830: 84 and
+257 minutes), but the full job has little margin under its 295-minute limit.
+There is still no schedule; it returns with the sharding follow-up. A
+hosted run of these jobs that is cancelled measured nothing. The appending
+job alone is selected for a change confined to the live thread table,
+sidecars, allow-list or registry. That workflow has its own job budgets and
+PR concurrency group. The release reader uses Test's full-matrix result at
+the exact SHA, so the long jobs live in the independent workflow.

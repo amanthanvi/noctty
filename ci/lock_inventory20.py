@@ -150,16 +150,20 @@ import bisect
 import bisect
 import collections
 import functools
-import importlib.util
+import gc
 import os
 import re
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True   # r32: loading zigtok.py writes no __pycache__ beside the installed tools
-_zspec = importlib.util.spec_from_file_location("zigtok", os.path.join(os.path.dirname(os.path.abspath(__file__)), "zigtok.py"))
-zigtok = importlib.util.module_from_spec(_zspec)
-_zspec.loader.exec_module(zigtok)   # r32: the one shared Zig token stream (zigtok.py), installed beside this tool
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zigtok
+from inventory_summary import SUMMARY_HEADER
+from zig_sources import read_sources
+
+if __name__ == "__main__":
+    # Millions of acyclic tokens make frequent cycle scans expensive.
+    gc.set_threshold(100_000)
 
 for _stream in (sys.stdout, sys.stderr):   # r23: the report in UTF-8 whatever the console's code page
     _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -171,6 +175,15 @@ if "--overlay" in _argv:   # files under DIR replace the revision's copies (nega
     OVERLAY = _argv[_k + 1]
     _argv = _argv[:_k] + _argv[_k + 2:]
 repo, out, table_path = _argv[0], _argv[1], _argv[2]
+
+# Invalidate the previous run before reading any input. Only a completed
+# inventory has a revision row, written after all seven data files.
+with open(out + "-summary.tsv", "w", encoding="utf-8", newline="\n") as fh:
+    fh.write(SUMMARY_HEADER + "# UNREADABLE-SOURCE inventory incomplete\n")
+for _sfx in ("-sites.tsv", "-unclassified.tsv", "-carriers.tsv", "-distinct.tsv", "-other.tsv",
+             "-fieldreads.tsv", "-tokens.tsv"):
+    open(out + _sfx, "wb").close()
+
 revs, SCOPE = [], {}
 for _a in _argv[3:]:
     _r, _, _s = _a.partition("=")
@@ -195,10 +208,6 @@ SKIP = re.compile(r"/gtk|macos|apprt/embedded\.zig")
 KW = {"if", "while", "for", "switch", "return", "try", "catch", "orelse", "fn", "struct", "union", "enum",
       "const", "var", "pub", "and", "or", "defer", "errdefer", "comptime", "inline", "test", "break", "continue",
       "unreachable", "undefined", "null", "true", "false", "error", "anytype", "type", "void", "bool", "self"}
-
-
-def git(*a):
-    return subprocess.run(["git", "-C", repo, *a], capture_output=True).stdout.decode("utf-8", "replace")
 
 
 def zig_unescape(s):
@@ -467,6 +476,10 @@ def _strip_type_groups(toks):
 
 
 def file_structure(text, stem):
+    return structure_of_tokens(zigtok.split_lines_tokens(text)[0], stem)
+
+
+def structure_of_tokens(toks, stem):
     """r34, r35 (round 34's Opus M1 and the lead's direction): one file's structure, read from its code tokens once,
     every position a TOKEN INDEX into zigtok.split_lines_tokens(text) (the resolver's own token list of the same text):
     (res_index's (scopes, aliases, returns), structs()'s list, functions()'s (defs, def_toks, owner_tok)).
@@ -483,7 +496,6 @@ def file_structure(text, stem):
     same list's (start token, end token, functions_of_tokens' dict); owner_tok[q] the innermost def holding token q
     (a def inside a test block is test code). r34 named every container but kept only struct and union bodies as
     scopes, and filed declarations and owners by line."""
-    toks, nlines = zigtok.split_lines_tokens(text)
     n = len(toks)
     fns = zigtok.functions_of_tokens(toks)
     conts = zigtok.containers_of_tokens(toks, fns)
@@ -608,7 +620,7 @@ class Resolver:
         return tk
 
     def forget(self, f):
-        """r32: drop one file's caches once its sites are read (the resolver reads no other file's)."""
+        """Drop one file's cached data when the next pass will not need it."""
         for c in self._cache.values():
             c.pop(f, None)
 
@@ -1624,40 +1636,36 @@ UNREADABLE = []   # r28 (round 27's lead note): spellings the normalizer cannot 
 TOOL_ERRORS = []  # r29: a lock-op token that landed in no bucket; any fails the run (exit 3)
 TOKENS = {}       # r29: per revision, every lock-op token by bucket
 for rev in revs:
-    files = [f for f in git("ls-tree", "-r", "--name-only", rev, "--", "src").splitlines()
-             if f.endswith(".zig") and not SKIP.search(f)]
-    if OVERLAY:
-        import os
-        for _root, _, _names in os.walk(OVERLAY):
-            for _n in _names:
-                _rel = os.path.relpath(os.path.join(_root, _n), OVERLAY).replace("\\", "/")
-                if _rel.endswith(".zig") and _rel not in files:
-                    files.append(_rel)
-    texts, unreadable = {}, []
-    for f in files:
-        _op = os.path.join(OVERLAY, f) if OVERLAY else None
+    texts, unreadable = read_sources(repo, rev, OVERLAY, SKIP, match_tracked=True), []
+    for f in texts:
         try:   # r27, r28: the one normalizer, before any pass reads a name; a spelling it cannot read fails the run
-            texts[f] = norm_quoted_idents(
-                open(_op, encoding="utf-8").read() if _op and os.path.exists(_op) else git("show", f"{rev}:{f}"), f)
+            texts[f] = norm_quoted_idents(texts[f], f)
         except Unreadable as e_:
             unreadable.append(f"{e_} (at {rev})")
     if unreadable:
         UNREADABLE.extend(unreadable)
         continue
-    lines_of = {f: t.splitlines() for f, t in texts.items()}
-    stx = {f: file_structure(t, f.rsplit("/", 1)[-1][:-4]) for f, t in texts.items()}   # r34: one token pass a file
-    decls = {f: stx[f][1] for f, t in texts.items() if "utex" in t}
-    # r29: the resolver's own struct index, for "distinct" only
-    ridx = {f: stx[f][0] for f in texts}
+    # Keep the first tokenization for files the site pass will read.
+    # A file naming no lock operation and no @field cannot have a site.
+    site_files = {f for f, t in texts.items() if any(op in t for op in ACQ_OPS) or "@field" in t}
     mtypes_by_file = {}
-    resolver = Resolver(ridx, lambda f_: mtypes_by_file.get(f_, {"Mutex"}))
+    resolver = Resolver({}, lambda f_: mtypes_by_file.get(f_, {"Mutex"}))
     resolver.texts = texts
+    stx = {}
+    for f in texts:
+        stx[f] = structure_of_tokens(resolver._toks(f), resolver.stem(f))
+        resolver.idx[f] = stx[f][0]
+        if f not in site_files:
+            resolver.forget(f)
+    decls = {f: stx[f][1] for f, t in texts.items() if "utex" in t}
     # r35: the flow passes read the tokens of the files their names occur in, each tokenized once (ftoks)
     ftoks = {}
 
     def toks_of(f_):
         if f_ not in ftoks:
-            tk_ = zigtok.split_lines_tokens(texts[f_])[0]
+            # The resolver needs the same normalized tokens for the site
+            # pass. It drops each file once its sites have been checked.
+            tk_ = resolver._toks(f_)
             ftoks[f_] = (tk_, tok_starts(tk_))
         return ftoks[f_]
     # ---- aliases (handles, struct flow, call flow)
@@ -1760,7 +1768,7 @@ for rev in revs:
         rel_ = any(d_[0] in relock_fns for d_ in stx[f][2][0])
         if not lit_ and not rel_ and f != "src/renderer/State.zig":
             continue
-        lns = lines_of[f]
+        lns = t.splitlines()
         tk, _ = toks_of(f) if (lit_ or rel_) else ([], [])
         n_ = len(tk)
         best_ = {}   # one row a line, as r34's: an allocation, else a free, else a literal
@@ -1838,11 +1846,11 @@ for rev in revs:
     ftoks.clear()
     # ---- functions (token-matched; innermost owner by token)
     funcs, def_toks_of, owner_tok_of = {}, {}, {}
-    for f in lines_of:
+    for f in texts:
         funcs[f], def_toks_of[f], owner_tok_of[f] = stx[f][2]
     # M-b: functions called through a literal `@call(.always_inline, ...)`, by their last name component
     always_targets = collections.defaultdict(list)
-    for f in lines_of:   # r32: read from the code tokens, the callee argument structurally
+    for f in texts:   # r32: read from the code tokens, the callee argument structurally
         if "always_inline" not in texts[f]:
             continue
         toks_ = resolver._toks(f)
@@ -1853,7 +1861,8 @@ for rev in revs:
                         and args_[0][1].text == "always_inline" and args_[1]
                         and all(y_.kind == "identifier" or zigtok.is_op(y_, ".") for y_ in args_[1])):
                     always_targets[args_[1][-1].text].append(f"{f}:{x_.line + 1}")
-        resolver.forget(f)
+        if f not in site_files:
+            resolver.forget(f)
 
     def test_name(f, q):
         """r35: the outermost test block holding token q, by its name (M-f identity), from its tokens."""
@@ -1882,13 +1891,13 @@ for rev in revs:
             headers[(f_, k_)] = test_header_toks(resolver._toks(f_), def_toks_of[f_][k_][2]["fn"])
         return headers[(f_, k_)]
     for f, t in texts.items():
-        lines = lines_of[f]
         fs = funcs[f]
         own_tok = owner_tok_of[f]
-        if not (any(op_ in t for op_ in ACQ_OPS) or "@field" in t):   # r32: a file naming no op and no @field has no token
+        if f not in site_files:
             resolver.forget(f)
             continue
         src = ("(?:" + "|".join(sorted(alias[f])) + ")") if alias.get(f) else None
+        lines = t.splitlines()
         toks_f = resolver._toks(f)
         declarations = [d for _, _, d in def_toks_of[f]]
         containers = zigtok.containers_of_tokens(toks_f, declarations)
@@ -2151,23 +2160,14 @@ for rev in revs:
                                  for f_, n_, d_ in nameless))
 
 if UNREADABLE or TOOL_ERRORS:   # r28, r29: a spelling no pass can read fails the run explicitly, never zero rows
-    for _sfx in ("-sites.tsv", "-unclassified.tsv", "-carriers.tsv", "-distinct.tsv", "-other.tsv", "-fieldreads.tsv"):
-        open(out + _sfx, "w", encoding="utf-8", newline="\n").close()
     with open(out + "-summary.tsv", "w", encoding="utf-8", newline="\n") as fh:   # the header only: no result at all
-        fh.write("rev\tacquisitions\trelocks\thandoff_internal\tlive\tnever\tmulti\tunclassified\tcarriers\tunreviewed"
-             "\tinline_flagged\ttest_sites\tsame_name\n")
+        fh.write(SUMMARY_HEADER)
         fh.write("".join(f"# {_u}\n" for _u in TOOL_ERRORS + UNREADABLE))   # what the gate reports, explicitly
     for _u in TOOL_ERRORS + UNREADABLE:
         print(_u)
     print(f"RESULT {'TOOL-ERROR' if TOOL_ERRORS else 'UNREADABLE'} ({len(TOOL_ERRORS) + len(UNREADABLE)}): "
           f"no inventory was written")
     sys.exit(3 if TOOL_ERRORS else 2)
-with open(out + "-summary.tsv", "w", encoding="utf-8", newline="\n") as fh:
-    fh.write("rev\tacquisitions\trelocks\thandoff_internal\tlive\tnever\tmulti\tunclassified\tcarriers\tunreviewed"
-             "\tinline_flagged\ttest_sites\tsame_name\n")
-    for rev, s in summary.items():
-        fh.write(f"{rev}\t{s['n']}\t{s['relock']}\t{s['internal']}\t{s['live']}\t{s['never']}\t{s['multi']}\t"
-                 f"{s['unc']}\t{s['carriers']}\t{s['unreviewed']}\t{s['inline']}\t{s['tests']}\t{len(s['same_name'])}\n")
 with open(out + "-sites.tsv", "w", encoding="utf-8", newline="\n") as fh:
     for r in all_rows:
         fh.write(untok("\t".join(str(x) for x in r)) + "\n")
@@ -2195,6 +2195,20 @@ with open(out + "-carriers.tsv", "w", encoding="utf-8", newline="\n") as fh:
             continue
         _seen.add((r[0], r[1], r[2]))
         fh.write(untok("\t".join(str(x) for x in r)) + "\n")
+# Stage beside the reports to inherit the same directory permissions. Leave
+# the incomplete marker in place until every write and close has succeeded.
+pending = os.path.join(os.path.dirname(out), f".summary-{os.urandom(8).hex()}.tmp")
+staged = open(pending, "x", encoding="utf-8", newline="\n")
+try:
+    with staged as fh:
+        fh.write(SUMMARY_HEADER)
+        for rev, s in summary.items():
+            fh.write(f"{rev}\t{s['n']}\t{s['relock']}\t{s['internal']}\t{s['live']}\t{s['never']}\t{s['multi']}\t"
+                     f"{s['unc']}\t{s['carriers']}\t{s['unreviewed']}\t{s['inline']}\t{s['tests']}\t{len(s['same_name'])}\n")
+    os.replace(pending, out + "-summary.tsv")
+except BaseException:
+    os.unlink(pending)
+    raise
 for rev, s in summary.items():
     print(f"{rev}: acquisitions {s['n']} in {s['files']} files (ops {s['ops']}); live on Win32 {s['live']}, never/no caller {s['never']}; "
           f"multi-thread sites {s['multi']}; thread memberships {s['threads']}; yields {s['yields']}; relocks {s['relock']}; "

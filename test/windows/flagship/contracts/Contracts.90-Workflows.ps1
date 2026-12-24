@@ -92,7 +92,7 @@ function Test-ThreadGateWorkflowSplit {
     if ($TestText -match '(?m)^  selftest-(?:full|appending):' -or
         $SelftestText -notmatch '(?ms)^on:\s+workflow_dispatch:\s+pull_request:\s+paths:\s+- "ci/\*\*"\s+- "\.github/workflows/test\.yml"\s+- "\.github/workflows/thread-gate-selftest\.yml"' -or
         $SelftestText -match '(?m)^  push:' -or
-        # No schedule until the jobs are sharded: neither finishes within a hosted job's limit (lead, 2026-11-22).
+        # No schedule until the jobs are sharded (lead, 2026-11-22): the full job has little margin under a hosted job's limit.
         $SelftestText -match '(?m)^\s*(?:schedule:|- cron:)' -or
         $SelftestText -notmatch '(?m)^  cancel-in-progress: \$\{\{ github\.event_name == ''pull_request'' \}\}\s*$' -or
         $SelftestText -notmatch 'github\.event\.pull_request\.number \|\| github\.run_id') { return $false }
