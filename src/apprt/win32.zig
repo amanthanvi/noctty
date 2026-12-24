@@ -19956,6 +19956,158 @@ fn paneDividerTestRatio(host: *Host, handle: SplitTreeSurface.Node.Handle) f16 {
     return host.tabs.items[0].tree.nodes[handle.idx()].split.ratio;
 }
 
+/// (A | C) / (B | D), pressed at `press` on B | D's divider at `start` of the
+/// width, which can snap to A | C's at `target`.
+const PaneSnapTest = struct {
+    core_app: CoreApp = undefined,
+    app: App = undefined,
+    host: Host = undefined,
+    surfaces: [4]Surface = undefined,
+    session: TestSession = .{},
+    keyboard: win32_input.TestingKeyboard = undefined,
+    lower: SplitTreeSurface.Node.Handle = undefined,
+    content: RECT = pane_divider_test_content,
+
+    fn init(self: *PaneSnapTest, target: f16, start: f16, press: i32) !void {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        self.* = .{};
+        const s = &self.surfaces;
+        try self.session.init(.{
+            .core_app = &self.core_app,
+            .app = &self.app,
+            .hosts = &.{.{ .storage = &self.host, .register = true }},
+            .surfaces = &.{
+                .{ .storage = &s[0], .host = &self.host, .register = true },
+                .{ .storage = &s[1], .host = &self.host },
+                .{ .storage = &s[2], .host = &self.host },
+                .{ .storage = &s[3], .host = &self.host },
+            },
+            .tabs = &.{.{ .host = &self.host, .surface = &s[0], .id = 1 }},
+        });
+        errdefer self.session.deinit();
+        try paneDividerTestSplit(&self.host, &s[0], &s[1], .down, 0.5);
+        try paneDividerTestSplit(&self.host, &s[0], &s[2], .right, target);
+        try paneDividerTestSplit(&self.host, &s[1], &s[3], .right, start);
+        try std.testing.expect(self.host.beginPaneDividerDrag(self.content, .{ .x = press, .y = 450 }, 1000));
+        self.lower = self.host.pane_divider_drag.?.handle;
+        self.keyboard = .pinNone();
+    }
+
+    fn deinit(self: *PaneSnapTest) void {
+        self.keyboard.release();
+        self.session.deinit();
+    }
+
+    fn alt(self: *PaneSnapTest, down: bool) void {
+        var keys: [256]u8 = @splat(0);
+        if (down) keys[c.VK_MENU] = 0x80;
+        self.keyboard.set(&keys);
+        // The pin is what counts, not the thread's live keys (FLAKY-02).
+        _ = sys.SetKeyboardState(&@as([256]u8, @splat(0)));
+    }
+
+    fn position(self: *PaneSnapTest) i32 {
+        const width: f32 = @floatFromInt(self.content.right);
+        return @intFromFloat(@round(paneDividerTestRatio(&self.host, self.lower) * width));
+    }
+
+    /// Moves the pointer to `x` and expects the divider at `at`.
+    fn expectMove(self: *PaneSnapTest, x: i32, at: i32) !void {
+        self.host.dragPaneDivider(self.content, .{ .x = x, .y = 450 });
+        try std.testing.expectEqual(at, self.position());
+    }
+};
+
+test "win32 pane divider drag snaps, lets go for Alt, and gets its start back at the press and on Esc" {
+    var w: PaneSnapTest = undefined;
+    // The divider is at 200, the pointer 2 px right of it.
+    try w.init(0.5, 0.25, 202);
+    defer w.deinit();
+    try w.expectMove(408, 400);
+    w.alt(true);
+    try w.expectMove(407, 405);
+    // Alt dropped the lock, so the hold band no longer counts.
+    w.alt(false);
+    try w.expectMove(410, 408);
+    try w.expectMove(407, 400);
+    try w.expectMove(202, 200);
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&w.host, w.lower));
+    try w.expectMove(407, 400);
+    w.host.cancelPaneDividerDrag();
+    try std.testing.expectEqual(@as(f16, 0.25), paneDividerTestRatio(&w.host, w.lower));
+}
+
+test "win32 pane divider release keeps what is on screen when Alt changed after the last move" {
+    for ([_]bool{ true, false }, [_]i32{ 405, 400 }) |alt, shown| {
+        var w: PaneSnapTest = undefined;
+        try w.init(0.5, 0.25, 200);
+        defer w.deinit();
+        w.host.test_pane_divider_content = w.content;
+        w.alt(alt);
+        try w.expectMove(405, shown);
+        w.alt(!alt);
+        try std.testing.expect(w.host.handlePaneDividerMessage(c.WM_LBUTTONUP, 0, 405 | (450 << 16)));
+        try std.testing.expectEqual(shown, w.position());
+    }
+}
+
+test "win32 pane divider keeps its snap, and has no start to go back to, once the content moved" {
+    var w: PaneSnapTest = undefined;
+    // The target is at 408, the press at 400.
+    try w.init(0.51, 0.5, 400);
+    defer w.deinit();
+    try w.expectMove(405, 408);
+    // The press puts the start back and drops the target, 8 px away.
+    try w.expectMove(400, 400);
+    try w.expectMove(401, 401);
+    try w.expectMove(403, 408);
+    try w.expectMove(415, 408);
+    // An overlay opens above the panes, and the drag re-anchors.
+    w.content.top = 58;
+    try w.expectMove(415, 408);
+    try w.expectMove(400, 408);
+    // It re-anchors at the press itself, with the target now at 357.
+    w.content.right = 700;
+    for ([_]i32{ 400, 420, 400 }) |x| try w.expectMove(x, x);
+}
+
+test "win32 pane divider press that slips neither snaps the divider nor frees one that lines up" {
+    for ([_]f16{ 0.5075, 0.5 }, [_][2]i32{ .{ 402, 406 }, .{ 400, 400 } }) |target, at| {
+        var w: PaneSnapTest = undefined;
+        try w.init(target, 0.5, 400);
+        defer w.deinit();
+        try w.expectMove(402, at[0]);
+        try w.expectMove(403, at[1]);
+    }
+}
+
+test "win32 pane divider start is a target again once the pointer left the press" {
+    var w: PaneSnapTest = undefined;
+    try w.init(0.5, 0.5, 400);
+    defer w.deinit();
+    try w.expectMove(500, 500);
+    try w.expectMove(402, 400);
+    // Back at the press itself, the divider that lined up there is held.
+    try w.expectMove(500, 500);
+    try w.expectMove(400, 400);
+    try w.expectMove(407, 400);
+}
+
+test "win32 pane divider press is over once Alt or a re-anchor ends it" {
+    for ([_]bool{ true, false }) |alt| {
+        var w: PaneSnapTest = undefined;
+        // The target is at 404.
+        try w.init(0.505, 0.5, 400);
+        defer w.deinit();
+        if (alt) {
+            w.alt(true);
+            try w.expectMove(401, 401);
+            w.alt(false);
+        } else w.content.top = 58;
+        try w.expectMove(402, 404);
+    }
+}
+
 test "win32 pane divider drag resizes the split live and its release clears the history once" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 

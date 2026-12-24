@@ -36,6 +36,13 @@ pub const grab_margin_dip: i32 = 3;
 /// never pushes it out to this minimum either (`minExtent`).
 pub const min_pane_dip: i32 = 40;
 
+/// How near (96 DPI) a dragged divider snaps to another, how far the pointer
+/// then goes before it lets go, and how far from its press it catches nothing
+/// new, so a click that slips does not throw it from under the next one.
+const snap_dip: i32 = 6;
+const snap_hold_dip: i32 = 10;
+const snap_slip_dip: i32 = 2;
+
 pub fn grabMargin(dpi: u32) i32 {
     return win32_chrome_state.scaled(grab_margin_dip, dpi);
 }
@@ -126,6 +133,84 @@ pub fn For(comptime Tree: type) type {
                 .position = position,
             };
         }
+
+        pub fn origin(d: Divider) i32 {
+            return if (d.layout == .horizontal) d.split.left else d.split.top;
+        }
+
+        /// Whether a perpendicular split parts the parallel splits `a` and
+        /// `b`: only then can their dividers line up. Read from the tree, not
+        /// the f16 slots, where touching rows can overlap and a nested split
+        /// can start past its parent's edge.
+        fn alignable(tree: *const Tree, a: Handle, b: Handle) bool {
+            var at: Handle = .root;
+            while (at != a and at != b) {
+                const s = tree.nodes[at.idx()].split;
+                const left = holds(tree, s.left, a);
+                if (left != holds(tree, s.left, b)) return s.layout != tree.nodes[a.idx()].split.layout;
+                at = if (left) s.left else s.right;
+            }
+            return false;
+        }
+
+        fn holds(tree: *const Tree, at: Handle, handle: Handle) bool {
+            return at == handle or switch (tree.nodes[at.idx()]) {
+                .leaf => false,
+                .split => |s| holds(tree, s.left, handle) or holds(tree, s.right, handle),
+            };
+        }
+
+        /// Snaps a dragged divider to the parallel ones it can line up with
+        /// (`alignable`).
+        pub const Magnet = struct {
+            held: ?i32 = null,
+            /// The divider's position at the press, until the pointer leaves
+            /// it, Alt bypasses or the drag re-anchors.
+            start: ?i32 = null,
+
+            /// Keep the current target until the pointer leaves the wider
+            /// release band. Alt clears the lock for fine positioning. Only a
+            /// divider in `bounds`, on the pixels `ratioAt` allows, counts:
+            /// one past them would hold the drag at its wall.
+            pub fn target(
+                self: *Magnet,
+                tree: *const Tree,
+                spatial: Spatial,
+                content: Rect,
+                dragged: Divider,
+                bounds: Bounds,
+                raw: i32,
+                dpi: u32,
+                bypass: bool,
+            ) ?i32 {
+                const previous = self.held;
+                self.held = null;
+                const slip = if (self.start) |at| !bypass and @abs(raw - at) <= win32_chrome_state.scaled(snap_slip_dip, dpi) else false;
+                if (!slip) self.start = null;
+                if (bypass) return null;
+                const lowest = origin(dragged) + win32_layout.roundedSlotPixel(bounds.lo, bounds.extent);
+                const highest = origin(dragged) + win32_layout.roundedSlotPixel(bounds.hi, bounds.extent);
+                const leave = win32_chrome_state.scaled(snap_hold_dip, dpi);
+                var best: u32 = if (slip) 0 else @intCast(win32_chrome_state.scaled(snap_dip, dpi) + 1);
+                for (tree.nodes, 0..) |node, i| {
+                    if (node != .split or node.split.layout != dragged.layout) continue;
+                    const other = divider(tree, spatial, content, @fromBackingInt(@intCast(i)), 0) orelse continue;
+                    const row = if (other.layout == .horizontal) other.split.height() else other.split.width();
+                    if (row <= 0 or other.position < lowest or other.position > highest) continue;
+                    const dist = @abs(other.position - raw);
+                    if (dist > leave or !alignable(tree, dragged.handle, other.handle)) continue;
+                    if (previous == other.position) {
+                        self.held = previous;
+                        return previous;
+                    }
+                    if (dist < best) {
+                        best = dist;
+                        self.held = other.position;
+                    }
+                }
+                return self.held;
+            }
+        };
 
         /// The innermost divider whose grab zone holds `point`. None while
         /// a pane is zoomed: the zoomed pane covers the content and no
@@ -226,6 +311,37 @@ pub fn For(comptime Tree: type) type {
             const current = tree.nodes[found.handle.idx()].split.ratio;
             const at = ratioAt(found, want, bounds, current);
             return fitRatio(alloc, tree, content, found.handle, at, start_ratio, min_px);
+        }
+
+        /// The ratio that puts `found`'s divider on `pixel`, a `Magnet`
+        /// target, or as near as an f16 gets. The layout rounds the slots to
+        /// f16 again, so the direct ratio can land pixels off. The divider's
+        /// pixel never falls as the ratio's bits rise, so this halves what is
+        /// left until it lands: at most 15 ratios, none twice.
+        pub fn snapRatio(alloc: std.mem.Allocator, tree: *Tree, content: Rect, found: Divider, pixel: i32, bounds: Bounds, start_ratio: f16, min_px: i32) std.mem.Allocator.Error!f16 {
+            const entry = tree.nodes[found.handle.idx()].split.ratio;
+            defer tree.resizeInPlace(found.handle, entry);
+            var low: i32 = @as(u16, @bitCast(ratioAt(found, 0, bounds, entry)));
+            var high: i32 = @as(u16, @bitCast(ratioAt(found, 1, bounds, entry)));
+            const direct = @as(f32, @floatFromInt(pixel - origin(found))) / @as(f32, @floatFromInt(splitExtent(found)));
+            var probe = ratioAt(found, direct, bounds, entry);
+            var closest = entry;
+            var least: u32 = std.math.maxInt(u32);
+            while (true) {
+                const ratio = try fitRatio(alloc, tree, content, found.handle, probe, start_ratio, min_px);
+                tree.resizeInPlace(found.handle, ratio);
+                var spatial = try tree.spatial(alloc);
+                defer spatial.deinit(alloc);
+                const at = divider(tree, spatial, content, found.handle, 0).?.position;
+                if (@abs(at - pixel) < least) {
+                    least = @abs(at - pixel);
+                    closest = ratio;
+                }
+                const bits: i32 = @as(u16, @bitCast(probe));
+                if (at < pixel) low = bits + 1 else high = bits - 1;
+                if (least == 0 or low > high) return closest;
+                probe = @bitCast(@as(u16, @intCast(low + @divTrunc(high - low, 2))));
+            }
         }
 
         /// `ratio`, unless laying the panes out at it leaves a pane under
@@ -336,12 +452,8 @@ pub fn For(comptime Tree: type) type {
         /// tests through `stepRatio` (Muse on #689).
         pub fn dragRatio(tree: *const Tree, spatial: Spatial, content: Rect, found: Divider, along: i32, min_px: i32) ?f16 {
             const bounds = ratioBounds(tree, spatial, content, found, min_px) orelse return null;
-            const start = switch (found.layout) {
-                .horizontal => found.split.left,
-                .vertical => found.split.top,
-            };
             const span: f32 = @floatFromInt(bounds.extent);
-            const want = @as(f32, @floatFromInt(along - start)) / span;
+            const want = @as(f32, @floatFromInt(along - origin(found))) / span;
             return ratioAt(found, want, bounds, tree.nodes[found.handle.idx()].split.ratio);
         }
 
@@ -1077,4 +1189,202 @@ test "pane divider: a pane already below the minimum keeps its size" {
     const tight = Dividers.divider(&even, even_spatial, narrow, .root, 3).?;
     try testing.expectEqual(@as(f16, 0.5), Dividers.dragRatio(&even, even_spatial, narrow, tight, 0, 40).?);
     try testing.expectEqual(@as(f16, 0.5), Dividers.dragRatio(&even, even_spatial, narrow, tight, 60, 40).?);
+}
+
+/// Bounds past every split, for tests of what else keeps a target out.
+const anywhere: Dividers.Bounds = .{ .lo = -9, .hi = 9, .extent = 800, .min_px = 0 };
+
+test "pane divider magnet skips collapsed and subpixel spans on both axes" {
+    for ([_]bool{ true, false }) |rows| {
+        const direction: TestTree.Split.Direction = if (rows) .right else .down;
+        var tree = try buildPanes(&.{
+            .{ .at = "A", .direction = if (rows) .down else .right, .ratio = 0.5 },
+            .{ .at = "A", .direction = direction, .ratio = 0.5 },
+            .{ .at = "B", .direction = direction, .ratio = 0.75 },
+        });
+        defer tree.deinit();
+        const pixel: i32 = if (rows) 400 else 300;
+        var magnet: Dividers.Magnet = .{};
+        for ([_]f16{ 0.5, 0.0005, 0 }) |ratio| {
+            tree.resizeInPlace(.root, ratio);
+            var spatial = try tree.spatial(testing.allocator);
+            defer spatial.deinit(testing.allocator);
+            const dragged = Dividers.divider(&tree, spatial, content_800x600, parentOf(&tree, handleOfView(&tree, "B")), 0).?;
+            const expected: ?i32 = if (ratio == 0.5) pixel else null;
+            try testing.expectEqual(expected, magnet.target(&tree, spatial, content_800x600, dragged, anywhere, pixel, 96, false));
+        }
+    }
+}
+
+/// `buildTree` by label: each step splits the pane `at`, putting the next of
+/// B to F beside or below it.
+fn buildPanes(steps: []const struct { at: []const u8, direction: TestTree.Split.Direction, ratio: f16 }) !TestTree {
+    var views = [_]TestView{ .{ .label = "A" }, .{ .label = "B" }, .{ .label = "C" }, .{ .label = "D" }, .{ .label = "E" }, .{ .label = "F" } };
+    var tree = try TestTree.init(testing.allocator, &views[0]);
+    errdefer tree.deinit();
+    for (steps, views[1..][0..steps.len]) |step, *view| {
+        var inserted = try TestTree.init(testing.allocator, view);
+        defer inserted.deinit();
+        const next = try tree.split(testing.allocator, handleOfView(&tree, step.at), step.direction, step.ratio, &inserted);
+        tree.deinit();
+        tree = next;
+    }
+    return tree;
+}
+
+/// (A | D) / ((B | E) / (C | F)): rows that end at `ends` of the height, or of
+/// what is left of it, with their dividers at `dividers` of the width.
+fn buildRows(ends: [2]f16, dividers: [3]f16) !TestTree {
+    return buildPanes(&.{
+        .{ .at = "A", .direction = .down, .ratio = ends[0] },
+        .{ .at = "B", .direction = .down, .ratio = ends[1] },
+        .{ .at = "A", .direction = .right, .ratio = dividers[0] },
+        .{ .at = "B", .direction = .right, .ratio = dividers[1] },
+        .{ .at = "C", .direction = .right, .ratio = dividers[2] },
+    });
+}
+
+/// Where a new drag of the divider beside the pane `label` snaps at `raw`,
+/// with panes of `min_px` at least, or `anywhere`.
+fn snapFrom(tree: *const TestTree, content: Rect, label: []const u8, min_px: ?i32, raw: i32) !?i32 {
+    var spatial = try tree.spatial(testing.allocator);
+    defer spatial.deinit(testing.allocator);
+    const found = Dividers.divider(tree, spatial, content, parentOf(tree, handleOfView(tree, label)), 0).?;
+    const bounds = if (min_px) |min| Dividers.ratioBounds(tree, spatial, content, found, min).? else anywhere;
+    var magnet: Dividers.Magnet = .{};
+    return magnet.target(tree, spatial, content, found, bounds, raw, 96, false);
+}
+
+test "pane divider magnet lines up touching rows whose f16 spans overlap" {
+    // The rows of B and C touch at 0.158, and both their f16 spans and their
+    // pixels, 51 to 81 and 80 to 509, overlap.
+    var tree = try buildRows(.{ 0.1, 58.0 / 900.0 }, .{ 0.25, 0.5, 0.75 });
+    defer tree.deinit();
+    const content: Rect = .{ .left = 0, .top = 0, .right = 800, .bottom = 509 };
+    try testing.expectEqual(@as(?i32, 400), try snapFrom(&tree, content, "C", null, 405));
+    try testing.expectEqual(@as(?i32, 600), try snapFrom(&tree, content, "B", null, 595));
+}
+
+test "pane divider magnet ignores the dividers inside, around and beside the dragged split" {
+    const content: Rect = .{ .left = 0, .top = 0, .right = 800, .bottom = 2160 };
+    // A / (((B | F) | (D | E)) / C), with one 1 px row: its f16 height is lost
+    // when added to its top. Dividers at 200, 400 and 600.
+    var row = try buildPanes(&.{
+        .{ .at = "A", .direction = .down, .ratio = 0.75 },
+        .{ .at = "B", .direction = .down, .ratio = 0.00096 },
+        .{ .at = "B", .direction = .right, .ratio = 0.5 },
+        .{ .at = "D", .direction = .right, .ratio = 0.5 },
+        .{ .at = "B", .direction = .right, .ratio = 0.5 },
+    });
+    defer row.deinit();
+    for ([_]i32{ 201, 401, 601 }) |raw| {
+        try testing.expectEqual(@as(?i32, null), try snapFrom(&row, content, "B", null, raw));
+    }
+    // A / (B | (C / (D | E))): the 1 px row D | E starts at the end of the
+    // dragged split that holds it. Its divider is at 600.
+    var nested = try buildPanes(&.{
+        .{ .at = "A", .direction = .down, .ratio = 0.5 },
+        .{ .at = "B", .direction = .right, .ratio = 0.5 },
+        .{ .at = "C", .direction = .down, .ratio = 0.9995 },
+        .{ .at = "D", .direction = .right, .ratio = 0.5 },
+    });
+    defer nested.deinit();
+    try testing.expectEqual(@as(?i32, null), try snapFrom(&nested, content, "B", null, 600));
+}
+
+test "pane divider snap lands on the target's pixel, or as near as an f16 ratio gets" {
+    // (A | (C / (D | E))) / (B | F): the divider of D | E, three splits deep,
+    // goes to B | F's. Each case's direct ratio lands on another pixel.
+    var tree = try buildPanes(&.{
+        .{ .at = "A", .direction = .down, .ratio = 0.5 },
+        .{ .at = "A", .direction = .right, .ratio = 0.5 },
+        .{ .at = "C", .direction = .down, .ratio = 0.5 },
+        .{ .at = "D", .direction = .right, .ratio = 0.5 },
+        .{ .at = "B", .direction = .right, .ratio = 0.5 },
+    });
+    defer tree.deinit();
+    const inner = parentOf(&tree, handleOfView(&tree, "D"));
+    const Case = struct { width: i32, outer: f16, lower: f16, target: i32, lands: i32 };
+    for ([_]Case{
+        .{ .width = 1600, .outer = 1.0 / 3.0, .lower = 0.3675, .target = 688, .lands = 688 },
+        .{ .width = 800, .outer = 0.8, .lower = 0.9185, .target = 835, .lands = 835 },
+        .{ .width = 3840, .outer = 0.6, .lower = 0.61328125, .target = 2455, .lands = 2455 },
+        .{ .width = 5120, .outer = 0.1, .lower = 0.791, .target = 4150, .lands = 4148 },
+    }) |case| {
+        tree.resizeInPlace(parentOf(&tree, handleOfView(&tree, "A")), case.outer);
+        tree.resizeInPlace(parentOf(&tree, handleOfView(&tree, "B")), case.lower);
+        tree.resizeInPlace(inner, 0.5);
+        const content: Rect = .{ .left = 100, .top = 30, .right = 100 + case.width, .bottom = 930 };
+        try testing.expectEqual(@as(?i32, case.target), try snapFrom(&tree, content, "D", 40, case.target + 5));
+        var spatial = try tree.spatial(testing.allocator);
+        defer spatial.deinit(testing.allocator);
+        const found = Dividers.divider(&tree, spatial, content, inner, 0).?;
+        const bounds = Dividers.ratioBounds(&tree, spatial, content, found, 40).?;
+        const ratio = try Dividers.snapRatio(testing.allocator, &tree, content, found, case.target, bounds, 0.5, 40);
+        try testing.expectEqual(@as(f16, 0.5), tree.nodes[inner.idx()].split.ratio);
+        tree.resizeInPlace(inner, ratio);
+        var snapped = try tree.spatial(testing.allocator);
+        defer snapped.deinit(testing.allocator);
+        try testing.expectEqual(case.lands, Dividers.divider(&tree, snapped, content, inner, 0).?.position);
+    }
+}
+
+test "pane divider snap on the wall keeps every pane at its floor" {
+    // A | (B | C): the ratio that lands on the wall leaves C, at the far
+    // edge, 39 px. A slightly smaller one lands there too, and leaves it 40.
+    var tree = try buildPanes(&.{
+        .{ .at = "A", .direction = .right, .ratio = 0.5 },
+        .{ .at = "B", .direction = .right, .ratio = 0.5 },
+    });
+    defer tree.deinit();
+    const content: Rect = .{ .left = 0, .top = 0, .right = 950, .bottom = 300 };
+    var spatial = try tree.spatial(testing.allocator);
+    defer spatial.deinit(testing.allocator);
+    const found = Dividers.divider(&tree, spatial, content, .root, 0).?;
+    const bounds = Dividers.ratioBounds(&tree, spatial, content, found, 40).?;
+    tree.resizeInPlace(.root, try Dividers.snapRatio(testing.allocator, &tree, content, found, 870, bounds, 0.5, 40));
+    var snapped = try tree.spatial(testing.allocator);
+    defer snapped.deinit(testing.allocator);
+    try testing.expectEqual(@as(i32, 870), Dividers.divider(&tree, snapped, content, .root, 0).?.position);
+    var it = tree.iterator();
+    while (it.next()) |entry| try testing.expect(Dividers.slotPixels(content, snapped.slots[entry.handle.idx()], .horizontal) >= 40);
+}
+
+test "pane divider magnet takes only a divider the smallest pane leaves in reach" {
+    const Case = struct { width: i32, dividers: [2]f16, raw: i32, snaps: ?i32 };
+    for ([_]Case{
+        // 36 is nearer, and 4 px past the wall. It must not hide 44.
+        .{ .width = 800, .dividers = .{ 0.045, 0.055 }, .raw = 39, .snaps = 44 },
+        .{ .width = 800, .dividers = .{ 0.045, 0.045 }, .raw = 39, .snaps = null },
+        // Right on the wall, where the bound is a fraction of a pixel short.
+        .{ .width = 882, .dividers = .{ 0.9546, 0.9546 }, .raw = 842, .snaps = 842 },
+    }) |case| {
+        var tree = try buildRows(.{ 0.5, 0.5 }, .{ case.dividers[0], case.dividers[1], 0.5 });
+        defer tree.deinit();
+        const content: Rect = .{ .left = 0, .top = 0, .right = case.width, .bottom = 600 };
+        try testing.expectEqual(case.snaps, try snapFrom(&tree, content, "C", 40, case.raw));
+    }
+}
+
+test "pane divider magnet takes the nearest, keeps the one it holds, and scales with DPI" {
+    // Dividers at 400, 408 and 600.
+    var tree = try buildRows(.{ 0.5, 0.5 }, .{ 0.5, 0.51, 0.75 });
+    defer tree.deinit();
+    // Neither the first nor the last split in the tree can win both.
+    try testing.expectEqual(@as(?i32, 400), try snapFrom(&tree, content_800x600, "C", null, 403));
+    try testing.expectEqual(@as(?i32, 408), try snapFrom(&tree, content_800x600, "C", null, 405));
+    // The divider between B's row and C's is at y 450, not x.
+    try testing.expectEqual(@as(?i32, null), try snapFrom(&tree, content_800x600, "A", null, 453));
+
+    var spatial = try tree.spatial(testing.allocator);
+    defer spatial.deinit(testing.allocator);
+    const found = Dividers.divider(&tree, spatial, content_800x600, parentOf(&tree, handleOfView(&tree, "C")), 0).?;
+    // It snaps within 6 px and holds through 10, and twice that at 200%.
+    var magnet: Dividers.Magnet = .{};
+    for ([_]i32{ 393, 394, 407, 411, 418, 419 }, [_]?i32{ null, 400, 400, 408, 408, null }) |raw, expected| {
+        try testing.expectEqual(expected, magnet.target(&tree, spatial, content_800x600, found, anywhere, raw, 96, false));
+    }
+    for ([_]i32{ 387, 388, 380, 379 }, [_]?i32{ null, 400, 400, null }) |raw, expected| {
+        try testing.expectEqual(expected, magnet.target(&tree, spatial, content_800x600, found, anywhere, raw, 192, false));
+    }
 }

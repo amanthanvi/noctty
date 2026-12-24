@@ -1848,6 +1848,13 @@ terminal content, after any custom shader, but not the overlay scrollbar or a
 docked search bar; High Contrast turns it off and keeps the system colors for
 the gap.
 
+Drag the gap between two panes to resize them. Esc during the drag puts them
+back, and a double-click on the gap equalizes that split. In a tab with rows
+of columns, or columns of rows, a dragged divider snaps to one it can line up
+with in another row or column: it catches within 6 pixels and lets go past 10
+(at 100% scaling). Hold Alt while you drag to place it freely. There is no
+setting to turn snapping off.
+
 `background-opacity` below 0.999 makes only the terminal background
 translucent while every pane of the window draws with OpenGL, the default
 renderer. The window is not layered: `DwmEnableBlurBehindWindow` with an empty
