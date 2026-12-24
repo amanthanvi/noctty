@@ -2917,6 +2917,9 @@ test "win32 the profile menu and the palette ask again for an incomplete list, o
     app.profile_discovery_started_ms = std.math.maxInt(u64);
     first.retryIncompleteProfilesAt(now_ms);
     try std.testing.expect(first.profiles_requested);
+    // A window with no list shows that incomplete one meanwhile, and joins.
+    second.retryIncompleteProfilesAt(now_ms);
+    try std.testing.expect(second.profiles != null and !second.profiles_complete and second.profiles_requested);
     // None is running and no retry is due: nothing is asked.
     first.profiles_requested = false;
     delivery.profiles_running.store(false, .release);
@@ -2930,8 +2933,7 @@ test "win32 the profile menu and the palette ask again for an incomplete list, o
     try std.testing.expect(!first.profiles_requested and second.profiles_requested);
 
     // Another window's whole list is copied instead, due or not.
-    second.profiles = try testProfileList(app.core_app.alloc, &.{ "pwsh.exe", "cmd.exe" });
-    second.profiles_complete = true;
+    _ = try second.applyProfiles(.{ .profiles = try testProfileList(app.core_app.alloc, &.{ "pwsh.exe", "cmd.exe" }), .complete = true });
     first.retryIncompleteProfilesAt(now_ms);
     try std.testing.expect(first.profiles_complete and !first.profiles_requested);
     try std.testing.expectEqual(@as(usize, 2), first.profiles.?.len);

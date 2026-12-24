@@ -5960,14 +5960,16 @@ pub const Host = struct {
     /// `profilesForChrome`, which runs on every palette rebuild and would
     /// ask without end. A list that lacks profiles is copied from a window
     /// that has them all, else asked for again: on the discovery worker
-    /// only, and as often as `App.profileRetryDue` allows.
+    /// only, and as often as `App.profileRetryDue` allows. A window with no
+    /// list shows another window's incomplete one meanwhile.
     pub fn retryIncompleteProfiles(self: *Host) void {
         self.retryIncompleteProfilesAt(sys.GetTickCount64());
     }
 
     pub fn retryIncompleteProfilesAt(self: *Host, now_ms: u64) void {
-        if (self.profiles == null or self.profiles_complete or self.profiles_requested) return;
+        if (self.profiles_complete or self.profiles_requested) return;
         if (self.adoptProfilesFromAnotherHost(true)) return;
+        if (self.profiles == null and !self.adoptProfilesFromAnotherHost(false)) return;
         if (!self.app.profileRetryDue(now_ms)) return;
         self.profiles_requested = self.app.startProfileDiscovery(false);
     }
