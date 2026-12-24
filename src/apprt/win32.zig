@@ -20057,6 +20057,10 @@ test "win32 pane divider keeps its snap, and has no start to go back to, once th
     try w.init(0.51, 0.5, 400);
     defer w.deinit();
     try w.expectMove(405, 408);
+    // The press puts the start back and drops the target, 8 px away.
+    try w.expectMove(400, 400);
+    try w.expectMove(401, 401);
+    try w.expectMove(403, 408);
     try w.expectMove(415, 408);
     // An overlay opens above the panes, and the drag re-anchors.
     w.content.top = 58;
