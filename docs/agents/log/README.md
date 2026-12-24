@@ -427,7 +427,12 @@ Each item names an area file and the paths and symbols its entries cover.
   `verbatimCommandLine`, `arrangeProfiles`, profile key equality
   `profileKeyEquals`, `storedProfileKeyEquals`, `sshProfileAlias`, and
   which profile the app picks by it, `src/apprt/win32/profile_pick.zig`:
-  `byKey`, `pinByKey`, `byTyped`, `preferred`, `quickSlot`; Visual Studio
+  `byKey`, `pinByKey`, `byTyped`, `preferred`, `quickSlot`; the SSH hosts a
+  list takes from `~/.ssh/config` (`src/config/windows_ssh_hosts.zig`:
+  `load` and its `complete`, the read budget, `LoadContext`), which
+  incomplete list a window keeps (`sshProfileCount`) and when it is asked
+  for again (`Host.retryIncompleteProfiles`, `App.startProfileDiscovery`);
+  Visual Studio
   developer shells in `src/config/windows_visual_studio.zig`;
   `win32_elevation.RelaunchProfile`), safe mode's
   `cmd.exe /D`, the `utf8-console` cmd preamble and how it names `chcp`

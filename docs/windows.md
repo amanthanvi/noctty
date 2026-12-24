@@ -658,9 +658,16 @@ as its only argument, in a new tab in your home directory. Set
   junction or `subst` alias with a remote target, but the bounded worker
   still keeps that open off the UI thread. Skipped glob Includes emit a warning
   once, sharing the warning budget for unreadable SSH configuration files.
-- The root config and `Include` opens run off the UI thread under one shared
-  50 ms refresh budget. A slow or blocked path is skipped; a later profile
-  refresh can retry it.
+- The root config and `Include` files are read off the UI thread, under one
+  shared budget of 50 ms for each refresh. A file that is not read in that
+  time is left out of that refresh: the hosts already read stay listed, and
+  the list counts as incomplete. noctty then reads the files again. An
+  installed copy does so up to three times shortly after it starts. Any copy
+  does so when you open the [▾] menu or the command palette while the list
+  is still incomplete, no more than once every five seconds; the palette
+  shows the hosts as soon as they are read, the menu the next time it opens.
+  A file that does not exist, or that noctty is not allowed to read, is not
+  waited for and does not make the list incomplete.
 
 Activating an entry runs `ssh <alias>`, so whatever the alias resolves to in
 your SSH configuration takes effect, including any `ProxyCommand` or

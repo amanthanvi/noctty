@@ -3963,7 +3963,7 @@ pub const App = struct {
 
     /// `AppHandle.findAllProfiles`: the Profiles page needs the whole list to
     /// move or hide a profile, and no window has it (a discovery ended
-    /// without it: a probe timed out, the SSH config was busy). The first
+    /// without it: a probe or the SSH config read ran out of time). The first
     /// window asks the discovery worker again, unless it is waiting for one;
     /// the list reaches the page through `profilesChanged`. A window that
     /// has the whole list already is read at once.
