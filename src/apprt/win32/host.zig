@@ -13007,7 +13007,6 @@ pub const Host = struct {
         // Every structural change ends in a layout, including the ones that
         // fail or return before placing panes.
         defer self.syncSplitDim();
-        defer self.linkPreviewMoved(false);
         self.refreshPaneDividerOffStart();
         const rect = (try self.layoutClientRect()) orelse return;
         var chrome_layout_changed = false;
@@ -13015,6 +13014,8 @@ pub const Host = struct {
         // Resize and DPI changes also change label truncation and tooltip policy.
         if (chrome_layout_changed or self.tab_buttons_dirty) _ = chromeSyncOrLog("layout tab label sync failed", self.syncTabButtonsWithLayout(false));
 
+        // The returns above leave no preview to move: no client area, or an overlay.
+        defer self.linkPreviewMoved(false);
         const content_rect = self.contentRectFromClient(rect);
         const layout_content_rect: win32_layout.Rect = .{
             .left = content_rect.left,

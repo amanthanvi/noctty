@@ -6431,7 +6431,7 @@ test "win32 link preview rechecks placement on font recreation without a layout"
             try std.testing.expect(!host.link_preview_placement.rect.contains(50, 199));
 
             // A placement pass must discard the stale preview for a hidden host.
-            host.hwnd = null;
+            _ = sys.ShowWindow(parent, c.SW_HIDE);
             try host.layout();
             try std.testing.expect(host.link_preview_text == null);
         }
