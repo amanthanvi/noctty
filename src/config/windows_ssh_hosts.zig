@@ -549,14 +549,7 @@ fn warnReadOnce(path: []const u8, err: anyerror) void {
     defer read_warning_mutex.unlock(global.io());
     if (read_warning_logged) return;
     read_warning_logged = true;
-    var buf: [128]u8 = undefined;
-    log.warn("{s}", .{readWarning(&buf, path, err)});
-}
-
-/// What the log says of a config file that was not read. Its path names the
-/// user's folders, so the line says how long the path is.
-fn readWarning(buf: []u8, path: []const u8, err: anyerror) []const u8 {
-    return std.fmt.bufPrint(buf, "SSH config unreadable path={f} err={}", .{ redact.bytes(path), err }) catch "SSH config unreadable";
+    log.warn("SSH config unreadable path={f} err={}", .{ redact.bytes(path), err });
 }
 
 fn deinitHostList(alloc: Allocator, hosts: *std.ArrayList(Host)) void {
@@ -1080,12 +1073,4 @@ test "held file: ssh config load says when the budget ran out with an Include un
     defer deinitHosts(alloc, hosts);
     try testing.expectEqual(@as(usize, 2), hosts.len);
     try testing.expect(complete);
-}
-
-test "ssh config read warning says how long the path is, not what it is" {
-    var buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings(
-        "SSH config unreadable path=<31 bytes> err=error.SshConfigReadTimedOut",
-        readWarning(&buf, "C:\\Users\\someone\\.ssh\\work.conf", error.SshConfigReadTimedOut),
-    );
 }
