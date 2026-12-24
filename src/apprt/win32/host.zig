@@ -12313,10 +12313,10 @@ pub const Host = struct {
             }
             const raw = along - drag.grab_offset;
             const bypass = sys.GetKeyState(c.VK_MENU) < 0;
-            const want = if (drag.magnet.target(&tab.tree, spatial, area, found, raw, self.current_dpi, bypass)) |pixel|
-                @as(f32, @floatFromInt(pixel - PaneDividers.origin(found))) / span
-            else
-                drag.anchor_ratio + @as(f32, @floatFromInt(along - drag.anchor_along)) / span;
+            if (drag.magnet.target(&tab.tree, spatial, area, found, raw, self.current_dpi, bypass)) |pixel| {
+                break :ratio PaneDividers.snapRatio(alloc, &tab.tree, area, found, pixel, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return;
+            }
+            const want = drag.anchor_ratio + @as(f32, @floatFromInt(along - drag.anchor_along)) / span;
             break :ratio PaneDividers.stepRatio(alloc, &tab.tree, area, found, want, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return;
         };
         const changed = ratio != tab.tree.nodes[drag.handle.idx()].split.ratio;
