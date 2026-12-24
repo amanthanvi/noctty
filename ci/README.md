@@ -317,13 +317,13 @@ Python suites and the live gate run in their existing steps.
 [Test run 45002393799](https://github.com/amanthanvi/noctty/actions/runs/45002393799)
 
 `Thread Gate Self-test` runs the full and appending modes on dispatch and on
-selected pull requests. It has no schedule: neither job finishes within a
-hosted job's limit (run 44983555494 cancelled the appending job at its
-185-minute limit and both full jobs at five hours), so a nightly could only
-be cancelled. The schedule returns with the sharding follow-up; until then
-the exhaustive modes are evidence only from a workstation run, and a hosted
-run of these jobs that is cancelled measured nothing. The appending job alone
-is selected for a change confined to the live thread table, sidecars, allow-list
-or registry. That workflow has its own job budgets and PR concurrency group.
-The release reader uses Test's full-matrix result at the exact SHA, so the
-long jobs live in the independent workflow.
+selected pull requests. Run 44983555494 cancelled the appending job at its
+185-minute limit and both full jobs at five hours. Since the shared source
+readers and tokens, both finish on a hosted runner (run 51264061830: 80 and
+242 minutes), but the full job has little margin under its 295-minute limit.
+There is still no schedule; it returns with the sharding follow-up. A
+hosted run of these jobs that is cancelled measured nothing. The appending
+job alone is selected for a change confined to the live thread table,
+sidecars, allow-list or registry. That workflow has its own job budgets and
+PR concurrency group. The release reader uses Test's full-matrix result at
+the exact SHA, so the long jobs live in the independent workflow.

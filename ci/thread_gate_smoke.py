@@ -74,16 +74,18 @@ def check_inventory_failure(ci, work):
     real_open = open
 
     def fail_write(path, mode="r", *rest, **kw):
-        if target == "data" and mode == "w" and str(path).endswith("-carriers.tsv"):
-            raise fault
+        hit = mode in ("w", "x") and str(path).endswith(target)
+        if hit and target == "-carriers.tsv":
+            raise fault  # An inventory with no sites writes nothing to the last data file.
         f = real_open(path, mode, *rest, **kw)
-        if target == "summary" and mode == "x":
+        if hit:
             f.write("rev\t0\t0\t0")
             f.write = Mock(side_effect=fault)
         return f
 
-    # Fail the last data file and the staged summary, each after a healthy run.
-    for target in ("data", "summary"):
+    # Stop partway through a data file, at the last one, and partway through the
+    # staged summary, each after a healthy run.
+    for target in ("-tokens.tsv", "-carriers.tsv", ".tmp"):
         fault = OSError(f"injected partial write to {target}")
         run(*inv, repo, prefix, table, rev)
         with patch.dict(os.environ, env, clear=True), patch.object(sys, "path", sys.path[:]), \
