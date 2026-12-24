@@ -496,10 +496,13 @@ test "a rate-limited warning logs once per interval and counts the rest" {
     try std.testing.expectEqual(@as(?u32, null), warning.take(61_001, 60_000));
 }
 
-fn sshProfileCount(profiles: ?[]const windows_shell.Profile) usize {
-    var count: usize = 0;
-    for (profiles orelse return 0) |profile| count += @intFromBool(profile.kind == .ssh);
-    return count;
+/// Whether `next` lists fewer profiles of some kind than `shown` does.
+fn profilesShrink(shown: ?[]const windows_shell.Profile, next: []const windows_shell.Profile) bool {
+    var more = std.EnumArray(windows_shell.ProfileKind, isize).initFill(0);
+    for (shown orelse return false) |profile| more.getPtr(profile.kind).* += 1;
+    for (next) |profile| more.getPtr(profile.kind).* -= 1;
+    for (more.values) |count| if (count > 0) return true;
+    return false;
 }
 
 fn nextTabInspectorVisible(active_tab_has_inspector: bool, mode: apprt.action.Inspector) bool {
@@ -3917,15 +3920,12 @@ pub const App = struct {
             host.profiles_requested = false;
             const had_profiles = host.profiles != null;
             // An incomplete list (a probe timed out, the SSH config was
-            // busy or slow) does not replace a complete one, nor one that
-            // lists more SSH hosts: a retry that meets the config's reader
-            // still at work reads nothing, and would take away those known.
-            // shortcut: counts hosts, so one removed from the config stays
-            // until a complete list; pass "the config was not read" through
-            // `ProfileDiscovery` when that matters.
-            if (!discovery.complete and (host.profiles_complete or
-                sshProfileCount(discovery.profiles) < sshProfileCount(host.profiles)))
-            {
+            // busy or slow) does not replace a complete one, nor one with
+            // more profiles of some kind: a busy retry reads no SSH host,
+            // and one whose WSL listing times out no distribution.
+            // shortcut: drops the whole list, with what it found new, and
+            // keeps a removed profile, until no kind shrinks; merge by kind.
+            if (!discovery.complete and (host.profiles_complete or profilesShrink(host.profiles, discovery.profiles))) {
                 if (host != self.profiles_requesting_host) host.profilesArrived(had_profiles);
                 continue;
             }

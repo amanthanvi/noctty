@@ -2635,7 +2635,7 @@ pub fn jumpListRebuildThreadMain(delivery: *AppDelivery, job: *win32_jump_list.R
 fn testProfileList(alloc: Allocator, keys: []const []const u8) ![]windows_shell.Profile {
     var source: [8]windows_shell.Profile = undefined;
     for (keys, 0..) |key, index| source[index] = .{
-        .kind = .pwsh,
+        .kind = if (std.mem.startsWith(u8, key, "ssh:")) .ssh else .pwsh,
         .key = key,
         .label = key,
         .command = .{ .direct = &.{"pwsh.exe"} },
@@ -2810,16 +2810,7 @@ test "win32 a complete discovery ends the jump list's wait and gives Settings th
     }
 }
 
-/// `testProfileList` whose `ssh:` keys are SSH hosts.
-fn testProfileListWithSsh(alloc: Allocator, keys: []const []const u8) ![]windows_shell.Profile {
-    const profiles = try testProfileList(alloc, keys);
-    for (profiles) |*profile| {
-        if (std.mem.startsWith(u8, profile.key, "ssh:")) profile.kind = .ssh;
-    }
-    return profiles;
-}
-
-test "win32 a discovery that could not read the SSH config keeps the hosts the window lists" {
+test "win32 an incomplete discovery does not take profiles away from the list a window shows" {
     var core_app: CoreApp = undefined;
     var app: App = undefined;
     var first: Host = undefined;
@@ -2831,60 +2822,41 @@ test "win32 a discovery that could not read the SSH config keeps the hosts the w
     });
     defer session.deinit();
     defer testFreeHostProfiles(&app, &.{&first});
-    // The jump list waits for the first window's startup discovery.
-    app.jump_list = .{
-        .alloc = std.testing.allocator,
-        .state_path = try std.testing.allocator.dupe(u8, "unused"),
-        .exe_path = null,
-        .recents = .{},
-        .removed_recents = .{},
-        .hidden_profiles = .{},
-        .startup_profile_discovery_pending = true,
-    };
-    defer {
-        app.jump_list.?.persist_dirty = false;
-        app.jump_list.?.deinit();
-        app.jump_list = null;
-    }
     const Landed = struct {
-        fn discovery(a: *App, keys: []const []const u8, complete: bool) !void {
+        fn discovery(host: *Host, keys: []const []const u8, complete: bool) !void {
             var completion: ProfileDiscoveryCompletion = .{
                 .arena = .init(std.testing.allocator),
-                .generation = a.profiles_generation,
+                .generation = host.app.profiles_generation,
             };
             defer completion.deinit();
-            completion.result = .{
-                .profiles = try testProfileListWithSsh(completion.arena.allocator(), keys),
-                .complete = complete,
-            };
-            a.handleProfileDiscovery(&completion);
+            const profiles = try testProfileList(completion.arena.allocator(), keys);
+            for (profiles) |*profile| {
+                if (std.mem.startsWith(u8, profile.key, "wsl:")) profile.kind = .wsl_distro;
+            }
+            completion.result = .{ .profiles = profiles, .complete = complete };
+            host.profiles_requested = true;
+            host.app.handleProfileDiscovery(&completion);
         }
     };
 
-    // The startup discovery read the root file and ran out of budget at its
-    // Include: the root's host, incomplete, so the jump list tries again.
-    try Landed.discovery(&app, &.{ "pwsh.exe", "ssh:root" }, false);
-    try std.testing.expectEqual(@as(usize, 2), first.profiles.?.len);
-    // Each retry finds that read's worker still in the file and reads
-    // nothing (`SshConfigReadBusy`): a list with no SSH host, which must
-    // not take away the one the window lists.
-    var retries: usize = 0;
-    while (app.jump_list.?.startupProfileDiscoveryPending() and retries < 3) : (retries += 1) {
-        try Landed.discovery(&app, &.{"pwsh.exe"}, false);
-    }
-    try std.testing.expectEqual(@as(usize, 3), retries);
-    try std.testing.expectEqual(@as(usize, 2), first.profiles.?.len);
-    try std.testing.expectEqualStrings("ssh:root", first.profiles.?[1].key);
-    try std.testing.expect(!first.profiles_complete);
-
-    // An incomplete list that lost no SSH host is taken (the Include was
-    // read this time; say WSL's list failed).
-    first.profiles_requested = true;
-    try Landed.discovery(&app, &.{ "pwsh.exe", "ssh:root", "ssh:included" }, false);
+    // The first discovery read the root file and ran out of budget at its
+    // Include: the root's host, incomplete, so it is tried again.
+    try Landed.discovery(&first, &.{ "pwsh.exe", "wsl:Ubuntu", "ssh:root" }, false);
+    // Each of the jump list's three retries finds that read's worker still
+    // in the file and reads nothing (`SshConfigReadBusy`): no SSH host.
+    for (0..3) |_| try Landed.discovery(&first, &.{ "pwsh.exe", "wsl:Ubuntu" }, false);
+    // On another the WSL listing times out: the SSH host, no distribution.
+    try Landed.discovery(&first, &.{ "pwsh.exe", "ssh:root" }, false);
     try std.testing.expectEqual(@as(usize, 3), first.profiles.?.len);
-    // A complete one always is: a host it lacks is gone from the config.
-    first.profiles_requested = true;
-    try Landed.discovery(&app, &.{ "pwsh.exe", "ssh:included" }, true);
+    try std.testing.expectEqualStrings("wsl:Ubuntu", first.profiles.?[1].key);
+    try std.testing.expectEqualStrings("ssh:root", first.profiles.?[2].key);
+    try std.testing.expect(!first.profiles_complete and !first.profiles_requested);
+
+    // An incomplete list that takes nothing away is taken.
+    try Landed.discovery(&first, &.{ "pwsh.exe", "wsl:Ubuntu", "ssh:root", "ssh:included" }, false);
+    try std.testing.expectEqual(@as(usize, 4), first.profiles.?.len);
+    // A complete one always is: what it lacks is gone from the machine.
+    try Landed.discovery(&first, &.{ "pwsh.exe", "ssh:included" }, true);
     try std.testing.expectEqual(@as(usize, 2), first.profiles.?.len);
     try std.testing.expect(first.profiles_complete);
 }
