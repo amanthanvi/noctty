@@ -6022,14 +6022,15 @@ pub const Host = struct {
         }
     }
 
-    /// A profile list landed under the open palette. The row the user is on
-    /// stays selected, by its id as the row a completion wrote does, and the
-    /// button, label and hint follow the new rows.
+    /// A profile list landed under the open palette. A row the user moved to
+    /// stays selected, by its id as the row a completion wrote does. The
+    /// first row is where the query put the selection, so a better match
+    /// that lands takes it. The button, label and hint follow the new rows.
     fn rebuildPaletteUnderList(self: *Host) void {
         const completed = self.overlay_completion_result_id;
         defer self.overlay_completion_result_id = completed;
         const selected = self.palette_list_selected;
-        if (selected < self.palette_list_ranked_count) self.overlay_completion_result_id = self.palette_list_ranked[selected].id;
+        if (selected > 0 and selected < self.palette_list_ranked_count) self.overlay_completion_result_id = self.palette_list_ranked[selected].id;
         self.rebuildPaletteList();
         self.refreshPalettePresentation();
     }

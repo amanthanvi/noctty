@@ -2942,7 +2942,7 @@ test "win32 the profile menu and the palette ask again for an incomplete list, o
     try std.testing.expect(!first.profiles_requested);
 }
 
-test "win32 a profile list that lands under the open palette keeps the row the user is on" {
+test "win32 a profile list that lands under the open palette keeps the row the user moved to" {
     try runOnHiddenDesktop(struct {
         fn body() !void {
             var fixture: WindowStartTestApp = .{};
@@ -2976,6 +2976,12 @@ test "win32 a profile list that lands under the open palette keeps the row the u
             try std.testing.expectEqualStrings("Check", host.cached_overlay_accept.?);
             _ = try host.applyProfiles(.{ .profiles = try testProfileList(alloc, &.{ "pwsh.exe", "ssh:zzqhost" }), .complete = true });
             try std.testing.expectEqualStrings("Activate", host.cached_overlay_accept.?);
+            // A better match lands while the selection is on the first row,
+            // where the query put it and not the user: the best match is
+            // selected, not the row that was first.
+            _ = try host.applyProfiles(.{ .profiles = try testProfileList(alloc, &.{ "pwsh.exe", "ssh:zzqhost", "zzqhost" }), .complete = true });
+            try std.testing.expect(host.palette_list_ranked[0].id.eql(win32_palette.catalog.stableStringId(.profile, "zzqhost")));
+            try std.testing.expectEqual(@as(usize, 0), host.palette_list_selected);
         }
     }.body);
 }
