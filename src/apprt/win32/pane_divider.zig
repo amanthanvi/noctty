@@ -308,16 +308,20 @@ pub fn For(comptime Tree: type) type {
 
         /// The ratio that puts `found`'s divider on `pixel`, a `Magnet`
         /// target, or as near as an f16 gets. The layout rounds the slots to
-        /// f16 again, which can land the first ratio pixels off, so this
-        /// steps on toward the target and keeps the closest.
+        /// f16 again, so the direct ratio can land pixels off. The divider's
+        /// pixel never falls as the ratio's bits rise, so this halves what is
+        /// left until it lands: at most 15 ratios, none twice.
         pub fn snapRatio(alloc: std.mem.Allocator, tree: *Tree, content: Rect, found: Divider, pixel: i32, bounds: Bounds, start_ratio: f16, min_px: i32) std.mem.Allocator.Error!f16 {
             const entry = tree.nodes[found.handle.idx()].split.ratio;
             defer tree.resizeInPlace(found.handle, entry);
-            var want = @as(f32, @floatFromInt(pixel - origin(found))) / @as(f32, @floatFromInt(splitExtent(found)));
+            var low: i32 = @as(u16, @bitCast(ratioAt(found, 0, bounds, entry)));
+            var high: i32 = @as(u16, @bitCast(ratioAt(found, 1, bounds, entry)));
+            const direct = @as(f32, @floatFromInt(pixel - origin(found))) / @as(f32, @floatFromInt(splitExtent(found)));
+            var probe = ratioAt(found, direct, bounds, entry);
             var closest = entry;
             var least: u32 = std.math.maxInt(u32);
-            for (0..snap_tries) |_| {
-                const ratio = try stepRatio(alloc, tree, content, found, want, bounds, start_ratio, min_px);
+            while (true) {
+                const ratio = try fitRatio(alloc, tree, content, found.handle, probe, start_ratio, min_px);
                 tree.resizeInPlace(found.handle, ratio);
                 var spatial = try tree.spatial(alloc);
                 defer spatial.deinit(alloc);
@@ -326,14 +330,12 @@ pub fn For(comptime Tree: type) type {
                     least = @abs(at - pixel);
                     closest = ratio;
                 }
-                if (least == 0) break;
-                want = std.math.nextAfter(f16, ratio, if (at < pixel) 1 else 0);
+                const bits: i32 = @as(u16, @bitCast(probe));
+                if (at < pixel) low = bits + 1 else high = bits - 1;
+                if (least == 0 or low > high) return closest;
+                probe = @bitCast(@as(u16, @intCast(low + @divTrunc(high - low, 2))));
             }
-            return closest;
         }
-
-        /// How many ratios `snapRatio` tries.
-        const snap_tries = 8;
 
         /// `ratio`, unless laying the panes out at it leaves a pane under
         /// the split at `handle` short of its floor along the split's axis
@@ -1299,6 +1301,8 @@ test "pane divider snap lands on the target's pixel, or as near as an f16 ratio 
     const Case = struct { width: i32, outer: f16, lower: f16, target: i32, lands: i32 };
     for ([_]Case{
         .{ .width = 1600, .outer = 1.0 / 3.0, .lower = 0.3675, .target = 688, .lands = 688 },
+        .{ .width = 800, .outer = 0.8, .lower = 0.9185, .target = 835, .lands = 835 },
+        .{ .width = 3840, .outer = 0.6, .lower = 0.61328125, .target = 2455, .lands = 2455 },
         .{ .width = 5120, .outer = 0.1, .lower = 0.791, .target = 4150, .lands = 4148 },
     }) |case| {
         tree.resizeInPlace(parentOf(&tree, handleOfView(&tree, "A")), case.outer);
