@@ -562,8 +562,9 @@ pub const PaneDividerDrag = struct {
     /// puts the split at `start_ratio` plus the pointer's distance from here
     /// over the split's extent, so the divider keeps its offset from the
     /// pointer, and a pointer back at the press gives `start_ratio` exactly,
-    /// which a round trip through the rounded pixel position would not.
-    press_along: i32,
+    /// which a round trip through the rounded pixel position would not. Null
+    /// once the drag re-anchored: that pointer stands for no start then.
+    press_along: ?i32,
     /// The pointer's coordinate at the last step. A release there takes no
     /// further one, which would read Alt again and move what is on screen.
     last_along: i32,
@@ -12298,8 +12299,8 @@ pub const Host = struct {
         const along = paneDividerAlong(drag.layout, point);
         drag.last_along = along;
         const same_content = paneDividerSameRect(content, drag.anchor_content);
-        const at_press = same_content and along == drag.press_along and drag.anchor_along == drag.press_along;
-        if (at_press or !same_content) drag.magnet = .{};
+        const at_press = same_content and along == drag.press_along;
+        if (at_press) drag.magnet = .{};
         const ratio = if (at_press) drag.start_ratio else ratio: {
             // 0.15's `stackFallback(2048, ...)`: 0.17's BufferFirstAllocator.
             var fallback_buf: [2048]u8 = undefined;
@@ -12320,6 +12321,7 @@ pub const Host = struct {
                 drag.anchor_ratio = @as(f32, @floatFromInt(along - drag.grab_offset - split_start)) / span;
                 drag.anchor_along = along;
                 drag.anchor_content = content;
+                drag.press_along = null;
             }
             const raw = along - drag.grab_offset;
             const bypass = keyPressed(c.VK_MENU);

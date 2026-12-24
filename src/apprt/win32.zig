@@ -20051,15 +20051,20 @@ test "win32 pane divider release keeps what is on screen when Alt changed after 
     }
 }
 
-test "win32 pane divider holds its snap at the press once the content moved" {
+test "win32 pane divider keeps its snap, and has no start to go back to, once the content moved" {
     var w: PaneSnapTest = undefined;
     // The target is at 408, the press at 400.
     try w.init(0.51, 0.5, 400);
     defer w.deinit();
+    try w.expectMove(405, 408);
+    try w.expectMove(415, 408);
     // An overlay opens above the panes, and the drag re-anchors.
     w.content.top = 58;
-    try w.expectMove(404, 408);
+    try w.expectMove(415, 408);
     try w.expectMove(400, 408);
+    // It re-anchors at the press itself, with the target now at 357.
+    w.content.right = 700;
+    for ([_]i32{ 400, 420, 400 }) |x| try w.expectMove(x, x);
 }
 
 test "win32 pane divider drag resizes the split live and its release clears the history once" {
