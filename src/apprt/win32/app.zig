@@ -3941,7 +3941,8 @@ pub const App = struct {
             // more profiles of some kind: a busy retry reads no SSH host,
             // and one whose WSL listing times out no distribution.
             // shortcut: drops the whole list, with what it found new, and
-            // keeps a removed profile, until no kind shrinks; merge by kind.
+            // keeps a removed profile, until a complete list or one that
+            // shrinks no kind; merge by kind.
             if (!discovery.complete and (host.profiles_complete or profilesShrink(host.profiles, discovery.profiles))) {
                 if (host != self.profiles_requesting_host) host.profilesArrived(had_profiles);
                 continue;
