@@ -86,13 +86,13 @@ fn loadFromHome(alloc: Allocator, home_dir: []const u8, complete: ?*bool) ![]Hos
         .ssh_dir = ssh_dir,
         .hosts = &hosts,
         .ssh_config_read_started_ns = std.Io.Timestamp.now(global.io(), .real).toNanoseconds(),
-        .complete = complete,
     };
     try load_context.parseFile(config_path, 0);
     // Another discovery was reading a config file at the same moment, so
     // this list may be missing hosts. Say so instead of returning it as
     // the whole answer; the caller marks its discovery incomplete.
     if (load_context.busy) return error.SshConfigReadBusy;
+    if (complete) |value| value.* = value.* and load_context.complete;
     return try hosts.toOwnedSlice(alloc);
 }
 
@@ -112,8 +112,9 @@ const LoadContext = struct {
     ssh_config_read_started_ns: i128,
     /// A file was skipped because another read was in progress.
     busy: bool = false,
-    /// Set false when the budget ran out with a file unread.
-    complete: ?*bool = null,
+    /// False once the budget ran out with a file unread: no later file is
+    /// read, and the hosts are not the whole answer.
+    complete: bool = true,
 
     fn parseFile(self: *LoadContext, path: []const u8, depth: u8) Allocator.Error!void {
         const contents = switch (try self.readFileWithinBudget(path)) {
@@ -125,6 +126,7 @@ const LoadContext = struct {
     }
 
     fn readFileWithinBudget(self: *LoadContext, path: []const u8) Allocator.Error!ReadResult {
+        if (!self.complete) return .budget_exhausted;
         const elapsed_ns = @max(std.Io.Timestamp.now(global.io(), .real).toNanoseconds() - self.ssh_config_read_started_ns, 0);
         if (elapsed_ns >= ssh_config_read_budget_ns) return self.outOfBudget();
         const remaining_ns: u64 = @intCast(ssh_config_read_budget_ns - elapsed_ns);
@@ -154,7 +156,7 @@ const LoadContext = struct {
     /// A slow file may still hold hosts, so the list is not the whole
     /// answer and the caller's discovery is tried again.
     fn outOfBudget(self: *LoadContext) ReadResult {
-        if (self.complete) |value| value.* = false;
+        self.complete = false;
         return .budget_exhausted;
     }
 
@@ -1019,7 +1021,7 @@ test "ssh config missing unreadable and oversized roots produce empty lists" {
     try testing.expect(complete);
 }
 
-test "ssh config load says when the budget ran out with an Include unread" {
+test "held file: ssh config load says when the budget ran out with an Include unread" {
     const testing = std.testing;
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1031,11 +1033,13 @@ test "ssh config load says when the budget ran out with an Include unread" {
     defer alloc.free(home);
     const ssh_dir = try std.fs.path.join(alloc, &.{ home, ".ssh" });
     defer alloc.free(ssh_dir);
+    const include_path = try std.fs.path.join(alloc, &.{ ssh_dir, "inc.conf" });
+    defer alloc.free(include_path);
 
-    // The root file has been read and the budget is spent when its Include
-    // comes up: the root's hosts are listed, and the list is not complete.
-    {
-        var complete = true;
+    // The root file has been read; this much of the budget is left when its
+    // Include comes up. With 100 ms the Include is opened, and another
+    // program holds it: std's open retries that for about four seconds.
+    for ([_]u64{ 0, 100 * std.time.ns_per_ms }) |left| {
         var hosts: std.ArrayList(Host) = .empty;
         defer deinitHostList(alloc, &hosts);
         var context: LoadContext = .{
@@ -1043,13 +1047,30 @@ test "ssh config load says when the budget ran out with an Include unread" {
             .home_dir = home,
             .ssh_dir = ssh_dir,
             .hosts = &hosts,
-            .ssh_config_read_started_ns = std.Io.Timestamp.now(global.io(), .real).toNanoseconds() - ssh_config_read_budget_ns,
-            .complete = &complete,
+            .ssh_config_read_started_ns = std.Io.Timestamp.now(global.io(), .real).toNanoseconds() - (ssh_config_read_budget_ns - left),
         };
-        try parseInto(alloc, &hosts, "Include inc.conf\nHost root\n", &context, 0);
+        const held = if (left != 0) try win32_sys.HeldFile.hold(include_path, .deny_read) else null;
+        const first = parseInto(alloc, &hosts, "Include inc.conf\nHost root\n", &context, 0);
+        // A second Include line under a wall clock that still shows budget
+        // (the wait runs on the other clock) reads nothing: the reader left
+        // at work would make it busy, which throws the root's hosts away.
+        context.ssh_config_read_started_ns = std.Io.Timestamp.now(global.io(), .real).toNanoseconds();
+        const second = context.parseIncludes("inc.conf", 0);
+        if (held) |file| {
+            file.release();
+            // The reader ends once the file is free; later tests need its slot.
+            const wait_started = win32_sys.HeldFile.now();
+            while (ssh_config_read_in_progress.load(.acquire)) {
+                if (win32_sys.HeldFile.msSince(wait_started) > 10 * std.time.ms_per_s) return error.TestUnexpectedResult;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+        }
+        try first;
+        try second;
+        // The root's hosts are listed, and the list is not complete.
         try testing.expectEqual(@as(usize, 1), hosts.items.len);
         try testing.expectEqualStrings("root", hosts.items[0].alias);
-        try testing.expect(!complete);
+        try testing.expect(!context.complete and !context.busy);
     }
 
     // Unhurried, the same files are a complete list: an Include that does
@@ -1059,48 +1080,6 @@ test "ssh config load says when the budget ran out with an Include unread" {
     defer deinitHosts(alloc, hosts);
     try testing.expectEqual(@as(usize, 2), hosts.len);
     try testing.expect(complete);
-}
-
-test "held file: an SSH Include whose open outlasts the budget leaves the list incomplete" {
-    const testing = std.testing;
-    const alloc = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, ".ssh");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".ssh/inc.conf", .data = "Host included\n" });
-    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
-    defer alloc.free(home);
-    const ssh_dir = try std.fs.path.join(alloc, &.{ home, ".ssh" });
-    defer alloc.free(ssh_dir);
-    const include_path = try std.fs.path.join(alloc, &.{ ssh_dir, "inc.conf" });
-    defer alloc.free(include_path);
-
-    // The reader's open keeps std's retry of a sharing violation, about
-    // four seconds; 100 ms of the budget are left.
-    const held = try win32_sys.HeldFile.hold(include_path, .deny_read);
-    var complete = true;
-    var hosts: std.ArrayList(Host) = .empty;
-    defer deinitHostList(alloc, &hosts);
-    var context: LoadContext = .{
-        .alloc = alloc,
-        .home_dir = home,
-        .ssh_dir = ssh_dir,
-        .hosts = &hosts,
-        .ssh_config_read_started_ns = std.Io.Timestamp.now(global.io(), .real).toNanoseconds() -
-            (ssh_config_read_budget_ns - 100 * std.time.ns_per_ms),
-        .complete = &complete,
-    };
-    const read = context.parseIncludes("inc.conf", 0);
-    held.release();
-    // The reader ends once the file is free; later tests need its slot.
-    const wait_started = win32_sys.HeldFile.now();
-    while (ssh_config_read_in_progress.load(.acquire)) {
-        if (win32_sys.HeldFile.msSince(wait_started) > 10 * std.time.ms_per_s) return error.TestUnexpectedResult;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    try read;
-    try testing.expectEqual(@as(usize, 0), hosts.items.len);
-    try testing.expect(!complete);
 }
 
 test "ssh config read warning says how long the path is, not what it is" {
