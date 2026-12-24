@@ -2635,7 +2635,7 @@ pub fn jumpListRebuildThreadMain(delivery: *AppDelivery, job: *win32_jump_list.R
 fn testProfileList(alloc: Allocator, keys: []const []const u8) ![]windows_shell.Profile {
     var source: [8]windows_shell.Profile = undefined;
     for (keys, 0..) |key, index| source[index] = .{
-        .kind = .pwsh,
+        .kind = if (std.mem.startsWith(u8, key, "ssh:")) .ssh else .pwsh,
         .key = key,
         .label = key,
         .command = .{ .direct = &.{"pwsh.exe"} },
@@ -2808,6 +2808,182 @@ test "win32 a complete discovery ends the jump list's wait and gives Settings th
         // has the whole list it moves and hides by.
         try std.testing.expectEqual(!complete, app.jump_list.?.startupProfileDiscoveryPending());
     }
+}
+
+test "win32 an incomplete discovery does not take profiles away from the list a window shows" {
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var first: Host = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &first, .register = true, .id = 1 }},
+    });
+    defer session.deinit();
+    defer testFreeHostProfiles(&app, &.{&first});
+    const Landed = struct {
+        fn discovery(host: *Host, keys: []const []const u8, complete: bool) !void {
+            var completion: ProfileDiscoveryCompletion = .{
+                .arena = .init(std.testing.allocator),
+                .generation = host.app.profiles_generation,
+            };
+            defer completion.deinit();
+            const profiles = try testProfileList(completion.arena.allocator(), keys);
+            for (profiles) |*profile| {
+                if (std.mem.startsWith(u8, profile.key, "wsl:")) profile.kind = .wsl_distro;
+            }
+            completion.result = .{ .profiles = profiles, .complete = complete };
+            host.profiles_requested = true;
+            host.app.handleProfileDiscovery(&completion);
+        }
+    };
+
+    // The first discovery read the root file and ran out of budget at its
+    // Include: the root's host, incomplete, so it is tried again.
+    try Landed.discovery(&first, &.{ "pwsh.exe", "wsl:Ubuntu", "ssh:root" }, false);
+    // Each of the jump list's three retries finds that read's worker still
+    // in the file and reads nothing (`SshConfigReadBusy`): no SSH host.
+    for (0..3) |_| try Landed.discovery(&first, &.{ "pwsh.exe", "wsl:Ubuntu" }, false);
+    // On another the WSL listing times out: the SSH host, no distribution.
+    try Landed.discovery(&first, &.{ "pwsh.exe", "ssh:root" }, false);
+    try std.testing.expectEqual(@as(usize, 3), first.profiles.?.len);
+    try std.testing.expectEqualStrings("wsl:Ubuntu", first.profiles.?[1].key);
+    try std.testing.expectEqualStrings("ssh:root", first.profiles.?[2].key);
+    try std.testing.expect(!first.profiles_complete and !first.profiles_requested);
+
+    // An incomplete list that takes nothing away is taken.
+    try Landed.discovery(&first, &.{ "pwsh.exe", "wsl:Ubuntu", "ssh:root", "ssh:included" }, false);
+    try std.testing.expectEqual(@as(usize, 4), first.profiles.?.len);
+    // A complete one always is: what it lacks is gone from the machine.
+    try Landed.discovery(&first, &.{ "pwsh.exe", "ssh:included" }, true);
+    try std.testing.expectEqual(@as(usize, 2), first.profiles.?.len);
+    try std.testing.expect(first.profiles_complete);
+}
+
+test "win32 an incomplete profile list is asked for again three times at once, then once every 15 seconds" {
+    var app: App = undefined;
+    app.profile_retries_spent_until_ms = 0;
+    // While a discovery runs, asking joins it: that starts nothing, so it
+    // costs no retry, however often the jump list's timer or a window asks.
+    const delivery = try AppDelivery.create();
+    defer delivery.release();
+    app.delivery = delivery;
+    delivery.profiles_running.store(true, .release);
+    for (0..9) |_| try std.testing.expect(app.profileRetryDue(1_000_000));
+    delivery.profiles_running.store(false, .release);
+    // The jump list's start-up retries, 500 ms apart, all run: a list that
+    // was slow once heals in a couple of seconds.
+    var ms: u64 = 500;
+    while (ms <= 1500) : (ms += 500) try std.testing.expect(app.profileRetryDue(1_000_000 + ms));
+    // A file that is slow every time, asked for every 100 ms by whatever
+    // asks: seven discoveries in the minute the first retry began.
+    var started: usize = 3;
+    while (ms <= 500 + std.time.ms_per_min) : (ms += 100) started += @intFromBool(app.profileRetryDue(1_000_000 + ms));
+    try std.testing.expectEqual(@as(usize, 7), started);
+}
+
+test "win32 the profile menu and the palette ask again for an incomplete list, on the worker only" {
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var first: Host = undefined;
+    var second: Host = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{
+            .{ .storage = &first, .register = true, .id = 1 },
+            .{ .storage = &second, .register = true, .id = 2 },
+        },
+    });
+    defer session.deinit();
+    defer testFreeHostProfiles(&app, &.{ &first, &second });
+    // A wrong turn onto this thread's discovery must not search the machine.
+    app.config.@"ssh-config-hosts" = false;
+    app.config.@"visual-studio-profiles" = .none;
+    const delivery = try AppDelivery.create();
+    defer delivery.release();
+    app.delivery = delivery;
+    defer app.delivery = null;
+    const now_ms: u64 = 1_000_000;
+    first.profiles = try testProfileList(app.core_app.alloc, &.{"pwsh.exe"});
+    first.profiles_complete = false;
+    for (0..3) |_| _ = app.profileRetryDue(now_ms);
+
+    // A discovery is running (and never old enough to be given up on, so
+    // no thread starts): the window joins it, though no retry is due.
+    delivery.profiles_running.store(true, .release);
+    app.profile_discovery_started_ms = std.math.maxInt(u64);
+    first.retryIncompleteProfilesAt(now_ms);
+    try std.testing.expect(first.profiles_requested);
+    // A window with no list shows that incomplete one meanwhile, and joins.
+    second.retryIncompleteProfilesAt(now_ms);
+    try std.testing.expect(second.profiles != null and !second.profiles_complete and second.profiles_requested);
+    // None is running and no retry is due: nothing is asked.
+    first.profiles_requested = false;
+    delivery.profiles_running.store(false, .release);
+    first.retryIncompleteProfilesAt(now_ms);
+    try std.testing.expect(!first.profiles_requested);
+    // A retry is due and there is no worker to ask: nothing is discovered
+    // on this thread, which would have answered the other window.
+    app.delivery = null;
+    second.profiles_requested = true;
+    first.retryIncompleteProfilesAt(now_ms + std.time.ms_per_min);
+    try std.testing.expect(!first.profiles_requested and second.profiles_requested);
+
+    // Another window's whole list is copied instead, due or not.
+    _ = try second.applyProfiles(.{ .profiles = try testProfileList(app.core_app.alloc, &.{ "pwsh.exe", "cmd.exe" }), .complete = true });
+    first.retryIncompleteProfilesAt(now_ms);
+    try std.testing.expect(first.profiles_complete and !first.profiles_requested);
+    try std.testing.expectEqual(@as(usize, 2), first.profiles.?.len);
+    // A whole list asks for nothing, however long ago the last retry was.
+    first.retryIncompleteProfilesAt(now_ms + 2 * std.time.ms_per_min);
+    try std.testing.expect(!first.profiles_requested);
+}
+
+test "win32 a profile list that lands under the open palette keeps the row the user moved to" {
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            try fixture.app.createWindow(default_title);
+            const host = fixture.newest().host.?;
+            const alloc = fixture.app.core_app.alloc;
+            // The window has a list (which it frees), so the palette asks
+            // for none, and the catalog reads no theme folder.
+            host.profiles = try testProfileList(alloc, &.{"pwsh.exe"});
+            host.profiles_complete = true;
+            palette_controller.test_installed_themes = &.{};
+            defer palette_controller.test_installed_themes = null;
+            try host.showOverlay(.command_palette, null);
+            defer host.hideOverlay();
+            for (0..4) |_| _ = host.moveListSelection(false);
+            try std.testing.expectEqual(@as(usize, 4), host.palette_list_selected);
+            const row = host.palette_list_ranked[4].id;
+            // A list that replaces the one shown, then the call a window's
+            // first list makes.
+            _ = try host.applyProfiles(.{ .profiles = try testProfileList(alloc, &.{ "cmd.exe", "pwsh.exe" }), .complete = true });
+            try std.testing.expect(host.palette_list_ranked[host.palette_list_selected].id.eql(row));
+            host.profilesArrived(false);
+            try std.testing.expect(host.palette_list_ranked[host.palette_list_selected].id.eql(row));
+
+            // The user has typed a host that is still missing; when it
+            // lands, the button follows the rows.
+            _ = try host.setOverlayEditText("zzqhost");
+            _ = try host.syncCommandPaletteBanner();
+            try std.testing.expectEqualStrings("Check", host.cached_overlay_accept.?);
+            _ = try host.applyProfiles(.{ .profiles = try testProfileList(alloc, &.{ "pwsh.exe", "ssh:zzqhost" }), .complete = true });
+            try std.testing.expectEqualStrings("Activate", host.cached_overlay_accept.?);
+            // A better match lands while the selection is on the first row,
+            // where the query put it and not the user: the best match is
+            // selected, not the row that was first.
+            _ = try host.applyProfiles(.{ .profiles = try testProfileList(alloc, &.{ "pwsh.exe", "ssh:zzqhost", "zzqhost" }), .complete = true });
+            try std.testing.expect(host.palette_list_ranked[0].id.eql(win32_palette.catalog.stableStringId(.profile, "zzqhost")));
+            try std.testing.expectEqual(@as(usize, 0), host.palette_list_selected);
+        }
+    }.body);
 }
 
 test "win32 Settings' profile refill reads the windows' lists and asks for none" {

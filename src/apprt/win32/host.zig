@@ -5873,7 +5873,7 @@ pub const Host = struct {
             if (discovery.complete) jump_list.completeStartupProfileDiscovery();
             jump_list.updateProfiles(windows_shell.visibleProfiles(next_profiles), self.app.cli_visual_studio_profiles_arg);
         }
-        if (replacing and self.overlay_mode == .command_palette) self.rebuildPaletteList();
+        if (replacing and self.overlay_mode == .command_palette) self.rebuildPaletteUnderList();
         self.app.applyLauncherQuickSlotPreferences(self.shownProfiles().?);
         const profiles = self.shownProfiles().?;
         if (profiles.len == 0) {
@@ -5948,6 +5948,24 @@ pub const Host = struct {
         return self.clampSelectedProfile();
     }
 
+    /// The profile menu and the palette call this as they open, and not
+    /// `profilesForChrome`, which runs on every palette rebuild and would
+    /// ask without end. A list that lacks profiles is copied from a window
+    /// that has them all, else asked for again: on the discovery worker
+    /// only, and as often as `App.profileRetryDue` allows. A window with no
+    /// list shows another window's incomplete one meanwhile.
+    pub fn retryIncompleteProfiles(self: *Host) void {
+        self.retryIncompleteProfilesAt(sys.GetTickCount64());
+    }
+
+    pub fn retryIncompleteProfilesAt(self: *Host, now_ms: u64) void {
+        if (self.profiles_complete or self.profiles_requested) return;
+        if (self.adoptProfilesFromAnotherHost(true)) return;
+        if (self.profiles == null and !self.adoptProfilesFromAnotherHost(false)) return;
+        if (!self.app.profileRetryDue(now_ms)) return;
+        self.profiles_requested = self.app.startProfileDiscovery(false);
+    }
+
     /// Whether the loaded list has a profile to select, with the selection
     /// moved to the first one when it is past the end.
     fn clampSelectedProfile(self: *Host) bool {
@@ -5962,7 +5980,7 @@ pub const Host = struct {
         const previous = self.app.profiles_requesting_host;
         self.app.profiles_requesting_host = self;
         defer self.app.profiles_requesting_host = previous;
-        self.app.startProfileDiscovery();
+        _ = self.app.startProfileDiscovery(true);
     }
 
     /// Copy a list another window already has (`complete_only`: only a
@@ -5999,9 +6017,22 @@ pub const Host = struct {
                 self.refreshProfileChrome();
             },
             // Not after a failure: the palette would ask again at once.
-            .command_palette => if (!had_profiles and self.profiles != null) self.rebuildPaletteList(),
+            .command_palette => if (!had_profiles and self.profiles != null) self.rebuildPaletteUnderList(),
             else => {},
         }
+    }
+
+    /// A profile list landed under the open palette. A row the user moved to
+    /// stays selected, by its id as the row a completion wrote does. The
+    /// first row is where the query put the selection, so a better match
+    /// that lands takes it. The button, label and hint follow the new rows.
+    fn rebuildPaletteUnderList(self: *Host) void {
+        const completed = self.overlay_completion_result_id;
+        defer self.overlay_completion_result_id = completed;
+        const selected = self.palette_list_selected;
+        if (selected > 0 and selected < self.palette_list_ranked_count) self.overlay_completion_result_id = self.palette_list_ranked[selected].id;
+        self.rebuildPaletteList();
+        self.refreshPalettePresentation();
     }
 
     pub fn selectedProfileIndex(self: *Host) ?usize {
@@ -9235,8 +9266,9 @@ pub const Host = struct {
         const hwnd = self.hwnd orelse return;
         const button = self.overflow_hwnd orelse return;
 
-        // The menu lists what is loaded; with nothing yet, the discovery
-        // worker fills it for the next opening.
+        // The menu lists what is loaded; with nothing yet, or with profiles
+        // missing, the discovery worker fills it for the next opening.
+        self.retryIncompleteProfiles();
         _ = self.profilesForChrome();
 
         // Position menu below the dropdown chevron button

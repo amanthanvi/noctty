@@ -2,7 +2,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const global = @import("../global.zig");
+const redact = @import("../os/redact.zig");
 const win = @import("../os/windows.zig");
+const win32_sys = @import("../apprt/win32/sys.zig");
 const windows_ext = @import("../os/windows_ext.zig");
 const thread_role = @import("../sync/thread_role.zig");
 const log = std.log.scoped(.windows_ssh_hosts);
@@ -60,14 +62,17 @@ pub fn userProfileDir(buf: []u8) !?[]const u8 {
     return try windows_ext.knownFolderPathUtf8(&windows_ext.FOLDERID_Profile, buf);
 }
 
-pub fn load(alloc: Allocator) ![]Host {
+/// `complete`, when given, is set false when the read budget ran out with a
+/// config file unread: the hosts returned are real, and some may be missing.
+/// A file that is absent or cannot be read is a whole answer.
+pub fn load(alloc: Allocator, complete: ?*bool) ![]Host {
     var home_buf: [std.fs.max_path_bytes]u8 = undefined;
     const home_dir = (userProfileDir(&home_buf) catch null) orelse
         return try alloc.alloc(Host, 0);
-    return try loadFromHome(alloc, home_dir);
+    return try loadFromHome(alloc, home_dir, complete);
 }
 
-fn loadFromHome(alloc: Allocator, home_dir: []const u8) ![]Host {
+fn loadFromHome(alloc: Allocator, home_dir: []const u8, complete: ?*bool) ![]Host {
     const ssh_dir = try std.fs.path.join(alloc, &.{ home_dir, ".ssh" });
     defer alloc.free(ssh_dir);
     const config_path = try std.fs.path.join(alloc, &.{ ssh_dir, "config" });
@@ -87,6 +92,7 @@ fn loadFromHome(alloc: Allocator, home_dir: []const u8) ![]Host {
     // this list may be missing hosts. Say so instead of returning it as
     // the whole answer; the caller marks its discovery incomplete.
     if (load_context.busy) return error.SshConfigReadBusy;
+    if (complete) |value| value.* = value.* and load_context.complete;
     return try hosts.toOwnedSlice(alloc);
 }
 
@@ -106,6 +112,9 @@ const LoadContext = struct {
     ssh_config_read_started_ns: i128,
     /// A file was skipped because another read was in progress.
     busy: bool = false,
+    /// False once the budget ran out with a file unread: no later file is
+    /// read, and the hosts are not the whole answer.
+    complete: bool = true,
 
     fn parseFile(self: *LoadContext, path: []const u8, depth: u8) Allocator.Error!void {
         const contents = switch (try self.readFileWithinBudget(path)) {
@@ -117,8 +126,9 @@ const LoadContext = struct {
     }
 
     fn readFileWithinBudget(self: *LoadContext, path: []const u8) Allocator.Error!ReadResult {
+        if (!self.complete) return .budget_exhausted;
         const elapsed_ns = @max(std.Io.Timestamp.now(global.io(), .real).toNanoseconds() - self.ssh_config_read_started_ns, 0);
-        if (elapsed_ns >= ssh_config_read_budget_ns) return .budget_exhausted;
+        if (elapsed_ns >= ssh_config_read_budget_ns) return self.outOfBudget();
         const remaining_ns: u64 = @intCast(ssh_config_read_budget_ns - elapsed_ns);
         const contents = readSshConfigFileBounded(
             self.alloc,
@@ -138,9 +148,16 @@ const LoadContext = struct {
             },
         } orelse {
             warnReadOnce(path, error.SshConfigReadTimedOut);
-            return .budget_exhausted;
+            return self.outOfBudget();
         };
         return .{ .contents = contents };
+    }
+
+    /// A slow file may still hold hosts, so the list is not the whole
+    /// answer and the caller's discovery is tried again.
+    fn outOfBudget(self: *LoadContext) ReadResult {
+        self.complete = false;
+        return .budget_exhausted;
     }
 
     fn parseIncludes(self: *LoadContext, value: []const u8, depth: u8) Allocator.Error!void {
@@ -532,7 +549,7 @@ fn warnReadOnce(path: []const u8, err: anyerror) void {
     defer read_warning_mutex.unlock(global.io());
     if (read_warning_logged) return;
     read_warning_logged = true;
-    log.warn("SSH config unreadable path={s} err={}", .{ path, err });
+    log.warn("SSH config unreadable path={f} err={}", .{ redact.bytes(path), err });
 }
 
 fn deinitHostList(alloc: Allocator, hosts: *std.ArrayList(Host)) void {
@@ -688,7 +705,7 @@ test "ssh config loads one include level and resolves supported paths" {
     defer alloc.free(root);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".ssh/config", .data = root });
 
-    const hosts = try loadFromHome(alloc, home);
+    const hosts = try loadFromHome(alloc, home, null);
     defer deinitHosts(alloc, hosts);
     try testing.expectEqual(@as(usize, 5), hosts.len);
     try testing.expectEqualStrings("relative", hosts[0].alias);
@@ -764,7 +781,7 @@ test "ssh config loads a quoted include whose filename contains spaces" {
 
     const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(home);
-    const hosts = try loadFromHome(alloc, home);
+    const hosts = try loadFromHome(alloc, home, null);
     defer deinitHosts(alloc, hosts);
 
     try testing.expectEqual(@as(usize, 3), hosts.len);
@@ -787,7 +804,7 @@ test "ssh config continues after a missing include argument" {
 
     const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(home);
-    const hosts = try loadFromHome(alloc, home);
+    const hosts = try loadFromHome(alloc, home, null);
     defer deinitHosts(alloc, hosts);
 
     try testing.expectEqual(@as(usize, 2), hosts.len);
@@ -809,7 +826,7 @@ test "ssh config loads a quoted include whose filename contains a hash" {
 
     const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(home);
-    const hosts = try loadFromHome(alloc, home);
+    const hosts = try loadFromHome(alloc, home, null);
     defer deinitHosts(alloc, hosts);
 
     try testing.expectEqual(@as(usize, 2), hosts.len);
@@ -861,7 +878,7 @@ test "ssh config skips remote and device include paths without opening them" {
     const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(home);
 
-    const hosts = try loadFromHome(alloc, home);
+    const hosts = try loadFromHome(alloc, home, null);
     defer deinitHosts(alloc, hosts);
     try testing.expectEqual(@as(usize, 1), hosts.len);
     try testing.expectEqualStrings("root", hosts[0].alias);
@@ -892,7 +909,7 @@ test "ssh config caps the number of include files read" {
     const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(home);
 
-    const hosts = try loadFromHome(alloc, home);
+    const hosts = try loadFromHome(alloc, home, null);
     defer deinitHosts(alloc, hosts);
     try testing.expectEqual(max_include_files, hosts.len);
 }
@@ -954,29 +971,33 @@ test "ssh config load reports a read skipped for a concurrent one" {
     const config_path = try std.fs.path.join(alloc, &.{ home, ".ssh", "config" });
     defer alloc.free(config_path);
     try testing.expectError(error.SshConfigReadBusy, readSshConfigFileBounded(alloc, config_path, std.time.ns_per_s, readFile));
-    try testing.expectError(error.SshConfigReadBusy, loadFromHome(alloc, home));
+    try testing.expectError(error.SshConfigReadBusy, loadFromHome(alloc, home, null));
 }
 
 test "ssh config missing unreadable and oversized roots produce empty lists" {
     const testing = std.testing;
     const alloc = testing.allocator;
+    // Each is a whole answer: asking again would read the same thing.
+    var complete = true;
 
     var missing = testing.tmpDir(.{});
     defer missing.cleanup();
     const missing_home = try missing.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(missing_home);
-    const missing_hosts = try loadFromHome(alloc, missing_home);
+    const missing_hosts = try loadFromHome(alloc, missing_home, &complete);
     defer deinitHosts(alloc, missing_hosts);
     try testing.expectEqual(@as(usize, 0), missing_hosts.len);
+    try testing.expect(complete);
 
     var unreadable = testing.tmpDir(.{});
     defer unreadable.cleanup();
     try unreadable.dir.createDirPath(std.testing.io, ".ssh/config");
     const unreadable_home = try unreadable.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(unreadable_home);
-    const unreadable_hosts = try loadFromHome(alloc, unreadable_home);
+    const unreadable_hosts = try loadFromHome(alloc, unreadable_home, &complete);
     defer deinitHosts(alloc, unreadable_hosts);
     try testing.expectEqual(@as(usize, 0), unreadable_hosts.len);
+    try testing.expect(complete);
 
     var oversized = testing.tmpDir(.{});
     defer oversized.cleanup();
@@ -987,7 +1008,69 @@ test "ssh config missing unreadable and oversized roots produce empty lists" {
     try oversized.dir.writeFile(std.testing.io, .{ .sub_path = ".ssh/config", .data = data });
     const oversized_home = try oversized.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(oversized_home);
-    const oversized_hosts = try loadFromHome(alloc, oversized_home);
+    const oversized_hosts = try loadFromHome(alloc, oversized_home, &complete);
     defer deinitHosts(alloc, oversized_hosts);
     try testing.expectEqual(@as(usize, 0), oversized_hosts.len);
+    try testing.expect(complete);
+}
+
+test "held file: ssh config load says when the budget ran out with an Include unread" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".ssh");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".ssh/inc.conf", .data = "Host included\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".ssh/config", .data = "Include inc.conf missing.conf\nHost root\n" });
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(home);
+    const ssh_dir = try std.fs.path.join(alloc, &.{ home, ".ssh" });
+    defer alloc.free(ssh_dir);
+    const include_path = try std.fs.path.join(alloc, &.{ ssh_dir, "inc.conf" });
+    defer alloc.free(include_path);
+
+    // The root file has been read; this much of the budget is left when its
+    // Include comes up. With 100 ms the Include is opened, and another
+    // program holds it: std's open retries that for about four seconds.
+    for ([_]u64{ 0, 100 * std.time.ns_per_ms }) |left| {
+        var hosts: std.ArrayList(Host) = .empty;
+        defer deinitHostList(alloc, &hosts);
+        var context: LoadContext = .{
+            .alloc = alloc,
+            .home_dir = home,
+            .ssh_dir = ssh_dir,
+            .hosts = &hosts,
+            .ssh_config_read_started_ns = std.Io.Timestamp.now(global.io(), .real).toNanoseconds() - (ssh_config_read_budget_ns - left),
+        };
+        const held = if (left != 0) try win32_sys.HeldFile.hold(include_path, .deny_read) else null;
+        const first = parseInto(alloc, &hosts, "Include inc.conf\nHost root\n", &context, 0);
+        // A second Include line under a wall clock that still shows budget
+        // (the wait runs on the other clock) reads nothing: the reader left
+        // at work would make it busy, which throws the root's hosts away.
+        context.ssh_config_read_started_ns = std.Io.Timestamp.now(global.io(), .real).toNanoseconds();
+        const second = context.parseIncludes("inc.conf", 0);
+        if (held) |file| {
+            file.release();
+            // The reader ends once the file is free; later tests need its slot.
+            const wait_started = win32_sys.HeldFile.now();
+            while (ssh_config_read_in_progress.load(.acquire)) {
+                if (win32_sys.HeldFile.msSince(wait_started) > 10 * std.time.ms_per_s) return error.TestUnexpectedResult;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+        }
+        try first;
+        try second;
+        // The root's hosts are listed, and the list is not complete.
+        try testing.expectEqual(@as(usize, 1), hosts.items.len);
+        try testing.expectEqualStrings("root", hosts.items[0].alias);
+        try testing.expect(!context.complete and !context.busy);
+    }
+
+    // Unhurried, the same files are a complete list: an Include that does
+    // not exist is a whole answer.
+    var complete = true;
+    const hosts = try loadFromHome(alloc, home, &complete);
+    defer deinitHosts(alloc, hosts);
+    try testing.expectEqual(@as(usize, 2), hosts.len);
+    try testing.expect(complete);
 }
