@@ -1397,3 +1397,34 @@ test "pane divider snap lands on the target's pixel, or as near as an f16 ratio 
         try testing.expectEqual(case.lands, Dividers.divider(&tree, snapped, content, inner, 0).?.position);
     }
 }
+
+test "pane divider magnet takes the nearest, keeps the one it holds, and holds in DIP" {
+    // (A | D) / ((B | E) / (C | F)): dividers at 400, 408 and 600.
+    var tree = try buildPanes(&.{
+        .{ .at = "A", .direction = .down, .ratio = 0.5 },
+        .{ .at = "B", .direction = .down, .ratio = 0.5 },
+        .{ .at = "A", .direction = .right, .ratio = 0.5 },
+        .{ .at = "B", .direction = .right, .ratio = 0.51 },
+        .{ .at = "C", .direction = .right, .ratio = 0.75 },
+    });
+    defer tree.deinit();
+    // Both are within reach of the snap, so neither the first nor the last
+    // split in the tree can win both.
+    try testing.expectEqual(@as(?i32, 400), try snapFrom(&tree, content_800x600, "C", 403));
+    try testing.expectEqual(@as(?i32, 408), try snapFrom(&tree, content_800x600, "C", 405));
+    // The split of B's row from C's starts at x 0, but is no divider in x.
+    try testing.expectEqual(@as(?i32, null), try snapFrom(&tree, content_800x600, "A", 3));
+
+    var spatial = try tree.spatial(testing.allocator);
+    defer spatial.deinit(testing.allocator);
+    const found = Dividers.divider(&tree, spatial, content_800x600, parentOf(&tree, handleOfView(&tree, "C")), 0).?;
+    var magnet: Dividers.Magnet = .{};
+    for ([_]i32{ 400, 407, 411 }, [_]i32{ 400, 400, 408 }) |raw, expected| {
+        try testing.expectEqual(@as(?i32, expected), magnet.target(&tree, spatial, content_800x600, found, raw, 96, false));
+    }
+    // At 200% a hold lasts through 20 px, where a new snap needs 12.
+    magnet = .{};
+    for ([_]i32{ 400, 380, 379 }, [_]?i32{ 400, 400, null }) |raw, expected| {
+        try testing.expectEqual(expected, magnet.target(&tree, spatial, content_800x600, found, raw, 192, false));
+    }
+}
