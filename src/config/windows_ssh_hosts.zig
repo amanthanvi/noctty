@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const global = @import("../global.zig");
+const redact = @import("../os/redact.zig");
 const win = @import("../os/windows.zig");
 const win32_sys = @import("../apprt/win32/sys.zig");
 const windows_ext = @import("../os/windows_ext.zig");
@@ -546,7 +547,14 @@ fn warnReadOnce(path: []const u8, err: anyerror) void {
     defer read_warning_mutex.unlock(global.io());
     if (read_warning_logged) return;
     read_warning_logged = true;
-    log.warn("SSH config unreadable path={s} err={}", .{ path, err });
+    var buf: [128]u8 = undefined;
+    log.warn("{s}", .{readWarning(&buf, path, err)});
+}
+
+/// What the log says of a config file that was not read. Its path names the
+/// user's folders, so the line says how long the path is.
+fn readWarning(buf: []u8, path: []const u8, err: anyerror) []const u8 {
+    return std.fmt.bufPrint(buf, "SSH config unreadable path={f} err={}", .{ redact.bytes(path), err }) catch "SSH config unreadable";
 }
 
 fn deinitHostList(alloc: Allocator, hosts: *std.ArrayList(Host)) void {
@@ -1093,4 +1101,12 @@ test "held file: an SSH Include whose open outlasts the budget leaves the list i
     try read;
     try testing.expectEqual(@as(usize, 0), hosts.items.len);
     try testing.expect(!complete);
+}
+
+test "ssh config read warning says how long the path is, not what it is" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "SSH config unreadable path=<31 bytes> err=error.SshConfigReadTimedOut",
+        readWarning(&buf, "C:\\Users\\someone\\.ssh\\work.conf", error.SshConfigReadTimedOut),
+    );
 }
