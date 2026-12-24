@@ -132,7 +132,9 @@ fn paletteCompletionText(descriptor: win32_palette.catalog.Descriptor) []const u
 /// into the query, found by its stable id, since rows can share a title (each
 /// tab's "Move tab to pane" rows do); else the first. Typing clears the
 /// completion before the list is rebuilt (`syncOverlayCompletionState`), so
-/// only a completion keeps its row.
+/// only a completion keeps its row, and a profile list that lands under the
+/// open palette, which passes the selected row's id the same way
+/// (`Host.rebuildPaletteUnderList`).
 fn paletteSelectionAfterRebuild(ranked: []const PaletteRanked, completed: ?PaletteStableId) usize {
     const id = completed orelse return 0;
     for (ranked, 0..) |row, index| if (row.id.eql(id)) return index;

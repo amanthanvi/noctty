@@ -2962,8 +2962,20 @@ test "win32 a profile list that lands under the open palette keeps the row the u
             for (0..4) |_| _ = host.moveListSelection(false);
             try std.testing.expectEqual(@as(usize, 4), host.palette_list_selected);
             const row = host.palette_list_ranked[4].id;
+            // A list that replaces the one shown, then the call a window's
+            // first list makes.
             _ = try host.applyProfiles(.{ .profiles = try testProfileList(alloc, &.{ "cmd.exe", "pwsh.exe" }), .complete = true });
             try std.testing.expect(host.palette_list_ranked[host.palette_list_selected].id.eql(row));
+            host.profilesArrived(false);
+            try std.testing.expect(host.palette_list_ranked[host.palette_list_selected].id.eql(row));
+
+            // The user has typed a host that is still missing; when it
+            // lands, the button follows the rows.
+            _ = try host.setOverlayEditText("zzqhost");
+            _ = try host.syncCommandPaletteBanner();
+            try std.testing.expectEqualStrings("Check", host.cached_overlay_accept.?);
+            _ = try host.applyProfiles(.{ .profiles = try testProfileList(alloc, &.{ "pwsh.exe", "ssh:zzqhost" }), .complete = true });
+            try std.testing.expectEqualStrings("Activate", host.cached_overlay_accept.?);
         }
     }.body);
 }
