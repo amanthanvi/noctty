@@ -1330,6 +1330,27 @@ test "pane divider snap lands on the target's pixel, or as near as an f16 ratio 
     }
 }
 
+test "pane divider snap on the wall keeps every pane at its floor" {
+    // A | (B | C): the ratio that lands on the wall leaves C, at the far
+    // edge, 39 px. The one next to it lands there too, and leaves it 40.
+    var tree = try buildPanes(&.{
+        .{ .at = "A", .direction = .right, .ratio = 0.5 },
+        .{ .at = "B", .direction = .right, .ratio = 0.5 },
+    });
+    defer tree.deinit();
+    const content: Rect = .{ .left = 0, .top = 0, .right = 950, .bottom = 300 };
+    var spatial = try tree.spatial(testing.allocator);
+    defer spatial.deinit(testing.allocator);
+    const found = Dividers.divider(&tree, spatial, content, .root, 0).?;
+    const bounds = Dividers.ratioBounds(&tree, spatial, content, found, 40).?;
+    tree.resizeInPlace(.root, try Dividers.snapRatio(testing.allocator, &tree, content, found, 870, bounds, 0.5, 40));
+    var snapped = try tree.spatial(testing.allocator);
+    defer snapped.deinit(testing.allocator);
+    try testing.expectEqual(@as(i32, 870), Dividers.divider(&tree, snapped, content, .root, 0).?.position);
+    var it = tree.iterator();
+    while (it.next()) |entry| try testing.expect(Dividers.slotPixels(content, snapped.slots[entry.handle.idx()], .horizontal) >= 40);
+}
+
 test "pane divider magnet takes only a divider the smallest pane leaves in reach" {
     const Case = struct { width: i32, dividers: [2]f16, raw: i32, snaps: ?i32 };
     for ([_]Case{
