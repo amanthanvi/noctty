@@ -20,11 +20,11 @@ Zig example, which upstream builds only on Linux:
   Ninja) for `zig cc`; Visual Studio's always uses MSVC (upstream excludes it
   for the same reason).
 
-The Zig examples share one local cache (`ZIG_LOCAL_CACHE_DIR`) and one package
-folder (`ZIG_LOCAL_PKG_DIR`), both under the root's `.zig-cache` unless already
-set, so the library compiles once and its packages unpack once for all of
-them. Every example is built, the failures are listed at the end, and the
-script exits 1 when any failed or when it found no example of either kind.
+The Zig examples share one local cache (`ZIG_LOCAL_CACHE_DIR`, under the
+root's `.zig-cache` unless already set) and one package folder, so the library
+compiles once and its packages unpack once for all of them. Every example is
+built, the failures are listed at the end, and the script exits 1 when any
+failed or when it found no example of either kind.
 #>
 [CmdletBinding()]
 param(
@@ -36,16 +36,18 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Each command runs in an example's folder, so a relative root would not hold.
+$RepoRoot = Convert-Path -LiteralPath $RepoRoot
 $exampleRoot = Join-Path $RepoRoot 'example'
 $cmakeExcluded = @('c-vt-cmake-cross')
 
 if (-not $env:ZIG_LOCAL_CACHE_DIR) {
     $env:ZIG_LOCAL_CACHE_DIR = Join-Path $RepoRoot '.zig-cache\examples'
 }
-# Without this, every example unpacks its own 259 MB copy of the packages.
-if (-not $env:ZIG_LOCAL_PKG_DIR) {
-    $env:ZIG_LOCAL_PKG_DIR = Join-Path $RepoRoot '.zig-cache\examples-packages'
-}
+# By default every example unpacks its own 259 MB copy of the packages. Pass
+# the folder as an option: the oracle build refuses ZIG_LOCAL_PKG_DIR, so the
+# variable must not outlive this script in the caller's session.
+$packageDir = Join-Path $RepoRoot '.zig-cache\examples-packages'
 
 $zigExamples = @(Get-ChildItem -LiteralPath $exampleRoot -Directory |
         Where-Object { $_.Name -like $Filter -and (Test-Path -LiteralPath (Join-Path $_.FullName 'build.zig.zon')) } |
@@ -86,7 +88,7 @@ function Invoke-ExampleCommand {
 foreach ($example in $zigExamples) {
     Write-Host "::group::$($example.Name) (zig build)"
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
-    $ok = Invoke-ExampleCommand -Example $example.Name -Directory $example.FullName -Command 'zig' -Arguments @('build', '-Dtarget=native-native-msvc', '--summary', 'none')
+    $ok = Invoke-ExampleCommand -Example $example.Name -Directory $example.FullName -Command 'zig' -Arguments @('build', '-Dtarget=native-native-msvc', '--pkg-dir', $packageDir, '--summary', 'none')
     Write-Host "$($example.Name): $(if ($ok) { 'built' } else { 'FAILED' }) in $([int]$timer.Elapsed.TotalSeconds)s"
     Write-Host '::endgroup::'
     if (-not $ok) { $failures.Add("$($example.Name) (zig build)") }

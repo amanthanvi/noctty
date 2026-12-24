@@ -582,7 +582,7 @@ Each item names an area file and the paths and symbols its entries cover.
   what a build script reads at configure time; the host-tool steps
   `src/build/ConptyRedist.zig` and `src/build/ThreadRoleTextCheck.zig`;
   the libghostty-vt examples job's `scripts/build-examples-windows.ps1` and the
-  package folder it shares, `ZIG_LOCAL_PKG_DIR`;
+  package folder it shares (`--pkg-dir`, not `ZIG_LOCAL_PKG_DIR`);
   module modes, `SharedDeps.assertModuleOptimizeMode` and
   `SharedDeps.uucodeModule`; what a `Run` step hands its child, as
   `src/build/GhosttyPkgConfig.zig` does its generator
