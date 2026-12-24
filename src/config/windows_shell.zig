@@ -1193,7 +1193,7 @@ pub fn listProfiles(
 }
 
 /// `listProfiles` that also says whether the list is complete (a WSL probe
-/// timed out, the SSH config was busy).
+/// timed out, the SSH config was busy or not read in time).
 pub fn discoverProfiles(
     alloc: Allocator,
     include_ssh_hosts: bool,
@@ -1251,14 +1251,16 @@ const SystemStages = struct {
     visual_studio_host: VisualStudioHost = .{},
 
     pub fn ssh(self: SystemStages, alloc: Allocator, profiles: []Profile, complete: ?*bool) ![]Profile {
-        return try appendConfiguredSshProfiles(alloc, profiles, self.include_ssh_hosts, complete);
+        return try appendConfiguredSshProfiles(alloc, profiles, self.include_ssh_hosts, windows_ssh_hosts, complete);
     }
 };
 
+/// `source` loads the hosts: `windows_ssh_hosts`, or a test's.
 fn appendConfiguredSshProfiles(
     alloc: Allocator,
     shell_profiles: []Profile,
     include_ssh_hosts: bool,
+    source: type,
     complete: ?*bool,
 ) ![]Profile {
     if (!include_ssh_hosts) return shell_profiles;
@@ -1266,7 +1268,7 @@ fn appendConfiguredSshProfiles(
     // SSH discovery is additive. Any failure below degrades to the detected
     // shells rather than propagating, because the caller treats an error as
     // "no profiles at all" and would leave the user with no picker.
-    const hosts = windows_ssh_hosts.load(alloc) catch |err| {
+    const hosts = source.load(alloc, complete) catch |err| {
         // Busy: another discovery was reading the config at the same
         // moment. Not worth a warning; the incomplete list is retried.
         if (err != error.SshConfigReadBusy) warnSshDiscoveryOnce(err);
@@ -1287,6 +1289,24 @@ fn appendConfiguredSshProfiles(
     }
     defer alloc.free(ssh_path.?);
     return try appendSshProfiles(alloc, shell_profiles, hosts, ssh_path.?);
+}
+
+test "the SSH stage passes on that a config file was not read in time" {
+    const alloc = std.testing.allocator;
+    const Source = struct {
+        pub fn load(a: Allocator, complete: ?*bool) (Allocator.Error || error{SshConfigReadBusy})![]windows_ssh_hosts.Host {
+            const hosts = try a.alloc(windows_ssh_hosts.Host, 1);
+            errdefer a.free(hosts);
+            hosts[0] = .{ .alias = try a.dupe(u8, "root") };
+            // The root file was read; the budget ran out at its Include.
+            if (complete) |value| value.* = false;
+            return hosts;
+        }
+    };
+    var complete = true;
+    const profiles = try appendConfiguredSshProfiles(alloc, try testShellProfiles(alloc), true, Source, &complete);
+    defer deinitProfiles(alloc, profiles);
+    try std.testing.expect(!complete);
 }
 
 /// What `appendVisualStudioProfiles` asks of the system: whether an install
