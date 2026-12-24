@@ -581,6 +581,7 @@ Each item names an area file and the paths and symbols its entries cover.
   resources, Zig 0.17's build graph (the configure process, its cache and
   what a build script reads at configure time; the host-tool steps
   `src/build/ConptyRedist.zig` and `src/build/ThreadRoleTextCheck.zig`;
+  the libghostty-vt examples job's `scripts/build-examples-windows.ps1`;
   module modes, `SharedDeps.assertModuleOptimizeMode` and
   `SharedDeps.uucodeModule`; what a `Run` step hands its child, as
   `src/build/GhosttyPkgConfig.zig` does its generator

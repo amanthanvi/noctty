@@ -20,8 +20,9 @@ Zig example, which upstream builds only on Linux:
   Ninja) for `zig cc`; Visual Studio's always uses MSVC (upstream excludes it
   for the same reason).
 
-The Zig examples share one local cache (`ZIG_LOCAL_CACHE_DIR`, under the
-root's `.zig-cache` unless already set), so the library compiles once for all of
+The Zig examples share one local cache (`ZIG_LOCAL_CACHE_DIR`) and one package
+folder (`ZIG_LOCAL_PKG_DIR`), both under the root's `.zig-cache` unless already
+set, so the library compiles once and its packages unpack once for all of
 them. Every example is built, the failures are listed at the end, and the
 script exits 1 when any failed or when it found no example of either kind.
 #>
@@ -40,6 +41,10 @@ $cmakeExcluded = @('c-vt-cmake-cross')
 
 if (-not $env:ZIG_LOCAL_CACHE_DIR) {
     $env:ZIG_LOCAL_CACHE_DIR = Join-Path $RepoRoot '.zig-cache\examples'
+}
+# Without this, every example unpacks its own 259 MB copy of the packages.
+if (-not $env:ZIG_LOCAL_PKG_DIR) {
+    $env:ZIG_LOCAL_PKG_DIR = Join-Path $RepoRoot '.zig-cache\examples-packages'
 }
 
 $zigExamples = @(Get-ChildItem -LiteralPath $exampleRoot -Directory |
