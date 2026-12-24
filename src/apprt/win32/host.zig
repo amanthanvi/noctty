@@ -5948,6 +5948,24 @@ pub const Host = struct {
         return self.clampSelectedProfile();
     }
 
+    /// The least time from one discovery to the next that an incomplete
+    /// list asks for.
+    pub const profile_retry_cooldown_ms: u64 = 5 * std.time.ms_per_s;
+
+    /// The profile menu and the palette call this as they open, and not
+    /// `profilesForChrome`, which runs on every palette rebuild and would
+    /// ask without end. A list that lacks profiles (a probe or the SSH
+    /// config read ran out of time) is copied from a window that has them
+    /// all, else asked for again: on the discovery worker only, and not
+    /// within the cooldown of the last discovery, so a file that is slow
+    /// every time costs no discovery per opening.
+    pub fn retryIncompleteProfiles(self: *Host) void {
+        if (self.profiles == null or self.profiles_complete or self.profiles_requested) return;
+        if (self.adoptProfilesFromAnotherHost(true)) return;
+        if (sys.GetTickCount64() -| self.app.profile_discovery_started_ms < profile_retry_cooldown_ms) return;
+        self.profiles_requested = self.app.startProfileDiscovery(false);
+    }
+
     /// Whether the loaded list has a profile to select, with the selection
     /// moved to the first one when it is past the end.
     fn clampSelectedProfile(self: *Host) bool {
@@ -5962,7 +5980,7 @@ pub const Host = struct {
         const previous = self.app.profiles_requesting_host;
         self.app.profiles_requesting_host = self;
         defer self.app.profiles_requesting_host = previous;
-        self.app.startProfileDiscovery();
+        _ = self.app.startProfileDiscovery(true);
     }
 
     /// Copy a list another window already has (`complete_only`: only a
@@ -9235,8 +9253,9 @@ pub const Host = struct {
         const hwnd = self.hwnd orelse return;
         const button = self.overflow_hwnd orelse return;
 
-        // The menu lists what is loaded; with nothing yet, the discovery
-        // worker fills it for the next opening.
+        // The menu lists what is loaded; with nothing yet, or with profiles
+        // missing, the discovery worker fills it for the next opening.
+        self.retryIncompleteProfiles();
         _ = self.profilesForChrome();
 
         // Position menu below the dropdown chevron button

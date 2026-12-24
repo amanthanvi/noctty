@@ -729,6 +729,8 @@ pub const HostControls = struct {
                     other.hideOverlay();
                 }
             }
+            // Before the catalog is built, and once per opening.
+            self.retryIncompleteProfiles();
         }
         try self.ensureOverlayControls();
         self.overlay_mode = mode;

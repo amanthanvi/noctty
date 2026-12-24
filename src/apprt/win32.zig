@@ -2889,6 +2889,72 @@ test "win32 a discovery that could not read the SSH config keeps the hosts the w
     try std.testing.expect(first.profiles_complete);
 }
 
+test "win32 the profile menu and the palette ask again for an incomplete list, on the worker and no more than once per cooldown" {
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var first: Host = undefined;
+    var second: Host = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{
+            .{ .storage = &first, .register = true, .id = 1 },
+            .{ .storage = &second, .register = true, .id = 2 },
+        },
+    });
+    defer session.deinit();
+    defer testFreeHostProfiles(&app, &.{ &first, &second });
+    // A wrong turn onto this thread's discovery must not read the real file.
+    app.config.@"ssh-config-hosts" = false;
+    const delivery = try AppDelivery.create();
+    defer delivery.release();
+    app.delivery = delivery;
+    defer app.delivery = null;
+    // A discovery is under way, so asking joins it and starts no thread.
+    delivery.profiles_running.store(true, .release);
+    const now_ms = sys.GetTickCount64();
+    const attempt = app.profile_discovery_attempt;
+
+    first.profiles = try testProfileList(app.core_app.alloc, &.{"pwsh.exe"});
+    first.profiles_complete = false;
+
+    // Inside the cooldown of the last discovery nothing is asked, so a
+    // file that is slow every time costs no discovery per opening.
+    app.profile_discovery_started_ms = now_ms -| 1000;
+    first.retryIncompleteProfiles();
+    try std.testing.expect(!first.profiles_requested);
+
+    // After it the window asks the worker.
+    app.profile_discovery_started_ms = now_ms -| (Host.profile_retry_cooldown_ms + 1000);
+    first.retryIncompleteProfiles();
+    try std.testing.expect(first.profiles_requested);
+    try std.testing.expectEqual(attempt, app.profile_discovery_attempt);
+
+    // With no worker to ask, nothing is discovered on this thread.
+    first.profiles_requested = false;
+    app.delivery = null;
+    const generation = app.profiles_generation;
+    first.retryIncompleteProfiles();
+    try std.testing.expect(!first.profiles_requested);
+    try std.testing.expectEqual(generation, app.profiles_generation);
+    try std.testing.expectEqual(@as(usize, 1), first.profiles.?.len);
+    app.delivery = delivery;
+
+    // Another window's whole list is copied instead, cooldown or not.
+    second.profiles = try testProfileList(app.core_app.alloc, &.{ "pwsh.exe", "cmd.exe" });
+    second.profiles_complete = true;
+    app.profile_discovery_started_ms = now_ms;
+    first.retryIncompleteProfiles();
+    try std.testing.expect(first.profiles_complete and !first.profiles_requested);
+    try std.testing.expectEqual(@as(usize, 2), first.profiles.?.len);
+
+    // A whole list, and no list, are `profilesForChrome`'s business.
+    app.profile_discovery_started_ms = 0;
+    first.retryIncompleteProfiles();
+    try std.testing.expect(!first.profiles_requested);
+}
+
 test "win32 Settings' profile refill reads the windows' lists and asks for none" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
