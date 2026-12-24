@@ -2955,6 +2955,32 @@ test "win32 the profile menu and the palette ask again for an incomplete list, o
     try std.testing.expect(!first.profiles_requested);
 }
 
+test "win32 a profile list that lands under the open palette keeps the row the user is on" {
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            try fixture.app.createWindow(default_title);
+            const host = fixture.newest().host.?;
+            const alloc = fixture.app.core_app.alloc;
+            // The window has a list (which it frees), so the palette asks
+            // for none, and the catalog reads no theme folder.
+            host.profiles = try testProfileList(alloc, &.{"pwsh.exe"});
+            host.profiles_complete = true;
+            palette_controller.test_installed_themes = &.{};
+            defer palette_controller.test_installed_themes = null;
+            try host.showOverlay(.command_palette, null);
+            defer host.hideOverlay();
+            for (0..4) |_| _ = host.moveListSelection(false);
+            try std.testing.expectEqual(@as(usize, 4), host.palette_list_selected);
+            const row = host.palette_list_ranked[4].id;
+            _ = try host.applyProfiles(.{ .profiles = try testProfileList(alloc, &.{ "cmd.exe", "pwsh.exe" }), .complete = true });
+            try std.testing.expect(host.palette_list_ranked[host.palette_list_selected].id.eql(row));
+        }
+    }.body);
+}
+
 test "win32 Settings' profile refill reads the windows' lists and asks for none" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 

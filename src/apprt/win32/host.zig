@@ -5873,7 +5873,15 @@ pub const Host = struct {
             if (discovery.complete) jump_list.completeStartupProfileDiscovery();
             jump_list.updateProfiles(windows_shell.visibleProfiles(next_profiles), self.app.cli_visual_studio_profiles_arg);
         }
-        if (replacing and self.overlay_mode == .command_palette) self.rebuildPaletteList();
+        if (replacing and self.overlay_mode == .command_palette) {
+            // The list is on screen: the row the user is on stays selected,
+            // by its id, as the row a completion wrote does.
+            const completed = self.overlay_completion_result_id;
+            defer self.overlay_completion_result_id = completed;
+            const selected = self.palette_list_selected;
+            if (selected < self.palette_list_ranked_count) self.overlay_completion_result_id = self.palette_list_ranked[selected].id;
+            self.rebuildPaletteList();
+        }
         self.app.applyLauncherQuickSlotPreferences(self.shownProfiles().?);
         const profiles = self.shownProfiles().?;
         if (profiles.len == 0) {
