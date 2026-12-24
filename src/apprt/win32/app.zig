@@ -361,6 +361,8 @@ const shell_audit_warn_interval_ms: u64 = 60 * std.time.ms_per_s;
 /// Longer than a discovery can take when it works (two 1.5 s wsl.exe
 /// timeouts and the SSH config read budget).
 const profile_discovery_abandon_ms: u64 = 10 * std.time.ms_per_s;
+const profile_retry_burst = 3;
+const profile_retry_interval_ms: u64 = 15 * std.time.ms_per_s;
 
 /// How long a cold `-ToastActivated` start waits for COM's `Activate`. COM
 /// calls it as soon as the class object is registered; the wait only bounds
@@ -856,6 +858,8 @@ pub const App = struct {
     /// Numbers each worker, so a late result from an abandoned one leaves the
     /// running state and watchdog of the attempt that replaced it alone.
     profile_discovery_attempt: u64 = 0,
+    /// The time up to which `profileRetryDue` has given retries out.
+    profile_retries_spent_until_ms: u64 = 0,
     /// The never-shown top-level window that answers end-session messages
     /// (`createLifecycleWindow`); null if it could not be made.
     lifecycle_hwnd: ?HWND = null,
@@ -1844,7 +1848,7 @@ pub const App = struct {
                             const host = self.registry.hosts.items[0];
                             if (host.profiles != null and host.profiles_complete) {
                                 jump_list.completeStartupProfileDiscovery();
-                            } else {
+                            } else if (host.profiles == null or self.profileRetryDue(sys.GetTickCount64())) {
                                 _ = self.startProfileDiscovery(true);
                             }
                         }
@@ -3854,6 +3858,17 @@ pub const App = struct {
         self.stopProfileDiscoveryWatchdog();
         const timer_id = sys.SetTimer(null, 0, @intCast(profile_discovery_abandon_ms + std.time.ms_per_s), null);
         if (timer_id != 0) self.profile_discovery_watchdog_id = timer_id;
+        return true;
+    }
+
+    /// Whether a discovery may start for a list that is incomplete: three at
+    /// once, which heals a list that was slow once, then one per interval.
+    /// The jump list's retries, a directory report and the menu or palette
+    /// opening all ask, so a slow file costs at most seven in any minute.
+    pub fn profileRetryDue(self: *App, now_ms: u64) bool {
+        const spent_until = @max(self.profile_retries_spent_until_ms, now_ms);
+        if (spent_until - now_ms > (profile_retry_burst - 1) * profile_retry_interval_ms) return false;
+        self.profile_retries_spent_until_ms = spent_until + profile_retry_interval_ms;
         return true;
     }
 

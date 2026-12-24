@@ -5956,21 +5956,21 @@ pub const Host = struct {
         return self.clampSelectedProfile();
     }
 
-    /// The least time from one discovery to the next that an incomplete
-    /// list asks for.
-    pub const profile_retry_cooldown_ms: u64 = 5 * std.time.ms_per_s;
-
     /// The profile menu and the palette call this as they open, and not
     /// `profilesForChrome`, which runs on every palette rebuild and would
-    /// ask without end. A list that lacks profiles (a probe or the SSH
-    /// config read ran out of time) is copied from a window that has them
-    /// all, else asked for again: on the discovery worker only, and not
-    /// within the cooldown of the last discovery, so a file that is slow
-    /// every time costs no discovery per opening.
+    /// ask without end. A list that lacks profiles is copied from a window
+    /// that has them all, else asked for again: on the discovery worker
+    /// only, and as often as `App.profileRetryDue` allows.
     pub fn retryIncompleteProfiles(self: *Host) void {
+        self.retryIncompleteProfilesAt(sys.GetTickCount64());
+    }
+
+    pub fn retryIncompleteProfilesAt(self: *Host, now_ms: u64) void {
         if (self.profiles == null or self.profiles_complete or self.profiles_requested) return;
         if (self.adoptProfilesFromAnotherHost(true)) return;
-        if (sys.GetTickCount64() -| self.app.profile_discovery_started_ms < profile_retry_cooldown_ms) return;
+        // A discovery that is running is joined, which starts nothing.
+        const running = if (self.app.delivery) |delivery| delivery.profiles_running.load(.acquire) else false;
+        if (!running and !self.app.profileRetryDue(now_ms)) return;
         self.profiles_requested = self.app.startProfileDiscovery(false);
     }
 

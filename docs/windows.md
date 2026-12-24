@@ -661,13 +661,14 @@ as its only argument, in a new tab in your home directory. Set
 - The root config and `Include` files are read off the UI thread, under one
   shared budget of 50 ms for each refresh. A file that is not read in that
   time is left out of that refresh: the hosts already read stay listed, and
-  the list counts as incomplete. noctty then reads the files again. An
-  installed copy does so up to three times shortly after it starts. Any copy
-  does so when you open the [▾] menu or the command palette while the list
-  is still incomplete, no more than once every five seconds; the palette
-  shows the hosts as soon as they are read, the menu the next time it opens.
-  A file that does not exist, or that noctty is not allowed to read, is not
-  waited for and does not make the list incomplete.
+  the list counts as incomplete. noctty then reads the files again, up to
+  three times in quick succession and after that at most once every 15
+  seconds. An installed copy does so by itself shortly after it starts, and
+  again when a shell reports its directory. Any copy does so when you open
+  the [▾] menu or the command palette while the list is still incomplete;
+  the palette shows the hosts as soon as they are read, the menu the next
+  time it opens. A file that does not exist, or that noctty is not allowed
+  to read, is not waited for and does not make the list incomplete.
 
 Activating an entry runs `ssh <alias>`, so whatever the alias resolves to in
 your SSH configuration takes effect, including any `ProxyCommand` or
