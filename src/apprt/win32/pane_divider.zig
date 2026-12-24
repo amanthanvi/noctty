@@ -36,10 +36,12 @@ pub const grab_margin_dip: i32 = 3;
 /// never pushes it out to this minimum either (`minExtent`).
 pub const min_pane_dip: i32 = 40;
 
-/// How near (96 DPI) a dragged divider snaps to another, and how far the
-/// pointer then goes before it lets go: past the first, so it does not jitter.
+/// How near (96 DPI) a dragged divider snaps to another, how far the pointer
+/// then goes before it lets go, and how far from its press it catches nothing
+/// new, so a click that slips does not throw it from under the next one.
 const snap_dip: i32 = 6;
 const snap_hold_dip: i32 = 10;
+const snap_slip_dip: i32 = 2;
 
 pub fn grabMargin(dpi: u32) i32 {
     return win32_chrome_state.scaled(grab_margin_dip, dpi);
@@ -162,6 +164,8 @@ pub fn For(comptime Tree: type) type {
         /// (`alignable`).
         pub const Magnet = struct {
             held: ?i32 = null,
+            /// The divider's position at the press.
+            start: ?i32 = null,
 
             /// Keep the current target until the pointer leaves the wider
             /// release band. Alt clears the lock for fine positioning. Only a
@@ -184,7 +188,8 @@ pub fn For(comptime Tree: type) type {
                 const lowest = origin(dragged) + win32_layout.roundedSlotPixel(bounds.lo, bounds.extent);
                 const highest = origin(dragged) + win32_layout.roundedSlotPixel(bounds.hi, bounds.extent);
                 const leave = win32_chrome_state.scaled(snap_hold_dip, dpi);
-                var best: u32 = @intCast(win32_chrome_state.scaled(snap_dip, dpi) + 1);
+                const slip = if (self.start) |at| @abs(raw - at) <= win32_chrome_state.scaled(snap_slip_dip, dpi) else false;
+                var best: u32 = if (slip) 0 else @intCast(win32_chrome_state.scaled(snap_dip, dpi) + 1);
                 for (tree.nodes, 0..) |node, i| {
                     if (node != .split or node.split.layout != dragged.layout) continue;
                     const other = divider(tree, spatial, content, @fromBackingInt(@intCast(i)), 0) orelse continue;

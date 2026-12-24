@@ -12219,6 +12219,7 @@ pub const Host = struct {
             .start_ratio = start_ratio,
             .press_along = along,
             .last_along = along,
+            .magnet = .{ .held = found.position, .start = found.position },
             .press_sequence = self.app.next_undo_sequence,
             .generation = tab.tree.generation,
             .grab_offset = along - found.position,
@@ -12300,7 +12301,7 @@ pub const Host = struct {
         drag.last_along = along;
         const same_content = paneDividerSameRect(content, drag.anchor_content);
         const at_press = same_content and along == drag.press_along;
-        if (at_press) drag.magnet = .{};
+        if (at_press) drag.magnet.held = drag.magnet.start;
         const ratio = if (at_press) drag.start_ratio else ratio: {
             // 0.15's `stackFallback(2048, ...)`: 0.17's BufferFirstAllocator.
             var fallback_buf: [2048]u8 = undefined;

@@ -20067,6 +20067,16 @@ test "win32 pane divider keeps its snap, and has no start to go back to, once th
     for ([_]i32{ 400, 420, 400 }) |x| try w.expectMove(x, x);
 }
 
+test "win32 pane divider press that slips neither snaps the divider nor frees one that lines up" {
+    for ([_]f16{ 0.5075, 0.5 }, [_][2]i32{ .{ 402, 406 }, .{ 400, 400 } }) |target, at| {
+        var w: PaneSnapTest = undefined;
+        try w.init(target, 0.5, 400);
+        defer w.deinit();
+        try w.expectMove(402, at[0]);
+        try w.expectMove(403, at[1]);
+    }
+}
+
 test "win32 pane divider drag resizes the split live and its release clears the history once" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
