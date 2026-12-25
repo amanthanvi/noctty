@@ -18,7 +18,7 @@ Each capability line includes:
 
 `win32-runtime` values:
 
-- `validated`: an interactive Win32 harness exercises the protocol behavior.
+- `validated`: a Win32 harness exercises the protocol behavior.
 - `parser-only`: parser/core support is known, but no Win32 GUI behavior is
   validated.
 - `pending`: practical Win32 runtime coverage is still missing.
@@ -26,10 +26,13 @@ Each capability line includes:
 
 Current practical Win32 coverage:
 
-- OSC 9 desktop notification and OSC 133 command-finish state:
+- OSC 133 command-finish state:
   `test/windows/interactive-win11-command-finish.ps1`
 - OSC 9;4 taskbar progress:
   `test/windows/interactive-win11-progress.ps1`
+- Kitty graphics pixels, animation included, on OpenGL:
+  `test/windows/renderer/Invoke-RendererParity.ps1`, which needs an OpenGL 4.3
+  driver and a build with `-Drenderer-test-tools=true`
 
 Run the fast metadata validator:
 
@@ -37,7 +40,7 @@ Run the fast metadata validator:
 powershell.exe -ExecutionPolicy Bypass -File .\test\windows\vt-probe-win32-conformance.ps1 -ResetState -TimeoutSeconds 10
 ```
 
-Run the metadata validator plus the referenced Win32 runtime harnesses:
+Run the metadata validator plus the two interactive harnesses above:
 
 ```powershell
 powershell.exe -ExecutionPolicy Bypass -File .\test\windows\vt-probe-win32-conformance.ps1 -ResetState -Runtime
@@ -48,10 +51,10 @@ have dedicated Win32 GUI harnesses:
 
 - OSC 7 cwd state
 - OSC 8 link interaction
+- OSC 9 desktop notifications
 - OSC 52 clipboard prompts, reads, and writes
 - Color rendering for OSC 4 / 10 / 11 / 21
 - CSI ?2026 synchronized output repaint cadence
-- Kitty graphics pixel validation
 
 ## ConPTY transport generations and mangling catalog
 
@@ -109,7 +112,7 @@ The bundled outer stream prepended
 neither measured payload slice was altered. The in-box stream instead
 re-rendered the three markers adjacent to one another inside a synthesized
 clear/home/title/cursor-update stream. This measurement establishes transport
-survival only; it does not close the Kitty pixel-rendering gap listed above.
+survival only, not that an image is drawn.
 
 ### Measured repaint-shape differential for full-screen multiplexers
 

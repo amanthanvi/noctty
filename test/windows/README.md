@@ -258,7 +258,7 @@ Win32 VT protocol conformance metadata validation. It runs `+vt-probe` and
 asserts that each capability reports a separate Win32-runtime
 classification:
 
-- `validated` means an interactive Win32 harness exercises the behavior.
+- `validated` means a Win32 harness exercises the behavior.
 - `parser-only` means shared parser/core support exists, but no Win32 GUI
   behavior is validated.
 - `pending` means the Win32 behavior exists or is expected, but the practical
@@ -270,9 +270,8 @@ Run the fast metadata check with:
 powershell.exe -ExecutionPolicy Bypass -File .\vt-probe-win32-conformance.ps1 -ResetState -TimeoutSeconds 10
 ```
 
-Pass `-Runtime` to also run the heavier Win32 evidence harnesses currently
-referenced by `+vt-probe`: command finish / notification and taskbar
-progress.
+Pass `-Runtime` to also run the interactive evidence harnesses that
+`+vt-probe` references: command finish and taskbar progress.
 
 ## interactive-win11-progress.ps1
 
