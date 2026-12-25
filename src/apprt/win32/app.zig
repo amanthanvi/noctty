@@ -1084,7 +1084,8 @@ pub const App = struct {
     /// unavailable, in which case progress continues to render only in
     /// the window title/status text.
     taskbar_progress: ?win32_taskbar_progress.TaskbarProgress = null,
-    /// `syncTaskbarButton` is in its `ITaskbarList3` call, which can wait on
+    /// `syncTaskbarButton` is in its `ITaskbarList3` call, or
+    /// `initTaskbarProgress` is making the interface. Either can wait on
     /// Explorer and let a message another process sent run. A `WM_CLOSE`
     /// then waits for the message loop (`hostWindowProc`, `windowProc`):
     /// closing the window there would free the Host under every caller of the
@@ -8145,7 +8146,11 @@ pub const App = struct {
     }
 
     fn initTaskbarProgress(self: *App) bool {
-        const replacement = win32_taskbar_progress.TaskbarProgress.init() catch |err| {
+        const outer_posting = self.taskbar_posting;
+        self.taskbar_posting = true;
+        const made = win32_taskbar_progress.TaskbarProgress.init();
+        self.taskbar_posting = outer_posting;
+        const replacement = made catch |err| {
             log.warn("taskbar progress init failed err={}", .{err});
             return false;
         };
