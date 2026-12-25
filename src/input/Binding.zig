@@ -768,6 +768,9 @@ pub const Action = union(enum) {
 
     /// Open the configuration file in an editor.
     ///
+    /// Implemented on Win32 in this fork by opening the Settings window, for
+    /// either value below. Its Advanced page opens the file in an editor.
+    ///
     /// * `os_open`: Use the OS's default editor to edit the configuration file.
     ///   This is the default action. (Available since 1.4.0)
     /// * `new_window`: Launch the editor specified in `$EDITOR` or `$VISUAL` in
