@@ -1044,8 +1044,7 @@ fn verifyBackupManifest(
 
     if (restore_root) |root| {
         for (managed_entries) |managed_entry| {
-            if (std.mem.eql(u8, managed_entry, "share") or
-                std.mem.eql(u8, managed_entry, "noctty.exe")) continue;
+            if (std.mem.eql(u8, managed_entry, "share")) continue;
             const key = try std.ascii.allocLowerString(alloc, managed_entry);
             defer alloc.free(key);
             if (seen.contains(key)) continue;
@@ -1312,6 +1311,8 @@ test "portable rollback removes new-only managed files without deleting user dat
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/share/resource theme.txt", .data = "new-resource" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/share/new-only.ps1", .data = "new-only share" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/LICENSE", .data = "new-only" });
+    // The user renamed the executable, so the swap added this one.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/noctty.exe", .data = "new-only" });
 
     try rollback(alloc, install_root, backup_root, displaced_root);
     const restored = try tmp.dir.readFileAlloc(std.testing.io, "install/noctty.com", alloc, .limited(16));
@@ -1325,6 +1326,7 @@ test "portable rollback removes new-only managed files without deleting user dat
     try std.testing.expectEqualStrings("keep", sentinel);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "install/share/new-only.ps1", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "install/LICENSE", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "install/noctty.exe", .{}));
 }
 
 test "portable rollback renames displaced share tree back exactly" {
