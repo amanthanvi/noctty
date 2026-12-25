@@ -337,7 +337,7 @@ fn parseRecentStateAlloc(alloc: Allocator, raw: []const u8) !std.json.Parsed(Rec
     if (header.value.schema_version != 1) return error.UnsupportedVersion;
 
     return try std.json.parseFromSlice(RecentState, alloc, raw, .{
-        .ignore_unknown_fields = false,
+        .ignore_unknown_fields = true,
     });
 }
 
@@ -798,7 +798,16 @@ fn loadStateForMergeAlloc(alloc: Allocator, path: []const u8) !LoadedState {
         else => return err,
     };
     defer alloc.free(raw);
-    return try decodeStateAlloc(alloc, raw);
+    return decodeStateAlloc(alloc, raw) catch |err| switch (err) {
+        // A newer build's file is that build's to read.
+        error.OutOfMemory, error.UnsupportedVersion => return err,
+        // No later read can do better, so start over; the next persist
+        // replaces the file.
+        else => {
+            log.warn("jump list recent state is damaged; starting empty path={s} err={}", .{ path, err });
+            return .{};
+        },
+    };
 }
 
 fn loadStateAlloc(alloc: Allocator, path: []const u8) LoadedState {
@@ -1121,8 +1130,9 @@ pub const JumpList = struct {
         const owned_state_path = try alloc.dupe(u8, state_path);
         errdefer alloc.free(owned_state_path);
         // Do not publish an empty taskbar list when an existing state file is
-        // temporarily unreadable or invalid. Failing initialization preserves
-        // the Shell's last committed list; a later process can retry safely.
+        // temporarily unreadable or a newer build's. Failing initialization
+        // preserves the Shell's last committed list; a later process can
+        // retry safely.
         const loaded = try loadStateForMergeAlloc(alloc, state_path);
         return .{
             .alloc = alloc,
@@ -2290,14 +2300,38 @@ test "jump_list JSON round trips and corrupt or oversized state starts empty" {
     defer corrupt.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), corrupt.recents.items.items.len);
     try std.testing.expectEqual(@as(usize, 0), corrupt.hidden_profiles.items.items.len);
+    {
+        var jump = try JumpList.init(std.testing.allocator, corrupt_path);
+        defer {
+            jump.persist_dirty = false;
+            jump.deinit();
+        }
+        jump.noteRecent("C:\\after-damage");
+        try std.testing.expect(jump.persist());
+    }
+    var repaired = try loadStateForMergeAlloc(std.testing.allocator, corrupt_path);
+    defer repaired.deinit(std.testing.allocator);
+    try std.testing.expect(try repaired.recents.contains(std.testing.allocator, "C:\\after-damage"));
+
+    // A newer build's file is left alone, and its extra fields within this
+    // schema version are skipped.
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "newer.json", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, "{\"schema_version\":2}");
+    }
+    const newer_path = try tmp.dir.realPathFileAlloc(std.testing.io, "newer.json", std.testing.allocator);
+    defer std.testing.allocator.free(newer_path);
     try std.testing.expectError(
-        error.SyntaxError,
-        loadStateForMergeAlloc(std.testing.allocator, corrupt_path),
+        error.UnsupportedVersion,
+        JumpList.init(std.testing.allocator, newer_path),
     );
-    try std.testing.expectError(
-        error.SyntaxError,
-        JumpList.init(std.testing.allocator, corrupt_path),
+    var extended = try parseRecentStateAlloc(
+        std.testing.allocator,
+        "{\"schema_version\":1,\"directories\":[\"C:\\\\kept\"],\"added_later\":{\"generation\":7}}",
     );
+    defer extended.deinit();
+    try std.testing.expectEqualStrings("C:\\kept", extended.value.directories[0]);
 
     {
         var file = try tmp.dir.createFile(std.testing.io, "oversized.json", .{});
