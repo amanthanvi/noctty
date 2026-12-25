@@ -7259,7 +7259,7 @@ test "Surface: a left release over a refused link in a prompt is a prompt click 
 const TestCopyNotice = struct {
     const notifications = @import("apprt/win32/notifications.zig");
 
-    mutex: *rendererpkg.StateMutex,
+    surface: *Surface,
     count: usize = 0,
     held: bool = false,
 
@@ -7272,8 +7272,9 @@ const TestCopyNotice = struct {
 
     fn banner(ctx: *anyopaque, _: notifications.From, _: []const u8) bool {
         const self: *TestCopyNotice = @ptrCast(@alignCast(ctx));
-        // As in `TestLinkOpener.open`.
-        if (self.mutex.tryLock()) self.mutex.unlock() else self.held = true;
+        // As `assertHeld` reads it.
+        const owner = self.surface.renderer_state.mutex.owner.load(.monotonic);
+        if (owner == std.Thread.getCurrentId()) self.held = true;
         self.count += 1;
         return true;
     }
@@ -7282,6 +7283,9 @@ const TestCopyNotice = struct {
 };
 
 test "Surface: a copy notifies after the renderer lock" {
+    // The stand-in reads the mutex's owner.
+    if (thread_role.layer == .off) return error.SkipZigTest;
+
     const testing = std.testing;
     const role = thread_role.fixture(.ui);
     defer role.exit();
@@ -7299,7 +7303,7 @@ test "Surface: a copy notifies after the renderer lock" {
     defer testing.allocator.destroy(app);
     @memset(std.mem.asBytes(app), 0);
     surface.app = app;
-    var notice: TestCopyNotice = .{ .mutex = &fixture.mutex };
+    var notice: TestCopyNotice = .{ .surface = surface };
     fixture.rt_app.notifications = .init(testing.allocator, null, notice.panes());
     fixture.rt_app.test_clipboard_write = &TestCopyNotice.write;
     fixture.rt_surface.app = fixture.rt_app;
