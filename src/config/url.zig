@@ -709,7 +709,10 @@ fn allMatches(
     while (offset < input.len) {
         var reg: oni.Region = .{};
         defer reg.deinit();
-        _ = re.searchAdvanced(input, offset, input.len, &reg, .{}) catch break;
+        _ = re.searchAdvanced(input, offset, input.len, &reg, .{}) catch |err| switch (err) {
+            error.Mismatch => break,
+            else => return err,
+        };
         const start: usize = @intCast(reg.starts()[0]);
         const end: usize = @intCast(reg.ends()[0]);
         if (end <= start) break;
