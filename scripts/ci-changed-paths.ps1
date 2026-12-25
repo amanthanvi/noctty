@@ -4,10 +4,10 @@
 Decides which CI jobs a pull request needs, from the files it changes.
 
 .DESCRIPTION
-The `changes` job in test.yml and windows-arm64.yml runs this and the compiled
-jobs read its outputs in a job-level `if:`. A job skipped that way reports
-success, so a required check never stays pending the way it does when a whole
-workflow is skipped by `paths:` (GitHub, "Troubleshooting required status
+The `changes` job in test.yml, windows-arm64.yml and gui-hidden.yml runs this and
+the jobs it decides read its outputs in a job-level `if:`. A job skipped that way
+reports success, so a required check never stays pending the way it does when a
+whole workflow is skipped by `paths:` (GitHub, "Troubleshooting required status
 checks"). The `checks` job (contracts, shell integration, site and release copy)
 has no switch and runs for every change.
 
@@ -28,6 +28,8 @@ test/windows/ci-scripts.ps1 re-check it on every change):
   CLI harnesses package-portable-cli.ps1 runs, README.md, LICENSE and the
   icon source in images/.
 - Renderer smoke: test/windows/renderer/.
+- Hidden-desktop GUI suite: everything the Zig graph reads, and the harness files
+  $script:CiGuiPattern names.
 #>
 [CmdletBinding()]
 param(
@@ -80,7 +82,7 @@ $script:CiPathRules = @(
     # Test harnesses the checks job runs, or that only a person or the manual
     # interactive job runs.
     @{ Needs = 'none'; Pattern = '^test/README\.md$' }
-    @{ Needs = 'none'; Pattern = '^test/windows/(README\.md|\.gitignore|PSScriptAnalyzerSettings\.psd1|accessibility-evidence\.schema\.json|bench-thresholds\.json|bench-windows\.ps1|Test-InteractiveWin11HintsContracts\.ps1|assert-interactive-runner\.ps1|bash-shell-integration\.ps1|powershell-shell-integration\.ps1|cmd-clink\.(lua|ps1)|conpty-host-spike\.ps1|console-[a-z-]+\.c|test_dll_init\.c|issue149-color-payload\.ps1|link-opener-pathext-probe\.ps1|package-chocolatey\.ps1|package-scoop\.ps1|vt-probe-win32-conformance\.ps1|ci-scripts\.ps1|fixtures/.*)$' }
+    @{ Needs = 'none'; Pattern = '^test/windows/(README\.md|\.gitignore|PSScriptAnalyzerSettings\.psd1|accessibility-evidence\.schema\.json|bench-thresholds\.json|bench-windows\.ps1|Test-InteractiveWin11HintsContracts\.ps1|assert-interactive-runner\.ps1|bash-shell-integration\.ps1|powershell-shell-integration\.ps1|cmd-clink\.(lua|ps1)|conpty-host-spike\.ps1|console-[a-z-]+\.c|test_dll_init\.c|link-opener-pathext-probe\.ps1|package-chocolatey\.ps1|package-scoop\.ps1|vt-probe-win32-conformance\.ps1|ci-scripts\.ps1|fixtures/.*)$' }
     @{ Needs = 'none'; Pattern = '^test/windows/(interactive-win11[a-z0-9-]*|hidden-win11-[a-z0-9-]+)\.ps1$' }
     @{ Needs = 'none'; Pattern = '^test/windows/flagship/(?!Invoke-PortableSmoke\.ps1$|scenarios/portable-x64\.json$|result\.schema\.json$)' }
     # What package-portable-cli.ps1 and Invoke-PortableSmoke.ps1 run.
@@ -90,9 +92,15 @@ $script:CiPathRules = @(
     @{ Needs = 'renderer'; Pattern = '^test/windows/renderer/' }
 )
 
+# The files the hidden-desktop GUI suite (gui-hidden.yml) uses that the table
+# above does not class as zig. A zig path runs the suite as well. The check in
+# test/windows/ci-scripts.ps1 follows what the suite runs and fails when it
+# reaches a file this pattern misses.
+$script:CiGuiPattern = '^(test/windows/[^/]+\.ps1|test/windows/flagship/(result\.schema|scenarios/gui-hidden)\.json|scripts/(dev-windows|interactive-win11[a-z0-9-]*)\.(ps1|cmd)|\.gitignore)$'
+
 function New-CiSelection {
     param([bool] $Value)
-    return [ordered]@{ zig = $Value; renderer = $Value; package = $Value }
+    return [ordered]@{ zig = $Value; renderer = $Value; package = $Value; gui = $Value }
 }
 
 function ConvertTo-CiRepoPath {
@@ -126,14 +134,15 @@ function Get-CiJobSelection {
             'renderer' { $selection.renderer = $true }
             'package' { $selection.package = $true }
         }
+        if ((ConvertTo-CiRepoPath $file) -cmatch $script:CiGuiPattern) { $selection.gui = $true }
     }
-    # The Zig graph feeds both smoke jobs, so a Zig change implies them.
-    if ($selection.zig) { $selection.renderer = $true; $selection.package = $true }
+    # The Zig graph feeds both smoke jobs and the GUI suite, so a Zig change implies them.
+    if ($selection.zig) { $selection.renderer = $true; $selection.package = $true; $selection.gui = $true }
     return $selection
 }
 
-# The flag each compiled job reads in its `if:` (the `changes` job outputs).
-# Both workflows print all of them; each reads its own.
+# The flag each job reads in its `if:` (the `changes` job outputs). Every
+# workflow prints all of them; each reads its own.
 function Get-CiJobFlags {
     param([Parameter(Mandatory)] [System.Collections.IDictionary] $Selection)
 
@@ -151,6 +160,7 @@ function Get-CiJobFlags {
         renderer_smoke = $renderer
         portable_smoke = $package
         arm64_build = $zig -or $renderer -or $package
+        gui = $zig -or [bool] $Selection.gui
     }
 }
 
@@ -199,7 +209,7 @@ try {
         $summaryLines = @(
             '### Changed paths'
             ''
-            "Compiled jobs: zig=$($selection.zig) renderer=$($selection.renderer) package=$($selection.package). The checks job always runs."
+            "Compiled jobs: zig=$($selection.zig) renderer=$($selection.renderer) package=$($selection.package) gui=$($selection.gui). The checks job always runs."
             ''
         )
         if ($changed.Count -le 40) {

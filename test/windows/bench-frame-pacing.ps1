@@ -10,8 +10,8 @@ Run it through bench-windows.ps1 -Metric frame-pacing, or as
        -RunRoot <new directory> [-Runs 5] [-Visible] [-ExpectedBuildMode ReleaseFast]
 with -RunRoot outside -MeasureRepo or in a directory git ignores there. -MeasureRepo is a checkout whose measurement
 generation Invoke-InteractiveWin11MeasureBuild built (scripts/interactive-win11-measure-lib.ps1); only that build is
-launched, admitted as test/windows/hidden-win11-working-set.ps1 admits it (#739's functions, copied byte for byte and
-held identical by the contract: Get-WorkingSetMeasureBuild, Read-WorkingSetPlainFile, Test-WorkingSetCopy and the
+launched, admitted as test/windows/hidden-win11-working-set.ps1 admits it (#739's functions, copied byte for byte:
+Get-WorkingSetMeasureBuild, Read-WorkingSetPlainFile, Test-WorkingSetCopy and the
 rest). Each run is a fresh copy in <RunRoot>\run-<n>, a fresh LOCALAPPDATA, APPDATA, TEMP and TMP, and (in a dry run)
 a fresh private desktop; runs go one at a time (a session-wide mutex refuses a second harness), and the series stops
 at the first run that does not complete.
@@ -81,8 +81,8 @@ Two modes.
           cursor so a prompt or command that wraps is read whole.
 
 The workload (bench-windows.ps1's `stream` throughput workload, without its PowerShell producer): 4,194,304 bytes of
-printable ASCII from bench-windows.ps1's own generator (WritePayload, seed 121, copied byte for byte and held
-identical by the contract), then the end marker framed as bench-windows.ps1 frames it (SGR reset, CUP 1;1, EL 2, a
+printable ASCII from bench-windows.ps1's own generator (WritePayload, seed 121, copied byte for
+byte), then the end marker framed as bench-windows.ps1 frames it (SGR reset, CUP 1;1, EL 2, a
 unique token), in work\stream.bin. The copy's config binds F5 to the text `type stream.bin & echo.>done.flag` and F6
 to `\r`; the driver posts F5, waits for the echo to go quiet, arms the render trace's target (WM_APP + 9 with 0: the
 first swap that presents the end marker) and posts F6, so cmd's own `type` writes the payload and then done.flag.
@@ -890,7 +890,7 @@ public static class FramePacingNative {
     // 65536), sends back to that pixel (the mapping the harness assumes; Wine's `>> 16` is the prior art). Nearest
     // rounding is guaranteed to agree on an axis of up to 32,768 pixels; above that it can fail, though not at every
     // width (half-up rounding first misses at 32,769; on 38,400, offset 3 normalizes to 6, which floor maps to 3 and
-    // nearest to 4; Sol and Opus on #746). Public so the contract can table it.
+    // nearest to 4; Sol and Opus on #746).
     public static int Normalize(int pixel, int origin, int size) { return (int)Math.Ceiling((pixel - origin) * 65536.0 / size); }
     [StructLayout(LayoutKind.Sequential)] struct CursorPoint { public int x, y; }
     [DllImport("user32.dll")] static extern bool GetCursorPos(out CursorPoint p);
@@ -1046,8 +1046,8 @@ public static class FramePacingNative {
 '@
 }
 
-# bench-windows.ps1's payload generator (NocttyBenchNative.Next and WritePayload), byte for byte: the contract holds the
-# two copies identical, so this workload's bytes are the bench's.
+# bench-windows.ps1's payload generator (NocttyBenchNative.Next and WritePayload), byte for byte, so
+# this workload's bytes are the bench's.
 if (-not ('FramePacingPayload' -as [type])) {
 Add-Type @'
 using System;
@@ -1413,7 +1413,7 @@ function Get-FramePacingVisibleRefusal($Facts) {
 
 # Whether cmd's console after a step is the console before it plus exactly `$Typed` (nothing, for the keyboard probe):
 # both read from the top-left cell through the cursor, so a prompt or a command that wraps across rows compares whole
-# (Greptile on #741). Pure, so the contract tables it.
+# (Greptile on #741). Pure.
 function Test-FramePacingConsoleTyped($Before, $After, [string] $Typed) {
     return $After.Cells -eq $Before.Cells + $Typed.Length -and [string]::Equals($After.Text, $Before.Text + $Typed, [StringComparison]::Ordinal)
 }
@@ -1446,8 +1446,7 @@ function New-FramePacingInputMarker {
 # The one PowerShell read of the session's last input (the lead and Sol on #741, round 9): GetLastInputInfo's tick and
 # the milliseconds since it, from one native read. Given $Ticks (a run's, the outer half's or the series end's), a tick
 # other than the one they expect, or a failed read, latches $Ticks.Broken before this returns; without them (the
-# admission's first read, which sets the series' baseline) it only reads. No other PowerShell code reads the tick:
-# the contract scans for any other call to the native reads.
+# admission's first read, which sets the series' baseline) it only reads. No other PowerShell code reads the tick.
 function Read-FramePacingInputTick($Ticks) {
     $last = [FramePacingNative]::LastInputNow()
     if ($null -ne $Ticks) {
@@ -1580,7 +1579,7 @@ function Get-FramePacingIntervalStats([object[]] $Ticks, [double] $Frequency) {
 
 # What keeps a run's record from counting, as a list (empty: the run counts). Problems of the visible run's
 # environment (the foreground, focus or the session's input changed during the workload, a busy machine) start with
-# "inconclusive:"; the run is then neither a sample nor a product failure. Pure, so the contract can run it.
+# "inconclusive:"; the run is then neither a sample nor a product failure. Pure.
 function Get-FramePacingRecordProblems($Record) {
     $problems = [Collections.Generic.List[string]]::new()
     if ($null -eq $Record) { return @('no record') }
@@ -2253,7 +2252,7 @@ function Complete-FramePacingSeries($Port, [string] $Root, $Build, [object[]] $R
 
 # The series' final input reading: the hooks' real-input count, null when the watch did not stop (its count could
 # still move), whether the session's tick left the baseline, an unreadable tick counting as moved, and whether it
-# could not be read at all (TickUnread, for the summary's wording). Pure, so the contract tables it.
+# could not be read at all (TickUnread, for the summary's wording). Pure.
 function Get-FramePacingFinalInput([bool] $Stopped, [long] $RealInputs, [long] $Tick, [long] $Baseline) {
     return [pscustomobject]@{ RealInputs = $(if ($Stopped) { $RealInputs } else { $null }); TickMoved = $null -ne (Get-FramePacingTickStop $Tick $Baseline); TickUnread = $Tick -lt 0 }
 }
@@ -2439,7 +2438,7 @@ function Invoke-FramePacingOuterRun($build, [string] $Run, [long] $QuietSince, [
 
 # Whether a run saw input (the lead and Sol on #741, round 8): the outer half's own stop or gate break, or any break
 # the driver latched in its record (InputTicks.Broken: a gate, a poll or a native worker that saw input). A later
-# read that matched never clears it. Pure, so the contract tables it.
+# read that matched never clears it. Pure.
 function Test-FramePacingRunInput([bool] $OuterSaw, $Record) {
     if ($OuterSaw) { return $true }
     if ($null -eq $Record -or $null -eq $Record.PSObject.Properties['InputTicks'] -or $null -eq $Record.InputTicks) { return $false }
@@ -2451,7 +2450,7 @@ function Test-FramePacingRunInput([bool] $OuterSaw, $Record) {
 # result: 1 the latch seen and the run's job closed at once (the delay goes to guards.json only, Sol on #741, round 8),
 # 2 the latch seen and the close failed. Otherwise any real input the hooks counted in the series by the time the
 # driver's end was read stops the run too, whatever the driver's exit says: a driver that ended cleanly after the
-# user came back publishes nothing. Pure, so the contract tables it.
+# user came back publishes nothing. Pure.
 function Get-FramePacingSupervisionStop([int] $State, [long] $RealInputs) {
     if ($State -eq 1) { return "real (non-injected) keyboard or mouse input came during the run; the outer half closed the run's job when it observed the input (guards.json records the delay)" }
     if ($State -eq 2) { return "real (non-injected) keyboard or mouse input came during the run, and closing the run's job failed" }
@@ -2461,7 +2460,7 @@ function Get-FramePacingSupervisionStop([int] $State, [long] $RealInputs) {
 
 # Input the hooks did not see, from the session's last-input tick (the lead and Sol on #741, round 6): a tick other
 # than $Expected, the last one the harness's own marked input left, or an unreadable one, stops the run or the series.
-# Returns the stop line, or null. Pure, so the contract tables it.
+# Returns the stop line, or null. Pure.
 function Get-FramePacingTickStop([long] $Tick, [long] $Expected) {
     if ($Tick -ge 0 -and $Tick -eq $Expected) { return $null }
     return "the session's last-input tick moved ($Expected to $Tick) with no input the hooks saw as real (a software KVM, an elevated window); the run stops whatever the driver's exit says"
@@ -2469,7 +2468,7 @@ function Get-FramePacingTickStop([long] $Tick, [long] $Expected) {
 
 # A run's record, run.json: [pscustomobject] Record (null when the file is missing or does not parse) and Problem
 # (why it did not parse, or null). The driver writes it last, and a job closed on real input can cut that write short
-# (Opus on #741, round 5). Pure but for the read, so the contract tables it.
+# (Opus on #741, round 5). Pure but for the read.
 function Read-FramePacingRunRecord([string] $Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return [pscustomobject]@{ Record = $null; Problem = $null } }
     try { return [pscustomobject]@{ Record = (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop); Problem = $null } }
@@ -2483,7 +2482,7 @@ function Read-FramePacingRunRecord([string] $Path) {
 # keyboard probe too (Opus on #741, round 5): a probe that did not come back "ok" leaves the keyboard hook unproven,
 # unless real input ($RealInputs, the series' count) stopped the run first. Returns [pscustomobject] Line and Removed
 # (a count that did not move: the hook may be gone, which fails the run; an unproven hook leaves the run's own
-# status, never worse than inconclusive: Get-FramePacingSilencedStatus), or null. Pure, so the contract tables it.
+# status, never worse than inconclusive: Get-FramePacingSilencedStatus), or null. Pure.
 function Get-FramePacingHookSilence($Record, [long] $MouseBefore, [long] $MouseAfter, [long] $KeyBefore, [long] $KeyAfter, [long] $RealInputs) {
     if ($null -eq $Record) { return $null }
     $field = { param([string] $Name) $property = $Record.PSObject.Properties[$Name]; if ($null -ne $property) { [string]$property.Value } else { '' } }
@@ -2505,7 +2504,7 @@ function Get-FramePacingHookSilence($Record, [long] $MouseBefore, [long] $MouseA
 
 # A run's status after the hooks' silence check (Sol on #741, round 6): a tripped guard stays; a hook that may have
 # been removed fails the run; an unproven keyboard hook (a probe refused or never sent) leaves an inconclusive or
-# failed run as it was and makes a complete one inconclusive, never failed. Pure, so the contract tables it.
+# failed run as it was and makes a complete one inconclusive, never failed. Pure.
 function Get-FramePacingSilencedStatus([string] $Status, $Silence) {
     if ($null -eq $Silence -or [string]::Equals($Status, 'guard-tripped', [StringComparison]::Ordinal)) { return $Status }
     if ($Silence.Removed) { return 'failed' }
@@ -2521,7 +2520,7 @@ function Get-FramePacingSilencedStatus([string] $Status, $Silence) {
 # possibly removed hook inconclusive. The one outer failure that may stand beside a stop is the deliberate no-launch
 # refusal ($NoLaunchRefusal, the outer half's own INCONCLUSIVE throw before any launch): any other outer error, such as
 # the driver's deadline, keeps the run failed even when input came during its cleanup (CodeRabbit on #741). Returns
-# the run's one failure line, or null when Get-FramePacingRunStatus's status stands. Pure, so the contract tables it.
+# the run's one failure line, or null when Get-FramePacingRunStatus's status stands. Pure.
 function Get-FramePacingInputStop([string[]] $GuardFailures, [string[]] $OuterFailures, [string] $NoLaunchRefusal, [string] $Stop, [bool] $HookMissed) {
     if (-not $Stop -or $HookMissed -or @($GuardFailures).Count -gt 0) { return $null }
     if (@($OuterFailures | Where-Object { -not [string]::Equals($_, $NoLaunchRefusal, [StringComparison]::Ordinal) }).Count -gt 0) { return $null }
@@ -2536,7 +2535,7 @@ function Test-FramePacingHookMissed([string] $DriverError) {
 # A run's status: a tripped guard first, then the outer half's own failures; a driver that exited 2 with an
 # INCONCLUSIVE error is inconclusive (its record may lack what an aborted run never measured); any other nonzero exit,
 # or any record problem that is not the visible run's environment, fails the run; a record whose only problems are the
-# environment's is inconclusive. Pure, so the contract can run it.
+# environment's is inconclusive. Pure.
 function Get-FramePacingRunStatus([string[]] $GuardFailures, [string[]] $OuterFailures, $DriverExit, [string] $DriverError, [string[]] $Problems) {
     if (@($GuardFailures).Count -gt 0) { return 'guard-tripped' }
     if (@($OuterFailures).Count -gt 0) { return 'failed' }
@@ -2553,7 +2552,7 @@ function Get-FramePacingRunStatus([string[]] $GuardFailures, [string[]] $OuterFa
 # even for diagnostics), and one pool only when every run is comparable. The environment must match (the display
 # mode, the DPI and the grid: a difference makes the series inconclusive) and so must the build and workload
 # (WorkloadSha256, the app's SHA-256, the renderer, the transport and both ConPTY digests: a difference fails the
-# series); otherwise nothing is pooled. Pure, so the contract can run it.
+# series); otherwise nothing is pooled. Pure.
 function Get-FramePacingSeries([object[]] $Records) {
     $value = { param($Record, [string] $Field) if ($Field -eq 'Grid') { '{0}x{1}' -f $Record.GridCols, $Record.GridRows } else { [string]$Record.$Field } }
     $mixedEnvironment = @(foreach ($field in @('DisplayMode', 'Dpi', 'Grid')) { if (@($Records | ForEach-Object { & $value $_ $field } | Select-Object -Unique).Count -gt 1) { $field } })
@@ -2686,8 +2685,7 @@ function Write-FramePacingSummary([string] $Root, $Build, [object[]] $Results, $
 # since #744, round 2): a fixed set, no text and no numbers.
 $script:FramePacingVoidReasons = @('hook-count', 'tick-moved', 'tick-unread', 'watch-not-stopped', 'run-saw-input', 'guard-tripped', 'run-failed', 'run-inconclusive', 'incomplete', 'mixed-build', 'mixed-environment', 'harness-changed')
 # A withheld series' reasons, each a member of FramePacingVoidReasons. Not pure: it reads the caller's $Visible (the
-# series' mode, which gates the watch and tick reasons); otherwise it reads only its arguments, so the contract tables
-# it with $Visible set in the calling scope.
+# series' mode, which gates the watch and tick reasons); otherwise it reads only its arguments.
 function Get-FramePacingVoidReasons([object[]] $Results, $RealInputs, [bool] $TickMoved, [bool] $TickUnread, [int] $InputRuns, [bool] $MixedBuild, [bool] $MixedEnvironment, [int] $Completed, [bool] $HarnessChanged) {
     $statuses = @($Results | ForEach-Object { [string]$_.Status })
     $reasons = [Collections.Generic.List[string]]::new()
@@ -2721,7 +2719,7 @@ function Get-FramePacingLoadedHarnessSha256 {
 
 # Whether any run's driver ran other harness bytes than the series started with (Sol on #741, round 10): a run with a
 # record whose HarnessSha256 is missing or differs. Runs with no record (none was launched, or its job was closed
-# before it wrote one) carry no hash to compare. Pure, so the contract tables it.
+# before it wrote one) carry no hash to compare. Pure.
 function Test-FramePacingHarnessChanged([object[]] $Results, [string] $SeriesSha256) {
     foreach ($result in @($Results)) {
         if ($null -eq $result.Record) { continue }
@@ -2733,7 +2731,7 @@ function Test-FramePacingHarnessChanged([object[]] $Results, [string] $SeriesSha
 
 # The series' exit code, by precedence, highest first (Opus and CodeRabbit on #741): 3 a tripped guard; 1 a failed run
 # or a build or workload difference among the completed runs; 2 an inconclusive run or an environment difference; 0
-# every run complete and comparable. A series that both trips a guard and fails exits 3. Pure, so the contract tables it.
+# every run complete and comparable. A series that both trips a guard and fails exits 3. Pure.
 function Get-FramePacingExitCode([string[]] $Statuses, [bool] $BuildDiffers, [bool] $EnvironmentDiffers, [int] $Completed, [int] $Requested) {
     $has = { param([string] $Status) @($Statuses | Where-Object { [string]::Equals($_, $Status, [StringComparison]::Ordinal) }).Count -gt 0 }
     if (& $has 'guard-tripped') { return 3 }

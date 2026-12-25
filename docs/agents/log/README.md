@@ -716,13 +716,8 @@ Each item names an area file and the paths and symbols its entries cover.
   run-time checks of each saving launch's command line and sandbox,
   `Assert-AccessibilitySaveLaunchQuiet`, `Get-AccessibilitySaveLaunchVerdict`,
   `Get-AccessibilityNotificationSettings` and
-  `Assert-AccessibilitySaveSandboxQuiet`, the probe's close prompt button,
-  `Get-AccessibilitySettingsCloseActionInvoke`, the leaf's `# pin-begin:`
-  regions and their SHA-256 pins, `$saveLeafPins`, the cmdlets they call,
-  `$saveRegionCmdlets`, the flow statements its finally blocks may hold,
-  `$saveFinallyFlows`, and the toast-source inventory, who may
-  name the command-finish leaf and the quiet-save grammar in
-  `Contracts.90-Workflows.ps1`), the soak
+  `Assert-AccessibilitySaveSandboxQuiet`, and the probe's close prompt button,
+  `Get-AccessibilitySettingsCloseActionInvoke`), the soak
   (`test/windows/interactive-win11-soak.ps1`, its judge `ci/soak_judge.py`
   with `ci/test_soak_judge.py`, and the slope thresholds
   `ci/soak-thresholds.tsv`), the PKG-23 Ctrl+click harness
@@ -732,8 +727,7 @@ Each item names an area file and the paths and symbols its entries cover.
   `src/apprt/win32.zig`, `dispatchOpenTarget` in `src/apprt/win32/app.zig`),
   the working-set harness (`test/windows/hidden-win11-working-set.ps1`), the
   build mode the soak, working-set, PKG-23 and frame-pacing harnesses read
-  from a copy's own `+version` (`Get-VersionBuildMode`, its contract
-  `Contracts.98-HarnessBuildMode.ps1`),
+  from a copy's own `+version` (`Get-VersionBuildMode`),
   the hidden-desktop GUI suite
   (`test/windows/gui-hidden-runner.ps1` and its process audit: `JobWatch`
   and its stop, `NoteStop` and `StopRunJob`; `OpenJoiner`, `GoneBeforeStop`,
@@ -741,9 +735,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `CommandLineReadEnded`; `Get-GuiHiddenProcessVerdict` and the receipt's
   `*Exited` counts; its plan
   `test/windows/gui-hidden-plan.json`, `.github/workflows/gui-hidden.yml`
-  and its selection `scripts/ci-gui-selection.ps1` with the script walker
-  `scripts/ci-script-closure.ps1` and the fixtures
-  `test/windows/gui-hidden-scripts.ps1`, the interactive library's hosted
+  and the paths that start it, `$script:CiGuiPattern` in
+  `scripts/ci-changed-paths.ps1`, the interactive library's hosted
   mode (`InteractiveWin11HostedDesktop`,
   `Start-InteractiveWin11HostedProcess`,
   `Write-InteractiveWin11HostedConfig`, the argument rule
@@ -829,10 +822,8 @@ Each item names an area file and the paths and symbols its entries cover.
   contract that holds it, `Contracts.22-OpenFileDirectory.ps1`),
   adding a name to `src/apprt/win32.zig` or to one of its `*_runtime` bags
   (the budget in `win32/facade_budget.zig`, and the facade importer list in
-  `Contracts.20-Zig.ps1`), `union(enum)` tests, PowerShell language traps
-  (and the GUI script walk's models of command lookup: `Get-CiScriptPathLookup`,
-  `Find-CiScriptLookupFiles` and `Test-CiScriptShippedCmdlet` in
-  `scripts/ci-script-closure.ps1`), and `gh`, git and codex commands.
+  `Contracts.20-Zig.ps1`), `union(enum)` tests, PowerShell language traps,
+  and `gh`, git and codex commands.
 
 ## How to add a log entry
 

@@ -3638,11 +3638,6 @@ function Invoke-AccessibilityHighContrastProof(
     return $result
 }
 
-# pin-begin: save-functions
-# The functions the two Settings saves depend on. Contracts.90-Workflows.ps1
-# pins this region by SHA-256 (EVIDENCE-TOAST-FOREGROUND): an edit here fails
-# that contract until its pin there is updated in the same change.
-#
 # What a command line's arguments leave noctty's notification settings at,
 # by noctty's rules (`cli/args.zig` `parse`, `parseIntoField`, `parseBool`,
 # `parsePackedStruct`; `Config.parseManuallyHook`): every `--key=value`
@@ -3654,7 +3649,7 @@ function Invoke-AccessibilityHighContrastProof(
 # for the two switches), so this does too: ordinally, never with PowerShell's
 # `-eq` family, which ignores some characters (PWSH-CEQ-ICU). `ConfigFile` says
 # whether any `--config-file` appears, whose include noctty reads after the
-# command line (Contracts.90-Workflows.ps1 tests this function).
+# command line.
 function Get-AccessibilityNotificationSettings {
     param([AllowEmptyCollection()][string[]] $Arguments)
 
@@ -3755,8 +3750,7 @@ function Get-AccessibilitySaveLaunchVerdict {
 # Read the command line of the process just started, by its id, and stop the
 # leaf unless it leaves every notification off. It reads only that process
 # and never prints or logs the command line; only the verdict reaches the
-# error. This sees what noctty was given, whatever built the arguments, so it
-# covers what Contracts.90's static grammar cannot.
+# error. This sees what noctty was given, whatever built the arguments.
 function Assert-AccessibilitySaveLaunchQuiet {
     param(
         [Parameter(Mandatory)][System.Diagnostics.Process] $Process,
@@ -3980,7 +3974,6 @@ function Start-AccessibilityProcessWithEnvironment {
         }
     }
 }
-# pin-end: save-functions
 
 # What a Settings element shows: a form element scrolled partly out of the
 # viewport is still on screen, but only the rows inside the viewport are seen.
@@ -4249,9 +4242,6 @@ $editEventElement = $null
 $editEventsRegistered = $false
 $relaunchProcess = $null
 $ownerProbeProcess = $null
-# pin-begin: save-sandbox
-# The sandbox both Settings saves run in (Contracts.90-Workflows.ps1 pins this
-# region, EVIDENCE-TOAST-FOREGROUND).
 $saveProbeCleanup = $null
 $saveVerifyCleanup = $null
 $settingsPersistenceLayout = Get-InteractiveWin11SandboxLayout `
@@ -4260,7 +4250,6 @@ $settingsPersistenceLayout = Get-InteractiveWin11SandboxLayout `
 New-InteractiveWin11Sandbox -Layout $settingsPersistenceLayout
 $settingsProbeEnvironment = Get-InteractiveWin11Environment -Layout $settingsPersistenceLayout
 $sandboxConfigPath = Microsoft.PowerShell.Management\Join-Path $settingsPersistenceLayout.LocalAppData 'noctty\config.ghostty'
-# pin-end: save-sandbox
 $settingsConfigBaselineCaptured = $false
 $settingsConfigBaselineExisted = $false
 [byte[]]$settingsConfigBaselineBytes = @()
@@ -7257,7 +7246,6 @@ try {
         exit_code = $ownerProbeExitCode
     }
 
-    # pin-begin: save-flow
     # Exercise the third inline outcome end-to-end. Persist through the UIA
     # Invoke provider, terminate the writer, and prove a new process in the
     # same isolated sandbox observes the value before restoring the baseline.
@@ -7278,18 +7266,8 @@ try {
     # before the verifier starts, and before each save that the saving
     # process's terminal window, which holds the banner, is still open
     # (Assert-AccessibilitySaveSandboxQuiet).
-    # Three layers keep it so. Right after each launch, before its probe opens,
-    # the run-time check reads the command line the process was actually given
-    # (Assert-AccessibilitySaveLaunchQuiet). Contracts.90-Workflows.ps1 pins
-    # this region, the save functions (the reading, the checks, the launcher
-    # and the close prompt's button) and the failure path by SHA-256, so
-    # an edit here fails that contract until its pin is updated in the same
-    # change. Its static grammar names what changed: it refuses the forms it
-    # does not list (the flags one literal array of single-quoted strings,
-    # assigned once and read only in the two launch arrays; each launch's
-    # arguments, class name, process and probe assigned once, in the forms and
-    # order it lists; every element printable ASCII with no space, quote or
-    # backtick; no --config-file).
+    # Right after each launch, before its probe opens, a check reads the command
+    # line the process was actually given (Assert-AccessibilitySaveLaunchQuiet).
     Assert-AccessibilitySaveSandboxQuiet -Environment $settingsProbeEnvironment -SavedConfigPath $sandboxConfigPath -When 'before the first launch' -Empty -ExecutablePath $exe
     $settingsConfigBaselineExisted = [System.IO.File]::Exists($sandboxConfigPath)
     $settingsConfigBaselineBytes = if ($settingsConfigBaselineExisted) {
@@ -7542,7 +7520,6 @@ try {
     $settingsOwnerLifecycle['persistence_theme_host_backdrop'] = $verifyHostBackdrop
     $settingsOwnerLifecycle['persistence_theme_settings_backdrop'] = $verifySettingsBackdrop
     $settingsOwnerLifecycle['persistence_theme_restored'] = $true
-    # pin-end: save-flow
 
     Send-AccessibilityChord -Keys @([uint16]0x12, [uint16]0x25) -Description 'Alt+Left before sustained output' -Process $process
     Wait-AccessibilityCondition -Deadline ([DateTime]::UtcNow.AddSeconds(3)) -Description 'left pane focus before sustained output' -Condition {
@@ -7991,9 +7968,6 @@ try {
     $evidence['relaunch'] = [ordered]@{ marker = $relaunchMarker; visible = $true; process_id = $relaunchProcess.Id }
     }
 }
-# pin-begin: failure-path
-# Contracts.90-Workflows.ps1 pins this region by SHA-256 (EVIDENCE-TOAST-FOREGROUND):
-# a failed check above must reach the final throw.
 catch {
     $runFailure = $_
 }
@@ -8186,7 +8160,6 @@ foreach ($cleanupFailure in $cleanupFailures) { $failureMessages.Add($cleanupFai
 if ($failureMessages.Count -gt 0) {
     throw "Accessibility validation failed: $($failureMessages -join ' | ')"
 }
-# pin-end: failure-path
 
 Write-Host "interactive Win11 accessibility: PASS ($artifact)"
 

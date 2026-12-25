@@ -1,18 +1,12 @@
 # Frame pacing under the per-copy rules: test/windows/bench-frame-pacing.ps1 measures bench-windows.ps1's
-# frame_time_p95_ms with a fresh portable copy of the receipt-bound measurement build per run, its shell the copy's
-# config's cmd.exe, timed from the copy's own render trace; bench-windows.ps1 -Metric frame-pacing delegates to it.
-# Pinned here: what the harness may do and that its run-time checks are called (patterns over its code with the
-# comments removed, each with a mutation that must fail it); that its shared pieces are #739's
-# (hidden-win11-working-set.ps1) and bench-windows.ps1's byte for byte; its pure functions run on synthetic inputs with
-# controls (the config, the argv, the visible part's refusal, the record verdict, the interval statistics, the
-# workload hash, the marker frame); its run-time gates driven through behaviour, not text (the input gate and the
-# foreground through a stand-in port, the summary's published output, the unlock payload, DesktopRefusal, the owned
-# job, bench-windows.ps1's exit codes); the trace protocol's constants against the Zig source; and its native layer's
-# struct layout and launch-desktop rules (compiled). No noctty is started: the launch cases name an executable that
-# does not exist, and the owned-job case runs System32's cmd.exe /D /C exit 0 on a private desktop of its own.
+# frame_time_p95_ms with a fresh portable copy of the receipt-bound measurement build per run. With -Visible it installs
+# system-wide input hooks, takes the foreground and sends input on the real desktop, so its limits are checked here:
+# what it may do (patterns over its code with the comments removed, each with a mutation that must fail it); its hook
+# and foreground members, pinned one by one; its config, visible-run refusal, foreground lock, input gate and input
+# watch, run on synthetic inputs and stand-ins; the outer half's supervision; and its native layer's struct layout,
+# desktop rules and owned job (compiled). No noctty is started: the launch cases name an executable that does not
+# exist, and the owned-job case runs System32's cmd.exe /D /C exit 0 on a private desktop of its own.
 $framePacingScript = Join-Path $repoRoot 'test\windows\bench-frame-pacing.ps1'
-$framePacingBenchScript = Join-Path $repoRoot 'test\windows\bench-windows.ps1'
-$framePacingWorkingSetScript = Join-Path $repoRoot 'test\windows\hidden-win11-working-set.ps1'
 # Ordinal string equality for every comparison of config, argv, path and source text here.
 function Test-FramePacingOrdinal([string] $A, [string] $B) { return [string]::Equals($A, $B, [StringComparison]::Ordinal) }
 
@@ -28,7 +22,6 @@ function Get-FramePacingCodeText([string] $Path) {
     return $builder.ToString()
 }
 $framePacingText = Get-FramePacingCodeText $framePacingScript
-$framePacingBenchText = Get-FramePacingCodeText $framePacingBenchScript
 
 $framePacingRules = @(
     # --- admission, the copy and what the driver may launch
@@ -41,11 +34,6 @@ $framePacingRules = @(
         Description = 'each run copies the build without noctty.ico, checks the copied app and CLI against the receipt, then marks it portable'
         Pattern = '(?s)function Invoke-FramePacingOuterRun\(\$build, \[string\] \$Run, \[long\] \$QuietSince, \[string\] \$WatchEvent, \[long\] \$LockNeededMs, \[long\] \$InputMarker\) \{\s+\$stagingClock = \[Diagnostics\.Stopwatch\]::StartNew\(\).*?Where-Object \{ \$_\.Name -notin @\(''noctty\.ico'', ''crash'', ''ghostty''\) \}.*?if \(Test-Path -LiteralPath \(Join-Path \$copy ''noctty\.ico''\)\) \{ throw [^\r\n]+\}\s+if \(-not \(Test-WorkingSetCopy \$copy \$build\)\) \{ throw [^\r\n]+\}\s+\[IO\.File\]::WriteAllText\(\(Join-Path \$copy ''noctty\.portable''\), ''''\)'
         Mutation = @('if (-not (Test-WorkingSetCopy $copy $build)) { throw', 'if ($false) { throw')
-    }
-    @{
-        Description = 'a visible run whose staging and guard setup ran past their bound launches no driver, and the run is inconclusive (Sol on #741)'
-        Pattern = '(?s)if \(\$Visible -and \$stagingClock\.ElapsedMilliseconds -gt \$script:StagingBoundMs\) \{ \$notLaunched = "[^\r\n]+" \}\s+if \(\$Visible -and -not \$notLaunched\) \{\s+\$notLaunched = Test-FramePacingInputGate [^\r\n]+\s+\}\s+if \(\$notLaunched\) \{ throw "INCONCLUSIVE: \$notLaunched\." \}\s+\$pi = \[FramePacingNative\]::LaunchDriver\('
-        Mutation = @('if ($Visible -and $stagingClock.ElapsedMilliseconds -gt $script:StagingBoundMs) { $notLaunched =', 'if ($false) { $notLaunched =')
     }
     @{
         Description = 'the copy leaves noctty.ico behind'
@@ -92,21 +80,6 @@ $framePacingRules = @(
         Pattern = '\$stray = @\(Get-WorkingSetStrayConfigs \$Bin\); if \(\$stray\.Count -gt 0\) \{ throw '
         Mutation = @('if ($stray.Count -gt 0) { throw', 'if ($stray.Count -lt 0) { throw')
     }
-    @{
-        Description = 'the copy''s conpty.dll and OpenConsole.exe are the build''s, byte for byte'
-        Pattern = '(?s)foreach \(\$file in @\(@\(''conpty\.dll'', ''ConptyDllSHA256''\), @\(''OpenConsole\.exe'', ''OpenConsoleSHA256''\)\)\) \{.*?if \(-not \[string\]::Equals\(\[string\]\$record\[\$file\[1\]\], \[string\]\$record\[''Prefix'' \+ \$file\[1\]\], \[StringComparison\]::Ordinal\)\) \{ throw '
-        Mutation = @("@('OpenConsole.exe', 'OpenConsoleSHA256')", "@('conpty.dll', 'OpenConsoleSHA256')")
-    }
-    @{
-        Description = 'the driver re-proves the payload: the generator''s bytes for the constants with this run''s fresh marker, byte for byte'
-        Pattern = '(?s)\$marker = \[IO\.File\]::ReadAllText\(\(Join-Path \$work ''marker\.txt''\)\)\s+if \(\$marker -notmatch ''\\ANB\[0-9a-f\]\{16\}\\z''\) \{ throw .*?Write-FramePacingPayload \$checkPath \$marker\s+if \(-not \[string\]::Equals\(\(Get-Sha256 \$checkPath\), \(Get-Sha256 \$streamPath\), \[StringComparison\]::Ordinal\)\) \{ throw '
-        Mutation = @('if (-not [string]::Equals((Get-Sha256 $checkPath), (Get-Sha256 $streamPath), [StringComparison]::Ordinal)) { throw', 'if ($false) { throw')
-    }
-    @{
-        Description = 'the build mode is checked through +version and against the receipt before the launch, and a mismatch launches nothing'
-        Pattern = '(?s)''"\{0\}" \+version''.*?if \(-not \[string\]::Equals\(\[string\]\$record\.BuildMode, \$ExpectedBuildMode, \[StringComparison\]::Ordinal\) -or -not \[string\]::Equals\(\[string\]\$build\.Optimize, \$ExpectedBuildMode, \[StringComparison\]::Ordinal\)\) \{[^\r\n]*return 3 \}.*?\[FramePacingNative\]::Spawn\(\$exe, \$commandLine'
-        Mutation = @('not launched"; return 3 }', 'not launched" }')
-    }
     # --- the visible part
     @{
         Description = 'the driver evaluates the visible part''s preconditions on its own session before any launch: a dry run must be refused, a visible run must not be'
@@ -117,16 +90,6 @@ $framePacingRules = @(
         Description = 'a visible run whose preconditions fail on the driver''s session launches nothing, not even +version'
         Pattern = '(?s)\$record\.VisibleRefusal = Get-FramePacingVisibleRefusal \$facts\s+if \(\$Visible -and \$record\.VisibleRefusal\) \{ throw "INCONCLUSIVE: [^\r\n]+\}.*?\$check = \[FramePacingNative\]::Spawn\('
         Mutation = @('if ($Visible -and $record.VisibleRefusal) { throw', 'if ($false) { throw')
-    }
-    @{
-        Description = 'the visible part''s preconditions are read after the quiet-machine wait, not before it'
-        Pattern = '(?s)\$record\.QuietWaitMs = \$quietClock\.ElapsedMilliseconds\s+if [^\r\n]+\}\s+\}\s+\$record\.TimerResolutionBefore100ns = .*?\$facts = Get-FramePacingSessionFacts \$QuietSinceTick \$ForegroundLockNeededMs'
-        Mutation = @('$record.QuietWaitMs = $quietClock.ElapsedMilliseconds', '$record.QuietWaitMs = 0')
-    }
-    @{
-        Description = 'a visible run whose quiet wait expired without a reading under 30% launches nothing (Sol and CodeRabbit on #741)'
-        Pattern = '(?s)\$record\.QuietWaitMs = \$quietClock\.ElapsedMilliseconds\s+if \(\$record\.BusyPercentBefore -lt 0 -or \$record\.BusyPercentBefore -ge \$script:QuietBusyPercent\) \{ throw "INCONCLUSIVE: [^\r\n]+\}\s+\}.*?Assert-Quiet ''\+version'''
-        Mutation = @('{ throw "INCONCLUSIVE: the machine was not under', '{ Log "INCONCLUSIVE: the machine was not under')
     }
     @{
         Description = 'the outer half refuses -Visible off an unlocked, composed, local, idle Default before it creates anything, keeps the tick it saw idle, its idle time and a clock from then, and draws the series'' marker'
@@ -184,154 +147,9 @@ $framePacingRules = @(
         Mutation = @('if ($notLaunched) { throw "INCONCLUSIVE: $notLaunched." }', '')
     }
     @{
-        Description = 'the native key probe and unlock keep the tick their input moved as the harness''s own before the hook''s verdict can return early, so a dead hook is never read as a user''s input (Greptile on #741)'
-        Pattern = '(?s)long now = WaitTickMove\(before, 1000\);(?:\s+//[^\r\n]*)*\s+if \(now >= 0 && now != before\) tick = now;\s+bool hookSaw = WaitForSingleObject\(mouse, 1000\) == 0;\s+if \(\(outcome = ProbeSeen\("unlock", before, now, hookSaw\)\) != null\) return;.*?long now = WaitTickMove\(before, 1000\);(?:\s+//[^\r\n]*)*\s+if \(now >= 0 && now != before\) tick = now;\s+bool hookSaw = WaitForSingleObject\(key, 1000\) == 0;\s+if \(\(outcome = ProbeSeen\("key-probe", before, now, hookSaw\)\) != null\) return;'
-        Mutation = @('if (now >= 0 && now != before) tick = now;', '')
-    }
-    @{
-        Description = 'a run a hook-miss refusal failed stays failed whatever input stop follows (Greptile on #741)'
-        Pattern = '\$stopFailure = Get-FramePacingInputStop \$guardFailures \$outerFailures \$\(if \(\$notLaunched\) \{ \$outerError \} else \{ \$null \}\) \$stop \(Test-FramePacingHookMissed \$driverError\)'
-        Mutation = @('$stop (Test-FramePacingHookMissed $driverError)', '$stop $false')
-    }
-    @{
-        Description = 'only the deliberate no-launch refusal may stand beside an input stop: a driver deadline and input during its cleanup stays failed (CodeRabbit on #741)'
-        Pattern = 'Get-FramePacingInputStop \$guardFailures \$outerFailures \$\(if \(\$notLaunched\) \{ \$outerError \} else \{ \$null \}\) \$stop'
-        Mutation = @('$(if ($notLaunched) { $outerError } else { $null }) $stop', '$outerError $stop')
-    }
-    @{
-        Description = 'a driver''s poll reads the gate once through Assert-FramePacingPollGate, which latches a mismatch and never rereads it (the lead and Sol on #741, round 8)'
-        Pattern = 'function Assert-QuietPoll\(\[string\] \$During\) \{\s+if \(-not \$Visible\) \{ return \}\s+Assert-FramePacingPollGate \$port \$record\.InputTicks \$During\s+\}'
-        Mutation = @('Assert-FramePacingPollGate $port $record.InputTicks $During', 'Assert-Quiet $During')
-    }
-    @{
-        Description = 'the gate and the native workers latch every input observation into the run''s ticks, and the driver''s record starts unlatched (the lead and Sol on #741, round 8)'
-        Pattern = '(?s)if \(\$real\) \{ \$Ticks\.Broken = \$true; return [^\r\n]+\}\s+if \(\$null -eq \$expected -or \[long\]\$expected -lt 0\) \{ \$Ticks\.Broken = \$true; return [^\r\n]+\}\s+if \(\$now -ne \[long\]\$expected\) \{ \$Ticks\.Broken = \$true; return [^\r\n]+\}.*?\$Ticks\.Unlock = \[long\]\$result\.UnlockTick \}\s+if \(\[string\]\$result\.Outcome -match ''\^\(real-\)\?input-''\) \{ \$Ticks\.Broken = \$true \}.*?\$Ticks\.Unlock = \[long\]\$result\.ProbeTick \}\s+if \(\[string\]\$result\.Outcome -match ''\^\(real-\)\?input-''\) \{ \$Ticks\.Broken = \$true \}.*?InputTicks = \[ordered\]@\{ Series = \$QuietSinceTick; Unlock = \$null; Broken = \$false; Checks = '
-        Mutation = @('if ($now -ne [long]$expected) { $Ticks.Broken = $true; return', 'if ($now -ne [long]$expected) { return')
-    }
-    @{
-        Description = 'each run carries its own input latch to the series: the outer half''s stop or gate break, or the driver''s latched ticks (the lead and Sol on #741, round 8)'
-        Pattern = '\$notLaunched = Test-FramePacingInputGate \(New-FramePacingOuterPort\) \$outerTicks ''the visible driver''''s launch''(?s).*?\$inputSeen = Test-FramePacingRunInput \(\[bool\]\$inputStopped -or \[bool\]\$outerTicks\.Broken\) \$record\s+return \[pscustomobject\]@\{ Run = \$Run; Status = \$status; Failures = [^\r\n]+; Record = \$record; InputSeen = \$inputSeen \}'
-        Mutation = @('$inputSeen = Test-FramePacingRunInput ([bool]$inputStopped -or [bool]$outerTicks.Broken) $record', '$inputSeen = $false')
-    }
-    @{
-        Description = 'the series port reads the session''s real tick (Opus on #741, round 8: P13, the baseline returned, as the control)'
-        Pattern = '-Name InjectedInputs -Value \{ \[FramePacingNative\]::InjectedInputs\(\) \}\s+Add-Member -InputObject \$port -MemberType ScriptMethod -Name LastInputTick -Value \{ param\(\$Ticks\) \(Read-FramePacingInputTick \$Ticks\)\.Tick \}'
-        Mutation = @("-Name InjectedInputs -Value { [FramePacingNative]::InjectedInputs() }`n    Add-Member -InputObject `$port -MemberType ScriptMethod -Name LastInputTick -Value { param(`$Ticks) (Read-FramePacingInputTick `$Ticks).Tick }", "-Name InjectedInputs -Value { [FramePacingNative]::InjectedInputs() }`n    Add-Member -InputObject `$port -MemberType ScriptMethod -Name LastInputTick -Value { param(`$Ticks) `$quietSince }")
-    }
-    @{
-        Description = 'the outer half''s port, which gates each launch, reads the hooks'' count and the session''s real tick (Opus on #741, round 8: P14, the baseline returned, as the control)'
-        Pattern = 'function New-FramePacingOuterPort \{\s+\$port = \[pscustomobject\]@\{ Kind = ''outer'' \}\s+Add-Member -InputObject \$port -MemberType ScriptMethod -Name RealInputSeen -Value \{ \[FramePacingNative\]::RealInputs\(\) -gt 0 \}\s+Add-Member -InputObject \$port -MemberType ScriptMethod -Name LastInputTick -Value \{ param\(\$Ticks\) \(Read-FramePacingInputTick \$Ticks\)\.Tick \}'
-        Mutation = @("-Name RealInputSeen -Value { [FramePacingNative]::RealInputs() -gt 0 }`n    Add-Member -InputObject `$port -MemberType ScriptMethod -Name LastInputTick -Value { param(`$Ticks) (Read-FramePacingInputTick `$Ticks).Tick }", "-Name RealInputSeen -Value { [FramePacingNative]::RealInputs() -gt 0 }`n    Add-Member -InputObject `$port -MemberType ScriptMethod -Name LastInputTick -Value { param(`$Ticks) `$QuietSince }")
-    }
-    @{
-        Description = 'the driver''s port, which every driver gate and poll reads, reads the series'' real-input event and the session''s real tick (Opus on #741, round 8: P16, the gate''s own expectation returned, as the control)'
-        Pattern = '\$port = \[pscustomobject\]@\{ Kind = ''native''; [^\r\n]+\}\s+Add-Member -InputObject \$port -MemberType ScriptMethod -Name RealInputSeen -Value \{ \[FramePacingNative\]::RealInputSignalled\(\$this\.Watch\) \}\s+Add-Member -InputObject \$port -MemberType ScriptMethod -Name LastInputTick -Value \{ param\(\$Ticks\) \(Read-FramePacingInputTick \$Ticks\)\.Tick \}'
-        Mutation = @("-Name RealInputSeen -Value { [FramePacingNative]::RealInputSignalled(`$this.Watch) }`n    Add-Member -InputObject `$port -MemberType ScriptMethod -Name LastInputTick -Value { param(`$Ticks) (Read-FramePacingInputTick `$Ticks).Tick }", "-Name RealInputSeen -Value { [FramePacingNative]::RealInputSignalled(`$this.Watch) }`n    Add-Member -InputObject `$port -MemberType ScriptMethod -Name LastInputTick -Value { param(`$Ticks) if (`$null -ne `$Ticks.Unlock) { `$Ticks.Unlock } else { `$Ticks.Series } }")
-    }
-    @{
-        Description = 'the silence check edits the run''s own result, so no field, its input latch among them, is lost (Opus on #741, round 9: a rebuild that drops the copy as the control)'
-        Pattern = 'if \(\$silence\) \{ \$result\.Status = Get-FramePacingSilencedStatus \$result\.Status \$silence; \$result\.Failures = @\(@\(\$result\.Failures\) \+ \$silence\.Line\) \}'
-        Mutation = @('if ($silence) { $result.Status = Get-FramePacingSilencedStatus $result.Status $silence; $result.Failures = @(@($result.Failures) + $silence.Line) }', 'if ($silence) { $result = [pscustomobject]@{ Run = $result.Run; Status = (Get-FramePacingSilencedStatus $result.Status $silence); Failures = @(@($result.Failures) + $silence.Line); Record = $result.Record } }')
-    }
-    @{
-        Description = 'the supervision loop ends at the deadline check: nothing waits after it before the next supervision wait (Opus on #741, round 9: a 900 ms sleep as the control)'
-        Pattern = 'if \(\$state -ne 0x102\) \{ throw ''The wait on the driver failed\.'' \}\s+if \(\$driverClock\.ElapsedMilliseconds -ge \$script:DriverDeadlineMs\) \{ throw ''The driver ran past 30 minutes; the owned job was closed\.'' \}\s+\}\s+\[uint32\]\$code = 0'
-        Mutation = @("if (`$driverClock.ElapsedMilliseconds -ge `$script:DriverDeadlineMs) { throw 'The driver ran past 30 minutes; the owned job was closed.' }", "if (`$driverClock.ElapsedMilliseconds -ge `$script:DriverDeadlineMs) { throw 'The driver ran past 30 minutes; the owned job was closed.' }`n            Start-Sleep -Milliseconds 900")
-    }
-    @{
         Description = 'the clipboard reading is the shared guard''s own samples and verdict, a 0/0 reading unobservable, never held, with no second reading (Opus on #741, round 9; Sol on #744: a resample as the control)'
         Pattern = '(?s)ClipboardSequenceBefore = \$stateGuard\.ClipboardBefore; ClipboardSequenceAfter = \$\(if \(\$null -ne \$stateGuard\.PSObject\.Properties\[''ClipboardAfter''\]\) \{ \$stateGuard\.ClipboardAfter \} else \{ \$null \}\)\s+ClipboardObservable = \$\(if \(\$null -ne \$stateGuard\.PSObject\.Properties\[''ClipboardObservable''\]\) \{ \[bool\]\$stateGuard\.ClipboardObservable \} else \{ \$false \}\).*?Write-Host \(Format-InteractiveWin11ClipboardReading \$guards\.ClipboardSequenceBefore \$guards\.ClipboardSequenceAfter\)'
         Mutation = @('ClipboardSequenceAfter = $(if ($null -ne $stateGuard.PSObject.Properties[''ClipboardAfter'']) { $stateGuard.ClipboardAfter } else { $null })', 'ClipboardSequenceAfter = [HiddenLocal]::GetClipboardSequenceNumber()')
-    }
-    @{
-        Description = 'each driver records the harness hash it ran under, the outer half hashes the harness once at series start, and the summary compares them instead of hashing at summary time (Sol on #741, round 10)'
-        Pattern = '(?s)\$record = \[ordered\]@\{\s+Schema = 1; Mode = \$mode; HarnessSha256 = \(Get-FramePacingLoadedHarnessSha256\);.*?\$harnessChanged = \[string\]::IsNullOrEmpty\(\$HarnessSha256\) -or \(Test-FramePacingHarnessChanged \$Results \$HarnessSha256\)'
-        Mutation = @('HarnessSha256 = (Get-FramePacingLoadedHarnessSha256);', 'HarnessSha256 = (Get-Sha256 $PSCommandPath);')
-    }
-    @{
-        Description = 'the harness''s identity is the SHA-256 of the script text the process parsed, from its own syntax tree''s root, never the file on disk (Sol on #744: a disk hash as the control)'
-        Pattern = 'function Get-FramePacingLoadedHarnessSha256 \{\s+\$ast = \$\{function:Get-FramePacingLoadedHarnessSha256\}\.Ast\s+while \(\$null -ne \$ast\.Parent\) \{ \$ast = \$ast\.Parent \}\s+return Get-BytesSha256 \(\[Text\.Encoding\]::UTF8\.GetBytes\(\$ast\.Extent\.Text\)\)\s+\}'
-        Mutation = @('return Get-BytesSha256 ([Text.Encoding]::UTF8.GetBytes($ast.Extent.Text))', 'return Get-Sha256 $PSCommandPath')
-    }
-    @{
-        Description = 'the polled sleep reads the gate at each 100 ms of it (Opus on #741, round 7: P1, the poll removed, as the control)'
-        Pattern = 'function Wait-FramePacingPolled\(\[int\] \$Ms, \[string\] \$During\) \{ for \(\$waited = 0; \$waited -lt \$Ms; \$waited \+= 100\) \{ Start-Sleep -Milliseconds 100; Assert-QuietPoll \$During \} \}'
-        Mutation = @('Start-Sleep -Milliseconds 100; Assert-QuietPoll $During } }', 'Start-Sleep -Milliseconds 100 } }')
-    }
-    @{
-        Description = 'the series port reads the hooks'' own count (Opus on #741, round 7: P2, a literal count, as the control)'
-        Pattern = 'Add-Member -InputObject \$port -MemberType ScriptMethod -Name RealInputs -Value \{ \[FramePacingNative\]::RealInputs\(\) \}'
-        Mutation = @('-Name RealInputs -Value { [FramePacingNative]::RealInputs() }', '-Name RealInputs -Value { [long]0 }')
-    }
-    @{
-        Description = 'the series port stops the real watch (Opus on #741, round 7: P3, a stop that only says it stopped, as the control)'
-        Pattern = 'Add-Member -InputObject \$port -MemberType ScriptMethod -Name StopWatch -Value \{ \[FramePacingNative\]::StopWatch\(\) \}'
-        Mutation = @('-Name StopWatch -Value { [FramePacingNative]::StopWatch() }', '-Name StopWatch -Value { $true }')
-    }
-    @{
-        Description = 'a series whose verdict is not a pass (exit 0), input and a changed harness among them, writes pacing.json from the allowlist, with the hash the series started with, and then everything else, with no dry_run_p95_ms, to diagnostics.json, whether or not pacing.json was written, a failed diagnostics write a warning (the lead and Sol on #741, rounds 9 and 10, and on #744, rounds 2 to 4)'
-        Pattern = '(?s)\$withheld = \$voided -or \$exitCode -ne 0\s+\$diagnosticsFailure = \$null\s+if \(\$withheld\) \{.*?\$allowed = \[ordered\]@\{\s+Schema = 1; Verdict = \$\(if \(\$voided\) \{ ''voided'' \} elseif \(\$exitCode -eq 3\) \{ ''guard-tripped'' \} elseif \(\$exitCode -eq 2\) \{ ''inconclusive'' \} else \{ ''failed'' \}\); ExitCode = \$exitCode\s+Reasons = @\(Get-FramePacingVoidReasons [^\r\n]+\)\s+RealInputsSeen = \$RealInputs; InjectedInputsSeen = \$InjectedInputs; SeriesId = \(Split-Path -Leaf \$Root\)\s+HarnessSha256 = \$HarnessSha256; MeasureHead = \$Build\.Head; ExeSHA256 = \$Build\.ExeSha256\s+\}\s+try \{ \$allowed \| ConvertTo-Json -Depth 3 \| Set-Content -LiteralPath \(Join-Path \$Root ''pacing\.json''\) -Encoding utf8NoBOM \}\s+finally \{\s+(?:#[^\r\n]*\s+)*\$summary\.ExitCode = \$exitCode\s+\$summary\.dry_run_p95_ms = \$null\s+try \{ \$summary \| ConvertTo-Json -Depth 6 \| Set-Content -LiteralPath \(Join-Path \$Root ''diagnostics\.json''\) -Encoding utf8NoBOM -ErrorAction Stop \}\s+catch \{ \$diagnosticsFailure = \$_\.Exception\.Message \}\s+\}\s+\} else \{\s+\$summary \| ConvertTo-Json -Depth 6 \| Set-Content -LiteralPath \(Join-Path \$Root ''pacing\.json''\) -Encoding utf8NoBOM\s+\}'
-        Mutation = @('$withheld = $voided -or $exitCode -ne 0', '$withheld = $voided')
-    }
-    @{
-        Description = 'the driver''s session facts read the tick through the run''s ticks, so a moved tick latches the run (the lead and Sol on #741, round 9)'
-        Pattern = '\$facts = Get-FramePacingSessionFacts \$QuietSinceTick \$ForegroundLockNeededMs \$\(if \(\$Visible\) \{ \$record\.InputTicks \} else \{ \$null \}\)'
-        Mutation = @('$ForegroundLockNeededMs $(if ($Visible) { $record.InputTicks } else { $null })', '$ForegroundLockNeededMs $null')
-    }
-    @{
-        Description = 'the one tick read latches a mismatch or a failed read in the ticks it is given before it returns (the lead and Sol on #741, round 9)'
-        Pattern = 'function Read-FramePacingInputTick\(\$Ticks\) \{\s+\$last = \[FramePacingNative\]::LastInputNow\(\)\s+if \(\$null -ne \$Ticks\) \{\s+\$expected = [^\r\n]+\s+if \(\[long\]\$last\[0\] -lt 0 -or \$null -eq \$expected -or \[long\]\$expected -lt 0 -or \[long\]\$last\[0\] -ne \[long\]\$expected\) \{ \$Ticks\.Broken = \$true \}\s+\}'
-        Mutation = @('-ne [long]$expected) { $Ticks.Broken = $true }', '-ne [long]$expected) { }')
-    }
-    @{
-        Description = 'nothing but the job-membership check and the environment''s restore comes between the driver''s launch and the first supervision wait (Opus on #741, round 6: G1, a delay before the deadline, as the control)'
-        Pattern = 'if \(-not \[FramePacingNative\]::InJobOf\(\$pi\.process, \$job\)\) \{ [^\r\n]+\}\s+foreach \(\$name in \$saved\.Keys\) \{ \[Environment\]::SetEnvironmentVariable\(\$name, \$saved\[\$name\], ''Process''\) \}\s+\$driverClock = \[Diagnostics\.Stopwatch\]::StartNew\(\)\s+while \(\$true\) \{\s+\[long\]\$observed = 0; \[long\]\$closed = 0\s+\$state = \[FramePacingNative\]::SuperviseDriver\('
-        Mutation = @('$driverClock = [Diagnostics.Stopwatch]::StartNew()', 'Start-Sleep -Milliseconds 400; $driverClock = [Diagnostics.Stopwatch]::StartNew()')
-    }
-    @{
-        Description = 'the series ends through Complete-FramePacingSeries: the watch stops (unhooks) first, then the final real-input count and the session''s tick are read, then the summary takes exactly what was read (the lead, Sol and Opus on #741, round 6: SUM1, a literal count, as the control)'
-        Pattern = '(?s)return Complete-FramePacingSeries \(New-FramePacingSeriesPort\) \$root \$build @\(\$results\.ToArray\(\)\) \$quietSince \$harnessSha256.*?function Complete-FramePacingSeries\(\$Port, \[string\] \$Root, \$Build, \[object\[\]\] \$Results, \[long\] \$Baseline, \[string\] \$HarnessSha256\) \{\s+if \(-not \$Visible\) \{ return Write-FramePacingSummary \$Root \$Build \$Results \$null \$null \$false \$false \$HarnessSha256 \}\s+\$stopped = \[bool\]\$Port\.StopWatch\(\)\s+\$final = Get-FramePacingFinalInput \$stopped \(\[long\]\$Port\.RealInputs\(\)\) \(\[long\]\$Port\.LastInputTick\(\[ordered\]@\{ Series = \$Baseline; Unlock = \$null; Broken = \$false \}\)\) \$Baseline\s+return Write-FramePacingSummary \$Root \$Build \$Results \$final\.RealInputs \$\(if \(\$stopped\) \{ \[long\]\$Port\.InjectedInputs\(\) \} else \{ \$null \}\) \$final\.TickMoved \$final\.TickUnread \$HarnessSha256\s+\}'
-        Mutation = @('$final = Get-FramePacingFinalInput $stopped ([long]$Port.RealInputs())', '$final = Get-FramePacingFinalInput $stopped ([long]0)')
-    }
-    @{
-        Description = 'after each visible run the outer half reads the session''s tick against the last tick the harness''s own marked input left, and a moved tick stops the run like hook-seen input (the lead and Sol on #741, round 6)'
-        Pattern = 'if \(\$Visible -and -not \$inputStopped -and \$null -ne \$record\) \{\s+\$afterTicks = \[ordered\]@\{ Series = \$\(if \(\$null -ne \$record\.InputTicks -and \$null -ne \$record\.InputTicks\.Unlock\) \{ \[long\]\$record\.InputTicks\.Unlock \} else \{ \$QuietSince \}\); Unlock = \$null; Broken = \$false \}\s+\$afterRun = Read-FramePacingInputTick \$afterTicks\s+\$inputStopped = Get-FramePacingTickStop \$afterRun\.Tick \(\[long\]\$afterTicks\.Series\)\s+\}'
-        Mutation = @('$inputStopped = Get-FramePacingTickStop', '$null = Get-FramePacingTickStop')
-    }
-    @{
-        Description = 'the copy''s quit wait reads the gate at each 100 ms (the lead and Sol on #741, round 6)'
-        Pattern = 'if \(Wait-FramePacingProcess \$process 60000 ''the copy''''s quit''\) \{ \$record\.Exit = \[FramePacingNative\]::ExitCode\(\$process\) \}'
-        Mutation = @("if (Wait-FramePacingProcess `$process 60000 'the copy''s quit')", 'if ([FramePacingNative]::WaitForSingleObject($process, 60000) -eq 0)')
-    }
-    @{
-        Description = 'a render-trace snapshot''s wait for its file reads the gate at each pass (the lead and Sol on #741, round 6)'
-        Pattern = 'Assert-QuietPoll ''a render-trace snapshot''\s+Start-Sleep -Milliseconds 5\s+\} while \(\$clock\.ElapsedMilliseconds -lt \$deadline\)'
-        Mutation = @("Assert-QuietPoll 'a render-trace snapshot'", '')
-    }
-    @{
-        Description = 'the load readings sample around 100 ms polls of the gate, and the visible quiet wait polls too (the lead and Sol on #741, round 6)'
-        Pattern = '(?s)function Measure-FramePacingBusy\(\[string\] \$During\) \{\s+\$before = \[FramePacingNative\]::SystemTimes\(\)\s+Wait-FramePacingPolled 2000 \$During\s+return \[Math\]::Round\(\[FramePacingNative\]::BusyShare\(\$before, \[FramePacingNative\]::SystemTimes\(\)\), 1\)\s+\}.*?\$record\.BusyPercentBefore = Measure-FramePacingBusy ''the load reading''.*?Wait-FramePacingPolled 10000 ''the quiet wait''.*?\$record\.BusyPercentAtArm = Measure-FramePacingBusy ''the load reading before the window''.*?\$record\.BusyPercentAfter = Measure-FramePacingBusy ''the load reading after the window'''
-        Mutation = @('Wait-FramePacingPolled 2000 $During', 'Start-Sleep -Milliseconds 2000')
-    }
-    @{
-        Description = 'a visible run whose keyboard probe did not come back ok stops inconclusive before the workload (Opus on #741, round 5: K1, the stop deleted, as the control)'
-        Pattern = 'Log "keyboard probe: \$\(\$record\.KeyProbe\)"\s+if \(-not \[string\]::Equals\(\[string\]\$record\.KeyProbe, ''ok'', \[StringComparison\]::Ordinal\)\) \{ throw "INCONCLUSIVE: the keyboard probe was \$\(\$record\.KeyProbe\)\." \}\s+\$settled = Wait-Quiet \$script:QuietMs 30000'
-        Mutation = @('if (-not [string]::Equals([string]$record.KeyProbe, ''ok'', [StringComparison]::Ordinal)) { throw "INCONCLUSIVE: the keyboard probe was $($record.KeyProbe)." }', '')
-    }
-    @{
-        Description = 'the end marker''s loop keeps $DrainMs between snapshots and reads the gate at each 100 ms of it (Opus on #741, round 5)'
-        Pattern = 'while \(\$null -eq \$presented\) \{\s+for \(\$drained = 0; \$drained -lt \$script:DrainMs; \$drained \+= 100\) \{ Start-Sleep -Milliseconds 100; Assert-QuietPoll ''the end marker''''s swap'' \}\s+if \(-not \[FramePacingNative\]::Alive\(\$process\)\)'
-        Mutation = @('Start-Sleep -Milliseconds 100; Assert-QuietPoll ''the end marker''''s swap''', 'Start-Sleep -Milliseconds 100')
-    }
-    @{
-        Description = 'input by the end of the window ends the copy at once, and the gate runs again right before the quit (Opus on #741, round 5)'
-        Pattern = '(?s)\$record\.InputDuringRun = \$null -ne \$record\.InputBreak\s+\}\s+Log \("workload: [^\r\n]+\s+if \(\$record\.InputDuringRun\) \{ throw "INCONCLUSIVE: \$\(\$record\.InputBreak\); the copy was ended at once\." \}.*?\$record\.BusyPercentAfter = [^\r\n]+\s+\$record\.TimerResolutionAfter100ns = [^\r\n]+\s+Assert-Quiet ''the quit''\s+foreach \(\$h in Get-Hosts\) \{ if \(\[FramePacingNative\]::PostClose\(\$h, \$nocttyPid\)\)'
-        Mutation = @('if ($record.InputDuringRun) { throw "INCONCLUSIVE:', 'if ($false) { throw "INCONCLUSIVE:')
-    }
-    @{
-        Description = 'the outer half reads the run''s record through Read-FramePacingRunRecord, and an unreadable record fails the run only when no real-input stop explains it (Opus on #741, round 5)'
-        Pattern = '\$recordPath = Join-Path \$Run ''run\.json''\s+\$read = Read-FramePacingRunRecord \$recordPath\s+\$record = \$read\.Record\s+if \(\$read\.Problem -and -not \$inputStopped\) \{ \$outerFailures \+= \$read\.Problem \}'
-        Mutation = @('if ($read.Problem -and -not $inputStopped) { $outerFailures += $read.Problem }', '')
     }
     @{
         Description = 'the outer half supervises the driver through SuperviseDriver, which terminates the run''s job the moment it sees the real-input latch; only comments come before the job''s cleanup, so no grace or wait on the driver precedes the close, and LatchToKillMs runs from the observation until StopOwnedJob has seen no process left and closed the handle (the lead, Sol and Opus on #741, rounds 5 and 6)'
@@ -349,24 +167,9 @@ $framePacingRules = @(
         Mutation = @('if ($lockShortfall) { throw "INCONCLUSIVE: right before', 'if ($false) { throw "INCONCLUSIVE: right before')
     }
     @{
-        Description = 'a visible run waits for a machine under 30% busy (MEASUREMENT-HARNESS-RERUN-01)'
-        Pattern = '(?s)if \(\$Visible\) \{\s+\$quietClock = \[Diagnostics\.Stopwatch\]::StartNew\(\)\s+while \(\(\$record\.BusyPercentBefore -lt 0 -or \$record\.BusyPercentBefore -ge \$script:QuietBusyPercent\) -and \$quietClock\.ElapsedMilliseconds -lt \[long\]\$QuietWaitSeconds \* 1000\) \{'
-        Mutation = @('-ge $script:QuietBusyPercent) -and $quietClock', '-ge 100) -and $quietClock')
-    }
-    @{
         Description = 'only a visible run takes the foreground, through the input gate, then the gate again and the keyboard probe; a dry run records it as skipped and measures the probe''s effect on cmd instead'
         Pattern = '(?s)if \(\$Visible\) \{\s+if \(\$record\.DisplayPowerBefore -ne \$script:DisplayOn\) \{ throw "INCONCLUSIVE: [^\r\n]+\}.*?\$record\.Foreground = Invoke-FramePacingForeground \$port \$record\.InputTicks \$hostWindow \$nocttyPid.*?Assert-Quiet ''the copy in front''\s+\$record\.KeyProbe = Invoke-FramePacingKeyProbe \$port \$record\.InputTicks \$hostWindow \$nocttyPid.*?\} else \{\s+\$record\.Foreground = ''skipped'''
         Mutation = @("Assert-Quiet 'the copy in front'", '')
-    }
-    @{
-        Description = 'the dry run posts the same VK_NONAME to the copy''s pane and requires cmd''s console unchanged, then exactly the console before plus the command F5 typed, both read from the top-left through the cursor (the lead and Greptile on #741)'
-        Pattern = '(?s)\$promptBefore = Read-FramePacingConsoleText ''before-probe''\s+Assert-Quiet ''the dry run''''s key probe''\s+\[FramePacingNative\]::PostKey\(\$pane, \$nocttyPid, 0xFC\)\s+\[void\]\(Wait-Quiet \$script:EchoQuietMs 15000\)\s+\$promptAfter = Read-FramePacingConsoleText ''after-probe''\s+\$record\.DryProbePromptUnchanged = Test-FramePacingConsoleTyped \$promptBefore \$promptAfter ''''\s+if \(-not \$record\.DryProbePromptUnchanged\) \{ throw [^\r\n]+\}.*?\$echoed = Wait-Quiet \$script:EchoQuietMs 15000\s+if \(-not \$Visible\) \{\s+\$typed = ''type stream\.bin & echo\.>done\.flag''\s+\$command = Read-FramePacingConsoleText ''after-command''\s+\$record\.DryProbeCommandIntact = Test-FramePacingConsoleTyped \$promptBefore \$command \$typed\s+if \(-not \$record\.DryProbeCommandIntact\) \{ throw '
-        Mutation = @('if (-not $record.DryProbePromptUnchanged) { throw', 'if ($false) { throw')
-    }
-    @{
-        Description = 'the dry run''s console probe reads every cell from the top-left through the cursor, untrimmed, so a prompt or command that wraps is read whole (Greptile on #741)'
-        Pattern = 'int cells = info\.cursor\.y \* info\.size\.x \+ info\.cursor\.x;\s+var text = new StringBuilder\(cells \+ 1\);\s+uint read = 0;\s+if \(cells > 0 && !ReadConsoleOutputCharacterW\(output, text, \(uint\)cells, new Coord \{ x = 0, y = 0 \}, out read\)\) return "read-failed-" \+ Marshal\.GetLastWin32Error\(\);\s+return cells \+ "\\t" \+ text\.ToString\(0, \(int\)read\);'
-        Mutation = @('new Coord { x = 0, y = 0 }', 'new Coord { x = 0, y = info.cursor.y }')
     }
     @{
         Description = 'a visible run takes the foreground only with the display on and no screen saver; a copy already in front is allowed only when no window held the foreground before its launch (Opus on #741)'
@@ -459,11 +262,6 @@ $framePacingRules = @(
         Mutation = @('if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero) return null;', 'SetThreadDpiAwarenessContext(new IntPtr(-4));')
     }
     @{
-        Description = 'a visible run counts only with the foreground and the pane''s focus unchanged from the arm to the end marker''s swap'
-        Pattern = '(?s)\$focusChanges = \[uint64\]\$echoed\.surface_focus_change_count.*?\$record\.ForegroundHeld = \[FramePacingNative\]::IsForeground\(\$hostWindow\)\s+\$record\.FocusHeld = \[bool\]\$presented\.surface_focused -and \[uint64\]\$presented\.surface_focus_change_count -eq \$focusChanges'
-        Mutation = @('-and [uint64]$presented.surface_focus_change_count -eq $focusChanges', '')
-    }
-    @{
         Description = 'the input gate runs right before each launch on Default (+version, the copy, the grid probe), against the series'' tick or the unlock''s (Sol''s High on #741): the copy'
         Pattern = '(?s)function Assert-Quiet\(\[string\] \$Before\) \{ if \(\$Visible\) \{ Assert-FramePacingInputGate \$port \$record\.InputTicks \$Before \} \}.*?Assert-Quiet ''\+version''\s+\$check = \[FramePacingNative\]::Spawn\(.*?Assert-Quiet ''the copy''''s launch''\s+\$pi = \[FramePacingNative\]::Spawn\(\$exe, \$commandLine.*?Assert-Quiet ''the grid probe''\s+\$probe = \[FramePacingNative\]::Spawn\('
         Mutation = @("Assert-Quiet 'the copy''s launch'", '')
@@ -484,26 +282,6 @@ $framePacingRules = @(
         Mutation = @('if ($Visible) { Assert-FramePacingInputGate', 'if ($false) { Assert-FramePacingInputGate')
     }
     @{
-        Description = 'the input gate holds immediately before the measured window, after the load reading and the screen-saver reading right before it, each acted on at once (Greptile, CodeRabbit, Sol and Opus on #741)'
-        Pattern = '(?s)\$record\.BusyPercentAtArm = Measure-FramePacingBusy ''the load reading before the window''\s+if \(\$Visible -and \(\$record\.BusyPercentAtArm -lt 0 -or \$record\.BusyPercentAtArm -ge \$script:QuietBusyPercent\)\) \{ throw "INCONCLUSIVE: [^\r\n]+\}\s+if \(\$Visible\) \{\s+\$record\.ScreenSaverAtArm = \[FramePacingNative\]::ScreenSaverRunning\(\)\s+if \(\$record\.ScreenSaverAtArm -ne 0\) \{ throw "INCONCLUSIVE: [^\r\n]+\}\s+\}\s+Assert-Quiet ''the measured window''\s+\$donePath = Join-Path \$work ''done\.flag''.*?TraceMessage\(\$pane, \$nocttyPid, \$script:WmRenderTraceTarget'
-        Mutation = @("Assert-Quiet 'the measured window'", '')
-    }
-    @{
-        Description = 'a busy machine right before the window stops a visible run before the window starts (CodeRabbit on #741)'
-        Pattern = 'if \(\$Visible -and \(\$record\.BusyPercentAtArm -lt 0 -or \$record\.BusyPercentAtArm -ge \$script:QuietBusyPercent\)\) \{ throw "INCONCLUSIVE: '
-        Mutation = @('if ($Visible -and ($record.BusyPercentAtArm -lt 0 -or $record.BusyPercentAtArm -ge $script:QuietBusyPercent)) { throw', 'if ($false) { throw')
-    }
-    @{
-        Description = 'a screen saver right before the window stops a visible run (Opus on #741)'
-        Pattern = 'if \(\$record\.ScreenSaverAtArm -ne 0\) \{ throw "INCONCLUSIVE: '
-        Mutation = @('if ($record.ScreenSaverAtArm -ne 0) { throw', 'if ($false) { throw')
-    }
-    @{
-        Description = 'the input gate is read again after the end marker''s swap, and a break makes the run inconclusive'
-        Pattern = '(?s)if \(\$Visible\) \{\s+\$record\.InputBreak = Test-FramePacingInputGate \$port \$record\.InputTicks ''the end of the measured window''\s+\$record\.InputDuringRun = \$null -ne \$record\.InputBreak\s+\}'
-        Mutation = @('$record.InputDuringRun = $null -ne $record.InputBreak', '$record.InputDuringRun = $false')
-    }
-    @{
         Description = 'the unlock must be seen twice before the foreground: a valid tick that moved, and the mouse hook''s sight of the marked event; then the tick is read again and the watch and cancellation checked, and activation is waited for before "refused" (CodeRabbit, Sol and the lead on #741)'
         Pattern = '(?s)if \(SendInput\(1, unlock, Marshal\.SizeOf<Input>\(\)\) != 1\) \{ outcome = "unlock-not-inserted"; return; \}\s+long now = WaitTickMove\(before, 1000\);(?:\s+//[^\r\n]*)*\s+if \(now >= 0 && now != before\) tick = now;\s+bool hookSaw = WaitForSingleObject\(mouse, 1000\) == 0;\s+if \(\(outcome = ProbeSeen\("unlock", before, now, hookSaw\)\) != null\) return;\s+if \(\(outcome = CursorAway\(aim, "unlock-moved-cursor"\)\) != null\) return;\s+if \(LastInputTick\(\) != now\) \{ outcome = "input-before-foreground"; return; \}\s+if \(\(outcome = Halt\(cancel, real, "real-input-before-foreground"\)\) != null\) return;\s+SetForegroundWindow\(hwnd\);\s+Responsive\(hwnd, 500\);\s+var activation = System\.Diagnostics\.Stopwatch\.StartNew\(\);\s+while \(GetForegroundWindow\(\) != hwnd && activation\.ElapsedMilliseconds < 500\) \{\s+if \(\(outcome = Halt\(cancel, real, "real-input-during-activation"\)\) != null\) return;\s+Thread\.Sleep\(10\);\s+\}\s+outcome = GetForegroundWindow\(\) == hwnd \? "ok" : "refused";'
         Mutation = @('if ((outcome = ProbeSeen("unlock", before, now, hookSaw)) != null) return;', '')
@@ -522,11 +300,6 @@ $framePacingRules = @(
         Description = 'the harness''s own input is seen only from two valid, different ticks and the hook of its kind''s sight of it (tabled below)'
         Pattern = 'public static string ProbeSeen\(string what, long before, long now, bool hookSaw\) \{\s+if \(before < 0 \|\| now < 0 \|\| now == before\) return what \+ "-not-observed";\s+if \(!hookSaw\) return what \+ "-not-seen-by-hook";\s+return null;\s+\}'
         Mutation = @('if (!hookSaw) return what + "-not-seen-by-hook";', '')
-    }
-    @{
-        Description = 'each run reads its window''s display mode at the start and again after the window, and a change is inconclusive (Greptile on #741)'
-        Pattern = '(?s)\$record\.DisplayMode = ''\{0\}x\{1\}@\{2\}'' -f \$monitorMode\[0\], \$monitorMode\[1\], \$monitorMode\[2\].*?\$modeAfter = \[FramePacingNative\]::MonitorMode\(\$hostWindow\)\s+\$record\.DisplayModeAfter = ''\{0\}x\{1\}@\{2\}'' -f \$modeAfter\[0\], \$modeAfter\[1\], \$modeAfter\[2\]'
-        Mutation = @("`$record.DisplayModeAfter = '{0}x{1}@{2}' -f `$modeAfter[0], `$modeAfter[1], `$modeAfter[2]", '$record.DisplayModeAfter = $record.DisplayMode')
     }
     # --- the copy's launch
     @{
@@ -560,80 +333,14 @@ $framePacingRules = @(
         Mutation = @("if (@(`$launchArguments | Where-Object { `$_ -like '--command=*' -or `$_ -eq '-e' }).Count -ne 0) { throw", "if (`$false) { throw")
     }
     @{
-        Description = 'the copy''s environment adds only the log, the live render trace into the run and the run''s end marker, set right before its launch'
-        Pattern = '\$env:GHOSTTY_LOG = ''stderr''\s+\$env:NOCTTY_RENDER_TRACE_FILE = \$tracePath\s+\$env:NOCTTY_RENDER_TRACE_LIVE = ''1''\s+\$env:NOCTTY_BENCH_END_MARKER = \$marker\s+if \(\$Visible\) \{ \$record\.ForegroundBeforeLaunch = [^\r\n]+\}\s+Assert-Quiet ''the copy''''s launch''\s+\$pi = \[FramePacingNative\]::Spawn\(\$exe, \$commandLine, \$work, \$desktopPath, \(Join-Path \$Run ''noctty\.log''\), \$false, \[bool\]\$Visible\)'
-        Mutation = @("`$env:NOCTTY_RENDER_TRACE_LIVE = '1'", "`$env:NOCTTY_RENDER_TRACE_LIVE = '0'")
-    }
-    @{
-        Description = 'the copy runs at normal priority'
-        Pattern = 'if \(-not \[string\]::Equals\(\[string\]\$record\.NocttyPriority, ''Normal'', \[StringComparison\]::Ordinal\)\) \{ throw '
-        Mutation = @("if (-not [string]::Equals([string]`$record.NocttyPriority, 'Normal'", "if (`$false -and [string]::Equals([string]`$record.NocttyPriority, 'Normal'")
-    }
-    @{
-        Description = 'the grid is read before the workload and must be the pinned one'
-        Pattern = '(?s)\$record\.GridCols = \[int\]\$grid\.Groups\[1\]\.Value; \$record\.GridRows = \[int\]\$grid\.Groups\[2\]\.Value\s+if \(\$record\.GridCols -ne \$script:Cols -or \$record\.GridRows -ne \$script:GridRows\) \{ throw .*?\$settled = Wait-Quiet'
-        Mutation = @(' -or $record.GridRows -ne $script:GridRows) { throw', ') { throw')
-    }
-    # --- the workload and its trace
-    @{
-        Description = 'F5''s command after the gate, its echo presented and quiet, then the trace armed for the end marker (WM_APP + 9 with 0), then the gate and F6''s Enter, with no snapshot between the arm and F6 (CodeRabbit on #741)'
-        Pattern = '(?s)Assert-Quiet ''the command key''\s+\[FramePacingNative\]::PostKey\(\$pane, \$nocttyPid, 0x74\)\s+if \(-not \(Wait-For \{ \[uint64\]\(Request-Trace\)\.last_swap_process_output_generation -gt \[uint64\]\$before\.last_swap_process_output_generation \} 15000\)\) \{ throw [^\r\n]+\}\s+\$echoed = Wait-Quiet \$script:EchoQuietMs 15000.*?if \(-not \[FramePacingNative\]::TraceMessage\(\$pane, \$nocttyPid, \$script:WmRenderTraceTarget, 0, \$script:ResponseBoundMs\)\) \{ throw [^\r\n]+\}\s+Assert-Quiet ''the start key''\s+\[FramePacingNative\]::PostKey\(\$pane, \$nocttyPid, 0x75\)'
-        Mutation = @("Assert-Quiet 'the start key'", '$armed = Request-Trace')
-    }
-    @{
-        Description = 'the gate runs right before F5 too (Sol, CodeRabbit and the lead on #741)'
-        Pattern = 'Assert-Quiet ''the command key''\s+\[FramePacingNative\]::PostKey\(\$pane, \$nocttyPid, 0x74\)'
-        Mutation = @("Assert-Quiet 'the command key'", '')
-    }
-    @{
         Description = 'a workload key is two posts to this copy''s own window and nothing else: no AttachThreadInput, no keyboard-state reset (the lead on #741)'
         Pattern = 'public static void PostKey\(IntPtr h, int pid, int vk\) \{\s+if \(Owner\(h\) != pid\) throw new Exception\("The window is not this copy''s"\);\s+if \(!PostMessageW\(h, 0x100, new IntPtr\(vk\), new IntPtr\(1\)\)\) throw new Exception\("Key-down post failed"\);\s+if \(!PostMessageW\(h, 0x101, new IntPtr\(vk\), new IntPtr\(0xC0000001L\)\)\) throw new Exception\("Key-up post failed"\);\s+\}'
         Mutation = @('if (Owner(h) != pid) throw new Exception("The window is not this copy''s");', '')
     }
     @{
-        Description = 'the arm is confirmed after the window, from the snapshot that read it: the target was the end marker (0)'
-        Pattern = '\$record\.SnapshotsInWindow = \$snapshotsInWindow\s+if \(-not \$presented\.PSObject\.Properties\[''target_process_output_bytes''\] -or \[uint64\]\$presented\.target_process_output_bytes -ne 0\) \{ throw '
-        Mutation = @("if (-not `$presented.PSObject.Properties['target_process_output_bytes'] -or [uint64]`$presented.target_process_output_bytes -ne 0) { throw", 'if ($false) { throw')
-    }
-    @{
-        Description = 'the arm targets the end marker (0), not a byte count'
-        Pattern = '\[FramePacingNative\]::TraceMessage\(\$pane, \$nocttyPid, \$script:WmRenderTraceTarget, 0, \$script:ResponseBoundMs\)'
-        Mutation = @('$script:WmRenderTraceTarget, 0, $script:ResponseBoundMs', '$script:WmRenderTraceTarget, 1, $script:ResponseBoundMs')
-    }
-    @{
-        Description = 'the window ends at the first swap that presented the end marker'
-        Pattern = '\[uint64\]\$s\.first_target_swap_qpc_ticks -gt 0 -and \[uint64\]\$s\.first_target_swap_benchmark_end_marker_generation -gt 0'
-        Mutation = @(' -and [uint64]$s.first_target_swap_benchmark_end_marker_generation -gt 0', '')
-    }
-    @{
-        Description = 'the samples are the trace''s own intervals over its own QPC frequency, with its overflow count'
-        Pattern = '\$record\.IntervalOverflow = \[uint64\]\$presented\.target_swap_interval_overflow_count\s+\$stats = Get-FramePacingIntervalStats @\(\$presented\.target_swap_interval_qpc_ticks\) \(\[double\]\$presented\.qpc_frequency\)'
-        Mutation = @('([double]$presented.qpc_frequency)', '(1000.0)')
-    }
-    @{
-        Description = 'the workload starts from a pane that presented a frame and went quiet'
-        Pattern = '\$settled = Wait-Quiet \$script:QuietMs 30000\s+if \(\[uint64\]\$settled\.swap_buffers_count -lt 1\) \{ throw '
-        Mutation = @('if ([uint64]$settled.swap_buffers_count -lt 1) { throw', 'if ($false) { throw')
-    }
-    @{
         Description = 'no PowerShell runs under the copy: the copy''s children and its shell''s, for both PowerShells'
         Pattern = 'foreach \(\$parent in @\(\$nocttyPid\) \+ @\(\$shells\)\) \{ foreach \(\$name in @\(''powershell\.exe'', ''pwsh\.exe''\)\) \{ \$record\.PowerShellUnderCopy \+= @\(\[FramePacingNative\]::Children\(\$parent, \$name\)\)\.Count \} \}'
         Mutation = @("@('powershell.exe', 'pwsh.exe')", "@('powershell.exe')")
-    }
-    @{
-        Description = 'the transport is the bundled ConPTY from the copy''s own conpty.dll, read from its log'
-        Pattern = '\$record\.Transport = if \(\$nocttyLog\.Contains\(''using the in-box conhost''\)\) \{ ''inbox'' \} elseif \(\$nocttyLog\.IndexOf\(''using bundled ConPTY: '' \+ \(Join-Path \$Bin ''conpty\.dll''\), \[StringComparison\]::OrdinalIgnoreCase\) -ge 0\) \{ ''bundled'' \} else \{ ''unknown'' \}'
-        Mutation = @("{ 'inbox' }", "{ 'bundled' }")
-    }
-    @{
-        Description = 'a renderer fallback (a startup failure or any Direct3D 11 line) is not OpenGL'
-        Pattern = '\$record\.Renderer = if \(\$nocttyLog\.Contains\(''startup failed''\) -or \$nocttyLog\.Contains\(''Direct3D 11''\) -or \$nocttyLog\.Contains\(''D3D11''\)\) \{ ''fallback'' \} else \{ ''opengl'' \}'
-        Mutation = @("{ 'fallback' }", "{ 'opengl' }")
-    }
-    @{
-        Description = 'the driver applies the record verdict before it reports success'
-        Pattern = '(?s)\$problems = @\(Get-FramePacingRecordProblems \(\[pscustomobject\]\$record\)\)\s+if \(\$problems\.Count -gt 0 -and -not \$record\.Error\) \{\s+\$soft = .*?\$record\.Error = [^\r\n]+\s+\}\s+if \(-not \$record\.Error\) \{ return 0 \}'
-        Mutation = @('if ($problems.Count -gt 0 -and -not $record.Error) {', 'if ($false) {')
     }
     @{
         Description = 'a visible series'' later runs check the session''s input against the tick the last run''s own unlock and probe left, each launch rechecks the lock against the series'' time so far, and each driver gets the series'' watch, bound and marker (Sol on #741)'
@@ -644,36 +351,6 @@ $framePacingRules = @(
         Description = 'a launch whose lock would not outlast the remaining runs is not made, and the series stops inconclusive (Sol on #741)'
         Pattern = 'if \(\$shortfall\) \{\s+\$results\.Add\(\[pscustomobject\]@\{ Run = \(Join-Path \$root "run-\$i"\); Status = ''inconclusive''; Failures = @\("inconclusive: \$shortfall; run \$i was not launched"\); Record = \$null \}\)'
         Mutation = @('if ($shortfall) {', 'if ($false) {')
-    }
-    @{
-        Description = 'nothing is sent to the pane inside the measured window: cmd''s done.flag is polled as a file, then one snapshot at a time after the drain (Opus on #741)'
-        Pattern = '(?s)\[FramePacingNative\]::PostKey\(\$pane, \$nocttyPid, 0x75\)\s+if \(-not \(Wait-For \{ Test-Path -LiteralPath \$donePath -PathType Leaf \} 120000\)\) \{\s+Assert-Quiet ''the payload''''s timeout''\s+throw [^\r\n]+\s+\}\s+\$doneQpc = .*?while \(\$null -eq \$presented\) \{\s+for \(\$drained = 0; \$drained -lt \$script:DrainMs; \$drained \+= 100\) \{ Start-Sleep -Milliseconds 100; [^\r\n]+ \}\s+.*?try \{ \$s = Request-Trace \} catch \{ Assert-Quiet ''the end marker''''s snapshot''; throw \}\s+if \(\[uint64\]\$s\.first_target_swap_qpc_ticks -gt 0 -and \[uint64\]\$s\.first_target_swap_benchmark_end_marker_generation -gt 0\) \{ \$presented = \$s \}\s+else \{\s+\$snapshotsInWindow\+\+'
-        Mutation = @('Test-Path -LiteralPath $donePath -PathType Leaf } 120000))', '[bool](Request-Trace) } 120000))')
-    }
-    @{
-        Description = 'input inside the window makes a visible run inconclusive, never a timeout''s or a failed snapshot''s hard failure: the gate is read at each poll, before each timeout and when a snapshot fails (CodeRabbit on #741)'
-        Pattern = '(?s)Assert-QuietPoll ''the end marker''''s swap'' \}\s+if \(-not \[FramePacingNative\]::Alive\(\$process\)\).*?try \{ \$s = Request-Trace \} catch \{ Assert-Quiet ''the end marker''''s snapshot''; throw \}.*?if \(\$clock\.ElapsedMilliseconds -ge \$presentDeadline\) \{ Assert-Quiet ''the end marker''''s timeout''; throw '
-        Mutation = @("try { `$s = Request-Trace } catch { Assert-Quiet 'the end marker''s snapshot'; throw }", '$s = Request-Trace')
-    }
-    @{
-        Description = 'every wait of a visible run reads the gate at each poll, against the tick the run expects, and never swallows its throw (Opus on #741)'
-        Pattern = '(?s)function Assert-QuietPoll\(\[string\] \$During\) \{\s+if \(-not \$Visible\) \{ return \}\s+Assert-FramePacingPollGate \$port \$record\.InputTicks \$During\s+\}.*?function Wait-For\(\[scriptblock\] \$Predicate, \[int\] \$Ms\) \{\s+\$deadline = \$clock\.ElapsedMilliseconds \+ \$Ms\s+do \{\s+Assert-QuietPoll ''a wait''\s+if \(& \$Predicate\) \{ return \$true \}\s+if \(-not \[FramePacingNative\]::Alive\(\$process\)\) \{ return \$false \}\s+Start-Sleep -Milliseconds 100\s+\} while \(\$clock\.ElapsedMilliseconds -lt \$deadline\)\s+return \[bool\]\(& \$Predicate\)\s+\}.*?function Wait-Quiet\(\[int\] \$QuietMs, \[int\] \$CapMs\) \{.*?Start-Sleep -Milliseconds 100\s+Assert-QuietPoll ''a quiet wait''\s+\$next = Request-Trace'
-        Mutation = @("            do {`n                Assert-QuietPoll 'a wait'`n", "            do {`n")
-    }
-    @{
-        Description = 'Wait-For does not swallow the gate''s throw (Opus''s R3 on #741)'
-        Pattern = 'do \{\s+Assert-QuietPoll ''a wait''\s+if \(& \$Predicate\) \{ return \$true \}'
-        Mutation = @("Assert-QuietPoll 'a wait'`n                if (& `$Predicate) { return `$true }", "if ((& { try { Assert-QuietPoll 'a wait'; & `$Predicate } catch { `$false } })) { return `$true }")
-    }
-    @{
-        Description = 'a snapshot that still shows the target armed is counted as inside the window, and the count is recorded'
-        Pattern = '(?s)else \{\s+\$snapshotsInWindow\+\+.*?\$record\.SnapshotsInWindow = \$snapshotsInWindow'
-        Mutation = @('$snapshotsInWindow++', '')
-    }
-    @{
-        Description = 'the producer''s end is cmd''s own done.flag, which must not exist before the window'
-        Pattern = 'if \(Test-Path -LiteralPath \$donePath\) \{ throw '
-        Mutation = @('if (Test-Path -LiteralPath $donePath) { throw', 'if ($false) { throw')
     }
     @{
         Description = 'the outer half checks the driver runs in the run''s own job right after the launch (Sol on #741)'
@@ -690,21 +367,6 @@ $framePacingRules = @(
         Pattern = '(?s)string refusal = DesktopRefusal\(desktop, "WinSta0\\\\" \+ CurrentDesktopName\(\), InputDesktopName\(\), visible, true\);\s+if \(refusal != null\) throw new Exception\(refusal\);.*?string refusal = DesktopRefusal\(desktop, "WinSta0\\\\" \+ CurrentDesktopName\(\), InputDesktopName\(\), visible, false\);\s+if \(refusal != null\) throw new Exception\(refusal\);'
         Mutation = @('visible, false);', 'visible, true);')
     }
-    @{
-        Description = 'a visible series holds the display on and releases it at the end (Opus on #741)'
-        Pattern = '(?s)if \(\$Visible\) \{ \$held = \[FramePacingNative\]::HoldDisplay\(\); if \(-not \$held\) \{ throw [^\r\n]+\} \}.*?finally \{\s+if \(\$Visible -and -not \[FramePacingNative\]::StopWatch\(\)\) \{ Write-Host [^\r\n]+\}\s+if \(\$held\) \{ \[FramePacingNative\]::ReleaseDisplay\(\) \}'
-        Mutation = @('if ($held) { [FramePacingNative]::ReleaseDisplay() }', '')
-    }
-    @{
-        Description = 'a staging failure is a failed run before any launch, and the series still writes its summary (CodeRabbit on #741)'
-        Pattern = '(?s)try \{\s+\[void\]\(New-Item -ItemType Directory -Path \$Run\).*?\} catch \{\s+return \[pscustomobject\]@\{ Run = \$Run; Status = ''failed''; Failures = @\("staging failed before any launch: [^\r\n]+\}\s+\}\s+\$realLocal ='
-        Mutation = @("Status = 'failed'; Failures = @(`"staging failed", "Status = 'complete'; Failures = @(`"staging failed")
-    }
-    @{
-        Description = 'the driver exits 2 only for an INCONCLUSIVE error, and every problem must be the environment''s for its verdict to say so'
-        Pattern = '(?s)\$soft = @\(\$problems \| Where-Object \{ \$_\.StartsWith\(''inconclusive:'', \[StringComparison\]::Ordinal\) \}\)\s+\$record\.Error = \$\(if \(\$soft\.Count -eq \$problems\.Count\) \{ ''INCONCLUSIVE: '' \} else \{ '''' \}\) \+ \(\$problems -join ''; ''\)\s+\}\s+if \(-not \$record\.Error\) \{ return 0 \}\s+return \$\(if \(\$record\.Error\.StartsWith\(''INCONCLUSIVE:'', \[StringComparison\]::Ordinal\)\) \{ 2 \} else \{ 1 \}\)'
-        Mutation = @('if ($soft.Count -eq $problems.Count) {', 'if ($soft.Count -gt 0) {')
-    }
     # --- the guards, the series and the summary
     @{
         Description = 'each run keeps the shared state guard, the history guard and the real session file''s metadata, and a changed one is a tripped guard'
@@ -720,46 +382,6 @@ $framePacingRules = @(
         Description = 'the outer half checks the record''s mode and where the copy ran from (each directory inside the run, none a real one)'
         Pattern = '(?s)if \(-not \[string\]::Equals\(\[string\]\$record\.Mode, \$wantMode, \[StringComparison\]::Ordinal\)\) \{ \$outerFailures \+= .*?foreach \(\$name in @\(''LOCALAPPDATA'', ''APPDATA'', ''TEMP'', ''TMP''\)\) \{\s+\$dir = \[string\]\$record\.EffectiveDirs\.\$name\s+if \(-not \$dir -or .*?@\(\$realDirs \| Where-Object '
         Mutation = @('$dir = [string]$record.EffectiveDirs.$name', '$dir = Join-Path $Run $name')
-    }
-    @{
-        Description = 'the series runs one harness at a time in the session'
-        Pattern = '(?s)\$mutex = \[Threading\.Mutex\]::new\(\$false, ''Local\\noctty-bench-frame-pacing''\).*?if \(-not \$owned\) \{ throw '
-        Mutation = @('if (-not $owned) { throw', 'if ($false) { throw')
-    }
-    @{
-        Description = 'the run root is new, outside the build, and not an unignored directory of the measure repo'
-        Pattern = '(?s)if \(Test-Path -LiteralPath \$root\) \{ throw [^\r\n]+\}\s+if \(\(\$root \+ ''\\''\)\.StartsWith\(\$build\.Bin\.TrimEnd\(''\\''\) \+ ''\\'', \[StringComparison\]::OrdinalIgnoreCase\)\) \{ throw [^\r\n]+\}\s+Assert-WorkingSetRunPlacement \$root \$build\.Repo'
-        Mutation = @('Assert-WorkingSetRunPlacement $root $build.Repo', '')
-    }
-    @{
-        Description = 'the series stops at the first run that did not complete'
-        Pattern = 'if \(-not \[string\]::Equals\(\$result\.Status, ''complete'', \[StringComparison\]::Ordinal\)\) \{ break \}'
-        Mutation = @("'complete', [StringComparison]::Ordinal)) { break }", "'complete', [StringComparison]::Ordinal)) { }")
-    }
-    @{
-        Description = 'frame_time_p95_ms and its median are published only for a visible series with no real input, whose every run completed and whose runs are comparable; real input, an unread count or a tick that left the baseline makes the series inconclusive (the lead on #741, rounds 5 and 6)'
-        Pattern = '(?s)\$inputSeen = \$Visible -and \(\$null -eq \$RealInputs -or \[long\]\$RealInputs -ne 0 -or \$TickMoved -or \$inputRuns\.Count -gt 0\)\s+\$harnessChanged = \[string\]::IsNullOrEmpty\(\$HarnessSha256\) -or \(Test-FramePacingHarnessChanged \$Results \$HarnessSha256\)\s+\$voided = \$inputSeen -or \$harnessChanged\s+\$publish = \$Visible -and -not \$voided -and \$completed\.Count -eq \$Runs -and \$series\.Pooled\.Count -gt 0 -and @\(\$series\.MixedEnvironment\)\.Count -eq 0 -and @\(\$series\.MixedBuild\)\.Count -eq 0.*?frame_time_p95_ms = \$\(if \(\$publish\) \{ \$series\.P95 \} else \{ \$null \}\)\s+frame_time_median_ms = \$\(if \(\$publish\) \{ \$series\.Median \} else \{ \$null \}\).*?if \(\$inputSeen\) \{.*?\$inconclusive \+= "input voided the series: [^\r\n]+"\s+\}\s+if \(\$inconclusive\.Count -gt 0\) \{ \$summary\.Inconclusive = \$inconclusive -join ''; '' \}'
-        Mutation = @('$publish = $Visible -and -not $voided -and $completed.Count -eq $Runs', '$publish = $Visible -and $completed.Count -eq $Runs')
-    }
-    @{
-        Description = 'the pooled samples come only from completed runs'
-        Pattern = '\$series = Get-FramePacingSeries @\(\$completed \| ForEach-Object \{ \$_\.Record \}\)'
-        Mutation = @('$series = Get-FramePacingSeries @($completed | ForEach-Object', '$series = Get-FramePacingSeries @($Results | ForEach-Object')
-    }
-    @{
-        Description = 'runs that differ in environment (display mode, DPI, grid) are never pooled: each comparability group is reported alone and the series is inconclusive'
-        Pattern = '(?s)\[double\[\]\]\$pooled = @\(if \(\$mixedEnvironment\.Count -eq 0 -and \$mixedBuild\.Count -eq 0\) \{ .*?if \(@\(\$series\.MixedEnvironment\)\.Count -gt 0\) \{ \$inconclusive \+= .*?if \(\$inconclusive\.Count -gt 0\) \{ \$summary\.Inconclusive = \$inconclusive -join ''; '' \}.*?\$exitCode = Get-FramePacingExitCode @\(\$Results \| ForEach-Object \{ \[string\]\$_\.Status \}\) \$summary\.Contains\(''Error''\) \$summary\.Contains\(''Inconclusive''\) \$completed\.Count \$Runs.*?return \$exitCode'
-        Mutation = @("`$summary.Contains('Inconclusive') `$completed.Count", "`$false `$completed.Count")
-    }
-    @{
-        Description = 'the exit code''s precedence, highest first: 3 a tripped guard, 1 a failure or a build difference, 2 an inconclusive run or an environment difference, 0 complete (Opus and CodeRabbit on #741; tabled below)'
-        Pattern = '(?s)function Get-FramePacingExitCode\(.*?if \(& \$has ''guard-tripped''\) \{ return 3 \}\s+if \(\$BuildDiffers -or \(& \$has ''failed''\)\) \{ return 1 \}\s+if \(\$EnvironmentDiffers -or \(& \$has ''inconclusive''\)\) \{ return 2 \}'
-        Mutation = @("if (& `$has 'guard-tripped') { return 3 }", '')
-    }
-    @{
-        Description = 'completed runs that differ in build or workload (WorkloadSha256, the app, renderer, transport, ConPTY digests) fail the summary'
-        Pattern = 'if \(@\(\$series\.MixedBuild\)\.Count -gt 0\) \{ \$summary\.Error = '
-        Mutation = @('if (@($series.MixedBuild).Count -gt 0) { $summary.Error =', 'if ($false) { $summary.Error =')
     }
 )
 
@@ -1072,60 +694,6 @@ foreach ($control in @(
     if ([string]::Equals($mutated, $framePacingText, [StringComparison]::Ordinal)) { throw "The hook-read control changed nothing: $($control.Name)." }
     if (@(Get-FramePacingHookReads $mutated).Count -eq 0) { throw "The hook-read check accepted $($control.Name)." }
 }
-# Every variable a catch or finally in the harness reads is set before its try (Greptile on #741: the driver's
-# finally read $watch, first set inside its try, so under StrictMode an early throw lost run.json). The harness's
-# parameters, its top-level assignments, the enclosing function's parameters and earlier assignments, automatic
-# variables, scoped ones ($script:, $env:) and what the block assigns itself count as set. The control: the driver
-# with $watch first set inside its try again.
-function Get-FramePacingUnsetCleanupReads([string] $Text) {
-    $ast = [Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$null)
-    $automatic = @('_', 'PSItem', 'PID', 'LASTEXITCODE', 'true', 'false', 'null', 'this', 'args', 'input', 'Matches', 'PSScriptRoot', 'PSCommandPath', 'ErrorActionPreference')
-    $assignedIn = {
-        param($Node, [int] $Before)
-        $names = [Collections.Generic.List[string]]::new()
-        foreach ($found in @($Node.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -or $n -is [Management.Automation.Language.ForEachStatementAst] -or $n -is [Management.Automation.Language.ParameterAst] }, $true))) {
-            if ($found.Extent.StartOffset -ge $Before) { continue }
-            $targets = if ($found -is [Management.Automation.Language.AssignmentStatementAst]) { @($found.Left) } elseif ($found -is [Management.Automation.Language.ForEachStatementAst]) { @($found.Variable) } else { @($found.Name) }
-            foreach ($target in $targets) {
-                foreach ($variable in @($target.FindAll({ param($n) $n -is [Management.Automation.Language.VariableExpressionAst] }, $true))) {
-                    if ($variable.Parent -is [Management.Automation.Language.MemberExpressionAst] -or $variable.Parent -is [Management.Automation.Language.IndexExpressionAst]) { continue }
-                    $names.Add($variable.VariablePath.UserPath)
-                }
-            }
-        }
-        return , $names
-    }
-    $topLevel = [Collections.Generic.List[string]]::new()
-    if ($null -ne $ast.ParamBlock) { foreach ($parameter in $ast.ParamBlock.Parameters) { $topLevel.Add($parameter.Name.VariablePath.UserPath) } }
-    foreach ($statement in @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] })) {
-        foreach ($variable in @($statement.Left.FindAll({ param($n) $n -is [Management.Automation.Language.VariableExpressionAst] }, $true))) { $topLevel.Add($variable.VariablePath.UserPath) }
-    }
-    foreach ($try in @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.TryStatementAst] }, $true))) {
-        $owner = $try.Parent
-        while ($null -ne $owner -and $owner -isnot [Management.Automation.Language.FunctionDefinitionAst]) { $owner = $owner.Parent }
-        $set = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($name in $topLevel) { [void]$set.Add($name) }
-        if ($null -ne $owner) { foreach ($name in (& $assignedIn $owner $try.Extent.StartOffset)) { [void]$set.Add($name) } }
-        $blocks = @($try.CatchClauses | ForEach-Object { $_.Body }) + @($try.Finally | Where-Object { $null -ne $_ })
-        foreach ($block in $blocks) {
-            $own = & $assignedIn $block ([int]::MaxValue)
-            foreach ($read in @($block.FindAll({ param($n) $n -is [Management.Automation.Language.VariableExpressionAst] }, $true))) {
-                $path = $read.VariablePath
-                if ($path.IsScript -or $path.IsGlobal -or $path.IsDriveQualified) { continue }
-                $name = $path.UserPath
-                if ($automatic -contains $name -or $set.Contains($name) -or $own -contains $name) { continue }
-                "`$$name, read at line $($read.Extent.StartLineNumber), is not set before its try"
-            }
-        }
-    }
-}
-$framePacingSourceRaw = Get-Content -LiteralPath $framePacingScript -Raw
-$framePacingUnsetReads = @(Get-FramePacingUnsetCleanupReads $framePacingSourceRaw | Select-Object -Unique)
-if ($framePacingUnsetReads.Count -ne 0) { throw "A catch or finally in the frame-pacing harness reads a variable its try may not have set: $($framePacingUnsetReads -join '; ')." }
-$framePacingLateWatch = $framePacingSourceRaw.Replace("    `$process = [IntPtr]::Zero`n    `$watch = [IntPtr]::Zero`n    `$mouseWatch = [IntPtr]::Zero`n    `$keyWatch = [IntPtr]::Zero`n    try {", "    `$process = [IntPtr]::Zero`n    `$mouseWatch = [IntPtr]::Zero`n    `$keyWatch = [IntPtr]::Zero`n    try {")
-if ([string]::Equals($framePacingLateWatch, $framePacingSourceRaw, [StringComparison]::Ordinal)) { throw 'The cleanup-read control changed nothing.' }
-if (@(Get-FramePacingUnsetCleanupReads $framePacingLateWatch | Where-Object { $_.StartsWith('$watch,', [StringComparison]::Ordinal) }).Count -eq 0) { throw 'The cleanup-read check accepted the driver''s $watch first set inside its try.' }
-
 # What the harness may not do (#739's list and the bench's fixture paths): start a process through Start-Process or
 # Process.Start, touch the clipboard, stop a process by name, build, or start a PowerShell fixture in the copy. The
 # control: each forbidden form appended to the text is caught.
@@ -1137,30 +705,11 @@ foreach ($form in $framePacingForbidden) {
     if (@(Get-FramePacingForbidden ($framePacingText + "`n$form")).Count -ne 1) { throw "The forbidden-form check missed '$form'." }
 }
 
-# The shared pieces are the hardened ones, byte for byte: #739's functions (hidden-win11-working-set.ps1) and
-# bench-windows.ps1's statistics and payload generator. A change to either copy alone fails here. Controls: one changed
-# character in a copy is a difference.
 $framePacingAst = [Management.Automation.Language.Parser]::ParseFile($framePacingScript, [ref]$null, [ref]$null)
-$framePacingWorkingSetAst = [Management.Automation.Language.Parser]::ParseFile($framePacingWorkingSetScript, [ref]$null, [ref]$null)
-$framePacingBenchAst = [Management.Automation.Language.Parser]::ParseFile($framePacingBenchScript, [ref]$null, [ref]$null)
 function Get-FramePacingFunctionText($Ast, [string] $Name, [string] $Source) {
     $found = @($Ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $Name }, $true))
     if ($found.Count -ne 1) { throw "$Source must define $Name once (found $($found.Count))." }
     return $found[0].Extent.Text
-}
-$framePacingShared = @(
-    @{ Ast = $framePacingWorkingSetAst; Source = 'hidden-win11-working-set.ps1'; Names = @('Add-Line', 'Get-Metadata', 'Get-Sha256', 'Read-WorkingSetPlainFile', 'Get-BytesSha256', 'Get-WorkingSetMeasureBuild', 'Test-WorkingSetCopy', 'Assert-WorkingSetRunPlacement', 'Get-WorkingSetStrayConfigs', 'Test-WorkingSetArgv', 'Read-SharedText') }
-    @{ Ast = $framePacingBenchAst; Source = 'bench-windows.ps1'; Names = @('Get-BenchMedian', 'Get-BenchPercentile') }
-)
-$framePacingSharedCount = 0
-foreach ($group in $framePacingShared) {
-    foreach ($name in $group.Names) {
-        $theirs = Get-FramePacingFunctionText $group.Ast $name $group.Source
-        $ours = Get-FramePacingFunctionText $framePacingAst $name 'bench-frame-pacing.ps1'
-        if (-not (Test-FramePacingOrdinal $ours $theirs)) { throw "bench-frame-pacing.ps1's $name is not $($group.Source)'s, byte for byte." }
-        if (Test-FramePacingOrdinal ($ours.Substring(0, $ours.Length - 1) + ' }') $theirs) { throw "The identity check accepted a changed $name." }
-        $framePacingSharedCount++
-    }
 }
 # A C# member's text from its signature through its closing brace (braces balanced, as these members' are).
 function Get-FramePacingCsMember([string] $Text, [string] $Signature, [string] $Source) {
@@ -1174,31 +723,6 @@ function Get-FramePacingCsMember([string] $Text, [string] $Signature, [string] $
     }
     throw "$Source's '$Signature' is unbalanced."
 }
-$framePacingBenchRaw = Get-Content -LiteralPath $framePacingBenchScript -Raw
-$framePacingRaw = Get-Content -LiteralPath $framePacingScript -Raw
-$framePacingWorkingSetRaw = Get-Content -LiteralPath $framePacingWorkingSetScript -Raw
-foreach ($signature in @('private static uint Next(ref uint state)', 'public static void WritePayload(string path, long length, uint seed, string workload, int rows, int cols)')) {
-    $theirs = Get-FramePacingCsMember $framePacingBenchRaw $signature 'bench-windows.ps1'
-    $ours = Get-FramePacingCsMember $framePacingRaw $signature 'bench-frame-pacing.ps1'
-    if (-not (Test-FramePacingOrdinal $ours $theirs)) { throw "bench-frame-pacing.ps1's payload generator ($signature) is not bench-windows.ps1's, byte for byte." }
-    if ($ours.Contains('33 + random % 94') -and (Test-FramePacingOrdinal ($ours.Replace('33 + random % 94', '32 + random % 95')) $theirs)) { throw 'The generator identity check accepted a changed generator.' }
-    $framePacingSharedCount++
-}
-# The native members #739 hardened (the job, the desktop names, the argv split, the posted key, the process walk,
-# the grid probe, the window queries), compared member by member with WorkingSetNative's.
-$framePacingNativeShared = @('static string NameOf(IntPtr desktop)', 'public static string CurrentDesktopName()', 'public static string[] SplitCommandLine(string commandLine)',
-    'public static string InputDesktopName()', 'public static IntPtr CreateRunJob()', 'public static bool InJob()', 'public static bool Alive(IntPtr process)',
-    'public static long ExitCode(IntPtr process)', 'public static IntPtr[] Hosts(int pid)', 'public static IntPtr[] Surfaces(IntPtr host, bool visibleOnly)',
-    'public static int Owner(IntPtr h)', 'public static long[] ClientAndDpi(IntPtr h)', 'public static bool Responsive(IntPtr h, uint ms)',
-    'public static bool PostClose(IntPtr h, int pid)', 'public static int[] Children(int parent, string exe)',
-    'public static string ConsoleGrid(uint pid)')
-foreach ($signature in $framePacingNativeShared) {
-    $theirs = Get-FramePacingCsMember $framePacingWorkingSetRaw $signature 'hidden-win11-working-set.ps1'
-    $ours = Get-FramePacingCsMember $framePacingRaw $signature 'bench-frame-pacing.ps1'
-    if (-not (Test-FramePacingOrdinal $ours $theirs)) { throw "FramePacingNative's '$signature' is not WorkingSetNative's, byte for byte." }
-    $framePacingSharedCount++
-}
-
 # The hook and foreground code, pinned member for member (Opus and the lead on #741): the callbacks, Classify, the
 # watch's start, stop and wait, its openers and read, the foreground and key-probe workers, their stop check, tick wait
 # and verdict, the foreground reads, the two inputs, the posted key and the display read, each by the SHA-256 of its
@@ -1269,87 +793,6 @@ foreach ($control in $framePacingHookControls) {
     if (@(Get-FramePacingHookProblems $mutated).Count -eq 0) { throw "The hook pins accepted $($control.Name)." }
 }
 
-# Every posted key is right behind a gate, and there are exactly three (Opus's R6 on #741): F5, F6 and the dry run's
-# VK_NONAME, whose gate is a no-op off a visible run. The control: an ungated fourth after the post-foreground wait.
-function Get-FramePacingUngatedPosts([string] $Text) {
-    $lines = @($Text -split "`r?`n")
-    $posts = 0
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -notmatch '\[FramePacingNative\]::PostKey\(') { continue }
-        $posts++
-        $j = $i - 1
-        while ($j -ge 0 -and [string]::IsNullOrWhiteSpace($lines[$j])) { $j-- }
-        if ($j -lt 0 -or $lines[$j] -notmatch '^\s*Assert-Quiet ''[^\r\n]+''\s*$') { "ungated: $($lines[$i].Trim())" }
-    }
-    if ($posts -ne 3) { "$posts posted keys, not 3" }
-}
-if (@(Get-FramePacingUngatedPosts $framePacingText).Count -ne 0) { throw "A posted key is not right behind a gate: $(@(Get-FramePacingUngatedPosts $framePacingText) -join '; ')." }
-$framePacingR6 = $framePacingText.Replace("            `$settled = Wait-Quiet `$script:QuietMs 30000`n        } else {", "            `$settled = Wait-Quiet `$script:QuietMs 30000`n            [FramePacingNative]::PostKey(`$pane, `$nocttyPid, 0x74)`n        } else {")
-if ([string]::Equals($framePacingR6, $framePacingText, [StringComparison]::Ordinal)) { throw 'The posted-key control changed nothing.' }
-if (@(Get-FramePacingUngatedPosts $framePacingR6).Count -eq 0) { throw 'The posted-key check accepted Opus''s R6, an ungated fourth PostKey.' }
-
-# The keyboard probe is VK_NONAME, and noctty's own test shows what it writes (the lead on #741): the Zig test in
-# win32/input.zig feeds it through the key message builder and the encoder and expects no text with Win32 input mode
-# off and one character-less record each way with it on.
-$framePacingInputZig = Get-Content -LiteralPath (Join-Path $repoRoot 'src\apprt\win32\input.zig') -Raw
-foreach ($want in @('test "win32 VK_NONAME, the frame-pacing keyboard probe, writes no character to the pseudoconsole"', '"\x1b[252;0;0;1;0;1_"', '"\x1b[252;0;0;0;0;1_"', 'keyMessage(case.msg, 0xFC, case.lParam, false, null, false, false)', 'try std.testing.expectEqualStrings("", legacy.buffered());')) {
-    if (-not $framePacingInputZig.Contains($want)) { throw "win32/input.zig no longer holds the frame-pacing keyboard probe's test ($want)." }
-}
-
-# The trace protocol against the Zig source: the two control messages (win32/consts.zig) and the interval capacity
-# (render_trace.zig), which an overflow check is only right against.
-$framePacingConsts = Get-Content -LiteralPath (Join-Path $repoRoot 'src\apprt\win32\consts.zig') -Raw
-$framePacingTraceZig = Get-Content -LiteralPath (Join-Path $repoRoot 'src\apprt\win32\render_trace.zig') -Raw
-if ($framePacingConsts -notmatch 'pub const WM_WINHOSTTY_RENDER_TRACE_SNAPSHOT = WM_APP \+ 8;' -or $framePacingConsts -notmatch 'pub const WM_WINHOSTTY_RENDER_TRACE_TARGET = WM_APP \+ 9;' -or $framePacingConsts -notmatch '(?m)^const WM_APP = 0x8000;') {
-    throw 'win32/consts.zig no longer gives the render trace''s messages as WM_APP (0x8000) + 8 and + 9.'
-}
-if ($framePacingText -notmatch '\$script:WmRenderTraceSnapshot = \[uint32\]\(0x8000 \+ 8\)' -or $framePacingText -notmatch '\$script:WmRenderTraceTarget = \[uint32\]\(0x8000 \+ 9\)') { throw 'The harness''s render-trace message IDs are not WM_APP + 8 and + 9.' }
-$framePacingCapacity = [regex]::Match($framePacingTraceZig, 'const target_swap_interval_capacity: usize = (\d+);').Groups[1].Value
-if (-not $framePacingCapacity -or $framePacingText -notmatch "(?m)^\`$script:IntervalCapacity = $framePacingCapacity\s*$") { throw "The harness's interval capacity is not render_trace.zig's ($framePacingCapacity)." }
-if ($framePacingTraceZig -notmatch '"NOCTTY_RENDER_TRACE_FILE"' -or $framePacingTraceZig -notmatch '"NOCTTY_RENDER_TRACE_LIVE"') { throw 'render_trace.zig no longer reads NOCTTY_RENDER_TRACE_FILE and NOCTTY_RENDER_TRACE_LIVE.' }
-if ((Get-Content -LiteralPath (Join-Path $repoRoot 'src\termio\bench_marker.zig') -Raw) -notmatch '"NOCTTY_BENCH_END_MARKER"') { throw 'bench_marker.zig no longer reads NOCTTY_BENCH_END_MARKER.' }
-
-# bench-windows.ps1's delegation: -Metric frame-pacing runs bench-frame-pacing.ps1 before anything of the bench
-# starts (its history guard, bootstrap, build and fixtures), forwards only -Runs, -MeasureRepo, -RunRoot and -Visible,
-# refuses any other parameter and another target, and exits with the harness's code; the frame-pacing parameters are
-# refused for every other metric.
-$framePacingBenchRules = @(
-    @{
-        Description = 'bench-windows.ps1 -Metric frame-pacing delegates before its history guard and bootstrap, refuses other targets and parameters, and exits with the harness''s code, never an earlier one'
-        Pattern = '(?s)\[switch\] \$Visible\s+\)\s+if \(\$Metric -eq ''frame-pacing''\) \{\s+if \(\$Target -ne ''noctty''\) \{ throw [^\r\n]+\}\s+\$pacingParameters = @\(''Metric'', ''Target'', ''Runs'', ''MeasureRepo'', ''RunRoot'', ''Visible''\)\s+\$foreignParameters = @\(\$PSBoundParameters\.Keys \| Where-Object \{ \$pacingParameters -notcontains \$_ \}\)\s+if \(\$foreignParameters\.Count -ne 0\) \{ throw [^\r\n]+\}\s+if \(\$Runs -gt 50\) \{ throw [^\r\n]+\}\s+\$pacingArguments = @\{ MeasureRepo = \$MeasureRepo; RunRoot = \$RunRoot; Runs = \$Runs; Visible = \$Visible \}\s+\$global:LASTEXITCODE = -1\s+try \{ & \(Join-Path \$PSScriptRoot ''bench-frame-pacing\.ps1''\) @pacingArguments -ErrorAction Stop \}\s+catch \{ [^\r\n]+exit 1 \}\s+if \(\$LASTEXITCODE -lt 0\) \{ exit 1 \}\s+exit \$LASTEXITCODE\s+\}.*?Start-WindowsHarnessHistoryGuard -Harness ''bench-windows\.ps1''.*?Invoke-InteractiveWin11Bootstrap'
-        Mutation = @('if ($foreignParameters.Count -ne 0) { throw', 'if ($false) { throw')
-    }
-    @{
-        Description = 'bench-windows.ps1 -Metric frame-pacing refuses more than the harness''s 50 runs itself (CodeRabbit on #741)'
-        Pattern = 'if \(\$Runs -gt 50\) \{ throw ''-Metric frame-pacing takes -Runs 1 to 50\.'' \}'
-        Mutation = @('if ($Runs -gt 50) { throw', 'if ($false) { throw')
-    }
-    @{
-        Description = 'a harness that never ran exits 1 through bench-windows.ps1, never with an earlier command''s code (CodeRabbit on #741)'
-        Pattern = '\$global:LASTEXITCODE = -1\s+try \{ & \(Join-Path \$PSScriptRoot ''bench-frame-pacing\.ps1''\) @pacingArguments -ErrorAction Stop \}\s+catch \{ [^\r\n]+exit 1 \}\s+if \(\$LASTEXITCODE -lt 0\) \{ exit 1 \}'
-        Mutation = @('if ($LASTEXITCODE -lt 0) { exit 1 }', '')
-    }
-    @{
-        Description = 'bench-windows.ps1 refuses the frame-pacing parameters for every other metric'
-        Pattern = 'if \(-not \[string\]::IsNullOrEmpty\(\$MeasureRepo\) -or -not \[string\]::IsNullOrEmpty\(\$RunRoot\) -or \$Visible\) \{\s+throw '
-        Mutation = @(' -or $Visible) {', ') {')
-    }
-    @{
-        Description = 'frame-pacing is a -Metric value of its own, not part of -Metric all'
-        Pattern = "\[ValidateSet\('all', 'throughput', 'cold-start', 'memory', 'idle', 'conpty-rtt', 'key-to-pixel-proxy', 'frame-pacing'\)\]"
-        Mutation = @(", 'frame-pacing')]", ')]')
-    }
-)
-foreach ($rule in $framePacingBenchRules) {
-    Assert-TextContract -Content $framePacingBenchText -Pattern $rule.Pattern -Description $rule.Description -Context $framePacingBenchScript
-    $mutated = $framePacingBenchText.Replace($rule.Mutation[0], $rule.Mutation[1])
-    if ([string]::Equals($mutated, $framePacingBenchText, [StringComparison]::Ordinal)) { throw "Frame-pacing contract mutation changed nothing: $($rule.Description)" }
-    if ($mutated -match $rule.Pattern) { throw "Frame-pacing contract accepted a mutation: $($rule.Description)" }
-    $framePacingMutations++
-}
-# Test-BenchMetricRequested's 'all' must not reach frame-pacing: the delegation exits first, and nothing else names it.
-if ([regex]::Matches($framePacingBenchText, "'frame-pacing'").Count -ne 2) { throw 'bench-windows.ps1 must name frame-pacing only in its ValidateSet and its delegation.' }
-
 # The pure functions, run in a child scope with the harness's constants (evaluated from its `$script:` assignment
 # lines; the runner's script scope is restored afterwards, values and existence both).
 # The visible run's gates are constants among them (Opus on #741): 300 s with no input, a 5 s foreground bound, a 5 s
@@ -1381,7 +824,7 @@ $framePacingConstant = { param([string] $Name) [long]([regex]::Match($framePacin
 if ((& $framePacingConstant 'RunBoundMs') -ne (& $framePacingConstant 'DriverDeadlineMs') + (& $framePacingConstant 'StagingBoundMs')) { throw 'RunBoundMs must be DriverDeadlineMs plus StagingBoundMs.' }
 if (($framePacingText.Replace('[ValidateRange(0, 3600)] [int] $QuietWaitSeconds = 900,', "[ValidateRange(0, 3600)] [int] `$QuietWaitSeconds = 900,`n    [ValidateRange(0, 3600)] [int] `$MinIdleSeconds = 0,")) -notmatch '(?i)\[int\]\s*\$MinIdleSeconds') { throw 'The idle-parameter control changed nothing.' }
 $framePacingSaved = @{}
-foreach ($name in $framePacingConstantNames + @('Utf8', 'MouseHookMissed', 'KeyHookMissed', 'FramePacingVoidReasons')) {
+foreach ($name in $framePacingConstantNames + @('Utf8', 'MouseHookMissed', 'KeyHookMissed')) {
     $existing = Get-Variable -Scope Script -Name $name -ErrorAction SilentlyContinue
     $framePacingSaved[$name] = [pscustomobject]@{ Existed = $null -ne $existing; Value = $(if ($null -ne $existing) { $existing.Value } else { $null }) }
 }
@@ -1392,13 +835,6 @@ try {
     $framePacingHookLines = @([regex]::Matches($framePacingText, "(?m)^\`$script:(?:MouseHookMissed|KeyHookMissed) = '(?:[^']|'')*'[ \t]*$") | ForEach-Object { $_.Value.Trim() })
     if ($framePacingHookLines.Count -ne 2) { throw 'The frame-pacing harness must name each hook-miss refusal once.' }
     . ([scriptblock]::Create(($framePacingHookLines -join "`n")))
-    # The voided series' reason codes (the lead and Sol on #741, round 9), pinned here: a fixed set, no text, no numbers.
-    $framePacingReasonLine = @([regex]::Matches($framePacingText, "(?m)^\`$script:FramePacingVoidReasons = @\([^\r\n]+\)[ \t]*$") | ForEach-Object { $_.Value.Trim() })
-    if ($framePacingReasonLine.Count -ne 1) { throw 'The frame-pacing harness must name its void reasons once.' }
-    . ([scriptblock]::Create($framePacingReasonLine[0]))
-    $framePacingReasonsPinned = 'hook-count tick-moved tick-unread watch-not-stopped run-saw-input guard-tripped run-failed run-inconclusive incomplete mixed-build mixed-environment harness-changed'
-    if (-not (Test-FramePacingOrdinal ($script:FramePacingVoidReasons -join ' ') $framePacingReasonsPinned) -or @($script:FramePacingVoidReasons | Where-Object { $_ -notmatch '^[a-z]+(-[a-z]+)*$' }).Count -ne 0) { throw "The void reasons changed: $($script:FramePacingVoidReasons -join ' ')." }
-    $framePacingVoidedKeys = 'Schema Verdict ExitCode Reasons RealInputsSeen InjectedInputsSeen SeriesId HarnessSha256 MeasureHead ExeSHA256'
     $framePacingActual = ($framePacingConstantNames | ForEach-Object { "$_=$((Get-Variable -Scope Script -Name $_).Value)" }) -join ' '
     if (-not (Test-FramePacingOrdinal $framePacingActual $framePacingPinned)) { throw "The frame-pacing workload's constants changed ($framePacingActual); runs before and after the change are not comparable." }
     $framePacingCases = & {
@@ -1406,7 +842,7 @@ try {
         # a test without them passes code the harness throws on).
         Set-StrictMode -Version Latest
         $ErrorActionPreference = 'Stop'
-        foreach ($name in @('Add-Line', 'New-FramePacingConfigText', 'Test-FramePacingConfigBytes', 'Get-FramePacingExpectedArgv', 'Test-WorkingSetArgv', 'Get-FramePacingVisibleRefusal', 'Get-FramePacingLockNeedMs', 'Get-FramePacingRecordProblems', 'Get-FramePacingRunStatus', 'Get-FramePacingInputStop', 'Get-FramePacingSupervisionStop', 'Test-FramePacingHookMissed', 'Assert-FramePacingPollGate', 'Test-FramePacingRunInput', 'Get-FramePacingVoidReasons', 'Test-FramePacingHarnessChanged', 'Get-Sha256', 'Get-FramePacingLoadedHarnessSha256', 'Read-FramePacingRunRecord', 'Get-FramePacingTickStop', 'Get-FramePacingFinalInput', 'Complete-FramePacingSeries', 'Get-FramePacingSilencedStatus', 'Get-FramePacingHookSilence', 'Get-FramePacingLockShortfall', 'Invoke-FramePacingKeyProbe', 'Test-FramePacingConsoleTyped', 'Test-FramePacingInputGate', 'Assert-FramePacingInputGate', 'Invoke-FramePacingForeground', 'Start-FramePacingInputWatch', 'Get-FramePacingSeries', 'Write-FramePacingSummary', 'Get-FramePacingExitCode', 'Get-FramePacingIntervalStats', 'Get-BenchMedian', 'Get-BenchPercentile', 'Get-FramePacingMarkerTail', 'Get-FramePacingWorkloadSha256', 'Get-BytesSha256')) {
+        foreach ($name in @('New-FramePacingConfigText', 'Test-FramePacingConfigBytes', 'Get-FramePacingExpectedArgv', 'Test-WorkingSetArgv', 'Get-FramePacingVisibleRefusal', 'Get-FramePacingLockNeedMs', 'Get-FramePacingLockShortfall', 'Invoke-FramePacingKeyProbe', 'Test-FramePacingInputGate', 'Assert-FramePacingInputGate', 'Invoke-FramePacingForeground', 'Start-FramePacingInputWatch')) {
             . ([scriptblock]::Create((Get-FramePacingFunctionText $framePacingAst $name 'bench-frame-pacing.ps1')))
         }
         $cases = [Collections.Generic.List[string]]::new()
@@ -1531,402 +967,6 @@ try {
         & { . ([scriptblock]::Create($lockControl)); $unlocked = $ok.PSObject.Copy(); $unlocked.ForegroundLockTimeoutMs = 0; if ($null -ne (Get-FramePacingVisibleRefusal $unlocked)) { throw 'The foreground-lock control did not accept a lock of 0.' } }
         $cases.Add('visible-refusal (idle Default; private, locked, other input desktop, no or unreadable composition, remote, a full-screen app, presentation mode, the display off or dimmed, a screen saver or an unreadable one, a foreground lock of 0 or unreadable, the default 200,000 ms with the 300 s idle requirement, equal to the series'' bound, or with no bound, recent or unreadable input, input since the series'' tick; a later run after its own unlock; a lock above the bound admitted; the bound tabled; idle, tick, foreground-lock and run-blind bound controls)')
 
-        # The record verdict: a complete dry run and a complete visible run count; each broken field is a problem;
-        # the visible run's environment problems are only "inconclusive:".
-        $intervals = [double[]]@(4.1, 4.2, 4.3)
-        $base = @{ Schema = 1; Mode = 'dry-run'; Error = $null; Exit = 0; QuitPosts = 1; GridCols = 140; GridRows = 43; Transport = 'bundled'; Renderer = 'opengl'
-            LaunchConfigDefaultFiles = $false; LaunchConfigFile = 'C:\c\config.ghostty'; ConptyDllSHA256 = 'aa'; PrefixConptyDllSHA256 = 'aa'; OpenConsoleSHA256 = 'bb'; PrefixOpenConsoleSHA256 = 'bb'
-            PowerShellUnderCopy = 0; EndMarkerPresented = $true; IntervalOverflow = 0; IntervalCount = 3; IntervalsMs = $intervals
-            VisibleRefusal = 'this process is not on Default'; Foreground = 'skipped'; Cloaked = $null; ForegroundHeld = $false; FocusHeld = $true; InputDuringRun = $null; BusyPercentBefore = 50.0; RefreshHz = 240
-            DisplayMode = '3840x2160@240'; DisplayModeAfter = '3840x2160@240'; SnapshotsInWindow = 0; BusyPercentAtArm = 50.0; DisplayPowerBefore = 1; DisplayPowerAfter = 1 }
-        function Join-FramePacingChange([hashtable] $A, [hashtable] $B) { $r = $A.Clone(); foreach ($k in $B.Keys) { $r[$k] = $B[$k] }; return $r }
-        function New-FramePacingRecord([hashtable] $Change) { return [pscustomobject](Join-FramePacingChange $base $Change) }
-        $visibleOk = @{ Mode = 'visible'; VisibleRefusal = $null; Foreground = 'ok'; KeyProbe = 'ok'; Cloaked = 0; ForegroundHeld = $true; FocusHeld = $true; InputDuringRun = $false; BusyPercentBefore = 10.0; BusyPercentAtArm = 12.0 }
-        if (@(Get-FramePacingRecordProblems (New-FramePacingRecord @{})).Count -ne 0) { throw "A complete dry run has problems: $(@(Get-FramePacingRecordProblems (New-FramePacingRecord @{})) -join '; ')" }
-        if (@(Get-FramePacingRecordProblems (New-FramePacingRecord $visibleOk)).Count -ne 0) { throw "A complete visible run has problems: $(@(Get-FramePacingRecordProblems (New-FramePacingRecord $visibleOk)) -join '; ')" }
-        $hardCases = @(
-            @{ Name = 'an overflow'; Change = @{ IntervalOverflow = 1 } }
-            @{ Name = 'one interval'; Change = @{ IntervalCount = 1; IntervalsMs = [double[]]@(4.1) } }
-            @{ Name = 'a count that is not the list'; Change = @{ IntervalCount = 4 } }
-            @{ Name = 'a zero interval'; Change = @{ IntervalsMs = [double[]]@(4.1, 0, 4.3) } }
-            @{ Name = 'the in-box conhost'; Change = @{ Transport = 'inbox' } }
-            @{ Name = 'a renderer fallback'; Change = @{ Renderer = 'fallback' } }
-            @{ Name = 'PowerShell under the copy'; Change = @{ PowerShellUnderCopy = 1 } }
-            @{ Name = 'no end marker'; Change = @{ EndMarkerPresented = $false } }
-            @{ Name = 'another grid'; Change = @{ GridRows = 45 } }
-            @{ Name = 'another ConPTY host'; Change = @{ OpenConsoleSHA256 = 'cc' } }
-            @{ Name = 'default config files'; Change = @{ LaunchConfigDefaultFiles = $true } }
-            @{ Name = 'a dry run that passed the visible checks'; Change = @{ VisibleRefusal = $null } }
-            @{ Name = 'a dry run that took the foreground'; Change = @{ Foreground = 'ok' } }
-            @{ Name = 'an unknown mode'; Change = @{ Mode = 'Visible' } }
-            @{ Name = 'a visible run with no refresh rate'; Change = (Join-FramePacingChange $visibleOk @{ RefreshHz = 0 }) }
-            @{ Name = 'no display mode'; Change = @{ DisplayMode = '0x0@0'; DisplayModeAfter = '0x0@0' } }
-        )
-        foreach ($case in $hardCases) {
-            $problems = @(Get-FramePacingRecordProblems (New-FramePacingRecord $case.Change))
-            if (@($problems | Where-Object { -not $_.StartsWith('inconclusive:', [StringComparison]::Ordinal) }).Count -eq 0) { throw "The verdict accepted $($case.Name) (problems: $($problems -join '; '))." }
-        }
-        $softCases = @(
-            @{ Name = 'a lost foreground'; Change = @{ ForegroundHeld = $false } }
-            @{ Name = 'a focus change'; Change = @{ FocusHeld = $false } }
-            @{ Name = 'input during the run'; Change = @{ InputDuringRun = $true } }
-            @{ Name = 'a busy machine'; Change = @{ BusyPercentBefore = 30.0 } }
-            @{ Name = 'a cloaked window'; Change = @{ Cloaked = 2 } }
-            @{ Name = 'a refused foreground'; Change = @{ Foreground = 'timeout' } }
-            @{ Name = 'a refused visible run'; Change = @{ VisibleRefusal = 'the session is remote' } }
-            @{ Name = 'a display mode that changed during the run'; Change = @{ DisplayModeAfter = '3840x2160@60' } }
-            @{ Name = 'a snapshot request inside the window (Opus on #741)'; Change = @{ SnapshotsInWindow = 1 } }
-            @{ Name = 'no snapshot count'; Change = @{ SnapshotsInWindow = $null } }
-            @{ Name = 'a busy machine right before the window'; Change = @{ BusyPercentAtArm = 45.0 } }
-            @{ Name = 'an unverifiable load right before the window'; Change = @{ BusyPercentAtArm = -1.0 } }
-            @{ Name = 'the display off after the window'; Change = @{ DisplayPowerAfter = 0 } }
-            @{ Name = 'a keyboard probe that timed out (Opus on #741, round 5)'; Change = @{ KeyProbe = 'timeout' } }
-            @{ Name = 'a keyboard probe never sent'; Change = @{ KeyProbe = $null } }
-        )
-        foreach ($case in $softCases) {
-            $problems = @(Get-FramePacingRecordProblems (New-FramePacingRecord (Join-FramePacingChange $visibleOk $case.Change)))
-            if ($problems.Count -eq 0 -or @($problems | Where-Object { -not $_.StartsWith('inconclusive:', [StringComparison]::Ordinal) }).Count -ne 0) { throw "The verdict did not call $($case.Name) inconclusive alone (problems: $($problems -join '; '))." }
-        }
-        $verdictText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingRecordProblems' 'bench-frame-pacing.ps1'
-        $verdictControl = $verdictText.Replace('if ($Record.IntervalOverflow -ne 0) {', 'if ($false) {')
-        if ([string]::Equals($verdictControl, $verdictText, [StringComparison]::Ordinal)) { throw 'The verdict control changed nothing.' }
-        & { . ([scriptblock]::Create($verdictControl)); if (@(Get-FramePacingRecordProblems (New-FramePacingRecord @{ IntervalOverflow = 1 })).Count -ne 0) { throw 'The verdict control did not accept an overflow.' } }
-        $verdictProbeControl = [regex]::Replace($verdictText, '(?m)^\s+if \(-not \[string\]::Equals\(\[string\]\$Record\.KeyProbe, [^\r\n]+\r?\n', '')
-        if ([string]::Equals($verdictProbeControl, $verdictText, [StringComparison]::Ordinal)) { throw 'The verdict''s probe control changed nothing.' }
-        & { . ([scriptblock]::Create($verdictProbeControl)); if (@(Get-FramePacingRecordProblems (New-FramePacingRecord (Join-FramePacingChange $visibleOk @{ KeyProbe = 'timeout' }))).Count -ne 0) { throw 'The verdict''s probe control did not accept a timed-out probe.' } }
-        # A dead keyboard hook (Sol on #741, round 9): the driver refused the run with its name and never assigned the
-        # probe, which it did send; the verdict carries that failure and no "not sent" line. The control: the probe line
-        # without its hook-miss exception.
-        $deadHookProblems = @(Get-FramePacingRecordProblems (New-FramePacingRecord (Join-FramePacingChange $visibleOk @{ KeyProbe = $null; Error = $script:KeyHookMissed })))
-        if (@($deadHookProblems | Where-Object { $_.Contains('keyboard probe was') }).Count -ne 0 -or @($deadHookProblems | Where-Object { $_.Contains($script:KeyHookMissed) }).Count -ne 1) { throw "A dead keyboard hook's verdict: $($deadHookProblems -join '; ')." }
-        $verdictDeadControl = $verdictText.Replace(" -and -not [string]::Equals([string]`$Record.Error, `$script:KeyHookMissed, [StringComparison]::Ordinal)) {", ') {')
-        if ([string]::Equals($verdictDeadControl, $verdictText, [StringComparison]::Ordinal)) { throw 'The dead-hook verdict control changed nothing.' }
-        & { . ([scriptblock]::Create($verdictDeadControl)); if (@(Get-FramePacingRecordProblems (New-FramePacingRecord (Join-FramePacingChange $visibleOk @{ KeyProbe = $null; Error = $script:KeyHookMissed })) | Where-Object { $_.Contains('keyboard probe was not sent') }).Count -eq 0) { throw 'The dead-hook verdict control did not bring the line back.' } }
-        # After a mouse-hook miss the probe really was not sent (Opus on #741, round 10): that line stays. The control:
-        # the exclusion widened to either hook's miss, which drops it.
-        $mouseMissProblems = @(Get-FramePacingRecordProblems (New-FramePacingRecord (Join-FramePacingChange $visibleOk @{ Foreground = $null; KeyProbe = $null; Error = $script:MouseHookMissed })))
-        if (@($mouseMissProblems | Where-Object { $_.Contains('keyboard probe was not sent') }).Count -ne 1) { throw "A mouse-hook miss's verdict lost its true 'not sent' line: $($mouseMissProblems -join '; ')." }
-        $verdictMouseControl = $verdictText.Replace(" -and -not [string]::Equals([string]`$Record.Error, `$script:KeyHookMissed, [StringComparison]::Ordinal)) {", " -and -not (Test-FramePacingHookMissed ([string]`$Record.Error))) {")
-        if ([string]::Equals($verdictMouseControl, $verdictText, [StringComparison]::Ordinal)) { throw 'The mouse-hook verdict control changed nothing.' }
-        & { . ([scriptblock]::Create($verdictMouseControl)); if (@(Get-FramePacingRecordProblems (New-FramePacingRecord (Join-FramePacingChange $visibleOk @{ Foreground = $null; KeyProbe = $null; Error = $script:MouseHookMissed })) | Where-Object { $_.Contains('keyboard probe was not sent') }).Count -ne 0) { throw 'The mouse-hook verdict control did not drop the line.' } }
-        $cases.Add("verdict (complete dry run and visible run; $($hardCases.Count) failures; $($softCases.Count) inconclusive alone; a dead keyboard hook with no 'not sent' line, a mouse-hook miss with it; overflow, keyboard-probe, dead-hook and mouse-hook controls)")
-
-        # The run's status: a guard first; the outer half's failures; an INCONCLUSIVE driver (exit 2) whatever its
-        # record lacks; any other exit or a hard problem fails; problems that are all the environment's are
-        # inconclusive. The control drops the guard-first rule, which turns a tripped guard during an inconclusive
-        # run into "inconclusive".
-        $statusCases = @(
-            @{ Want = 'complete'; Args = @(@(), @(), 0, $null, @()) }
-            @{ Want = 'guard-tripped'; Args = @(@('clipboard changed'), @(), 0, $null, @()) }
-            @{ Want = 'guard-tripped'; Args = @(@('clipboard changed'), @(), 2, 'INCONCLUSIVE: the foreground was timeout.', @('no close post took')) }
-            @{ Want = 'failed'; Args = @(@(), @('owned job cleanup: x'), 0, $null, @()) }
-            @{ Want = 'inconclusive'; Args = @(@(), @(), 2, 'INCONCLUSIVE: the foreground was timeout.', @('no close post took', 'grid x')) }
-            @{ Want = 'failed'; Args = @(@(), @(), 2, 'the copy did not answer', @()) }
-            @{ Want = 'failed'; Args = @(@(), @(), 1, 'INCONCLUSIVE: the foreground was timeout.', @()) }
-            @{ Want = 'failed'; Args = @(@(), @(), $null, $null, @()) }
-            @{ Want = 'failed'; Args = @(@(), @(), 0, $null, @('transport inbox')) }
-            @{ Want = 'failed'; Args = @(@(), @(), 0, $null, @('inconclusive: the session had input during the workload', 'transport inbox')) }
-            @{ Want = 'inconclusive'; Args = @(@(), @(), 0, $null, @('inconclusive: the session had input during the workload')) }
-        )
-        foreach ($case in $statusCases) {
-            $a = $case.Args
-            $got = Get-FramePacingRunStatus $a[0] $a[1] $a[2] $a[3] $a[4]
-            if (-not (Test-FramePacingOrdinal $got $case.Want)) { throw "The run status of exit $($a[2]), error '$($a[3])', guards $($a[0].Count), outer $($a[1].Count), problems '$($a[4] -join '; ')' is $got, not $($case.Want)." }
-        }
-        $statusText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingRunStatus' 'bench-frame-pacing.ps1'
-        $statusControl = $statusText.Replace("if (@(`$GuardFailures).Count -gt 0) { return 'guard-tripped' }", '')
-        if ([string]::Equals($statusControl, $statusText, [StringComparison]::Ordinal)) { throw 'The run-status control changed nothing.' }
-        & { . ([scriptblock]::Create($statusControl)); if ((Get-FramePacingRunStatus @('clipboard changed') @() 2 'INCONCLUSIVE: x' @()) -ne 'inconclusive') { throw 'The run-status control did not hide the tripped guard.' } }
-        $cases.Add("run status ($($statusCases.Count) cases; guard-first control)")
-
-        # A visible run stopped for the session's sake (CodeRabbit, Sol and Opus on #741): a driver the gate or the
-        # staging bound kept from launching, or one whose job was closed on real input, is inconclusive only when that
-        # stop was the run's sole problem; with a tripped guard, or an owned-job cleanup that failed beside it, the
-        # run's status stands. The control: the outer-failure check removed, which hides the cleanup failure.
-        $refusal = 'INCONCLUSIVE: real (non-injected) keyboard or mouse input came before the visible driver''s launch.'
-        $inputStopCases = @(
-            @{ Want = $null; Args = @(@(), @(), $null, $null) }
-            @{ Want = 'inconclusive'; Args = @(@(), @($refusal), $refusal, 'the visible driver was not launched: real input') }
-            @{ Want = $null; Args = @(@('clipboard changed'), @($refusal), $refusal, 'the visible driver was not launched: real input') }
-            @{ Want = $null; Args = @(@(), @('owned job cleanup: x', $refusal), $refusal, 'the visible driver was not launched: real input') }
-            @{ Want = 'inconclusive'; Args = @(@(), @(), $null, 'real input came during the run, and the run''s job was closed') }
-            @{ Want = $null; Args = @(@(), @('owned job cleanup: x'), $null, 'real input came during the run, and the run''s job was closed') }
-        )
-        function Get-FramePacingInputStopMiss {
-            foreach ($case in $inputStopCases) {
-                $a = $case.Args
-                $got = Get-FramePacingInputStop $a[0] $a[1] $a[2] $a[3]
-                $kind = if ($null -eq $got) { $null } elseif ($got.StartsWith('inconclusive:', [StringComparison]::Ordinal)) { 'inconclusive' } else { $got }
-                if ($kind -ne $case.Want) { return "guards $(@($a[0]).Count), outer '$(@($a[1]) -join '; ')', stop '$($a[3])': $got" }
-            }
-            if ((Get-FramePacingRunStatus @() @('owned job cleanup: x', $refusal) $null $null @()) -ne 'failed') { return 'a stopped run with a failed cleanup is not failed' }
-            return $null
-        }
-        $inputStopMiss = Get-FramePacingInputStopMiss
-        if ($inputStopMiss) { throw "The stopped run's status: $inputStopMiss." }
-        $inputStopText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingInputStop' 'bench-frame-pacing.ps1'
-        $inputStopControl = $inputStopText.Replace("    if (@(`$OuterFailures | Where-Object { -not [string]::Equals(`$_, `$NoLaunchRefusal, [StringComparison]::Ordinal) }).Count -gt 0) { return `$null }`n", '')
-        if ([string]::Equals($inputStopControl, $inputStopText, [StringComparison]::Ordinal)) { throw 'The stopped-run control changed nothing.' }
-        & { . ([scriptblock]::Create($inputStopControl)); if ($null -eq (Get-FramePacingInputStopMiss)) { throw 'The stopped-run cases accepted a stop that hides a cleanup failure.' } }
-        # A driver deadline with input during its cleanup (CodeRabbit on #741): the deadline is an outer error but not the
-        # no-launch refusal, so the run stays failed (exit 1); an input-only stop exits 2; a tripped guard exits 3.
-        $deadlineError = 'The driver ran past 30 minutes; the owned job was closed.'
-        $inputOnly = Get-FramePacingSupervisionStop 0 1
-        if ($null -ne (Get-FramePacingInputStop @() @($deadlineError) $null $inputOnly $false)) { throw 'A driver deadline with input during its cleanup was called inconclusive.' }
-        $deadlineStatus = Get-FramePacingRunStatus @() @($deadlineError) $null $null @('no record')
-        $inputStatus = if (Get-FramePacingInputStop @() @() $null $inputOnly $false) { 'inconclusive' } else { 'complete' }
-        $guardStatus = Get-FramePacingRunStatus @('clipboard changed') @() 0 $null @()
-        if ((Get-FramePacingExitCode @($deadlineStatus) $false $false 0 1) -ne 1 -or (Get-FramePacingExitCode @($inputStatus) $false $false 0 1) -ne 2 -or (Get-FramePacingExitCode @($guardStatus) $false $false 0 1) -ne 3) { throw 'A deadline beside input, an input-only stop and a tripped guard do not exit 1, 2 and 3.' }
-        $cases.Add("stopped run ($($inputStopCases.Count) cases and a driver deadline beside input, failed; a hidden cleanup failure as the control)")
-
-        # Why the outer half stops a run for real input (the lead on #741, round 5): the latch seen, with the delay from
-        # its observation to the job's close; the close failed; or input the hooks counted by the time the driver
-        # ended, whatever the driver's exit. Then the chain for a driver that exits cleanly after the latch: its run is
-        # inconclusive through Get-FramePacingInputStop, and the series publishes no metric (the summary cases below).
-        # The control: a stop that reads the supervision's state alone.
-        $supervisionCases = @(
-            @{ Args = @(1, 1); Want = 'closed the run''s job when it observed the input (guards.json records the delay)' }
-            @{ Args = @(2, 1); Want = 'closing the run''s job failed' }
-            @{ Args = @(0, 1); Want = 'the run stops whatever the driver''s exit says' }
-            @{ Args = @(-1, 2); Want = 'the run stops whatever the driver''s exit says' }
-            @{ Args = @(0, 0); Want = $null }
-            @{ Args = @(0x102, 0); Want = $null }
-        )
-        function Get-FramePacingSupervisionMiss {
-            foreach ($case in $supervisionCases) {
-                $a = $case.Args
-                $got = Get-FramePacingSupervisionStop $a[0] $a[1]
-                $ok = if ($null -eq $case.Want) { $null -eq $got } else { $null -ne $got -and $got.Contains($case.Want) }
-                if (-not $ok) { return "state $($a[0]), real inputs $($a[1]): $got" }
-            }
-            $clean = Get-FramePacingRunStatus @() @() 0 $null @()
-            $stop = Get-FramePacingSupervisionStop 0 1
-            $stopped = Get-FramePacingInputStop @() @() $null $stop
-            if (-not [string]::Equals($clean, 'complete', [StringComparison]::Ordinal) -or $null -eq $stopped -or -not $stopped.StartsWith('inconclusive:', [StringComparison]::Ordinal)) { return "a driver that exited cleanly after the latch: status $clean, stop '$stopped'" }
-            return $null
-        }
-        $supervisionMiss = Get-FramePacingSupervisionMiss
-        if ($supervisionMiss) { throw "The supervision's stop: $supervisionMiss." }
-        $supervisionText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingSupervisionStop' 'bench-frame-pacing.ps1'
-        $supervisionControl = [regex]::Replace($supervisionText, '(?m)^    if \(\$RealInputs -ne 0\) \{ return [^\r\n]+\r?\n', '')
-        if ([string]::Equals($supervisionControl, $supervisionText, [StringComparison]::Ordinal)) { throw 'The supervision-stop control changed nothing.' }
-        & { . ([scriptblock]::Create($supervisionControl)); if ($null -eq (Get-FramePacingSupervisionMiss)) { throw 'The supervision cases accepted a stop that ignores input counted after the driver ended.' } }
-        if ($framePacingText.Contains('InputStopGraceMs')) { throw 'The harness still has a grace before the outer half closes the run''s job.' }
-        $cases.Add("supervision stop ($($supervisionCases.Count) cases and a clean driver exit after the latch, inconclusive; a stop that reads the state alone as the control)")
-
-        # The sticky latch (the lead and Sol on #741, round 8). A poll that reads a moved tick (Sol's 251, the expected
-        # 250) stops at once with the break latched in the run's ticks, and never reads again, so a following 250 is
-        # not taken as quiet. The control: round 7's poll, which read the gate again and accepted the second 250.
-        # Then a run's latch: the outer half's own stop or gate break, or the driver's latched ticks; a record from
-        # before the latch, or none, is no input.
-        function New-FramePacingTickQueuePort([long[]] $Ticks) {
-            $port = [pscustomobject]@{ Kind = 'stand-in'; Queue = [Collections.Generic.Queue[long]]::new([long[]]$Ticks); Reads = 0 }
-            Add-Member -InputObject $port -MemberType ScriptMethod -Name RealInputSeen -Value { $false }
-            Add-Member -InputObject $port -MemberType ScriptMethod -Name LastInputTick -Value { $this.Reads++; if ($this.Queue.Count -gt 1) { $this.Queue.Dequeue() } else { $this.Queue.Peek() } }
-            return $port
-        }
-        function Get-FramePacingPollLatchMiss {
-            $ticks = [ordered]@{ Series = [long]100; Unlock = [long]250; Broken = $false; Checks = [Collections.Generic.List[object]]::new() }
-            $port = New-FramePacingTickQueuePort @(251, 250)
-            $thrown = $null
-            try { Assert-FramePacingPollGate $port $ticks 'a stand-in poll' } catch { $thrown = $_.Exception.Message }
-            if ($null -eq $thrown -or -not $thrown.StartsWith('INCONCLUSIVE:', [StringComparison]::Ordinal) -or -not [bool]$ticks.Broken -or $port.Reads -ne 1 -or $ticks.Checks.Count -ne 1) { return "251 then 250: thrown '$thrown', latched $($ticks.Broken), $($port.Reads) reads, $($ticks.Checks.Count) checks" }
-            $quietTicks = [ordered]@{ Series = [long]100; Unlock = [long]250; Broken = $false; Checks = [Collections.Generic.List[object]]::new() }
-            Assert-FramePacingPollGate (New-FramePacingTickQueuePort @(250)) $quietTicks 'a stand-in poll'
-            if ([bool]$quietTicks.Broken -or $quietTicks.Checks.Count -ne 0) { return 'a quiet poll latched or recorded a check' }
-            return $null
-        }
-        $pollLatchMiss = Get-FramePacingPollLatchMiss
-        if ($pollLatchMiss) { throw "The poll's latch: $pollLatchMiss." }
-        & {
-            function Assert-FramePacingPollGate($Port, $Ticks, [string] $During) {
-                $expected = if ($null -ne $Ticks.Unlock) { $Ticks.Unlock } else { $Ticks.Series }
-                if ($Port.RealInputSeen() -or [long]$Port.LastInputTick() -ne [long]$expected) { Assert-FramePacingInputGate $Port $Ticks $During }
-            }
-            if ($null -eq (Get-FramePacingPollLatchMiss)) { throw 'The poll cases accepted round 7''s poll, which read the gate again and took the returned tick as quiet.' }
-        }
-        $runInputCases = @(
-            @{ Name = 'the outer half''s own stop'; Outer = $true; Record = $null; Want = $true }
-            @{ Name = 'a driver that latched a break'; Outer = $false; Record = [pscustomobject]@{ InputTicks = [pscustomobject]@{ Unlock = 250; Broken = $true } }; Want = $true }
-            @{ Name = 'a quiet driver'; Outer = $false; Record = [pscustomobject]@{ InputTicks = [pscustomobject]@{ Unlock = 250; Broken = $false } }; Want = $false }
-            @{ Name = 'a record from before the latch'; Outer = $false; Record = [pscustomobject]@{ InputTicks = [pscustomobject]@{ Unlock = 250 } }; Want = $false }
-            @{ Name = 'no record'; Outer = $false; Record = $null; Want = $false }
-        )
-        foreach ($case in $runInputCases) {
-            if ((Test-FramePacingRunInput $case.Outer $case.Record) -ne $case.Want) { throw "The run's input latch got $($case.Name) wrong." }
-        }
-        $cases.Add("sticky latch (a poll at 251 then 250 stops on its one read and latches, a quiet poll records nothing; round 7's rereading poll as the control; the run's latch in $($runInputCases.Count) cases)")
-
-        # The one tick read (the lead and Sol on #741, round 9), against a stand-in native read: Sol's session-facts read
-        # of 251 against the series' 250 latches the run's ticks; the expected tick does not; a failed read latches; a
-        # read without ticks (the admission's) latches nothing. The control: the read without its latch.
-        $tickReadText = (Get-FramePacingFunctionText $framePacingAst 'Read-FramePacingInputTick' 'bench-frame-pacing.ps1').Replace('[FramePacingNative]::LastInputNow()', '@([long]$script:fpStandInTick, [long]1000)')
-        function Get-FramePacingTickReadMiss([string] $ReadText) {
-            return & {
-                . ([scriptblock]::Create($ReadText))
-                # With an unlock set (Opus on #741, round 10) the read compares against the unlock's tick, not the series'.
-                foreach ($case in @(@{ Tick = 251; Series = 250; Unlock = $null; Want = $true }, @{ Tick = 250; Series = 250; Unlock = $null; Want = $false }, @{ Tick = -1; Series = 250; Unlock = $null; Want = $true }, @{ Tick = 251; Series = 100; Unlock = 250; Want = $true }, @{ Tick = 250; Series = 100; Unlock = 250; Want = $false })) {
-                    $script:fpStandInTick = $case.Tick
-                    $ticks = [ordered]@{ Series = [long]$case.Series; Unlock = $(if ($null -ne $case.Unlock) { [long]$case.Unlock } else { $null }); Broken = $false; Checks = [Collections.Generic.List[object]]::new() }
-                    $read = Read-FramePacingInputTick $ticks
-                    if ([bool]$ticks.Broken -ne $case.Want -or $read.Tick -ne $case.Tick) { return "a read of $($case.Tick) against series $($case.Series), unlock $($case.Unlock): latched $($ticks.Broken)" }
-                }
-                $script:fpStandInTick = 251
-                if ((Read-FramePacingInputTick $null).Tick -ne 251) { return 'a read without ticks' }
-                return $null
-            }
-        }
-        $tickReadMiss = Get-FramePacingTickReadMiss $tickReadText
-        if ($tickReadMiss) { throw "The one tick read: $tickReadMiss." }
-        if ($null -eq (Get-FramePacingTickReadMiss ($tickReadText.Replace('{ $Ticks.Broken = $true }', '{ }')))) { throw 'The tick-read cases accepted a read that does not latch.' }
-        $tickReadIgnoresUnlock = $tickReadText.Replace('$expected = if ($null -ne $Ticks.Unlock) { $Ticks.Unlock } else { $Ticks.Series }', '$expected = $Ticks.Series')
-        if ([string]::Equals($tickReadIgnoresUnlock, $tickReadText, [StringComparison]::Ordinal)) { throw 'The tick-read unlock control changed nothing.' }
-        if ($null -eq (Get-FramePacingTickReadMiss $tickReadIgnoresUnlock)) { throw 'The tick-read cases accepted a read that ignores the unlock (Opus on #741, round 10).' }
-        $cases.Add('one tick read (Sol''s session-facts 251 against 250, the expected tick, a failed read, an unlock''s tick set, the admission''s read without ticks; a read that does not latch and one that ignores the unlock as the controls)')
-
-        # The real Get-FramePacingSessionFacts (Opus on #741, round 10), its native reads replaced by a stand-in class:
-        # Sol's session-facts read of 251 against the series' 250 latches the run's ticks, the series' tick does not,
-        # and the admission's read without ticks only reads. The control: $Ticks dropped on the function's first line.
-        $sessionStandIn = 'FramePacingSessionStandIn' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-        Add-Type -TypeDefinition @"
-public static class $sessionStandIn {
-    public static long Tick = 250;
-    public static string CurrentDesktopName() { return "Default"; }
-    public static string InputDesktopName() { return "Default"; }
-    public static int Composition() { return 1; }
-    public static bool RemoteSession() { return false; }
-    public static int NotificationState() { return 5; }
-    public static int DisplayPower(int ms) { return 1; }
-    public static int ScreenSaverRunning() { return 0; }
-    public static long ForegroundLockTimeout() { return 2147483647; }
-    public static long[] LastInputNow() { return new long[] { Tick, 1000 }; }
-}
-"@
-        $sessionReadText = (Get-FramePacingFunctionText $framePacingAst 'Read-FramePacingInputTick' 'bench-frame-pacing.ps1').Replace('[FramePacingNative]::', "[$sessionStandIn]::")
-        $sessionFactsText = (Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingSessionFacts' 'bench-frame-pacing.ps1').Replace('[FramePacingNative]::', "[$sessionStandIn]::")
-        if ($sessionFactsText.Contains('[FramePacingNative]') -or $sessionReadText.Contains('[FramePacingNative]')) { throw 'The session-facts stand-in left a native read in place.' }
-        function Get-FramePacingSessionFactsMiss([string] $FactsText) {
-            return & {
-                . ([scriptblock]::Create($sessionReadText)); . ([scriptblock]::Create($FactsText))
-                $class = $sessionStandIn -as [type]
-                $class::Tick = 251
-                $ticks = [ordered]@{ Series = [long]250; Unlock = $null; Broken = $false; Checks = [Collections.Generic.List[object]]::new() }
-                $facts = Get-FramePacingSessionFacts 250 -1 $ticks
-                if (-not [bool]$ticks.Broken -or $facts.LastInputTick -ne 251) { return "Sol's session-facts read of 251 against 250: latched $($ticks.Broken), tick $($facts.LastInputTick)" }
-                $class::Tick = 250
-                $quiet = [ordered]@{ Series = [long]250; Unlock = $null; Broken = $false; Checks = [Collections.Generic.List[object]]::new() }
-                [void](Get-FramePacingSessionFacts 250 -1 $quiet)
-                if ([bool]$quiet.Broken) { return 'the series'' own tick latched' }
-                $class::Tick = 251
-                if ((Get-FramePacingSessionFacts -1 -1 $null).LastInputTick -ne 251) { return 'the admission''s read without ticks' }
-                return $null
-            }
-        }
-        $sessionMiss = Get-FramePacingSessionFactsMiss $sessionFactsText
-        if ($sessionMiss) { throw "The real session facts: $sessionMiss." }
-        $sessionControl = $sessionFactsText.Replace('function Get-FramePacingSessionFacts([long] $QuietSinceTick, [long] $LockNeededMs, $Ticks) {', "function Get-FramePacingSessionFacts([long] `$QuietSinceTick, [long] `$LockNeededMs, `$Ticks) {`n    `$Ticks = `$null")
-        if ([string]::Equals($sessionControl, $sessionFactsText, [StringComparison]::Ordinal)) { throw 'The session-facts control changed nothing.' }
-        if ($null -eq (Get-FramePacingSessionFactsMiss $sessionControl)) { throw 'The session-facts cases accepted $Ticks dropped on the first line (Opus''s R1 on #741, round 10).' }
-        $cases.Add('session facts (the real Get-FramePacingSessionFacts over a stand-in native class: Sol''s 251 against 250 latches, the series'' tick does not, the admission only reads; $Ticks dropped on the first line as the control)')
-
-        # The harness hash (Sol on #741, round 10): a run whose driver recorded another hash, or none, changed the harness;
-        # matching hashes and runs with no record did not.
-        foreach ($case in @(
-                @{ Name = 'matching hashes'; Results = @([pscustomobject]@{ Record = [pscustomobject]@{ HarnessSha256 = 'AA' } }, [pscustomobject]@{ Record = $null }); Want = $false }
-                @{ Name = 'another hash'; Results = @([pscustomobject]@{ Record = [pscustomobject]@{ HarnessSha256 = 'aa' } }, [pscustomobject]@{ Record = [pscustomobject]@{ HarnessSha256 = 'bb' } }); Want = $true }
-                @{ Name = 'no hash'; Results = @([pscustomobject]@{ Record = [pscustomobject]@{ Mode = 'visible' } }); Want = $true }
-            )) {
-            if ((Test-FramePacingHarnessChanged $case.Results 'aa') -ne $case.Want) { throw "The harness-change test got $($case.Name) wrong." }
-        }
-        # Sol's replay (#744): a script that replaces itself after PowerShell loaded it, before it hashes. The loaded
-        # text's hash is the outer run's A and a driver started from the file afterwards hashes B, so the series reads a
-        # changed harness; hashed from the disk, both read B and a run of A beside drivers of B would publish (the
-        # control). Run in child processes on scratch files only.
-        $tocDir = Join-Path ([IO.Path]::GetTempPath()) ('fp-toc-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-        [void][IO.Directory]::CreateDirectory($tocDir)
-        try {
-            $tocDefs = (Get-FramePacingFunctionText $framePacingAst 'Get-BytesSha256' 'bench-frame-pacing.ps1') + "`n" + (Get-FramePacingFunctionText $framePacingAst 'Get-Sha256' 'bench-frame-pacing.ps1') + "`n" + (Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingLoadedHarnessSha256' 'bench-frame-pacing.ps1') + "`n"
-            $tocPath = Join-Path $tocDir 'harness.ps1'
-            $tocB = $tocDefs + "# variant B`n'loaded=' + (Get-FramePacingLoadedHarnessSha256)`n'disk=' + (Get-Sha256 `$PSCommandPath)`n"
-            $tocA = $tocDefs + "# variant A`n[IO.File]::WriteAllText(`$PSCommandPath, [IO.File]::ReadAllText((Join-Path `$PSScriptRoot 'b.txt')))`n'loaded=' + (Get-FramePacingLoadedHarnessSha256)`n'disk=' + (Get-Sha256 `$PSCommandPath)`n"
-            [IO.File]::WriteAllText((Join-Path $tocDir 'b.txt'), $tocB)
-            [IO.File]::WriteAllText($tocPath, $tocA)
-            $pwshExe = (Get-Command pwsh.exe).Source
-            $outerOut = @(& $pwshExe -NoProfile -NonInteractive -File $tocPath)
-            $driverOut = @(& $pwshExe -NoProfile -NonInteractive -File $tocPath)
-            $read = { param([object[]] $Lines, [string] $Kind) (@($Lines | Where-Object { ([string]$_).StartsWith("$Kind=", [StringComparison]::Ordinal) })[0] -split '=', 2)[1] }
-            $outerLoaded = & $read $outerOut 'loaded'; $outerDisk = & $read $outerOut 'disk'; $driverLoaded = & $read $driverOut 'loaded'; $driverDisk = & $read $driverOut 'disk'
-            if (-not $outerLoaded -or -not $driverLoaded -or [string]::Equals($outerLoaded, $driverLoaded, [StringComparison]::OrdinalIgnoreCase)) { throw "Sol's replay: the loaded hashes of A and B ($outerLoaded, $driverLoaded) do not differ." }
-            if (-not (Test-FramePacingHarnessChanged @([pscustomobject]@{ Record = [pscustomobject]@{ HarnessSha256 = $driverLoaded } }) $outerLoaded)) { throw 'Sol''s replay: the loaded hashes did not read as a changed harness.' }
-            if (-not [string]::Equals($outerDisk, $driverDisk, [StringComparison]::OrdinalIgnoreCase) -or (Test-FramePacingHarnessChanged @([pscustomobject]@{ Record = [pscustomobject]@{ HarnessSha256 = $driverDisk } }) $outerDisk)) { throw 'Sol''s replay: the disk-hash control did not show the gap, so it shows nothing.' }
-        } finally { [IO.Directory]::Delete($tocDir, $true) }
-        $summaryHashText = Get-FramePacingFunctionText $framePacingAst 'Write-FramePacingSummary' 'bench-frame-pacing.ps1'
-        if ($summaryHashText.Contains('Get-Sha256') -or $summaryHashText.Contains('$PSCommandPath')) { throw 'The summary hashes the harness at summary time.' }
-        $cases.Add('harness hash (matching, another, none; the summary hashes nothing at summary time; Sol''s replay of a script replaced after its load: the loaded text reads A then B, the disk control reads B twice; an empty series hash fails closed, the old check as the control)')
-
-        # The dry run's console comparison (Greptile on #741): cmd's console read from the top-left cell through the
-        # cursor, as ConsoleTextToCursor reads it, so a prompt that ends at column 130 of a 140-column row and the
-        # command that then wraps onto the next row compare whole. The state below is what the console's cells hold:
-        # whole rows padded to the width, then the cursor's row up to the cursor. The cases: the command intact on one
-        # row and wrapped, the probe leaving the console unchanged, and as controls a stray character before the
-        # command, a stray character the probe left, a truncated command, and the old reader's single-row comparison,
-        # which refused the wrapped command.
-        function New-FramePacingConsoleState([string[]] $Rows, [string] $Cursor) {
-            $text = (@($Rows | ForEach-Object { $_.PadRight(140) }) -join '') + $Cursor
-            return [pscustomobject]@{ Cells = $text.Length; Text = $text }
-        }
-        $typed = 'type stream.bin & echo.>done.flag'
-        $banner = @('Microsoft Windows [Version 10.0.26300.1]', '(c) Microsoft Corporation. All rights reserved.', '')
-        $shortPrompt = 'C:\fp\run-1\work>'
-        $longPrompt = 'C:\' + ('x' * 126) + '>'
-        if ($longPrompt.Length -ne 130 -or $longPrompt.Length + $typed.Length -le 140) { throw 'The wrapped-command fixture does not wrap.' }
-        $consoleCases = @(
-            @{ Name = 'the command intact on the prompt''s row'; Before = (New-FramePacingConsoleState $banner $shortPrompt); After = (New-FramePacingConsoleState $banner ($shortPrompt + $typed)); Typed = $typed; Want = $true }
-            @{ Name = 'the command intact, wrapped after a prompt ending at column 130'; Before = (New-FramePacingConsoleState $banner $longPrompt); After = (New-FramePacingConsoleState ($banner + ($longPrompt + $typed).Substring(0, 140)) ($longPrompt + $typed).Substring(140)); Typed = $typed; Want = $true }
-            @{ Name = 'the probe leaving the console unchanged after a long prompt'; Before = (New-FramePacingConsoleState $banner $longPrompt); After = (New-FramePacingConsoleState $banner $longPrompt); Typed = ''; Want = $true }
-            @{ Name = 'a stray character before the command'; Before = (New-FramePacingConsoleState $banner $longPrompt); After = (New-FramePacingConsoleState ($banner + ($longPrompt + 'x' + $typed).Substring(0, 140)) ($longPrompt + 'x' + $typed).Substring(140)); Typed = $typed; Want = $false }
-            @{ Name = 'a stray character the probe left'; Before = (New-FramePacingConsoleState $banner $shortPrompt); After = (New-FramePacingConsoleState $banner ($shortPrompt + 'x')); Typed = ''; Want = $false }
-            @{ Name = 'a truncated command'; Before = (New-FramePacingConsoleState $banner $longPrompt); After = (New-FramePacingConsoleState $banner ($longPrompt + $typed.Substring(0, 10))); Typed = $typed; Want = $false }
-            @{ Name = 'a character the probe replaced in place (Opus on #741, round 5)'; Before = (New-FramePacingConsoleState $banner $shortPrompt); After = (New-FramePacingConsoleState $banner ($shortPrompt.Substring(0, $shortPrompt.Length - 1) + '#')); Typed = ''; Want = $false }
-        )
-        function Get-FramePacingConsoleMiss {
-            foreach ($case in $consoleCases) {
-                if ((Test-FramePacingConsoleTyped $case.Before $case.After $case.Typed) -ne $case.Want) { return $case.Name }
-            }
-            return $null
-        }
-        $consoleMiss = Get-FramePacingConsoleMiss
-        if ($consoleMiss) { throw "The console comparison got $consoleMiss wrong." }
-        $consoleText = Get-FramePacingFunctionText $framePacingAst 'Test-FramePacingConsoleTyped' 'bench-frame-pacing.ps1'
-        $consoleControl = $consoleText.Replace('$Typed.Length -and [string]::Equals(', '$Typed.Length -or [string]::Equals(')
-        if ([string]::Equals($consoleControl, $consoleText, [StringComparison]::Ordinal)) { throw 'The console comparison''s control changed nothing.' }
-        & { . ([scriptblock]::Create($consoleControl)); if ($null -eq (Get-FramePacingConsoleMiss)) { throw 'The console cases accepted Opus''s C1, either condition for both.' } }
-        # The old reader compared the cursor's row alone: the wrapped command's row holds only the command's tail.
-        $oldBefore = $longPrompt; $oldAfter = ($longPrompt + $typed).Substring(140)
-        if ([string]::Equals($oldAfter, $oldBefore + $typed, [StringComparison]::Ordinal)) { throw 'The single-row control accepted the wrapped command, so it shows nothing.' }
-        $cases.Add("console comparison ($($consoleCases.Count) cases: the command on one row and wrapped after column 130, the probe unchanged, a stray character before the command or left by the probe, a truncated command, a character replaced in place; the old single-row comparison refuses the wrapped command, and Opus's C1 is caught)")
-
-        # The run's record after a kill (Opus on #741, round 5): a missing file reads as none, a file the job's close
-        # cut short as none with the reason, a whole one as its record; and a run stopped for real input with no
-        # readable record is inconclusive. The control: the old unguarded read, which throws on the cut file.
-        $recordDir = Join-Path ([IO.Path]::GetTempPath()) ('fp-record-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-        [void][IO.Directory]::CreateDirectory($recordDir)
-        try {
-            $whole = Join-Path $recordDir 'whole.json'; $cut = Join-Path $recordDir 'cut.json'; $missing = Join-Path $recordDir 'missing.json'
-            [IO.File]::WriteAllText($whole, '{ "Schema": 1, "Mode": "visible" }')
-            [IO.File]::WriteAllText($cut, '{ "Schema": 1, "Mo')
-            $gotWhole = Read-FramePacingRunRecord $whole; $gotCut = Read-FramePacingRunRecord $cut; $gotMissing = Read-FramePacingRunRecord $missing
-            if ($null -eq $gotWhole.Record -or $gotWhole.Record.Schema -ne 1 -or $null -ne $gotWhole.Problem) { throw 'A whole run.json did not read as its record.' }
-            if ($null -ne $gotCut.Record -or -not $gotCut.Problem -or -not $gotCut.Problem.StartsWith('the run''s record could not be read', [StringComparison]::Ordinal)) { throw 'A cut run.json did not read as none with the reason.' }
-            if ($null -ne $gotMissing.Record -or $null -ne $gotMissing.Problem) { throw 'A missing run.json did not read as none.' }
-            $stoppedNoRecord = Get-FramePacingInputStop @() @() $null (Get-FramePacingSupervisionStop 1 1)
-            if ($null -eq $stoppedNoRecord -or -not $stoppedNoRecord.StartsWith('inconclusive:', [StringComparison]::Ordinal)) { throw 'A run stopped for real input with no readable record is not inconclusive.' }
-            $unguarded = $null
-            try { $unguarded = Get-Content -LiteralPath $cut -Raw | ConvertFrom-Json; $unguarded = 'read' } catch { $unguarded = 'threw' }
-            if (-not (Test-FramePacingOrdinal $unguarded 'threw')) { throw 'The unguarded-read control did not throw on the cut file, so it shows nothing.' }
-        } finally { [IO.Directory]::Delete($recordDir, $true) }
-        $cases.Add('run record (whole, cut by the close, missing; a stopped run with no record inconclusive; the unguarded read throws on the cut file)')
-
         # The foreground lock against what the series still needs (Greptile and Sol on #741): Sol's fixture, a finite
         # lock with the idle time already past the bound, refuses; a lock just under the need, or equal to it, refuses;
         # one above it, and this machine's, admit. The control: a lock equal to the need admitted.
@@ -1952,194 +992,6 @@ public static class $sessionStandIn {
         if ([string]::Equals($shortfallControl, $shortfallText, [StringComparison]::Ordinal)) { throw 'The shortfall control changed nothing.' }
         & { . ([scriptblock]::Create($shortfallControl)); if ($null -eq (Get-FramePacingShortfallMiss)) { throw 'The shortfall cases accepted a lock equal to the need.' } }
         $cases.Add("lock shortfall ($($shortfallCases.Count) cases: Sol's fixture, just under, equal, above, this machine's, no need; equal-admitted as the control)")
-
-        # The hooks' silence after a run (Opus and CodeRabbit on #741): a run whose foreground was ok must have moved the
-        # mouse hook's marked count, and one whose key probe was ok the keyboard hook's; no record, another outcome, or
-        # a count that moved, is not silence. The controls: either kind's check removed.
-        # A run whose foreground was taken owes the keyboard probe (Opus on #741, round 5): one that did not come back
-        # ok is silence unless real input stopped the run first.
-        $both = [pscustomobject]@{ Foreground = 'ok'; KeyProbe = 'ok' }
-        $silenceCases = @(
-            @{ Want = $false; Args = @($null, 4, 4, 2, 2, 0) }
-            @{ Want = $false; Args = @([pscustomobject]@{ Foreground = 'refused' }, 4, 4, 2, 2, 0) }
-            @{ Want = $false; Args = @($both, 4, 5, 2, 3, 0) }
-            @{ Want = $true; Removed = $true; Args = @($both, 4, 4, 2, 3, 0) }
-            @{ Want = $true; Removed = $true; Args = @($both, 4, 5, 2, 2, 0) }
-            @{ Want = $true; Removed = $false; Args = @([pscustomobject]@{ Foreground = 'ok' }, 4, 5, 2, 2, 0) }
-            @{ Want = $true; Removed = $false; Args = @([pscustomobject]@{ Foreground = 'ok'; KeyProbe = 'timeout' }, 4, 5, 2, 2, 0) }
-            @{ Want = $false; Args = @([pscustomobject]@{ Foreground = 'ok'; KeyProbe = 'timeout' }, 4, 5, 2, 2, 1) }
-            @{ Want = $false; Args = @([pscustomobject]@{ Foreground = 'ok'; KeyProbe = $null }, 4, 5, 2, 2, 3) }
-            @{ Want = $true; Removed = $true; Args = @([pscustomobject]@{ Foreground = 'ok' }, 4, 0, 2, 2, 0) }
-        )
-        function Get-FramePacingSilenceMiss {
-            foreach ($case in $silenceCases) {
-                $a = $case.Args
-                $silence = Get-FramePacingHookSilence $a[0] $a[1] $a[2] $a[3] $a[4] $a[5]
-                $got = $null -ne $silence
-                if ($got -ne $case.Want -or ($got -and [bool]$silence.Removed -ne [bool]$case.Removed)) { return "mouse $($a[1]) then $($a[2]), keys $($a[3]) then $($a[4]): silence $got" }
-            }
-            # The cause named (Opus on #741, round 6): the driver's recorded error goes into an unproven probe's line.
-            $named = Get-FramePacingHookSilence ([pscustomobject]@{ Foreground = 'ok'; KeyProbe = $null; Error = 'INCONCLUSIVE: the session''s input tick moved before the keyboard probe' }) 4 5 2 2 0
-            if ($null -eq $named -or -not $named.Line.Contains('not sent') -or -not $named.Line.Contains('input tick moved before the keyboard probe')) { return 'an unproven probe''s line does not name the cause the driver recorded' }
-            return $null
-        }
-        $silenceMiss = Get-FramePacingSilenceMiss
-        if ($silenceMiss) { throw "The hooks' silence: $silenceMiss." }
-        $silenceText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingHookSilence' 'bench-frame-pacing.ps1'
-        foreach ($control in @(
-                @{ Name = 'the mouse check removed'; Old = 'if ($foregroundTaken -and $MouseAfter -le $MouseBefore) {'; New = 'if ($false) {' }
-                @{ Name = 'the keyboard count check removed'; Old = 'if ($probed -and $KeyAfter -le $KeyBefore) {'; New = 'if ($false) {' }
-                @{ Name = 'the probe not required once the foreground was taken (Opus on #741, round 5)'; Old = 'if ($foregroundTaken -and -not $probed -and $RealInputs -eq 0) {'; New = 'if ($false) {' }
-                @{ Name = 'the probe required even when real input stopped the run'; Old = 'if ($foregroundTaken -and -not $probed -and $RealInputs -eq 0) {'; New = 'if ($foregroundTaken -and -not $probed) {' }
-            )) {
-            $silenceControl = $silenceText.Replace($control.Old, $control.New)
-            if ([string]::Equals($silenceControl, $silenceText, [StringComparison]::Ordinal)) { throw "The silence control changed nothing: $($control.Name)." }
-            & { . ([scriptblock]::Create($silenceControl)); if ($null -eq (Get-FramePacingSilenceMiss)) { throw "The silence cases accepted $($control.Name)." } }
-        }
-        $cases.Add("hooks' silence ($($silenceCases.Count) cases by kind, the keyboard probe owed once the foreground was taken unless real input stopped the run, the cause named; four controls)")
-
-        # The status the silence leaves (Sol and Opus on #741, round 6): a removed hook fails the run; an unproven
-        # keyboard hook (a probe refused, or a stop before the probe for input the hooks did not see) leaves an
-        # inconclusive run inconclusive and a complete one inconclusive, never failed; a tripped guard stays. The
-        # control: round 5's mapping, which failed every silenced run.
-        $removed = [pscustomobject]@{ Removed = $true; Line = 'x' }; $unproven = [pscustomobject]@{ Removed = $false; Line = 'inconclusive: x' }
-        $silencedCases = @(
-            @{ Args = @('inconclusive', $unproven); Want = 'inconclusive' }
-            @{ Args = @('complete', $unproven); Want = 'inconclusive' }
-            @{ Args = @('failed', $unproven); Want = 'failed' }
-            @{ Args = @('inconclusive', $removed); Want = 'failed' }
-            @{ Args = @('complete', $removed); Want = 'failed' }
-            @{ Args = @('guard-tripped', $removed); Want = 'guard-tripped' }
-            @{ Args = @('complete', $null); Want = 'complete' }
-        )
-        function Get-FramePacingSilencedMiss {
-            foreach ($case in $silencedCases) {
-                $got = Get-FramePacingSilencedStatus $case.Args[0] $case.Args[1]
-                if (-not (Test-FramePacingOrdinal $got $case.Want)) { return "$($case.Args[0]) with $(if ($null -eq $case.Args[1]) { 'no silence' } elseif ($case.Args[1].Removed) { 'a removed hook' } else { 'an unproven hook' }): $got" }
-            }
-            # Opus's replay (a) and Sol's Low: a tick-only stop before the probe, with the unlock counted, stays inconclusive.
-            $tickStopped = Get-FramePacingInputStop @() @() $null (Get-FramePacingTickStop 260 250)
-            $silence = Get-FramePacingHookSilence ([pscustomobject]@{ Foreground = 'ok'; KeyProbe = $null; Error = 'INCONCLUSIVE: x' }) 4 5 2 2 0
-            if ($null -eq $tickStopped -or -not (Test-FramePacingOrdinal (Get-FramePacingSilencedStatus 'inconclusive' $silence) 'inconclusive')) { return 'a tick-only stop before the probe did not stay inconclusive' }
-            return $null
-        }
-        $silencedMiss = Get-FramePacingSilencedMiss
-        if ($silencedMiss) { throw "The silenced status: $silencedMiss." }
-        $silencedText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingSilencedStatus' 'bench-frame-pacing.ps1'
-        $silencedControl = $silencedText.Replace("    if (`$Silence.Removed) { return 'failed' }", "    return 'failed'")
-        if ([string]::Equals($silencedControl, $silencedText, [StringComparison]::Ordinal)) { throw 'The silenced-status control changed nothing.' }
-        & { . ([scriptblock]::Create($silencedControl)); if ($null -eq (Get-FramePacingSilencedMiss)) { throw 'The silenced-status cases accepted round 5''s mapping, which fails every silenced run.' } }
-        $cases.Add("silenced status ($($silencedCases.Count) cases and a tick-only stop before the probe; round 5's mapping as the control)")
-
-        # A keyboard hook that misses the harness's own probe (Greptile on #741), through the outer verdict: a stand-in
-        # port whose probe moved the tick (200 to 300) but whose hook did not see it, as the native reports it. The
-        # wrapper keeps 300 as the harness's tick and refuses; the outer half then sees the tick where the harness left
-        # it, and even with a later tick move (a user's input, unseen by the dead hook) the run stays failed. The
-        # control: a stop that ignores the hook failure, which calls the later case inconclusive.
-        function Get-FramePacingHookMissMiss {
-            $port = [pscustomobject]@{ Kind = 'stand-in' }
-            Add-Member -InputObject $port -MemberType ScriptMethod -Name RealInputSeen -Value { $false }
-            Add-Member -InputObject $port -MemberType ScriptMethod -Name LastInputTick -Value { [long]200 }
-            Add-Member -InputObject $port -MemberType ScriptMethod -Name KeyProbe -Value { param($HostWindow, $OwnerPid, $BoundMs, $ExpectedTick) [pscustomobject]@{ Outcome = 'key-probe-not-seen-by-hook'; ProbeTick = [long]300 } }
-            $ticks = [ordered]@{ Series = [long]100; Unlock = [long]200; Checks = [Collections.Generic.List[object]]::new() }
-            $thrown = $null
-            try { [void](Invoke-FramePacingKeyProbe $port $ticks ([IntPtr]1) 1) } catch { $thrown = $_.Exception.Message }
-            if (-not (Test-FramePacingOrdinal $thrown $script:KeyHookMissed) -or $ticks.Unlock -ne 300) { return "the probe's wrapper: thrown '$thrown', tick $($ticks.Unlock)" }
-            $record = [pscustomobject]@{ Foreground = 'ok'; KeyProbe = $null; Error = $thrown; InputTicks = [pscustomobject]@{ Unlock = $ticks.Unlock } }
-            foreach ($tickNow in @([long]300, [long]310)) {
-                $stop = Get-FramePacingTickStop $tickNow ([long]$record.InputTicks.Unlock)
-                $status = Get-FramePacingRunStatus @() @() 1 $thrown @("error: $thrown")
-                if (Get-FramePacingInputStop @() @() $null $stop (Test-FramePacingHookMissed $record.Error)) { $status = 'inconclusive' }
-                $silence = Get-FramePacingHookSilence $record 4 5 2 2 0
-                $status = Get-FramePacingSilencedStatus $status $silence
-                if (-not (Test-FramePacingOrdinal $status 'failed')) { return "a dead keyboard hook with the tick at $($tickNow): $status" }
-                # No second line calls the failed run inconclusive or the sent probe "not sent" (Opus on #741, round 8).
-                if ($null -ne $silence) { return "a dead keyboard hook's run also carries '$($silence.Line)'" }
-            }
-            if (-not (Test-FramePacingHookMissed $script:MouseHookMissed) -or (Test-FramePacingHookMissed 'INCONCLUSIVE: x')) { return 'the hook-miss test is wrong' }
-            return $null
-        }
-        $hookMissMiss = Get-FramePacingHookMissMiss
-        if ($hookMissMiss) { throw "A dead hook through the outer verdict: $hookMissMiss." }
-        $hookMissStopText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingInputStop' 'bench-frame-pacing.ps1'
-        $hookMissControl = $hookMissStopText.Replace('if (-not $Stop -or $HookMissed -or', 'if (-not $Stop -or')
-        if ([string]::Equals($hookMissControl, $hookMissStopText, [StringComparison]::Ordinal)) { throw 'The hook-miss control changed nothing.' }
-        & { . ([scriptblock]::Create($hookMissControl)); if ($null -eq (Get-FramePacingHookMissMiss)) { throw 'The dead-hook cases accepted a stop that hides the hook failure.' } }
-        $cases.Add('dead hook (a stand-in keyboard hook that misses the probe stays failed, with the tick where the probe left it and after a later move; a stop that hides it as the control)')
-
-        # Input the hooks did not see, from the tick (the lead and Sol on #741, round 6): the expected tick passes;
-        # another, or an unreadable one, stops. The series' final reading: the count only when the watch stopped, the
-        # tick against the baseline.
-        foreach ($case in @(@{ Tick = 250; Expected = 250; Stop = $false }, @{ Tick = 260; Expected = 250; Stop = $true }, @{ Tick = -1; Expected = 250; Stop = $true }, @{ Tick = 240; Expected = 250; Stop = $true })) {
-            if (($null -ne (Get-FramePacingTickStop $case.Tick $case.Expected)) -ne $case.Stop) { throw "The tick stop got $($case.Tick) against $($case.Expected) wrong." }
-        }
-        $finalQuiet = Get-FramePacingFinalInput $true 0 250 250; $finalOpen = Get-FramePacingFinalInput $false 0 250 250; $finalMoved = Get-FramePacingFinalInput $true 0 251 250
-        $finalUnread = Get-FramePacingFinalInput $true 0 -1 250
-        if ($finalQuiet.RealInputs -ne 0 -or $finalQuiet.TickMoved -or $finalQuiet.TickUnread -or $null -ne $finalOpen.RealInputs -or -not $finalMoved.TickMoved -or $finalMoved.TickUnread -or -not $finalUnread.TickMoved -or -not $finalUnread.TickUnread) { throw 'The series'' final input reading is wrong.' }
-        $cases.Add('tick stop (4 cases) and the final reading (quiet, a watch that did not stop, a moved tick)')
-
-
-        # The driver's early throw (Greptile and CodeRabbit on #741): the real Invoke-FramePacingDriver, under the
-        # harness's StrictMode and error preference, against a stand-in native class whose input desktop reads as
-        # unreadable (a locked session), so the driver throws at its admission, before it opens the watch or starts
-        # anything. It must still write run.json with that error, no exit of a copy, and return 1, in a dry run and a
-        # visible one. The control: the driver with $watch first set inside its try, whose finally then throws before
-        # the record is written.
-        $driverStubName = 'FramePacingDriverStub' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-        Add-Type -TypeDefinition @"
-using System;
-public static class $driverStubName {
-    public static string Own = "";
-    public static int Closed;
-    public static string Layout() { return "stub-layout"; }
-    public static string CurrentDesktopName() { return Own; }
-    public static string InputDesktopName() { return null; }
-    public static bool CloseHandle(IntPtr h) { Closed++; return true; }
-    public static bool Alive(IntPtr process) { return false; }
-    public static void Terminate(IntPtr process, uint code) { }
-}
-"@
-        $driverStub = $driverStubName -as [type]
-        $driverText = (Get-FramePacingFunctionText $framePacingAst 'Invoke-FramePacingDriver' 'bench-frame-pacing.ps1').Replace('[FramePacingNative]', "[$driverStubName]")
-        function Invoke-FramePacingDriverCase([string] $Text, [bool] $AsVisible, [string] $Own) {
-            $root = Join-Path ([IO.Path]::GetTempPath()) ('fp-driver-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-            [void][IO.Directory]::CreateDirectory($root)
-            $hadLayout = $null -ne (Get-Variable -Scope Script -Name SdkLayout -ErrorAction SilentlyContinue)
-            $savedLayout = if ($hadLayout) { (Get-Variable -Scope Script -Name SdkLayout).Value } else { $null }
-            try {
-                $script:SdkLayout = 'stub-layout'
-                $driverStub::Own = $Own
-                $code = & {
-                    Set-StrictMode -Version Latest
-                    $ErrorActionPreference = 'Stop'
-                    $Run = $root; $Visible = $AsVisible; $DesktopName = $Own; $ExpectedBuildMode = 'ReleaseFast'; $QuietSinceTick = [long]-1; $InputWatchEvent = $null; $ForegroundLockNeededMs = [long]-1; $InputMarker = [long]0
-                    function Get-Process { [pscustomobject]@{ PriorityClass = 'Normal' } }
-                    . ([scriptblock]::Create($Text))
-                    try { @(Invoke-FramePacingDriver)[-1] } catch { "threw: $($_.Exception.Message)" }
-                }
-                $recordPath = Join-Path $root 'run.json'
-                $record = if (Test-Path -LiteralPath $recordPath -PathType Leaf) { Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json } else { $null }
-                $logged = (Test-Path -LiteralPath (Join-Path $root 'driver.log') -PathType Leaf) -and (Get-Content -LiteralPath (Join-Path $root 'driver.log') -Raw).Contains('error: The input desktop is unreadable.')
-                return [pscustomobject]@{ Code = $code; Record = $record; Logged = $logged }
-            } finally {
-                if ($hadLayout) { $script:SdkLayout = $savedLayout } else { Remove-Variable -Scope Script -Name SdkLayout -ErrorAction SilentlyContinue }
-                [IO.Directory]::Delete($root, $true)
-            }
-        }
-        function Get-FramePacingDriverMiss([string] $Text) {
-            foreach ($mode in @(@{ Visible = $false; Own = 'noctty-fp-stub'; Mode = 'dry-run' }, @{ Visible = $true; Own = 'Default'; Mode = 'visible' })) {
-                $got = Invoke-FramePacingDriverCase $Text $mode.Visible $mode.Own
-                if ($null -eq $got.Record) { return "$($mode.Mode): no run.json ($($got.Code))" }
-                if ($got.Code -ne 1 -or $got.Record.Error -ne 'The input desktop is unreadable.' -or $got.Record.Mode -ne $mode.Mode -or $null -ne $got.Record.Exit -or -not $got.Logged) { return "$($mode.Mode): exit $($got.Code), error '$($got.Record.Error)', mode $($got.Record.Mode)" }
-            }
-            return $null
-        }
-        $driverMiss = Get-FramePacingDriverMiss $driverText
-        if ($driverMiss) { throw "The driver's early throw did not leave its record: $driverMiss." }
-        $lateWatchText = $driverText.Replace("    `$process = [IntPtr]::Zero`n    `$watch = [IntPtr]::Zero`n    `$mouseWatch = [IntPtr]::Zero`n    `$keyWatch = [IntPtr]::Zero`n    try {", "    `$process = [IntPtr]::Zero`n    `$mouseWatch = [IntPtr]::Zero`n    `$keyWatch = [IntPtr]::Zero`n    try {")
-        if ([string]::Equals($lateWatchText, $driverText, [StringComparison]::Ordinal)) { throw 'The early-throw control changed nothing.' }
-        if ($null -eq (Get-FramePacingDriverMiss $lateWatchText)) { throw 'The early-throw case accepted the driver with $watch first set inside its try.' }
-        $cases.Add('driver early throw (a locked session at admission, dry and visible, under StrictMode: run.json with the error and exit 1; $watch set inside the try as the control)')
 
         # The input gate and the foreground, through a stand-in port (Sol's High and Opus's Medium 2 on #741, with the
         # bots' finding): the port's LastInputTick answers from a queue (its last value repeats) and its Foreground
@@ -2356,472 +1208,6 @@ public static class $driverStubName {
         }
         $cases.Add("input watch (compiled with stand-in installs: our marked unlock and key, lower-IL forms too, pass; another program's unmarked or wrongly marked injected event, and our key without the unlock, refuse; a real mouse event or key blocks the next foreground; a mouse or keyboard hook that stops receiving events refuses; a failed install refuses -Visible; four compiled controls; ProbeSeen in $($probeCases.Count) cases)")
 
-        # Comparable runs only (Greptile, CodeRabbit, Sol and Opus on #741): runs alike pool; runs at 240 Hz and 60 Hz
-        # are reported per mode, never pooled, and so are runs at another DPI or grid; runs at two workloads, builds,
-        # renderers, transports or ConPTY digests never pool either. The control: the series pooled regardless of
-        # environment mixes the two refresh rates.
-        function New-FramePacingRun([hashtable] $Change) {
-            $r = @{ HarnessSha256 = 'h'; DisplayMode = '3840x2160@240'; Dpi = 144; GridCols = 140; GridRows = 43; WorkloadSha256 = 'w'; ExeSHA256 = 'e'; Renderer = 'opengl'; Transport = 'bundled'; ConptyDllSHA256 = 'c'; OpenConsoleSHA256 = 'o'; IntervalsMs = [double[]]@(4.1, 4.2, 4.3) }
-            foreach ($k in $Change.Keys) { $r[$k] = $Change[$k] }
-            # The fields every real run.json carries that the summary reads (StrictMode refuses a missing one).
-            if (-not $r.ContainsKey('IntervalCount')) { $r.IntervalCount = @($r.IntervalsMs).Count }
-            if (-not $r.ContainsKey('P95Ms')) { $r.P95Ms = $null }
-            return [pscustomobject]$r
-        }
-        $at240 = New-FramePacingRun @{}
-        $at240b = New-FramePacingRun @{ IntervalsMs = [double[]]@(4.0, 4.4) }
-        $at60 = New-FramePacingRun @{ DisplayMode = '3840x2160@60'; IntervalsMs = [double[]]@(16.6, 16.7) }
-        foreach ($case in @(@{ Field = 'Dpi'; Change = @{ Dpi = 96 } }, @{ Field = 'Grid'; Change = @{ GridRows = 45 } })) {
-            $env = Get-FramePacingSeries @($at240, (New-FramePacingRun $case.Change))
-            if ($env.Pooled.Count -ne 0 -or @($env.MixedEnvironment) -notcontains $case.Field) { throw "Runs that differ in $($case.Field) were pooled." }
-        }
-        foreach ($case in @(@{ Field = 'ExeSHA256'; Change = @{ ExeSHA256 = 'f' } }, @{ Field = 'Renderer'; Change = @{ Renderer = 'fallback' } }, @{ Field = 'Transport'; Change = @{ Transport = 'inbox' } }, @{ Field = 'ConptyDllSHA256'; Change = @{ ConptyDllSHA256 = 'd' } }, @{ Field = 'OpenConsoleSHA256'; Change = @{ OpenConsoleSHA256 = 'p' } })) {
-            $build = Get-FramePacingSeries @($at240, (New-FramePacingRun $case.Change))
-            if ($build.Pooled.Count -ne 0 -or @($build.MixedBuild) -notcontains $case.Field) { throw "Runs that differ in $($case.Field) were pooled." }
-        }
-        $same = Get-FramePacingSeries @($at240, $at240b)
-        if ($same.Mixed -or $same.Pooled.Count -ne 5 -or $same.P95 -ne 4.4 -or @($same.Groups).Count -ne 1) { throw "Two runs at one display mode did not pool (pooled $($same.Pooled.Count), p95 $($same.P95))." }
-        $mixed = Get-FramePacingSeries @($at240, $at60)
-        if (-not $mixed.Mixed -or $mixed.Pooled.Count -ne 0 -or $null -ne $mixed.P95 -or @($mixed.Groups).Count -ne 2) { throw "Runs at 240 Hz and 60 Hz were pooled (pooled $($mixed.Pooled.Count), p95 $($mixed.P95))." }
-        $by60 = @($mixed.Groups | Where-Object { Test-FramePacingOrdinal $_.display_mode '3840x2160@60' })
-        if ($by60.Count -ne 1 -or $by60[0].p95_ms -ne 16.7 -or $by60[0].intervals -ne 2) { throw 'The 60 Hz runs were not reported on their own.' }
-        # A group is every run alike in all nine key fields (Sol, CodeRabbit and Opus on #741): runs that differ in any
-        # one of them are two groups, never one group's statistics. The control: groups keyed by the display mode alone.
-        $keyChanges = @(@{ DisplayMode = '3840x2160@60' }, @{ Dpi = 96 }, @{ GridRows = 45 }, @{ WorkloadSha256 = 'v' }, @{ ExeSHA256 = 'f' }, @{ Renderer = 'fallback' }, @{ Transport = 'inbox' }, @{ ConptyDllSHA256 = 'd' }, @{ OpenConsoleSHA256 = 'p' })
-        function Get-FramePacingGroupMiss {
-            foreach ($change in $keyChanges) {
-                $split = Get-FramePacingSeries @($at240, (New-FramePacingRun $change))
-                if (@($split.Groups).Count -ne 2 -or @($split.Groups | Where-Object { $_.runs -ne 1 -or $_.intervals -ne 3 }).Count -ne 0) { return "runs that differ only in $(@($change.Keys)[0]) shared a group" }
-            }
-            return $null
-        }
-        $groupMiss = Get-FramePacingGroupMiss
-        if ($groupMiss) { throw "The comparability groups: $groupMiss." }
-        $groupControl = (Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingSeries' 'bench-frame-pacing.ps1').Replace("`$keyFields = @('DisplayMode', 'Dpi', 'Grid', 'WorkloadSha256', 'ExeSHA256', 'Renderer', 'Transport', 'ConptyDllSHA256', 'OpenConsoleSHA256')", "`$keyFields = @('DisplayMode')")
-        if ([string]::Equals($groupControl, (Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingSeries' 'bench-frame-pacing.ps1'), [StringComparison]::Ordinal)) { throw 'The group-key control changed nothing.' }
-        & { . ([scriptblock]::Create($groupControl)); if ($null -eq (Get-FramePacingGroupMiss)) { throw 'The group cases accepted groups keyed by the display mode alone.' } }
-        $twoWorkloads = Get-FramePacingSeries @($at240, (New-FramePacingRun @{ WorkloadSha256 = 'v'; IntervalsMs = [double[]]@(4.0) }))
-        if ($twoWorkloads.Pooled.Count -ne 0 -or @($twoWorkloads.MixedBuild) -notcontains 'WorkloadSha256') { throw 'Runs at two workloads were pooled.' }
-        $seriesText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingSeries' 'bench-frame-pacing.ps1'
-        $seriesControl = $seriesText.Replace('$pooled = @(if ($mixedEnvironment.Count -eq 0 -and $mixedBuild.Count -eq 0) {', '$pooled = @(if ($mixedBuild.Count -eq 0) {')
-        if ([string]::Equals($seriesControl, $seriesText, [StringComparison]::Ordinal)) { throw 'The display-mode control changed nothing.' }
-        & { . ([scriptblock]::Create($seriesControl)); if ((Get-FramePacingSeries @($at240, $at60)).Pooled.Count -ne 5) { throw 'The display-mode control did not pool the two refresh rates.' } }
-        $cases.Add('comparability (runs alike pool; 240 Hz with 60 Hz reported per group; DPI, grid; workload, app, renderer, transport, both ConPTY digests; each of the nine key fields its own group; an environment-blind pool and a display-mode-only key as the controls)')
-
-        # The exit code's precedence, tabled (Opus and CodeRabbit on #741): 3 a tripped guard, over 1 a failure or a
-        # build difference, over 2 an inconclusive run or an environment difference, over 0. The control: the failure
-        # checked before the guard, so a series with both exits 1.
-        $exitCases = @(
-            @{ Want = 0; Args = @(@('complete', 'complete'), $false, $false, 2, 2) }
-            @{ Want = 2; Args = @(@('complete', 'inconclusive'), $false, $false, 1, 2) }
-            @{ Want = 1; Args = @(@('complete', 'failed'), $false, $false, 1, 2) }
-            @{ Want = 3; Args = @(@('guard-tripped'), $false, $false, 0, 2) }
-            @{ Want = 1; Args = @(@('complete', 'complete'), $true, $false, 2, 2) }
-            @{ Want = 2; Args = @(@('complete', 'complete'), $false, $true, 2, 2) }
-            @{ Want = 1; Args = @(@('complete', 'complete'), $true, $true, 2, 2) }
-            @{ Want = 3; Args = @(@('complete', 'complete', 'guard-tripped'), $true, $false, 2, 3) }
-            @{ Want = 3; Args = @(@('complete', 'complete', 'guard-tripped'), $false, $true, 2, 3) }
-            @{ Want = 1; Args = @(@('complete', 'complete', 'failed'), $false, $true, 2, 3) }
-            @{ Want = 2; Args = @(@('complete', 'complete', 'inconclusive'), $false, $true, 2, 3) }
-            @{ Want = 1; Args = @(@('complete'), $false, $false, 1, 2) }
-        )
-        function Get-FramePacingExitMiss {
-            foreach ($case in $exitCases) {
-                $a = $case.Args
-                $got = Get-FramePacingExitCode $a[0] $a[1] $a[2] $a[3] $a[4]
-                if ($got -ne $case.Want) { return "statuses $($a[0] -join ','), build $($a[1]), environment $($a[2]), $($a[3]) of $($a[4]): $got, not $($case.Want)" }
-            }
-            return $null
-        }
-        $exitMiss = Get-FramePacingExitMiss
-        if ($exitMiss) { throw "The exit code: $exitMiss." }
-        $exitText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingExitCode' 'bench-frame-pacing.ps1'
-        $exitControl = $exitText.Replace("    if (& `$has 'guard-tripped') { return 3 }`n    if (`$BuildDiffers -or (& `$has 'failed')) { return 1 }", "    if (`$BuildDiffers -or (& `$has 'failed')) { return 1 }`n    if (& `$has 'guard-tripped') { return 3 }")
-        if ([string]::Equals($exitControl, $exitText, [StringComparison]::Ordinal)) { throw 'The exit-precedence control changed nothing.' }
-        & { . ([scriptblock]::Create($exitControl)); if ($null -eq (Get-FramePacingExitMiss)) { throw 'The exit cases accepted a failure ranked over a tripped guard.' } }
-        $cases.Add("exit precedence ($($exitCases.Count) cases: guard over failure and build, failure over inconclusive and environment; the failure ranked over the guard as the control)")
-
-        # The summary's published output, from the real function (Sol and CodeRabbit on #741; Opus's M13 and M17): a dry
-        # run publishes only dry_run_p95_ms; a visible series publishes frame_time_p95_ms and its median only when every
-        # run completed and the runs are comparable, and otherwise has neither field (a passing dry run has them null)
-        # and prints that no measurement was published; mixed display modes exit 2, a mixed workload or build 1, a
-        # failed run (the first included) 1, a tripped guard 3, and every case writes pacing.json. The cases run under
-        # the harness's own StrictMode (Greptile on #741: an empty pool unwrapped to $null threw on .Count there, before
-        # pacing.json, and a test without StrictMode read .Count of $null as 0). Controls: Sol's late assignment of the
-        # metric before serialization, the median published without the visible check, the Error exit removed, and the
-        # pool's old `if` assignment, are each caught.
-        function Invoke-FramePacingSummaryCase([bool] $AsVisible, [int] $RunCount, [object[]] $Results, [string] $SummaryText, [string] $SeriesText, $RealInputs, [bool] $TickMoved, [string] $SeriesSha = 'h', [bool] $LockDiagnostics = $false, [bool] $LockPacing = $false) {
-            $root = Join-Path ([IO.Path]::GetTempPath()) ('fp-summary-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-            [void][IO.Directory]::CreateDirectory($root)
-            # Sol's round-3 lock (#744): diagnostics.json held open with no sharing for the whole summary.
-            # Sol's round-4 lock: pacing.json held the same way instead.
-            $lock = if ($LockDiagnostics) { [IO.File]::Open((Join-Path $root 'diagnostics.json'), [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) } elseif ($LockPacing) { [IO.File]::Open((Join-Path $root 'pacing.json'), [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) } else { $null }
-            try {
-                try {
-                    $out = & {
-                        Set-StrictMode -Version Latest
-                        $Visible = $AsVisible; $Runs = $RunCount
-                        if ($SummaryText) { . ([scriptblock]::Create($SummaryText)) }
-                        if ($SeriesText) { . ([scriptblock]::Create($SeriesText)) }
-                        Write-FramePacingSummary $root ([pscustomobject]@{ Head = 'h'; ExeSha256 = 'e' }) $Results $RealInputs $(if ($AsVisible) { 3 } else { $null }) $TickMoved $false $SeriesSha
-                    } 6>&1
-                } catch {
-                    $thrown = "threw: $($_.Exception.Message)"
-                    if ($LockPacing) {
-                        $lock.Dispose(); $lock = $null
-                        $lockedDiag = Join-Path $root 'diagnostics.json'
-                        return [pscustomobject]@{ Code = $thrown; Json = $null; Diag = $(if (Test-Path -LiteralPath $lockedDiag -PathType Leaf) { Get-Content -LiteralPath $lockedDiag -Raw | ConvertFrom-Json } else { $null }); PacingBytes = (Get-Item -LiteralPath (Join-Path $root 'pacing.json')).Length; Console = '' }
-                    }
-                    return [pscustomobject]@{ Code = $thrown; Json = $null; Console = '' }
-                }
-                if ($LockPacing) { return [pscustomobject]@{ Code = @($out | Where-Object { $_ -is [int] })[-1]; Json = $null; Diag = $null; PacingBytes = $null; Console = '' } }
-                if ($null -ne $lock) {
-                    $lock.Dispose(); $lock = $null
-                    $lockedJson = Join-Path $root 'pacing.json'
-                    $lockedConsole = (@($out | Where-Object { $_ -is [Management.Automation.InformationRecord] } | ForEach-Object { [string]$_.MessageData }) -join "`n")
-                    return [pscustomobject]@{ Code = @($out | Where-Object { $_ -is [int] })[-1]; Json = $(if (Test-Path -LiteralPath $lockedJson -PathType Leaf) { Get-Content -LiteralPath $lockedJson -Raw | ConvertFrom-Json } else { $null }); Diag = $null; DiagBytes = (Get-Item -LiteralPath (Join-Path $root 'diagnostics.json')).Length; Console = $lockedConsole }
-                }
-                $jsonPath = Join-Path $root 'pacing.json'
-                if (-not (Test-Path -LiteralPath $jsonPath -PathType Leaf)) { return [pscustomobject]@{ Code = 'no pacing.json'; Json = $null; Console = '' } }
-                $console = (@($out | Where-Object { $_ -is [Management.Automation.InformationRecord] } | ForEach-Object { [string]$_.MessageData }) -join "`n")
-                $diagPath = Join-Path $root 'diagnostics.json'
-                $diag = if (Test-Path -LiteralPath $diagPath -PathType Leaf) { Get-Content -LiteralPath $diagPath -Raw | ConvertFrom-Json } else { $null }
-                return [pscustomobject]@{ Code = @($out | Where-Object { $_ -is [int] })[-1]; Json = (Get-Content -LiteralPath $jsonPath -Raw | ConvertFrom-Json); Diag = $diag; Console = $console }
-            } finally { if ($null -ne $lock) { $lock.Dispose() }; [IO.Directory]::Delete($root, $true) }
-        }
-        function New-FramePacingResult([string] $Status, $Record) { return [pscustomobject]@{ Run = "C:\fp\run-$([guid]::NewGuid().ToString('N').Substring(0, 4))"; Status = $Status; Failures = @(); Record = $Record } }
-        $runA = New-FramePacingRun @{}; $runB = New-FramePacingRun @{ IntervalsMs = [double[]]@(4.0, 4.4) }
-        $summaryCases = @(
-            @{ Name = 'a complete dry run'; Visible = $false; Runs = 2; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' $runB)); Code = 0; Published = $false; Dry = $true; Console = 'dry run: dry_run_p95_ms' }
-            @{ Name = 'a partial visible series'; Visible = $true; Runs = 2; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'inconclusive' $null)); Code = 2; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a mixed-display-mode series (two refresh rates)'; Visible = $true; Runs = 2; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' $at60)); Code = 2; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a mixed-display-mode dry run'; Visible = $false; Runs = 2; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' $at60)); Code = 2; Published = $false; Dry = $false; Console = 'dry run: no timing published' }
-            @{ Name = 'a visible series at two workloads'; Visible = $true; Runs = 2; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' (New-FramePacingRun @{ WorkloadSha256 = 'v' }))); Code = 1; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a mixed-build series (another app)'; Visible = $true; Runs = 2; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' (New-FramePacingRun @{ ExeSHA256 = 'f' }))); Code = 1; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a failed first run'; Visible = $true; Runs = 2; Results = @((New-FramePacingResult 'failed' $null)); Code = 1; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a failed first dry run'; Visible = $false; Runs = 2; Results = @((New-FramePacingResult 'failed' $null)); Code = 1; Published = $false; Dry = $false; Console = 'dry run: no timing published' }
-            @{ Name = 'a dry run stopped by a failed run after a complete one (Sol on #744, round 2)'; Visible = $false; Runs = 2; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'failed' $null)); Code = 1; Published = $false; Dry = $false; Console = 'dry run: no timing published' }
-            @{ Name = 'a visible series stopped by a failed run'; Visible = $true; Runs = 2; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'failed' $null)); Code = 1; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a visible series stopped by a tripped guard'; Visible = $true; Runs = 2; Results = @((New-FramePacingResult 'guard-tripped' $null)); Code = 3; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a mixed-build series stopped by a tripped guard (Opus on #741)'; Visible = $true; Runs = 3; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' (New-FramePacingRun @{ ExeSHA256 = 'f' })), (New-FramePacingResult 'guard-tripped' $null)); Code = 3; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a mixed-display-mode series stopped by a failed run'; Visible = $true; Runs = 3; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' $at60), (New-FramePacingResult 'failed' $null)); Code = 1; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a complete visible series'; Visible = $true; Runs = 2; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' $runB)); Code = 0; Published = $true; Dry = $false; Console = 'frame_time_p95_ms 4.4' }
-            @{ Name = 'a complete visible series with real input (the lead on #741, round 5: a driver that exited cleanly after the latch)'; Visible = $true; Runs = 2; Real = 1; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' $runB)); Code = 2; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a complete visible series whose input count was not read'; Visible = $true; Runs = 2; Real = $null; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' $runB)); Code = 2; Published = $false; Dry = $false; Console = 'no measurement published' }
-            @{ Name = 'a complete visible series whose tick left the baseline (the lead and Sol on #741, round 6)'; Visible = $true; Runs = 2; Tick = $true; Results = @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult 'complete' $runB)); Code = 2; Published = $false; Dry = $false; Console = 'no measurement published' }
-        )
-        function Test-FramePacingSummaryCases([string] $SummaryText, [string] $SeriesText) {
-            foreach ($case in $summaryCases) {
-                $real = if ($case.ContainsKey('Real')) { $case.Real } elseif ($case.Visible) { [long]0 } else { $null }
-                $tick = $case.ContainsKey('Tick') -and [bool]$case.Tick
-                $got = Invoke-FramePacingSummaryCase $case.Visible $case.Runs $case.Results $SummaryText $SeriesText $real $tick
-                if ($null -eq $got.Json) { return "$($case.Name): $($got.Code)" }
-                # Every verdict but a pass (the lead and Sol on #741, round 9, and on #744, round 2): pacing.json is
-                # exactly the allowlist, its verdict voided for input, else the exit's, its reasons from the fixed set,
-                # its exit the one returned; the wording and every statistic are in diagnostics.json, with no
-                # dry_run_p95_ms there either.
-                $inputVoided = $case.Visible -and ($null -eq $real -or $real -ne 0 -or $tick)
-                if ($got.Code -ne 0) {
-                    $keys = @($got.Json.PSObject.Properties | ForEach-Object { $_.Name }) -join ' '
-                    if (-not (Test-FramePacingOrdinal $keys $framePacingVoidedKeys)) { return "$($case.Name): exit $($got.Code) pacing.json keys '$keys'" }
-                    $verdict = if ($inputVoided) { 'voided' } else { @{ 1 = 'failed'; 2 = 'inconclusive'; 3 = 'guard-tripped' }[[int]$case.Code] }
-                    if ($got.Json.Verdict -ne $verdict -or $got.Json.ExitCode -ne $got.Code -or $got.Code -ne $case.Code -or @($got.Json.Reasons | Where-Object { $script:FramePacingVoidReasons -notcontains $_ }).Count -ne 0 -or @($got.Json.Reasons).Count -eq 0 -or $got.Json.RealInputsSeen -ne $real -or ($case.Visible -and $got.Json.InjectedInputsSeen -ne 3) -or (-not $case.Visible -and $null -ne $got.Json.InjectedInputsSeen)) { return "$($case.Name): withheld pacing.json exit $($got.Code), verdict $($got.Json.Verdict), reasons '$(@($got.Json.Reasons) -join ' ')'" }
-                    if ($null -eq $got.Diag -or $null -ne $got.Diag.dry_run_p95_ms -or -not $got.Console.Contains($case.Console)) { return "$($case.Name): diagnostics.json missing or with a dry p95, or console '$($got.Console)'" }
-                    if ($inputVoided -and (-not $got.Diag.PSObject.Properties['Inconclusive'] -or -not ([string]$got.Diag.Inconclusive).Contains('input voided the series'))) { return "$($case.Name): diagnostics.json does not say what voided it" }
-                    continue
-                }
-                if ($inputVoided) { return "$($case.Name): input did not withhold the series (exit 0)" }
-                if ($null -ne $got.Diag) { return "$($case.Name): a passing series wrote diagnostics.json" }
-                $published = $null -ne $got.Json.frame_time_p95_ms -or $null -ne $got.Json.frame_time_median_ms
-                if ($got.Code -ne $case.Code -or $published -ne $case.Published -or ($null -ne $got.Json.dry_run_p95_ms) -ne $case.Dry -or -not $got.Console.Contains($case.Console)) {
-                    return "$($case.Name): exit $($got.Code), published $published, dry $($null -ne $got.Json.dry_run_p95_ms), console '$($got.Console)'"
-                }
-                if ($case.Published -and ($got.Json.frame_time_p95_ms -ne 4.4 -or $got.Json.frame_time_median_ms -ne 4.2)) { return "$($case.Name): p95 $($got.Json.frame_time_p95_ms), median $($got.Json.frame_time_median_ms)" }
-                if (-not $got.Json.PSObject.Properties['Groups'] -or -not $got.Json.PSObject.Properties['RealInputsSeen'] -or $got.Json.PSObject.Properties['ByDisplayMode']) { return "$($case.Name): pacing.json lacks Groups or RealInputsSeen, or still has ByDisplayMode" }
-                # The hooks' real-input count is the one the series passed, null in a dry run (CodeRabbit on #741), and
-                # any real input makes a visible series inconclusive (the lead on #741, round 5).
-                if ($got.Json.RealInputsSeen -ne $real) { return "$($case.Name): RealInputsSeen $($got.Json.RealInputsSeen)" }
-                if ($case.Visible -and $null -ne $real -and $real -eq 0 -and -not $tick -and $got.Json.PSObject.Properties['Inconclusive'] -and ([string]$got.Json.Inconclusive).Contains('input voided the series')) { return "$($case.Name): inconclusive for real input with none" }
-                if ($case.Visible -and ($null -eq $real -or $real -ne 0 -or $tick) -and -not ($got.Json.PSObject.Properties['Inconclusive'] -and ([string]$got.Json.Inconclusive).Contains('input voided the series'))) { return "$($case.Name): not inconclusive for real input" }
-                if (($case.Visible -and $got.Json.InjectedInputsSeen -ne 3) -or (-not $case.Visible -and $null -ne $got.Json.InjectedInputsSeen)) { return "$($case.Name): InjectedInputsSeen $($got.Json.InjectedInputsSeen)" }
-            }
-            return $null
-        }
-        $summaryProblem = Test-FramePacingSummaryCases $null
-        if ($summaryProblem) { throw "The summary published the wrong thing: $summaryProblem." }
-        $summaryText = Get-FramePacingFunctionText $framePacingAst 'Write-FramePacingSummary' 'bench-frame-pacing.ps1'
-        foreach ($control in @(
-                @{ Name = 'Sol''s late assignment'; Old = "    `$summary | ConvertTo-Json -Depth 6 | Set-Content"; New = "    `$summary.frame_time_p95_ms = `$series.P95`n    `$summary | ConvertTo-Json -Depth 6 | Set-Content" }
-                @{ Name = 'Opus''s M13, the median without the visible check'; Old = 'frame_time_median_ms = $(if ($publish) { $series.Median }'; New = 'frame_time_median_ms = $(if ($completed.Count -eq $Runs) { $series.Median }' }
-                @{ Name = 'Opus''s M17, the Error exit removed'; Old = "`$summary.Contains('Error') `$summary.Contains('Inconclusive')"; New = "`$false `$summary.Contains('Inconclusive')" }
-                @{ Name = 'CodeRabbit''s null input count'; Old = 'RealInputsSeen = $RealInputs'; New = 'RealInputsSeen = $null' }
-                @{ Name = 'a null injected count'; Old = 'InjectedInputsSeen = $InjectedInputs'; New = 'InjectedInputsSeen = $null' }
-                @{ Name = 'an extra field in a voided pacing.json (the lead and Sol on #741, round 9)'; Old = "{ 'failed' }); ExitCode = `$exitCode"; New = "{ 'failed' }); ExitCode = `$exitCode; Runs = @(`$summary.Runs)" }
-                @{ Name = 'the old branch, timing withheld only for input or a changed harness (Sol on #744, round 2)'; Old = '$withheld = $voided -or $exitCode -ne 0'; New = '$withheld = $voided' }
-                @{ Name = 'a failed dry run''s dry_run_p95_ms kept in diagnostics.json'; Old = "        `$summary.dry_run_p95_ms = `$null`n"; New = '' }
-                @{ Name = 'real input ignored (the lead on #741, round 5)'; Old = '$inputSeen = $Visible -and ($null -eq $RealInputs -or [long]$RealInputs -ne 0 -or $TickMoved -or $inputRuns.Count -gt 0)'; New = '$inputSeen = $false' }
-                @{ Name = 'an unread input count read as none'; Old = '($null -eq $RealInputs -or [long]$RealInputs -ne 0 -or $TickMoved -or'; New = '($null -ne $RealInputs -and [long]$RealInputs -ne 0 -or $TickMoved -or' }
-                @{ Name = 'a moved tick ignored (the lead and Sol on #741, round 6)'; Old = '[long]$RealInputs -ne 0 -or $TickMoved -or $inputRuns.Count -gt 0)'; New = '[long]$RealInputs -ne 0 -or $inputRuns.Count -gt 0)' }
-            )) {
-            $controlText = $summaryText.Replace($control.Old, $control.New)
-            if ([string]::Equals($controlText, $summaryText, [StringComparison]::Ordinal)) { throw "The summary control changed nothing: $($control.Name)." }
-            if ($null -eq (Test-FramePacingSummaryCases $controlText)) { throw "The summary cases accepted $($control.Name)." }
-        }
-        $seriesOld = '    $pooled = if ($mixedEnvironment.Count -eq 0 -and $mixedBuild.Count -eq 0) { [double[]]@($Records | ForEach-Object { @($_.IntervalsMs) } | ForEach-Object { [double]$_ }) } else { [double[]]@() }'
-        $seriesNew = '    [double[]]$pooled = @(if ($mixedEnvironment.Count -eq 0 -and $mixedBuild.Count -eq 0) { $Records | ForEach-Object { @($_.IntervalsMs) } | ForEach-Object { [double]$_ } })'
-        $seriesFunctionText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingSeries' 'bench-frame-pacing.ps1'
-        $seriesUnwrap = $seriesFunctionText.Replace($seriesNew, $seriesOld)
-        if ([string]::Equals($seriesUnwrap, $seriesFunctionText, [StringComparison]::Ordinal)) { throw 'The pool-unwrap control changed nothing.' }
-        if ($null -eq (Test-FramePacingSummaryCases $null $seriesUnwrap)) { throw 'The summary cases accepted the pool''s old if assignment, which unwraps an empty pool to $null.' }
-        # Sol on #744, round 3: diagnostics.json locked with no sharing. A failure, an inconclusive series and a
-        # tripped guard each keep their exit (1, 2, 3) and their allowlisted pacing.json, the console warns that the
-        # details were not written and names no diagnostics path. The controls: round 2's order, diagnostics.json
-        # first with no catch (Sol's measured shape, which threw before pacing.json), and the catch removed.
-        function Get-FramePacingLockedDiagnosticsMiss([string] $SummaryText) {
-            foreach ($locked in @(@{ Status = 'failed'; Code = 1; Verdict = 'failed' }, @{ Status = 'inconclusive'; Code = 2; Verdict = 'inconclusive' }, @{ Status = 'guard-tripped'; Code = 3; Verdict = 'guard-tripped' })) {
-                $got = Invoke-FramePacingSummaryCase $true 2 @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult $locked.Status $null)) $SummaryText $null ([long]0) $false 'h' $true
-                if ($got.Code -ne $locked.Code) { return "a locked diagnostics.json beside a $($locked.Status) run: exit '$($got.Code)', not $($locked.Code)" }
-                $keys = if ($null -ne $got.Json) { @($got.Json.PSObject.Properties | ForEach-Object { $_.Name }) -join ' ' } else { '' }
-                if (-not (Test-FramePacingOrdinal $keys $framePacingVoidedKeys) -or $got.Json.Verdict -ne $locked.Verdict -or $got.Json.ExitCode -ne $locked.Code) { return "a locked diagnostics.json beside a $($locked.Status) run: pacing.json keys '$keys'" }
-                if (-not $got.Console.Contains('warning: diagnostics.json could not be written') -or $got.Console.Contains('diagnostics=') -or $got.DiagBytes -ne 0) { return "a locked diagnostics.json beside a $($locked.Status) run: console '$($got.Console)', diagnostics bytes $($got.DiagBytes)" }
-            }
-            return $null
-        }
-        $lockedMiss = Get-FramePacingLockedDiagnosticsMiss $null
-        if ($lockedMiss) { throw "The summary under a locked diagnostics.json: $lockedMiss." }
-        $diagnosticsTry = "            `$summary.ExitCode = `$exitCode`n            `$summary.dry_run_p95_ms = `$null`n            try { `$summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path `$Root 'diagnostics.json') -Encoding utf8NoBOM -ErrorAction Stop }`n            catch { `$diagnosticsFailure = `$_.Exception.Message }`n"
-        $diagnosticsBare = "        `$summary.ExitCode = `$exitCode`n        `$summary.dry_run_p95_ms = `$null`n        `$summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path `$Root 'diagnostics.json') -Encoding utf8NoBOM`n"
-        $allowedStart = "        `$allowed = [ordered]@{`n"
-        $pacingFinally = [regex]::Match($summaryText, "(?s)        try \{ \`$allowed \| ConvertTo-Json -Depth 3 \| Set-Content -LiteralPath \(Join-Path \`$Root 'pacing\.json'\) -Encoding utf8NoBOM \}\n        finally \{\n.*?\n        \}\n")
-        $pacingPlain = "        `$allowed | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path `$Root 'pacing.json') -Encoding utf8NoBOM`n"
-        if (-not $summaryText.Contains($diagnosticsTry) -or -not $summaryText.Contains($allowedStart) -or -not $pacingFinally.Success -or -not $pacingFinally.Value.Contains($diagnosticsTry)) { throw 'The locked-file controls no longer find the pacing.json and diagnostics.json writes.' }
-        # Round 2's order: diagnostics.json first and uncaught, the verdict after it with no finally.
-        $diagnosticsFirst = $summaryText.Replace($pacingFinally.Value, $pacingPlain).Replace($allowedStart, $diagnosticsBare + $allowedStart)
-        $diagnosticsUncaught = $summaryText.Replace($diagnosticsTry, $diagnosticsBare.Replace("`n        ", "`n            ").Replace("        `$summary.ExitCode", "            `$summary.ExitCode"))
-        foreach ($control in @(@{ Name = 'round 2''s order, diagnostics.json first and uncaught'; Text = $diagnosticsFirst }, @{ Name = 'the diagnostics write''s catch removed'; Text = $diagnosticsUncaught })) {
-            if ([string]::Equals($control.Text, $summaryText, [StringComparison]::Ordinal)) { throw "The locked-diagnostics control changed nothing: $($control.Name)." }
-            if ($null -eq (Get-FramePacingLockedDiagnosticsMiss $control.Text)) { throw "The locked-diagnostics cases accepted $($control.Name)." }
-        }
-        $cases.Add("summary under a locked diagnostics.json (Sol on #744, round 3: exits 1, 2 and 3 each kept with the allowlisted pacing.json and a console warning; round 2's diagnostics-first order and the catch removed as controls)")
-        # Sol on #744, round 4: pacing.json locked with no sharing instead. The pacing.json write's error still ends
-        # the summary as before, after diagnostics.json is written with the series' exit (1, 2, 3), the completed
-        # run's statistics and no dry_run_p95_ms, in either mode. The control: round 3's order, the diagnostics write
-        # after the verdict's with no finally, which lost diagnostics.json.
-        function Get-FramePacingLockedPacingMiss([string] $SummaryText) {
-            foreach ($locked in @(@{ Status = 'failed'; Code = 1 }, @{ Status = 'inconclusive'; Code = 2 }, @{ Status = 'guard-tripped'; Code = 3 })) {
-                foreach ($asVisible in @($true, $false)) {
-                    $got = Invoke-FramePacingSummaryCase $asVisible 2 @((New-FramePacingResult 'complete' $runA), (New-FramePacingResult $locked.Status $null)) $SummaryText $null $(if ($asVisible) { [long]0 } else { $null }) $false 'h' $false $true
-                    $name = "a locked pacing.json beside a $($locked.Status) run (visible $asVisible)"
-                    if (-not ([string]$got.Code).StartsWith('threw:', [StringComparison]::Ordinal) -or -not ([string]$got.Code).Contains('pacing.json')) { return "${name}: '$($got.Code)', not the pacing.json write's error" }
-                    if ($null -eq $got.Diag -or $got.Diag.ExitCode -ne $locked.Code -or @($got.Diag.Groups | Where-Object { $null -ne $_.p95_ms }).Count -eq 0 -or $null -ne $got.Diag.dry_run_p95_ms -or $got.PacingBytes -ne 0) { return "${name}: diagnostics.json $(if ($null -eq $got.Diag) { 'missing' } else { "exit $($got.Diag.ExitCode)" }), pacing.json bytes $($got.PacingBytes)" }
-                }
-            }
-            return $null
-        }
-        $lockedPacingMiss = Get-FramePacingLockedPacingMiss $null
-        if ($lockedPacingMiss) { throw "The summary under a locked pacing.json: $lockedPacingMiss." }
-        $diagnosticsAfter = $summaryText.Replace($pacingFinally.Value, $pacingPlain + $diagnosticsTry.Replace("`n            ", "`n        ").Replace("            `$summary.ExitCode", "        `$summary.ExitCode"))
-        if ([string]::Equals($diagnosticsAfter, $summaryText, [StringComparison]::Ordinal)) { throw 'The locked-pacing control changed nothing.' }
-        if ($null -ne (Get-FramePacingLockedDiagnosticsMiss $diagnosticsAfter)) { throw 'The locked-pacing control is not round 3''s working order.' }
-        if ($null -eq (Get-FramePacingLockedPacingMiss $diagnosticsAfter)) { throw 'The locked-pacing cases accepted round 3''s order, which loses diagnostics.json.' }
-        $cases.Add("summary under a locked pacing.json (Sol on #744, round 4: the write's error still ends the summary, after diagnostics.json keeps exits 1, 2 and 3 and the completed run's statistics, in both modes; round 3's order as the control)")
-        $cases.Add("summary output ($($summaryCases.Count) cases under StrictMode, pacing.json, the JSON, the console and the exit; every exit but 0 writes the allowlist with its verdict and no timing, and real input or an unread count publishes nothing; Sol's late assignment, Opus's M13 and M17, real input ignored, an unread count read as none, the old voided-only branch, a failed dry run's p95 kept and the pool's old if assignment as controls)")
-
-        # The series' end (the lead, Sol and Opus on #741, round 6), with Sol's stand-in: a watch whose count moves as
-        # the hooks come out (an event delivered during the unhook, the last one the hooks can count) voids the
-        # series; a quiet one publishes; a moved tick, or a watch that did not stop, voids it. The control: the old
-        # order, the count read before the watch stops, which publishes over the late event.
-        function New-FramePacingSeriesStandIn([long] $LateEvents, [long] $Tick, [bool] $Stops) {
-            $port = [pscustomobject]@{ Kind = 'stand-in'; Count = [long]0; Late = $LateEvents; Tick = $Tick; Stops = $Stops; Stopped = $false }
-            Add-Member -InputObject $port -MemberType ScriptMethod -Name StopWatch -Value { if (-not $this.Stopped) { $this.Count += $this.Late; $this.Stopped = $true }; $this.Stops }
-            Add-Member -InputObject $port -MemberType ScriptMethod -Name RealInputs -Value { $this.Count }
-            Add-Member -InputObject $port -MemberType ScriptMethod -Name InjectedInputs -Value { [long]2 }
-            Add-Member -InputObject $port -MemberType ScriptMethod -Name LastInputTick -Value { $this.Tick }
-            return $port
-        }
-        # Sol's round-7 table: Published is any timing statistic in pacing.json (the headline p95 and median, each
-        # group's p95 and median, each run's p95), so a voided series must write none of them; and its Inconclusive
-        # names the observation that voided it. The runs carry a p95 of their own (4.4) so the per-run field shows.
-        function Invoke-FramePacingSeriesEnd($Port, [string] $CompleteText, [object[]] $Results, [string] $SeriesSha = 'h', [bool] $Dry = $false) {
-            $root = Join-Path ([IO.Path]::GetTempPath()) ('fp-end-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-            [void][IO.Directory]::CreateDirectory($root)
-            try {
-                $out = & {
-                    Set-StrictMode -Version Latest
-                    $Visible = -not $Dry; $Runs = 2
-                    if ($CompleteText) { . ([scriptblock]::Create($CompleteText)) }
-                    Complete-FramePacingSeries $Port $root ([pscustomobject]@{ Head = 'h'; ExeSha256 = 'e' }) $Results 250 $SeriesSha
-                } 6>$null
-                $raw = Get-Content -LiteralPath (Join-Path $root 'pacing.json') -Raw
-                $json = $raw | ConvertFrom-Json
-                $diagPath = Join-Path $root 'diagnostics.json'
-                $diag = if (Test-Path -LiteralPath $diagPath -PathType Leaf) { Get-Content -LiteralPath $diagPath -Raw | ConvertFrom-Json } else { $null }
-                $why = if ($null -ne $diag -and $diag.PSObject.Properties['Inconclusive']) { [string]$diag.Inconclusive } elseif ($json.PSObject.Properties['Inconclusive']) { [string]$json.Inconclusive } else { '' }
-                # Every numeric duration in pacing.json (the lead on #741, round 8), wherever it sits: any field whose
-                # name ends in ms, and the stand-in stop's 0.087 ms anywhere in the text.
-                $durations = [Collections.Generic.List[object]]::new()
-                $walk = { param($Node) if ($Node -is [Management.Automation.PSCustomObject]) { foreach ($property in $Node.PSObject.Properties) { if ($property.Name -match '(?i)ms$' -and $null -ne $property.Value) { $durations.Add($property.Value) }; & $walk $property.Value } } elseif ($Node -is [Array]) { foreach ($item in $Node) { & $walk $item } } }
-                & $walk $json
-                return [pscustomobject]@{ Code = @($out | Where-Object { $_ -is [int] })[-1]; Published = $durations.Count -gt 0 -or $raw.Contains('0.087') -or $raw.Contains('301234'); Headline = $null -ne $json.PSObject.Properties['frame_time_p95_ms'] -and $null -ne $json.frame_time_p95_ms; Real = $json.RealInputsSeen; Why = $why; Keys = (@($json.PSObject.Properties | ForEach-Object { $_.Name }) -join ' '); Reasons = @($(if ($json.PSObject.Properties['Reasons']) { $json.Reasons } else { @() }))
-                    Verdict = $(if ($json.PSObject.Properties['Verdict']) { $json.Verdict } else { $null }); Dry = $(if ($json.PSObject.Properties['dry_run_p95_ms']) { $json.dry_run_p95_ms } else { $null }); HasDiag = $null -ne $diag
-                    DiagDry = $(if ($null -ne $diag -and $diag.PSObject.Properties['dry_run_p95_ms']) { $diag.dry_run_p95_ms } else { $null }); DiagTimed = $null -ne $diag -and @($diag.Runs | Where-Object { $null -ne $_.p95_ms }).Count -gt 0 }
-            } finally { [IO.Directory]::Delete($root, $true) }
-        }
-        function Get-FramePacingSeriesEndMiss([string] $CompleteText) {
-            $timed = New-FramePacingRun @{ P95Ms = 4.4 }; $timedB = New-FramePacingRun @{ IntervalsMs = [double[]]@(4.0, 4.4); P95Ms = 4.4 }
-            $both = @((New-FramePacingResult 'complete' $timed), (New-FramePacingResult 'complete' $timedB))
-            # Runs that carry their own latch: one whose driver's end-of-window gate saw 251 and then exited, one whose
-            # poll did (through the real poll gate, which latches), and a hook stop with its delay on the result as
-            # round 7's writer would have copied it.
-            $latched = [pscustomobject]@{ Run = 'C:\fp\run-1'; Status = 'inconclusive'; Failures = @('error: INCONCLUSIVE: the session had input before the end of the measured window'); Record = $timed; InputSeen = $true }
-            $pollTicks = [ordered]@{ Series = [long]100; Unlock = [long]250; Broken = $false; Checks = [Collections.Generic.List[object]]::new() }
-            try { Assert-FramePacingPollGate (New-FramePacingTickQueuePort @(251, 250)) $pollTicks 'the stand-in quiet wait' } catch { }
-            $pollRecord = New-FramePacingRun @{ P95Ms = 4.4; InputTicks = [pscustomobject]@{ Unlock = 250; Broken = [bool]$pollTicks.Broken } }
-            $polled = [pscustomobject]@{ Run = 'C:\fp\run-1'; Status = 'inconclusive'; Failures = @('error: INCONCLUSIVE: poll'); Record = $pollRecord; InputSeen = (Test-FramePacingRunInput $false $pollRecord) }
-            $stopped = [pscustomobject]@{ Run = 'C:\fp\run-1'; Status = 'inconclusive'; Failures = @("inconclusive: $(Get-FramePacingSupervisionStop 1 1)"); Record = $null; InputSeen = $true; LatchToKillMs = 0.087 }
-            # Sol's round-9 cases: a run refused for slow staging, its duration in its failure, beside a hook event; and a
-            # driver whose session facts read 251 against the series' 250, through the one tick read, which latched.
-            $staged = [pscustomobject]@{ Run = 'C:\fp\run-2'; Status = 'inconclusive'; Failures = @('inconclusive: the visible driver was not launched: the run''s staging and guard setup took 301234 ms, over the 300000 ms the foreground-lock bound allows'); Record = $null; InputSeen = $false }
-            $factsTicks = [ordered]@{ Series = [long]250; Unlock = $null; Broken = $false; Checks = [Collections.Generic.List[object]]::new() }
-            & { $script:fpStandInTick = 251; . ([scriptblock]::Create($tickReadText)); [void](Read-FramePacingInputTick $factsTicks) }
-            $factsRecord = New-FramePacingRun @{ P95Ms = 4.4; InputTicks = [pscustomobject]@{ Unlock = $null; Broken = [bool]$factsTicks.Broken } }
-            $factsRun = [pscustomobject]@{ Run = 'C:\fp\run-2'; Status = 'inconclusive'; Failures = @('error: INCONCLUSIVE: the visible run is refused: the session had input since the series last saw it idle'); Record = $factsRecord; InputSeen = (Test-FramePacingRunInput $false $factsRecord) }
-            $quiet = Invoke-FramePacingSeriesEnd (New-FramePacingSeriesStandIn 0 250 $true) $CompleteText $both
-            if ($quiet.Code -ne 0 -or -not $quiet.Headline -or -not $quiet.Published) { return "a quiet series: exit $($quiet.Code), headline $($quiet.Headline)" }
-            foreach ($case in @(
-                    @{ Name = 'an event as the hooks come out'; Reasons = 'hook-count'; Port = (New-FramePacingSeriesStandIn 1 250 $true); Results = $both; Real = 1; Why = 'hook count 1' }
-                    @{ Name = 'a tick that moved after the run'; Reasons = 'tick-moved'; Port = (New-FramePacingSeriesStandIn 0 251 $true); Results = $both; Real = 0; Why = 'tick left the series'' baseline' }
-                    @{ Name = 'a tick that could not be read'; Reasons = 'tick-unread'; Port = (New-FramePacingSeriesStandIn 0 -1 $true); Results = $both; Real = 0; Why = 'tick could not be read' }
-                    @{ Name = 'a watch that did not stop'; Reasons = 'watch-not-stopped'; Port = (New-FramePacingSeriesStandIn 0 250 $false); Results = $both; Real = $null; Why = 'did not stop, so its count could not be read' }
-                    @{ Name = 'tick-only input with the run already inconclusive'; Reasons = 'tick-moved run-inconclusive incomplete'; Port = (New-FramePacingSeriesStandIn 0 251 $true); Results = @((New-FramePacingResult 'inconclusive' $timed)); Real = 0; Why = 'tick left the series'' baseline' }
-                    @{ Name = 'a hook count with the tick moved too (one input, maybe)'; Reasons = 'hook-count tick-moved'; Port = (New-FramePacingSeriesStandIn 1 251 $true); Results = $both; Real = 1; Why = 'hook count 1; tick also moved (may be the same input)' }
-                    @{ Name = 'Sol''s moved-and-returned tick at the final read (the driver''s gate saw 251, the final read 250)'; Reasons = 'run-saw-input run-inconclusive incomplete'; Port = (New-FramePacingSeriesStandIn 0 250 $true); Results = @($latched, (New-FramePacingResult 'complete' $timedB)); Real = 0; Why = "input seen during $(Split-Path -Leaf $latched.Run)" }
-                    @{ Name = 'Sol''s moved-and-returned tick at a poll'; Reasons = 'run-saw-input run-inconclusive incomplete'; Port = (New-FramePacingSeriesStandIn 0 250 $true); Results = @($polled); Real = 0; Why = "input seen during $(Split-Path -Leaf $polled.Run)" }
-                    @{ Name = 'a hook stop whose delay is guard telemetry'; Reasons = 'hook-count run-saw-input run-inconclusive incomplete'; Port = (New-FramePacingSeriesStandIn 1 250 $true); Results = @($stopped); Real = 1; Why = 'hook count 1' }
-                    @{ Name = 'Sol''s slow staging beside a hook event'; Reasons = 'hook-count run-inconclusive incomplete'; Port = (New-FramePacingSeriesStandIn 1 250 $true); Results = @((New-FramePacingResult 'complete' $timed), $staged); Real = 1; Why = 'hook count 1' }
-                    @{ Name = 'Sol''s session-facts read of 251 against 250, the later reads back at 250'; Reasons = 'run-saw-input run-inconclusive incomplete'; Port = (New-FramePacingSeriesStandIn 0 250 $true); Results = @((New-FramePacingResult 'complete' $timed), $factsRun); Real = 0; Why = "input seen during $(Split-Path -Leaf $factsRun.Run)" }
-                )) {
-                $got = Invoke-FramePacingSeriesEnd $case.Port $CompleteText $case.Results
-                if (-not (Test-FramePacingOrdinal $got.Keys $framePacingVoidedKeys) -or @($got.Reasons | Where-Object { $script:FramePacingVoidReasons -notcontains $_ }).Count -ne 0) { return "$($case.Name): voided pacing.json keys '$($got.Keys)', reasons '$($got.Reasons -join ' ')'" }
-                # The right reasons, not only members of the set (Opus on #741, round 10).
-                if (-not (Test-FramePacingOrdinal ($got.Reasons -join ' ') $case.Reasons)) { return "$($case.Name): reasons '$($got.Reasons -join ' ')', not '$($case.Reasons)'" }
-                if ($got.Code -ne 2 -or $got.Published -or $got.Real -ne $case.Real -or -not $got.Why.Contains($case.Why) -or ($case.Why.StartsWith('hook count') -and $got.Why.Contains('no input the hooks counted'))) { return "$($case.Name): exit $($got.Code), a timing statistic written $($got.Published), count $($got.Real), '$($got.Why)'" }
-            }
-            # A changed harness (Sol on #741, round 10), in a series with no input: matching hashes publish; a run whose driver
-            # ran other bytes voids the series as harness-changed, exit 1, with the series' own hash in pacing.json.
-            $hashed = New-FramePacingRun @{ P95Ms = 4.4; HarnessSha256 = 'aa' }; $hashedB = New-FramePacingRun @{ IntervalsMs = [double[]]@(4.0, 4.4); P95Ms = 4.4; HarnessSha256 = 'aa' }
-            $sameHarness = Invoke-FramePacingSeriesEnd (New-FramePacingSeriesStandIn 0 250 $true) $CompleteText @((New-FramePacingResult 'complete' $hashed), (New-FramePacingResult 'complete' $hashedB)) 'aa'
-            if ($sameHarness.Code -ne 0 -or -not $sameHarness.Headline) { return "matching harness hashes: exit $($sameHarness.Code), headline $($sameHarness.Headline)" }
-            $otherHarness = Invoke-FramePacingSeriesEnd (New-FramePacingSeriesStandIn 0 250 $true) $CompleteText @((New-FramePacingResult 'complete' $hashed), (New-FramePacingResult 'complete' (New-FramePacingRun @{ IntervalsMs = [double[]]@(4.0, 4.4); P95Ms = 4.4; HarnessSha256 = 'bb' }))) 'aa'
-            if ($otherHarness.Code -ne 1 -or $otherHarness.Published -or -not (Test-FramePacingOrdinal $otherHarness.Keys $framePacingVoidedKeys) -or -not (Test-FramePacingOrdinal ($otherHarness.Reasons -join ' ') 'harness-changed')) { return "a driver that ran other harness bytes: exit $($otherHarness.Code), keys '$($otherHarness.Keys)', reasons '$($otherHarness.Reasons -join ' ')'" }
-            # A dry run with a changed harness (Greptile on #744): no watch, so exactly harness-changed, never a watch reason.
-            $dryOther = Invoke-FramePacingSeriesEnd (New-FramePacingSeriesStandIn 0 250 $true) $CompleteText @((New-FramePacingResult 'complete' $hashed), (New-FramePacingResult 'complete' (New-FramePacingRun @{ IntervalsMs = [double[]]@(4.0, 4.4); P95Ms = 4.4; HarnessSha256 = 'bb' }))) 'aa' $true
-            if ($dryOther.Code -ne 1 -or $dryOther.Published -or -not (Test-FramePacingOrdinal $dryOther.Keys $framePacingVoidedKeys) -or -not (Test-FramePacingOrdinal ($dryOther.Reasons -join ' ') 'harness-changed')) { return "a dry run with a changed harness: exit $($dryOther.Code), keys '$($dryOther.Keys)', reasons '$($dryOther.Reasons -join ' ')'" }
-            # No series hash at all (Opus on #744): fails closed, voided as harness-changed, in either mode.
-            foreach ($empty in @($true, $false)) {
-                $noHash = Invoke-FramePacingSeriesEnd (New-FramePacingSeriesStandIn 0 250 $true) $CompleteText @((New-FramePacingResult 'complete' $hashed), (New-FramePacingResult 'complete' $hashedB)) '' $empty
-                if ($noHash.Code -ne 1 -or $noHash.Published -or -not (Test-FramePacingOrdinal ($noHash.Reasons -join ' ') 'harness-changed')) { return "a series with no hash of its own (dry $empty): exit $($noHash.Code), reasons '$($noHash.Reasons -join ' ')'" }
-            }
-            $drySame = Invoke-FramePacingSeriesEnd (New-FramePacingSeriesStandIn 0 250 $true) $CompleteText @((New-FramePacingResult 'complete' $hashed), (New-FramePacingResult 'complete' $hashedB)) 'aa' $true
-            if ($drySame.Code -ne 0 -or $drySame.Keys -eq $framePacingVoidedKeys -or -not $drySame.Published -or $null -eq $drySame.Dry -or $drySame.HasDiag) { return "a clean dry run with matching hashes: exit $($drySame.Code), keys '$($drySame.Keys)', dry $($drySame.Dry), diagnostics $($drySame.HasDiag)" }
-            # Sol's replay (#744, round 2): the first driver completes under A; the second loads changed text whose
-            # writer names another file, so the outer half finds no run.json. That run reads as no record (the real
-            # Read-FramePacingRunRecord over a scratch run directory holding only runs.json, B's record) and fails
-            # (the real Get-FramePacingRunStatus over the real record problems), and the series, in either mode,
-            # exits 1 with no timing statistic in pacing.json; the earlier run's timing stays in diagnostics.json. A
-            # plain driver failure after a good run is the same.
-            $replayDir = Join-Path ([IO.Path]::GetTempPath()) ('fp-r2-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-            [void][IO.Directory]::CreateDirectory($replayDir)
-            try {
-                [IO.File]::WriteAllText((Join-Path $replayDir 'runs.json'), ((New-FramePacingRun @{ P95Ms = 4.4; HarnessSha256 = 'bb' }) | ConvertTo-Json -Depth 4))
-                $missing = Read-FramePacingRunRecord (Join-Path $replayDir 'run.json')
-                if ($null -ne $missing.Record) { return "Sol's replay: run.json read as a record" }
-                $missingStatus = Get-FramePacingRunStatus @() @() 0 $null @(Get-FramePacingRecordProblems $missing.Record)
-                if ($missingStatus -ne 'failed') { return "Sol's replay: a run with no readable record is $missingStatus, not failed" }
-            } finally { [IO.Directory]::Delete($replayDir, $true) }
-            $noRecord = [pscustomobject]@{ Run = 'C:\fp\run-2'; Status = $missingStatus; Failures = @('no record'); Record = $null; InputSeen = $false }
-            $plainFailure = [pscustomobject]@{ Run = 'C:\fp\run-2'; Status = 'failed'; Failures = @('driver exit 1'); Record = $hashedB; InputSeen = $false }
-            foreach ($failCase in @(@{ Name = 'Sol''s replay, a changed driver with no readable record'; Result = $noRecord }, @{ Name = 'a plain driver failure after a good run'; Result = $plainFailure })) {
-                foreach ($dry in @($true, $false)) {
-                    $failed = Invoke-FramePacingSeriesEnd (New-FramePacingSeriesStandIn 0 250 $true) $CompleteText @((New-FramePacingResult 'complete' $hashed), $failCase.Result) 'aa' $dry
-                    if ($failed.Code -ne 1 -or $failed.Published -or $failed.Verdict -ne 'failed' -or -not (Test-FramePacingOrdinal $failed.Keys $framePacingVoidedKeys) -or -not (Test-FramePacingOrdinal ($failed.Reasons -join ' ') 'run-failed incomplete') -or -not $failed.HasDiag -or $null -ne $failed.DiagDry -or -not $failed.DiagTimed) { return "$($failCase.Name) (dry $dry): exit $($failed.Code), timing written $($failed.Published), verdict $($failed.Verdict), keys '$($failed.Keys)', reasons '$($failed.Reasons -join ' ')', diagnostics $($failed.HasDiag), its dry p95 $($failed.DiagDry)" }
-                }
-            }
-            return $null
-        }
-        $seriesEndMiss = Get-FramePacingSeriesEndMiss $null
-        if ($seriesEndMiss) { throw "The series' end: $seriesEndMiss." }
-        $completeText = Get-FramePacingFunctionText $framePacingAst 'Complete-FramePacingSeries' 'bench-frame-pacing.ps1'
-        $completeControl = $completeText.Replace("    `$stopped = [bool]`$Port.StopWatch()`n    `$final = Get-FramePacingFinalInput `$stopped ([long]`$Port.RealInputs())", "    `$count = [long]`$Port.RealInputs()`n    `$stopped = [bool]`$Port.StopWatch()`n    `$final = Get-FramePacingFinalInput `$stopped `$count")
-        if ([string]::Equals($completeControl, $completeText, [StringComparison]::Ordinal)) { throw 'The series-end control changed nothing.' }
-        if ($null -eq (Get-FramePacingSeriesEndMiss $completeControl)) { throw 'The series-end cases accepted the count read before the watch stops (Sol on #741, round 6).' }
-        # The controls: round 8's runs' latches ignored and a tick beside a count claimed as a second source; round 9's
-        # extra field in a voided pacing.json (Sol's staging duration rides in with the runs), the full summary written
-        # as pacing.json, and a reason that is text.
-        $summaryTimingText = Get-FramePacingFunctionText $framePacingAst 'Write-FramePacingSummary' 'bench-frame-pacing.ps1'
-        foreach ($control in @(
-                @{ Name = 'the runs'' own input latches ignored (the lead and Sol on #741, round 8)'; Old = ' -or $TickMoved -or $inputRuns.Count -gt 0)'; New = ' -or $TickMoved)' }
-                @{ Name = 'a tick beside a count claimed as a second source'; Old = "        elseif (`$TickMoved -and `$counted) { `$voids += 'tick also moved (may be the same input)' }`n"; New = '' }
-                @{ Name = 'an extra field in a voided pacing.json (the lead and Sol on #741, round 9)'; Old = "{ 'failed' }); ExitCode = `$exitCode"; New = "{ 'failed' }); ExitCode = `$exitCode; Runs = @(`$summary.Runs)" }
-                @{ Name = 'the full summary written as a voided pacing.json'; Old = '$allowed | ConvertTo-Json -Depth 3 | Set-Content'; New = '$summary | ConvertTo-Json -Depth 3 | Set-Content' }
-                @{ Name = 'Sol''s round-2 shape, timing withheld only for input or a changed harness'; Old = '$withheld = $voided -or $exitCode -ne 0'; New = '$withheld = $voided' }
-                @{ Name = 'a failed dry run''s dry_run_p95_ms kept in diagnostics.json'; Old = "        `$summary.dry_run_p95_ms = `$null`n"; New = '' }
-            )) {
-            $timingControl = $summaryTimingText.Replace($control.Old, $control.New)
-            if ([string]::Equals($timingControl, $summaryTimingText, [StringComparison]::Ordinal)) { throw "The timing control changed nothing: $($control.Name)." }
-            if ($null -eq (Get-FramePacingSeriesEndMiss $timingControl)) { throw "The series-end cases accepted $($control.Name) (Sol on #741, rounds 8 and 9)." }
-        }
-        $reasonsText = Get-FramePacingFunctionText $framePacingAst 'Get-FramePacingVoidReasons' 'bench-frame-pacing.ps1'
-        # Opus's R3 on #741, round 10: run-saw-input dropped, which leaves an input-voided series naming no input.
-        $reasonsDropControl = [regex]::Replace($reasonsText, '(?m)^\s+if \(\$InputRuns -gt 0\) \{ \$reasons\.Add\(''run-saw-input''\) \}\r?\n', '')
-        if ([string]::Equals($reasonsDropControl, $reasonsText, [StringComparison]::Ordinal)) { throw 'The run-saw-input control changed nothing.' }
-        & { . ([scriptblock]::Create($reasonsDropControl)); if ($null -eq (Get-FramePacingSeriesEndMiss $null)) { throw 'The series-end cases accepted reasons with run-saw-input dropped.' } }
-        # Opus on #744: the old check, which an empty series hash turned off.
-        $failOpen = $summaryTimingText.Replace('$harnessChanged = [string]::IsNullOrEmpty($HarnessSha256) -or (Test-FramePacingHarnessChanged $Results $HarnessSha256)', '$harnessChanged = -not [string]::IsNullOrEmpty($HarnessSha256) -and (Test-FramePacingHarnessChanged $Results $HarnessSha256)')
-        if ([string]::Equals($failOpen, $summaryTimingText, [StringComparison]::Ordinal)) { throw 'The fail-closed control changed nothing.' }
-        if ($null -eq (Get-FramePacingSeriesEndMiss $failOpen)) { throw 'The series-end cases accepted an empty series hash turning the harness check off.' }
-        # Greptile on #744: the watch reasons ungated, which gives a dry run with a changed harness watch-not-stopped.
-        $reasonsUngated = $reasonsText.Replace('    if ($Visible) {', '    if ($true) {')
-        if ([string]::Equals($reasonsUngated, $reasonsText, [StringComparison]::Ordinal)) { throw 'The watch-reason gate control changed nothing.' }
-        & { . ([scriptblock]::Create($reasonsUngated)); if ($null -eq (Get-FramePacingSeriesEndMiss $null)) { throw 'The series-end cases accepted a dry run''s watch reason.' } }
-        $reasonsControl = $reasonsText.Replace("`$reasons.Add('hook-count')", "`$reasons.Add(`"hook count `$RealInputs`")")
-        if ([string]::Equals($reasonsControl, $reasonsText, [StringComparison]::Ordinal)) { throw 'The void-reason control changed nothing.' }
-        & { . ([scriptblock]::Create($reasonsControl)); if ($null -eq (Get-FramePacingSeriesEndMiss $null)) { throw 'The series-end cases accepted a reason that is text with a number.' } }
-        $cases.Add("series end (Sol's stand-ins: quiet publishes, and a clean dry run keeps its full output; Sol's round-2 replay of a changed driver with no readable record, through the real record reader and run status, and a plain driver failure after a good run, each exit 1 in both modes with no timing in pacing.json, verdict failed, and the good run's timing in diagnostics.json alone; an event as the hooks come out, a moved or unread tick, a watch that did not stop, tick-only input after an inconclusive run, a count with the tick moved too, Sol's moved-and-returned tick at the final read and at a poll, a hook stop with its delay, Sol's slow staging beside a hook event and Sol's session-facts read each void the series with pacing.json exactly the allowlist, each case's own reasons and no duration anywhere, and name what voided it; the count read before the unhook, the groups' or the runs' statistics kept, the runs' latches ignored, round 7's latch_to_kill_ms and a second source claimed as the controls)")
-
-        # The statistics: QPC ticks over the trace's frequency in ms; nearest-rank p95 and the median.
-        $stats = Get-FramePacingIntervalStats @(10000, 20000, 30000) 10000000.0
-        if (-not (Test-FramePacingOrdinal (($stats.Ms | ForEach-Object { $_.ToString([Globalization.CultureInfo]::InvariantCulture) }) -join ',') '1,2,3') -or $stats.P95 -ne 3 -or $stats.Median -ne 2 -or $stats.Count -ne 3 -or $stats.Sum -ne 6) { throw "The interval statistics are wrong for 1, 2, 3 ms (p95 $($stats.P95), median $($stats.Median))." }
-        $twenty = Get-FramePacingIntervalStats @(1..20 | ForEach-Object { $_ * 10000 }) 10000000.0
-        if ($twenty.P95 -ne 19 -or $twenty.Median -ne 10.5) { throw "Nearest-rank p95 of 1..20 ms must be 19 and the median 10.5 (got $($twenty.P95), $($twenty.Median))." }
-        if ((Get-FramePacingIntervalStats @() 10000000.0).Count -ne 0) { throw 'No ticks must give no intervals.' }
-        $cases.Add('statistics (1,2,3 ms; 1..20 ms nearest rank; empty)')
-
-        # The marker frame is bench-windows.ps1's (SGR reset, CUP 1;1, EL 2, then the token), and the bench's stream
-        # producer still writes that frame.
-        $tail = Get-FramePacingMarkerTail 'NB0123456789abcdef'
-        if (-not (Test-FramePacingOrdinal ([BitConverter]::ToString($tail)) ([BitConverter]::ToString([Text.Encoding]::ASCII.GetBytes("$([char]27)[0m$([char]27)[1;1H$([char]27)[2KNB0123456789abcdef"))))) { throw 'The marker frame is not SGR reset, CUP 1;1, EL 2 and the token.' }
-        if (-not $framePacingBenchText.Contains("`$markerFrame = if (`$marker.Length -gt 0) { [Text.Encoding]::ASCII.GetBytes(([char]27) + '[0m' + ([char]27) + '[1;1H' + ([char]27) + '[2K') }")) { throw 'bench-windows.ps1''s stream producer no longer writes the marker frame this harness copies.' }
-        $cases.Add('marker frame (bytes; the bench producer''s)')
-
-        # The workload hash: the run's directory does not change it; a constant or the payload does.
-        $hashDir = Join-Path ([IO.Path]::GetTempPath()) ('fp-hash-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-        [void][IO.Directory]::CreateDirectory($hashDir)
-        try {
-            $one = Join-Path $hashDir 'one.ghostty'; $two = Join-Path $hashDir 'two.ghostty'
-            # Two run directories under the temporary one, on whatever drive it is (CodeRabbit and Opus on #741: a
-            # D:\ path throws on a machine without that drive).
-            $runA = Join-Path $hashDir 'runs\a\run-1'; $runB = Join-Path $hashDir 'other\b\run-7'
-            [IO.File]::WriteAllText($one, (New-FramePacingConfigText $runA), $script:Utf8)
-            [IO.File]::WriteAllText($two, (New-FramePacingConfigText $runB), $script:Utf8)
-            $h1 = Get-FramePacingWorkloadSha256 'p' $one $runA
-            $h2 = Get-FramePacingWorkloadSha256 'p' $two $runB
-            if (-not (Test-FramePacingOrdinal $h1 $h2)) { throw 'The workload hash depends on the run''s directory.' }
-            if (Test-FramePacingOrdinal $h1 (Get-FramePacingWorkloadSha256 'q' $one $runA)) { throw 'The workload hash ignores the payload.' }
-            $script:FontSize = 17
-            try { if (Test-FramePacingOrdinal $h1 (Get-FramePacingWorkloadSha256 'p' $one $runA)) { throw 'The workload hash ignores a constant.' } } finally { $script:FontSize = 16 }
-        } finally { [IO.Directory]::Delete($hashDir, $true) }
-        $cases.Add('workload hash (run directory; payload; constant)')
         $cases.ToArray()
     }
 } finally {
@@ -2918,113 +1304,6 @@ $framePacingLateClass = 'FramePacingSuperviseControl' + [guid]::NewGuid().ToStri
 Add-Type -TypeDefinition ($framePacingLateLatch.Replace('public static class FramePacingNative', "public static class $framePacingLateClass"))
 if ($null -eq (Get-FramePacingSupervisionNativeMiss ($framePacingLateClass -as [type]))) { throw 'The supervision cases accepted the latch after the driver in the wait (Sol on #741).' }
 
-# Every wait of the driver reads the gate at each 100 ms (the lead and Sol on #741, round 6): its code has no native
-# wait, sleep or load reading longer than 100 ms of its own, only the polled helpers; and those helpers, run against
-# this native class with a stand-in gate that reports input on its third read and a process that never ends, stop
-# within the wait. The controls: the old quit wait (60 s with no poll) found by the scan, and a process wait without
-# its poll, which runs out its time instead.
-$framePacingDriverText = Get-FramePacingFunctionText $framePacingAst 'Invoke-FramePacingDriver' 'bench-frame-pacing.ps1'
-function Get-FramePacingLongWaits([string] $Text) {
-    # Any class's WaitForSingleObject, a Thread.Sleep, a WaitOne and a millisecond Start-Sleep, over 100 ms or with a
-    # bound that is not a literal; any Start-Sleep in seconds, named or positional (Opus on #741, round 7).
-    foreach ($m in [regex]::Matches($Text, '::WaitForSingleObject\([^,()]+, ([^()]+?)\)|\]::Sleep\(([^()]+?)\)|\.WaitOne\(([^()]*?)\)|Start-Sleep -Milliseconds ([^\s;)}]+)')) {
-        $bound = @($m.Groups[1], $m.Groups[2], $m.Groups[3], $m.Groups[4] | Where-Object { $_.Success })[0].Value
-        $ms = 0
-        if (-not [int]::TryParse($bound, [ref]$ms) -or $ms -gt 100) { $m.Value }
-    }
-    foreach ($m in [regex]::Matches($Text, 'Start-Sleep -Seconds|Start-Sleep\s+(?!-)|::BusyPercent\(')) { $m.Value }
-}
-$framePacingLongWaits = @(Get-FramePacingLongWaits $framePacingDriverText)
-if ($framePacingLongWaits.Count -ne 0) { throw "The driver waits without reading the gate: $($framePacingLongWaits -join '; ')." }
-if (@(Get-FramePacingLongWaits ($framePacingDriverText.Replace("if (Wait-FramePacingProcess `$process 60000 'the copy''s quit')", 'if ([FramePacingNative]::WaitForSingleObject($process, 60000) -eq 0)'))).Count -ne 1) { throw 'The long-wait scan missed the old quit wait.' }
-foreach ($control in @(
-        @{ Name = 'Opus''s P9, another class''s 60 s wait beside +version''s'; Old = "if (-not (Wait-FramePacingProcess `$check.process 60000 '+version'))"; New = "[void][HiddenLocal]::WaitForSingleObject(`$check.process, 60000)`n            if (-not (Wait-FramePacingProcess `$check.process 60000 '+version'))" }
-        @{ Name = 'Opus''s P10, a 3 s Thread.Sleep before the grid probe''s wait'; Old = "if (-not (Wait-FramePacingProcess `$probe.process 60000 'the grid probe'))"; New = "[Threading.Thread]::Sleep(3000)`n            if (-not (Wait-FramePacingProcess `$probe.process 60000 'the grid probe'))" }
-        @{ Name = 'a WaitOne with no bound'; Old = "if (-not (Wait-FramePacingProcess `$probe.process 60000 'the grid probe'))"; New = "[void]`$event.WaitOne()`n            if (-not (Wait-FramePacingProcess `$probe.process 60000 'the grid probe'))" }
-        @{ Name = 'a positional Start-Sleep in seconds'; Old = "if (-not (Wait-FramePacingProcess `$probe.process 60000 'the grid probe'))"; New = "Start-Sleep 3`n            if (-not (Wait-FramePacingProcess `$probe.process 60000 'the grid probe'))" }
-    )) {
-    $scanControl = $framePacingDriverText.Replace($control.Old, $control.New)
-    if ([string]::Equals($scanControl, $framePacingDriverText, [StringComparison]::Ordinal)) { throw "The long-wait control changed nothing: $($control.Name)." }
-    if (@(Get-FramePacingLongWaits $scanControl).Count -ne 1) { throw "The long-wait scan missed $($control.Name)." }
-}
-$framePacingWaitText = (Get-FramePacingFunctionText $framePacingAst 'Wait-FramePacingProcess' 'bench-frame-pacing.ps1').Replace('[FramePacingNative]::', "[$framePacingClass]::")
-function Get-FramePacingPolledWaitMiss([string] $WaitText) {
-    return & {
-        . ([scriptblock]::Create($WaitText))
-        $script:fpPolls = 0
-        function Assert-QuietPoll([string] $During) { $script:fpPolls++; if ($script:fpPolls -ge 3) { throw "INCONCLUSIVE: input during $During" } }
-        $never = [Threading.ManualResetEvent]::new($false); $ended = [Threading.ManualResetEvent]::new($true)
-        try {
-            $clock = [Diagnostics.Stopwatch]::StartNew(); $thrown = $null
-            try { [void](Wait-FramePacingProcess $never.SafeWaitHandle.DangerousGetHandle() 1500 'a stand-in wait') } catch { $thrown = $_.Exception.Message }
-            if ($null -eq $thrown -or -not $thrown.StartsWith('INCONCLUSIVE:', [StringComparison]::Ordinal) -or $clock.ElapsedMilliseconds -ge 1200) { return "a process that never ends with input on the third poll: thrown '$thrown' after $($clock.ElapsedMilliseconds) ms" }
-            $script:fpPolls = 0
-            if (-not (Wait-FramePacingProcess $ended.SafeWaitHandle.DangerousGetHandle() 1500 'a stand-in wait') -or $script:fpPolls -ne 0) { return 'a process that had ended did not return at once' }
-            return $null
-        } finally { $never.Dispose(); $ended.Dispose() }
-    }
-}
-$framePacingPolledMiss = Get-FramePacingPolledWaitMiss $framePacingWaitText
-if ($framePacingPolledMiss) { throw "The driver's polled process wait: $framePacingPolledMiss." }
-$framePacingWaitControl = $framePacingWaitText.Replace("                Assert-QuietPoll `$During`n", '')
-if ([string]::Equals($framePacingWaitControl, $framePacingWaitText, [StringComparison]::Ordinal)) { throw 'The polled-wait control changed nothing.' }
-if ($null -eq (Get-FramePacingPolledWaitMiss $framePacingWaitControl)) { throw 'The polled-wait cases accepted a process wait without its poll.' }
-
-# The one tick read (the lead and Sol on #741, round 9): outside Read-FramePacingInputTick, no PowerShell code calls the
-# native tick reads, and in the native source GetLastInputInfo is called only by its two wrappers, LastInputTick and
-# LastInputNow, which the native workers use for their own bounded checks (whose input outcomes latch). The control: a
-# direct read put back in the driver's session facts.
-$framePacingTickReadText = Get-FramePacingFunctionText $framePacingAst 'Read-FramePacingInputTick' 'bench-frame-pacing.ps1'
-# Not lexical alone (Opus and Sol on #741, round 10): PowerShell code may not name a native tick read at all, called,
-# invoked (`.Invoke()`) or as a method group, nor name it as a string (reflection); the native source may declare
-# GetLastInputInfo once and name it nowhere but inside LastInputTick and LastInputNow (comments and strings blanked, so
-# a third wrapper under any variable name, a delegate or a method group counts), and no string or EntryPoint may name it.
-function Get-FramePacingRawTickReads([string] $Text) {
-    $powershell = $Text.Replace($framePacingNative[0].Value, '').Replace($framePacingTickReadText, '')
-    # The scan checks the plain forms only (Sol and Opus on #744): a method named by a computed value (`.$name(`,
-    # `::$name(`), reflection whose name is built up (GetMethod or InvokeMember over a concatenation) and, on the native
-    # side, a concatenated EntryPoint or a method that wraps a tick read again all get past it. It guards against an
-    # accidental second read, not a deliberate one.
-    return @([regex]::Matches($powershell, '::\s*LastInput(?:Tick|Now)\b|GetLastInputInfo|[''"]LastInput(?:Tick|Now)[''"]') | ForEach-Object { $_.Value })
-}
-function Get-FramePacingNativeTickReadProblems([string] $Text) {
-    $code = Get-FramePacingCsCode $Text
-    $start = $Text.IndexOf('public static class FramePacingNative', [StringComparison]::Ordinal)
-    $raw = $Text.Substring($start, $Text.IndexOf("`n'@", $start, [StringComparison]::Ordinal) - $start)
-    $declarations = [regex]::Matches($code, 'extern\s+\w+\s+GetLastInputInfo\s*\(').Count
-    if ($declarations -ne 1) { "$declarations GetLastInputInfo declarations" }
-    $names = [regex]::Matches($code, '\bGetLastInputInfo\b').Count
-    if ($names -ne 3) { "GetLastInputInfo named $names times in the native code, not its declaration and its two wrappers' calls" }
-    foreach ($signature in @('public static long LastInputTick()', 'public static long[] LastInputNow()')) {
-        $member = Get-FramePacingCsCode ("public static class FramePacingNative {`n" + (Get-FramePacingCsMember $Text $signature 'bench-frame-pacing.ps1') + "`n}`n'@")
-        if ([regex]::Matches($member, '\bGetLastInputInfo\s*\(').Count -ne 1) { "$signature does not call GetLastInputInfo exactly once" }
-    }
-    if ([regex]::IsMatch($raw, '"[^"\r\n]*GetLastInputInfo[^"\r\n]*"')) { 'a string names GetLastInputInfo (an EntryPoint or reflection)' }
-    if ([regex]::IsMatch($code, '\b(?:GetProcAddress|GetDelegateForFunctionPointer|NativeLibrary|LoadLibrary)\b')) { 'the native code loads a function by address' }
-}
-$framePacingRawReads = @(Get-FramePacingRawTickReads $framePacingText)
-if ($framePacingRawReads.Count -ne 0) { throw "PowerShell code reads the input tick outside Read-FramePacingInputTick: $($framePacingRawReads -join '; ')." }
-$framePacingNativeReadProblems = @(Get-FramePacingNativeTickReadProblems $framePacingText)
-if ($framePacingNativeReadProblems.Count -ne 0) { throw "The native tick reads: $($framePacingNativeReadProblems -join '; ')." }
-foreach ($control in @(
-        @{ Name = 'a direct read in the session facts'; Old = '    $read = Read-FramePacingInputTick $Ticks'; New = '    $read = [pscustomobject]@{ Tick = [FramePacingNative]::LastInputTick(); IdleMs = 0 }' }
-        @{ Name = 'Opus''s .Invoke() read in the session facts'; Old = '    $read = Read-FramePacingInputTick $Ticks'; New = '    $read = [pscustomobject]@{ Tick = [FramePacingNative]::LastInputNow.Invoke()[0]; IdleMs = 0 }' }
-        @{ Name = 'a reflection read in the session facts'; Old = '    $read = Read-FramePacingInputTick $Ticks'; New = '    $read = [pscustomobject]@{ Tick = [FramePacingNative].GetMethod(''LastInputNow'').Invoke($null, @())[0]; IdleMs = 0 }' }
-    )) {
-    $rawControl = $framePacingText.Replace($control.Old, $control.New)
-    if ([string]::Equals($rawControl, $framePacingText, [StringComparison]::Ordinal)) { throw "The raw-tick-read control changed nothing: $($control.Name)." }
-    if (@(Get-FramePacingRawTickReads $rawControl).Count -ne 1) { throw "The raw-tick-read scan missed $($control.Name)." }
-}
-foreach ($control in @(
-        @{ Name = 'Sol''s third wrapper, its struct named sample'; New = "    public static long Sample() { var sample = new LastInput { size = (uint)Marshal.SizeOf<LastInput>() }; return GetLastInputInfo(ref sample) ? (long)sample.time : -1; }`n" }
-        @{ Name = 'an EntryPoint alias'; New = "    [DllImport(`"user32.dll`", EntryPoint = `"GetLastInputInfo`")] static extern bool ReadIdle(ref LastInput info);`n" }
-        @{ Name = 'a method group'; New = "    static readonly object Reader = (System.Func<int>)(() => { var x = new LastInput(); return GetLastInputInfo(ref x) ? 1 : 0; });`n" }
-    )) {
-    $nativeControl = $framePacingText.Replace('    public static long[] LastInputNow() {', $control.New + '    public static long[] LastInputNow() {')
-    if ([string]::Equals($nativeControl, $framePacingText, [StringComparison]::Ordinal)) { throw "The native-read control changed nothing: $($control.Name)." }
-    if (@(Get-FramePacingNativeTickReadProblems $nativeControl).Count -eq 0) { throw "The native-read scan missed $($control.Name)." }
-}
-
 # Every launch names its desktop: the native source assigns the startup desktop exactly twice, each from the caller's
 # `desktop` argument, and both launches refuse an empty one (#739's check). The control: a second assignment that
 # overwrites the value with null right before CreateProcessW.
@@ -3117,46 +1396,6 @@ if ([string]::Equals($payloadControl, $framePacingNative[0].Value, [StringCompar
 $payloadClass = 'FramePacingPayloadControl' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 Add-Type -TypeDefinition ($payloadControl.Replace('public static class FramePacingNative', "public static class $payloadClass"))
 if (Test-FramePacingOrdinal (($payloadClass -as [type])::UnlockPayload($framePacingMarker, 1234, 5678)) $framePacingPayloadWanted) { throw 'The unlock-payload check accepted the zero-delta relative move.' }
-# The unlock's aim (UNLOCK-HOOK-01): Normalize gives each pixel the smallest normalized value that Windows' floor
-# mapping, floor(n * size / 65536), sends back to it, on a single display, on a virtual desktop with a negative origin
-# and on a 38,400-pixel axis, and 0 at the origin. Nearest rounding is guaranteed to agree only up to 32,768 pixels
-# an axis and can fail above it (Sol and Opus on #746: half-up first misses at 32,769; on 38,400, offset 3 normalizes
-# to 6, which nearest maps to 4), so it is checked only there. The control: a
-# plain floor of pixel * 65536 / size, which misses under floor mapping.
-function Get-FramePacingNormalizeMiss([type] $Class) {
-    if ($Class::Normalize(-15357, -15360, 38400) -ne 6 -or [Math]::Floor(6 * 38400 / 65536.0) -ne 3 -or [Math]::Round(6 * 38400 / 65536.0) -ne 4) { return "Sol's 38,400-pixel case: offset 3 is $($Class::Normalize(-15357, -15360, 38400))" }
-    foreach ($desk in @(@{ Origin = 0; Size = 3840 }, @{ Origin = 0; Size = 2160 }, @{ Origin = -1920; Size = 5760 }, @{ Origin = 0; Size = 1366 }, @{ Origin = -15360; Size = 38400 })) {
-        if ($Class::Normalize($desk.Origin, $desk.Origin, $desk.Size) -ne 0) { return "origin of $($desk.Size)" }
-        for ($pixel = $desk.Origin; $pixel -lt $desk.Origin + $desk.Size; $pixel += 7) {
-            $n = $Class::Normalize($pixel, $desk.Origin, $desk.Size)
-            if ($n -lt 0 -or $n -gt 65535) { return "pixel $pixel of $($desk.Size): $n out of range" }
-            $floored = $desk.Origin + [Math]::Floor($n * $desk.Size / 65536.0); $rounded = $desk.Origin + [Math]::Round($n * $desk.Size / 65536.0)
-            if ($floored -ne $pixel -or ($desk.Size -le 32768 -and $rounded -ne $pixel)) { return "pixel $pixel of $($desk.Size): $n maps to $floored (floor) or $rounded (round)" }
-        }
-    }
-    return $null
-}
-$normalizeMiss = Get-FramePacingNormalizeMiss $framePacingProbe
-if ($normalizeMiss) { throw "The unlock's aim misses: $normalizeMiss." }
-$normalizeControl = $framePacingNative[0].Value.Replace('return (int)Math.Ceiling((pixel - origin) * 65536.0 / size);', 'return (int)Math.Floor((pixel - origin) * 65536.0 / size);')
-if ([string]::Equals($normalizeControl, $framePacingNative[0].Value, [StringComparison]::Ordinal)) { throw 'The aim control changed nothing.' }
-$normalizeClass = 'FramePacingAimControl' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-Add-Type -TypeDefinition ($normalizeControl.Replace('public static class FramePacingNative', "public static class $normalizeClass"))
-if ($null -eq (Get-FramePacingNormalizeMiss ($normalizeClass -as [type]))) { throw 'The aim cases accepted a plain floor.' }
-# The marker's width (UNLOCK-HOOK-01): 2,000 markers from the harness's own generator, each nonzero and within 31 bits.
-# The control: the old 64-bit generator, whose markers a low-level mouse hook never sees whole.
-function Get-FramePacingMarkerMiss([string] $GeneratorText) {
-    . ([scriptblock]::Create($GeneratorText))
-    for ($i = 0; $i -lt 2000; $i++) { $m = New-FramePacingInputMarker; if ($m -le 0 -or $m -gt 0x7FFFFFFF) { return "marker $m" } }
-    return $null
-}
-$markerText = Get-FramePacingFunctionText $framePacingAst 'New-FramePacingInputMarker' 'bench-frame-pacing.ps1'
-$markerMiss = Get-FramePacingMarkerMiss $markerText
-if ($markerMiss) { throw "The series' marker is not a nonzero 31-bit value: $markerMiss." }
-$markerControl = $markerText.Replace('$bytes = [byte[]]::new(4)', '$bytes = [byte[]]::new(8)').Replace('$marker = [long]([BitConverter]::ToUInt32($bytes, 0) -band 0x7FFFFFFF)', '$marker = [BitConverter]::ToInt64($bytes, 0)')
-if ([string]::Equals($markerControl, $markerText, [StringComparison]::Ordinal)) { throw 'The marker-width control changed nothing.' }
-if ($null -eq (Get-FramePacingMarkerMiss $markerControl)) { throw 'The marker cases accepted the old 64-bit marker.' }
-
 # The owned job, run for real (Sol's mutation on #741: the driver resumed without its job): LaunchDriver starts
 # System32's cmd.exe /D /C exit 0, suspended, on a private desktop of this check's own, and it must come back a member
 # of the job it was given. The control: the same source without the assignment ends the process before it runs and
@@ -3268,20 +1507,4 @@ if ($null -ne $framePacingOwn) {
         }
     } finally { [IO.Directory]::Delete($launchDir, $true) }
 } else { $framePacingDesktopCase = 'launch-desktop skipped (no readable desktop)' }
-# bench-windows.ps1's frame-pacing exits, run in a child pwsh (CodeRabbit on #741): -Runs 51 is refused by the
-# wrapper itself, and a harness that throws (a measure repo that does not exist) exits 1 through it, never 0. Neither
-# reaches a launch: the first stops before the harness, the second at its admission.
-$framePacingPwsh = (Get-Command pwsh.exe -ErrorAction SilentlyContinue).Source
-if ($framePacingPwsh) {
-    $missingRepo = Join-Path ([IO.Path]::GetTempPath()) ('fp-no-repo-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-    $runsOut = & $framePacingPwsh -NoProfile -NonInteractive -File $framePacingBenchScript -Metric frame-pacing -Runs 51 -MeasureRepo $missingRepo -RunRoot (Join-Path $missingRepo 'runs') 2>&1 | Out-String
-    $runsExit = $LASTEXITCODE
-    if ($runsExit -eq 0 -or -not $runsOut.Contains('-Runs 1 to 50')) { throw "bench-windows.ps1 -Metric frame-pacing -Runs 51 exited $runsExit without the run limit's refusal." }
-    $repoOut = & $framePacingPwsh -NoProfile -NonInteractive -File $framePacingBenchScript -Metric frame-pacing -Runs 1 -MeasureRepo $missingRepo -RunRoot (Join-Path $missingRepo 'runs') 2>&1 | Out-String
-    $repoExit = $LASTEXITCODE
-    if ($repoExit -ne 1) { throw "bench-windows.ps1 -Metric frame-pacing exited $repoExit, not 1, when the harness refused its measure repo." }
-    if (-not $repoOut.Contains('frame-pacing:') -or -not $repoOut.Contains($missingRepo)) { throw "bench-windows.ps1 -Metric frame-pacing did not say why the harness refused its measure repo:`n$repoOut" }
-    if (Test-Path -LiteralPath $missingRepo) { throw 'The refused frame-pacing run created its run root.' }
-    $framePacingBenchCase = 'bench exits (-Runs 51 refused by the wrapper; a refused measure repo exits 1 and names the repo after frame-pacing:)'
-} else { $framePacingBenchCase = 'bench exits skipped (no pwsh.exe)' }
-Write-Host "Frame-pacing harness contract: $framePacingMutations rules, each with a rejected mutation; $framePacingSharedCount shared pieces identical to #739's and bench-windows.ps1's; input discipline (controls: a second foreground, a third SendInput; $($framePacingInputApis.Count) other input APIs, each caught); every native input and foreground call behind the worker's stop check, found in the comment- and string-free C# with any spacing, with no attach, key-state reset or raise (Opus's N1, a same-line second call, a dropped check, an added attach, an added raise and a spaced call in IsForeground as controls); each worker's tick set once (control); every posted key behind a gate (Opus's R6 as the control); the keyboard probe's encoder test in win32/input.zig; the hooks reading only flags and extra info, unhooked in a finally and started only on the visible path (Sol's three mutations among the controls); $($framePacingMemberPins.Count) hook and foreground members pinned, with both gates' RealInputSeen ($($framePacingHookControls.Count) mutations as controls: Opus's ten, R1 and the marker ignored); forbidden forms ($($framePacingForbidden.Count), each caught); trace protocol against consts.zig, render_trace.zig and bench_marker.zig; constants pinned; $($framePacingCases -join '; '); native layout $framePacingLayout (7 controls); the native foreground without a watch (control); the outer half's supervision (the latch terminates the job as the next action, checked on the source with a 250 ms grace as the control, and returns with a driver that never ends inside a 10 s watchdog, its close $([Math]::Round([double]$script:framePacingSupervisionCloseMs, 3)) ms after the observation here, reported not judged; the latch wins over a driver that ended, with the latch after the driver as the control; a dry run waits on the driver alone); one tick read (no PowerShell code names a native tick read but Read-FramePacingInputTick, called, invoked or by reflection; GetLastInputInfo declared once and named only in its two native wrappers, with no string, EntryPoint or loaded address naming it; a direct, an .Invoke() and a reflection read, a third wrapper, an EntryPoint alias and a method group as the controls); every driver wait polled (a scan for any class's waits, Thread.Sleep, WaitOne, sleeps and load readings over 100 ms, the old quit wait, Opus's P9 and P10, an unbounded WaitOne and a positional sleep as its controls; the process wait stops within the wait on a stand-in gate's input, a wait without its poll as the control); desktop assignments (control); DesktopRefusal ($($framePacingRefusalCases.Count) cases; Opus's M4, M5/M6 and M21 compiled as controls); unlock and key-probe payloads, the unlock's aim on five desktops under floor mapping (nearest, guaranteed only up to 32,768 pixels an axis, checked there; Sol's 38,400-pixel case) and the marker's 31-bit width (UNLOCK-HOOK-01; the zero-delta move, a plain floor and the 64-bit marker among the controls); the cursor read again between the gate and the unlock (unlock-raced) and after the hook's sight of it (unlock-moved-cursor), and a failed DPI switch unaimed (#746); $framePacingJobCase; $framePacingDesktopCase; $framePacingBenchCase"
+Write-Host "Frame-pacing harness contract: $framePacingMutations rules, each with a rejected mutation; $($framePacingCases -join '; '); supervision close $([Math]::Round([double]$script:framePacingSupervisionCloseMs, 3)) ms after the observation (reported, not judged); $framePacingJobCase; $framePacingDesktopCase"

@@ -17,7 +17,7 @@ if ($TimeoutSeconds -le 0) {
 }
 
 # The hidden-desktop suite runs only the metadata route: -Runtime starts command-finish and progress, which hold
-# real input and toasts, so it refuses before building their arguments (design §4.3, the legacy-only edge).
+# real input and toasts, so it refuses before building their arguments (design §4.3).
 if ($Runtime -and $env:NOCTTY_GUI_HIDDEN_DESKTOP) {
     throw 'vt-probe-win32-conformance: -Runtime never runs in the hidden-desktop suite.'
 }
