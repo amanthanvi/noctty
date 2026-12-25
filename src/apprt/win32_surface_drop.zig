@@ -103,6 +103,9 @@ pub fn parentDir(path: []const u8) []const u8 {
     var end = path.len;
     while (end > 0 and (path[end - 1] == '\\' or path[end - 1] == '/')) : (end -= 1) {}
 
+    // A drive root (`C:\`) has no parent: it stands for itself.
+    if (end == 2 and path.len > 2 and path[1] == ':') return path[0..3];
+
     // Find the last separator before the basename.
     var i = end;
     while (i > 0) : (i -= 1) {
@@ -486,6 +489,7 @@ test "parentDir: windows path" {
 
 test "parentDir: drive root" {
     try std.testing.expectEqualStrings("C:\\", parentDir("C:\\bar.txt"));
+    try std.testing.expectEqualStrings("C:\\", parentDir("C:\\"));
 }
 
 test "parentDir: bare filename" {
