@@ -430,7 +430,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `profileKeyEquals`, `storedProfileKeyEquals`, `sshProfileAlias`, and
   which profile the app picks by it, `src/apprt/win32/profile_pick.zig`:
   `byKey`, `pinByKey`, `byTyped`, `preferred`, `quickSlot`; Visual Studio
-  developer shells in `src/config/windows_visual_studio.zig`;
+  developer shells in `src/config/windows_visual_studio.zig`; how often
+  WSL is probed, `probeWslExecutableCached` and `App.restore_profiles`;
   `win32_elevation.RelaunchProfile`), safe mode's
   `cmd.exe /D`, the `utf8-console` cmd preamble and how it names `chcp`
   (`prepareCmdUtf8`, `cmdUtf8Preamble`, `isPlainCmdPath` in
@@ -535,7 +536,9 @@ Each item names an area file and the paths and symbols its entries cover.
   tagged-union parse it takes (`parseTaggedUnion`), Windows environment
   expansion (`src/config/windows_shell.zig` `expandProfileText`), a
   value that is a Windows command line and its write-back
-  (`src/config/editor_command.zig` `EditorCommand.formatEntry`),
+  (`src/config/editor_command.zig` `EditorCommand.formatEntry`), a value
+  whose field has quoting rules of its own (`RepeatableLink`,
+  `QuickSelectPatterns`, `QuickSelectAlphabet`),
   `--config-file` and
   `startup_cwd` on reload, diagnostics shown in the GUI, the updater policy
   gate (`src/apprt/win32/app.zig` `updateConfigIncomplete`), conditional replay
@@ -828,7 +831,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `noteRendererFollowupCallback`) or its own file probes (on Zig 0.17,
   `Minimums` in `src/font/Metrics.zig`), a `std.Io.Dir` `openFile` or
   `openFileAbsolute` that means a file (0.17's `allow_directory`, and the
-  contract that holds it, `Contracts.22-OpenFileDirectory.ps1`),
+  contract that holds it, `Contracts.22-OpenFileDirectory.ps1`), a writer on
+  stdout or stderr (`std.Io.File` `writer`, `writerStreaming`),
   adding a name to `src/apprt/win32.zig` or to one of its `*_runtime` bags
   (the budget in `win32/facade_budget.zig`, and the facade importer list in
   `Contracts.20-Zig.ps1`), `union(enum)` tests, PowerShell language traps
