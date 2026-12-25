@@ -352,6 +352,8 @@
         "src/apprt/win32_uia/**",
         "src/apprt/win32_terminal_accessibility.zig",
         "src/apprt/surface.zig",
+        "src/termio/semantic_output_capture.zig",
+        "src/termio/stream_handler.zig",
         "src/apprt/win32.zig",
         "src/apprt/win32/app.zig",
         "src/apprt/win32/host.zig",

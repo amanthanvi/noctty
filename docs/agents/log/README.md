@@ -521,7 +521,9 @@ Each item names an area file and the paths and symbols its entries cover.
   identity and refcounts, BSTR and VARIANT ownership, `events.zig`); terminal
   text (`win32_terminal_accessibility.zig`, TextPattern, ScrollIntoView, the
   echo queue, and the output transport that feeds it:
-  `TerminalOutputTransport` in `apprt/surface.zig`; the viewport a range's
+  `TerminalOutputTransport` in `apprt/surface.zig`, and the capture behind it:
+  `termio/semantic_output_capture.zig`, `StreamHandler.printSliceCaptured`;
+  the viewport a range's
   `GetBoundingRectangles` reads: `terminalAccessibilityViewport`'s try-lock in
   `src/apprt/win32.zig`, `handleViewportRefresh`, `providerViewport`), palette and tab-list
   UIA (a tab's name: `uiaName` and `Key.sameUiaName` in
