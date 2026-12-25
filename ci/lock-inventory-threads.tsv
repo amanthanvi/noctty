@@ -84,12 +84,6 @@ src/termio/mailbox.zig	send		ui|reader	upstream	relock from Surface (UI) and the
 #false-edge	src/terminal/search/query_search.zig:step	src/renderer/generic.zig:drawFrame	if (self.cells.size.columns > 0) pass.step(.{	pass.step is a render pass's
 #false-edge	src/terminal/search/query_search.zig:step	src/renderer/generic.zig:drawFrame	pass.step(.{	pass.step is a render pass's
 #false-edge	src/terminal/search/query_search.zig:step	src/renderer/image.zig:draw	try pass.step(.{	pass.step is a render pass's
-#false-edge	src/terminal/search/query_search.zig:stop	src/apprt/win32_compositor.zig:init	native.stop();	the compositor driver's and content's stop
-#false-edge	src/terminal/search/query_search.zig:stop	src/apprt/win32_compositor.zig:stopDriver	if (self.driver) |native| native.stop();	the compositor driver's and content's stop
-#false-edge	src/terminal/search/query_search.zig:stop	src/apprt/win32_compositor_native.zig:recover	self.content.stop();	the compositor driver's and content's stop
-#false-edge	src/terminal/search/query_search.zig:stop	src/apprt/win32_compositor_native.zig:start	self.content.stop();	the compositor driver's and content's stop
-#false-edge	src/terminal/search/query_search.zig:stop	src/apprt/win32_compositor_native.zig:stop	self.content.stop();	the compositor driver's and content's stop
-#false-edge	src/terminal/search/query_search.zig:stop	src/apprt/win32_compositor_native.zig:stopThunk	fromContext(context).stop();	the compositor driver's and content's stop
 #false-edge	src/terminal/search/query_search.zig:stop	src/renderer/Thread.zig:stopCallback	self_.?.loop.stop();	loop.stop is the xev loop's
 #false-edge	src/terminal/search/query_search.zig:stop	src/terminal/search/Thread.zig:stopCallback	self_.?.loop.stop();	loop.stop is the xev loop's
 #false-edge	src/terminal/search/query_search.zig:stop	src/renderer/generic.zig:deinitInternal	display_link.stop() catch {};	display_link.stop is the macOS display link's

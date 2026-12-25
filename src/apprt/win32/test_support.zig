@@ -8,8 +8,6 @@ const apprt = @import("../../apprt.zig");
 const configpkg = @import("../../config.zig");
 const win32_settings = @import("../win32_settings.zig");
 const win32_link_preview = @import("../win32_link_preview.zig");
-const win32_compositor_native = @import("../win32_compositor_native.zig");
-const win32_compositor = @import("../win32_compositor.zig");
 const win32_shell = @import("../win32_shell.zig");
 const win32_palette = @import("../win32_palette.zig");
 const win32_undo = @import("../win32_undo.zig");
@@ -361,7 +359,7 @@ pub fn Fixtures(comptime runtime: anytype) type {
                     .config = app_config,
                     .hinstance = sys.GetModuleHandleW(null),
                     // These initializers only establish inert model state; they do not
-                    // create windows, initialize COM, or start compositor devices.
+                    // create windows or initialize COM.
                     .settings_window = win32_settings.SettingsWindow.init(.{
                         .ctx = @ptrCast(options.app),
                         .alloc = self.allocator,
@@ -391,8 +389,6 @@ pub fn Fixtures(comptime runtime: anytype) type {
                         .onClosed = &settingsOnClosedThunk,
                     }),
                     .link_hover_tracker = win32_link_preview.HoverTracker.init(),
-                    .shell_compositor_driver = win32_compositor_native.NativeDriver.init(self.allocator),
-                    .shell_compositor = win32_compositor.Backend.init(.{}, null),
                     .shell_runtime = win32_shell.runtime.Runtime.init(self.allocator),
                     .shell_runtime_initialized = options.shell_runtime_initialized,
                     .notifications = .init(self.allocator, null, options.app.notificationPanes()),

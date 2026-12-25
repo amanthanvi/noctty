@@ -775,8 +775,6 @@ pub extern "kernel32" fn LocalFree(hMem: ?*anyopaque) callconv(.winapi) ?*anyopa
 
 pub extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
 
-pub extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) HMODULE;
-
 pub extern "kernel32" fn SetCurrentDirectoryW(lpPathName: LPCWSTR) callconv(.winapi) BOOL;
 
 pub extern "kernel32" fn WaitNamedPipeW(lpNamedPipeName: LPCWSTR, nTimeOut: DWORD) callconv(.winapi) BOOL;
@@ -2122,9 +2120,7 @@ test "the final path name keeps an 8.3 alias as opened, and matches a case varia
     // through `GetTempPathW`, as `os/TempDir.zig` finds it, but without it or
     // `os/file.zig`: both reach the global state, lib-vt's tests reach this
     // file (through `os/local_path.zig`), and lib-vt refuses `global.zig`.
-    // Declared here, not imported from `os/windows.zig`: CI's raw
-    // `zig test src/apprt/win32_compositor_native.zig` compiles this file
-    // with `src/apprt` as its module root (test-harnesses.md, 2026-10-30).
+    // Declared here, so the test brings no other import into that build.
     const GetTempPathW = struct {
         extern "kernel32" fn GetTempPathW(n: DWORD, buffer: [*:0]u16) callconv(.winapi) DWORD;
     }.GetTempPathW;

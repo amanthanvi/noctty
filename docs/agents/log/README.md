@@ -758,9 +758,7 @@ Each item names an area file and the paths and symbols its entries cover.
   `scripts/interactive-win11-realinput.ps1` (`InteractiveWin11RealInput`),
   the measurement record
   `test/windows/flagship/measurements/gui-measurements.json` and the
-  contracts `Contracts.99-GuiHidden*.ps1`), CI test steps (the raw
-  `zig test src/apprt/win32_compositor_native.zig` step, which confines
-  `win32/sys.zig`'s imports to `src/apprt`), the Zig test runner and its
+  contracts `Contracts.99-GuiHidden*.ps1`), the Zig test runner and its
   shards (`src/test_runner.zig`, `src/test_shard.zig`, `-Dtest-shards`,
   `addTestRuns` in `build.zig`, and the names tests share across processes), the
   test runner's probe children and thread tests (`src/pty_transport_probe.zig`,

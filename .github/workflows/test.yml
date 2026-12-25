@@ -293,9 +293,9 @@ jobs:
     if: needs.changes.outputs.tests == 'true'
     runs-on: windows-2025
     # 95, sized on the 1B branch (QR-73, 2026-11-27) for the nightly and dispatch path, which also runs the
-    # timing step: the suite took 33.6 min and the compositor step 2.1 (dispatch run 46003382377, which hit 45
-    # in the timing step), and a serial run of the test executable 36.9 (windows10-branches run 45995712109):
-    # about 75 min with set-up and the skip budget, +25% rounded up. A pull request runs neither the timing step nor the skip budget.
+    # timing step: the suite took 33.6 min (dispatch run 46003382377, which hit 45 in the timing step), and a
+    # serial run of the test executable 36.9 (windows10-branches run 45995712109): about 75 min with set-up and
+    # the skip budget, +25% rounded up. A pull request runs neither the timing step nor the skip budget.
     timeout-minutes: 95
 
     steps:
@@ -359,9 +359,6 @@ jobs:
         # (57.6-59.4 s). CI runs about 2.1x local, and timed them out at 120 s. In ReleaseSafe the two PageList
         # tests take 0.08 s, so the cost is Debug-only. A real hang still fails, 120 s later.
         run: zig build test -Demit-test-exe=true -Dcustom-shaders=true -Dtest-shards=4 --summary all --test-timeout 240s
-
-      - name: Native Win32 compositor tests
-        run: zig test src/apprt/win32_compositor_native.zig -lc -luser32 -lkernel32
 
       # Report only: the test runner prints no durations, so the suite's
       # executable runs once more under a timestamper. `zig build test` does not
