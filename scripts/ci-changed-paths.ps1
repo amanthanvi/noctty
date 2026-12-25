@@ -80,7 +80,7 @@ $script:CiPathRules = @(
     # Test harnesses the checks job runs, or that only a person or the manual
     # interactive job runs.
     @{ Needs = 'none'; Pattern = '^test/README\.md$' }
-    @{ Needs = 'none'; Pattern = '^test/windows/(README\.md|\.gitignore|PSScriptAnalyzerSettings\.psd1|accessibility-evidence\.schema\.json|bench-thresholds\.json|bench-windows\.ps1|Test-InteractiveWin11HintsContracts\.ps1|assert-interactive-runner\.ps1|bash-shell-integration\.ps1|powershell-shell-integration\.ps1|cmd-clink\.(lua|ps1)|conpty-host-spike\.ps1|console-[a-z-]+\.c|test_dll_init\.c|issue149-color-payload\.ps1|link-opener-pathext-probe\.ps1|package-chocolatey\.ps1|package-scoop\.ps1|vt-probe-win32-conformance\.ps1|ci-scripts\.ps1|fixtures/.*)$' }
+    @{ Needs = 'none'; Pattern = '^test/windows/(README\.md|\.gitignore|PSScriptAnalyzerSettings\.psd1|accessibility-evidence\.schema\.json|bench-thresholds\.json|bench-windows\.ps1|Test-InteractiveWin11HintsContracts\.ps1|assert-interactive-runner\.ps1|bash-shell-integration\.ps1|powershell-shell-integration\.ps1|cmd-clink\.(lua|ps1)|console-[a-z-]+\.c|test_dll_init\.c|issue149-color-payload\.ps1|link-opener-pathext-probe\.ps1|package-chocolatey\.ps1|package-scoop\.ps1|vt-probe-win32-conformance\.ps1|ci-scripts\.ps1|fixtures/.*)$' }
     @{ Needs = 'none'; Pattern = '^test/windows/(interactive-win11[a-z0-9-]*|hidden-win11-[a-z0-9-]+)\.ps1$' }
     @{ Needs = 'none'; Pattern = '^test/windows/flagship/(?!Invoke-PortableSmoke\.ps1$|scenarios/portable-x64\.json$|result\.schema\.json$)' }
     # What package-portable-cli.ps1 and Invoke-PortableSmoke.ps1 run.

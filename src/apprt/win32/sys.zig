@@ -1178,14 +1178,6 @@ pub extern "kernel32" fn CreateEventExW(
 
 pub extern "kernel32" fn WaitForSingleObjectEx(hHandle: HANDLE, dwMilliseconds: DWORD, bAlertable: BOOL) callconv(.winapi) DWORD;
 
-pub extern "kernel32" fn WaitForMultipleObjectsEx(
-    nCount: DWORD,
-    lpHandles: [*]const HANDLE,
-    bWaitAll: BOOL,
-    dwMilliseconds: DWORD,
-    bAlertable: BOOL,
-) callconv(.winapi) DWORD;
-
 /// `CreateEventExW` with std's former error mapping.
 pub fn createEventExW(attributes: ?*SECURITY_ATTRIBUTES, name: ?LPCWSTR, flags: DWORD, desired_access: DWORD) error{Unexpected}!HANDLE {
     return CreateEventExW(attributes, name, flags, desired_access) orelse
@@ -1199,24 +1191,6 @@ pub fn waitForSingleObjectEx(handle: HANDLE, milliseconds: DWORD, alertable: boo
     switch (WaitForSingleObjectEx(handle, milliseconds, @intFromBool(alertable))) {
         win32_types.WAIT_ABANDONED => return error.WaitAbandoned,
         win32_types.WAIT_OBJECT_0 => return,
-        win32_types.WAIT_TIMEOUT => return error.WaitTimeOut,
-        win32_types.WAIT_FAILED => return windows.unexpectedError(windows.GetLastError()),
-        else => return error.Unexpected,
-    }
-}
-
-/// `WaitForMultipleObjectsEx` with std's former result mapping: the index of
-/// the signalled handle.
-pub fn waitForMultipleObjectsEx(handles: []const HANDLE, wait_all: bool, milliseconds: DWORD, alertable: bool) WaitForSingleObjectError!u32 {
-    std.debug.assert(handles.len > 0 and handles.len <= win32_types.MAXIMUM_WAIT_OBJECTS);
-    const count: DWORD = @intCast(handles.len);
-    switch (WaitForMultipleObjectsEx(count, handles.ptr, @intFromBool(wait_all), milliseconds, @intFromBool(alertable))) {
-        win32_types.WAIT_OBJECT_0...win32_types.WAIT_OBJECT_0 + win32_types.MAXIMUM_WAIT_OBJECTS => |n| {
-            const index = n - win32_types.WAIT_OBJECT_0;
-            std.debug.assert(index < count);
-            return index;
-        },
-        win32_types.WAIT_ABANDONED_0...win32_types.WAIT_ABANDONED_0 + win32_types.MAXIMUM_WAIT_OBJECTS => return error.WaitAbandoned,
         win32_types.WAIT_TIMEOUT => return error.WaitTimeOut,
         win32_types.WAIT_FAILED => return windows.unexpectedError(windows.GetLastError()),
         else => return error.Unexpected,
@@ -1871,18 +1845,6 @@ test "event and wait helpers keep std's result mapping" {
     try std.testing.expectError(error.WaitTimeOut, waitForSingleObjectEx(event, 0, false));
     try std.testing.expect(SetEvent(event) != 0);
     try waitForSingleObjectEx(event, 0, false);
-
-    // Two distinct events (the call refuses a handle given twice), only the
-    // second signaled: the index names it, which a wrapper answering 0
-    // whatever was signaled would get wrong.
-    const first = try createEventExW(null, null, win32_types.CREATE_EVENT_MANUAL_RESET, win32_types.EVENT_ALL_ACCESS);
-    defer windows.CloseHandle(first);
-    const second = try createEventExW(null, null, win32_types.CREATE_EVENT_MANUAL_RESET, win32_types.EVENT_ALL_ACCESS);
-    defer windows.CloseHandle(second);
-    const handles = [_]HANDLE{ first, second };
-    try std.testing.expectError(error.WaitTimeOut, waitForMultipleObjectsEx(&handles, false, 0, false));
-    try std.testing.expect(SetEvent(second) != 0);
-    try std.testing.expectEqual(@as(u32, 1), try waitForMultipleObjectsEx(&handles, false, 0, false));
 }
 
 test "getOverlappedResult is WouldBlock while an overlapped operation is pending" {

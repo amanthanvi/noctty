@@ -13,8 +13,8 @@ options: *std.Build.Step.Options,
 /// `options` with the runtime thread-role layer on (`Config.thread_roles`),
 /// which `add` gives an artifact built in a mode that has the layer
 /// (`Config.threadRoles`): the app exe and the test exe. Null in deps whose
-/// artifacts never get it (`withoutThreadRoles`: conpty-host, the
-/// benchmarks). `options` has it off.
+/// artifacts never get it (`withoutThreadRoles`: the benchmarks). `options`
+/// has it off.
 thread_role_options: ?*std.Build.Step.Options,
 help_strings: HelpStrings,
 unicode_tables: UnicodeTables,
@@ -105,7 +105,7 @@ pub fn retarget(
 
 /// These deps without the runtime thread-role layer, for an artifact that
 /// shares the app's dependencies but never gets the layer, in any mode
-/// (PLAN.md §2.7's build scope: conpty-host, the benchmarks).
+/// (PLAN.md §2.7's build scope: the benchmarks).
 pub fn withoutThreadRoles(self: *const SharedDeps) SharedDeps {
     var result = self.*;
     result.thread_role_options = null;
