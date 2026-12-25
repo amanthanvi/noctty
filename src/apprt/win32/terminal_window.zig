@@ -4809,6 +4809,10 @@ pub const Surface = struct {
         if (!self.mouse_captured) return;
         self.mouse_captured = false;
         if (!self.core_initialized) return;
+        // The press was cut short, so its release is no click: it opens no link.
+        const over_link = self.core_surface.mouse.over_link;
+        self.core_surface.mouse.over_link = false;
+        defer self.core_surface.mouse.over_link = over_link;
         for (0..self.core_surface.mouse.click_state.len) |i| {
             const button: input.MouseButton = @fromBackingInt(@intCast(i));
             if (!self.coreHoldsButton(button)) continue;
