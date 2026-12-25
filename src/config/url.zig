@@ -187,9 +187,10 @@ const win_drive_root =
     \\(?<![\w\\/])(?<!\w@)[A-Za-z]:[\\/]
 ;
 
-// `\\.\pipe` and `\\?\C:` are device paths, not shares.
+// `\\.\pipe` and `\\?\C:` are device paths, not shares. The `$` is for
+// `\\wsl$`, one of the two names WSL shares a distribution's files under.
 const win_unc_root =
-    \\(?<![\w\\/])\\\\(?![.?]\\)[A-Za-z0-9._-]+\\
+    \\(?<![\w\\/])\\\\(?![.?]\\)[A-Za-z0-9._-]+\$?\\
 ;
 
 // The quotes tell where a path with spaces ends, whatever follows them.
@@ -806,6 +807,7 @@ test "url regex Windows paths" {
         .{ .input = "error in src\\config\\url.zig here", .expect = &.{"src\\config\\url.zig"} },
         // Network shares.
         .{ .input = "\\\\server\\share\\dir\\f.txt end", .expect = &.{"\\\\server\\share\\dir\\f.txt"} },
+        .{ .input = "\\\\wsl$\\Ubuntu\\home\\me\\a.txt end", .expect = &.{"\\\\wsl$\\Ubuntu\\home\\me\\a.txt"} },
         // A drive path is never read as the rooted path after its colon.
         .{ .input = "C:/x", .expect = &.{"C:/x"} },
     };
