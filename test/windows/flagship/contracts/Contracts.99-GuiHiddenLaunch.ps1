@@ -1138,10 +1138,11 @@ if ($guiRecordedChild.passed -or $guiRecordedChild.onlyUnreadPairs -or $guiRecor
             $kinds = @(Get-GuiHiddenFailureKinds @{ exitCode = 1; failureLog = (Get-GuiHiddenLogDigest $logPath) }) -join ','
             if ($closePassed -ne [bool]$case.Closed -or $kinds -cne $case.Kinds) { throw "The smoke leaf's $($case.Name) gave closePassed $closePassed and '$kinds', not '$($case.Kinds)'." }
         }
-        # A reason inside another line (a window title, an environment value) and one the runner does not list name nothing.
-        [IO.File]::WriteAllLines($logPath, [string[]]@('title: gui-hidden reason: still-running-after-close', 'gui-hidden reason: C:\Users\someone', 'Exception: x'))
+        # A reason inside another line (a window title, an environment value), one the runner does not list and one with an
+        # invisible character in its line name nothing.
+        [IO.File]::WriteAllLines($logPath, [string[]]@('title: gui-hidden reason: still-running-after-close', 'gui-hidden reason: C:\Users\someone', 'Exception: x', "gui-hidden reason: close-not-answered$([char]0x1b)"))
         $digest = Get-GuiHiddenLogDigest $logPath
-        if (@($digest.reasons).Count -ne 0 -or $digest.lines -ne 3 -or $digest.exceptionLines -ne 1) { throw 'The log digest published a reason from another line, or lost its counts.' }
+        if (@($digest.reasons).Count -ne 0 -or $digest.lines -ne 4 -or $digest.exceptionLines -ne 1) { throw 'The log digest published a reason from another line, or lost its counts.' }
     }
     finally { Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue }
 }

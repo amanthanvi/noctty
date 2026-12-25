@@ -1124,7 +1124,8 @@ function Get-GuiHiddenLogDigest([string] $Path) {
     try { $lines = @([IO.File]::ReadAllLines($Path)) } catch { $digest.unavailable = $true; return $digest }
     $digest.lines = $lines.Count
     $digest.exceptionLines = @($lines | Where-Object { $_ -match 'Exception:' }).Count
-    $digest.reasons = @($script:GuiHiddenLeafReasons | Where-Object { $lines -ccontains "gui-hidden reason: $_" })
+    # IndexOf compares ordinally; -ccontains would skip a control character in the line (PWSH-CEQ-ICU in tooling.md).
+    $digest.reasons = @($script:GuiHiddenLeafReasons | Where-Object { [Array]::IndexOf($lines, "gui-hidden reason: $_") -ge 0 })
     return $digest
 }
 
