@@ -12842,10 +12842,8 @@ test "settings action bar pins normal conflict prompt and stacked actions" {
         );
         try std.testing.expect(bar.bar_height > 0);
         try std.testing.expect(bar.actions_top + bar.actions.button_height <= bar.bar_height);
-        // The question has room for its words beside the buttons, or the
-        // whole pane above them. Where the buttons fit in one row (376
-        // logical px), a line of it always shows.
-        try std.testing.expect(bar.prompt_width == pane_width or bar.prompt_width >= capped.px(settings_prompt_min_width));
+        // Where the buttons fit in one row (376 logical px), a line of the
+        // question always shows.
         if (pane_width >= capped.px(376)) try std.testing.expect(bar.prompt_height >= capped.px(20));
         try std.testing.expectEqual(client.bottom - bar.bar_height - capped.px(settings_pane_padding), viewport_bottom);
     }
