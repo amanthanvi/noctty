@@ -80,10 +80,12 @@ $readinessPreflightStepSha256 = Resolve-ReviewedDigest $readinessPreflightInvoca
     "$readinessWorkflow :: Validate release configuration"
 # Control: another text records one failure with both digests and the place its pin is written.
 $reviewedFailures = $script:ContractFailures
-Initialize-ContractFailureCollection
-$reviewedControl = Resolve-ReviewedDigest 'another text' $readinessWorkflowSha256 'the control'
-$reviewedDetail = @($script:ContractFailures).Detail -join '|'
-$script:ContractFailures = $reviewedFailures
+try {
+    Initialize-ContractFailureCollection
+    $reviewedControl = Resolve-ReviewedDigest 'another text' $readinessWorkflowSha256 'the control'
+    $reviewedDetail = @($script:ContractFailures).Detail -join '|'
+}
+finally { $script:ContractFailures = $reviewedFailures }
 if ($reviewedDetail -notlike "pinned $readinessWorkflowSha256*found  $reviewedControl*in Contracts.80-Release.ps1:*") {
     throw "A stale pin is not reported with its values and its place: '$reviewedDetail'"
 }

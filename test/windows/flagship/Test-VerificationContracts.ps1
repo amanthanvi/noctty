@@ -29,8 +29,10 @@ if ($fragments.Count -eq 0) {
         -SourceFragment 'Test-VerificationContracts.ps1'
 }
 
-if ($Only) {
-    $onlyPatterns = @($Only -split ',' | ForEach-Object { 'Contracts.{0}*' -f ($_.Trim() -replace '^.*Contracts\.') })
+# The fragments run in this scope and could assign $Only. The last line reads this name, which they cannot change.
+Set-Variable -Name contractRunIsPartial -Value ([bool] $Only) -Option ReadOnly
+if ($contractRunIsPartial) {
+    $onlyPatterns = @($Only -split ',' | Where-Object { $_.Trim() } | ForEach-Object { 'Contracts.{0}*' -f ($_.Trim() -replace '^.*Contracts\.') })
     foreach ($onlyPattern in $onlyPatterns) {
         if (-not ($fragments.Name -like $onlyPattern)) { throw "No contract fragment matches '$onlyPattern'." }
     }
@@ -92,7 +94,7 @@ if ($script:ContractFailures.Count -gt 0) {
     exit 1
 }
 
-if ($Only) {
+if ($contractRunIsPartial) {
     Write-Host "flagship verification contracts: PARTIAL, not evidence ($($fragments.Count) fragments, no failure). Run without -Only before you push."
     exit 0
 }
