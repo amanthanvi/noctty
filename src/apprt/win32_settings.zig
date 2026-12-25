@@ -3987,7 +3987,7 @@ pub const SettingsWindow = struct {
         var offered = false;
         var available = false;
         inline for (field_model.form_fields, 0..) |row, i| if (i == index) {
-            if (comptime row.resettable()) {
+            if (row.descriptor.support.availableOn(self.handle.os_build)) {
                 offered = true;
                 available = self.rowNeedsReset(row);
                 text.writeAll("&Reset to default") catch {};
@@ -17932,6 +17932,8 @@ test "settings background blur can be changed from Windows 11 22H2, and names th
                 var utf8: [256]u8 = undefined;
                 const caption = utf8[0..try std.unicode.utf16LeToUtf8(&utf8, wide[0..@intCast(n)])];
                 try std.testing.expectEqualStrings("Background blur (Windows 11 22H2 or later)", caption);
+                var name: [256]u8 = undefined;
+                try std.testing.expectEqualStrings(caption, try uiaStringProperty(&settings.control_uia_providers[index].?.base, @import("win32_uia/constants.zig").UIA_NamePropertyId, &name));
 
                 _ = sys.SendMessageW(blur, BM_CLICK, 0, 0);
                 try std.testing.expectEqual(!editable, settings.pending.?.@"background-blur".enabled());
@@ -18565,34 +18567,8 @@ test "settings UIA checkbox and combo actions update the draft and discard resto
     }.body);
 }
 
-test "CHROME unsupported settings are disabled and UIA names explain why" {
-    try dialog_test.onHiddenDesktop(struct {
-        fn body() !void {
-            const com = @import("win32_uia/com.zig");
-            const constants = @import("win32_uia/constants.zig");
-            const fixture = try dialog_test.Fixture.startWith(true);
-            defer fixture.finish();
-            const settings = &fixture.settings;
-            dialog_test.makeAllSections(settings);
-
-            for ([_]HWND{settings.fields.combo_link_previews.?}) |control| {
-                try std.testing.expect(sys.IsWindowEnabled(control) == 0);
-                const provider = settings.control_uia_providers[settings.controlIndex(control).?].?;
-                var name = com.VARIANT.empty();
-                try std.testing.expectEqual(com.S_OK, provider.base.vtbl.GetPropertyValue(&provider.base, constants.UIA_NamePropertyId, &name));
-                defer _ = com.VariantClear(&name);
-                try std.testing.expectEqual(@as(u16, com.VT_BSTR), name.vt);
-                const bstr = name.value.bstr.?;
-                var utf8: [256]u8 = undefined;
-                const len = try std.unicode.utf16LeToUtf8(&utf8, bstr[0..com.SysStringLen(bstr)]);
-                try std.testing.expect(std.mem.indexOf(u8, utf8[0..len], "not supported on Windows") != null);
-            }
-        }
-    }.body);
-}
-
-test "CHROME unsupported link previews retain their config value and palette focus stays on the section" {
-    try std.testing.expect(std.mem.indexOf(u8, paletteDescriptor(.link_previews).item.subtitle, "not supported on Windows") != null);
+test "link previews open on their dropdown and keep the draft value" {
+    try std.testing.expectEqualStrings("Setting", paletteDescriptor(.link_previews).item.subtitle);
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
             const fixture = try dialog_test.Fixture.start();
@@ -18604,8 +18580,9 @@ test "CHROME unsupported link previews retain their config value and palette foc
             settings.pending.?.@"link-previews" = .osc8;
             try settings.openField(.link_previews);
             try std.testing.expectEqual(@as(LRESULT, 1), sys.SendMessageW(settings.fields.combo_link_previews.?, CB_GETCURSEL, 0, 0));
+            try std.testing.expect(sys.IsWindowEnabled(settings.fields.combo_link_previews.?) != 0);
             try std.testing.expectEqual(Section.privacy, settings.active_section);
-            try std.testing.expectEqual(settings.sectionButton(.privacy).?, sys.GetFocus().?);
+            try std.testing.expectEqual(settings.fields.combo_link_previews.?, sys.GetFocus().?);
             try std.testing.expectEqual(@as(@FieldType(Config, "link-previews"), .osc8), settings.pending.?.@"link-previews");
         }
     }.body);
@@ -18952,10 +18929,11 @@ test "settings a row's context menu offers its reset, with the default and the s
             try std.testing.expectEqualStrings("&Reset to default (automatic)\t" ++ reset_shortcut_text, shown());
             try std.testing.expect(settings.pending.?.command == null);
 
-            // A row Windows does not support offers none.
-            settings.setActiveSection(.privacy);
+            // A row this Windows does not support offers none.
+            settings.handle.os_build = consts.OS_BUILD_WIN11_22H2 - 1;
+            settings.setActiveSection(.appearance);
             const offered = calls;
-            _ = sys.SendMessageW(viewport, WM_CONTEXTMENU, @intFromPtr(settings.fields.combo_link_previews.?), keyboard);
+            _ = sys.SendMessageW(viewport, WM_CONTEXTMENU, @intFromPtr(settings.fields.chk_bg_blur.?), keyboard);
             try std.testing.expectEqual(offered, calls);
         }
     }.body);
@@ -22306,8 +22284,7 @@ const ReferenceList = struct {
                 if (settings_reference.notes[id]) |note| try body.print("{s}\n\n", .{note});
                 try body.writeAll(row.doc);
                 try settings.reference_model.writeLocation(location, row);
-                // One with a disabled control says why in its Windows note, or,
-                // for Background blur, in its documentation.
+                // One with a disabled control says why in its documentation.
                 if (reference_form_rows[id].len == 0) {
                     if (location.end != 0) try location.writeAll("\n");
                     try location.writeAll(reference_read_only_note);
@@ -26447,9 +26424,10 @@ test "settings F2 on the All settings page edits a key on its own page, and a ke
             _ = sys.SendMessageW(window, WM_CONTEXTMENU, @intFromPtr(window), keyboard);
             try std.testing.expectEqual(@as(c_int, 2), items);
 
-            // A setting Windows does not support has a control, disabled: no
-            // Edit, and its Windows note says why rather than the read-only line.
-            window = try selectReferenceKey(settings, .@"link-previews");
+            // A setting this Windows does not support has a control, disabled:
+            // no Edit, and its text says why rather than the read-only line.
+            settings.handle.os_build = consts.OS_BUILD_WIN11_22H2 - 1;
+            window = try selectReferenceKey(settings, .@"background-blur");
             try std.testing.expectEqual(@as(i32, 0), list.ensureMetrics().?.edit_width);
             const unsupported_help = referenceUiaRowHelp(list, list.selectedPosition().?, &text);
             try std.testing.expect(std.mem.indexOf(u8, unsupported_help, "F2 edits") == null);

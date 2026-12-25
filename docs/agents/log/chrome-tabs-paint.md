@@ -3,6 +3,7 @@
 Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
+- 2026-10-17 PKG-56, the D6(b) sentence that link-preview controls stay disabled and `mouse_over_link` is ignored: the preview is on screen and the Settings control is enabled: the 2026-12-22 LINK-PREVIEW entry in chrome-overlays.md. `background-blur` works from Windows 11 22H2: the 2026-12-24 BLUR-819 entry in window-frame.md.
 - 2026-04-17 `win32_icons.zig` (the geometric icons): for the search bar's buttons it is only the fallback since the 2026-10-01 Codicons entry in search-scrollbar.md.
 - 2026-04-17 "Focused-tab underline is painted as a single parent-HWND rect": its closing sentence, "Insets 3 px on each horizontal edge per WT reference", is wrong about the source. Windows Terminal draws no accent underline or tab indicator (docs/wt-chrome-reference.md section 1 has the corrected facts); the inset is noctty's own choice. Its "buttons occupy y∈[3, tab_h-3)" holds for a restored window; with `Host.tabsFlushWithTop` the buttons start at y = 0 and keep their bottom edge and the underline lane (the 2026-10-24 TABGAP (#552) entry in this file). The paint comment in `win32/chrome_scene.zig` that repeated the WT claim now says the inset is noctty's own choice.
 

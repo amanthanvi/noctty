@@ -279,7 +279,7 @@ pub const descriptors = [_]Descriptor{
     .{ .key = .@"clipboard-read", .native = .{ .binding = "combo_clipboard_read", .id = 422, .order = 0, .form_label = "OSC 52 clipboard read requests", .accessible_name = "OSC 52 clipboard read requests" }, .field = .clipboard_read, .label = "Clipboard read requests (OSC 52)", .help = "Control clipboard read requests from terminal programs using OSC 52.", .section = .privacy, .kind = .choice, .apply = .live, .keywords = "settings preferences configuration clipboard-read osc 52 paste" },
     .{ .key = .@"clipboard-write", .native = .{ .binding = "combo_clipboard_write", .id = 423, .order = 1, .form_label = "OSC 52 clipboard write requests", .accessible_name = "OSC 52 clipboard write requests" }, .field = .clipboard_write, .label = "Clipboard write requests (OSC 52)", .help = "Control clipboard write requests from terminal programs using OSC 52.", .section = .privacy, .kind = .choice, .apply = .live, .keywords = "settings preferences configuration clipboard-write osc 52 copy" },
     .{ .key = .@"link-url", .native = .{ .binding = "combo_link_url", .id = 424, .order = 2, .form_label = "Clickable URL opening", .accessible_name = "Clickable URL opening" }, .field = .link_url, .label = "Clickable URL opening", .help = "Enable opening URLs detected in terminal output.", .section = .privacy, .kind = .choice, .apply = .live, .keywords = "settings preferences configuration link-url url hyperlink" },
-    .{ .key = .@"link-previews", .native = .{ .binding = "combo_link_previews", .id = 425, .order = 3, .form_label = "Link preview popups", .accessible_name = "Link preview popups" }, .support = .unsupported_on_windows, .field = .link_previews, .label = "Link preview popups", .help = "Choose which links request preview popups.", .section = .privacy, .kind = .choice, .apply = .live, .keywords = "settings preferences configuration link-previews url hyperlink tooltip" },
+    .{ .key = .@"link-previews", .native = .{ .binding = "combo_link_previews", .id = 425, .order = 3, .form_label = "Link preview popups", .accessible_name = "Link preview popups" }, .field = .link_previews, .label = "Link preview popups", .help = "Choose which links show a preview along the bottom of the terminal.", .section = .privacy, .kind = .choice, .apply = .live, .keywords = "settings preferences configuration link-previews url hyperlink tooltip" },
     .{ .key = .@"window-theme", .native = .{ .binding = "combo_window_theme", .id = 405, .order = 4, .form_label = "Window theme", .accessible_name = "Window theme" }, .field = .window_theme, .label = "Window theme", .help = "Choose the appearance of window chrome independently of the terminal theme.", .section = .appearance, .kind = .choice, .apply = .live, .keywords = "settings preferences configuration window-theme dark light mode", .preview = .theme },
     .{ .key = .@"shell-integration", .native = .{ .binding = "combo_shell_integ", .id = 406, .order = 2, .form_label = "Shell integration", .accessible_name = "Shell integration" }, .field = .shell_integration, .label = "Shell integration", .help = "Enable prompt and command tracking for the selected shell. Automatic includes PowerShell and cmd.", .section = .shell, .kind = .choice, .apply = .new_terminals, .keywords = "settings preferences configuration shell-integration powershell bash prompt" },
     .{ .key = .@"cursor-style", .native = .{ .binding = "combo_cursor_style", .id = 409, .order = 5, .form_label = "Cursor style", .accessible_name = "Cursor style" }, .field = .cursor_style, .label = "Cursor style", .help = "Default cursor shape. A terminal program can choose its own cursor shape.", .section = .appearance, .kind = .choice, .apply = .live, .keywords = "settings preferences configuration cursor-style caret block bar underline" },
@@ -792,11 +792,7 @@ test "settings model separates saved apply timing from edit previews and Windows
     for (descriptors) |spec| {
         const new_terminal = spec.key == .@"scrollback-limit-bytes" or spec.key == .command or spec.key == .@"shell-integration" or spec.key == .@"window-padding-x" or spec.key == .@"window-padding-y" or spec.key == .@"window-padding-balance" or spec.key == .@"default-profile";
         try std.testing.expectEqual(if (new_terminal) ApplyPolicy.new_terminals else ApplyPolicy.live, spec.apply);
-        try std.testing.expectEqual(switch (spec.key) {
-            .@"background-blur" => Support.windows_11_22h2,
-            .@"link-previews" => .unsupported_on_windows,
-            else => .available,
-        }, spec.support);
+        try std.testing.expectEqual(if (spec.key == .@"background-blur") Support.windows_11_22h2 else .available, spec.support);
     }
     try std.testing.expectEqual(PreviewEffect.none, descriptor(.font_size).preview);
     try std.testing.expectEqual(PreviewEffect.opacity, descriptor(.background_opacity).preview);
@@ -830,13 +826,8 @@ test "settings model names each form row's default from Config.default" {
         // A row of a projected key names its own member only.
         if (comptime row.descriptor.projections.len != 0) try std.testing.expectEqualStrings("On", out.written());
     }
-    // Every supported row offers a reset.
-    var kept: usize = 0;
-    inline for (form_fields) |row| if (comptime !row.resettable()) {
-        kept += 1;
-        try std.testing.expect(row.descriptor.key == .@"link-previews");
-    };
-    try std.testing.expectEqual(@as(usize, 1), kept);
+    // Every row offers a reset.
+    inline for (form_fields) |row| try std.testing.expect(row.resettable());
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     inline for (form_fields) |row| if (comptime row.field == .font_size) try row.writeDefault(&out.writer, &defaults);

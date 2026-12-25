@@ -48,8 +48,7 @@ comptime {
 /// What Windows does with a config key that it accepts but does not honour
 /// in full. The keys are the ones `docs/windows-capability-matrix.md` lists
 /// under "Settings accepted without effect" (a contract test keeps the two
-/// the same), which include the key whose Settings control is disabled as
-/// "not supported on Windows" (`field_model.Support`).
+/// the same).
 pub const WindowsNote = struct {
     /// A `Config` field name: `_xdg-terminal-exec` is internal and has no row.
     key: []const u8,
@@ -60,7 +59,6 @@ const no_effect = "Has no effect on Windows.";
 const gtk_only = "Has no effect on Windows: it belongs to the Linux GTK runtime, which this build does not have. It is kept so a shared config file still loads.";
 
 pub const windows_notes = [_]WindowsNote{
-    .{ .key = "link-previews", .note = "On Windows, links open, but no preview pops up." },
     .{ .key = "bell-features", .note = "On Windows, the border feature has no effect; the others work." },
     .{ .key = "focus-follows-mouse", .note = no_effect },
     .{ .key = "window-inherit-font-size", .note = no_effect ++ " A new window or tab starts with the configured font size." },
@@ -937,9 +935,9 @@ test "settings reference rows carry the effective value, its count and the locat
     try unread_model.writeLocation(&writer, &unread_model.rows[index(.@"font-size")]);
     try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "Not set in {s}. Line 1 of {s} mentions it, and does not take effect.", .{ path, path }), writer.buffered());
 
-    // Unsupported settings explain their limitation in search.
-    const previews = &model.rows[index(.@"link-previews")];
-    try testing.expect(std.mem.indexOf(u8, previews.search, "no preview pops up") != null);
+    // A key Windows does not honour in full says so in what the search reads.
+    const bell = &model.rows[index(.@"bell-features")];
+    try testing.expect(std.mem.indexOf(u8, bell.search, "the border feature has no effect") != null);
 }
 
 test "settings reference a config that sets nothing has no key away from its default" {

@@ -1984,9 +1984,8 @@ with the value in effect, so a field an included file sets is marked too, and
 after a reset and Save the include still wins: Settings then says the saved
 value is overridden, as it does for any edit. A reset made after the file changed under
 an edit is measured against the file as it is now, so Save writes the
-default over the file's value. Link previews, which Windows does not
-support, and Background blur below Windows 11 22H2 keep whatever the file says
-and offer no reset.
+default over the file's value. Background blur below Windows 11 22H2 keeps
+whatever the file says and offers no reset.
 
 A field's label also says, at its right end, where the saved value comes from
 when a line sets it: "Set in noctty.conf, line 4" for a line of a config file
@@ -2030,7 +2029,7 @@ and so does Settings showing a field whose value it will not take.
 
 **All settings**, the last page on the left, lists every key the config file
 can hold, with the value in effect and the first sentence of what it does; a
-key that Windows accepts but does not honour (link previews, the GTK keys)
+key that Windows accepts but does not honour (such as the GTK keys)
 says so instead. Up and Down select a key, which opens to its whole
 description and the line of the config file that sets it. A value set
 elsewhere names the file and line that set it (a file `config-file` names,
@@ -2061,9 +2060,8 @@ that has a control in Settings (font size, opacity, the clipboard policies and
 the rest) has an **Edit on _page_** action: F2, or clicking it, goes to that
 control on its own page, focused, so the edit is the control's own, previews
 or waits for Save as it does there, and Save patches only that key's line. A
-key with no control says it is changed in the config file; link previews, whose
-control Windows does not support, and Background blur below Windows 11 22H2 have
-no Edit, and their text says why. Shift+F10 or a
+key with no control says it is changed in the config file; Background blur below
+Windows 11 22H2 has no Edit, and its text says why. Shift+F10 or a
 right-click offers the row's actions. The value shown is the one in effect: a field you
 have changed on another page but not saved yet, even one whose change you can
 already see in the open windows, keeps its saved value here and is marked as
