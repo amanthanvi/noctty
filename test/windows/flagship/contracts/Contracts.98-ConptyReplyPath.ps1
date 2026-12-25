@@ -62,6 +62,14 @@ $replyPathFunctionPins = [ordered]@{
     'Get-RunExit' = '8EDA51E33F1186A6403BD1359DD2AB071786BE6C8D298A99D5C943BF782C94A7'
 }
 
+# Every node of one syntax tree type. The test is .NET's own Type.IsInstanceOfType, so PowerShell runs no script
+# block per node: each mutation below reads the whole tree several times.
+function Get-ReplyPathNodes($Ast, [type] $Type) {
+    $isType = [Type].GetMethod('IsInstanceOfType').CreateDelegate([Func[Management.Automation.Language.Ast, bool]], $Type)
+    return $Ast.FindAll($isType, $true)
+}
+
+$script:ReplyPathParsed = $null
 function Get-ReplyPathProblems {
     param(
         [Parameter(Mandatory)] [string] $Harness,
@@ -73,12 +81,22 @@ function Get-ReplyPathProblems {
     )
     $problems = [Collections.Generic.List[string]]::new()
     $Harness = $Harness -replace "`r`n", "`n"; $Reader = $Reader -replace "`r`n", "`n"
-    $tokens = $null; $errors = $null
-    $ast = [Management.Automation.Language.Parser]::ParseInput($Harness, [ref]$tokens, [ref]$errors)
+    # Each mutation is checked twice, with the pins and without, so the last text's syntax tree is kept. Nothing changes it.
+    $parsed = $script:ReplyPathParsed
+    if ($null -eq $parsed -or -not [string]::Equals($parsed.Text, $Harness, [StringComparison]::Ordinal)) {
+        $tokens = $null; $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseInput($Harness, [ref]$tokens, [ref]$errors)
+        $parsed = $script:ReplyPathParsed = @{ Text = $Harness; Ast = $ast; Tokens = $tokens; Errors = $errors }
+    }
+    $ast = $parsed.Ast; $tokens = $parsed.Tokens; $errors = $parsed.Errors
     if ($errors.Count -ne 0) { $problems.Add("the harness does not parse: $($errors[0].Message)"); return $problems.ToArray() }
     $builder = [Text.StringBuilder]::new($Harness)
-    foreach ($token in @($tokens | Where-Object { $_.Kind -eq 'Comment' } | Sort-Object { $_.Extent.StartOffset } -Descending)) {
-        [void]$builder.Remove($token.Extent.StartOffset, $token.Extent.EndOffset - $token.Extent.StartOffset)
+    # The parser returns tokens in source order, so removing comments from the last keeps the offsets before them.
+    $comment = [Management.Automation.Language.TokenKind]::Comment
+    for ($i = $tokens.Count - 1; $i -ge 0; $i--) {
+        if ($tokens[$i].Kind -ne $comment) { continue }
+        $extent = $tokens[$i].Extent
+        [void]$builder.Remove($extent.StartOffset, $extent.EndOffset - $extent.StartOffset)
     }
     $code = $builder.ToString()
     function Need([string] $Literal, [string] $What) { if (-not $code.Contains($Literal)) { $problems.Add($What) } }
@@ -93,12 +111,10 @@ function Get-ReplyPathProblems {
     }
 
     # Every launch names its desktop and its job; the compiler is the only one without a desktop.
-    $launches = @($ast.FindAll({
-                param($n)
-                $n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
-                $n.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
-                $n.Expression.TypeName.Name -eq 'ReplyPath' -and $n.Member.Value -eq 'Launch'
-            }, $true))
+    $launches = @(foreach ($n in (Get-ReplyPathNodes $ast ([Management.Automation.Language.InvokeMemberExpressionAst]))) {
+            if ($n.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
+                $n.Expression.TypeName.Name -eq 'ReplyPath' -and $n.Member.Value -eq 'Launch') { $n }
+        })
     $byDesktop = @{}
     foreach ($launch in $launches) {
         $arguments = @($launch.Arguments)
@@ -142,7 +158,7 @@ function Get-ReplyPathProblems {
     }
 
     # How the result is wired: every exit statement, in source order.
-    $exits = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.ExitStatementAst] }, $true) | ForEach-Object { $_.Extent.Text })
+    $exits = @(Get-ReplyPathNodes $ast ([Management.Automation.Language.ExitStatementAst]) | ForEach-Object { $_.Extent.Text })
     $exitsWanted = @('exit 2', 'exit 2', 'exit 0', 'exit 3', 'exit 2', 'exit 0', 'exit 1', 'exit 2', 'exit $exit.Code')
     if (-not [string]::Equals(($exits -join ' | '), ($exitsWanted -join ' | '), [StringComparison]::Ordinal)) {
         $problems.Add("the exit statements are '$($exits -join ' | ')' where '$($exitsWanted -join ' | ')' are pinned (trap outer, trap driver, compile-only, guards, cleanup, complete, incomplete, infrastructure, driver)")
@@ -170,12 +186,18 @@ function Get-ReplyPathProblems {
         'case7.TabSwitched' = @('($surfacesDuring -ge 2 -and -not $visibleDuring -and $visibleAfter)')
         'case7.Complete' = @('$true')
     }
-    $assignments = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] }, $true))
+    $assignments = @(Get-ReplyPathNodes $ast ([Management.Automation.Language.AssignmentStatementAst]))
+    $functions = @(Get-ReplyPathNodes $ast ([Management.Automation.Language.FunctionDefinitionAst]))
+    # What each name is assigned, in source order, without a cast on the left.
+    $assigned = [Collections.Generic.Dictionary[string, Collections.Generic.List[string]]]::new([StringComparer]::Ordinal)
+    foreach ($n in $assignments) {
+        $left = $n.Left; if ($left -is [Management.Automation.Language.ConvertExpressionAst]) { $left = $left.Child }
+        $target = $left.Extent.Text
+        if (-not $assigned.ContainsKey($target)) { $assigned[$target] = [Collections.Generic.List[string]]::new() }
+        $assigned[$target].Add(('{0} {1}' -f $n.Operator, $n.Right.Extent.Text))
+    }
     foreach ($name in $pinned.Keys) {
-        $found = @($assignments | Where-Object {
-                $left = $_.Left; if ($left -is [Management.Automation.Language.ConvertExpressionAst]) { $left = $left.Child }
-                [string]::Equals($left.Extent.Text, "`$$name", [StringComparison]::Ordinal)
-            } | ForEach-Object { '{0} {1}' -f $_.Operator, $_.Right.Extent.Text })
+        $found = @(if ($assigned.ContainsKey("`$$name")) { $assigned["`$$name"] })
         $wanted = @($pinned[$name] | ForEach-Object { "Equals $_" })
         if (-not [string]::Equals(($found -join ' || '), ($wanted -join ' || '), [StringComparison]::Ordinal)) {
             $problems.Add("`$$name is assigned '$($found -join ' || ')' where '$($wanted -join ' || ')' is pinned")
@@ -201,7 +223,7 @@ function Get-ReplyPathProblems {
         }
         $functionPins = $replyPathFunctionPins
         foreach ($name in $functionPins.Keys) {
-            $definition = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true))
+            $definition = @(foreach ($n in $functions) { if ($n.Name -ceq $name) { $n } })
             $hash = if ($definition.Count -eq 1) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($definition[0].Extent.Text))) } else { '' }
             if ($hash -cne $functionPins[$name]) { $problems.Add("pinned function $name changed (SHA-256 $(if ($hash) { $hash } else { 'missing' })); review it and update its pin here") }
         }
@@ -318,13 +340,13 @@ function Get-ReplyPathProblems {
     # The evaluated checks, in a runspace of their own: tables and functions pulled out by AST.
     $assignment = {
         param($Name)
-        $found = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq "`$$Name" }, $true))
+        $found = @(foreach ($n in $assignments) { if ($n.Left.Extent.Text -eq "`$$Name") { $n } })
         if ($found.Count -ne 1) { $problems.Add("expected one assignment to `$$Name, found $($found.Count)"); return '' }
         $found[0].Extent.Text
     }
     $function = {
         param($Name)
-        $found = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $Name }, $true))
+        $found = @(foreach ($n in $functions) { if ($n.Name -ceq $Name) { $n } })
         if ($found.Count -ne 1) { $problems.Add("expected one function $Name, found $($found.Count)"); return '' }
         $found[0].Extent.Text
     }
