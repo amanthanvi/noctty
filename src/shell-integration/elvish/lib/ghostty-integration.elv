@@ -209,7 +209,12 @@
   }
 
   # Report changes to the current directory.
-  fn report-pwd { printf "\e]7;kitty-shell-cwd://%s%s\a" (platform:hostname) $pwd }
+  fn report-pwd {
+    var cwd = $pwd
+    # A Windows path starts with its drive, so the URL needs a slash first.
+    if $platform:is-windows { set cwd = "/"$pwd }
+    printf "\e]7;kitty-shell-cwd://%s%s\a" (platform:hostname) $cwd
+  }
   set after-chdir = (conj $after-chdir {|_| report-pwd })
   report-pwd
 }
