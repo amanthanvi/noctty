@@ -2415,9 +2415,12 @@ fn beginRecoveryStartupAtPath(
     };
 
     // Attempts are told apart by their start; two launches in one
-    // millisecond must not share one.
+    // millisecond must not share one. No start can follow the largest, which
+    // only a damaged history holds, so that history is dropped.
+    if (record.attempts.len > 0 and
+        record.attempts[record.attempts.len - 1].started_at_unix_ms == std.math.maxInt(u64)) record = .{};
     const started_at = if (record.attempts.len > 0)
-        @max(now, record.attempts[record.attempts.len - 1].started_at_unix_ms +| 1)
+        @max(now, record.attempts[record.attempts.len - 1].started_at_unix_ms + 1)
     else
         now;
     const appended = win32_recovery.appendBounded(
@@ -27004,12 +27007,16 @@ test "win32 recovery startup keeps a newer build's history and counts one with a
     try std.testing.expectEqual(win32_recovery.Decision.safe_mode, counted.decision);
     try std.testing.expectEqual(@as(usize, 4), counted.count);
 
-    // A damaged history can hold the largest start there is.
+    // A damaged history can hold the largest start there is. No launch can
+    // start after it, so it goes, and the next launches keep their own starts.
     try win32_session_persistence.writeFileInPlace(target,
         \\{"schema_version":1,"attempts":[{"started_at_unix_ms":18446744073709551615}]}
     );
-    const saturated = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 400, recovery_ledger_lock_wait_ms);
-    try std.testing.expectEqual(@as(usize, 2), saturated.count);
+    for (1..3) |count| {
+        const startup = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 400, recovery_ledger_lock_wait_ms);
+        try std.testing.expectEqual(count, startup.count);
+        try std.testing.expectEqual(@as(u64, 399 + count), startup.attempts[count - 1].started_at_unix_ms);
+    }
 
     // A newer schema is read as empty and left byte for byte as it was.
     const newer =
