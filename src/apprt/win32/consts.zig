@@ -325,6 +325,7 @@ pub const BN_SETFOCUS = 6;
 pub const BN_KILLFOCUS = 7;
 pub const EM_SETSEL = 0x00B1;
 pub const EM_GETSEL = 0x00B0;
+pub const EM_GETFIRSTVISIBLELINE = 0x00CE;
 pub const EM_CHARFROMPOS = 0x00D7;
 pub const EM_SETMARGINS = 0x00D3;
 pub const EM_SETCUEBANNER = 0x1501;

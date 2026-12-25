@@ -4166,12 +4166,12 @@ pub const TerminalProvider = struct {
         }
 
         if (self.state.role == .edit) {
-            // Only the control knows its margins, font and scrolling. The
-            // reply's low word is the character's UTF-16 index.
+            // Only the control knows its margins, font and scrolling.
             const client_x: usize = @intCast(std.math.clamp(client_point.x, 0, @max(0, client_rect.right - 1)));
             const client_y: usize = @intCast(std.math.clamp(client_point.y, 0, @max(0, client_rect.bottom - 1)));
             const reply = SendMessageW(self.hwnd, win32_consts.EM_CHARFROMPOS, 0, @bitCast(client_x | client_y << 16));
-            const index = @as(usize, @bitCast(reply)) & 0xFFFF;
+            const first_visible = SendMessageW(self.hwnd, win32_consts.EM_GETFIRSTVISIBLELINE, 0, 0);
+            const index = editCharacterIndex(@bitCast(first_visible), @bitCast(reply));
             const before = utf8PrefixForUtf16Limit(snapshot.document_text, index) catch return 0;
             return before.len;
         }
@@ -4801,6 +4801,30 @@ fn allocBstrFromUtf8Max(
     if (max_utf16_len < 0) return allocBstrFromUtf8(alloc, text);
     const limited = utf8PrefixForUtf16Limit(text, @intCast(max_utf16_len)) catch return null;
     return allocBstrFromUtf8(alloc, limited);
+}
+
+/// The UTF-16 index of the character an `EM_CHARFROMPOS` reply names. The
+/// reply holds only its low 16 bits; the character is on screen, so it is the
+/// nearest one with those bits to `first_visible`, the index a single-line edit
+/// control gives for `EM_GETFIRSTVISIBLELINE`.
+fn editCharacterIndex(first_visible: usize, reply: usize) usize {
+    const low: u16 = @truncate(reply);
+    const ahead: i16 = @bitCast(low -% @as(u16, @truncate(first_visible)));
+    // Left of the text comes the character before the first visible one.
+    return if (ahead < 0) first_visible -| @abs(ahead) else first_visible + @as(usize, @intCast(ahead));
+}
+
+test "an edit control's character index is found past 65,535" {
+    for ([_][3]usize{
+        .{ 0, 8, 8 },
+        .{ 69_990, 69_995 & 0xFFFF, 69_995 },
+        .{ 65_530, 65_540 & 0xFFFF, 65_540 },
+        .{ 65_536, 0xFFFF, 65_535 },
+        // The high word is a line index.
+        .{ 4, 0x0001_0006, 6 },
+    }) |case| {
+        try std.testing.expectEqual(case[2], editCharacterIndex(case[0], case[1]));
+    }
 }
 
 fn utf8PrefixForUtf16Limit(text: []const u8, max_utf16_len: usize) ![]const u8 {
