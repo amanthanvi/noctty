@@ -8974,7 +8974,11 @@ pub const Host = struct {
         self.refreshScrollbarTimerState();
     }
 
+    /// Show the terminal's right-click menu. `self` may be gone when it
+    /// returns: a window can close while its menu is open.
     pub fn showContextMenu(self: *Host, screen_x: i32, screen_y: i32) void {
+        const app = self.app;
+        const host_id = self.id;
         const hwnd = self.hwnd orelse return;
         const menu = sys.CreatePopupMenu() orelse return;
         defer _ = sys.DestroyMenu(menu);
@@ -9009,8 +9013,10 @@ pub const Host = struct {
         const cmd = sys.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_LEFTALIGN | c.TPM_TOPALIGN, screen_x, screen_y, 0, hwnd, null);
         _ = sys.PostMessageW(hwnd, c.WM_NULL, 0, 0);
 
-        // Dispatch command (cmd is 0 on cancel)
-        self.handleContextMenuCommand(cmd);
+        // A modal menu pumps window messages. A close can free the Host,
+        // so resolve its identity through the still-live App before reading it.
+        const live = app.registry.findHostById(host_id) orelse return;
+        live.handleContextMenuCommand(cmd);
     }
 
     fn handleContextMenuCommand(self: *Host, cmd: BOOL) void {
