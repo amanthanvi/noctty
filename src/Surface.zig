@@ -7282,82 +7282,6 @@ test "Surface: a left release over a refused link in a prompt is a prompt click 
     try testing.expectEqualStrings("https://example.com/x", TestLinkOpener.url());
 }
 
-/// Stands in for the apprt's notifications in the test below: with no toast
-/// sink, a notice ends up as a banner. It records whether its caller held the
-/// renderer state mutex.
-const TestCopyNotice = struct {
-    const notifications = @import("apprt/win32/notifications.zig");
-
-    surface: *Surface,
-    count: usize = 0,
-    held: bool = false,
-
-    fn panes(self: *TestCopyNotice) notifications.Panes {
-        var result: notifications.Panes = .none;
-        result.ctx = self;
-        result.banner = &banner;
-        return result;
-    }
-
-    fn banner(ctx: *anyopaque, _: notifications.From, _: []const u8) bool {
-        const self: *TestCopyNotice = @ptrCast(@alignCast(ctx));
-        // As `assertHeld` reads it.
-        const owner = self.surface.renderer_state.mutex.owner.load(.monotonic);
-        if (owner == std.Thread.getCurrentId()) self.held = true;
-        self.count += 1;
-        return true;
-    }
-
-    fn write(_: *apprt.runtime.App, _: ?[]const u8, _: ?[]const u8) anyerror!void {}
-};
-
-test "Surface: a copy notifies after the renderer lock" {
-    // The stand-in reads the mutex's owner.
-    if (thread_role.layer == .off) return error.SkipZigTest;
-
-    const testing = std.testing;
-    const role = thread_role.fixture(.ui);
-    defer role.exit();
-
-    const fixture = try TestMouseSurface.create(
-        testing.allocator,
-        .clipboard,
-        "\x1b]133;A\x07> \x1b]133;B\x07cmd\r\n" ++
-            "\x1b]133;C\x07out\r\n" ++
-            "\x1b]133;D;0\x07\x1b]133;A\x07> \x1b]133;B\x07",
-    );
-    defer fixture.destroy();
-    const surface = fixture.surface;
-    const app = try testing.allocator.create(App);
-    defer testing.allocator.destroy(app);
-    @memset(std.mem.asBytes(app), 0);
-    surface.app = app;
-    var notice: TestCopyNotice = .{ .surface = surface };
-    fixture.rt_app.notifications = .init(testing.allocator, null, notice.panes());
-    fixture.rt_app.test_clipboard_write = &TestCopyNotice.write;
-    fixture.rt_surface.app = fixture.rt_app;
-
-    // Select-all leaves a selection for the release and the copy.
-    try testing.expect(try surface.performBindingAction(.select_all));
-    try testing.expectEqual(1, notice.count);
-
-    // Notices are limited to one a second.
-    app.last_notification_time = null;
-    _ = fixture.at(0, 0);
-    _ = try surface.mouseButtonCallback(.release, .left, .{});
-    try testing.expectEqual(2, notice.count);
-
-    app.last_notification_time = null;
-    try testing.expect(try surface.performBindingAction(.{ .copy_to_clipboard = .mixed }));
-    try testing.expectEqual(3, notice.count);
-
-    app.last_notification_time = null;
-    try testing.expect(try surface.performBindingAction(.copy_last_command_output));
-    try testing.expectEqual(4, notice.count);
-
-    try testing.expect(!notice.held);
-}
-
 fn expectSelectionText(surface: *Surface, expected: []const u8) !void {
     const screen = surface.io.terminal.screens.active;
     const sel = screen.selection orelse return error.TestExpectedSelection;
@@ -7549,6 +7473,82 @@ test "Surface: a copy to a clipboard the runtime does not have copies nothing" {
     // What `copy-on-select = primary` copies to.
     const sel = surface.io.terminal.screens.active.selectAll().?;
     try testing.expect(!try surface.copySelectionToClipboards(sel, &.{.selection}, .plain));
+}
+
+/// Stands in for the apprt's notifications in the test below: with no toast
+/// sink, a notice ends up as a banner. It records whether its caller held the
+/// renderer state mutex.
+const TestCopyNotice = struct {
+    const notifications = @import("apprt/win32/notifications.zig");
+
+    surface: *Surface,
+    count: usize = 0,
+    held: bool = false,
+
+    fn panes(self: *TestCopyNotice) notifications.Panes {
+        var result: notifications.Panes = .none;
+        result.ctx = self;
+        result.banner = &banner;
+        return result;
+    }
+
+    fn banner(ctx: *anyopaque, _: notifications.From, _: []const u8) bool {
+        const self: *TestCopyNotice = @ptrCast(@alignCast(ctx));
+        // As `assertHeld` reads it.
+        const owner = self.surface.renderer_state.mutex.owner.load(.monotonic);
+        if (owner == std.Thread.getCurrentId()) self.held = true;
+        self.count += 1;
+        return true;
+    }
+
+    fn write(_: *apprt.runtime.App, _: ?[]const u8, _: ?[]const u8) anyerror!void {}
+};
+
+test "Surface: a copy notifies after the renderer lock" {
+    // The stand-in reads the mutex's owner.
+    if (thread_role.layer == .off) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    const fixture = try TestMouseSurface.create(
+        testing.allocator,
+        .clipboard,
+        "\x1b]133;A\x07> \x1b]133;B\x07cmd\r\n" ++
+            "\x1b]133;C\x07out\r\n" ++
+            "\x1b]133;D;0\x07\x1b]133;A\x07> \x1b]133;B\x07",
+    );
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    const app = try testing.allocator.create(App);
+    defer testing.allocator.destroy(app);
+    @memset(std.mem.asBytes(app), 0);
+    surface.app = app;
+    var notice: TestCopyNotice = .{ .surface = surface };
+    fixture.rt_app.notifications = .init(testing.allocator, null, notice.panes());
+    fixture.rt_app.test_clipboard_write = &TestCopyNotice.write;
+    fixture.rt_surface.app = fixture.rt_app;
+
+    // Select-all leaves a selection for the release and the copy.
+    try testing.expect(try surface.performBindingAction(.select_all));
+    try testing.expectEqual(1, notice.count);
+
+    // Notices are limited to one a second.
+    app.last_notification_time = null;
+    _ = fixture.at(0, 0);
+    _ = try surface.mouseButtonCallback(.release, .left, .{});
+    try testing.expectEqual(2, notice.count);
+
+    app.last_notification_time = null;
+    try testing.expect(try surface.performBindingAction(.{ .copy_to_clipboard = .mixed }));
+    try testing.expectEqual(3, notice.count);
+
+    app.last_notification_time = null;
+    try testing.expect(try surface.performBindingAction(.copy_last_command_output));
+    try testing.expectEqual(4, notice.count);
+
+    try testing.expect(!notice.held);
 }
 
 test "Surface: a select all in copy mode after a screen switch is copy mode's selection" {
