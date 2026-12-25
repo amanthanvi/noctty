@@ -66,7 +66,8 @@ foreach ($baselinePath in Get-ChildItem -LiteralPath (Join-Path $root 'baselines
             $reviewedDigest
         }
         if ($actualHash -cne $expectedHash) {
-            throw "Frozen baseline hash mismatch: $($artifact.path) (pinned $expectedHash, found $actualHash). Review the diff; if it is meant, set the found value in Contracts.99-Baselines.ps1 and baselines/$($baselinePath.Name)."
+            $alsoPinned = if ([string]::IsNullOrWhiteSpace($reviewedDigest)) { '' } else { 'Contracts.99-Baselines.ps1 and ' }
+            throw "Frozen baseline hash mismatch: $($artifact.path) (pinned $expectedHash, found $actualHash). Review the diff; if it is meant, set the found value in ${alsoPinned}baselines/$($baselinePath.Name)."
         }
     }
 }
