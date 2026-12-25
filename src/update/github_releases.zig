@@ -2207,7 +2207,7 @@ fn abandonPendingPortableApply(
     defer state_lock.close(updateIo());
     var state = try loadState(alloc, state_path);
     defer state.deinit(alloc);
-    if (state.staged_kind != .portable or state.portable_apply_phase != .pending) return false;
+    if (state.portable_apply_phase != .pending) return false;
     state.portable_apply_phase = null;
     state.apply_requested_at = 0;
     clearOptionalOwned(alloc, &state.portable_confirmation_token);
@@ -5674,22 +5674,25 @@ test "portable pre-swap failure clears pending intent" {
     defer alloc.free(install_root);
     const state_path = try std.fs.path.join(alloc, &.{ install_root, "update-state.json" });
     defer alloc.free(state_path);
-    var state: State = .{
-        .staged_version = try alloc.dupe(u8, "1.3.200"),
-        .staged_kind = .portable,
-        .portable_apply_phase = .pending,
-        .portable_confirmation_token = try alloc.dupe(u8, "token"),
-        .apply_requested_at = 123,
-    };
-    defer state.deinit(alloc);
-    try saveState(state_path, &state);
+    // A damaged state file can name another kind, or none, beside the phase.
+    for ([_]?portable_apply.StagedKind{ .portable, .installer, null }) |kind| {
+        var state: State = .{
+            .staged_version = try alloc.dupe(u8, "1.3.200"),
+            .staged_kind = kind,
+            .portable_apply_phase = .pending,
+            .portable_confirmation_token = try alloc.dupe(u8, "token"),
+            .apply_requested_at = 123,
+        };
+        defer state.deinit(alloc);
+        try saveState(state_path, &state);
 
-    try std.testing.expect(try abandonPendingPortableApply(alloc, state_path, install_root));
-    var loaded = try loadState(alloc, state_path);
-    defer loaded.deinit(alloc);
-    try std.testing.expect(loaded.portable_apply_phase == null);
-    try std.testing.expect(loaded.portable_confirmation_token == null);
-    try std.testing.expectEqual(@as(i64, 0), loaded.apply_requested_at);
+        try std.testing.expect(try abandonPendingPortableApply(alloc, state_path, install_root));
+        var loaded = try loadState(alloc, state_path);
+        defer loaded.deinit(alloc);
+        try std.testing.expect(loaded.portable_apply_phase == null);
+        try std.testing.expect(loaded.portable_confirmation_token == null);
+        try std.testing.expectEqual(@as(i64, 0), loaded.apply_requested_at);
+    }
 }
 
 test "portable recovery abandons stranded swapped transaction" {
