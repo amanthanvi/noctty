@@ -1015,16 +1015,31 @@ pub fn profileChromeAccent(kind: ProfileKind, is_dark: bool) ProfileChromeAccent
             .focus = rgb(255, 224, 178),
         },
         .cmd, .user, .vs_dev_cmd => .{
-            .idle_bg = rgb(31, 41, 35),
-            .idle_border = rgb(104, 186, 126),
-            .hover_bg = rgb(38, 50, 42),
-            .hover_border = rgb(128, 210, 150),
-            .pressed_bg = rgb(25, 34, 29),
-            .active_bg = rgb(42, 64, 50),
-            .active_border = rgb(150, 228, 170),
-            .focus = rgb(194, 244, 202),
+            .idle_bg = rgb(42, 42, 42),
+            .idle_border = rgb(140, 140, 140),
+            .hover_bg = rgb(50, 50, 50),
+            .hover_border = rgb(166, 166, 166),
+            .pressed_bg = rgb(34, 34, 34),
+            .active_bg = rgb(66, 66, 66),
+            .active_border = rgb(190, 190, 190),
+            .focus = rgb(224, 224, 224),
         },
     };
+}
+
+test "Command Prompt and user profiles take a neutral accent in both themes" {
+    for ([_]ProfileKind{ .cmd, .user, .vs_dev_cmd }) |kind| {
+        for ([_]bool{ false, true }) |is_dark| {
+            const accent = profileChromeAccent(kind, is_dark);
+            for ([_]u32{
+                accent.idle_bg,    accent.idle_border, accent.hover_bg,      accent.hover_border,
+                accent.pressed_bg, accent.active_bg,   accent.active_border, accent.focus,
+            }) |color| {
+                const level = color & 0xff;
+                try std.testing.expectEqual(level | level << 8 | level << 16, color);
+            }
+        }
+    }
 }
 
 pub fn applyProfileChromeAccent(
