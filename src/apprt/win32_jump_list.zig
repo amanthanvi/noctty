@@ -1096,7 +1096,6 @@ pub const JumpList = struct {
     recent_events: RecentEventList = .{},
     profile_events: ProfileEventList = .{},
     pending_recent_additions: RecentList = .{},
-    pending_recent_removals: RecentList = .{},
     pending_recent_uses: RecentList = .{},
     pending_recent_events: RecentEventList = .{},
     pending_profile_events: ProfileEventList = .{},
@@ -1160,7 +1159,6 @@ pub const JumpList = struct {
         self.recent_events.deinit(self.alloc);
         self.profile_events.deinit(self.alloc);
         self.pending_recent_additions.deinit(self.alloc);
-        self.pending_recent_removals.deinit(self.alloc);
         self.pending_recent_uses.deinit(self.alloc);
         self.pending_recent_events.deinit(self.alloc);
         self.pending_profile_events.deinit(self.alloc);
@@ -1301,9 +1299,6 @@ pub const JumpList = struct {
             log.warn("jump list recent reinstatement failed err={}", .{err});
             return;
         };
-        if (reinstated) {
-            _ = self.pending_recent_removals.removePath(self.alloc, normalized) catch {};
-        }
         _ = self.pending_recent_uses.insert(self.alloc, normalized) catch |err| {
             log.warn("jump list recent-use snapshot failed err={}", .{err});
             return;
@@ -1522,7 +1517,6 @@ pub const JumpList = struct {
         merged.profile_events = .{};
 
         self.pending_recent_additions.deinit(self.alloc);
-        self.pending_recent_removals.deinit(self.alloc);
         self.pending_recent_events.deinit(self.alloc);
         self.pending_profile_events.deinit(self.alloc);
         self.pending_profile_hides.deinit(self.alloc);
@@ -1789,13 +1783,17 @@ pub const JumpList = struct {
     /// directories become tombstones and removed profiles are hidden,
     /// unless the item was used since the last commit.
     fn applyRemoved(self: *JumpList, removed: *const RemovedArguments) !void {
+        // Only these: an earlier removal still waiting to be saved keeps the
+        // time it was made, so a later use in another process outranks it.
+        var removals: RecentList = .{};
+        defer removals.deinit(self.alloc);
         if (try self.recents.removeArguments(
             self.alloc,
             removed.items.items,
             &self.pending_recent_uses,
-            &self.pending_recent_removals,
+            &removals,
         )) {
-            for (self.pending_recent_removals.items.items) |path| {
+            for (removals.items.items) |path| {
                 _ = try self.removed_recents.insert(self.alloc, path);
                 _ = self.pending_recent_additions.removePath(self.alloc, path) catch false;
                 try self.pending_recent_events.upsert(
@@ -2607,7 +2605,6 @@ test "jump_list persistence merge applies local events to the latest snapshot" {
     defer jump.deinit();
 
     try std.testing.expect(try jump.pending_recent_additions.insert(alloc, "D:\\local"));
-    try std.testing.expect(try jump.pending_recent_removals.insert(alloc, "C:\\removed"));
     try jump.pending_recent_events.upsert(alloc, "D:\\local", .used, 20);
     try jump.pending_recent_events.upsert(alloc, "C:\\removed", .removed, 21);
     try std.testing.expect(try jump.pending_profile_hides.insert(alloc, "wsl:new-hidden"));
@@ -2670,7 +2667,6 @@ test "jump_list later cross-process use outranks an observed removal" {
     };
     defer jump.deinit();
 
-    try std.testing.expect(try jump.pending_recent_removals.insert(alloc, "C:\\reused"));
     try jump.pending_recent_events.upsert(
         alloc,
         "C:\\reused",
@@ -3101,6 +3097,15 @@ test "jump_list a finished rebuild records the user's removals in the model" {
     try std.testing.expect(try jump.recents.insert(alloc, "C:\\kept"));
     try testAddProfile(&jump, "pwsh");
 
+    // An earlier removal that has not been saved yet keeps its own time.
+    try std.testing.expect(try jump.recents.insert(alloc, "C:\\earlier"));
+    var earlier: RemovedArguments = .{};
+    defer earlier.deinit(alloc);
+    try earlier.items.append(alloc, try buildWorkingDirectoryArgumentsAlloc(alloc, "C:\\earlier"));
+    try jump.applyRemoved(&earlier);
+    jump.pending_recent_events.items.items[0].changed_ns = 10;
+    jump.persist_dirty = false;
+
     const job = try jump.snapshotRebuild();
     defer job.deinit();
     job.id = 7;
@@ -3115,6 +3120,10 @@ test "jump_list a finished rebuild records the user's removals in the model" {
     try std.testing.expectEqual(@as(usize, 1), jump.recents.items.items.len);
     try std.testing.expectEqualStrings("C:\\kept", jump.recents.items.items[0]);
     try std.testing.expect(try jump.removed_recents.contains(alloc, "C:\\removed"));
+    try std.testing.expectEqual(
+        @as(i64, 10),
+        (try jump.pending_recent_events.latest(alloc, "C:\\earlier")).?.changed_ns,
+    );
     try std.testing.expect(jump.hidden_profiles.contains("pwsh"));
     try std.testing.expect(jump.persist_dirty);
     try std.testing.expectEqual(@as(u8, 1), jump.rebuild_retry_count);
