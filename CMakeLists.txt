@@ -83,8 +83,9 @@ if(_bt STREQUAL "DEBUG")
 endif()
 unset(_bt)
 
-# A mode given in GHOSTTY_ZIG_BUILD_FLAGS wins; Zig refuses two.
-if(_GHOSTTY_ZIG_OPT_FLAG AND NOT GHOSTTY_ZIG_BUILD_FLAGS MATCHES "(^|;)(-Doptimize=|--release(=|;|$))")
+# A mode given in GHOSTTY_ZIG_BUILD_FLAGS wins; Zig refuses two. A bare
+# --release names none, and Zig stops when nothing else does.
+if(_GHOSTTY_ZIG_OPT_FLAG AND NOT GHOSTTY_ZIG_BUILD_FLAGS MATCHES "(^|;)(-Doptimize=|--release=(off|fast|safe|small)(;|$))")
     list(APPEND GHOSTTY_ZIG_BUILD_FLAGS "${_GHOSTTY_ZIG_OPT_FLAG}")
 endif()
 
