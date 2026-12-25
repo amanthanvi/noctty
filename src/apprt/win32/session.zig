@@ -1538,9 +1538,12 @@ fn restoreTerminalScrollbackSnapshot(
     }
     if (terminal_state.status_display != .main) return error.SnapshotNeedsMainDisplay;
     const charset = screen.charset;
+    // `ESC ( B` (ASCII, which `tput sgr0` sends) maps nothing.
+    const g0 = charset.charsets.g0;
     if (charset.single_shift != null or
         charset.gl != .G0 or
-        charset.gr != .G2)
+        charset.gr != .G2 or
+        (g0 != .utf8 and g0 != .ascii))
     {
         return error.SnapshotNeedsDefaultCharset;
     }
@@ -2351,6 +2354,8 @@ test "win32 session scrollback restore refuses panes it cannot restore safely" {
             .{ .bytes = "\x1bN", .want = error.SnapshotNeedsDefaultCharset },
             // SO: a locking shift remaps every restored character.
             .{ .bytes = "\x0e", .want = error.SnapshotNeedsDefaultCharset },
+            // DEC special graphics designated into G0, with no shift at all.
+            .{ .bytes = "\x1b(0", .want = error.SnapshotNeedsDefaultCharset },
             // DECAWM reset: a restored line wider than the pane would
             // overwrite its last column instead of wrapping into history.
             .{ .bytes = "\x1b[?7l", .want = error.SnapshotNeedsAutowrap },

@@ -523,6 +523,19 @@ fn sendAutomationAckRequest(
     request: []u8,
     response_timeout_ms: u64,
 ) !bool {
+    // The server decides when an unclaimed request expires, and claimed work
+    // is waited for, however long it takes (docs/automation.md).
+    return sendAckRequest(alloc, pipe_name, elevated, request, response_timeout_ms, std.math.maxInt(u64));
+}
+
+fn sendAckRequest(
+    alloc: Allocator,
+    pipe_name: [:0]const u16,
+    elevated: bool,
+    request: []u8,
+    response_timeout_ms: u64,
+    ack_timeout_ms: u64,
+) !bool {
     const pipe = connectToIpcPipe(alloc, pipe_name, elevated) catch |err| switch (err) {
         // All three mean "no instance we can reach"; see `connectToIpcPipe`.
         error.FileNotFound, error.PipeUnreachable, error.UntrustedIpcServer => return false,
@@ -535,7 +548,7 @@ fn sendAutomationAckRequest(
         automationRequestDeadline(response_timeout_ms),
     );
     try win32_ipc.writeAll(.{ .handle = pipe }, request);
-    return win32_ipc.readAckWithTimeout(pipe, std.math.maxInt(u64));
+    return win32_ipc.readAckWithTimeout(pipe, ack_timeout_ms);
 }
 
 pub fn sendFocusIpc(
@@ -968,12 +981,18 @@ fn trySendStartupLaunchLayoutIpc(
         .name => |name| name,
     };
     win32_ipc.validateLaunchLayoutName(layout_name) catch return false;
-    return try sendLaunchLayoutIpc(
+    const encoded = try win32_ipc.encodeLaunchLayoutRequest(alloc, layout_name, 0);
+    defer alloc.free(encoded);
+    // This process has no window yet, so it cannot wait on a frozen instance
+    // as a verb does: a live one answers unclaimed work within the first
+    // timeout, and the second is for opening the layout.
+    return try sendAckRequest(
         alloc,
         pipe_name,
         elevated,
-        layout_name,
+        encoded,
         win32_ipc.automation_response_timeout_ms,
+        2 * win32_ipc.automation_response_timeout_ms,
     );
 }
 
@@ -1580,22 +1599,23 @@ fn handleIpcClient(app: *App, pipe: win32_ipc.Pipe) !void {
 
 fn handleNewWindowIpcClient(app: *App, pipe: win32_ipc.Pipe) !void {
     const arguments = try win32_ipc.decodeNewWindowPayload(app.core_app.alloc, pipe);
-    errdefer win32_ipc.freeOwnedArguments(app.core_app.alloc, arguments);
 
     // Reject policy-invalid requests before the success ACK. The UI-thread
     // path repeats the same checks as defense in depth, but acknowledging
     // here first would make +new-window exit successfully without creating a
     // window.
     if (!newWindowIpcArgumentsAccepted(arguments)) {
-        try win32_ipc.writeAck(pipe, false);
         win32_ipc.freeOwnedArguments(app.core_app.alloc, arguments);
-        return;
+        return win32_ipc.writeAck(pipe, false);
     }
 
     if (!pushIpcMailboxMessage(app, .{ .new_window = .{ .arguments = arguments } })) {
+        win32_ipc.freeOwnedArguments(app.core_app.alloc, arguments);
         return error.IPCFailed;
     }
 
+    // The mailbox owns the arguments now, also when the client has left and
+    // the ack fails.
     try win32_ipc.writeAck(pipe, true);
 }
 
@@ -2846,15 +2866,10 @@ test "win32 IPC client authenticates the connected pipe descriptor" {
     try std.testing.expect(server != windows.INVALID_HANDLE_VALUE);
     defer _ = windows.CloseHandle(server);
 
-    // `connectToIpcPipe` performs the authentication itself, so connecting
-    // to OUR OWN server succeeding is what proves the check ran and passed
-    // rather than being skipped: if the SID comparison were broken in the
-    // "reject" direction this returns `error.PipeUnreachable` instead.
+    // Our own server passes the authentication `connectToIpcPipe` performs.
     const client = try connectToIpcPipe(alloc, pipe_name, false);
     defer _ = windows.CloseHandle(client);
 
-    // And directly, so a future refactor that drops the call site still
-    // fails a test rather than silently disabling the check.
     try std.testing.expect(ipcPipeServerIsTrusted(client));
 
     // The comparison operates on a real, well-formed SID rather than an
@@ -2879,12 +2894,40 @@ test "win32 IPC client authenticates the connected pipe descriptor" {
     // would make the `>=` comparison vacuous.
     try std.testing.expect(rid >= c.SECURITY_MANDATORY_LOW_RID);
 
-    // NOTE: the REJECT directions cannot be exercised here. A foreign-user
-    // server needs a second local account, and a lower-integrity server
-    // needs a medium process while this suite runs elevated; neither is
-    // creatable from a test. Both are argued from the fail-closed structure
-    // of `ipcPipeServerIsTrusted` (every error path returns false, and the
-    // final comparison is `server_rid >= own_rid`), not observed.
+    // A same-user server below our integrity level is refused. A process may
+    // label an object it creates lower than itself, so this one can stand in
+    // for a low-integrity squatter on the name.
+    var user_sid: ?[*:0]u16 = null;
+    try std.testing.expect(sys.ConvertSidToStringSidW(@ptrCast(own_sid.ptr), &user_sid) != 0);
+    defer _ = sys.LocalFree(@ptrCast(user_sid.?));
+    var low_sddl_buf: [320]u16 = undefined;
+    const low_sddl = try buildIpcPipeSddl(
+        &low_sddl_buf,
+        std.mem.span(user_sid.?),
+        std.unicode.utf8ToUtf16LeStringLiteral("S-1-16-4096"),
+    );
+    var low_descriptor: ?*anyopaque = null;
+    try std.testing.expect(sys.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        low_sddl.ptr,
+        c.SDDL_REVISION_1,
+        &low_descriptor,
+        null,
+    ) != 0);
+    defer _ = sys.LocalFree(low_descriptor.?);
+    const low_name = try testUniquePipeName(alloc, "lowserver");
+    defer alloc.free(low_name);
+    const low_server = testCreateSecuredPipe(low_name, low_descriptor.?);
+    try std.testing.expect(low_server != windows.INVALID_HANDLE_VALUE);
+    defer _ = windows.CloseHandle(low_server);
+    try std.testing.expectError(error.PipeUnreachable, connectToIpcPipe(alloc, low_name, false));
+    // A client did open it and left: the check refused it, not the open.
+    try std.testing.expectEqual(@as(BOOL, 0), sys.ConnectNamedPipe(low_server, null));
+    try std.testing.expectEqual(windows.Win32Error.NO_DATA, std.os.windows.GetLastError());
+
+    // NOTE: a foreign-user server needs a second local account, which a test
+    // cannot create. That direction is argued from the fail-closed structure
+    // of `ipcPipeServerIsTrusted` (every error path returns false), not
+    // observed.
 }
 
 test "a forwarded toast click passes the foreground to the authenticated receiver before it is sent" {
@@ -3000,9 +3043,10 @@ test "security regression win32 IPC server claims the first pipe instance" {
 }
 
 /// An App holding only the state `startIpcServer` and `stopIpcServer` read,
-/// serving a pipe namespace unique to this process and server. No request in
-/// these tests reaches the core mailbox, so `core_app` carries only the
-/// allocator. Keep the value in place once started: `app` points into it.
+/// serving a pipe namespace unique to this process and server. `core_app`
+/// carries only the allocator: a test whose request reaches the core mailbox
+/// sets the mailbox up itself. Keep the value in place once started: `app`
+/// points into it.
 const TestIpcServer = struct {
     var next_id: std.atomic.Value(u32) = .init(0);
 
@@ -3145,6 +3189,48 @@ test "win32 IPC server replaces an instance whose client left before it was acce
     defer _ = windows.CloseHandle(client);
     try win32_ipc.writeAll(.{ .handle = client }, &.{ 0, 0, 0, 0, 1 });
     try std.testing.expectError(error.IPCFailed, win32_ipc.readAck(client));
+}
+
+test "win32 a new-window request whose client left before the ack keeps its arguments" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var server: TestIpcServer = .{};
+    try server.prepare();
+    defer server.stop();
+    server.app.ui_thread_id = 0; // No UI thread to wake.
+    server.core_app.mailbox = .{};
+
+    const pipe_name = try testUniquePipeName(alloc, "ackless");
+    defer alloc.free(pipe_name);
+    var security = win32_elevation.adoptPipeSecurityDescriptor(try allocIpcPipeSecurityDescriptor());
+    defer security.deinit();
+    const pipe = createIpcServerPipe(pipe_name, security.securityAttributes(), true);
+    try std.testing.expect(pipe != windows.INVALID_HANDLE_VALUE);
+    defer _ = windows.CloseHandle(pipe);
+    const io_event = createIpcServerEvent().?;
+    defer _ = windows.CloseHandle(io_event);
+    const stop_event = createIpcServerEvent().?;
+    defer _ = windows.CloseHandle(stop_event);
+
+    // `+new-window --timeout=0` sends its request and closes the pipe.
+    {
+        const request = try win32_ipc.encodeNewWindowRequest(alloc, &.{"--title=Inbox"});
+        defer alloc.free(request);
+        const client = try connectToIpcPipe(alloc, pipe_name, false);
+        defer _ = windows.CloseHandle(client);
+        try win32_ipc.writeAll(.{ .handle = client }, request);
+    }
+
+    try std.testing.expectError(error.EndOfStream, handleIpcClient(&server.app, .{
+        .handle = pipe,
+        .event = io_event,
+        .stop_event = stop_event,
+    }));
+
+    const message = server.core_app.mailbox.pop(std.testing.io).?;
+    defer message.deinit(alloc);
+    try std.testing.expectEqualStrings("--title=Inbox", message.new_window.arguments.?[0]);
 }
 
 test "win32 IPC server stops promptly while a client holds a request open" {

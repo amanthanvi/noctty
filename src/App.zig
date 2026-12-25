@@ -1469,6 +1469,9 @@ fn performAutomationAction(
         },
         .surface_id => |id| {
             const surface = self.findSurfaceByID(id) orelse return error.NoAutomationTarget;
+            // A pane kept hidden for undo is still listed, and an action on
+            // it can free it: `reset` drops the redo entry that owns it.
+            if (!receivesAppWideActions(surface.rt_surface)) return error.NoAutomationTarget;
             _ = try surface.performBindingAction(action);
         },
     }

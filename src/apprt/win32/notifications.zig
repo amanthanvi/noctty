@@ -16,6 +16,7 @@ const win32_repeat = @import("../win32_repeat.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const global = @import("../../global.zig");
+const redact = @import("../../os/redact.zig");
 const Target = @import("../action.zig").Target;
 const c = @import("consts.zig");
 const sys = @import("sys.zig");
@@ -511,10 +512,20 @@ pub const Notifications = struct {
             return;
         };
         if (self.panes.banner(self.panes.ctx, from, message.written())) return;
-        // The composed message, so one with an empty body (a Settings save,
-        // whose title carries it) still says something.
-        const caption = if (fallbackTitled(title)) title else "noctty";
-        std.log.info("info notification (no visible target): {s} — {s}", .{ caption, message.written() });
+        switch (from) {
+            // The composed message, so one with an empty body (a Settings
+            // save, whose title carries it) still says something.
+            .app => {
+                const caption = if (fallbackTitled(title)) title else "noctty";
+                std.log.info("info notification (no visible target): {s} — {s}", .{ caption, message.written() });
+            },
+            // A program's text, and its tab's title, which often holds a
+            // command or a folder.
+            .pane => |id| std.log.info(
+                "info notification (no visible target): pane={x} message={f}",
+                .{ id, redact.bytes(message.written()) },
+            ),
+        }
     }
 };
 

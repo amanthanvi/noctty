@@ -13754,7 +13754,12 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 // A committed Restart Manager close quits every window at
                 // once from the message loop; its fallback WM_CLOSE must not
                 // close them one at a time first.
-                if (!v.app.end_session_quit_pending) v.close();
+                if (v.app.end_session_quit_pending) return 0;
+                if (v.app.taskbar_posting) {
+                    _ = sys.PostMessageW(hwnd, c.WM_CLOSE, 0, 0);
+                    return 0;
+                }
+                v.close();
                 return 0;
             }
             _ = sys.DestroyWindow(hwnd);
@@ -23173,6 +23178,29 @@ test "win32 the core close token sees a pane retained for undo out of its tab" {
     try std.testing.expect(!retained.attached());
     try std.testing.expect(surface_a.core_surface.closeToken().attached());
 
+    // `+perform-action` by surface id refuses it, and still reaches a pane
+    // in a live tab.
+    for (ids[0..2], [_]?anyerror{ null, error.NoAutomationTarget }) |id, expected| {
+        const request = try CoreApp.Message.AutomationActionRequest.create(
+            std.testing.allocator,
+            .{ .surface_id = id },
+            "toggle_mouse_reporting",
+            std.math.maxInt(u64),
+            struct {
+                fn nowMs() u64 {
+                    return sys.GetTickCount64();
+                }
+            }.nowMs,
+        );
+        defer request.release();
+        request.retain(); // The mailbox consumer's reference.
+        try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .automation_action = request }, .instant) != 0);
+        try core_app.tick(&app);
+        try std.testing.expectEqual(expected, request.err);
+    }
+    try std.testing.expect(surface_a.core_surface.config.mouse_reporting);
+    try std.testing.expect(!surface_b.core_surface.config.mouse_reporting);
+
     // Back in a live tab, attached again.
     try std.testing.expect(try host.restoreClosedTabEntry(&entry.payload.close_tab));
     try std.testing.expect(surface_b.core_surface.closeToken().attached());
@@ -29513,6 +29541,37 @@ test "win32 taskbar interface started by a sync replays every ready window" {
             try std.testing.expectEqual(before + 2, f.recorder.state_calls);
             try std.testing.expectEqual(60, f.recorder.last_value.?.completed);
             try std.testing.expectEqual(w.other_host.hwnd, f.recorder.last_hwnd);
+        }
+    }.body);
+}
+
+test "win32 a close sent during a taskbar post waits for the message loop" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        var closing: ?*Host = null;
+
+        fn close() void {
+            const host = closing orelse return;
+            closing = null;
+            _ = hostWindowProc(host.hwnd.?, c.WM_CLOSE, 0, 0);
+        }
+
+        fn body() !void {
+            var f: TaskbarFixture = .{};
+            try f.init(false);
+            defer f.deinit();
+            const w = &f.w;
+            const hwnd = w.host.hwnd.?;
+            w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
+            closing = &w.host;
+            f.recorder.on_state = &close;
+            defer f.recorder.on_state = null;
+            TaskbarFixture.created(&w.host);
+
+            try std.testing.expect(closing == null);
+            try std.testing.expectEqual(&w.host, w.app.registry.findHostById(w.host.id).?);
+            var msg: MSG = undefined;
+            try std.testing.expect(sys.PeekMessageW(&msg, hwnd, c.WM_CLOSE, c.WM_CLOSE, c.PM_REMOVE) != 0);
         }
     }.body);
 }
