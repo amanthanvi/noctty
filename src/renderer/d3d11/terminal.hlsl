@@ -84,7 +84,7 @@ TextOut text_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     if (min_contrast > 1.0 && !(glyph_flags & 1)) o.color = contrasted_color(min_contrast, o.color, o.background);
     uint2 cursor = unpack2(word(30));
     bool cursor_pos = (grid_pos.x == cursor.x || ((word(33) & 1) && grid_pos.x == cursor.x + 1)) && grid_pos.y == cursor.y;
-    if (!(glyph_flags & 2) && cursor_pos) o.color = load_color(word(31), true);
+    if (!(glyph_flags & 2) && cursor_pos) o.color = load_color(word(31), (word(33) & 4) != 0);
     return o;
 }
 float4 text_ps(TextOut i) : SV_Target {
