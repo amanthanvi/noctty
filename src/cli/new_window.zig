@@ -131,15 +131,17 @@ pub const Options = struct {
 /// All of the arguments after the `+new-window` argument (except for the
 /// `--class` flag) are normally sent to the remote noctty instance and parsed
 /// as command line flags. These flags override certain settings when creating
-/// the first surface in the new window. Currently,
-/// `--working-directory`, `--command`, and `--title` are supported.
+/// the first surface in the new window. A running instance accepts
+/// `--working-directory`, `--title` and settings for the look of one window,
+/// such as `--window-width`, `--font-size` and `--background`. It refuses the
+/// whole request, and no window opens, if any other setting is given.
 /// `--launch-layout=<name>` is handled separately: it sends only the validated
 /// layout name over a dedicated IPC request and cannot be combined with other
 /// arguments.
-/// `-e` will also work as an alias for `--command`, except that if
-/// `-e` is found on the command line all following arguments will become part
-/// of the command and no more arguments will be parsed for configuration
-/// settings.
+/// `--command` and `-e` work only if no instance is running and noctty has to
+/// start one: a running instance refuses to run a command it is sent. If `-e`
+/// is found on the command line all following arguments will become part of the
+/// command and no more arguments will be parsed for configuration settings.
 ///
 /// If `--working-directory` is found on the command line and is a relative
 /// path (i.e. doesn't start with `/`) it will be resolved to an absolute path
@@ -167,7 +169,8 @@ pub const Options = struct {
 ///   * `--timeout=<ms>`: Response timeout in milliseconds, from 0 through
 ///     10000. The default is 10000.
 ///
-///   * `--command`: The command to be executed in the first surface of the new window.
+///   * `--command`: The command to be executed in the first surface of the new
+///     window. A running instance refuses it.
 ///
 ///   * `--working-directory=<directory>`: The working directory to pass to noctty.
 ///
@@ -179,7 +182,7 @@ pub const Options = struct {
 ///
 ///   * `-e`: Any arguments after this will be interpreted as a command to
 ///     execute inside the first surface of the new window instead of the
-///     default command.
+///     default command. A running instance refuses it.
 ///
 /// Available since: 1.2.0
 pub fn run(alloc: Allocator) !u8 {
