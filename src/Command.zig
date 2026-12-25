@@ -644,14 +644,20 @@ fn windowsShouldSearchPath(path: []const u8) bool {
 
 /// The `lpApplicationName` for an explicit path. `CreateProcessW` takes that
 /// parameter as an exact file name, without the `.exe` it adds to a program
-/// named on the command line.
+/// named on the command line. A folder can have the name without it
+/// (`C:\msys64\mingw64` beside `mingw64.exe`).
 fn windowsApplicationName(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     if (mem.findScalar(u8, windowsPathBasename(path), '.') != null) return path;
-    std.Io.Dir.cwd().access(global.io(), path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return try mem.concat(arena, u8, &.{ path, ".exe" }),
-        else => {},
-    };
-    return path;
+    const io = global.io();
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.openDir(io, path, .{})) |folder| {
+        folder.close(io);
+    } else |_| if (cwd.access(io, path, .{})) |_| {
+        return path;
+    } else |err| if (err != error.FileNotFound) {
+        return path;
+    }
+    return try mem.concat(arena, u8, &.{ path, ".exe" });
 }
 
 fn isWindowsDriveAbsolutePath(path: []const u8) bool {
@@ -1511,6 +1517,14 @@ test "Command: an explicit path without an extension runs the .exe" {
     try cmd.testingStart();
     const exit = try cmd.wait(true);
     try testing.expectEqual(@as(u32, 3), exit.Exited);
+
+    // A folder of that name is not the program.
+    var td = try TempDir.init();
+    defer td.deinit();
+    try td.dir.createDir(testing.io, "tool", .default_dir);
+    const tool = try std.fs.path.join(alloc, &.{ try td.dir.realPathFileAlloc(testing.io, ".", alloc), "tool" });
+    const tool_exe = try std.mem.concat(alloc, u8, &.{ tool, ".exe" });
+    try testing.expectEqualStrings(tool_exe, try windowsApplicationName(alloc, tool));
 }
 
 test "Command: os pre exec 1" {
