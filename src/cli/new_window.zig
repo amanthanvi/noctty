@@ -32,7 +32,7 @@ pub const Options = struct {
     /// there is a "normal" config setting on the cli.
     _diagnostics: diagnostics.DiagnosticList = .{},
 
-    pub const ParseManuallyHookError = error{InvalidValue} ||
+    pub const ParseManuallyHookError = error{ InvalidValue, ActionHelpRequested } ||
         homedir.ExpandError ||
         std.Io.Dir.RealPathFileAllocError ||
         Allocator.Error;
@@ -66,12 +66,15 @@ pub const Options = struct {
         return false;
     }
 
-    const CheckArgError = error{InvalidValue} ||
+    const CheckArgError = error{ InvalidValue, ActionHelpRequested } ||
         homedir.ExpandError ||
         std.Io.Dir.RealPathFileAllocError ||
         Allocator.Error;
 
     fn checkArg(self: *Options, alloc: Allocator, arg: []const u8) CheckArgError!?[:0]const u8 {
+        // The hook takes every argument, so `args.parse` never sees these.
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return actionpkg.help_error;
+
         if (std.mem.cutPrefix(u8, arg, "--class=")) |rest| {
             self.class = try alloc.dupeSentinel(u8, std.mem.trim(u8, rest, &std.ascii.whitespace), 0);
             return null;
@@ -336,6 +339,47 @@ test "automation-new-window cli forwards class timeout and passthrough arguments
     ));
     try testing.expect(Hook.called);
     try testing.expectEqualStrings("", stderr_buf.written());
+}
+
+test "automation-new-window cli asks for help before -e only" {
+    const testing = std.testing;
+
+    const Hook = struct {
+        var called = false;
+
+        fn perform(_: Allocator, _: apprt.ipc.Target, arguments: ?[][:0]const u8, _: u64) !bool {
+            called = true;
+            const argv = arguments.?;
+            try testing.expectEqualStrings("--help", argv[argv.len - 1]);
+            return true;
+        }
+    };
+    Hook.called = false;
+
+    var stderr_buf = std.Io.Writer.Allocating.init(testing.allocator);
+    defer stderr_buf.deinit();
+
+    for ([_][]const u8{ "--help", "-h", "--title=kept --help" }) |command_line| {
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, command_line);
+        defer iter.deinit();
+        try testing.expectError(error.ActionHelpRequested, runArgsWithPerform(
+            testing.allocator,
+            &iter,
+            &stderr_buf.writer,
+            &Hook.perform,
+        ));
+        try testing.expect(!Hook.called);
+    }
+
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, "-e tool --help");
+    defer iter.deinit();
+    try testing.expectEqual(@as(u8, 0), try runArgsWithPerform(
+        testing.allocator,
+        &iter,
+        &stderr_buf.writer,
+        &Hook.perform,
+    ));
+    try testing.expect(Hook.called);
 }
 
 test "automation-new-window cli rejects invalid timeout before ipc" {
