@@ -2866,15 +2866,10 @@ test "win32 IPC client authenticates the connected pipe descriptor" {
     try std.testing.expect(server != windows.INVALID_HANDLE_VALUE);
     defer _ = windows.CloseHandle(server);
 
-    // `connectToIpcPipe` performs the authentication itself, so connecting
-    // to OUR OWN server succeeding is what proves the check ran and passed
-    // rather than being skipped: if the SID comparison were broken in the
-    // "reject" direction this returns `error.PipeUnreachable` instead.
+    // Our own server passes the authentication `connectToIpcPipe` performs.
     const client = try connectToIpcPipe(alloc, pipe_name, false);
     defer _ = windows.CloseHandle(client);
 
-    // And directly, so a future refactor that drops the call site still
-    // fails a test rather than silently disabling the check.
     try std.testing.expect(ipcPipeServerIsTrusted(client));
 
     // The comparison operates on a real, well-formed SID rather than an
@@ -2899,12 +2894,40 @@ test "win32 IPC client authenticates the connected pipe descriptor" {
     // would make the `>=` comparison vacuous.
     try std.testing.expect(rid >= c.SECURITY_MANDATORY_LOW_RID);
 
-    // NOTE: the REJECT directions cannot be exercised here. A foreign-user
-    // server needs a second local account, and a lower-integrity server
-    // needs a medium process while this suite runs elevated; neither is
-    // creatable from a test. Both are argued from the fail-closed structure
-    // of `ipcPipeServerIsTrusted` (every error path returns false, and the
-    // final comparison is `server_rid >= own_rid`), not observed.
+    // A same-user server below our integrity level is refused. A process may
+    // label an object it creates lower than itself, so this one can stand in
+    // for a low-integrity squatter on the name.
+    var user_sid: ?[*:0]u16 = null;
+    try std.testing.expect(sys.ConvertSidToStringSidW(@ptrCast(own_sid.ptr), &user_sid) != 0);
+    defer _ = sys.LocalFree(@ptrCast(user_sid.?));
+    var low_sddl_buf: [320]u16 = undefined;
+    const low_sddl = try buildIpcPipeSddl(
+        &low_sddl_buf,
+        std.mem.span(user_sid.?),
+        std.unicode.utf8ToUtf16LeStringLiteral("S-1-16-4096"),
+    );
+    var low_descriptor: ?*anyopaque = null;
+    try std.testing.expect(sys.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        low_sddl.ptr,
+        c.SDDL_REVISION_1,
+        &low_descriptor,
+        null,
+    ) != 0);
+    defer _ = sys.LocalFree(low_descriptor.?);
+    const low_name = try testUniquePipeName(alloc, "lowserver");
+    defer alloc.free(low_name);
+    const low_server = testCreateSecuredPipe(low_name, low_descriptor.?);
+    try std.testing.expect(low_server != windows.INVALID_HANDLE_VALUE);
+    defer _ = windows.CloseHandle(low_server);
+    try std.testing.expectError(error.PipeUnreachable, connectToIpcPipe(alloc, low_name, false));
+    // A client did open it and left: the check refused it, not the open.
+    try std.testing.expectEqual(@as(BOOL, 0), sys.ConnectNamedPipe(low_server, null));
+    try std.testing.expectEqual(windows.Win32Error.NO_DATA, std.os.windows.GetLastError());
+
+    // NOTE: a foreign-user server needs a second local account, which a test
+    // cannot create. That direction is argued from the fail-closed structure
+    // of `ipcPipeServerIsTrusted` (every error path returns false), not
+    // observed.
 }
 
 test "a forwarded toast click passes the foreground to the authenticated receiver before it is sent" {
