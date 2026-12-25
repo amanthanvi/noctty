@@ -7,6 +7,7 @@ const args = @import("args.zig");
 const diagnostics = @import("diagnostics.zig");
 const homedir = @import("../os/homedir.zig");
 const global = @import("../global.zig");
+const working_directory = @import("automation_working_directory.zig");
 
 pub const Options = struct {
     /// We store an I/O implementation to make maintenance easier.
@@ -87,6 +88,7 @@ pub const Options = struct {
         }
 
         if (std.mem.cutPrefix(u8, arg, "--working-directory=")) |rest| {
+            self._working_directory_seen = true;
             const stripped = std.mem.trim(u8, rest, &std.ascii.whitespace);
             if (std.mem.eql(u8, stripped, "home")) return try alloc.dupeSentinel(u8, arg, 0);
             if (std.mem.eql(u8, stripped, "inherit")) return try alloc.dupeSentinel(u8, arg, 0);
@@ -99,7 +101,6 @@ pub const Options = struct {
             };
             var realpath_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const realpath = realpath_buf[0..try cwd.realPathFile(self._io, expanded, &realpath_buf)];
-            self._working_directory_seen = true;
             return try alloc.printSentinel("--working-directory={s}", .{realpath}, 0);
         }
 
@@ -148,7 +149,8 @@ pub const Options = struct {
 ///
 /// For an ordinary new-window request, if `--working-directory` is _not_ found
 /// on the command line, the directory that `noctty +new-window` is run from
-/// will be passed to noctty. Layout requests use their saved pane directories.
+/// will be passed to noctty, unless it is a network path, which a running
+/// instance refuses. Layout requests use their saved pane directories.
 ///
 /// On Win32, `+new-window` uses a native named-pipe IPC channel to forward the
 /// collected command-line arguments into an already-running `noctty.exe`
@@ -253,12 +255,18 @@ fn runArgsWithPerform(
         const cwd: std.Io.Dir = .cwd();
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const wd = buf[0..try cwd.realPathFile(global.io(), ".", &buf)];
-        // This should be inserted at the beginning of the list, just in case `-e` was used.
-        try opts._arguments.insert(alloc, 0, try alloc.printSentinel(
-            "--working-directory={s}",
-            .{wd},
-            0,
-        ));
+        // The user did not ask for this directory, so one the running instance
+        // refuses is left out rather than costing them the window.
+        if (working_directory.allowed(wd)) {
+            // This should be inserted at the beginning of the list, just in case `-e` was used.
+            try opts._arguments.insert(alloc, 0, try alloc.printSentinel(
+                "--working-directory={s}",
+                .{wd},
+                0,
+            ));
+        } else {
+            try stderr.writeAll("Not passing the current directory: it is not on a local drive.\n");
+        }
     }
 
     var arena = ArenaAllocator.init(alloc_gpa);
@@ -380,6 +388,31 @@ test "automation-new-window cli asks for help before -e only" {
         &Hook.perform,
     ));
     try testing.expect(Hook.called);
+}
+
+test "automation-new-window cli sends a symbolic working directory alone" {
+    const testing = std.testing;
+
+    const Hook = struct {
+        fn perform(_: Allocator, _: apprt.ipc.Target, arguments: ?[][:0]const u8, _: u64) !bool {
+            try testing.expectEqual(@as(usize, 1), arguments.?.len);
+            try testing.expectEqualStrings("--working-directory=home", arguments.?[0]);
+            return true;
+        }
+    };
+
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, "--working-directory=home");
+    defer iter.deinit();
+
+    var stderr_buf = std.Io.Writer.Allocating.init(testing.allocator);
+    defer stderr_buf.deinit();
+
+    try testing.expectEqual(@as(u8, 0), try runArgsWithPerform(
+        testing.allocator,
+        &iter,
+        &stderr_buf.writer,
+        &Hook.perform,
+    ));
 }
 
 test "automation-new-window cli rejects invalid timeout before ipc" {
