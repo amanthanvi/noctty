@@ -198,8 +198,8 @@ pub const Path = union(enum) {
             };
 
             log.debug(
-                "expanding file path from home directory: path={s}",
-                .{expanded},
+                "expanding file path from home directory: path={f}",
+                .{internal_os.redact.bytes(expanded)},
             );
 
             switch (self.*) {
@@ -241,8 +241,8 @@ pub const Path = union(enum) {
         };
 
         log.debug(
-            "expanding file path relative={s} abs={s}",
-            .{ path, abs },
+            "expanding file path relative={f} abs={f}",
+            .{ internal_os.redact.bytes(path), internal_os.redact.bytes(abs) },
         );
 
         switch (self.*) {
