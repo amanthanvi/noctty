@@ -267,6 +267,10 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 } else |err| switch (err) {
                     error.SkipZigTest => .skip,
                     else => s: {
+                        // noctty: the build runner prints no error name. Here,
+                        // as in terminal mode, it stands between the test's own
+                        // output and the traces: a leak's follow below.
+                        std.debug.print("FAIL ({t})\n", .{err});
                         if (@errorReturnTrace()) |trace| {
                             std.debug.dumpErrorReturnTrace(trace);
                         }
