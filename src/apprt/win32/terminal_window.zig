@@ -4000,13 +4000,6 @@ pub const Surface = struct {
         return false;
     }
 
-    /// Whether a button pressed in the terminal holds the mouse. Its moves
-    /// and its release are the terminal's over the scrollbar band too, or
-    /// the core would go on with a drag that has ended.
-    fn terminalHoldsMouse(self: *const Surface, hwnd: HWND) bool {
-        return !self.scrollbar_state.dragging and sys.GetCapture() == hwnd;
-    }
-
     pub fn handleScrollbarProxyMouseMove(self: *Surface, hwnd: HWND, lParam: LPARAM) bool {
         if (!self.window_visible or !self.scrollbarScrollable()) return false;
         if (self.scrollbarPolicy() == .never or !self.placement.rect_known) return false;
@@ -4016,7 +4009,9 @@ pub const Surface = struct {
             self.scrollbarHoverWidthPx(),
             lParam,
         );
-        if ((proxy.over_band and !self.terminalHoldsMouse(hwnd)) or self.scrollbar_state.dragging) {
+        // The band is not the bar's while a button pressed in the terminal
+        // holds the mouse: the selection it drags goes on under it.
+        if (self.scrollbar_state.dragging or (proxy.over_band and sys.GetCapture() != hwnd)) {
             self.handleScrollbarMouseMoveLocal(hwnd, proxy.local_x, proxy.local_y);
             return true;
         }
@@ -4047,8 +4042,8 @@ pub const Surface = struct {
                 break :blk true;
             },
             c.WM_LBUTTONUP => blk: {
-                if (!self.scrollbar_state.dragging and !proxy.over_band) break :blk false;
-                if (self.terminalHoldsMouse(hwnd)) break :blk false;
+                // Any other release over the band ends a press in the terminal.
+                if (!self.scrollbar_state.dragging) break :blk false;
                 self.handleScrollbarLeftButtonUpLocal(proxy.local_x, proxy.local_y);
                 break :blk true;
             },
@@ -4749,8 +4744,9 @@ pub const Surface = struct {
         const button = mouseButtonFromMessage(msg) orelse return true;
         const state = mouseButtonStateFromMessage(msg) orelse return true;
         const mods = mouseModsFromWParam(wParam);
-        // The core has no press for the release of a scrollbar drag whose bar
-        // went away under it (`setScrollbar`).
+        // The core has no press for the release of a scrollbar drag that
+        // ended before it: the bar went away (`setScrollbar`), or another
+        // window took the capture.
         if (state == .release and
             self.core_surface.mouse.click_state[@intCast(@backingInt(button))] == .release) return true;
 
