@@ -104,9 +104,12 @@ pub const Stamp = struct {
 ///   `initial-command` (`-e`) and no profile;
 /// - `windowed()`: whether the pane opens in a window, whose list `listed`
 ///   reads;
+/// - `listComplete()`: whether that list is complete. A saved key that an
+///   incomplete one lacks is looked up by itself, through `shell_host`;
 /// - `listed(key)`: that window's profile for `key`, or null;
 /// - `discover(alloc)`: every profile, listed for a pane with no window
-///   (discovery starts WSL probes); `prepare` frees the list;
+///   (discovery starts WSL probes, and leaves out the SSH hosts, which a
+///   restore never opens); `prepare` frees the list;
 /// - `automatic(alloc)`: the automatic default command.
 ///
 /// A key `default-profile` resolved to is answered from the config, with no
@@ -165,9 +168,18 @@ fn startRestored(pane: *Config, saved: ?[]const u8, context: anytype) !Stamp {
     // would run the wrong command.
     pane.@"initial-command" = null;
     // Only its own profile leaves its key on the pane: a later split of the
-    // restored pane would look a refused one up again.
+    // restored pane would look a refused one up again. One that Visual Studio
+    // did not answer for leaves its key too, or the next save would lose it.
+    var unavailable: ?[]const u8 = null;
     if (saved) |key| {
-        if (try startSavedKey(pane, key, context)) |stamp| return .{ .key = key, .user = stamp.user };
+        const started = startSavedKey(pane, key, context) catch |err| switch (err) {
+            error.VisualStudioUnavailable => failed: {
+                unavailable = key;
+                break :failed null;
+            },
+            else => |e| return e,
+        };
+        if (started) |stamp| return .{ .key = key, .user = stamp.user };
     }
     // Restore never connects over SSH by itself: with an SSH
     // `default-profile` the pane gets the automatic shell, in place of the
@@ -175,9 +187,11 @@ fn startRestored(pane: *Config, saved: ?[]const u8, context: anytype) !Stamp {
     // without its profile).
     if (defaultApplies(pane, context.first) and defaultProfile(pane).?.kind == .ssh) {
         setAutomaticCommand(pane, .automatic, try context.automatic(pane._arena.?.allocator()));
-        return .{};
+        return .{ .key = unavailable };
     }
-    return try startDefault(pane, false, context.first);
+    var stamp = try startDefault(pane, false, context.first);
+    if (unavailable) |key| stamp.key = key;
+    return stamp;
 }
 
 /// A Session Layout pane's own profile, by its saved key: `default-profile`'s
@@ -190,17 +204,32 @@ fn startRestored(pane: *Config, saved: ?[]const u8, context: anytype) !Stamp {
 fn startSavedKey(pane: *Config, key: []const u8, context: anytype) !?Stamp {
     if (std.ascii.startsWithIgnoreCase(key, "ssh:")) return null;
     if (defaultProfileForKey(pane, key)) |profile| return try startSaved(pane, profile);
-    if (context.windowed()) return try startSaved(pane, (try context.listed(key)) orelse return null);
+    if (context.windowed()) {
+        if (try context.listed(key)) |profile| return try startSaved(pane, profile);
+        return try startUnlisted(pane, key, context.listComplete(), context);
+    }
     // The allocator the pane's arena was made on (`Config.shallowClone`; the
     // app's, for `apprt.surface.newConfig`): the list is freed before this
     // returns, and the Stamp borrows nothing from it.
     const alloc = pane._arena.?.child_allocator;
     const profiles = try context.discover(alloc);
-    defer windows_shell.deinitProfiles(alloc, profiles);
-    for (profiles) |*profile| {
+    defer windows_shell.deinitProfiles(alloc, profiles.profiles);
+    for (profiles.profiles) |*profile| {
         if (windows_shell.profileKeyEquals(profile.*, key)) return try startSaved(pane, profile);
     }
-    return null;
+    return try startUnlisted(pane, key, profiles.complete, context);
+}
+
+/// A saved key the list lacks: gone when the list is complete. When WSL or
+/// Visual Studio did not answer in time it may still be there, so it is
+/// looked up by itself, which starts a distribution without asking WSL;
+/// `error.VisualStudioUnavailable` when Visual Studio fails that too.
+fn startUnlisted(pane: *Config, key: []const u8, complete: bool, context: anytype) !?Stamp {
+    if (complete) return null;
+    const alloc = pane._arena.?.child_allocator;
+    var profile = (try windows_shell.resolveProfileReference(alloc, key, &.{}, context.shell_host)) orelse return null;
+    defer profile.deinit(alloc);
+    return try startSaved(pane, &profile);
 }
 
 fn startSaved(pane: *Config, profile: *const windows_shell.Profile) !?Stamp {
@@ -1087,10 +1116,13 @@ pub const fixtures = struct {
     /// often `prepare` asked for a list.
     pub const Context = struct {
         first: bool = false,
+        shell_host: Machine = .{},
         /// The profiles the pane's window lists; null for no window.
         window: ?[]const windows_shell.Profile = null,
         /// What a discovery lists.
         discovered: []const windows_shell.Profile = &.{},
+        /// False: a probe timed out, so either list may lack profiles.
+        complete: bool = true,
         listed_count: usize = 0,
         discover_count: usize = 0,
 
@@ -1108,9 +1140,13 @@ pub const fixtures = struct {
             return null;
         }
 
-        pub fn discover(self: *Context, alloc: Allocator) ![]windows_shell.Profile {
+        pub fn listComplete(self: *const Context) bool {
+            return self.complete;
+        }
+
+        pub fn discover(self: *Context, alloc: Allocator) !windows_shell.ProfileDiscovery {
             self.discover_count += 1;
-            return try windows_shell.cloneProfiles(alloc, self.discovered);
+            return .{ .profiles = try windows_shell.cloneProfiles(alloc, self.discovered), .complete = self.complete };
         }
 
         pub fn automatic(_: *const Context, _: Allocator) !Command {
@@ -2641,6 +2677,9 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         line: ?[]const u8 = null,
         listed: usize = 0,
         discovered_count: usize = 0,
+        /// Whether the list has every profile, and Visual Studio answers.
+        complete: bool = true,
+        visual_studio_answers: bool = true,
     };
     for ([_]Row{
         // Its own profile, by the saved key, whose case it keeps; in home.
@@ -2656,6 +2695,14 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         // Visual Studio's, hidden or not, with and without a window.
         .{ .config = &plain, .saved = "vs:6bb7cfd9:pwsh", .window = &window, .key = "vs:6bb7cfd9:pwsh", .directory = home, .listed = 1 },
         .{ .config = &plain, .saved = "VS:6BB7CFD9:CMD", .window = null, .discovered = vs, .key = "VS:6BB7CFD9:CMD", .directory = home, .line = vs_cmd_line, .discovered_count = 1 },
+        // A distribution that WSL was too slow to list still starts; one
+        // missing from a complete list is gone.
+        .{ .config = &plain, .saved = "wsl:Ubuntu", .window = null, .complete = false, .key = "wsl:Ubuntu", .directory = "~", .discovered_count = 1 },
+        .{ .config = &plain, .saved = "wsl:Ubuntu", .window = &window, .complete = false, .key = "wsl:Ubuntu", .directory = "~", .listed = 1 },
+        .{ .config = &plain, .saved = "wsl:Ubuntu", .window = &window, .key = null, .listed = 1 },
+        // While Visual Studio does not answer, the pane runs the default
+        // profile and keeps its key for the next restore.
+        .{ .config = &cfg, .saved = "vs:6bb7cfd9:pwsh", .window = null, .complete = false, .visual_studio_answers = false, .key = "vs:6bb7cfd9:pwsh", .directory = "D:\\pinned", .line = "cmd.exe /k py", .discovered_count = 1 },
         // SSH: refused by its prefix in any case before any lookup (an exact
         // SSH lookup misses a case variant), and by its kind after one.
         .{ .config = &plain, .saved = "ssh:prod", .window = &window, .key = null },
@@ -2670,7 +2717,13 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         var pane = try testPane(alloc, row.config);
         defer pane.deinit();
         // The first pane: `-e`'s command does not run in a restored one.
-        var context: fixtures.Context = .{ .first = true, .window = row.window, .discovered = row.discovered };
+        var context: fixtures.Context = .{
+            .first = true,
+            .shell_host = .{ .visual_studio_answers = row.visual_studio_answers },
+            .window = row.window,
+            .discovered = row.discovered,
+            .complete = row.complete,
+        };
         const stamp = try prepare(&pane, .{ .restored = row.saved }, &context);
         testing.expectEqualStrings(row.key orelse "", stamp.key orelse "") catch |err| {
             std.debug.print("restore of {s}\n", .{row.saved orelse "(none)"});
