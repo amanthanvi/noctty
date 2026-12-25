@@ -25,6 +25,9 @@
 //!   center — width = size against W, height = size against H; centered.
 //!            Start rect == end rect (no slide; caller fades alpha).
 //!
+//! A docked terminal with a second size covers that much of its edge
+//! instead of all of it, centered.
+//!
 //! This module is allocation-free and uses shared Win32-compatible geometry
 //! types without importing the Win32 runtime module.
 
@@ -54,9 +57,8 @@ pub const QuickTerminalConfig = struct {
     /// For `.left` / `.right`, governs WIDTH. For `.center`, governs
     /// WIDTH (and `size_secondary` governs HEIGHT if set).
     size: SizePercent = .{ .percent = 25 },
-    /// Secondary axis size, optional. Only consulted for `.center`
-    /// (controls the perpendicular HEIGHT dimension) since
-    /// edge-docked positions fill the perpendicular axis from the
+    /// Secondary axis size, optional: the perpendicular dimension.
+    /// When null, edge-docked positions fill that axis from the
     /// work-area completely. When null for `.center`, the perpendicular
     /// axis falls back to `size` so a single scalar still produces a
     /// square by default.
@@ -108,6 +110,16 @@ fn resolveSize(size: SizePercent, edge_dimension: i32) i32 {
 // Core math — public API
 // ---------------------------------------------------------------------------
 
+const Span = struct { start: i32, end: i32 };
+
+/// What a docked terminal covers of the edge from `start` to `end`.
+fn edgeSpan(size: ?SizePercent, start: i32, end: i32) Span {
+    const secondary = size orelse return .{ .start = start, .end = end };
+    const length = resolveSize(secondary, end - start);
+    const first = start + @divTrunc(end - start - length, 2);
+    return .{ .start = first, .end = first + length };
+}
+
 /// Final (docked) rect once animation completes.
 pub fn computeEndRect(cfg: QuickTerminalConfig, monitor: MonitorInfo) Rect {
     const wa = monitor.work_area;
@@ -115,34 +127,42 @@ pub fn computeEndRect(cfg: QuickTerminalConfig, monitor: MonitorInfo) Rect {
     const wa_h = wa.height();
 
     return switch (cfg.position) {
-        .top => .{
-            .left = wa.left,
-            .top = wa.top,
-            .right = wa.right,
-            .bottom = wa.top + resolveSize(cfg.size, wa_h),
+        .top => blk: {
+            const across = edgeSpan(cfg.size_secondary, wa.left, wa.right);
+            break :blk .{
+                .left = across.start,
+                .top = wa.top,
+                .right = across.end,
+                .bottom = wa.top + resolveSize(cfg.size, wa_h),
+            };
         },
         .bottom => blk: {
+            const across = edgeSpan(cfg.size_secondary, wa.left, wa.right);
             const h = resolveSize(cfg.size, wa_h);
             break :blk .{
-                .left = wa.left,
+                .left = across.start,
                 .top = wa.bottom - h,
-                .right = wa.right,
+                .right = across.end,
                 .bottom = wa.bottom,
             };
         },
-        .left => .{
-            .left = wa.left,
-            .top = wa.top,
-            .right = wa.left + resolveSize(cfg.size, wa_w),
-            .bottom = wa.bottom,
+        .left => blk: {
+            const down = edgeSpan(cfg.size_secondary, wa.top, wa.bottom);
+            break :blk .{
+                .left = wa.left,
+                .top = down.start,
+                .right = wa.left + resolveSize(cfg.size, wa_w),
+                .bottom = down.end,
+            };
         },
         .right => blk: {
+            const down = edgeSpan(cfg.size_secondary, wa.top, wa.bottom);
             const w = resolveSize(cfg.size, wa_w);
             break :blk .{
                 .left = wa.right - w,
-                .top = wa.top,
+                .top = down.start,
                 .right = wa.right,
-                .bottom = wa.bottom,
+                .bottom = down.end,
             };
         },
         .center => blk: {
@@ -316,6 +336,33 @@ test "right 30%" {
     const start = computeStartRect(cfg, test_monitor);
     try testing.expectEqual(@as(i32, 1920), start.left);
     try testing.expectEqual(@as(i32, 2496), start.right);
+}
+
+test "a second size limits a docked terminal along its edge" {
+    var cfg: QuickTerminalConfig = .{
+        .position = .top,
+        .size = .{ .percent = 50 },
+        .size_secondary = .{ .pixels = 500 },
+    };
+    try testing.expectEqual(
+        Rect{ .left = 710, .top = 0, .right = 1210, .bottom = 540 },
+        computeEndRect(cfg, test_monitor),
+    );
+    cfg.position = .bottom;
+    try testing.expectEqual(
+        Rect{ .left = 710, .top = 540, .right = 1210, .bottom = 1080 },
+        computeEndRect(cfg, test_monitor),
+    );
+    cfg.position = .left;
+    try testing.expectEqual(
+        Rect{ .left = 0, .top = 290, .right = 960, .bottom = 790 },
+        computeEndRect(cfg, test_monitor),
+    );
+    cfg.position = .right;
+    try testing.expectEqual(
+        Rect{ .left = 960, .top = 290, .right = 1920, .bottom = 790 },
+        computeEndRect(cfg, test_monitor),
+    );
 }
 
 test "center 40%" {
