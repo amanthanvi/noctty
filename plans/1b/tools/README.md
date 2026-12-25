@@ -63,6 +63,10 @@ and upstream lines regrouped beside #780's. The residual ledger, without its Rev
 regenerated ledger. To use the committed ledger as `--prior`, give every one of those ids D-uucode-file's
 disposition, reason, evidence and method.
 
+That file is no longer in the tree: the build generates it (`src/build/SharedDeps.zig`). The rule above still holds at
+the revisions the ledger names, since the tools read git objects only. At a `--tip` without the file its rows are
+different ones, so they need a disposition of their own.
+
 Both committed ledgers carry header lines the generators do not write: the collapse rule above, and a "Reviewed"
 line with the real review count and the disposition totals. (`generate_v140_ledgers.py`'s own "N require review"
 counts every disposition outside 1A's vocabulary, so it does not apply to 1B's.) Drop those lines before a `--check`.
