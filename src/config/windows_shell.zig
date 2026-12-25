@@ -4349,12 +4349,16 @@ fn prepareWslDirect(
 
     // Only the options are wsl.exe's: a `~` or `--cd` after them belongs to
     // the Linux command. The pane's directory replaces theirs; with none,
-    // theirs stays, and a bare `~` becomes the `--cd ~` modern WSL expects.
+    // theirs stays, and `~` and `--cd=<dir>` become the `--cd <dir>` that
+    // modern WSL documents.
     var rest = argv[1..];
     while (wslOptionLen(rest)) |len| {
         if (target_cwd == null or !isWslDirectoryOption(rest[0])) {
             if (std.mem.eql(u8, rest[0], "~")) try args.append(alloc, "--cd");
-            try args.appendSlice(alloc, rest[0..len]);
+            if (std.mem.startsWith(u8, rest[0], "--cd="))
+                try args.appendSlice(alloc, &.{ "--cd", rest[0]["--cd=".len..] })
+            else
+                try args.appendSlice(alloc, rest[0..len]);
         }
         rest = rest[len..];
     }
@@ -7047,6 +7051,11 @@ test "prepareCommand replaces the directory in wsl.exe's options only with one t
         .{
             .argv = &.{ "wsl.exe", "-d", "Ubuntu", "~" },
             .want = &.{ exe, "-d", "Ubuntu", "--cd", "~" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "--cd=/srv", "-d", "Ubuntu" },
+            .home = true,
+            .want = &.{ exe, "--cd", "/srv", "-d", "Ubuntu" },
         },
     }) |row| {
         const command = try directCommand(alloc, row.argv);
