@@ -4736,6 +4736,13 @@ pub const Surface = struct {
         try std.testing.expect(!surface.scrollbar_leave_armed);
     }
 
+    /// Whether a button message says a button is down. A release leaves out
+    /// its own, so another one still needs the capture.
+    fn mouseButtonHeld(wParam: WPARAM) bool {
+        const buttons = c.MK_LBUTTON | c.MK_RBUTTON | c.MK_MBUTTON | c.MK_XBUTTON1 | c.MK_XBUTTON2;
+        return (wParam & buttons) != 0;
+    }
+
     pub fn handleMouseButton(self: *Surface, msg: UINT, wParam: WPARAM, lParam: LPARAM) bool {
         if (!self.core_initialized) return true;
 
@@ -4753,7 +4760,7 @@ pub const Surface = struct {
                 _ = sys.SetFocus(hwnd);
                 _ = sys.SetCapture(hwnd);
             }
-        } else {
+        } else if (!mouseButtonHeld(wParam)) {
             _ = sys.ReleaseCapture();
         }
 
@@ -4788,7 +4795,7 @@ pub const Surface = struct {
                 _ = sys.SetFocus(h);
                 _ = sys.SetCapture(h);
             }
-        } else {
+        } else if (!mouseButtonHeld(wParam)) {
             _ = sys.ReleaseCapture();
         }
 
