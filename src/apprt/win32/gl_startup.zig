@@ -114,6 +114,13 @@ pub const OpenGLStartupString = struct {
         const len = @min(source.len, capacity);
         @memcpy(result.bytes[0..len], source[0..len]);
         result.len = @intCast(len);
+        // The dialog converts its whole text to UTF-16, which fails on one
+        // byte that is not UTF-8. The cut above can leave part of a character.
+        if (!std.unicode.utf8ValidateSlice(result.value())) {
+            for (result.bytes[0..len]) |*byte| {
+                if (byte.* >= 0x80) byte.* = '?';
+            }
+        }
         return result;
     }
 
@@ -924,6 +931,15 @@ test "win32-opengl-startup-failure-bounds-driver-strings" {
     try std.testing.expectEqual(OpenGLStartupString.capacity, captured.value().len);
     try std.testing.expectEqualStrings(value[0..OpenGLStartupString.capacity], captured.value());
     try std.testing.expectEqual(@as(usize, 0), OpenGLStartupString.init(null).value().len);
+
+    // The dialog cannot show text that is not UTF-8: a Latin-1 byte, or a
+    // character cut at the bound.
+    try std.testing.expectEqualStrings("Radeon? HD", OpenGLStartupString.init("Radeon\xAE HD").value());
+    const cut = comptime value[0 .. OpenGLStartupString.capacity - 1] ++ "\u{AE}";
+    try std.testing.expectEqualStrings(
+        comptime value[0 .. OpenGLStartupString.capacity - 1] ++ "?",
+        OpenGLStartupString.init(cut).value(),
+    );
 }
 
 test "win32-opengl-startup-failure-recording-is-startup-scoped" {
