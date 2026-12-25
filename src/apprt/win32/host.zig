@@ -488,14 +488,12 @@ fn keyEventTogglesCommandPalette(
     return bindingActionsToggleCommandPalette(generic.actionsSlice());
 }
 
-/// A menu item's text: the label, then the shortcut after a tab. In a menu
-/// `&` marks the next character as the mnemonic and a tab starts the
-/// shortcut column, and a `profile-name` may contain either, so the label
-/// doubles `&` and turns a tab into a space.
+/// A menu item's text. In a menu `&` marks the next character as the
+/// mnemonic and a tab starts the shortcut column, and a `profile-name` may
+/// contain either, so the label doubles `&` and turns a tab into a space.
 fn buildDropdownProfileLabel(
     alloc: Allocator,
     profile: *const windows_shell.Profile,
-    index: usize,
 ) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -504,7 +502,6 @@ fn buildDropdownProfileLabel(
         '\t' => try out.append(alloc, ' '),
         else => try out.append(alloc, byte),
     };
-    if (index < 9) try out.print(alloc, "\tCtrl+Shift+{d}", .{index + 1});
     return try out.toOwnedSlice(alloc);
 }
 
@@ -9246,11 +9243,11 @@ pub const Host = struct {
         const menu = sys.CreatePopupMenu() orelse return;
         defer _ = sys.DestroyMenu(menu);
 
-        // Profile list — each profile gets a numbered shortcut hint
+        // Profile list
         const selected_idx = self.selectedProfileIndex();
         if (self.shownProfiles()) |profiles| {
             for (profiles, 0..) |*profile, i| {
-                const label_utf8 = buildDropdownProfileLabel(alloc, profile, i) catch continue;
+                const label_utf8 = buildDropdownProfileLabel(alloc, profile) catch continue;
                 defer alloc.free(label_utf8);
                 const label_w = std.unicode.utf8ToUtf16LeAllocZ(alloc, label_utf8) catch continue;
                 defer alloc.free(label_w);
@@ -12739,12 +12736,9 @@ test "win32 a profile's menu item keeps an ampersand and a tab in its label" {
         .label = "Q&A\tshell",
         .command = .{ .shell = "cmd.exe" },
     };
-    const first = try buildDropdownProfileLabel(alloc, &profile, 0);
-    defer alloc.free(first);
-    try std.testing.expectEqualStrings("Q&&A shell\tCtrl+Shift+1", first);
-    const tenth = try buildDropdownProfileLabel(alloc, &profile, 9);
-    defer alloc.free(tenth);
-    try std.testing.expectEqualStrings("Q&&A shell", tenth);
+    const label = try buildDropdownProfileLabel(alloc, &profile);
+    defer alloc.free(label);
+    try std.testing.expectEqualStrings("Q&&A shell", label);
 }
 
 test "win32 buttonLabelRightInset reserves slot and target badge space" {
