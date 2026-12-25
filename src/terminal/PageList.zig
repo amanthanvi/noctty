@@ -6328,14 +6328,18 @@ pub fn highlightSemanticContent(
             // Find the start
             var it = at.cellIterator(.right_down, end);
             while (it.next()) |p| {
-                switch (p.rowAndCell().cell.semantic_content) {
+                const cell = p.rowAndCell().cell;
+                switch (cell.semantic_content) {
                     .prompt => {},
                     .input => {
                         result.start = p;
                         result.end = p;
                         break;
                     },
-                    .output => return null,
+                    // Skip empty cells - they default to .output but aren't
+                    // real output, and a prompt or input line that doesn't
+                    // fill its row ends in them.
+                    .output => if (cell.hasText()) return null,
                 }
             } else {
                 // No input found
@@ -6344,12 +6348,13 @@ pub fn highlightSemanticContent(
 
             // Find the end
             while (it.next()) |p| {
-                switch (p.rowAndCell().cell.semantic_content) {
+                const cell = p.rowAndCell().cell;
+                switch (cell.semantic_content) {
                     // Prompts can be nested in our input for continuation
                     .prompt => {},
 
                     // Output means we're done
-                    .output => break,
+                    .output => if (cell.hasText()) break,
 
                     .input => result.end = p,
                 }
