@@ -133,16 +133,7 @@ pub fn deinit() void {
 }
 
 fn unhandledExceptionFilter(info: *windows.EXCEPTION_POINTERS) callconv(.winapi) c_long {
-    const thread = windows.GetCurrentThreadId();
-    if (writer.cmpxchgStrong(0, thread, .seq_cst, .seq_cst)) |owner| {
-        // Returning ends the process, and an unfinished dump with it. A fault
-        // of the writer itself has nothing to wait for.
-        var waited_ms: u32 = 0;
-        while (owner != thread and writer.load(.seq_cst) == owner and waited_ms < dump_wait_ms) : (waited_ms += 10) {
-            win32_sys.Sleep(10);
-        }
-        return callPreviousFilter(info);
-    }
+    if (!claimDump()) return callPreviousFilter(info);
     defer writer.store(0, .seq_cst);
 
     writeMinidump(info) catch |err| {
@@ -152,35 +143,43 @@ fn unhandledExceptionFilter(info: *windows.EXCEPTION_POINTERS) callconv(.winapi)
     return callPreviousFilter(info);
 }
 
+/// Whether this thread writes the dump. False when another one is at it, once
+/// that is done: returning from the filter ends the process, and an unfinished
+/// dump with it. A fault of the writer itself has nothing to wait for.
+fn claimDump() bool {
+    const thread = windows.GetCurrentThreadId();
+    const owner = writer.cmpxchgStrong(0, thread, .seq_cst, .seq_cst) orelse return true;
+    var waited_ms: u32 = 0;
+    while (owner != thread and writer.load(.seq_cst) == owner and waited_ms < dump_wait_ms) : (waited_ms += 10) {
+        win32_sys.Sleep(10);
+    }
+    return false;
+}
+
 fn callPreviousFilter(info: *windows.EXCEPTION_POINTERS) c_long {
     if (previous_filter) |filter| return filter(info);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
 test "another faulting thread waits for the dump being written" {
-    const Faulting = struct {
-        started: std.atomic.Value(bool) = .init(false),
-        returned: std.atomic.Value(bool) = .init(false),
-
-        fn run(self: *@This(), info: *windows.EXCEPTION_POINTERS) void {
-            self.started.store(true, .seq_cst);
-            _ = unhandledExceptionFilter(info);
-            self.returned.store(true, .seq_cst);
+    const Writing = struct {
+        fn run(done: *std.atomic.Value(bool)) void {
+            win32_sys.Sleep(200);
+            done.store(true, .seq_cst);
+            writer.store(0, .seq_cst);
         }
     };
 
-    var info: windows.EXCEPTION_POINTERS = undefined;
-    var faulting: Faulting = .{};
-    writer.store(windows.GetCurrentThreadId(), .seq_cst);
+    // This thread faults while another one writes a dump. Thread ids are
+    // multiples of four, so the writer's is no thread's.
+    var finished: std.atomic.Value(bool) = .init(false);
+    writer.store(windows.GetCurrentThreadId() + 1, .seq_cst);
     defer writer.store(0, .seq_cst);
-
-    const thread = try std.Thread.spawn(.{}, Faulting.run, .{ &faulting, &info });
-    while (!faulting.started.load(.seq_cst)) win32_sys.Sleep(1);
-    win32_sys.Sleep(50);
-    const returned_early = faulting.returned.load(.seq_cst);
-    writer.store(0, .seq_cst);
+    const thread = try std.Thread.spawn(.{}, Writing.run, .{&finished});
+    _ = claimDump();
+    const waited = finished.load(.seq_cst);
     thread.join();
-    try std.testing.expect(!returned_early);
+    try std.testing.expect(waited);
 }
 
 fn writeMinidump(info: *windows.EXCEPTION_POINTERS) !void {
