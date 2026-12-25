@@ -133,8 +133,10 @@ pub const Options = struct {
 /// as command line flags. These flags override certain settings when creating
 /// the first surface in the new window. A running instance accepts
 /// `--working-directory`, `--title` and settings for the look of one window,
-/// such as `--window-width`, `--font-size` and `--background`. It refuses the
-/// whole request, and no window opens, if any other setting is given.
+/// such as `--window-width`, `--font-size` and `--background`. Settings that it
+/// applies to all of its windows, such as `--window-theme`, are left out with a
+/// warning. Any other setting makes it refuse the whole request, and no window
+/// opens.
 /// `--launch-layout=<name>` is handled separately: it sends only the validated
 /// layout name over a dedicated IPC request and cannot be combined with other
 /// arguments.
