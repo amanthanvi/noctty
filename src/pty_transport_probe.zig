@@ -757,6 +757,9 @@ test "Windows ConPTY transport probe reports APC and DCS survival" {
         const Survival = enum {
             byte_exact,
             altered,
+            /// Whole, but not where the child wrote it: the in-box conhost
+            /// paints text later than the sequences it passes on.
+            moved,
             dropped,
         };
 
@@ -764,9 +767,12 @@ test "Windows ConPTY transport probe reports APC and DCS survival" {
             process: windows.HANDLE,
         ) callconv(.winapi) windows.DWORD;
 
-        fn classify(observed: []const u8, sequence: []const u8) Survival {
-            if (std.mem.eql(u8, observed, sequence)) return .byte_exact;
-            if (observed.len == 0) return .dropped;
+        /// `slot` is what `observed` holds between the markers written
+        /// around `sequence`.
+        fn classify(observed: []const u8, slot: []const u8, sequence: []const u8) Survival {
+            if (std.mem.eql(u8, slot, sequence)) return .byte_exact;
+            if (std.mem.indexOf(u8, observed, sequence) != null) return .moved;
+            if (slot.len == 0) return .dropped;
             return .altered;
         }
 
@@ -911,8 +917,8 @@ test "Windows ConPTY transport probe reports APC and DCS survival" {
             const info = ptypkg.conPtyInfo().?;
             const kitty_observed = try between(observed, graphics_begin_marker, graphics_middle_marker);
             const sixel_observed = try between(observed, graphics_middle_marker, graphics_end_marker);
-            const kitty = classify(kitty_observed, kitty_apc);
-            const sixel = classify(sixel_observed, sixel_dcs);
+            const kitty = classify(observed, kitty_observed, kitty_apc);
+            const sixel = classify(observed, sixel_observed, sixel_dcs);
 
             std.debug.print("transport-probe source={t}\n", .{info.source});
             printHex("expected_hex", graphics_payload);
