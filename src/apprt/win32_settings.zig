@@ -6277,10 +6277,7 @@ pub const SettingsWindow = struct {
         const p = self.pending orelse return;
         var buf: [edit_text_max_utf8]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buf);
-        for (p.@"font-family".list.items, 0..) |family, i| {
-            if (i != 0) writer.writeAll(", ") catch break;
-            writer.writeAll(family) catch break;
-        }
+        field_model.writeFontFamiliesForEdit(&writer, p.@"font-family") catch {};
         setEditText(edit, writer.buffered(), &self.suppress_edit_events);
     }
 
@@ -28393,6 +28390,21 @@ test "win32_settings: font-family edit text builds repeatable list" {
     try testing.expectEqualStrings("JetBrains Mono", parsed.list.items[0]);
     try testing.expectEqualStrings("Cascadia Code", parsed.list.items[1]);
     try testing.expectEqualStrings("Symbols Nerd Font", parsed.list.items[2]);
+
+    // A name with a comma of its own is shown in quotes, and stays one name
+    // when another is added after it.
+    var source: Config.RepeatableString = .{};
+    try source.parseCLI(arena.allocator(), "Alpha, Beta");
+    var buf: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try field_model.writeFontFamiliesForEdit(&writer, source);
+    try writer.writeAll(", Cascadia Code");
+    try testing.expectEqualStrings("\"Alpha, Beta\", Cascadia Code", writer.buffered());
+    const edited = try parseFontFamilyEditText(arena.allocator(), writer.buffered());
+    try testing.expectEqual(@as(usize, 2), edited.list.items.len);
+    try testing.expectEqualStrings("Alpha, Beta", edited.list.items[0]);
+    try testing.expectEqualStrings("Cascadia Code", edited.list.items[1]);
+    try testing.expectError(error.InvalidValue, parseFontFamilyEditText(arena.allocator(), "\"Alpha, Beta"));
 }
 
 test "win32_settings: direct command edit text quotes argv boundaries" {
