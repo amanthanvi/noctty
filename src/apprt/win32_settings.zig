@@ -6290,7 +6290,8 @@ pub const SettingsWindow = struct {
         const arena = p.*._arena.?.allocator();
         const edit = self.fields.edit_theme orelse return;
         var text_buf: [edit_text_max_utf8]u8 = undefined;
-        const text = readEditUtf8(edit, &text_buf) orelse return;
+        const text = readEditUtf8(edit, &text_buf) orelse
+            return self.setValidationError(edit, "Terminal theme text could not be read.");
         const trimmed = std.mem.trim(u8, text, " \t");
         if (trimmed.len == 0) {
             p.*.theme = null;
@@ -6323,7 +6324,8 @@ pub const SettingsWindow = struct {
         const arena = p.*._arena.?.allocator();
         const edit = self.fields.edit_command orelse return;
         var text_buf: [edit_text_max_utf8]u8 = undefined;
-        const text = readEditUtf8(edit, &text_buf) orelse return;
+        const text = readEditUtf8(edit, &text_buf) orelse
+            return self.setValidationError(edit, "Default command text could not be read.");
         const trimmed = std.mem.trim(u8, text, " \t");
         if (trimmed.len == 0) {
             p.*.command = null;
@@ -11727,6 +11729,26 @@ test "settings an invalid value in a field that is not a number marks its sectio
                 try statusTextOf(settings, &buf),
             );
             try std.testing.expect(settings.control_uia_providers[settings.controlIndex(settings.fields.edit_theme.?).?].?.data_invalid.load(.acquire));
+        }
+    }.body);
+}
+
+test "settings text that is not valid UTF-16 in the theme or the command stops the save" {
+    try dialog_test.onHiddenDesktop(struct {
+        fn body() !void {
+            for ([_]OwnedSettingField{ .theme, .command }) |field| {
+                const fixture = try dialog_test.Fixture.start();
+                defer fixture.finish();
+                const settings = &fixture.settings;
+                dialog_test.makeAllSections(settings);
+                const edit = settings.ownedEdit(field).?;
+                // A lone surrogate, which a paste can bring.
+                _ = sys.SetWindowTextW(edit, &[_:0]u16{ 'a', 0xD800 });
+                settings.save();
+                try std.testing.expectEqual(@as(u32, 0), fixture.saved);
+                try std.testing.expectEqual(@as(?HWND, edit), settings.validation_control);
+                try std.testing.expect(settings.hasPendingChanges());
+            }
         }
     }.body);
 }
