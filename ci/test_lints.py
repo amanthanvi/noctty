@@ -1463,6 +1463,9 @@ if __name__ == "__main__":
     # More than four processes gained nothing: a few long history controls set the time.
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 4))
     options, rest = parser.parse_known_args()
+    # Windows can wait on 61 processes at most, and ProcessPoolExecutor raises above that.
+    if not 1 <= options.jobs <= 61:
+        parser.error("--jobs takes a number from 1 to 61")
     # Test names, unittest options, the optional controls below and --jobs 1 use unittest's own serial runner.
     if options.jobs > 1 and not (rest or options.proxy_repo or options.compiler_output):
         sys.exit(run_controls(control_names(), options.jobs))
