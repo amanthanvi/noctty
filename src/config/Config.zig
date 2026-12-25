@@ -7770,7 +7770,7 @@ pub const WorkingDirectory = union(enum) {
             else => return,
         };
 
-        if (!std.mem.startsWith(u8, path, "~/")) return;
+        if (!std.mem.startsWith(u8, path, "~")) return;
 
         var environ_map = global.environMap() catch |err| {
             log.warn(
