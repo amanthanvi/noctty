@@ -120,7 +120,7 @@ pub fn applyChildVisibility(hwnd: HWND, placement: *ChildPlacement, visible: boo
 }
 
 /// Both syncs allocate everything before they change the control or `cached`,
-/// so the two agree when one fails and the next call retries it.
+/// so the two agree when memory runs out and the next call tries again.
 pub fn syncWindowTextUtf8Cached(
     alloc: Allocator,
     hwnd: HWND,
@@ -128,7 +128,12 @@ pub fn syncWindowTextUtf8Cached(
     value: []const u8,
 ) !bool {
     if (ownedStringEquals(cached.*, value)) return false;
-    const value_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, value);
+    const value_w = std.unicode.utf8ToUtf16LeAllocZ(alloc, value) catch |err| switch (err) {
+        // A palette or profile name can be any bytes. The control keeps its
+        // text then, and the rest of the refresh goes on.
+        error.InvalidUtf8 => return false,
+        else => return err,
+    };
     defer alloc.free(value_w);
     try appendOwnedString(alloc, cached, value);
     _ = sys.SetWindowTextW(hwnd, value_w.ptr);
