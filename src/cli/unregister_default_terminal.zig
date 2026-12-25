@@ -51,7 +51,7 @@ pub fn run(alloc: std.mem.Allocator) !u8 {
     const stdout = &stdout_writer.interface;
     if (result.selection_restored) {
         stdout.writeAll("Restored the default-terminal selection saved before noctty was registered.\n") catch {};
-    } else if (result.newer_selection_preserved) {
+    } else if (result.newer_selection_preserved and result.class_removed) {
         stdout.writeAll("A different default terminal is selected; preserved it and removed noctty's COM registration.\n") catch {};
     } else if (result.class_removed) {
         stdout.writeAll("Removed noctty's COM registration; no terminal selection needed restoration.\n") catch {};
