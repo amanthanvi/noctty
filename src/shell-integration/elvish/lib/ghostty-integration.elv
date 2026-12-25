@@ -172,7 +172,7 @@
       }
     }
 
-    with [E:TERM = $ssh-term E:COLORTERM = truecolor] {
+    with [E:TERM = $ssh-term] [E:COLORTERM = truecolor] {
       (external ssh) $@ssh-opts $@args
     }
   }
