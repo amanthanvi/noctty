@@ -565,10 +565,8 @@ pub const Windows = struct {
             try collectRegistryFontPaths(alloc, root, self.system_dir, &paths, &seen);
         }
 
-        var lib = freetype.Library.init() catch |err| {
-            log.warn("windows font discovery freetype init failed err={}", .{err});
-            return try alloc.alloc(Record, 0);
-        };
+        // FT_Init_FreeType fails only when it cannot allocate.
+        var lib = freetype.Library.init() catch return error.OutOfMemory;
         defer lib.deinit();
 
         var records: std.ArrayListUnmanaged(Record) = .empty;
