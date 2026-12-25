@@ -390,6 +390,8 @@ try {
         Assert-Condition ($version.Code -eq 0 -and $version.Out.StartsWith("kept`n", [StringComparison]::Ordinal) -and $version.Out.Contains('Build Config') -and $version.Err -ceq "kept`n") 'Appended stdout mismatch.'
         $refused = Invoke-Cli '+new-tab --timeout=10001' 'append'
         Assert-Condition ($refused.Code -eq 1 -and $refused.Out -ceq "kept`n" -and $refused.Err.StartsWith("kept`n", [StringComparison]::Ordinal) -and $refused.Err.Contains('+new-tab failed.')) 'Appended stderr mismatch.'
+        $invalid = Invoke-Cli '+pkg74-invalid-action' 'append'
+        Assert-Condition ($invalid.Code -eq 1 -and $invalid.Out -ceq "kept`n" -and $invalid.Err.StartsWith("kept`n", [StringComparison]::Ordinal) -and $invalid.Err.Contains('unknown CLI action')) 'Appended invalid-action stderr mismatch.'
     }
     Test-Case 'version alias and action delimiter' {
         Assert-Version (Invoke-Cli '--version')
