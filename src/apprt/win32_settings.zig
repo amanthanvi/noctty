@@ -3929,6 +3929,9 @@ pub const SettingsWindow = struct {
             setSettingValue(pending, resetSettingValue(self.fileConfig(), defaults, field));
             @field(field_adapters, row.native.binding).display(self);
             self.trackFieldEdit(field);
+            // An edit to the file's own value had ended the conflict, and
+            // the default brings it back.
+            if (self.hasConflict(field)) self.resolveConflict(field, .keep_mine);
         } else {
             const owned = comptime ownedFieldFor(row.descriptor.key);
             const original = if (self.original) |*config| config else return;
@@ -19292,6 +19295,17 @@ test "settings a reset after the file changed under an edit is the default, to s
             settings.resetRow(settings.controlIndex(size).?);
             try std.testing.expectEqual(@as(f32, 12), settings.pending.?.@"font-size");
             try std.testing.expectEqual(@as(f32, 18), settings.original.?.@"font-size");
+            try std.testing.expect(!settings.hasConflict(.font_size));
+            try std.testing.expect(settings.transaction.?.entryConst(.font_size).?.dirty);
+            try std.testing.expect(std.mem.endsWith(u8, try statusTextOf(settings, &buf), "back to its default (12 pt). Save to keep it."));
+
+            // And after the file's own value was typed, which ends the conflict.
+            typeInto(size, "16");
+            fixture.config.@"font-size" = 20;
+            settings.externalConfigChanged(&fixture.config, 4);
+            typeInto(size, "20");
+            try std.testing.expect(!settings.hasConflict(.font_size));
+            settings.resetRow(settings.controlIndex(size).?);
             try std.testing.expect(!settings.hasConflict(.font_size));
             try std.testing.expect(settings.transaction.?.entryConst(.font_size).?.dirty);
             try std.testing.expect(std.mem.endsWith(u8, try statusTextOf(settings, &buf), "back to its default (12 pt). Save to keep it."));
