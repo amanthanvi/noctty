@@ -2978,11 +2978,12 @@ pub fn scrollUp(self: *Terminal, count: usize) !void {
 /// Whether a line move of `count` rows over active rows `top` to `bottom`
 /// copies a row across a page boundary. Inside left and right margins such a
 /// copy goes through Page.clonePartialRowFrom, metadata and all, where a copy
-/// within one page (moveCells) or a clear in place leaves each row's prompt
-/// mark. A move of at least as many rows as it spans copies nothing and only
-/// clears them. A smaller one shifts rows, and if the rows lie on more than
-/// one page some source row and its destination straddle the boundary: for
-/// a boundary just before row j, the pair from max(top, j - count) does.
+/// within one page (moveCells) can only strengthen a row's prompt mark and a
+/// clear in place leaves it. A move of at least as many rows as it spans
+/// copies nothing and only clears them. A smaller one shifts rows, and if the
+/// rows lie on more than one page some source row and its destination
+/// straddle the boundary: for a boundary just before row j, the pair from
+/// max(top, j - count) does.
 fn lineMoveCopiesAcrossPage(
     self: *const Terminal,
     top: usize,
