@@ -22798,11 +22798,28 @@ test "win32 undoing then redoing an in-place tab close leaves the same tab in fr
     // message commits to the model between the redo's prepare and commit.
     // The redo has to survive it, not fail with a stale revision.
     const Interleave = struct {
+        var model_alloc: ?Allocator = null;
         fn run(target: *App, pane: win32_shell.model.PaneId) !void {
             try std.testing.expect(try target.shell_runtime.focusPane(pane));
+            if (model_alloc) |alloc| target.shell_runtime.state.allocator = alloc;
         }
     };
     app.test_before_structural_shell_commit = &Interleave.run;
+
+    // A retry that runs out of memory leaves C as it was: in front on both
+    // sides, and shown.
+    try std.testing.expect(surface_c.window_visible);
+    var no_memory: [0]u8 = .{};
+    var failing = std.heap.FixedBufferAllocator.init(&no_memory);
+    const working_alloc = app.shell_runtime.state.allocator;
+    Interleave.model_alloc = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, host.applyLatestStructuralRedo());
+    app.shell_runtime.state.allocator = working_alloc;
+    Interleave.model_alloc = null;
+    try std.testing.expectEqual(@as(?*Surface, &surface_c), host.activeSurface());
+    try std.testing.expect(surface_c.window_visible);
+    try app.validateShellNativeMapping();
+
     _ = try host.applyLatestStructuralRedo();
     try std.testing.expectEqual(@as(?*Surface, &surface_d), host.activeSurface());
     try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);

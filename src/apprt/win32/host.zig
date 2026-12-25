@@ -1725,8 +1725,13 @@ pub const Host = struct {
             try self.tabs.insert(self.app.core_app.alloc, index, removed);
             value.tab = null;
             self.active_tab = previous_active;
-            var restored_it = self.tabs.items[index].tree.iterator();
-            while (restored_it.next()) |entry| entry.view.host_active = true;
+            // The caller lays nothing out for a redo that fails, and the
+            // tab's panes are hidden and its button is gone. Activation also
+            // takes the focus back from the pane that got it meanwhile.
+            self.prepareActiveTabVisibility(self.active_tab);
+            self.layout() catch |layout_err| log.warn("tab close redo rollback layout failed err={}", .{layout_err});
+            self.refreshChrome() catch |chrome_err| log.warn("tab close redo rollback chrome sync failed err={}", .{chrome_err});
+            if (self.activeSurface()) |surface| self.app.activateSurface(surface);
             return err;
         };
         if (shell_prepared) |*prepared| self.app.applyShellEffects(prepared.effects(), .{});
