@@ -1624,6 +1624,7 @@ pub const App = struct {
             _ = self.notifications.click(.{ .start = activation });
         }
 
+        var forward_failed = false;
         const forwarded = if (self.embedding_mode or self.safe_mode)
             false
         else
@@ -1632,6 +1633,7 @@ pub const App = struct {
                 // this launch into an error dialog and false crash-loop
                 // evidence. Continue as a local instance.
                 log.warn("win32 startup forwarding failed; continuing locally err={}", .{err});
+                forward_failed = true;
                 break :failed false;
             };
         if (forwarded) {
@@ -1694,7 +1696,7 @@ pub const App = struct {
 
         // Safe mode is an isolated recovery process. It neither forwards into
         // the normal instance nor competes for that instance's IPC endpoint.
-        if (!self.embedding_mode and !self.safe_mode and try ipc_server.startIpcServer(self)) {
+        if (!self.embedding_mode and !self.safe_mode and try ipc_server.startIpcServer(self, !forward_failed)) {
             // Lost the first-instance race and the retry forward succeeded:
             // same successful-startup outcome as the forward above, and the
             // same reason the marker failure is only logged.

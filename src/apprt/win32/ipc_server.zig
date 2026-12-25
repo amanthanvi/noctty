@@ -986,14 +986,19 @@ fn trySendStartupLaunchLayoutIpc(
     // This process has no window yet, so it cannot wait on a frozen instance
     // as a verb does: a live one answers unclaimed work within the first
     // timeout, and the second is for opening the layout.
-    return try sendAckRequest(
+    return sendAckRequest(
         alloc,
         pipe_name,
         elevated,
         encoded,
         win32_ipc.automation_response_timeout_ms,
         2 * win32_ipc.automation_response_timeout_ms,
-    );
+    ) catch |err| switch (err) {
+        // The instance is still opening the layout. Asking again, or opening
+        // it here, would open it twice.
+        error.IpcRequestInProgress => true,
+        else => return err,
+    };
 }
 
 const LaunchLayoutIpcArgument = union(enum) {
@@ -1424,8 +1429,8 @@ fn createIpcServerPipe(
 ///
 /// The first instance is claimed by `startIpcServer` rather than here,
 /// because the claim RESULT is a startup decision: losing it means another
-/// instance already owns this integrity-scoped name, and the loser retries
-/// its startup forward instead of listening. `security_arg` owns the
+/// instance already owns this integrity-scoped name, and the loser forwards
+/// its startup there, or runs without a server. `security_arg` owns the
 /// descriptor every instance is created with and is released here, and so is
 /// `io_event`, the manual-reset event every connect, read and write on an
 /// instance completes on. `stopIpcServer` sets `stop_event`, which ends any
@@ -1651,6 +1656,28 @@ fn handlePerformActionIpcClient(app: *App, pipe: win32_ipc.Pipe, timed: bool) !v
     try ackAutomationAction(app, pipe, payload.target, payload.action_text, payload.deadline_ms);
 }
 
+/// The reply to an action, whose client may not wait for it to be done. The
+/// version goes out as soon as the app thread has claimed the request, so a
+/// client that stops waiting knows that the action is under way
+/// (`win32_ipc.readAckWithTimeout`). Together with the status it is the one ack
+/// that a client that does wait reads.
+const ActionAck = struct {
+    pipe: win32_ipc.Pipe,
+    claimed: bool = false,
+
+    fn claim(self: *ActionAck) void {
+        if (self.claimed) return;
+        self.claimed = true;
+        // A client that has left fails the status too.
+        win32_ipc.writeAll(self.pipe, &win32_ipc.ack_version) catch {};
+    }
+
+    fn finish(self: *const ActionAck, status: u8) !void {
+        if (self.claimed) return win32_ipc.writeAll(self.pipe, &.{status});
+        return win32_ipc.writeAckStatus(self.pipe, status);
+    }
+};
+
 /// Run an automation action and answer the client: success, the status for
 /// a refusal it can act on, or the error for `handleIpcClient` to report.
 fn ackAutomationAction(
@@ -1660,17 +1687,24 @@ fn ackAutomationAction(
     action_text: []const u8,
     deadline_ms: u64,
 ) !void {
-    requestAutomationAction(app, target, action_text, deadline_ms) catch |err| {
+    var ack: ActionAck = .{ .pipe = pipe };
+    requestAutomationAction(app, &ack, target, action_text, deadline_ms) catch |err| {
         const status: u8 = switch (err) {
             error.InvalidAutomationAction => win32_ipc.ack_invalid_automation_action,
             error.UnsafeAutomationAction => win32_ipc.ack_unsafe_automation_action,
             error.InvalidAutomationTarget => win32_ipc.ack_invalid_automation_target,
             error.NoAutomationTarget => win32_ipc.ack_no_automation_target,
-            else => return err,
+            else => failed: {
+                // `handleIpcClient` writes a whole ack, and the version of
+                // this one has gone out.
+                if (!ack.claimed) return err;
+                log.warn("failed to perform win32 automation action err={}", .{err});
+                break :failed win32_ipc.ack_failure;
+            },
         };
-        return win32_ipc.writeAckStatus(pipe, status);
+        return ack.finish(status);
     };
-    try win32_ipc.writeAck(pipe, true);
+    try ack.finish(win32_ipc.ack_success);
 }
 
 fn handleLaunchLayoutIpcClient(app: *App, pipe: win32_ipc.Pipe, timed: bool) !void {
@@ -1811,13 +1845,14 @@ fn requestAutomationWindowListJson(
         return error.IPCFailed;
     }
 
-    try waitForAutomationCompletion(app, &request.lifecycle);
+    try waitForAutomationCompletion(app, &request.lifecycle, null);
     if (request.err) |err| return err;
     return request.takeResult() orelse error.IPCFailed;
 }
 
 fn requestAutomationAction(
     app: *App,
+    ack: *ActionAck,
     target: apprt.ipc.AutomationActionTarget,
     action_text: []const u8,
     client_deadline_ms: u64,
@@ -1840,7 +1875,7 @@ fn requestAutomationAction(
         return error.IPCFailed;
     }
 
-    try waitForAutomationCompletion(app, &request.lifecycle);
+    try waitForAutomationCompletion(app, &request.lifecycle, ack);
     if (request.err) |err| return err;
 }
 
@@ -1862,13 +1897,14 @@ fn requestAutomationCommand(
         return error.IPCFailed;
     }
 
-    try waitForAutomationCompletion(app, &request.lifecycle);
+    try waitForAutomationCompletion(app, &request.lifecycle, null);
     if (request.err) |err| return err;
 }
 
 fn waitForAutomationCompletion(
     app: *const App,
     lifecycle: *CoreApp.Message.AutomationRequestLifecycle,
+    ack: ?*ActionAck,
 ) !void {
     while (true) {
         switch (lifecycle.load()) {
@@ -1884,7 +1920,7 @@ fn waitForAutomationCompletion(
             // Once the app thread has claimed a mutating request, the client
             // waits for its actual outcome instead of reporting a timeout that
             // could encourage a duplicate retry.
-            .claimed => {},
+            .claimed => if (ack) |reply| reply.claim(),
         }
         std.Io.sleep(global.io(), .fromMilliseconds(1), .awake) catch {};
     }
@@ -1974,8 +2010,10 @@ pub fn tryForwardStartupToExistingInstance(self: *App) !bool {
 }
 
 /// Start the IPC server. Returns true only when a lost first-instance race
-/// was resolved by forwarding this startup to the process that won it.
-pub fn startIpcServer(self: *App) !bool {
+/// was resolved by forwarding this startup to the process that won it, which
+/// `may_forward` allows: false once a forward has failed, as the process that
+/// owns the name may still act on that request.
+pub fn startIpcServer(self: *App, may_forward: bool) !bool {
     if (self.config.@"single-instance" != .true) return false;
     if (self.ipc_thread != null) return false;
 
@@ -2026,8 +2064,8 @@ pub fn startIpcServer(self: *App) !bool {
     if (first_pipe == windows.INVALID_HANDLE_VALUE) {
         const create_error = std.os.windows.GetLastError();
         if (win32_ipc.isIpcPipeClaimConflict(create_error)) {
-            log.warn("win32 IPC pipe ownership claim failed err={}; retrying startup forward once", .{create_error});
-            const forwarded = tryForwardStartupToExistingInstance(self) catch |err| failed: {
+            log.warn("win32 IPC pipe ownership claim failed err={}", .{create_error});
+            const forwarded = may_forward and tryForwardStartupToExistingInstance(self) catch |err| failed: {
                 log.warn("win32 IPC retry forward failed err={}", .{err});
                 break :failed false;
             };
@@ -3079,7 +3117,7 @@ const TestIpcServer = struct {
     fn start(self: *TestIpcServer) !void {
         try self.prepare();
         errdefer self.app.config.deinit();
-        try std.testing.expect(!try startIpcServer(&self.app));
+        try std.testing.expect(!try startIpcServer(&self.app, true));
         try std.testing.expect(self.app.ipc_thread != null);
     }
 
@@ -3231,6 +3269,46 @@ test "win32 a new-window request whose client left before the ack keeps its argu
     const message = server.core_app.mailbox.pop(std.testing.io).?;
     defer message.deinit(alloc);
     try std.testing.expectEqualStrings("--title=Inbox", message.new_window.arguments.?[0]);
+}
+
+test "win32 a layout request's reply starts once the request is claimed" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var server: TestIpcServer = .{};
+    server.app.ui_thread_id = 0; // No UI thread to wake.
+    server.core_app.mailbox = .{};
+    try server.start();
+    defer server.stop();
+
+    const request = try win32_ipc.encodeLaunchLayoutRequest(
+        alloc,
+        "work",
+        automationRequestDeadline(win32_ipc.automation_response_timeout_ms),
+    );
+    defer alloc.free(request);
+    const client = try server.connect();
+    defer _ = windows.CloseHandle(client);
+    try win32_ipc.writeAll(.{ .handle = client }, request);
+
+    // This thread stands in for the app's, which opens the layout.
+    const message = for (0..1_000) |_| {
+        if (server.core_app.mailbox.pop(std.testing.io)) |popped| break popped;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    } else return error.TestUnexpectedResult;
+    const action = message.automation_action;
+    defer action.release();
+    try std.testing.expectEqualStrings("launch_layout:work", action.action_text);
+    try std.testing.expect(action.lifecycle.claim());
+    var version: [4]u8 = undefined;
+    const version_read = win32_ipc.readExactWithTimeout(client, &version, 5_000);
+    // Before anything can fail: the server waits for a claimed request.
+    action.lifecycle.complete();
+    try version_read;
+    try std.testing.expectEqualSlices(u8, &win32_ipc.ack_version, &version);
+    var status: [1]u8 = undefined;
+    try win32_ipc.readExactWithTimeout(client, &status, 5_000);
+    try std.testing.expectEqual(win32_ipc.ack_success, status[0]);
 }
 
 test "win32 IPC server stops promptly while a client holds a request open" {
