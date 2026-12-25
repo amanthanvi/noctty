@@ -7462,14 +7462,12 @@ test "Surface: a select all in copy mode after a screen switch is copy mode's se
     }
     try testing.expectEqual(.alternate, screens.active_key);
 
-    // A copy takes all of it, not a new selection at the cursor.
+    // The next copy mode action works on all of it, not on a new selection
+    // at the cursor.
     try testing.expect(try surface.performBindingAction(.select_all));
-    {
-        surface.renderer_state.mutex.lockUncancelable();
-        defer surface.renderer_state.mutex.unlock();
-        try testing.expect(try surface.ensureCopyModeSelectionLocked());
-    }
     try expectSelectionText(surface, "full screen");
+    try testing.expect(try surface.performBindingAction(.{ .adjust_selection = .left }));
+    try expectSelectionText(surface, "full scree");
 
     // Leaving copy mode leaves nothing selected on either screen.
     try surface.finishCopyMode();
