@@ -150,6 +150,14 @@ try {
                     $failureReason = "noctty graceful-close validation failed: $($_.Exception.Message)"
                 }
             }
+            # Which step a noctty that did not exit was in. The hidden-desktop runner publishes these fixed lines
+            # ($script:GuiHiddenLeafReasons), never the message, which PowerShell wraps in the log. noctty ends its
+            # panes and joins their threads inside WM_CLOSE, so a stuck teardown is a close that was not answered.
+            $process.Refresh()
+            if (-not $process.HasExited) {
+                $reason = if ($closeDelivered) { 'still-running-after-close' } else { 'close-not-answered' }
+                Write-Host "gui-hidden reason: $reason"
+            }
         }
     }
     elseif ($smokePassed) {

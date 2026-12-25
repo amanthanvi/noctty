@@ -739,7 +739,8 @@ Each item names an area file and the paths and symbols its entries cover.
   and its stop, `NoteStop` and `StopRunJob`; `OpenJoiner`, `GoneBeforeStop`,
   `Pinned`, `ExitedBy` and its termination kinds `ImageReadEnded` and
   `CommandLineReadEnded`; `Get-GuiHiddenProcessVerdict` and the receipt's
-  `*Exited` counts; its plan
+  `*Exited` counts; a leaf's one second run, `Invoke-GuiHiddenLeafAttempts`;
+  its plan
   `test/windows/gui-hidden-plan.json`, `.github/workflows/gui-hidden.yml`
   and its selection `scripts/ci-gui-selection.ps1` with the script walker
   `scripts/ci-script-closure.ps1` and the fixtures

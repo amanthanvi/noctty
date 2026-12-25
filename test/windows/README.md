@@ -1771,7 +1771,8 @@ record still counts), with one exception: an accounted `noctty.com` whose
 command line went unread because it had exited still accounts for the exact
 child `noctty.exe` it forwarded, when that child's own arguments were read and
 kept the argument rule, since `noctty.com` forwards its command line verbatim
-(council no-seat N7);
+(council no-seat N7; for a pair that both exited unread, see the second run
+below);
 and a `cmd.exe` whose command line was not read fails whether or not it had
 exited. Such a joiner is no evidence either way: what was not read was not
 checked (its image, or a noctty's argument rule). Any other failure, or an exit
@@ -1788,6 +1789,20 @@ argument rule is excused when that read failed on its exit, but the shell
 rule, a command-line rule too, applies and fails a short-lived `cmd.exe`
 whose command line went unread. Only a joiner whose class-27 read failed too counts in
 `imageUnreadExited`.
+
+**The one second run.** When a `noctty.com` and the `noctty.exe` it forwarded
+both exited before either command line was read, nothing says what the
+`noctty.exe` was given, so it stays unaccounted (`nocttyArgvUnreadExited` 2,
+`nocttyUnaccounted` 1). If that is the leaf's only failure
+(`onlyUnreadPairs` in the process verdict, `inconclusive` on the leaf), the
+runner prints a notice and runs that leaf once more in a new directory and a
+new copy. The second run must hold every rule. The leaf's receipt is the second
+run's, with the whole first one under `firstAttempt`, and `result.json` counts
+the leaf in `suite.leavesRunTwice` and lists the renderers of both runs. A
+stray process, a refused argument, a file outside the copy, a live unread
+process or any other failure beside the pair gets no second run, and nor does
+the role-dump leaf, whose dump the workflow reads from the first run's
+directory.
 
 **The real-input module.** `scripts/interactive-win11-realinput.ps1`
 (`InteractiveWin11RealInput`) holds the input and foreground calls. Window-lib
@@ -1826,9 +1841,16 @@ contract pins each of those lines to its source.
 All are allowlisted values only: booleans, numbers and short strings without a
 path separator, quote or bracket. No path, command line, window title,
 environment value, screen capture or process listing; a failed leaf's receipt
-carries its failure kinds and its log's line counts, never a line. The
-console gets leaf ids and failure kinds. The logs, the runner's errors, the
-state guard's receipts and the copies stay under `-Work`.
+carries its failure kinds and its log's line counts, never a line, plus a
+reason from the runner's own fixed list (`$script:GuiHiddenLeafReasons`) when
+the leaf printed it as `gui-hidden reason: <name>` on a line of its own. The
+smoke leaf names two, each only for a noctty that was still running:
+`close-not-answered` (the `WM_CLOSE` send failed or timed out; noctty ends its
+panes and joins their threads inside that message, so a stuck teardown shows
+here) and `still-running-after-close` (noctty answered `WM_CLOSE` and did not
+exit in time). The console gets leaf ids and failure kinds, those reasons
+included. The logs, the runner's errors, the state guard's receipts and the
+copies stay under `-Work`.
 Beside the receipts, the hosted suite upload carries `receipts/scope.txt`, a
 fixed sentence from `gui-hidden.yml` (no run value) saying the artifact covers
 the runner's result only and pointing to the Actions job for the thread-role
