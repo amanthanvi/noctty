@@ -3505,8 +3505,8 @@ pub const SettingsWindow = struct {
 
     /// Whether `row`'s draft differs from its default, as the app takes both
     /// (`effectiveSettingValue`: the copies are of a finalized config, the
-    /// defaults are not). A row that cannot be reset (Windows does not support
-    /// it) is never marked.
+    /// defaults are not). A row that cannot be reset (this Windows build does
+    /// not support it) is never marked.
     fn rowDiffersFromDefault(self: *const SettingsWindow, comptime row: field_model.FormField) bool {
         if (!row.descriptor.support.availableOn(self.handle.os_build)) return false;
         const pending = if (self.pending) |*config| config else return false;
@@ -5034,10 +5034,10 @@ pub const SettingsWindow = struct {
 
     /// Enter in the search field: focus the first setting found, on the shown
     /// page, or else on the first page (in rail order) that has one. A setting
-    /// that cannot be changed (Windows does not support it) is passed over;
-    /// with none to focus the page's rail button takes the focus. On the All
-    /// settings page the list takes it, on the first key found, and on
-    /// Keybindings it does when no row of the form was found.
+    /// that cannot be changed (this Windows build does not support it) is
+    /// passed over; with none to focus the page's rail button takes the focus.
+    /// On the All settings page the list takes it, on the first key found, and
+    /// on Keybindings it does when no row of the form was found.
     fn goToFirstMatch(self: *SettingsWindow) void {
         if (!self.search_query.active() or self.search_total == 0) return;
         // The field the focus lands on is spoken; the count would follow it.
@@ -17707,6 +17707,13 @@ test "settings labels fit on one line in the narrowest two-column lane" {
                         return error.LabelWiderThanLane;
                     }
                 }
+                // Background blur's caption, which names the Windows it
+                // needs, fits between its switch and its Reset button's room.
+                var lane_rects: [1]SettingsFieldRects = undefined;
+                settingsFormItemRects(formItemsForSection(.appearance)[0..1], scaleForDpi(settings_two_column_min_width, dpi), dpi, &lane_rects);
+                const room = toggleParts(settings, lane_rects[0].control, .{ .on = false, .pressed = false, .focused = false, .hot = false, .enabled = true }).label;
+                const blur = settings.fields.chk_bg_blur.?;
+                try std.testing.expectEqual(wrappedTextHeight(settings, blur, lane * 4), wrappedTextHeight(settings, blur, room.right - room.left));
             }
         }
     }.body);
@@ -17897,7 +17904,7 @@ test "settings dropdowns list the text of their labels in order" {
 }
 
 test "settings background blur can be changed from Windows 11 22H2, and names that Windows where it cannot" {
-    try std.testing.expectEqualStrings("Setting (Windows 11 22H2 or later)", paletteDescriptor(.background_blur).item.subtitle);
+    try std.testing.expectEqualStrings("Setting (Win 11 22H2+)", paletteDescriptor(.background_blur).item.subtitle);
     try std.testing.expectEqualStrings("Setting", paletteDescriptor(.font_size).item.subtitle);
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
@@ -17919,7 +17926,7 @@ test "settings background blur can be changed from Windows 11 22H2, and names th
                 const n = sys.GetWindowTextW(blur, &wide, @intCast(wide.len));
                 var utf8: [256]u8 = undefined;
                 const caption = utf8[0..try std.unicode.utf16LeToUtf8(&utf8, wide[0..@intCast(n)])];
-                try std.testing.expectEqualStrings("Background blur (Windows 11 22H2 or later)", caption);
+                try std.testing.expectEqualStrings("Background blur (Win 11 22H2+)", caption);
                 var name: [256]u8 = undefined;
                 try std.testing.expectEqualStrings(caption, try uiaStringProperty(&settings.control_uia_providers[index].?.base, @import("win32_uia/constants.zig").UIA_NamePropertyId, &name));
 
@@ -22205,7 +22212,8 @@ const ReferenceList = struct {
 
     /// The field that edits the row's key from its page, when it has one: the
     /// first of the key's Settings controls (only All settings has any). A
-    /// setting Windows does not support has a control, disabled, and no Edit.
+    /// setting this Windows build does not support has a control, disabled,
+    /// and no Edit.
     fn editField(self: *const ReferenceList, id: u16) ?SettingField {
         if (self.kind != .reference) return null;
         const rows = reference_form_rows[id];

@@ -215,7 +215,7 @@ the colour, nothing is logged as an error, and the separate tab row keeps the
 theme's own colours. `background-opacity = 0.8` makes the terminal background
 translucent and leaves the tab row and text solid (blur-behind, independent of the
 build); `background-blur = true` logs one warning and changes nothing, and
-Settings shows **Background blur (Windows 11 22H2 or later)** disabled.
+Settings shows **Background blur (Win 11 22H2+)** disabled.
 
 **W10-13 Active tab (Core).** Open three tabs. Expected: the active tab takes
 the terminal's background and runs on into the terminal below it, with no border,

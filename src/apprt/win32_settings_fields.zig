@@ -42,7 +42,8 @@ pub const Support = enum {
         };
     }
 
-    const build_reason = "Windows 11 22H2 or later";
+    /// Short, so a checkbox's caption fits beside its Reset button.
+    const build_reason = "Win 11 22H2+";
 };
 pub const DefaultDisplay = enum { value, inherited, automatic };
 pub const Validation = union(enum) {

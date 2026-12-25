@@ -742,7 +742,7 @@ $cases = @(
     @(201, 405, 'ComboBox', 'Window theme', 'window-theme'),
     @(201, 409, 'ComboBox', 'Cursor style', 'cursor-style'),
     @(201, 411, 'ComboBox', 'Window padding balance', 'window-padding-balance'),
-    @(201, 410, 'CheckBox', 'Background blur (Windows 11 22H2 or later)', 'background-blur'),
+    @(201, 410, 'CheckBox', 'Background blur (Win 11 22H2+)', 'background-blur'),
     @(202, 403, 'ComboBox', 'Close confirmation', 'confirm-close-surface'),
     @(202, 404, 'ComboBox', 'Copy on select', 'copy-on-select'),
     @(202, 407, 'CheckBox', 'Clipboard trimming', 'clipboard-trim-trailing-spaces'),
