@@ -1159,10 +1159,27 @@ pub fn shouldResetNewTabWorkingDirectory(
 pub fn detectExplicitStartupWorkingDirectory(alloc: Allocator) bool {
     var iter = cli_args.argsIterator(alloc, global.args()) catch return false;
     defer iter.deinit();
+    return namesWorkingDirectory(&iter);
+}
+
+fn namesWorkingDirectory(iter: anytype) bool {
     while (iter.next()) |arg| {
+        // The arguments after `-e` are its command's words.
+        if (std.mem.eql(u8, arg, "-e")) return false;
         if (std.mem.startsWith(u8, arg, "--working-directory=")) return true;
     }
     return false;
+}
+
+test "only a --working-directory before -e is noctty's own" {
+    for ([_]struct { argv: []const []const u8, want: bool }{
+        .{ .argv = &.{ "--title=x", "--working-directory=C:\\src", "-e", "tool" }, .want = true },
+        .{ .argv = &.{ "-e", "tool", "--working-directory=C:\\src" }, .want = false },
+        .{ .argv = &.{"--title=x"}, .want = false },
+    }) |case| {
+        var iter = cli_args.sliceIterator(case.argv);
+        try std.testing.expectEqual(case.want, namesWorkingDirectory(&iter));
+    }
 }
 
 pub fn getProcAddress(name: [*:0]const u8) callconv(.c) ?*const anyopaque {
