@@ -91,6 +91,15 @@
     var ssh-opts = []
     var ssh-cpath-dir = ""
 
+    # Nothing connects through the install's control socket after this function,
+    # whether or not it fails.
+    defer {
+      if (not-eq $ssh-cpath-dir "") {
+        use os
+        nop ?(os:remove-all $ssh-cpath-dir)
+      }
+    }
+
     # Configure environment variables for remote session
     if (has-value $features ssh-env) {
       set ssh-opts = (conj $ssh-opts ^
@@ -159,8 +168,9 @@
               set ssh-term = "xterm-ghostty"
               set ssh-opts = (conj $ssh-opts -o ControlPath=$ssh-cpath)
 
-              # Cache successful installation
-              $ghostty +ssh-cache --add=$ssh-target >$dev-null
+              # Cache successful installation. One that cannot be cached is
+              # made again next time.
+              nop ?($ghostty +ssh-cache --add=$ssh-target >$dev-null 2>$dev-null)
             } else {
               echo "Warning: Failed to install terminfo." >&2
             }
@@ -173,16 +183,8 @@
       }
     }
 
-    try {
-      with [E:TERM = $ssh-term] [E:COLORTERM = truecolor] {
-        (external ssh) $@ssh-opts $@args
-      }
-    } finally {
-      # Nothing connects through the install's control socket after this.
-      if (not-eq $ssh-cpath-dir "") {
-        use os
-        nop ?(os:remove-all $ssh-cpath-dir)
-      }
+    with [E:TERM = $ssh-term] [E:COLORTERM = truecolor] {
+      (external ssh) $@ssh-opts $@args
     }
   }
 
