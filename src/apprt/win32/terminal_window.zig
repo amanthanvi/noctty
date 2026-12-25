@@ -3638,7 +3638,10 @@ pub const Surface = struct {
             0,
             c.LWA_ALPHA | c.LWA_COLORKEY,
         ) == 0) {
-            return lastError();
+            const err = lastError();
+            _ = sys.DestroyWindow(scrollbar_hwnd);
+            self.scrollbar_hwnd = null;
+            return err;
         }
         self.scrollbar_uia_provider = self.createChromeUiaProvider(scrollbar_hwnd, .{
             .ctx = @ptrCast(self),
