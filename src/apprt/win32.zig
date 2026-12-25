@@ -26251,14 +26251,17 @@ test "win32 a split or an elevated window of a default-profile pane needs no pro
     var app: App = undefined;
     var listed: Host = undefined;
     var unlisted: Host = undefined;
+    var pane: Surface = undefined;
     var session: TestSession = .{};
     try session.init(.{
         .core_app = &core_app,
         .app = &app,
         .hosts = &.{
-            .{ .storage = &listed, .register = true, .id = 1 },
+            .{ .storage = &listed, .register = true, .id = 1, .next_tab_id = 2 },
             .{ .storage = &unlisted, .register = true, .id = 2 },
         },
+        .surfaces = &.{.{ .storage = &pane, .host = &listed, .register = true }},
+        .tabs = &.{.{ .host = &listed, .surface = &pane, .id = 1 }},
     });
     defer session.deinit();
     defer testFreeHostProfiles(&app, &.{ &listed, &unlisted });
@@ -26306,6 +26309,29 @@ test "win32 a split or an elevated window of a default-profile pane needs no pro
     try std.testing.expectEqualStrings("user:py", elevatedProfileKey("user:py", null) orelse "");
     try std.testing.expect(elevatedProfileKey("", null) == null);
     try std.testing.expectEqualStrings("pwsh.exe", elevatedProfileKey("pwsh.exe", "USER:PY") orelse "");
+
+    // A pane whose own profile is not there gets what a split of it starts,
+    // the default profile or else `command`, and never a config file's
+    // `initial-command`.
+    app.test_automation_pwd = &struct {
+        fn pwd(a: Allocator, _: *Surface) anyerror!?[]const u8 {
+            return try a.dupe(u8, "C:\\work");
+        }
+    }.pwd;
+    defer app.discardDeferredOpens();
+    pane.launch_profile_key = "user:gone";
+    defer pane.launch_profile_key = null;
+    try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .new_window_elevated, .{ .profile_key = "" }));
+    app.config.command = .{ .direct = &.{"other.exe"} };
+    app.config._launch.command_from = .layer;
+    try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .new_window_elevated, .{ .profile_key = "" }));
+    const opens = app.deferred_opens.items;
+    try std.testing.expectEqual(@as(usize, 2), opens.len);
+    for (opens, [_][]const u8{ "--command=direct:cmd.exe /k py", "--command=direct:other.exe" }) |open, command| {
+        const parameters = open.elevated_window.parameters;
+        try std.testing.expect(std.mem.indexOf(u8, parameters, command) != null);
+        try std.testing.expect(std.mem.indexOf(u8, parameters, "--initial-command=") != null);
+    }
 }
 
 test "win32 an elevated window names a file-defined user profile and passes a command-line one" {

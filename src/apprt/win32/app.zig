@@ -4969,7 +4969,8 @@ pub const App = struct {
 
                 const cwd = cwd: {
                     if (source) |surface| {
-                        if (surface.core().pwd(alloc) catch null) |live_pwd| {
+                        const live = if (self.test_automation_pwd) |query| query(alloc, surface) else surface.core().pwd(alloc);
+                        if (live catch null) |live_pwd| {
                             if (live_pwd.len > 0) break :cwd live_pwd;
                             alloc.free(live_pwd);
                         }
@@ -4998,16 +4999,25 @@ pub const App = struct {
                     value.profile_key,
                     if (source) |surface| surface.launch_profile_key else null,
                 );
-                if (profile_key) |key| launch: {
+                if (profile_key) |wanted| launch: {
+                    var key = wanted;
                     const source_host: ?*Host = if (source) |surface|
                         surface.host
                     else
                         null;
-                    const found = (try self.elevatedWindowProfile(source_host, key, &temporary_profiles)) orelse {
+                    const found = (try self.elevatedWindowProfile(source_host, key, &temporary_profiles)) orelse other: {
                         log.warn("elevated window profile not found key={s}", .{key});
                         if (value.profile_key.len > 0) return false;
-                        // The pane's own, which cannot start now: the
-                        // default profile, as for a split of the pane.
+                        // The pane's own, which cannot start now: what a
+                        // split of the pane starts. It is passed, because on
+                        // its own the elevated process would run a config
+                        // file's `initial-command`.
+                        if (pane_launch.defaultApplies(&self.config, false)) {
+                            const profile = pane_launch.defaultProfile(&self.config).?;
+                            key = profile.key;
+                            break :other profile;
+                        }
+                        if (self.config.command) |command| relaunch = .{ .command = .{ .command = command } };
                         break :launch;
                     };
                     // An unknown token passes the profile as arguments,
