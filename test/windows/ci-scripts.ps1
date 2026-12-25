@@ -180,17 +180,20 @@ try {
         Assert-True ($on -eq $case.On) "A '$($case.Event)' run with the scope '$($case.Scope)' must switch on $($case.On) flags, found $on."
         Remove-Item -LiteralPath $outputFile
     }
-    # A lookup that cannot work (an unreachable host) must leave the run full and the step green.
+    # A lookup that fails must leave the run full and the step green. `gh` is a stand-in that records its call, and the
+    # day and the attempt are fixed, so the test cannot pass without reaching the lookup.
     $envFile = "$outputFile.env"
-    $stepTail = "`$env:GH_HOST = 'invalid.invalid'; `$env:GH_TOKEN = 'x'; `$env:GITHUB_ENV = '$envFile'; & '$(Join-Path $repoRoot 'scripts\ci-run-scope.ps1')' -EventName schedule -Repository owner/repo -Sha $scopeSha -RunId 1 3>`$null 6>`$null | Out-Null; if (Test-Path -LiteralPath variable:\LASTEXITCODE) { exit `$LASTEXITCODE }"
+    $callFile = "$outputFile.call"
+    $stepTail = "function gh { [System.IO.File]::AppendAllText('$callFile', `$args -join ' '); `$global:LASTEXITCODE = 1 }; `$env:GITHUB_ENV = '$envFile'; & '$(Join-Path $repoRoot 'scripts\ci-run-scope.ps1')' -EventName schedule -Repository owner/repo -Sha $scopeSha -RunId 1 -RunAttempt 1 -Now '2026-12-22T06:17:00Z' 3>`$null 6>`$null | Out-Null; if (Test-Path -LiteralPath variable:\LASTEXITCODE) { exit `$LASTEXITCODE }"
     & pwsh -NoProfile -Command $stepTail 2>$null
     Assert-True ($LASTEXITCODE -eq 0) "A failed lookup must not fail the changes step (exit code $LASTEXITCODE)."
+    Assert-True ((Test-Path -LiteralPath $callFile) -and [System.IO.File]::ReadAllText($callFile) -clike "api repos/owner/repo/actions/workflows/test.yml/runs?*head_sha=$scopeSha*") 'The failed lookup must have been tried.'
     Assert-True ([System.IO.File]::ReadAllText($envFile) -ceq "CI_RUN_SCOPE=full`n") 'A failed lookup must leave the run full.'
 }
 finally {
     $env:GITHUB_OUTPUT = $null
     $env:CI_RUN_SCOPE = $null
-    Remove-Item -LiteralPath $outputFile, "$outputFile.env" -ErrorAction Ignore
+    Remove-Item -LiteralPath $outputFile, "$outputFile.env", "$outputFile.call" -ErrorAction Ignore
 }
 
 # --- The table itself -------------------------------------------------------

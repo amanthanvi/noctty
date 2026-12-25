@@ -24,6 +24,8 @@ param(
     [string] $Sha = $env:GITHUB_SHA,
     [string] $RunId = $env:GITHUB_RUN_ID,
     [string] $RunAttempt = $env:GITHUB_RUN_ATTEMPT,
+    # The day decides the weekly full nightly (the tests set it).
+    [datetimeoffset] $Now = [datetimeoffset]::UtcNow,
     # Dot-source for the function only.
     [switch] $LibraryOnly
 )
@@ -58,7 +60,7 @@ if ($LibraryOnly) { return }
 
 $ErrorActionPreference = 'Stop'
 try {
-    $decision = Get-CiRunScope -EventName $EventName -Repository $Repository -Sha $Sha -RunId $RunId -RunAttempt $RunAttempt -Api {
+    $decision = Get-CiRunScope -EventName $EventName -Repository $Repository -Sha $Sha -RunId $RunId -RunAttempt $RunAttempt -Now $Now -Api {
         param($Path)
         $json = gh api $Path
         if ($LASTEXITCODE -ne 0) { throw "gh api failed with exit code $LASTEXITCODE" }
