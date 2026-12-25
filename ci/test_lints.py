@@ -3,6 +3,7 @@
 import contextlib
 import argparse
 import ast
+import concurrent.futures
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -1388,6 +1390,68 @@ class HistoryControls(unittest.TestCase):
         print("Documented safe-side over-report retained: 40 / 40 / 32 / moved alias 40")
 
 
+# These assert how long the lint takes, so no other control may run beside them.
+TIMED_CONTROLS = ("BaselineControls.test_large_unmatched_hasdecl_and_grouped_alias_finish",
+                  "BaselineControls.test_parameter_discovery_stress_bound")
+
+
+def control_names():
+    """Every control of this module, as Class.test."""
+    def flatten(suite):
+        for item in suite:
+            if isinstance(item, unittest.TestSuite):
+                yield from flatten(item)
+            else:
+                yield type(item).__name__ + "." + item._testMethodName
+    return list(flatten(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])))
+
+
+def run_control(name):
+    """Run one control with its class fixtures: its name, tests run and skipped, failure texts, printed text, seconds."""
+    result, printed, start = unittest.TestResult(), io.StringIO(), time.perf_counter()
+    with contextlib.redirect_stdout(printed):
+        unittest.defaultTestLoader.loadTestsFromName(name, sys.modules[__name__]).run(result)
+    problems = [text for _, text in result.failures + result.errors]
+    if not problems and not result.wasSuccessful():
+        problems.append("unexpected success\n")
+    return name, result.testsRun, len(result.skipped), problems, printed.getvalue(), time.perf_counter() - start
+
+
+def run_controls(names, jobs):
+    """Run the timed controls alone, then the rest in worker processes. Return the exit code."""
+    missing = set(TIMED_CONTROLS) - set(names)
+    if missing:
+        raise ValueError("TIMED_CONTROLS names no such control: " + ", ".join(sorted(missing)))
+    start, reported, failed = time.perf_counter(), [], []
+
+    def report(outcome):
+        name, ran, skipped, problems, printed, seconds = outcome
+        if ran != 1 and not problems:
+            problems = [f"ran {ran} tests, not 1\n"]
+        verdict = "FAIL" if problems else "skipped" if skipped else "ok"
+        print(f"{name} ... {verdict} ({seconds:.1f}s)\n{printed}", end="", flush=True)
+        for problem in problems:
+            print(f"FAIL: {name}\n{problem}", file=sys.stderr, flush=True)
+        reported.append(name)
+        if problems:
+            failed.append(name)
+
+    for name in TIMED_CONTROLS:
+        report(run_control(name))
+    # The history controls are the longest, so start them first.
+    rest = sorted((name for name in names if name not in TIMED_CONTROLS),
+                  key=lambda name: not name.startswith("HistoryControls."))
+    with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
+        # A worker that dies raises BrokenProcessPool here, which ends the run with a traceback and exit code 1.
+        for future in concurrent.futures.as_completed([pool.submit(run_control, name) for name in rest]):
+            report(future.result())
+    if sorted(reported) != sorted(names):
+        raise AssertionError("some controls did not report exactly once")
+    print(f"Ran {len(reported)} tests in {time.perf_counter() - start:.1f}s in {jobs} processes: "
+          + (f"FAILED ({len(failed)}): " + ", ".join(sorted(failed)) if failed else "OK"))
+    return 1 if failed else 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--proxy-repo")
@@ -1396,7 +1460,12 @@ if __name__ == "__main__":
     parser.add_argument("--compiler-output", type=Path)
     parser.add_argument("--zig017", type=Path)
     parser.add_argument("--pause-script", type=Path)
+    # More than four processes gained nothing: a few long history controls set the time.
+    parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 4))
     options, rest = parser.parse_known_args()
+    # Test names, unittest options, the optional controls below and --jobs 1 use unittest's own serial runner.
+    if options.jobs > 1 and not (rest or options.proxy_repo or options.compiler_output):
+        sys.exit(run_controls(control_names(), options.jobs))
     if options.proxy_repo:
         if options.proxy_output is None:
             parser.error("--proxy-repo requires --proxy-output")
