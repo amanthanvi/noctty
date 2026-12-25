@@ -4363,6 +4363,11 @@ pub const SettingsWindow = struct {
         if (self.original) |*original| setSettingValue(original, entry.current);
         if (resolution == .use_disk) {
             if (self.pending) |*pending| setSettingValue(pending, entry.current);
+            // A half-typed number goes with its error: the field shows the
+            // disk value.
+            for (std.enums.values(RawScalarField)) |raw| {
+                if (raw.setting() == field and self.raw_scalar_dirty[@backingInt(raw)]) self.finishRawScalarEdit(raw);
+            }
             self.refreshAllControls();
         }
         self.updateSaveEnabled();
@@ -18066,6 +18071,30 @@ test "settings Updates Use disk clears a rejected feed edit and keeps a scalar e
             typeInto(size, "16");
             try std.testing.expect(settings.validation_control == null);
             try std.testing.expect(sys.IsWindowEnabled(settings.btn_save.?) != 0);
+        }
+    }.body);
+}
+
+test "settings Use disk replaces a number that does not parse" {
+    try dialog_test.onHiddenDesktop(struct {
+        fn body() !void {
+            const fixture = try dialog_test.Fixture.start();
+            defer fixture.finish();
+            const settings = &fixture.settings;
+            const size = settings.fields.edit_font_size.?;
+            typeInto(size, "16");
+            fixture.config.@"font-size" = 18;
+            settings.externalConfigChanged(&fixture.config, 2);
+            try std.testing.expect(settings.hasConflict(.font_size));
+            typeInto(size, "1x");
+            settings.showRawScalarErrors(null);
+            try std.testing.expectEqual(@as(?HWND, size), settings.validation_control);
+
+            _ = sys.SendMessageW(settings.btn_conflict_use_disk.?, BM_CLICK, 0, 0);
+            var text: [16]u8 = undefined;
+            try std.testing.expectEqualStrings("18", readEditUtf8(size, &text).?);
+            try std.testing.expect(settings.validation_control == null);
+            try std.testing.expect(!settings.hasPendingChanges());
         }
     }.body);
 }
