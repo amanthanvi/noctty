@@ -4840,7 +4840,7 @@ fn noteUnopenableDefaultFile(self: *Config, path: []const u8, err: anyerror) All
 fn writeConfigTemplate(path: []const u8) !void {
     log.info("creating template config file: path={s}", .{path});
     if (std.fs.path.dirname(path)) |dir_path| {
-        try internal_os.makeDirPath(global.io(), dir_path);
+        try std.Io.Dir.cwd().createDirPath(global.io(), dir_path);
     }
     // Recheck on the opened file so a config created since the template
     // decision is preserved. Never truncate an existing file with content.
