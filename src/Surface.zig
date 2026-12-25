@@ -3850,6 +3850,10 @@ fn clipboardWrite(self: *const Surface, data: []const u8, loc: apprt.Clipboard) 
     };
 }
 
+/// Returns whether a clipboard took the selection. The caller tells the user
+/// with `notifyCopied` once it has released the renderer mutex.
+///
+/// This must be called with the renderer mutex held.
 fn copySelectionToClipboards(
     self: *Surface,
     sel: terminal.Selection,
@@ -3971,16 +3975,21 @@ fn copySelectionToClipboards(
         };
         copied = true;
     }
-
-    if (copied and self.config.app_notifications.@"clipboard-copy") {
-        self.showAppNotification("noctty", "Copied selection to clipboard") catch |err| {
-            // Clipboard delivery is the requested action; a secondary desktop
-            // notification failure must not turn a successful copy into a
-            // failure or strand copy mode after the clipboard was updated.
-            log.warn("failed to show clipboard copy notification err={}", .{err});
-        };
-    }
     return copied;
+}
+
+/// Tell the user about a finished copy, unless they turned that off.
+///
+/// This must be called without the renderer mutex: showing a notification
+/// can pump messages, and a focus change among them takes the mutex.
+fn notifyCopied(self: *Surface, body: [:0]const u8) void {
+    if (!self.config.app_notifications.@"clipboard-copy") return;
+    self.showAppNotification("noctty", body) catch |err| {
+        // Clipboard delivery is the requested action; a secondary desktop
+        // notification failure must not turn a successful copy into a
+        // failure or strand copy mode after the clipboard was updated.
+        log.warn("failed to show clipboard copy notification err={}", .{err});
+    };
 }
 
 /// Set the active selection and notify the apprt on a genuine state
@@ -4015,17 +4024,18 @@ fn setSelection(self: *Surface, sel_: ?terminal.Selection) !void {
 
 /// Set a selection and, per `copy_on_select`, copy it to the clipboard.
 /// For committing selection gestures (mouse release, select-all binding).
+/// Returns whether it was copied, as `copySelectionToClipboards` does.
 ///
 /// This must be called with the renderer mutex held.
-fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
+fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !bool {
     try self.setSelection(sel);
 
     switch (self.config.copy_on_select) {
-        .none => {},
+        .none => return false,
 
         // The selection clipboard is set if supported, otherwise nothing is copied.
         .primary => {
-            _ = try self.copySelectionToClipboards(
+            return try self.copySelectionToClipboards(
                 sel,
                 &.{.selection},
                 .mixed,
@@ -4034,7 +4044,7 @@ fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
 
         // Only the standard clipboard is set.
         .clipboard => {
-            _ = try self.copySelectionToClipboards(
+            return try self.copySelectionToClipboards(
                 sel,
                 &.{.standard},
                 .mixed,
@@ -4043,7 +4053,7 @@ fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
 
         // Both standard and selection clipboards are set.
         .both => {
-            _ = try self.copySelectionToClipboards(
+            return try self.copySelectionToClipboards(
                 sel,
                 &.{ .standard, .selection },
                 .mixed,
@@ -6331,6 +6341,11 @@ pub fn mouseButtonCallback(
         defer self.queueRender() catch {};
     }
 
+    // The selection is copied with the renderer mutex held, which is
+    // released by the time this runs.
+    var selection_copied = false;
+    defer if (selection_copied) self.notifyCopied("Copied selection to clipboard");
+
     // Always record our latest mouse state
     self.mouse.click_state[@intCast(@backingInt(button))] = action;
 
@@ -6403,7 +6418,7 @@ pub fn mouseButtonCallback(
             if (self.config.copy_on_select != .none) {
                 const prev_ = self.io.terminal.screens.active.selection;
                 if (prev_) |prev| {
-                    try self.setSelectionAndCopy(terminal.Selection.init(
+                    selection_copied = try self.setSelectionAndCopy(terminal.Selection.init(
                         prev.start(),
                         prev.end(),
                         prev.rectangle,
@@ -6713,13 +6728,13 @@ pub fn mouseButtonCallback(
                 // If there is a link at this position, we want to
                 // select the link. Otherwise, select the word.
                 if (try self.linkAtPos(pos)) |link| {
-                    try self.setSelectionAndCopy(link.selection);
+                    selection_copied = try self.setSelectionAndCopy(link.selection);
                 } else {
                     const sel = screen.selectWord(
                         pin,
                         self.config.selection_word_chars,
                     ) orelse break :sel;
-                    try self.setSelectionAndCopy(sel);
+                    selection_copied = try self.setSelectionAndCopy(sel);
                 }
                 if (self.copy_mode_active) {
                     self.copy_mode_screen = self.io.terminal.screens.active_key;
@@ -6731,7 +6746,7 @@ pub fn mouseButtonCallback(
             },
             .copy => {
                 if (self.io.terminal.screens.active.selection) |sel| {
-                    _ = try self.copySelectionToClipboards(
+                    selection_copied = try self.copySelectionToClipboards(
                         sel,
                         &.{.standard},
                         .mixed,
@@ -6743,7 +6758,7 @@ pub fn mouseButtonCallback(
                 try self.queueRender();
             },
             .@"copy-or-paste" => if (self.io.terminal.screens.active.selection) |sel| {
-                _ = try self.copySelectionToClipboards(
+                selection_copied = try self.copySelectionToClipboards(
                     sel,
                     &.{.standard},
                     .mixed,
@@ -6977,7 +6992,7 @@ test "Surface: the release of a press reported to a program is not a prompt clic
 /// `selection_changed` reaches (Win32 ignores it), and `readonly`, so a
 /// prompt click's arrow keys are dropped instead of queued for an IO
 /// thread. Nothing may reach the clipboard: a test that selects text keeps
-/// copy-on-select off.
+/// copy-on-select off or sets the App's `test_clipboard_write`.
 const TestMouseSurface = struct {
     alloc: Allocator,
     mutex: rendererpkg.StateMutex,
@@ -7236,6 +7251,78 @@ test "Surface: a left release over a refused link in a prompt is a prompt click 
     try testing.expect(!TestLinkOpener.held);
     try testing.expectEqual(apprt.action.OpenUrl.Kind.unknown, TestLinkOpener.kind);
     try testing.expectEqualStrings("https://example.com/x", TestLinkOpener.url());
+}
+
+/// Stands in for the apprt's notifications in the test below: with no toast
+/// sink, a notice ends up as a banner. It records whether its caller held the
+/// renderer state mutex.
+const TestCopyNotice = struct {
+    const notifications = @import("apprt/win32/notifications.zig");
+
+    mutex: *rendererpkg.StateMutex,
+    count: usize = 0,
+    held: bool = false,
+
+    fn panes(self: *TestCopyNotice) notifications.Panes {
+        var result: notifications.Panes = .none;
+        result.ctx = self;
+        result.banner = &banner;
+        return result;
+    }
+
+    fn banner(ctx: *anyopaque, _: notifications.From, _: []const u8) bool {
+        const self: *TestCopyNotice = @ptrCast(@alignCast(ctx));
+        // As in `TestLinkOpener.open`.
+        if (self.mutex.tryLock()) self.mutex.unlock() else self.held = true;
+        self.count += 1;
+        return true;
+    }
+
+    fn write(_: *apprt.runtime.App, _: ?[]const u8, _: ?[]const u8) anyerror!void {}
+};
+
+test "Surface: a copy notifies after the renderer lock" {
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    const fixture = try TestMouseSurface.create(
+        testing.allocator,
+        .clipboard,
+        "\x1b]133;A\x07> \x1b]133;B\x07cmd\r\n" ++
+            "\x1b]133;C\x07out\r\n" ++
+            "\x1b]133;D;0\x07\x1b]133;A\x07> \x1b]133;B\x07",
+    );
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    const app = try testing.allocator.create(App);
+    defer testing.allocator.destroy(app);
+    @memset(std.mem.asBytes(app), 0);
+    surface.app = app;
+    var notice: TestCopyNotice = .{ .mutex = &fixture.mutex };
+    fixture.rt_app.notifications = .init(testing.allocator, null, notice.panes());
+    fixture.rt_app.test_clipboard_write = &TestCopyNotice.write;
+    fixture.rt_surface.app = fixture.rt_app;
+
+    // Select-all leaves a selection for the release and the copy.
+    try testing.expect(try surface.performBindingAction(.select_all));
+    try testing.expectEqual(1, notice.count);
+
+    // Notices are limited to one a second.
+    app.last_notification_time = null;
+    _ = fixture.at(0, 0);
+    _ = try surface.mouseButtonCallback(.release, .left, .{});
+    try testing.expectEqual(2, notice.count);
+
+    app.last_notification_time = null;
+    try testing.expect(try surface.performBindingAction(.{ .copy_to_clipboard = .mixed }));
+    try testing.expectEqual(3, notice.count);
+
+    app.last_notification_time = null;
+    try testing.expect(try surface.performBindingAction(.copy_last_command_output));
+    try testing.expectEqual(4, notice.count);
+
+    try testing.expect(!notice.held);
 }
 
 fn expectSelectionText(surface: *Surface, expected: []const u8) !void {
@@ -8407,6 +8494,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 break :copied true;
             };
             if (!copied) return false;
+            defer self.notifyCopied("Copied selection to clipboard");
 
             // Copy mode promises copy-and-exit, but only after the clipboard
             // write above succeeds. Keeping this in the action avoids an
@@ -8416,6 +8504,10 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         },
 
         .copy_last_command_output => {
+            // Runs after the unlock below.
+            var copied = false;
+            defer if (copied) self.notifyCopied("Copied last command output to clipboard");
+
             self.renderer_state.mutex.lockUncancelable();
             defer self.renderer_state.mutex.unlock();
 
@@ -8445,10 +8537,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 log.err("error copying last command output err={}", .{err});
                 return false;
             };
-
-            if (self.config.app_notifications.@"clipboard-copy") {
-                try self.showAppNotification("noctty", "Copied last command output to clipboard");
-            }
+            copied = true;
             return true;
         },
 
@@ -8997,12 +9086,16 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         ),
 
         .select_all => {
+            // Runs after the unlock below.
+            var copied = false;
+            defer if (copied) self.notifyCopied("Copied selection to clipboard");
+
             self.renderer_state.mutex.lockUncancelable();
             defer self.renderer_state.mutex.unlock();
 
             const sel = self.io.terminal.screens.active.selectAll();
             if (sel) |s| {
-                try self.setSelectionAndCopy(s);
+                copied = try self.setSelectionAndCopy(s);
                 try self.queueRender();
             }
         },
