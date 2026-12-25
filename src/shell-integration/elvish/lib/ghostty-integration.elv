@@ -14,6 +14,10 @@
     unset-env GHOSTTY_SHELL_INTEGRATION_XDG_DIR
   }
 
+  # Elvish opens a redirect's path as it is, and Windows has no /dev/null.
+  var dev-null = /dev/null
+  if $platform:is-windows { set dev-null = NUL }
+
   # List of enabled shell integration features
   var features = [(str:split ',' $E:GHOSTTY_SHELL_FEATURES)]
 
@@ -133,10 +137,10 @@
         # a match. Its output is discarded: a match prints the entry, and the
         # deprecated `--host=` spelling also warned on stderr, which elvish
         # would show in the user's terminal.
-        if (bool ?($ghostty +ssh-cache $ssh-target >/dev/null 2>/dev/null)) {
+        if (bool ?($ghostty +ssh-cache $ssh-target >$dev-null 2>$dev-null)) {
           set ssh-term = "xterm-ghostty"
         } elif (has-external infocmp) {
-          var ssh-terminfo = ((external infocmp) -0 -x xterm-ghostty 2>/dev/null | slurp)
+          var ssh-terminfo = ((external infocmp) -0 -x xterm-ghostty 2>$dev-null | slurp)
 
           if (not-eq $ssh-terminfo "") {
             echo "Setting up xterm-ghostty terminfo on "$ssh-hostname"..." >&2
@@ -150,12 +154,12 @@
                   command -v tic >/dev/null 2>&1 || exit 1
                   mkdir -p ~/.terminfo 2>/dev/null && tic -x - 2>/dev/null && exit 0
                   exit 1
-                ' 2>/dev/null)) {
+                ' 2>$dev-null)) {
               set ssh-term = "xterm-ghostty"
               set ssh-opts = (conj $ssh-opts -o ControlPath=$ssh-cpath)
 
               # Cache successful installation
-              $ghostty +ssh-cache --add=$ssh-target >/dev/null
+              $ghostty +ssh-cache --add=$ssh-target >$dev-null
             } else {
               echo "Warning: Failed to install terminfo." >&2
             }
