@@ -1049,6 +1049,15 @@ foreach ($other in @(
             throw "A leaf passed, or got a second run, with $($broken[0]) $($broken[1])."
         }
     }
+    # So does a job cleanup that failed after the judgement: the leaf's own statement, with a job that is no handle.
+    $cleanup = @($leafAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $n.Body.Extent.Text.Contains('::StopRunJob($job)') }, $true))
+    if ($cleanup.Count -ne 1) { throw 'The leaf must end its job in one statement.' }
+    foreach ($processes in @($clean, $guiPairVerdict)) {
+        $record = & $leafRecordOf $processes
+        $job = 'no handle'
+        . ([scriptblock]::Create($cleanup[0].Extent.Text))
+        if ($record.passed -or $record.inconclusive -or -not $record.jobCleanupFailed) { throw 'A leaf whose job cleanup failed passed, or got a second run.' }
+    }
     # The second run, with the leaf itself replaced by queued records.
     $queue = [System.Collections.Generic.Queue[object]]::new()
     $roots = [System.Collections.Generic.List[string]]::new()
@@ -1081,8 +1090,8 @@ foreach ($other in @(
     $loops = @(Get-NamedCommands -Ast $guiRunnerAst -Name 'Invoke-GuiHiddenLeafAttempts')
     if ($calls.Count -ne 2 -or $loops.Count -ne 1) { throw 'The suite must run each leaf once through Invoke-GuiHiddenLeafAttempts, which runs it at most twice.' }
 
-    # ---- (9h) smoke's close: the hosted branch as it stands, its window, send and wait replaced, names the wait that
-    # failed on a line of its own; the runner publishes that name and nothing else of the log.
+    # ---- (9h) smoke's close: the hosted branch as it stands, its window, send and wait replaced, names the step a
+    # noctty still running was in on a line of its own; the runner publishes that name and nothing else of the log.
     $reasons = @($guiRunnerAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$script:GuiHiddenLeafReasons' }, $true))
     if ($reasons.Count -ne 1) { throw 'The runner must list the reasons it publishes once.' }
     . ([scriptblock]::Create($reasons[0].Extent.Text))
@@ -1091,14 +1100,15 @@ foreach ($other in @(
     $window = '[InteractiveWin11HostedLaunch]::HostWindows($process.Id)'
     if ($close.Count -ne 1 -or -not $close[0].Clauses[0].Item2.Extent.Text.Contains($window)) { throw 'The smoke leaf lost its hosted close branch.' }
     $closeBody = [scriptblock]::Create(($close[0].Clauses[0].Item2.Statements.Extent.Text -join "`n").Replace($window, '[IntPtr]1'))
-    function Invoke-InteractiveWin11Message { if ($case.Send) { throw $case.Send } }
+    function Invoke-InteractiveWin11Message { if ($case.Send) { $process.HasExited = $case.Exits; throw $case.Send } }
     function Wait-InteractiveWin11Until { $process.HasExited = $case.Exits; if ($case.Wait) { throw $case.Wait } }
     function Get-InteractiveWin11ProcessExitCode { return $case.Code }
     $logPath = Join-Path ([IO.Path]::GetTempPath()) "noctty-gui-reason-$([guid]::NewGuid().ToString('N')).log"
     try {
         foreach ($case in @(
                 @{ Name = 'a clean close'; Exits = $true; Code = 0; Closed = $true; Kinds = 'exit-1' }
-                @{ Name = 'a WM_CLOSE not delivered'; Send = 'SendMessageTimeoutW timed out'; Kinds = 'exit-1,close-not-delivered' }
+                @{ Name = 'a WM_CLOSE not answered'; Send = 'SendMessageTimeoutW timed out'; Kinds = 'exit-1,close-not-answered' }
+                @{ Name = 'a noctty that exited before the WM_CLOSE'; Send = 'Refusing to send WM_CLOSE'; Exits = $true; Kinds = 'exit-1' }
                 @{ Name = 'a noctty still running after the close'; Wait = 'Timed out waiting for noctty smoke graceful exit'; Kinds = 'exit-1,still-running-after-close' }
                 @{ Name = 'a noctty that exited as the wait ended'; Wait = 'Timed out waiting for noctty smoke graceful exit'; Exits = $true; Kinds = 'exit-1' }
                 @{ Name = 'a nonzero exit after the close'; Exits = $true; Code = 3; Kinds = 'exit-1' }

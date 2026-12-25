@@ -79,9 +79,10 @@ writer, #738). No path, command line, window title or environment value enters e
 its failure kinds, its log's line counts and any fixed reason the leaf named, never another line. The console gets
 leaf ids and failure kinds; everything else (logs, the runner's errors, the guard's receipts, copies) stays under -Work.
 A leaf that failed only because a noctty.com and the noctty.exe it forwarded both exited before their command lines
-were read runs once more, and its receipt holds both runs (Invoke-GuiHiddenLeafAttempts). A run of some leaves
-(-Leaves) is for diagnosis: its result is `skip` when they pass, never `pass`. Exit codes: 0 pass, 1 a leaf failed, 2 a validation, staging, generation
-or runner failure (with a result when -Out could be opened), 3 a tripped state guard.
+were read runs once more (never the role-dump leaf), and its receipt holds both runs (Invoke-GuiHiddenLeafAttempts).
+A run of some leaves (-Leaves) is for diagnosis: its result is `skip` when they pass, never `pass`. Exit codes: 0 pass,
+1 a leaf failed, 2 a validation, staging, generation or runner failure (with a result when -Out could be opened),
+3 a tripped state guard.
 #>
 [CmdletBinding()]
 param(
@@ -1109,7 +1110,7 @@ function Get-GuiHiddenConfigPolicy([string] $Path) {
 }
 
 # The reasons a leaf may name for its failure, each on a line of its own: `gui-hidden reason: <name>`.
-$script:GuiHiddenLeafReasons = @('close-not-delivered', 'still-running-after-close')
+$script:GuiHiddenLeafReasons = @('close-not-answered', 'still-running-after-close')
 
 # A failed leaf's own log, for the uploaded receipt: counts, never a line. A character filter cannot tell a
 # window title or an environment value from a diagnostic (CodeRabbit on #740), so the lines stay under -Work and the

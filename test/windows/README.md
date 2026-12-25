@@ -1799,7 +1799,8 @@ runner prints a notice and runs that leaf once more in a new directory and a
 new copy. The second run must hold every rule. The leaf's receipt is the second
 run's, with the whole first one under `firstAttempt`. A stray process, a
 refused argument, a file outside the copy, a live unread process or any other
-failure beside the pair gets no second run.
+failure beside the pair gets no second run, and nor does the role-dump leaf,
+whose dump the workflow reads from the first run's directory.
 
 **The real-input module.** `scripts/interactive-win11-realinput.ps1`
 (`InteractiveWin11RealInput`) holds the input and foreground calls. Window-lib
@@ -1841,10 +1842,13 @@ environment value, screen capture or process listing; a failed leaf's receipt
 carries its failure kinds and its log's line counts, never a line, plus a
 reason from the runner's own fixed list (`$script:GuiHiddenLeafReasons`) when
 the leaf printed it as `gui-hidden reason: <name>` on a line of its own. The
-smoke leaf names two: `still-running-after-close` (noctty took `WM_CLOSE` and
-did not exit in time) and `close-not-delivered`. The
-console gets leaf ids and failure kinds, those reasons included. The logs, the runner's errors, the
-state guard's receipts and the copies stay under `-Work`.
+smoke leaf names two, each only for a noctty that was still running:
+`close-not-answered` (the `WM_CLOSE` send failed or timed out; noctty ends its
+panes and joins their threads inside that message, so a stuck teardown shows
+here) and `still-running-after-close` (noctty answered `WM_CLOSE` and did not
+exit in time). The console gets leaf ids and failure kinds, those reasons
+included. The logs, the runner's errors, the state guard's receipts and the
+copies stay under `-Work`.
 Beside the receipts, the hosted suite upload carries `receipts/scope.txt`, a
 fixed sentence from `gui-hidden.yml` (no run value) saying the artifact covers
 the runner's result only and pointing to the Actions job for the thread-role
