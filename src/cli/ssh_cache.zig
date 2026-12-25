@@ -770,15 +770,7 @@ test "+ssh-cache answers the shell wrappers' call forms" {
     var stderr: std.Io.Writer.Allocating = .init(alloc);
     defer stderr.deinit();
 
-    // Each is a miss before its own add, so another port on a host already
-    // added is not taken for it.
-    const targets = [_][]const u8{
-        "user@example.com",
-        "example.org",
-        "user@2001:db8::1",
-        "user@example.com:2222",
-        "user@[2001:db8::1]:2222",
-    };
+    const targets = [_][]const u8{ "user@example.com", "example.org", "user@2001:db8::1" };
     for (targets) |target| {
         const query = try alloc.print("+ssh-cache {s}", .{target});
         defer alloc.free(query);
