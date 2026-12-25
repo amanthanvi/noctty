@@ -1281,7 +1281,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             result.updateFontGridUniforms();
             result.updateScreenSizeUniforms();
             result.updateBgImageBuffer();
-            try result.prepBackgroundImage();
+            result.prepBackgroundImage();
 
             return result;
         }
@@ -2602,7 +2602,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Call this any time the background image path changes.
         ///
         /// Caller must hold the draw mutex.
-        fn prepBackgroundImage(self: *Self) !void {
+        fn prepBackgroundImage(self: *Self) void {
             if (comptime !supportsImages()) return;
             // Then we try to load the background image if we have a path.
             if (self.config.bg_image) |p| load_background: {
@@ -2648,8 +2648,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Decode it if we know how.
                 const image_data = switch (file_type) {
-                    .png => try wuffs.png.decode(self.alloc, contents),
-                    .jpeg => try wuffs.jpeg.decode(self.alloc, contents),
+                    .png => wuffs.png.decode(self.alloc, contents),
+                    .jpeg => wuffs.jpeg.decode(self.alloc, contents),
                     .unknown => {
                         log.warn(
                             "Cannot determine file type for background image file \"{s}\"!",
@@ -2664,6 +2664,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         );
                         break :load_background;
                     },
+                } catch |err| {
+                    log.warn(
+                        "error decoding background image file \"{s}\": {}",
+                        .{ path, err },
+                    );
+                    break :load_background;
                 };
 
                 const image: imagepkg.Image = .{
@@ -2755,7 +2761,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.config = config.*;
 
             // If our background image path changed, prepare the new bg image.
-            if (bg_image_changed) try self.prepBackgroundImage();
+            if (bg_image_changed) self.prepBackgroundImage();
 
             // If our background image config changed, update the vertex buffer.
             if (bg_image_config_changed) self.updateBgImageBuffer();
