@@ -5023,14 +5023,26 @@ fn characterByteRange(text: []const u8, offset: usize) terminal_text.OffsetRange
     return .{ .start = start, .end = @min(text.len, start + len) };
 }
 
+/// The word at `offset`. The blanks after a word are still at that word, as
+/// `nextUnitOffset` steps over both; blanks no word precedes on their line
+/// are a range of their own.
 fn wordByteRange(text: []const u8, offset: usize) terminal_text.OffsetRange {
     if (text.len == 0) return .{ .start = 0, .end = 0 };
 
     var start = utf8BoundaryAtOrBefore(text, @min(offset, text.len - 1));
-    while (start > 0 and !std.ascii.isWhitespace(text[start - 1])) : (start -= 1) {}
+    while (std.ascii.isWhitespace(text[start])) : (start -= 1) {
+        if (start > 0 and text[start - 1] != '\n') continue;
+        var end = start;
+        while (end < text.len and std.ascii.isWhitespace(text[end])) {
+            end += 1;
+            if (text[end - 1] == '\n') break;
+        }
+        return .{ .start = start, .end = end };
+    }
 
-    var end = @min(offset, text.len);
+    var end = start;
     while (end < text.len and !std.ascii.isWhitespace(text[end])) : (end += 1) {}
+    while (start > 0 and !std.ascii.isWhitespace(text[start - 1])) : (start -= 1) {}
 
     return .{
         .start = utf8BoundaryAtOrBefore(text, start),
@@ -6694,6 +6706,11 @@ test "TerminalTextRangeProvider ExpandToEnclosingUnit supports basic units" {
     try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.ExpandToEnclosingUnit(&range_provider.base, com.TextUnit_Word));
     try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 6, .end = 11 }, range_provider.range);
 
+    // The caret after a word is still at it.
+    range_provider.range = .{ .start = 11, .end = 11 };
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.ExpandToEnclosingUnit(&range_provider.base, com.TextUnit_Word));
+    try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 6, .end = 11 }, range_provider.range);
+
     try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.ExpandToEnclosingUnit(&range_provider.base, com.TextUnit_Line));
     try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 0, .end = 11 }, range_provider.range);
 
@@ -6799,6 +6816,49 @@ test "TerminalTextRangeProvider normalizes a non-degenerate move to the requeste
         TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Document, 1, &moved),
     );
     try std.testing.expectEqual(@as(i32, 0), moved);
+}
+
+test "word ranges in blanks are the word before them or the blanks alone" {
+    for ([_]struct { text: []const u8, offset: usize, word: []const u8, start: usize }{
+        .{ .text = "a  b", .offset = 1, .word = "a", .start = 0 },
+        .{ .text = "a  b", .offset = 2, .word = "a", .start = 0 },
+        .{ .text = "a  b", .offset = 3, .word = "b", .start = 3 },
+        .{ .text = "é  ", .offset = 4, .word = "é", .start = 0 },
+        // Indentation and a blank line take no word from the line above.
+        .{ .text = "a\n  b", .offset = 3, .word = "  ", .start = 2 },
+        .{ .text = "a\n\nb", .offset = 2, .word = "\n", .start = 2 },
+        .{ .text = "  ", .offset = 2, .word = "  ", .start = 0 },
+    }) |case| {
+        const range = wordByteRange(case.text, case.offset);
+        try std.testing.expectEqualStrings(case.word, case.text[range.start..range.end]);
+        try std.testing.expectEqual(case.start, range.start);
+    }
+}
+
+test "TerminalTextRangeProvider stops a word walk at trailing blanks" {
+    const document = "one two  ";
+    var state_data = TestTerminalStateData{ .value_text = document };
+    var provider = try TerminalProvider.create(
+        std.testing.allocator,
+        @ptrFromInt(0x1),
+        testTerminalState(&state_data),
+    );
+    defer _ = TerminalProvider.Release(&provider.base);
+
+    var range = try TerminalTextRangeProvider.createOwned(
+        std.testing.allocator,
+        provider,
+        try std.testing.allocator.dupe(u8, document),
+        .{ .start = 0, .end = 3 },
+    );
+    defer _ = TerminalTextRangeProvider.Release(&range.base);
+
+    var moved: i32 = 0;
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Word, 1, &moved));
+    try std.testing.expectEqual(@as(i32, 1), moved);
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Word, 1, &moved));
+    try std.testing.expectEqual(@as(i32, 0), moved);
+    try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 4, .end = 7 }, range.range);
 }
 
 test "TerminalTextRangeProvider reads every line of a walk past blank lines" {
