@@ -65,7 +65,10 @@ in [log/](log/README.md).
   `windows-lib-vt` job; the step errors without `-Demit-lib-vt=true` in
   this fork). It is the only step that runs the C API tests in
   `src/terminal/c/`, so a change in a libghostty-vt file runs it as well
-  as the full suite above. `-Dtest-filter=<token>` works here as above,
-  for iteration only.
+  as the full suite above. It runs only the C API executable,
+  `ghostty-vt-c-test`, which holds every test of the Zig module's
+  (`ghostty-vt-test`): that one is analysed, not linked or run, so an error
+  only it reaches still fails the step. `-Dtest-filter=<token>` works here as
+  above, for iteration only.
 - All C enums in `include/ghostty/vt/` must have a `_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE`
   sentinel as the last entry to force int enum sizing (pre-C23 portability).
