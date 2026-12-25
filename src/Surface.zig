@@ -2404,7 +2404,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
 fn selectionScrollDelta(self: *const Surface, y: f32) ?isize {
     const max_y: f32 = @floatFromInt(self.size.screen.height);
     if (y <= 1) return -1;
-    if (y > max_y - 1) return 1;
+    if (y >= max_y - 1) return 1;
     return null;
 }
 
@@ -7413,7 +7413,9 @@ test "Surface: a selection drag held at a pane edge scrolls toward it" {
     try testing.expectEqual(3, drag.top());
     try testing.expectEqual(@as(?bool, false), try drag.to(60));
     try surface.handleMessage(.{ .selection_scroll_tick = false });
-    try testing.expectEqual(@as(?bool, true), try drag.to(125));
+
+    // The bottom pixel row, the last one a full screen pointer reaches.
+    try testing.expectEqual(@as(?bool, true), try drag.to(119));
 
     // Released before the timer's first tick, which then stops it.
     _ = try surface.mouseButtonCallback(.release, .left, .{});
