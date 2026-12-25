@@ -1901,8 +1901,11 @@ class: ?[:0]const u8 = null,
 /// variables are not on its command line. For a profile defined only by a
 /// `--profile-command` option on noctty's command line, or given a variable
 /// by a `--profile-env` option there, or when that command line has an
-/// `--env` option, they are, and a command line is not private (process
-/// tools and process-creation auditing can show it).
+/// `--env` option, they are, and so they are for every profile when UAC runs
+/// the elevated window as another account (a standard user entering an
+/// administrator's credentials), which reads its own config files. A command
+/// line is not private (process tools and process-creation auditing can show
+/// it), so do not keep a secret in such a profile's variables.
 @"profile-env": ProfileMap.Env = .{},
 
 /// The profile a terminal runs when nothing else chose one, in place of the
