@@ -307,8 +307,9 @@ pub fn open(
                 .file = file,
             };
         } else |err| switch (err) {
-            // Not an error, just continue to the next location.
-            error.FileNotFound => {},
+            // Not an error, just continue to the next location. A folder is
+            // no theme, and `list` skips one too.
+            error.FileNotFound, error.IsDir => {},
 
             // Anything else is an error we log and give up on.
             else => {
@@ -504,6 +505,27 @@ test "a theme no directory has is one diagnostic that names every path tried" {
     }
     // At least both user directories, so the check above is not empty.
     try std.testing.expect(tried >= 2);
+}
+
+test "a folder with a theme's name does not hide the theme in a later location" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, build_config.data_dir_name ++ "/themes/Cloned");
+    try tmp.dir.createDirPath(std.testing.io, "ghostty/themes");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ghostty/themes/Cloned", .data = "font-size = 31\n" });
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena.allocator());
+    file_load.test_config_root = home;
+    defer file_load.test_config_root = null;
+
+    var diags: cli_diags.DiagnosticList = .{};
+    const hit = (try open(arena.allocator(), "Cloned", &diags)) orelse
+        return error.TestExpectedTheme;
+    defer hit.file.close(std.testing.io);
+    const expected = try std.fs.path.join(arena.allocator(), &.{ home, "ghostty", "themes", "Cloned" });
+    try std.testing.expectEqualStrings(expected, hit.path);
+    try std.testing.expect(diags.empty());
 }
 
 test "a test build looks for user themes only under the config home its test names" {
