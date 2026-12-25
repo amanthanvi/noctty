@@ -588,6 +588,7 @@ pub extern "kernel32" fn GetModuleHandleW(lpModuleName: ?LPCWSTR) callconv(.wina
 pub extern "ole32" fn CoInitializeEx(pvReserved: ?*anyopaque, dwCoInit: u32) callconv(.winapi) i32;
 
 pub extern "ole32" fn CoUninitialize() callconv(.winapi) void;
+pub extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(.winapi) void;
 
 pub extern "ole32" fn OleInitialize(pvReserved: ?*anyopaque) callconv(.winapi) i32;
 pub extern "ole32" fn OleUninitialize() callconv(.winapi) void;
