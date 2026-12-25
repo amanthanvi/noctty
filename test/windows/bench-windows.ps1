@@ -2476,7 +2476,13 @@ if (-not (Test-Path -LiteralPath $outputDirectory -PathType Container)) {
     [void](New-Item -ItemType Directory -Path $outputDirectory -Force)
 }
 $json = ($evidence | ConvertTo-Json -Depth 12) -replace "`r`n", "`n"
-[IO.File]::WriteAllText($OutputPath, $json + "`n", [Text.UTF8Encoding]::new($false))
+# Replace an earlier result only once the new one is written in full.
+$outputTempPath = "$OutputPath.$PID-$([Guid]::NewGuid().ToString('N')).tmp"
+try {
+    [IO.File]::WriteAllText($outputTempPath, $json + "`n", [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $outputTempPath -Destination $OutputPath -Force
+}
+finally { Remove-Item -LiteralPath $outputTempPath -ErrorAction SilentlyContinue }
 
 if ($Gate -and $gateContractFailures.Count -gt 0) {
     Write-Host ("benchmark gate rejected: " + ($gateContractFailures -join '; '))
