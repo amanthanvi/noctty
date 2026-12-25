@@ -1470,6 +1470,7 @@ pub const JumpList = struct {
             log.warn("jump list event ordering failed err={}", .{err});
             return false;
         };
+        self.clampFutureEvents(&merged, eventTimestamp());
         self.applyPendingState(&merged) catch |err| {
             log.warn("jump list state merge failed err={}", .{err});
             return false;
@@ -1597,6 +1598,22 @@ pub const JumpList = struct {
             if (sequence == std.math.maxInt(u64)) return error.EventSequenceExhausted;
             sequence += 1;
             event.order_seq = sequence;
+        }
+    }
+
+    /// A saved event later than `now_ns` was stamped while the clock was set
+    /// ahead, and would outrank every new event until the clock caught up.
+    /// Move it back to the oldest pending event, which wins the tie by its
+    /// sequence.
+    fn clampFutureEvents(self: *const JumpList, merged: *LoadedState, now_ns: i64) void {
+        var limit_ns = now_ns;
+        for (self.pending_recent_events.items.items) |event| limit_ns = @min(limit_ns, event.changed_ns);
+        for (self.pending_profile_events.items.items) |event| limit_ns = @min(limit_ns, event.changed_ns);
+        for (merged.recent_events.items.items) |*event| {
+            if (event.changed_ns > now_ns) event.changed_ns = limit_ns;
+        }
+        for (merged.profile_events.items.items) |*event| {
+            if (event.changed_ns > now_ns) event.changed_ns = limit_ns;
         }
     }
 
@@ -2686,6 +2703,15 @@ test "jump_list later cross-process use outranks an observed removal" {
     const latest_profile = merged.profile_events.latest("wsl:Ubuntu").?;
     try std.testing.expectEqual(ProfileEventKind.used, latest_profile.kind);
     try std.testing.expectEqual(@as(i64, 400), latest_profile.changed_ns);
+
+    // At 150 those uses can only come from a clock that was set ahead, so
+    // the removals win.
+    try jump.assignPendingEventSequences(&merged);
+    jump.clampFutureEvents(&merged, 150);
+    try jump.applyPendingState(&merged);
+    try std.testing.expect(!try merged.recents.contains(alloc, "C:\\reused"));
+    try std.testing.expect(try merged.removed_recents.contains(alloc, "C:\\reused"));
+    try std.testing.expect(merged.hidden_profiles.contains("wsl:Ubuntu"));
 }
 
 test "jump_list equal timestamps use locked persistence sequence" {
