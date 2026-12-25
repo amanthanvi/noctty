@@ -4972,6 +4972,11 @@ pub const App = struct {
                         if (surface.pwd) |cached_pwd| {
                             if (cached_pwd.len > 0) break :cwd try alloc.dupe(u8, cached_pwd);
                         }
+                        // A WSL pane that knows no directory started in home
+                        // or where its own line says, and home gives both.
+                        if (surface.launch_command) |command| {
+                            if (windows_shell.isWslCommand(command)) break :cwd try alloc.dupe(u8, "home");
+                        }
                     }
                     if (self.startup_cwd) |startup_cwd| {
                         if (startup_cwd.len > 0) break :cwd try alloc.dupe(u8, startup_cwd);
@@ -4989,14 +4994,17 @@ pub const App = struct {
                     value.profile_key,
                     if (source) |surface| surface.launch_profile_key else null,
                 );
-                if (profile_key) |key| {
+                if (profile_key) |key| launch: {
                     const source_host: ?*Host = if (source) |surface|
                         surface.host
                     else
                         null;
                     const found = (try self.elevatedWindowProfile(source_host, key, &temporary_profiles)) orelse {
                         log.warn("elevated window profile not found key={s}", .{key});
-                        return false;
+                        if (value.profile_key.len > 0) return false;
+                        // The pane's own, which cannot start now: the
+                        // default profile, as for a split of the pane.
+                        break :launch;
                     };
                     // An unknown token passes the profile as arguments,
                     // which start it whichever account UAC uses.
