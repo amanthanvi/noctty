@@ -270,8 +270,12 @@ written to the working directory.
 
 ## Formatting
 
-- Zig: `zig fmt .`
-- Other docs/resources: `prettier -w .`
+- Zig: `zig fmt <files you changed>`, with Zig 0.17.1. CI checks `build.zig`,
+  `src` and `pkg` with `scripts/check-zig-format.ps1`. `zig fmt .` also
+  rewrites the generated `src/build/uucode_tables.zig` and the packages
+  unpacked under `zig-pkg/`.
+- Other files are not checked. Match the text around your edit; `prettier -w .`
+  would rewrite about 90 tracked files.
 
 ## Scope guard
 

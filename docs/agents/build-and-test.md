@@ -41,8 +41,13 @@ in [log/](log/README.md).
     `Build Summary: 41/41 steps succeeded` counts build steps, not tests.
     Filter traps: the 2026-10-06
     entry in `log/test-harnesses.md`.
-- **Formatting (Zig):** `zig fmt .`
-- **Formatting (other):** `prettier -w .`
+- **Formatting:** `zig fmt <files you changed>`, with Zig 0.17.1. CI checks
+  `build.zig`, `src` and `pkg` with `scripts/check-zig-format.ps1`; run it
+  through `scripts/dev-windows.cmd`, because an older `zig` on `PATH` reports
+  files that are correct. `zig fmt .` also rewrites the generated
+  `src/build/uucode_tables.zig`, `ci/astdump.zig` and every package unpacked
+  under a `zig-pkg/`. Other files are not checked, and `prettier -w .` would
+  rewrite about 90 tracked ones.
 - Run `zig build*` through `scripts/dev-windows.cmd` (or an equivalent
   VS-dev + Zig shell at the Zig version AGENTS.md names); the ambient shell can miss the native toolchain
   and fail with misleading dependency errors. A build root on another drive
