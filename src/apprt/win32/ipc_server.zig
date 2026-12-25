@@ -1580,22 +1580,23 @@ fn handleIpcClient(app: *App, pipe: win32_ipc.Pipe) !void {
 
 fn handleNewWindowIpcClient(app: *App, pipe: win32_ipc.Pipe) !void {
     const arguments = try win32_ipc.decodeNewWindowPayload(app.core_app.alloc, pipe);
-    errdefer win32_ipc.freeOwnedArguments(app.core_app.alloc, arguments);
 
     // Reject policy-invalid requests before the success ACK. The UI-thread
     // path repeats the same checks as defense in depth, but acknowledging
     // here first would make +new-window exit successfully without creating a
     // window.
     if (!newWindowIpcArgumentsAccepted(arguments)) {
-        try win32_ipc.writeAck(pipe, false);
         win32_ipc.freeOwnedArguments(app.core_app.alloc, arguments);
-        return;
+        return win32_ipc.writeAck(pipe, false);
     }
 
     if (!pushIpcMailboxMessage(app, .{ .new_window = .{ .arguments = arguments } })) {
+        win32_ipc.freeOwnedArguments(app.core_app.alloc, arguments);
         return error.IPCFailed;
     }
 
+    // The mailbox owns the arguments now, also when the client has left and
+    // the ack fails.
     try win32_ipc.writeAck(pipe, true);
 }
 
@@ -3000,9 +3001,10 @@ test "security regression win32 IPC server claims the first pipe instance" {
 }
 
 /// An App holding only the state `startIpcServer` and `stopIpcServer` read,
-/// serving a pipe namespace unique to this process and server. No request in
-/// these tests reaches the core mailbox, so `core_app` carries only the
-/// allocator. Keep the value in place once started: `app` points into it.
+/// serving a pipe namespace unique to this process and server. `core_app`
+/// carries only the allocator: a test whose request reaches the core mailbox
+/// sets the mailbox up itself. Keep the value in place once started: `app`
+/// points into it.
 const TestIpcServer = struct {
     var next_id: std.atomic.Value(u32) = .init(0);
 
@@ -3145,6 +3147,48 @@ test "win32 IPC server replaces an instance whose client left before it was acce
     defer _ = windows.CloseHandle(client);
     try win32_ipc.writeAll(.{ .handle = client }, &.{ 0, 0, 0, 0, 1 });
     try std.testing.expectError(error.IPCFailed, win32_ipc.readAck(client));
+}
+
+test "win32 a new-window request whose client left before the ack keeps its arguments" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var server: TestIpcServer = .{};
+    try server.prepare();
+    defer server.stop();
+    server.app.ui_thread_id = 0; // No UI thread to wake.
+    server.core_app.mailbox = .{};
+
+    const pipe_name = try testUniquePipeName(alloc, "ackless");
+    defer alloc.free(pipe_name);
+    var security = win32_elevation.adoptPipeSecurityDescriptor(try allocIpcPipeSecurityDescriptor());
+    defer security.deinit();
+    const pipe = createIpcServerPipe(pipe_name, security.securityAttributes(), true);
+    try std.testing.expect(pipe != windows.INVALID_HANDLE_VALUE);
+    defer _ = windows.CloseHandle(pipe);
+    const io_event = createIpcServerEvent().?;
+    defer _ = windows.CloseHandle(io_event);
+    const stop_event = createIpcServerEvent().?;
+    defer _ = windows.CloseHandle(stop_event);
+
+    // `+new-window --timeout=0` sends its request and closes the pipe.
+    {
+        const request = try win32_ipc.encodeNewWindowRequest(alloc, &.{"--title=Inbox"});
+        defer alloc.free(request);
+        const client = try connectToIpcPipe(alloc, pipe_name, false);
+        defer _ = windows.CloseHandle(client);
+        try win32_ipc.writeAll(.{ .handle = client }, request);
+    }
+
+    try std.testing.expectError(error.EndOfStream, handleIpcClient(&server.app, .{
+        .handle = pipe,
+        .event = io_event,
+        .stop_event = stop_event,
+    }));
+
+    const message = server.core_app.mailbox.pop(std.testing.io).?;
+    defer message.deinit(alloc);
+    try std.testing.expectEqualStrings("--title=Inbox", message.new_window.arguments.?[0]);
 }
 
 test "win32 IPC server stops promptly while a client holds a request open" {
