@@ -6278,6 +6278,9 @@ pub const Host = struct {
 
     fn startTitlebarHoverFade(self: *Host, role: TitlebarButtonRole) void {
         if (role == .none) return;
+        // The tick repaints only the button that owns the one fade slot, so
+        // a button that loses it mid-fade repaints here, at rest.
+        self.invalidateTitlebarButtonRole(self.titlebar_hover_fade_role);
         const duration = self.titlebarHoverFadeDuration();
         if (duration == 0) {
             self.titlebar_hover_fade = .{};
