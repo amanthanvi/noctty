@@ -16507,6 +16507,9 @@ test "settings the search count is said once typing pauses, as a polite live reg
 test "settings the search field is a named text field in the header, first in the Tab order" {
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
+            // Cue banners are comctl32 6's.
+            const controls = try dialog_test.CommonControls6.activate();
+            defer controls.deactivate();
             const fixture = try dialog_test.Fixture.startWith(true);
             defer fixture.finish();
             const settings = &fixture.settings;
@@ -16523,15 +16526,10 @@ test "settings the search field is a named text field in the header, first in th
             const ex_style: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(search, -20)))); // GWL_EXSTYLE
             try std.testing.expect(ex_style & 0x200 == 0); // WS_EX_CLIENTEDGE
             // Its cue says what it does and how to reach it.
-            // Cue banners are comctl32 6's, which the app's manifest asks for
-            // and the test binary does not: there, the font field's own cue
-            // is not kept either.
             var cue: [64:0]u16 = @splat(0);
             const em_getcuebanner: UINT = 0x1502;
-            if (sys.SendMessageW(settings.fields.edit_font_family.?, em_getcuebanner, @intFromPtr(&cue), cue.len) != 0) {
-                try std.testing.expect(sys.SendMessageW(search, em_getcuebanner, @intFromPtr(&cue), cue.len) != 0);
-                try std.testing.expectEqualSlices(u16, search_field_cue, std.mem.sliceTo(&cue, 0));
-            }
+            try std.testing.expect(sys.SendMessageW(search, em_getcuebanner, @intFromPtr(&cue), cue.len) != 0);
+            try std.testing.expectEqualSlices(u16, search_field_cue, std.mem.sliceTo(&cue, 0));
             // Its UIA provider names it and says how it works.
             const provider = settings.control_uia_providers[settings.controlIndex(search).?].?;
             try std.testing.expectEqual(win32_uia.SettingsControlProvider.Role.edit, provider.role);
