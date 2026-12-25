@@ -130,11 +130,11 @@ $scopeSha = 'a' * 40
 $scopeTuesday = [datetimeoffset]'2026-12-22T06:17:00Z'
 $scopeCalls = [System.Collections.Generic.List[string]]::new()
 function Get-ScopeText {
-    param([string] $EventName = 'schedule', [string] $Sha = $scopeSha, [datetimeoffset] $Now = $scopeTuesday, [object[]] $Runs, [scriptblock] $Api)
+    param([string] $EventName = 'schedule', [string] $Sha = $scopeSha, [datetimeoffset] $Now = $scopeTuesday, [object[]] $Runs, [scriptblock] $Api, [string] $Attempt = '1')
     $listing = [pscustomobject]@{ workflow_runs = $Runs }
     $calls = $scopeCalls
     if (-not $Api) { $Api = { param($Path) $calls.Add($Path); $listing }.GetNewClosure() }
-    return (Get-CiRunScope -EventName $EventName -Repository 'owner/repo' -Sha $Sha -RunId '9' -Now $Now -Api $Api).Scope
+    return (Get-CiRunScope -EventName $EventName -Repository 'owner/repo' -Sha $Sha -RunId '9' -RunAttempt $Attempt -Now $Now -Api $Api).Scope
 }
 function New-ScopeRun {
     param([string] $Id, [string] $Conclusion, [string] $RunEvent = 'schedule', [string] $Sha = $scopeSha)
@@ -150,6 +150,8 @@ foreach ($case in @(
         @{ Name = 'only a push run passed'; Arguments = @{ Runs = @((New-ScopeRun '8' 'success' 'push')) }; Expect = 'full' }
         @{ Name = 'a nightly on another commit passed'; Arguments = @{ Runs = @((New-ScopeRun '8' 'success' 'schedule' ('b' * 40))) }; Expect = 'full' }
         @{ Name = 'the Monday nightly'; Arguments = @{ Runs = @($scopePassed); Now = [datetimeoffset]'2026-12-21T06:17:00Z' }; Expect = 'full' }
+        @{ Name = 'a re-run after an earlier nightly passed'; Arguments = @{ Runs = @($scopePassed); Attempt = '2' }; Expect = 'full' }
+        @{ Name = 'no attempt number'; Arguments = @{ Runs = @($scopePassed); Attempt = '' }; Expect = 'full' }
         @{ Name = 'an answer without runs'; Arguments = @{ Api = { param($Path) $null } }; Expect = 'full' }
         @{ Name = 'no commit'; Arguments = @{ Sha = ''; Runs = @($scopePassed) }; Expect = 'full' }
         @{ Name = 'a push'; Arguments = @{ EventName = 'push'; Runs = @($scopePassed) }; Expect = 'full' }
