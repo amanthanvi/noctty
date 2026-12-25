@@ -18,8 +18,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name != 'main' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ github.ref_name != 'main' && github.ref || github.event_name == 'push' && !contains(github.event.head_commit.message, 'release: prepare') && 'main-push' || github.run_id }}"
+  cancel-in-progress: ${{ github.ref_name != 'main' }}
+# A pull request's new push cancels its older run. Pushes to main share one group whose running run always finishes:
+# at most one waits, and a newer merge replaces it, so merges close together test the newest commit, not each one.
+# A release preparation merge, a nightly and a manual run each have a group of their own and never wait or get replaced.
+# GitHub does not guarantee order in a group, so merges seconds apart can leave main's head without a run:
+# release.yml then refuses that head until a full run passes (gh workflow run test.yml --repo amanthanvi/noctty
+# --ref main starts one), and the nightly tests main's head.
 
 # Job layout. `checks` (contracts, shell integration, site and release copy)
 # runs on every change and needs no Zig. The compiled jobs are independent of
