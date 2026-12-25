@@ -2397,6 +2397,17 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
     }
 }
 
+/// The rows an autoscroll tick moves the viewport while a selection drag
+/// holds the pointer at `y`: up at the top edge, down at the bottom edge, or
+/// null in between, where there is no autoscroll. We allow for a 1 pixel
+/// buffer at the top and bottom to detect scroll even in full screen windows.
+fn selectionScrollDelta(self: *const Surface, y: f32) ?isize {
+    const max_y: f32 = @floatFromInt(self.size.screen.height);
+    if (y <= 1) return -1;
+    if (y > max_y - 1) return 1;
+    return null;
+}
+
 fn selectionScrollTick(self: *Surface) !void {
     // If we're no longer active then we don't do anything.
     if (!self.selection_scroll_active) return;
@@ -2414,7 +2425,7 @@ fn selectionScrollTick(self: *Surface) !void {
 
     const pos = try self.rt_surface.getCursorPos();
     const pos_vp = self.posToViewport(pos.x, pos.y);
-    const delta: isize = if (pos.y < 0) -1 else 1;
+    const delta = self.selectionScrollDelta(pos.y) orelse return;
 
     // We need our locked state for the remainder
     self.renderer_state.mutex.lockUncancelable();
@@ -7329,7 +7340,7 @@ test "Surface: triple-click drag extends selection through blank line" {
     } }).?, selection.end());
 }
 
-test "Surface: a selection drag scrolls only while the button is held" {
+test "Surface: a selection drag held at a pane edge scrolls toward it" {
     const testing = std.testing;
     const role = thread_role.fixture(.ui);
     defer role.exit();
@@ -7374,6 +7385,24 @@ test "Surface: a selection drag scrolls only while the button is held" {
     const drag: Drag = .{ .fixture = fixture };
     _ = fixture.at(1, 2);
     _ = try surface.mouseButtonCallback(.press, .left, .{});
+
+    // Below the pane, where a second move does not stop it.
+    try testing.expectEqual(@as(?bool, true), try drag.to(125));
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqual(4, drag.top());
+    try testing.expectEqual(@as(?bool, null), try drag.to(130));
+
+    // Back inside the pane.
+    try testing.expectEqual(@as(?bool, false), try drag.to(60));
+    try surface.handleMessage(.{ .selection_scroll_tick = false });
+    try testing.expectEqual(4, drag.top());
+
+    // The pane's top pixel row, which a full screen pointer cannot pass.
+    try testing.expectEqual(@as(?bool, true), try drag.to(0));
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqual(3, drag.top());
+    try testing.expectEqual(@as(?bool, false), try drag.to(60));
+    try surface.handleMessage(.{ .selection_scroll_tick = false });
     try testing.expectEqual(@as(?bool, true), try drag.to(125));
 
     // Released before the timer's first tick, which then stops it.
@@ -7800,9 +7829,9 @@ pub fn cursorPosCallback(
     self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
 
-    // Stop selection scrolling when inside the viewport within a 1px buffer
-    // for fullscreen windows, but only when selection scrolling is active.
-    if (pos.y >= 1 and self.selection_scroll_active) {
+    // Stop selection scrolling when inside the viewport, but only when
+    // selection scrolling is active.
+    if (self.selectionScrollDelta(pos.y) == null and self.selection_scroll_active) {
         self.queueIo(
             .{ .selection_scroll = false },
             .locked,
@@ -7891,17 +7920,9 @@ pub fn cursorPosCallback(
         // All roads lead to requiring a re-render at this point.
         try self.queueRender();
 
-        // If our y is negative, we're above the window. In this case, we scroll
-        // up. The amount we scroll up is dependent on how negative we are.
-        // We allow for a 1 pixel buffer at the top and bottom to detect
-        // scroll even in full screen windows.
-        // Note: one day, we can change this from distance to time based if we want.
-        //log.warn("CURSOR POS: {} {}", .{ pos, self.size.screen });
-        const max_y: f32 = @floatFromInt(self.size.screen.height);
-
         // If the mouse is outside the viewport and we have the left
         // mouse button pressed then we need to start the scroll timer.
-        if ((pos.y <= 1 or pos.y > max_y - 1) and
+        if (self.selectionScrollDelta(pos.y) != null and
             !self.selection_scroll_active)
         {
             self.queueIo(
