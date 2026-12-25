@@ -1533,8 +1533,12 @@ fn registryDword(value: RawRegistryValue) RegistrationError!DWORD {
     return std.mem.readInt(DWORD, value.data[0..4], .little);
 }
 
-fn registryValueEqualsGuidAlloc(alloc: Allocator, value: RawRegistryValue, expected: []const u8) (Allocator.Error || RegistrationError)!bool {
-    const text = try registrySzToUtf8Alloc(alloc, value);
+/// False for a value that is no registry string: noctty did not write it.
+fn registryValueEqualsGuidAlloc(alloc: Allocator, value: RawRegistryValue, expected: []const u8) Allocator.Error!bool {
+    const text = registrySzToUtf8Alloc(alloc, value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     defer alloc.free(text);
     return std.ascii.eqlIgnoreCase(text, expected);
 }
@@ -2327,6 +2331,27 @@ test "handoff unregistration that cannot delete its classes still hands the sele
     try hive.expectTerminal(wt_terminal_text);
     try hive.expectKey(class_key_utf8, false);
     try hive.expectKey(proxy_class_key_utf8, false);
+}
+
+test "handoff unregistration goes on when the selection is not a string" {
+    const alloc = std.testing.allocator;
+    var hive = try ScratchHive.init(alloc);
+    defer hive.deinit();
+    var install = try ScratchInstall.init(alloc);
+    defer install.deinit(alloc);
+    try hive.seedWindowsTerminalDefault();
+    _ = try registerDefaultTerminal(alloc, install.exe_path);
+    try writeRegistryBytes(alloc, startup_key_utf8, delegation_terminal_name, REG_BINARY, &.{ 1, 2, 3 });
+
+    const result = try unregisterDefaultTerminal(alloc);
+    try std.testing.expect(result.newer_selection_preserved);
+    try std.testing.expect(result.class_removed);
+    for (interface_proxy_registrations) |registration| {
+        try hive.expectKey(registration.iid_key_utf8, false);
+    }
+    const kept = (try queryValueAlloc(alloc, startup_key_utf8, delegation_terminal_name)).?;
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, kept.data);
 }
 
 test "handoff unregistration keeps the interface keys that were already there" {
