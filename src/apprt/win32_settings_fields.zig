@@ -589,18 +589,37 @@ pub fn scalarValidationMessage(comptime field: SettingField, out_of_range: bool)
     };
 }
 
+/// A comma-separated list of families. One in double quotes, which the first
+/// comma after its closing quote ends, may hold commas of its own.
 pub fn parseFontFamilyEditText(alloc: std.mem.Allocator, text: []const u8) !Config.RepeatableString {
-    const trimmed = std.mem.trim(u8, text, " \t");
-    if (trimmed.len == 0) return .{};
-
     var next: Config.RepeatableString = .{};
-    var parts = std.mem.splitScalar(u8, trimmed, ',');
-    while (parts.next()) |part| {
-        const family = std.mem.trim(u8, part, " \t");
-        if (family.len == 0) continue;
-        try next.parseCLI(alloc, family);
+    var rest = std.mem.trimStart(u8, text, " \t");
+    while (rest.len != 0) {
+        var end = std.mem.indexOfScalar(u8, rest, ',') orelse rest.len;
+        var family = std.mem.trim(u8, rest[0..end], " \t");
+        if (rest[0] == '"') {
+            while (family.len < 2 or family[family.len - 1] != '"') {
+                if (end == rest.len) return error.InvalidValue;
+                end = std.mem.indexOfScalarPos(u8, rest, end + 1, ',') orelse rest.len;
+                family = std.mem.trim(u8, rest[0..end], " \t");
+            }
+            family = family[1 .. family.len - 1];
+        }
+        if (family.len != 0) try next.parseCLI(alloc, family);
+        rest = std.mem.trimStart(u8, rest[@min(end + 1, rest.len)..], " \t");
     }
     return next;
+}
+
+/// `families` as `parseFontFamilyEditText` reads them back.
+pub fn writeFontFamiliesForEdit(writer: *std.Io.Writer, families: Config.RepeatableString) !void {
+    for (families.list.items, 0..) |family, i| {
+        if (i != 0) try writer.writeAll(", ");
+        const quoted = std.mem.startsWith(u8, family, "\"") or std.mem.indexOfScalar(u8, family, ',') != null;
+        if (quoted) try writer.writeByte('"');
+        try writer.writeAll(family);
+        if (quoted) try writer.writeByte('"');
+    }
 }
 
 pub fn writeCommandForEdit(writer: *std.Io.Writer, value: Config.Command) !void {
@@ -620,10 +639,7 @@ pub fn writeOwnedSettingValue(comptime key: Config.Key, writer: *std.Io.Writer, 
     switch (key) {
         .@"font-family" => {
             if (config.@"font-family".list.items.len == 0) return writer.writeAll("(default)");
-            for (config.@"font-family".list.items, 0..) |family, i| {
-                if (i != 0) try writer.writeAll(", ");
-                try writer.writeAll(family);
-            }
+            try writeFontFamiliesForEdit(writer, config.@"font-family");
         },
         .theme => if (config.theme) |theme| {
             try theme.formatValue(writer);

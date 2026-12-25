@@ -816,10 +816,11 @@ const PageEntry = struct {
     }
 
     /// Shown or hidden: the picker shows the shown ones first, then the
-    /// hidden ones, each in their order (`arrangeProfiles`' partition), those
-    /// noctty hides itself among them.
-    fn group(self: PageEntry) u1 {
-        return @intFromBool(self.hidden or self.foundHidden());
+    /// hidden ones, each in their order (`arrangeProfiles`' partition). Those
+    /// noctty hides itself, which nothing moves past, come last.
+    fn group(self: PageEntry) u2 {
+        if (self.foundHidden()) return 2;
+        return @intFromBool(self.hidden);
     }
 
     /// A shown profile's quick slot, which pulls it to the front.
@@ -2001,7 +2002,7 @@ test "settings profiles: the pinned profiles stay first whatever the draft's ord
     }
 }
 
-test "settings profiles: a profile noctty hides itself keeps the app's place among the hidden ones, and its explicit name" {
+test "settings profiles: a profile noctty hides itself is last among the hidden ones, and keeps its explicit name" {
     const alloc = testing.allocator;
     var original = try testConfig(alloc, "profile-command = py: python.exe\nprofile-hidden = cmd.exe\nprofile-hidden = vs:old:cmd\n", &.{});
     defer original.deinit();
@@ -2024,7 +2025,7 @@ test "settings profiles: a profile noctty hides itself keeps the app's place amo
     {
         const keys = try testKeysText(alloc, &model);
         defer alloc.free(keys);
-        try expectSameText("pwsh.exe\nuser:py\nvs:old:cmd (hidden)\ncmd.exe (hidden)\n", keys);
+        try expectSameText("pwsh.exe\nuser:py\ncmd.exe (hidden)\nvs:old:cmd (hidden)\n", keys);
     }
     // It does not move, nor does anything move past it.
     try testing.expect(model.moveTarget(2, 1) == null);

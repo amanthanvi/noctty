@@ -194,11 +194,12 @@ pub fn Transaction(
                 target.previewed;
             if (needs_preview_effect and effects.len < 1) return error.EffectBufferTooSmall;
 
+            // Once the disk value moved on, a draft back at the baseline is
+            // still an edit: saving it would change the disk value.
+            const disk_changed = !valueEql(target.current, target.baseline);
             target.draft = change.value;
-            target.dirty = !valueEql(target.draft, target.baseline);
-            target.conflict = target.dirty and !valueEql(target.current, target.baseline) and
-                !valueEql(target.current, target.draft);
-            if (!target.dirty) target.conflict = false;
+            target.dirty = disk_changed or !valueEql(target.draft, target.baseline);
+            target.conflict = disk_changed and !valueEql(target.current, target.draft);
             self.draft_revision +%= 1;
 
             target.previewed = change.live_preview;
@@ -519,12 +520,22 @@ test "settings transaction detects and resolves same-field external conflict" {
     try std.testing.expectEqual(TestField.font_size, external[0].conflict_detected);
     try std.testing.expectEqual(@as(usize, 1), transaction.conflictCount());
 
+    // Edited back to the old baseline, the draft is still not what the disk
+    // holds: the edit and its conflict stay.
+    _ = try transaction.dispatch(.{ .edit = .{
+        .field = .font_size,
+        .value = .{ .integer = 12 },
+    } }, &effects);
+    try std.testing.expectEqual(@as(usize, 1), transaction.dirtyCount());
+    try std.testing.expectEqual(@as(usize, 1), transaction.conflictCount());
+
     _ = try transaction.dispatch(.{ .resolve_conflict = .{
         .field = .font_size,
         .resolution = .keep_mine,
     } }, &effects);
     try std.testing.expectEqual(@as(usize, 0), transaction.conflictCount());
-    try std.testing.expectEqual(@as(u32, 14), transaction.entry(.font_size).?.draft.integer);
+    try std.testing.expectEqual(@as(usize, 1), transaction.dirtyCount());
+    try std.testing.expectEqual(@as(u32, 12), transaction.entry(.font_size).?.draft.integer);
     try std.testing.expectEqual(@as(u32, 16), transaction.entry(.font_size).?.current.integer);
 }
 
