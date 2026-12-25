@@ -4847,8 +4847,16 @@ fn noteUnopenableDefaultFile(self: *Config, path: []const u8, err: anyerror) All
 
 fn writeConfigTemplate(path: []const u8) !void {
     log.info("creating template config file: path={s}", .{path});
+    // `createDirPath` refuses a link to a directory, so an existing directory
+    // is opened first and created only when it is missing (as `edit.openPath`
+    // does).
     if (std.fs.path.dirname(path)) |dir_path| {
-        try std.Io.Dir.cwd().createDirPath(global.io(), dir_path);
+        if (std.Io.Dir.cwd().openDir(global.io(), dir_path, .{ .follow_symlinks = true })) |dir| {
+            dir.close(global.io());
+        } else |err| switch (err) {
+            error.FileNotFound => try std.Io.Dir.cwd().createDirPath(global.io(), dir_path),
+            else => return err,
+        }
     }
     // Recheck on the opened file so a config created since the template
     // decision is preserved. Never truncate an existing file with content.
@@ -5232,6 +5240,8 @@ test "default config files: an edit to the edit-target takes effect on reload" {
         name: []const u8,
         /// The per-user config files that exist at startup.
         files: []const File,
+        /// The empty folder `noctty` is a link to, if it is one.
+        linked: ?[]const u8 = null,
         /// The file an edit has to land in, relative to the config home.
         target: []const u8,
     };
@@ -5300,6 +5310,12 @@ test "default config files: an edit to the edit-target takes effect on reload" {
             .target = "noctty/config.ghostty",
         },
         .{
+            .name = "no config at all in a noctty folder that is a link",
+            .files = &.{},
+            .linked = "moved",
+            .target = "noctty/config.ghostty",
+        },
+        .{
             .name = "a zero-byte default config gets the template",
             .files = &.{.{ .path = "noctty/config.ghostty", .content = "" }},
             .target = "noctty/config.ghostty",
@@ -5327,6 +5343,14 @@ test "default config files: an edit to the edit-target takes effect on reload" {
         for (case.files) |file| {
             if (std.fs.path.dirname(file.path)) |parent| try home_dir.createDirPath(std.testing.io, parent);
             try home_dir.writeFile(std.testing.io, .{ .sub_path = file.path, .data = file.content });
+        }
+        if (case.linked) |folder| {
+            try home_dir.createDirPath(std.testing.io, folder);
+            home_dir.symLink(std.testing.io, folder, "noctty", .{ .is_directory = true }) catch |err| switch (err) {
+                // No symlink privilege.
+                error.AccessDenied, error.PermissionDenied => continue,
+                else => return err,
+            };
         }
 
         // What a launch does first, including writing the template when
