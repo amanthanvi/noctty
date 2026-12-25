@@ -61,6 +61,10 @@ pub const Runtime = struct {
         const pane = self.state.pane(pane_id) orelse return error.StaleId;
         const tab = self.state.tab(pane.tab) orelse return error.StaleId;
         const window = self.state.window(tab.window) orelse return error.StaleId;
+        // A closed tab kept for undo cannot be the active one (`validate`).
+        for (window.tabs.items) |id| {
+            if (id.eql(tab.id)) break;
+        } else return error.StaleId;
         // A model with windows always names one as focused (`validate`).
         const takes_window = take_window or self.state.focused_window == null;
         const unchanged = tab.focused_pane.eql(pane_id) and
@@ -411,6 +415,26 @@ test "activating a pane shows it without making its window the focused one" {
     // Real focus is what moves the focused window.
     try std.testing.expect(try runtime.focusPane(second.created.pane.?));
     try std.testing.expect(runtime.state.focused_window.?.eql(second_window));
+}
+
+test "a pane of a closed tab kept for undo cannot take focus" {
+    const allocator = std.testing.allocator;
+    var runtime = Runtime.init(allocator);
+    defer runtime.deinit();
+
+    var window = try runtime.prepare(.create_window);
+    defer window.deinit();
+    try window.commit(&runtime);
+    var other_tab = try runtime.prepare(.{ .create_tab = .{ .window = window.created.window.? } });
+    defer other_tab.deinit();
+    try other_tab.commit(&runtime);
+    var close = try runtime.prepare(.{ .detach_tab = window.created.tab.? });
+    defer close.deinit();
+    try close.commit(&runtime);
+
+    try std.testing.expectError(error.StaleId, runtime.focusPane(window.created.pane.?));
+    try std.testing.expectError(error.StaleId, runtime.activatePane(window.created.pane.?));
+    try runtime.state.validate();
 }
 
 test "restore rollback removes only the failed window without allocation" {

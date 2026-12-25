@@ -14552,10 +14552,11 @@ pub const App = struct {
     }
 
     /// The pane `which` names. Pane ids are looked up in the windows first,
-    /// then the tabs' trees (`Registry.findSurfaceById`).
+    /// then the tabs' trees, and one in undo history has nothing to show
+    /// (`Registry.findLiveSurfaceById`).
     fn notificationTargetSurface(self: *App, which: notifications.Present) ?*Surface {
         return switch (which) {
-            .pane => |id| self.registry.findSurfaceById(id),
+            .pane => |id| self.registry.findLiveSurfaceById(id),
             .tab => |tab| if (self.registry.findHostById(tab.window)) |host| host.focusedSurfaceForTab(tab.tab) else null,
             .window => |id| if (self.registry.findHostById(id)) |host| host.activeSurface() else null,
             .primary => self.registry.primarySurface(),
@@ -16779,6 +16780,7 @@ test "win32 the notification panes adapter reports a pane's tab, name, window an
     var entry = w.host.detachTabForUndo(1).?;
     defer entry.dispose(&w.host, .host_destroy) catch {}; // Best-effort test teardown.
     try std.testing.expect(panes.find(panes.ctx, 0x2002).?.tab == null);
+    try std.testing.expectEqual(@as(?u64, null), Presented.id(&w.app, .{ .pane = 0x2002 }));
     try std.testing.expect(try w.host.restoreClosedTabEntry(&entry.payload.close_tab));
     try std.testing.expectEqual(@as(u32, 2), (try Find.tab(panes, 0x2002)).id);
 
