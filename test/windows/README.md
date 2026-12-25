@@ -474,30 +474,9 @@ through the cleanup, and must exit 3 with the guards compared and the failure
 recorded. `-Sabotage acl` gives Everyone a rule on the Run directory once it is
 made, and must exit 2 with nothing compiled or launched.
 
-`flagship/contracts/Contracts.98-ConptyReplyPath.ps1` holds the harness to its
-safety and measurement properties in two ways:
-
-- **Checks and mutations.** It checks each launch's desktop and job, the
-  isolation flags and guards, the bindings' bytes, the step plan, the
-  predictions, the verdicts and the exit policy. It then applies 149 mutations
-  (the council's from rounds 1 to 6, the review bots', and its own). Each must
-  be refused by the whole-file pin and by the pin of every pinned region or
-  function it changes. All but the 39 marked `PinOnly` must also be refused
-  with the pins skipped (`-SkipPins`), so each of those mutations is shown to
-  be refused by a content check too; that does not show every content check
-  is exercised. The 39 are edits only a pin can see, and they must get nothing
-  from the content checks, so the mark stays true. A mutation with `Check`
-  must be refused by that content check itself.
-- **A closed set of pins.** The whole harness and the whole reader are pinned
-  by SHA-256 with LF line ends. Any edit to either fails the contract until its
-  pin there is updated in the same change, so a reviewer sees it. The regions
-  between `# pin-begin:` and `# pin-end:` comments in the harness (the reader
-  list, the whole outer phase, case 7, the driver's results) and the functions
-  the contract lists are pinned as well, only so that a failure names the
-  block that changed. Not pinned, since other harnesses share them:
-  `console-attach-info.c` (case 7's prompt reader),
-  `scripts\windows-harness-history.ps1` (its guard decides exit 3's history
-  branch) and `scripts\dev-windows.cmd` (the helper compile, exit 2).
+`flagship/contracts/Contracts.98-ConptyReplyPath.ps1` checks the harness's safety
+limits: each launch's desktop and job, the isolation flags and guards, no real
+input or clipboard, and the ssh readers' opt-in and hardening.
 
 ## interactive-win11-ime-candidate.ps1
 
@@ -626,8 +605,7 @@ if the child is not older than its parent, and visits each process once:
 Windows reuses process numbers, so a stale `ParentProcessId` can point at a
 newer process, even one below it, and a walk without those rules found a cycle
 in another harness and never returned. `flagship/contracts/Contracts.96-HiddenHarnesses.ps1`
-drives the walk, and the same rule in `hidden-win11-default-shell.ps1`'s
-`Find-Shell`, with a recycled-number process table.
+drives the walk with a recycled-number process table.
 
 ## hidden-win11-list-profiles.ps1
 
@@ -820,10 +798,8 @@ CRLF-terminated line (partial), a line that is not a whole streamed URL with its
 number twice (torn, which also catches a splice of two rows), a record or open
 for no click, a number lower than the one before, and a row 0 that never moved.
 Its 25 controls run before every launch, and `-ControlOnly` runs only them;
-`flagship/contracts/Contracts.98-Pkg23CtrlClick.ps1` runs that, refuses checker
-mutations that would pass a missing or partial record, pins the harness's
-isolation and both sets, and runs the seam check on this checkout's opener and on
-mutations of it. Results are in `pkg23-results.json` (per set its counts,
+`flagship/contracts/Contracts.98-Pkg23CtrlClick.ps1` checks the harness's isolation
+and that it checks the trace seam before it launches. Results are in `pkg23-results.json` (per set its counts,
 dry-click proof and checks; no path, coordinate, command line or environment
 value) and `pkg23-guards.json`, which holds the guards' own values on every run,
 metadata only: the clipboard sequence number and each PowerShell history
@@ -1188,7 +1164,7 @@ probe that starts more than 5 s after its due time, or ends more than 5 s plus
 the 5 s response bound after it, fails `LATE-SAMPLE`; one that starts before it
 fails `EARLY-SAMPLE`; times that do not increase are `MALFORMED`. The driver
 never waits on the copy without a bound. `ci/test_soak_judge.py` holds the judge's controls
-and runs in the checks job; Contracts.98 pins the harness.
+and runs in the checks job; Contracts.98-Soak checks the harness's isolation.
 
 ## gui-hosted-probe.ps1
 
@@ -1605,8 +1581,8 @@ history through `scripts/windows-harness-history.ps1`, and the real
 guard's own clipboard samples and verdict, with no second reading. A clipboard
 sequence of 0 before and after is recorded as unobservable
 (`ClipboardObservable` false in `guards.json`, and the console says so), never
-as held, and does not fail the run. Contracts.98-WorkingSet pins the
-harness, its workload and its run-time checks.
+as held, and does not fail the run. Contracts.98-WorkingSet checks the
+harness's isolation.
 
 ## gui-hidden-runner.ps1 (the hidden-desktop GUI suite)
 
@@ -1940,9 +1916,8 @@ portable copy of `-MeasureRepo`'s receipt-bound measurement build
 `APPDATA`, `TEMP` and `TMP`), admitted as `hidden-win11-working-set.ps1`
 admits it. The admission, the no-follow receipt read, the copy check, the run
 placement, the stray-config check and the argv comparison are that harness's
-functions, copied byte for byte; Contracts.99-FramePacing fails if either copy
-changes alone, and holds the bench's statistics and payload generator and the
-native members #739 hardened the same way. The copy's shell is its config's
+functions, copied byte for byte; change both copies together, and the bench's
+statistics and payload generator the same way. The copy's shell is its config's
 `command = direct:<System32>\cmd.exe /D`. Nothing on its command line sets
 one: the final command line and the copy's own, read back by PID, must each
 split into exactly the expected list, `--config-default-files=false` and
@@ -2274,10 +2249,8 @@ and nothing clears it, so a later read that returns the expected tick
 (`GetLastInputInfo` is not incremental) never undoes an earlier mismatch; a
 poll that reads a mismatch stops the step at once and never reads again.
 Every PowerShell read of the tick goes through one function
-(`Read-FramePacingInputTick`), which latches a mismatch before it returns,
-and the contract fails on any other read in the plain forms it scans for; a
-computed method name, reflection whose name is built up or a concatenated
-native `EntryPoint` gets past that scan. Each run's own `run.json` keeps its
+(`Read-FramePacingInputTick`), which latches a mismatch before it returns.
+Each run's own `run.json` keeps its
 evidence for debugging. `guards.json` takes the shared guard's own clipboard
 samples and verdict, with no second reading. A clipboard sequence of 0 before
 and after is no observation (the clipboard could not be read): `guards.json`
@@ -2468,15 +2441,9 @@ the scratch hosted branch for future native ARM64 runs, with its `windows-2025`
 and `windows-11-arm` runner labels. Add `-HostedMesa` only for the pinned
 1.3.125 to 1.3.137 case.
 
-Run `direct-update-contract.ps1` for static refusal controls and the harness's
-actual verdict functions against synthetic files and receipts. Parse-valid
-here-string, disabled-guard, forged-stub, clipboard, confirmation,
-executable-identity and sidecar mutants must fail; the flagship gate includes it.
-The hosted definition, historical/Mesa/desktop guards and Default positive are
-pinned by executable AST shape. Clipboard-helper admission masks C# strings and
-comments, refuses conditional compilation and requires exact native call counts;
-extra unguarded calls and inert copies fail. The parent's positive counters must
-also equal the helper's own before/after pair.
+The flagship gate runs `direct-update-contract.ps1`, which checks the harness's
+refusals and that every clipboard call sits behind its private-station or
+hosted-runner check.
 Public artifacts should contain only the named JSON receipts, never the raw child logs,
 copied profiles or binaries. The hosted workflow used to gather W10 evidence is
 scratch-only and is not part of this change.
