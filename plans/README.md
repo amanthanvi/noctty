@@ -4,8 +4,9 @@ Working documents for cross-cutting engineering work. Each plan records
 scope, acceptance checks, and completion evidence. Completed plans are
 removed once their evidence lives in merged PRs and releases.
 
-- [2026 competitive roadmap](2026-competitive-roadmap.md), with the
-  research behind it under [wayfinder/](wayfinder/competitive-analysis/map.md)
+- [2026 competitive roadmap](2026-competitive-roadmap.md), which links the
+  research behind it, and the [durable-session
+  spike](wayfinder/competitive-analysis/research/durable-session-spike.md)
 - [Terminal accessibility and Settings theme regression plan](2026-07-23-terminal-accessibility-settings-theme-regression.md)
 - Upstream merges ([policy](../docs/upstream-merge-policy.md)):
   - [v1.4.0 drift report](1b/drift-report.md), with what is still open, beside
