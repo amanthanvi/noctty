@@ -14759,11 +14759,9 @@ const dialog_test = struct {
                 .complete = self.profiles_complete,
                 .saved_not_found = self.profiles_complete and selected == null and self.resolved_label == null,
             };
+            // The items' errdefer above frees them on failure.
             if (reference != null and selected == null) if (self.resolved_label) |label| {
-                result.saved_label = alloc.dupe(u8, label) catch |err| {
-                    result.deinit(alloc);
-                    return err;
-                };
+                result.saved_label = try alloc.dupe(u8, label);
             };
             return result;
         }
