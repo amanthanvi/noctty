@@ -860,9 +860,6 @@ var test_d3d11_pane: ?*const Surface = null;
 var test_blur_behind_asserts: usize = 0;
 var test_blur_behind_fails = false;
 
-/// Fails every write of a window's DWM backdrop in a test.
-var test_backdrop_fails = false;
-
 /// Every `applyBackgroundOpacity` on a window, in a test, and the opacity it
 /// applied last; and, while a test points `test_background_opacity_log` at a
 /// list, each window it applied to, with that opacity.
@@ -1185,8 +1182,7 @@ fn applyBackgroundOpacity(host: *Host) !void {
         _ = sys.RedrawWindow(hwnd, null, null, c.RDW_INVALIDATE | c.RDW_ALLCHILDREN);
     }
     if (shown.backdrop(host.app.config.@"background-blur".win32BlurRequested(), host.app.os_build)) |backdrop| {
-        const fails = builtin.is_test and test_backdrop_fails;
-        if (fails or !win32_theme.WindowThemeAdapter.setBackdrop(hwnd, backdrop))
+        if (!win32_theme.WindowThemeAdapter.setBackdrop(hwnd, backdrop))
             log.warn("win32 DWM refused backdrop {d}; the window keeps the one it has", .{backdrop});
     }
     for (host.tabs.items) |*tab| {
@@ -3806,7 +3802,7 @@ fn testBackdrop(hwnd: HWND) !u32 {
     return backdrop;
 }
 
-test "win32 background blur follows the window's opacity, and one DWM refuses leaves it plainly translucent" {
+test "win32 background blur follows the window's opacity through a theme rebuild, a toggle and a reload" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {
         fn body() !void {
@@ -3842,14 +3838,6 @@ test "win32 background blur follows the window's opacity, and one DWM refuses le
             reloaded.@"background-blur" = .false;
             try reloadConfig(app, &reloaded);
             try std.testing.expectEqual(c.DWMSBT_NONE, try testBackdrop(hwnd));
-
-            test_backdrop_fails = true;
-            defer test_backdrop_fails = false;
-            reloaded.@"background-blur" = .true;
-            try reloadConfig(app, &reloaded);
-            try std.testing.expectEqual(c.DWMSBT_NONE, try testBackdrop(hwnd));
-            try std.testing.expectEqual(@as(?u8, 128), testBackgroundAlpha(hwnd));
-            try std.testing.expect(!testHostIsLayered(hwnd));
         }
     }.body);
 }

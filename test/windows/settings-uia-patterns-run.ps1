@@ -1155,7 +1155,7 @@ try {
             $record.probe = $observed
             Assert-Contract $observed.pass 'UIA pattern/operation/name contract failed.'
             Assert-Contract (-not $observed.offscreen) 'Visible exercised field incorrectly reports UIA IsOffscreen=true.'
-            $disabled = $case[1] -eq 425
+            $disabled = $case[1] -eq 425 -or ($case[1] -eq 410 -and [Environment]::OSVersion.Version.Build -lt 22621)
             Assert-Contract ([bool]$observed.enabled -eq (-not $disabled)) 'Unexpected enabled state.'
             Assert-Contract ((Get-FileHash -LiteralPath $config).Hash -eq $beforeHash) 'UIA operation wrote config before Save.'
             if ($disabled) {

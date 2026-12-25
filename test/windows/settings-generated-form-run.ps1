@@ -519,7 +519,7 @@ try {
                     $cueChecks++
                     if ($case[1] -eq 401) { $absentCueChecks++ }
                 }
-                $disabled = $case[1] -eq 425
+                $disabled = $case[1] -eq 425 -or ($case[1] -eq 410 -and [Environment]::OSVersion.Version.Build -lt 22621)
                 Assert-Contract ([Set91.Native]::IsWindowEnabled($hwnd) -eq (-not $disabled)) "Wrong native enablement: $($case[1])"
                 [void][Set91.Native]::Send($viewport, 0x115, 6, 0)
                 if ([Set91.Native]::FullyClipped($hwnd, $viewport)) {
@@ -537,7 +537,7 @@ try {
                 if ($case[2] -ne 'Button') {
                     Assert-Contract (-not [string]::IsNullOrWhiteSpace([string]$observed.helpText)) "Descriptor HelpText missing: $($case[1])"
                     Assert-Contract ($observed.helpText.Length -gt 30) "Descriptor HelpText lacks field explanation: $($case[1])"
-                    if ($disabled) {
+                    if ($case[1] -eq 425) {
                         Assert-Contract ($observed.helpText -match 'not supported on Windows') "Unsupported reason absent from HelpText: $($case[1])"
                     } else {
                         Assert-Contract ($observed.helpText -match [regex]::Escape($case[5])) "Saved-apply policy absent from HelpText: $($case[1])"

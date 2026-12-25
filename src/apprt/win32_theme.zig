@@ -322,9 +322,6 @@ const WindowThemePolicy = struct {
     immersive_dark: u32,
     caption_color: u32,
     text_color: u32,
-    /// Null for a host, whose backdrop goes with its opacity
-    /// (`window_state.applyBackgroundOpacity`).
-    backdrop_type: ?u32,
     native_controls: NativeControlTheme,
 };
 
@@ -338,19 +335,16 @@ fn windowThemePolicy(
     caption_color: u32,
     text_color: u32,
 ) WindowThemePolicy {
-    const backdrop_type: ?u32 = if (kind == .settings) DWMSBT_NONE else null;
     if (high_contrast) return .{
         .immersive_dark = 0,
         .caption_color = dwm_color_default,
         .text_color = dwm_color_default,
-        .backdrop_type = backdrop_type,
         .native_controls = .system,
     };
     return .{
         .immersive_dark = @intFromBool(is_dark),
         .caption_color = caption_color,
         .text_color = text_color,
-        .backdrop_type = backdrop_type,
         .native_controls = switch (kind) {
             .host => .system,
             .settings => if (is_dark) .explorer_dark else .explorer_light,
@@ -383,6 +377,7 @@ pub const WindowThemeAdapter = struct {
         _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, @ptrCast(&color), @sizeOf(u32));
     }
 
+    /// A host's goes with its opacity (`window_state.applyBackgroundOpacity`).
     /// False when DWM refuses it: the window keeps the backdrop it has.
     pub fn setBackdrop(hwnd: HWND, backdrop_type: u32) bool {
         return DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, @ptrCast(&backdrop_type), @sizeOf(u32)) >= 0;
@@ -396,6 +391,7 @@ pub const WindowThemeAdapter = struct {
             colors.window_bg,
             colors.text,
         ));
+        _ = setBackdrop(hwnd, DWMSBT_NONE);
     }
 
     pub fn applyNativeControl(hwnd: HWND, colors: SettingsColors) void {
@@ -439,7 +435,6 @@ pub const WindowThemeAdapter = struct {
         );
         _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, @ptrCast(&policy.caption_color), @sizeOf(u32));
         _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, @ptrCast(&policy.text_color), @sizeOf(u32));
-        if (policy.backdrop_type) |backdrop_type| _ = setBackdrop(hwnd, backdrop_type);
     }
 };
 
@@ -1202,13 +1197,11 @@ test "window theme policy actively resets sticky DWM state in high contrast" {
     try std.testing.expectEqual(@as(u32, 0), policy.immersive_dark);
     try std.testing.expectEqual(dwm_color_default, policy.caption_color);
     try std.testing.expectEqual(dwm_color_default, policy.text_color);
-    try std.testing.expectEqual(null, policy.backdrop_type);
     try std.testing.expectEqual(NativeControlTheme.system, policy.native_controls);
 }
 
-test "settings window policy explicitly disables system backdrop" {
+test "settings window policy gives native controls the dark theme" {
     const policy = windowThemePolicy(.settings, true, false, 1, 2);
-    try std.testing.expectEqual(DWMSBT_NONE, policy.backdrop_type);
     try std.testing.expectEqual(NativeControlTheme.explorer_dark, policy.native_controls);
 }
 

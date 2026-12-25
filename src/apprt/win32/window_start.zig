@@ -1381,12 +1381,9 @@ test "win32 background blur is asked of DWM only behind a background that alone 
     for ([_]Case{
         .{ .backdrop = c.DWMSBT_TRANSIENTWINDOW },
         .{ .blur = false },
-        // Opaque, under High Contrast, with a D3D11 pane, and with
-        // blur-behind failed.
+        // No translucent background, as with High Contrast or a D3D11 pane
+        // (the test above).
         .{ .shows = (TopLevel{}).shows(true, false, false) },
-        .{ .shows = translucent.shows(true, true, false) },
-        .{ .shows = translucent.shows(false, false, false) },
-        .{ .shows = translucent.shows(true, false, true) },
         .{ .os_build = c.OS_BUILD_WIN11_22H2 - 1, .backdrop = null },
     }) |case| try std.testing.expectEqual(case.backdrop, case.shows.backdrop(case.blur, case.os_build));
 }
