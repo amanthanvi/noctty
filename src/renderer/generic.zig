@@ -459,6 +459,28 @@ fn testFaintReverse(comptime API: type) !void {
     }
 }
 
+test "a background image that fails to upload is dropped" {
+    // Only the fields `uploadBackgroundImage` reads are set: a renderer
+    // needs a GPU to build. The conversion before the upload fails here.
+    const Gl = Renderer(@import("OpenGL.zig"));
+    const r = try std.testing.allocator.create(Gl);
+    defer std.testing.allocator.destroy(r);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    r.alloc = failing.allocator();
+    const data = try r.alloc.alloc(u8, 3);
+    @memset(data, 0);
+    r.bg_image = .{ .pending = .{
+        .width = 1,
+        .height = 1,
+        .pixel_format = .rgb,
+        .data = data.ptr,
+    } };
+
+    r.uploadBackgroundImage();
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(r.bg_image == null);
+}
+
 test "an unfocused split is dimmed after the conversion of a composed frame, and in any other frame" {
     // Only the fields `splitDimPass` reads are set: a renderer needs a GPU
     // to build, and nothing else is read.
@@ -2265,7 +2287,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (comptime supportsImages()) _ = self.images.upload(self.alloc, &self.api);
 
             // Upload the background image to the GPU as necessary.
-            try self.uploadBackgroundImage();
+            self.uploadBackgroundImage();
             if (apprt.runtime == apprt.win32) log.debug("drawFrame background image ready", .{});
 
             // Update per-frame custom shader uniforms.
@@ -2667,7 +2689,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
-        fn uploadBackgroundImage(self: *Self) !void {
+        fn uploadBackgroundImage(self: *Self) void {
             // Make sure our bg image is uploaded if it needs to be.
             if (self.bg_image) |*bg| {
                 if (bg.isUnloading()) {
@@ -2675,7 +2697,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.bg_image = null;
                     return;
                 }
-                if (bg.isPending()) try bg.upload(self.alloc, &self.api);
+                if (bg.isPending()) bg.upload(self.alloc, &self.api) catch |err| {
+                    // An image the GPU cannot take, such as one larger than
+                    // its texture limit, fails on every frame. Draw without it.
+                    log.warn("error uploading background image err={}", .{err});
+                    bg.deinit(self.alloc);
+                    self.bg_image = null;
+                };
             }
         }
 
