@@ -827,6 +827,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `Minimums` in `src/font/Metrics.zig`), a `std.Io.Dir` `openFile` or
   `openFileAbsolute` that means a file (0.17's `allow_directory`, and the
   contract that holds it, `Contracts.22-OpenFileDirectory.ps1`),
+  a `std.Io.File` writer on stdout or stderr (`src/cli/`,
+  `src/process_shared.zig`; `writerStreaming`, not `writer`),
   adding a name to `src/apprt/win32.zig` or to one of its `*_runtime` bags
   (the budget in `win32/facade_budget.zig`, and the facade importer list in
   `Contracts.20-Zig.ps1`), `union(enum)` tests, PowerShell language traps

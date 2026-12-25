@@ -109,8 +109,11 @@ extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 pub fn reportStateInitError(err: anyerror) !void {
     attachParentConsole();
     var buffer: [1024]u8 = undefined;
+    // Streaming, as every CLI writer on stdout or stderr is: a positional one
+    // starts at offset 0 and overwrites what a redirected file already holds
+    // (`>> log.txt`, or two commands sharing one `>`).
     // The global state failed to initialize, so its Io may not exist.
-    var stderr_writer = std.Io.File.stderr().writer(std.Io.Threaded.global_single_threaded.io(), &buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &buffer);
     const stderr = &stderr_writer.interface;
 
     const ErrSet = @TypeOf(err) || error{Unknown};
@@ -173,7 +176,7 @@ fn formatCliActionFailureMessage(
 
 fn writePlainStderr(message: []const u8) bool {
     var buffer: [1024]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(global.io(), &buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(global.io(), &buffer);
     const stderr = &stderr_writer.interface;
     stderr.writeAll(message) catch return false;
     stderr.flush() catch return false;
@@ -297,6 +300,46 @@ test "cli console attach leaves working std handles alone" {
     const before = win32_sys.GetStdHandle(std_out);
     attachParentConsole();
     try std.testing.expectEqual(before, win32_sys.GetStdHandle(std_out));
+}
+
+// A std `File.writer` starts positional at offset 0, so on a stdout or stderr
+// redirected to a file it overwrites what is there (`>>`, two commands in one
+// `( ... ) > file`, `> file 2>&1`). `writerStreaming` writes where the handle
+// is. test/windows/cli-com-forwarder.ps1 shows it end to end under cmd.
+test "cli actions write stdout and stderr as streams" {
+    @setEvalBranchQuota(10_000);
+    inline for (@typeInfo(cli.ghostty.Action).@"enum".field_names) |name| {
+        try expectStreamingStdio(name, @embedFile(comptime @field(cli.ghostty.Action, name).file()));
+    }
+    try expectStreamingStdio("pager", @embedFile("cli/Pager.zig"));
+    try expectStreamingStdio("process_shared", @embedFile("process_shared.zig"));
+
+    // The scan finds what it looks for.
+    try std.testing.expect(positionalStdioLine("a\n    var w = stdout_file" ++ ".writer(global.io(), &buf);\n") == 2);
+}
+
+fn expectStreamingStdio(name: []const u8, source: []const u8) !void {
+    const line = positionalStdioLine(source) orelse return;
+    std.debug.print("{s} line {d}: use writerStreaming for stdout and stderr\n", .{ name, line });
+    return error.PositionalStdioWriter;
+}
+
+/// The first line that opens a positional writer on stdout or stderr.
+fn positionalStdioLine(source: []const u8) ?usize {
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var number: usize = 1;
+    while (lines.next()) |line| : (number += 1) {
+        // Sample code the theme preview draws, not a writer.
+        if (std.mem.indexOf(u8, line, "init.io") != null) continue;
+        for ([_][]const u8{ "stdout()", "stderr()", "stdout", "stderr", "stdout_file", "stderr_file" }) |file| {
+            var rest = line;
+            while (std.mem.indexOf(u8, rest, file)) |at| {
+                rest = rest[at + file.len ..];
+                if (std.mem.startsWith(u8, rest, ".writer(")) return number;
+            }
+        }
+    }
+    return null;
 }
 
 test "cli help output failures get a text output hint" {
