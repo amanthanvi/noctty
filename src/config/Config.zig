@@ -639,8 +639,9 @@ renderer: RendererBackend = .opengl,
 /// include path separators unless it is an absolute pathname.
 ///
 /// The first directory is the `themes` subdirectory of your noctty
-/// configuration directory. This is `$XDG_CONFIG_HOME/noctty/themes` or
-/// `~/.config/noctty/themes`.
+/// configuration directory. This is `%LOCALAPPDATA%\noctty\themes`, or
+/// `$XDG_CONFIG_HOME/noctty/themes` if `XDG_CONFIG_HOME` is set. In portable
+/// mode it is the `themes` folder beside `noctty.exe`.
 ///
 /// The second directory is the `themes` subdirectory of the noctty resources
 /// directory. noctty ships with a multitude of themes that will be installed
@@ -3011,8 +3012,9 @@ keybind: Keybinds = .{},
 @"config-file": RepeatablePath = .{},
 
 /// When this is true, the default configuration file paths will be loaded.
-/// The default configuration file paths are currently only the XDG
-/// config path ($XDG_CONFIG_HOME/noctty/config.ghostty).
+/// The default configuration file is `%LOCALAPPDATA%\noctty\config.ghostty`,
+/// or `$XDG_CONFIG_HOME/noctty/config.ghostty` if `XDG_CONFIG_HOME` is set. In
+/// portable mode it is the `config.ghostty` beside `noctty.exe`.
 ///
 /// If this is false, the default configuration paths will not be loaded.
 /// This is targeted directly at using Ghostty from the CLI in a way
