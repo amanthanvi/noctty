@@ -1,6 +1,6 @@
 # Noctty shell integration for PowerShell 5.1+ / pwsh 7+
 # Emits OSC 133 (command marking) and OSC 7 (current working directory) sequences.
-# noctty-integration-revision: 3
+# noctty-integration-revision: 4
 #   Raise it when a change must not be undone by an older noctty that shares
 #   the installed copy; see src/apprt/win32_powershell_install.zig.
 #
@@ -302,15 +302,20 @@ function global:__ghostty_ssh_target_from_config {
 
     $ssh_user = $null
     $ssh_hostname = $null
+    $ssh_port = $null
 
     foreach ($line in $ConfigLines) {
         if ($line -match '^user\s+(.+)$') {
             $ssh_user = $Matches[1]
         } elseif ($line -match '^hostname\s+(.+)$') {
             $ssh_hostname = $Matches[1]
+        } elseif ($line -match '^port\s+(.+)$') {
+            $ssh_port = $Matches[1]
         }
 
-        if (-not [string]::IsNullOrEmpty($ssh_user) -and -not [string]::IsNullOrEmpty($ssh_hostname)) {
+        if (-not [string]::IsNullOrEmpty($ssh_user) -and
+            -not [string]::IsNullOrEmpty($ssh_hostname) -and
+            -not [string]::IsNullOrEmpty($ssh_port)) {
             break
         }
     }
@@ -318,8 +323,14 @@ function global:__ghostty_ssh_target_from_config {
     if ([string]::IsNullOrEmpty($ssh_hostname)) { return $null }
 
     $target = $ssh_hostname
+    # Each port can be a different machine, so the cache keeps one that is
+    # not 22 as a suffix.
+    if (-not [string]::IsNullOrEmpty($ssh_port) -and $ssh_port -ne '22') {
+        if ($target.Contains(':')) { $target = "[$target]" }
+        $target = "${target}:$ssh_port"
+    }
     if (-not [string]::IsNullOrEmpty($ssh_user)) {
-        $target = "$ssh_user@$ssh_hostname"
+        $target = "$ssh_user@$target"
     }
 
     return [pscustomobject]@{

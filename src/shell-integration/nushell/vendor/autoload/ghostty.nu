@@ -26,11 +26,20 @@ export module ghostty {
       let ssh_cfg = ^ssh -G ...$args
         | lines
         | parse "{key} {value}"
-        | where key in ["user" "hostname"]
+        | where key in ["user" "hostname" "port"]
         | select key value
         | transpose -rd
-        | default {user: $env.USER hostname: "localhost"}
-      let ssh_id = $"($ssh_cfg.user)@($ssh_cfg.hostname)"
+        | default {user: $env.USER hostname: "localhost" port: "22"}
+      # Each port can be a different machine, so the cache keeps one that is
+      # not 22 as a suffix.
+      let ssh_dest = if $ssh_cfg.port == "22" {
+        $ssh_cfg.hostname
+      } else if ":" in $ssh_cfg.hostname {
+        $"[($ssh_cfg.hostname)]:($ssh_cfg.port)"
+      } else {
+        $"($ssh_cfg.hostname):($ssh_cfg.port)"
+      }
+      let ssh_id = $"($ssh_cfg.user)@($ssh_dest)"
 
       if (^$ghostty "+ssh-cache" $ssh_id | complete | $in.exit_code == 0) {
         $ssh_env.TERM = "xterm-ghostty"

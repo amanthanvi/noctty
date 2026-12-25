@@ -95,6 +95,7 @@
     if (has-value $features ssh-terminfo) {
       var ssh-user = ""
       var ssh-hostname = ""
+      var ssh-port = ""
 
       # Parse ssh config
       for line [((external ssh) -G $@args)] {
@@ -106,8 +107,10 @@
             set ssh-user = $ssh-value
           } elif (eq $ssh-key hostname) {
             set ssh-hostname = $ssh-value
+          } elif (eq $ssh-key port) {
+            set ssh-port = $ssh-value
           }
-          if (and (not-eq $ssh-user "") (not-eq $ssh-hostname "")) {
+          if (and (not-eq $ssh-user "") (not-eq $ssh-hostname "") (not-eq $ssh-port "")) {
             break
           }
         }
@@ -115,7 +118,16 @@
 
       if (not-eq $ssh-hostname "") {
         var ghostty = $E:GHOSTTY_BIN_DIR/"noctty"
-        var ssh-target = $ssh-user"@"$ssh-hostname
+        var ssh-target = $ssh-hostname
+        # Each port can be a different machine, so the cache keeps one that is
+        # not 22 as a suffix.
+        if (and (not-eq $ssh-port "") (not-eq $ssh-port 22)) {
+          if (str:contains $ssh-target ":") {
+            set ssh-target = "["$ssh-target"]"
+          }
+          set ssh-target = $ssh-target":"$ssh-port
+        }
+        set ssh-target = $ssh-user"@"$ssh-target
 
         # Check if terminfo is already cached: the positional query exits 0 on
         # a match. Its output is discarded: a match prints the entry, and the

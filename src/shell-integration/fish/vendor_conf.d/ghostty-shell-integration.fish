@@ -136,6 +136,7 @@ function __ghostty_setup --on-event fish_prompt -d "Setup ghostty integration"
             if contains ssh-terminfo $features
                 set -l ssh_user
                 set -l ssh_hostname
+                set -l ssh_port
 
                 for line in (command ssh -G $argv 2>/dev/null)
                     set -l parts (string split ' ' -- $line)
@@ -145,15 +146,26 @@ function __ghostty_setup --on-event fish_prompt -d "Setup ghostty integration"
                                 set ssh_user $parts[2]
                             case hostname
                                 set ssh_hostname $parts[2]
+                            case port
+                                set ssh_port $parts[2]
                         end
-                        if test -n "$ssh_user"; and test -n "$ssh_hostname"
+                        if test -n "$ssh_user"; and test -n "$ssh_hostname"; and test -n "$ssh_port"
                             break
                         end
                     end
                 end
 
                 if test -n "$ssh_hostname"
-                    set -l ssh_target "$ssh_user@$ssh_hostname"
+                    set -l ssh_target "$ssh_hostname"
+                    # Each port can be a different machine, so the cache keeps
+                    # one that is not 22 as a suffix.
+                    if test -n "$ssh_port"; and test "$ssh_port" != 22
+                        if string match -q -- '*:*' "$ssh_target"
+                            set ssh_target "[$ssh_target]"
+                        end
+                        set ssh_target "$ssh_target:$ssh_port"
+                    end
+                    set ssh_target "$ssh_user@$ssh_target"
 
                     # Check if terminfo is already cached
                     if test -x "$GHOSTTY_BIN_DIR/noctty"; and "$GHOSTTY_BIN_DIR/noctty" +ssh-cache "$ssh_target" >/dev/null 2>&1

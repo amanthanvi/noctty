@@ -159,19 +159,26 @@ if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
 
     # Install terminfo on remote host if needed
     if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-terminfo* ]]; then
-      builtin local ssh_key ssh_value ssh_user ssh_hostname
+      builtin local ssh_key ssh_value ssh_user ssh_hostname ssh_port
 
       while IFS=' ' read -r ssh_key ssh_value; do
         case "$ssh_key" in
         user) ssh_user="$ssh_value" ;;
         hostname) ssh_hostname="$ssh_value" ;;
+        port) ssh_port="$ssh_value" ;;
         esac
-        [[ -n "$ssh_user" && -n "$ssh_hostname" ]] && break
+        [[ -n "$ssh_user" && -n "$ssh_hostname" && -n "$ssh_port" ]] && break
       done < <(builtin command ssh -G "$@" 2>/dev/null)
 
       if [[ -n "$ssh_hostname" ]]; then
         builtin local ssh_target="$ssh_hostname"
-        [[ -n "$ssh_user" ]] && ssh_target="${ssh_user}@${ssh_hostname}"
+        # Each port can be a different machine, so the cache keeps one that
+        # is not 22 as a suffix.
+        if [[ -n "$ssh_port" && "$ssh_port" != 22 ]]; then
+          [[ "$ssh_target" == *:* ]] && ssh_target="[${ssh_target}]"
+          ssh_target="${ssh_target}:${ssh_port}"
+        fi
+        [[ -n "$ssh_user" ]] && ssh_target="${ssh_user}@${ssh_target}"
 
         # Check if terminfo is already cached
         if __ghostty_ssh_cache "$ssh_target" >/dev/null 2>&1; then

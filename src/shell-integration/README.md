@@ -388,7 +388,8 @@ wraps `ssh` and runs the remote session with `TERM=xterm-256color` by default.
 `ssh-env` also sends `COLORTERM`, `TERM_PROGRAM`, and `TERM_PROGRAM_VERSION`
 and sets `COLORTERM=truecolor` for the SSH process. When `ssh-terminfo` is
 enabled, the wrapper checks `noctty +ssh-cache` for the resolved
-`user@hostname` from `ssh -G`; cached hosts use `TERM=xterm-ghostty`.
+`user@hostname` from `ssh -G` (`user@hostname:port` when the port is not 22);
+cached hosts use `TERM=xterm-ghostty`.
 
 PowerShell intentionally does not auto-install remote terminfo. The POSIX
 scripts can pipe `infocmp` through SSH and reuse a control socket for the final
