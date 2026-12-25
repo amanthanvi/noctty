@@ -2548,10 +2548,8 @@ keybind: Keybinds = .{},
 
 /// The theme to use for the windows. Valid values:
 ///
-///   * `auto` - Determine the theme based on the configured terminal
-///      background color. This has no effect if the "theme" configuration
-///      has separate light and dark themes. In that case, the behavior
-///      of "auto" is equivalent to "system".
+///   * `auto` - The same as `system` in the Windows-only fork. Upstream
+///     Ghostty picks the theme from the configured terminal background color.
 ///   * `system` - Use the system theme.
 ///   * `light` - Use the light theme regardless of system theme.
 ///   * `dark` - Use the dark theme regardless of system theme.
