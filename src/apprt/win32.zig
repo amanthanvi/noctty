@@ -12697,8 +12697,11 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                     }
                                 }
                             },
+                            // One tab a press: the focus moves on to the
+                            // next tab, and a held Delete repeats there.
                             .close => {
-                                if (v.closeTabFromStrip(index)) return 0;
+                                if ((lParamBits(lParam) & c.KF_REPEAT) != 0 or
+                                    v.closeTabFromStrip(index)) return 0;
                             },
                         }
                     } else if (wParam == c.VK_SPACE) {

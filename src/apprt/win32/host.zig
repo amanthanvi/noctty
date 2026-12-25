@@ -4591,10 +4591,9 @@ pub const Host = struct {
         if (index >= self.tabs.items.len) return false;
         const tab = &self.tabs.items[index];
         const surface = tab.focusedSurface() orelse return false;
-        // Delete on a focused background tab destroys the focused button;
-        // the keyboard stays in the tab strip rather than jumping away.
-        const button_focused = index != self.active_tab and
-            tab.button_hwnd != null and sys.GetFocus() == tab.button_hwnd;
+        // Delete on a focused tab destroys the focused button; the keyboard
+        // stays in the tab strip rather than jumping away.
+        const button_focused = tab.button_hwnd != null and sys.GetFocus() == tab.button_hwnd;
         const tab_count = self.tabs.items.len;
         const closed = self.app.closeTab(.{ .surface = surface.core() }, .this) catch |err| {
             log.warn("tab close failed err={}", .{err});
@@ -13853,6 +13852,17 @@ test "win32 the tab strip's own keys keep the keyboard on the strip" {
             _ = sys.SendMessageW(other, c.WM_KEYDOWN, c.VK_SPACE, 0);
             _ = sys.SendMessageW(other, c.WM_KEYUP, c.VK_SPACE, 0);
             try std.testing.expectEqual(@as(usize, 0), host.active_tab);
+
+            // Delete closes the active tab, and its repeat closes no other.
+            keyboard.set(&(@as([256]u8, @splat(0))));
+            _ = sys.SetFocus(button);
+            fixture.core_app.deleteSurface(first);
+            _ = sys.SendMessageW(button, c.WM_KEYDOWN, c.VK_DELETE, 0);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+            const next = host.tabs.items[host.active_tab].button_hwnd.?;
+            try std.testing.expectEqual(@as(?HWND, next), sys.GetFocus());
+            _ = sys.SendMessageW(next, c.WM_KEYDOWN, c.VK_DELETE, c.KF_REPEAT);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
         }
     }.body);
 }
