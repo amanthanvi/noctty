@@ -60,6 +60,7 @@ const no_effect = "Has no effect on Windows.";
 const gtk_only = "Has no effect on Windows: it belongs to the Linux GTK runtime, which this build does not have. It is kept so a shared config file still loads.";
 
 pub const windows_notes = [_]WindowsNote{
+    .{ .key = "language", .note = no_effect ++ " noctty's interface is only in English." },
     .{ .key = "background-blur", .note = "Has no effect on Windows: no window here can show a blur behind it. Setting it logs a warning." },
     .{ .key = "link-previews", .note = "On Windows, links open, but no preview pops up." },
     .{ .key = "bell-features", .note = "On Windows, the border feature has no effect; the others work." },
@@ -69,6 +70,7 @@ pub const windows_notes = [_]WindowsNote{
     .{ .key = "resize-overlay-position", .note = no_effect },
     .{ .key = "resize-overlay-duration", .note = no_effect },
     .{ .key = "quick-terminal-space-behavior", .note = no_effect },
+    .{ .key = "window-colorspace", .note = no_effect ++ " Colors are always sRGB." },
     .{ .key = "accent-follow-system", .note = "Retired: it has no effect. The tab strip no longer uses an accent colour; the active tab takes the terminal's background instead. It is kept so a config file that sets it still loads." },
     .{ .key = "window-subtitle", .note = no_effect },
     .{ .key = "window-step-resize", .note = no_effect },

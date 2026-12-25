@@ -185,7 +185,8 @@ pub const compatibility = std.StaticStringMap(
 /// Warning: This setting cannot be reloaded at runtime. To change the language
 /// you must fully restart noctty.
 ///
-/// Supported in the Windows-only fork.
+/// This has no effect in the Windows-only fork, whose interface is only in
+/// English.
 /// Available since 1.3.0.
 language: ?[:0]const u8 = null,
 
@@ -1630,6 +1631,9 @@ link: RepeatableLink = .{},
 /// for hyperlinks created with the OSC 8 sequence (in this case, the link text
 /// can differ from the link destination).
 ///
+/// This has no effect in the Windows-only fork: links open, but no preview
+/// is shown.
+///
 /// Available since: 1.2.0
 @"link-previews": LinkPreviews = .true,
 
@@ -2463,6 +2467,9 @@ keybind: Keybinds = .{},
 /// focused window. If no window was previously focused, the default font size
 /// will be used. If this is false, the default font size specified in the
 /// configuration `font-size` will be used.
+///
+/// This has no effect in the Windows-only fork: a new window or tab starts
+/// with the configured `font-size`.
 @"window-inherit-font-size": bool = true,
 
 /// Configure a preference for window decorations. This setting specifies
@@ -2573,7 +2580,7 @@ keybind: Keybinds = .{},
 ///   * `srgb` - Interpret colors in the sRGB color space. This is the default.
 ///   * `display-p3` - Interpret colors in the Display P3 color space.
 ///
-/// Supported in the Windows-only fork.
+/// This has no effect in the Windows-only fork: colors are always sRGB.
 @"window-colorspace": WindowColorspace = .srgb,
 
 /// The initial window size. This size is in terminal grid cells by default.
@@ -2759,6 +2766,8 @@ keybind: Keybinds = .{},
 ///                     subsequently resized.
 ///
 /// The default is `after-first`.
+///
+/// This has no effect in the Windows-only fork.
 @"resize-overlay": ResizeOverlay = .@"after-first",
 
 /// If resize overlays are enabled, this controls the position of the overlay.
@@ -2773,6 +2782,8 @@ keybind: Keybinds = .{},
 ///   * `bottom-right`
 ///
 /// The default is `center`.
+///
+/// This has no effect in the Windows-only fork.
 @"resize-overlay-position": ResizeOverlayPosition = .center,
 
 /// If resize overlays are enabled, this controls how long the overlay is
@@ -2806,6 +2817,8 @@ keybind: Keybinds = .{},
 /// The maximum value is `584y 49w 23h 34m 33s 709ms 551µs 615ns`. Any
 /// value larger than this will be clamped to the maximum value.
 ///
+/// This has no effect in the Windows-only fork.
+///
 /// Available since 1.0.0
 @"resize-overlay-duration": Duration = .{ .duration = 750 * std.time.ns_per_ms },
 
@@ -2815,6 +2828,8 @@ keybind: Keybinds = .{},
 /// and bring the window to front.
 ///
 /// Default is false.
+///
+/// This has no effect in the Windows-only fork.
 @"focus-follows-mouse": bool = false,
 
 /// Whether to allow programs running in the terminal to read/write to the
