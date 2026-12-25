@@ -10100,6 +10100,9 @@ const settings_search_max_width: i32 = 280;
 const settings_action_bar_height: i32 = 64;
 const settings_action_padding: i32 = settings_metrics.space_6;
 const settings_action_gap: i32 = settings_metrics.space_4;
+/// The least room the prompt's question gets beside its buttons, enough for
+/// any one of its words: with less the buttons stack below it.
+const settings_prompt_min_width: i32 = 96;
 const settings_field_label_height: i32 = settings_metrics.space_6;
 const settings_label_control_gap: i32 = settings_metrics.space_2;
 const settings_field_label_offset: i32 = settings_metrics.space_7;
@@ -10200,7 +10203,7 @@ fn promptActionRowGeometry(available_width: i32, available_height: i32, dpi: u32
     const preferred_height = scaleForDpi(settings_control_height, dpi);
     const button_count: i32 = if (discard) 2 else 3;
     const preferred_total = preferred_first + preferred_second + preferred_third + (button_count - 1) * gap;
-    if (available_width >= preferred_total) return .{
+    if (available_width >= preferred_total + gap + scaleForDpi(settings_prompt_min_width, dpi)) return .{
         .first_x = available_width - preferred_total,
         .first_width = preferred_first,
         .second_x = available_width - preferred_total + if (discard) @as(i32, 0) else preferred_first + gap,
@@ -12835,6 +12838,9 @@ test "settings action bar pins normal conflict prompt and stacked actions" {
         );
         try std.testing.expect(bar.bar_height > 0);
         try std.testing.expect(bar.actions_top + bar.actions.button_height <= bar.bar_height);
+        // The question has room for its words beside the buttons, or the
+        // whole pane above them.
+        if (!bar.actions.stacked) try std.testing.expect(bar.actions.first_x - capped.px(settings_action_gap) >= capped.px(settings_prompt_min_width));
         try std.testing.expectEqual(client.bottom - bar.bar_height - capped.px(settings_pane_padding), viewport_bottom);
     }
 
