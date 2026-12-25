@@ -14617,6 +14617,11 @@ pub fn windowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callcon
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
 
+        c.WM_WINHOSTTY_CAPTURE_LOST => {
+            if (surface) |v| v.releaseLostButtons();
+            return 0;
+        },
+
         0x8050, 0x8051, 0x8052, 0x8053, 0x8054, 0x8058 => { // Test-only renderer lifecycle actions.
             if (build_config.renderer_test_tools and build_config.d3d11) {
                 if (surface) |v| {

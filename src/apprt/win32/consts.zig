@@ -225,6 +225,10 @@ pub const WM_WINHOSTTY_RENDERER_SWITCHED = WM_APP + 17;
 pub const WM_WINHOSTTY_TAB_MOVE = WM_APP + 18;
 /// WPARAM identifies the banner revision, LPARAM the invoked child button.
 pub const WM_WINHOSTTY_BANNER_INVOKE = WM_APP + 19;
+/// A pane lost the mouse capture with a button down
+/// (`Surface.mouseCaptureLost`). Posted: the capture can change in a sent
+/// message, below a call that holds the renderer mutex.
+pub const WM_WINHOSTTY_CAPTURE_LOST = WM_APP + 20;
 
 pub const PM_NOREMOVE: UINT = 0x0000;
 pub const PM_REMOVE: UINT = 0x0001;
