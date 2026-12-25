@@ -1771,7 +1771,8 @@ record still counts), with one exception: an accounted `noctty.com` whose
 command line went unread because it had exited still accounts for the exact
 child `noctty.exe` it forwarded, when that child's own arguments were read and
 kept the argument rule, since `noctty.com` forwards its command line verbatim
-(council no-seat N7);
+(council no-seat N7; for a pair that both exited unread, see the second run
+below);
 and a `cmd.exe` whose command line was not read fails whether or not it had
 exited. Such a joiner is no evidence either way: what was not read was not
 checked (its image, or a noctty's argument rule). Any other failure, or an exit
@@ -1788,6 +1789,17 @@ argument rule is excused when that read failed on its exit, but the shell
 rule, a command-line rule too, applies and fails a short-lived `cmd.exe`
 whose command line went unread. Only a joiner whose class-27 read failed too counts in
 `imageUnreadExited`.
+
+**The one second run.** When a `noctty.com` and the `noctty.exe` it forwarded
+both exited before either command line was read, nothing says what the
+`noctty.exe` was given, so it stays unaccounted (`nocttyArgvUnreadExited` 2,
+`nocttyUnaccounted` 1). If that is the leaf's only failure
+(`onlyUnreadPairs` in the process verdict, `inconclusive` on the leaf), the
+runner prints a notice and runs that leaf once more in a new directory and a
+new copy. The second run must hold every rule. The leaf's receipt is the second
+run's, with the whole first one under `firstAttempt`. A stray process, a
+refused argument, a file outside the copy, a live unread process or any other
+failure beside the pair gets no second run.
 
 **The real-input module.** `scripts/interactive-win11-realinput.ps1`
 (`InteractiveWin11RealInput`) holds the input and foreground calls. Window-lib

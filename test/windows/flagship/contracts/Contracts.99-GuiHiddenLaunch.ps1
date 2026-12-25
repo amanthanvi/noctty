@@ -988,6 +988,98 @@ foreach ($live in @(
     if ($verdict.passed -or $verdict[$live.Counter] -ne 1) { throw "The process verdict passed $($live.Name), or did not count it." }
 }
 
+# ---- (9g) a noctty.com and the noctty.exe it forwarded, both exited before either command line was read (hosted runs
+# 51118687051 and 51656716653, in shell-command: nocttyArgvUnreadExited 2, nocttyUnaccounted 1, every other rule held).
+# The verdict still fails it, and says so when that is its only failure. The pair here is the hosted one: a terminal
+# shell's CLI (500) and its child (710).
+$guiUnreadCli = & $guiRow 500 'noctty.com' 400 50 -Exited $true
+$guiUnreadChild = & $guiRow 710 'noctty.exe' 500 71 -Exited $true
+$guiPair = { param($Cli = $guiUnreadCli, $Child = $guiUnreadChild, [object[]] $Extra = @())
+    @($guiGoodRows | ForEach-Object { if ($_.Pid -eq 500) { $Cli } elseif ($_.Pid -eq 710) { $Child } else { $_ } }) + @($Extra) }
+$guiPairVerdict = & $guiVerdict (& $guiPair) 11 1
+if ($guiPairVerdict.passed -or $guiPairVerdict.onlyUnreadPairs -ne $true -or $guiPairVerdict.nocttyArgvUnreadExited -ne 2 -or $guiPairVerdict.nocttyUnaccounted -ne 1) {
+    throw 'The process verdict passed an unread pair, or did not name it as its only failure.'
+}
+if ((& $guiVerdict $guiGoodRows 11 1).onlyUnreadPairs -ne $false) { throw 'The process verdict named an unread pair in a clean leaf.' }
+$guiStrayVerdict = $null
+foreach ($other in @(
+        @{ Name = 'a stray noctty.exe that exited unread, alone'; Rows = (& $guiWith @((& $guiRow 930 'noctty.exe' 100 93 -Exited $true))); Total = 12 }
+        @{ Name = 'a stray noctty.exe that exited unread, beside a pair'; Rows = (& $guiPair -Extra @((& $guiRow 930 'noctty.exe' 100 93 -Exited $true))); Total = 12 }
+        @{ Name = 'a pair whose CLI the leaf started itself'; Rows = (& $guiWith @((& $guiRow 900 'noctty.com' 100 90 -Exited $true), (& $guiRow 910 'noctty.exe' 900 91 -Exited $true))); Total = 13 }
+        @{ Name = 'a noctty.exe the pair''s child started'; Rows = (& $guiPair -Extra @((& $guiRow 720 'noctty.exe' 710 72 -Exited $true))); Total = 12 }
+        @{ Name = 'a child whose arguments break the rule'; Rows = (& $guiPair -Child (& $guiRow 710 'noctty.exe' 500 71 -Argv @('noctty', '+new-window'))); Total = 11 }
+        @{ Name = 'a live child whose command line was not read'; Rows = (& $guiPair -Child (& $guiRow 710 'noctty.exe' 500 71)); Total = 11 }
+        @{ Name = 'a child older than its CLI'; Rows = (& $guiPair -Child (& $guiRow 710 'noctty.exe' 500 49 -Exited $true)); Total = 11 }
+        @{ Name = 'a child outside the copy'; Rows = (& $guiPair -Child (& $guiRow 710 'noctty.exe' 500 71 -Exited $true -InCopy $false)); Total = 11 }
+        @{ Name = 'a CLI outside the copy'; Rows = (& $guiPair -Cli (& $guiRow 500 'noctty.com' 400 50 -Exited $true -InCopy $false)); Total = 11 }
+        @{ Name = 'a pair whose CLI reuses an accounted CLI''s PID'; Rows = (& $guiWith @((& $guiRow 950 'noctty.com' 400 95 -Argv @('noctty', '+help')), (& $guiRow 950 'noctty.com' 100 98 -Exited $true), (& $guiRow 970 'noctty.exe' 950 99 -Exited $true))); Total = 14 }
+        @{ Name = 'a joiner the reader could not open, beside a pair'; Rows = (& $guiPair -Extra @((& $guiRow 800 $null 0 0 -OpenFailed $true))); Total = 12 }
+        @{ Name = 'a cmd without /D, beside a pair'; Rows = (& $guiPair -Extra @((& $guiRow 410 'cmd.exe' 200 41 $true $true $true $false))); Total = 12 }
+    )) {
+    $verdict = & $guiVerdict $other.Rows $other.Total 1
+    if ($verdict.passed -or $verdict.onlyUnreadPairs) { throw "The process verdict passed $($other.Name), or named an unread pair as its only failure." }
+    if ($null -eq $guiStrayVerdict) { $guiStrayVerdict = $verdict }
+}
+& {
+    . ([scriptblock]::Create((Get-GuiContractFunctionText $guiRunnerAst 'Invoke-GuiHiddenLeafAttempts')))
+    # The leaf's own judgement, its three statements run as they stand: `inconclusive` is the unread pair with every
+    # other rule of the leaf held. Each rule broken alone fails the leaf and leaves it no second run.
+    $leafAst = $guiRunnerAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-GuiHiddenLeaf' }, $true)
+    $judgement = @($leafAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        ($n.Left.Extent.Text -ceq '$othersHeld' -or ($n.Left.Extent.Text -cin @('$record.passed', '$record.inconclusive') -and $n.Right.Extent.Text.StartsWith('$othersHeld -and ', [StringComparison]::Ordinal))) }, $true))
+    if (($judgement.Left.Extent.Text -join ' ') -cne '$othersHeld $record.passed $record.inconclusive') { throw 'The leaf must judge itself in three statements.' }
+    $judge = [scriptblock]::Create(($judgement.Extent.Text -join "`n"))
+    $leafRecordOf = { param($Processes, [string] $Broken, $Value)
+        $timedOut = $false; $exitCode = 0; $defaultWindows = 0; $defaultWalkFailed = $false; $policy = [ordered]@{ held = $true }
+        $record = [ordered]@{ leaf = 'shell-command'; processes = $Processes; receipt = [ordered]@{ valid = $true; realInputLoaded = $false }; appUnchanged = $true
+            cliUnchanged = $true; conptyUnchanged = $true; reparsePoints = 0; watchFaulted = $false; watchStopped = $true }
+        if ($Broken) { . ([scriptblock]::Create("$Broken = `$Value")) }
+        . $judge
+        return $record
+    }
+    $clean = & $guiVerdict $guiGoodRows 11 1
+    foreach ($broken in @(
+            @('$timedOut', $true), @('$exitCode', 1), @('$defaultWindows', 1), @('$defaultWalkFailed', $true), @('$policy.held', $false),
+            @('$record.receipt.valid', $false), @('$record.receipt.realInputLoaded', $true), @('$record.appUnchanged', $false), @('$record.cliUnchanged', $false),
+            @('$record.conptyUnchanged', $false), @('$record.reparsePoints', 1), @('$record.watchFaulted', $true), @('$record.watchStopped', $false)
+        )) {
+        if ((& $leafRecordOf $clean $broken[0] $broken[1]).passed -or (& $leafRecordOf $guiPairVerdict $broken[0] $broken[1]).inconclusive) {
+            throw "A leaf passed, or got a second run, with $($broken[0]) $($broken[1])."
+        }
+    }
+    # The second run, with the leaf itself replaced by queued records.
+    $queue = [System.Collections.Generic.Queue[object]]::new()
+    $roots = [System.Collections.Generic.List[string]]::new()
+    function Invoke-GuiHiddenLeaf($Leaf, [string] $Bin, $Build, [string] $RunRoot, [string] $RoleControl) { $roots.Add($RunRoot); return $queue.Dequeue() }
+    foreach ($case in @(
+            @{ Name = 'a clean leaf'; Runs = @($clean); Ran = 1; Passed = $true }
+            @{ Name = 'a stray noctty'; Runs = @($guiStrayVerdict, $clean); Ran = 1; Passed = $false }
+            @{ Name = 'an unread pair, then a clean run'; Runs = @($guiPairVerdict, $clean); Ran = 2; Passed = $true }
+            @{ Name = 'an unread pair twice'; Runs = @($guiPairVerdict, $guiPairVerdict, $clean); Ran = 2; Passed = $false }
+            @{ Name = 'an unread pair, then a stray noctty'; Runs = @($guiPairVerdict, $guiStrayVerdict, $clean); Ran = 2; Passed = $false }
+            @{ Name = 'an unread pair in a role-dump leaf'; Runs = @($guiPairVerdict, $clean); Ran = 1; Passed = $false; RoleDump = $true }
+        )) {
+        $queue.Clear(); $roots.Clear()
+        foreach ($run in $case.Runs) { $queue.Enqueue((& $leafRecordOf $run)) }
+        $record = Invoke-GuiHiddenLeafAttempts -Leaf ([pscustomobject]@{ id = 'shell-command'; roleDump = [bool]$case.RoleDump }) -Bin 'bin' -Build @{} -RunRoot 'work' -RoleControl '' 6> $null
+        if ($roots.Count -ne $case.Ran -or $record.passed -ne $case.Passed) { throw "$($case.Name): the leaf ran $($roots.Count) times and passed is $($record.passed)." }
+        if ($case.Ran -eq 1) { if ($record.Contains('firstAttempt')) { throw "$($case.Name): one run recorded a first attempt." }; continue }
+        # Both runs are in the one receipt, and the second had a directory of its own.
+        $receiptPath = Join-Path ([IO.Path]::GetTempPath()) "noctty-gui-attempts-$([guid]::NewGuid().ToString('N')).json"
+        try {
+            $rejected = Write-GuiHiddenRecord $record $receiptPath
+            $receipt = [IO.File]::ReadAllText($receiptPath) | ConvertFrom-Json
+        }
+        finally { Remove-Item -LiteralPath $receiptPath -Force -ErrorAction SilentlyContinue }
+        if (($roots -join ' ') -cne 'work work-2' -or $rejected -ne 0 -or $receipt.passed -ne $case.Passed -or $receipt.firstAttempt.passed -ne $false -or
+            $receipt.firstAttempt.processes.onlyUnreadPairs -ne $true -or $receipt.firstAttempt.processes.nocttyUnaccounted -ne 1) { throw "$($case.Name): the receipt does not hold both runs." }
+    }
+    # The suite loop runs every leaf through it.
+    $calls = @(Get-NamedCommands -Ast $guiRunnerAst -Name 'Invoke-GuiHiddenLeaf')
+    $loops = @(Get-NamedCommands -Ast $guiRunnerAst -Name 'Invoke-GuiHiddenLeafAttempts')
+    if ($calls.Count -ne 2 -or $loops.Count -ne 1) { throw 'The suite must run each leaf once through Invoke-GuiHiddenLeafAttempts, which runs it at most twice.' }
+}
+
 # ---- (9c) the reader's exit checks on real processes (OpenJoiner, ExitedBy and the reads they judge), its pin and
 # stop predicates (Pinned, GoneBeforeStop), the call sites that use them, and the negative control through the runner's
 # own JobWatch: a live joiner it may not open (a DACL that grants this user only SYNCHRONIZE, QUERY_LIMITED_INFORMATION
