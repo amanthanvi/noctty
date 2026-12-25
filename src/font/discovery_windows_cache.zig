@@ -268,7 +268,10 @@ fn readNames(alloc: Allocator, r: *std.Io.Reader) ![]const [:0]const u8 {
     // Each takes at least its terminator.
     if (count > r.bufferedLen()) return error.InvalidCache;
     const result = try alloc.alloc([:0]const u8, count);
-    for (result) |*name| name.* = try readName(r);
+    for (result) |*name| {
+        name.* = try readName(r);
+        if (name.len == 0) return error.InvalidCache;
+    }
     return result;
 }
 

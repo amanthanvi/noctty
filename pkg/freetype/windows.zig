@@ -8,10 +8,10 @@ const alloc = std.heap.c_allocator;
 /// A file mapped read-only as a FreeType stream. This is what FreeType does
 /// with a path itself, but it opens the file with CreateFileA.
 pub const MappedFile = struct {
-    /// Map the file at `path`, which is UTF-8. The stream's close function
+    /// Map the file at `path`, which is WTF-8. The stream's close function
     /// frees it.
     pub fn open(path: []const u8) Error!*c.FT_StreamRec {
-        const path_w = std.unicode.utf8ToUtf16LeAllocZ(alloc, path) catch |err| switch (err) {
+        const path_w = std.unicode.wtf8ToWtf16LeAllocZ(alloc, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.CannotOpenResource,
         };

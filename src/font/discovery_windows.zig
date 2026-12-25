@@ -923,32 +923,36 @@ pub const Windows = struct {
         return name;
     }
 
-    /// Read a name from the face's name table, if present.
+    /// Read a name from the face's name table, if it has one we can use.
     fn sfntName(
         alloc: Allocator,
         face: freetype.Face,
         name_id: u16,
     ) error{OutOfMemory}!?[:0]const u8 {
-        const count = face.getSfntNameCount();
-        if (count == 0) return null;
-
-        var entries_buf: [16]SfntNameEntry = undefined;
-        var entries_len: usize = 0;
-        for (0..count) |i| {
-            if (entries_len >= entries_buf.len) break;
+        var entries: std.ArrayListUnmanaged(SfntNameEntry) = .empty;
+        defer entries.deinit(alloc);
+        for (0..face.getSfntNameCount()) |i| {
             const name = face.getSfntName(i) catch continue;
             if (name.name_id != name_id) continue;
             if (name.string == null) continue;
-            entries_buf[entries_len] = .{
+            try entries.append(alloc, .{
                 .platform_id = @intCast(name.platform_id),
                 .encoding_id = @intCast(name.encoding_id),
                 .language_id = @intCast(name.language_id),
                 .string = name.string[0..name.string_len],
-            };
-            entries_len += 1;
+            });
         }
 
-        return try pickSfntName(alloc, entries_buf[0..entries_len]);
+        const decoded = try pickSfntName(alloc, entries.items) orelse return null;
+        if (usableName(decoded)) return decoded;
+        alloc.free(decoded);
+        return null;
+    }
+
+    /// Whether a name from the name table can go into a record. The cache
+    /// leaves a whole file out for one name it refuses.
+    fn usableName(name: []const u8) bool {
+        return name.len > 0 and Cache.validName(name);
     }
 
     /// The face's `Record.localized_families`, each once and without the
@@ -976,9 +980,7 @@ pub const Windows = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidUtf16 => continue,
             };
-            const wanted = name.len > 0 and
-                // The cache leaves a whole file out for one name it refuses.
-                Cache.validName(name) and
+            const wanted = usableName(name) and
                 !std.ascii.eqlIgnoreCase(name, family_name) and
                 !std.ascii.eqlIgnoreCase(name, typographic_family orelse "") and
                 !containsName(names.items, name);
