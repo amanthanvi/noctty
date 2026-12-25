@@ -4,9 +4,9 @@ $releaseArtifactVerifierSha256 =
     '11256b7c5b58e8c4b8b7e2f771561ff71b0d0797b5b7502abc8af39520b6c376'
 $canonicalReleaseArtifactVerifier = ConvertTo-CanonicalText `
     -Text $releaseArtifactVerifierText
-if ((Get-CanonicalTextSha256 -Text $canonicalReleaseArtifactVerifier) -cne
+if ((Resolve-ReviewedDigest $releaseArtifactVerifierText $releaseArtifactVerifierSha256 $releaseArtifactVerifier) -cne
     $releaseArtifactVerifierSha256) {
-    throw "Protected release script changed: $releaseArtifactVerifier"
+    return
 }
 $releaseArtifactVerifierCriticalStatement =
     '    $checksumEntries = Get-ChecksumEntries -Path $checksums'

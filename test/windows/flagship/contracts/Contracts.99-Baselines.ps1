@@ -57,7 +57,7 @@ foreach ($baselinePath in Get-ChildItem -LiteralPath (Join-Path $root 'baselines
         }
         if (-not [string]::IsNullOrWhiteSpace($reviewedDigest) -and
             $artifact.sha256 -cne $reviewedDigest) {
-            throw "Reviewed baseline manifest digest drifted: $($artifact.path)"
+            throw "Reviewed baseline manifest digest drifted: $($artifact.path) (Contracts.99-Baselines.ps1 has $reviewedDigest, baselines/$($baselinePath.Name) has $($artifact.sha256))"
         }
         $actualHash = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
         $expectedHash = if ([string]::IsNullOrWhiteSpace($reviewedDigest)) {
@@ -66,7 +66,7 @@ foreach ($baselinePath in Get-ChildItem -LiteralPath (Join-Path $root 'baselines
             $reviewedDigest
         }
         if ($actualHash -cne $expectedHash) {
-            throw "Frozen baseline hash mismatch: $($artifact.path)"
+            throw "Frozen baseline hash mismatch: $($artifact.path) (pinned $expectedHash, found $actualHash). Review the diff; if it is meant, set the found value in Contracts.99-Baselines.ps1 and baselines/$($baselinePath.Name)."
         }
     }
 }
