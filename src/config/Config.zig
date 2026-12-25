@@ -5350,13 +5350,17 @@ test "default config files: an edit to the edit-target takes effect on reload" {
             try home_dir.writeFile(std.testing.io, .{ .sub_path = file.path, .data = file.content });
         }
         if (case.linked) |folder| {
+            // A junction, which needs no privilege.
             try home_dir.createDirPath(std.testing.io, folder);
-            home_dir.symLink(std.testing.io, folder, "noctty", .{ .is_directory = true }) catch |err| switch (err) {
-                // No symlink privilege.
-                error.AccessDenied, error.PermissionDenied => continue,
-                else => return err,
-            };
+            try home_dir.createDirPath(std.testing.io, "noctty");
+            const link = try std.fs.path.join(alloc, &.{ home, "noctty" });
+            defer alloc.free(link);
+            const nt_target = try std.fmt.allocPrint(alloc, "\\??\\{s}\\{s}", .{ home, folder });
+            defer alloc.free(nt_target);
+            try internal_os.local_path.test_links.junction(alloc, link, nt_target);
         }
+        // The link goes first, as a link, so the cleanup does not follow it.
+        defer if (case.linked != null) home_dir.deleteDir(std.testing.io, "noctty") catch {};
 
         // What a launch does first, including writing the template when
         // nothing exists.
