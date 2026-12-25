@@ -203,6 +203,11 @@ fn mainServer(init: std.process.Init.Minimal) !void {
     };
     try server.serveStringMessage(.zig_version, builtin.zig_version_string);
 
+    // noctty: errors only, in every shard. The tested roots set this in an
+    // unnamed test, which quiets only the process that runs it. Terminal mode
+    // sets .warn before each test.
+    testing.log_level = .err;
+
     while (true) {
         const hdr = try server.receiveMessage();
         switch (hdr.tag) {
