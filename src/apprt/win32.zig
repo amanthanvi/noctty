@@ -5412,21 +5412,15 @@ test "split-divider-color recolors the pane gap" {
     }
 }
 
-/// One notice for a setting Win32 cannot honour, shared by startup and the
+/// One notice for a setting this Windows cannot honour, shared by startup and the
 /// config-change path so the two cannot drift. Not a config diagnostic: the
 /// value parses and other platforms honour it.
-pub fn logBackgroundBlurUnsupported() void {
+pub fn logBackgroundBlurUnsupported(os_build: u32) void {
+    if (os_build >= c.OS_BUILD_WIN11_22H2) return;
     log.warn(
         "background-blur requires Windows 11 build 22621 or later; background-opacity remains available",
         .{},
     );
-}
-
-/// Whether this Windows build accepts `DWMWA_SYSTEMBACKDROP_TYPE` at all.
-/// Older builds reject the attribute with `E_INVALIDARG`, so the write is
-/// skipped there rather than failing on every theme apply.
-fn supportsDwmSystemBackdropAttribute(os_build: u32) bool {
-    return os_build >= c.OS_BUILD_WIN11_22H2;
 }
 
 pub fn configuredHostWindowPosition(config: *const configpkg.Config) ?struct { x: i32, y: i32 } {
@@ -5645,7 +5639,7 @@ test "TABLINE the active tab's label reads on mid-tone terminal backgrounds" {
     try std.testing.expectEqual(rgb(0, 0, 0), readableOn(rgb(0x40, 0x40, 0x40), rgb(0x77, 0x77, 0x77), 21));
 }
 
-pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *const configpkg.Config, os_build: u32) void {
+pub fn applyDwmTheme(hwnd: HWND, theme: *const ThemeColors, config: *const configpkg.Config) void {
     const caption_color = titlebarCaptionColor(theme, config);
     const text_color = titlebarTextColor(theme, config);
     win32_theme.WindowThemeAdapter.applyHost(
@@ -5654,8 +5648,6 @@ pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *co
         isHighContrastActive(),
         caption_color,
         text_color,
-        if (config.@"background-blur".win32BlurRequested()) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE,
-        supportsDwmSystemBackdropAttribute(os_build),
     );
 }
 
@@ -23879,73 +23871,6 @@ test "win32 quitTimerDelayMs rounds up to the next millisecond" {
     try std.testing.expectEqual(@as(UINT, 1501), quitTimerDelayMs(.{
         .duration = (1500 * std.time.ns_per_ms) + 1,
     }));
-}
-
-test "win32 supportsDwmSystemBackdropAttribute gates unsupported builds" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-
-    try std.testing.expect(!supportsDwmSystemBackdropAttribute(c.OS_BUILD_WIN10_22H2));
-    try std.testing.expect(!supportsDwmSystemBackdropAttribute(c.OS_BUILD_WIN11_21H2));
-    try std.testing.expect(supportsDwmSystemBackdropAttribute(c.OS_BUILD_WIN11_22H2));
-}
-
-test "win32 host backdrop enables Acrylic and clears it when blur is disabled" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-    // `windowThemePolicy` forces `DWMSBT_NONE` on its own under High
-    // Contrast, so on such a machine this assertion would hold even with the
-    // old `DWMSBT_TABBEDWINDOW` argument restored. Skip rather than pass
-    // vacuously; the accessibility override has its own coverage in
-    // `win32_theme.zig`.
-    if (isHighContrastActive()) return error.SkipZigTest;
-
-    // Read-only: writing DWM theme attributes stays private to
-    // `win32_theme.zig`, so the seed below goes through `WindowThemeAdapter`.
-    const dwm = struct {
-        const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
-        extern "dwmapi" fn DwmGetWindowAttribute(HWND, u32, *anyopaque, u32) callconv(.winapi) i32;
-    };
-
-    const hwnd = try createTestHostWindow();
-    defer _ = sys.DestroyWindow(hwnd);
-
-    const theme = darkTheme();
-
-    // Seed the attribute with the value the pre-fix build asked for, so a
-    // pass cannot come from `DWMSBT_NONE` merely being the system default.
-    win32_theme.WindowThemeAdapter.applyHost(
-        hwnd,
-        theme,
-        false,
-        win32_theme.dwm_color_default,
-        win32_theme.dwm_color_default,
-        c.DWMSBT_TABBEDWINDOW,
-        true,
-    );
-
-    // A Windows build that does not know the attribute rejects both the seed
-    // and this query; there is nothing to assert there.
-    var backdrop: u32 = 0xFFFF_FFFF;
-    if (dwm.DwmGetWindowAttribute(
-        hwnd,
-        dwm.DWMWA_SYSTEMBACKDROP_TYPE,
-        @ptrCast(&backdrop),
-        @sizeOf(u32),
-    ) != 0) return error.SkipZigTest;
-    try std.testing.expectEqual(c.DWMSBT_TABBEDWINDOW, backdrop);
-
-    var config: configpkg.Config = .{};
-    config.@"background-opacity" = 0.85;
-    for ([_]configpkg.Config.BackgroundBlur{ .true, .false, .{ .radius = 20 }, .{ .radius = 0 } }) |blur| {
-        config.@"background-blur" = blur;
-        applyDwmThemeWithBuild(hwnd, &theme, &config, c.OS_BUILD_WIN11_22H2);
-        try std.testing.expectEqual(@as(i32, 0), dwm.DwmGetWindowAttribute(
-            hwnd,
-            dwm.DWMWA_SYSTEMBACKDROP_TYPE,
-            @ptrCast(&backdrop),
-            @sizeOf(u32),
-        ));
-        try std.testing.expectEqual(if (blur.enabled()) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE, backdrop);
-    }
 }
 
 test "win32 configuredHostWindowPosition requires both coordinates" {
