@@ -1084,6 +1084,11 @@ pub const App = struct {
     /// unavailable, in which case progress continues to render only in
     /// the window title/status text.
     taskbar_progress: ?win32_taskbar_progress.TaskbarProgress = null,
+    /// `syncTaskbarButton` is in its `ITaskbarList3` call, which can wait on
+    /// Explorer and let a message another process sent run. A `WM_CLOSE`
+    /// then waits for the message loop (`hostWindowProc`): closing the window
+    /// there would free the Host under every caller of the sync.
+    taskbar_posting: bool = false,
     /// The desktop and taskbar that own all ready buttons.
     taskbar_shell: ?win32_taskbar_progress.Shell = null,
     /// The registered `TaskbarButtonCreated` message, which Explorer sends a
@@ -8265,7 +8270,10 @@ pub const App = struct {
         const state_name = if (report) |value| @tagName(value.state) else "remove";
         std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host.id, state_name, @tagName(attention) });
         const host_id = host.id;
+        const outer_posting = self.taskbar_posting;
+        self.taskbar_posting = true;
         const applied = taskbar.apply(hwnd, report);
+        self.taskbar_posting = outer_posting;
         // `apply` can wait on Explorer, and a message sent to this thread
         // meanwhile can close this window and free its host
         // (`App.removeHost`). Find it again before recording the result.
