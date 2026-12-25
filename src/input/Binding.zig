@@ -2197,8 +2197,6 @@ pub const Trigger = struct {
         if (self.mods.ctrl) try writer.writeAll("ctrl+");
         if (self.mods.alt) try writer.writeAll("alt+");
         if (self.mods.shift) try writer.writeAll("shift+");
-        if (self.mods.caps_lock) try writer.writeAll("caps_lock+");
-        if (self.mods.num_lock) try writer.writeAll("num_lock+");
 
         // Key
         switch (self.key) {

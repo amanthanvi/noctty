@@ -56,9 +56,10 @@ pub const Row = struct {
 /// A binding as the config's binding set tells bindings apart: its table, its
 /// flags, its keys, each with its whole modifier value (`Trigger.foldedEqual`),
 /// and its actions in order (`Action.equal`, floats aside: `actionEql`). Its
-/// text does not do: `ctrl+a` and `ctrl+A`, one binding, are written apart.
-/// Copied into the model's arena, so a rebuild can compare its bindings with
-/// the last one's.
+/// text does not do: it prints only Super, Ctrl, Alt and Shift
+/// (`Trigger.format`), so `caps_lock+ctrl+f12` and `ctrl+f12`, two bindings,
+/// are written the same. Copied into the model's arena, so a rebuild can
+/// compare its bindings with the last one's.
 pub const Identity = struct {
     table: []const u8 = "",
     flags: Binding.Flags = .{},
@@ -378,7 +379,7 @@ test "keybinds every action has documentation the list shows as plain text" {
     }
 }
 
-test "keybinds a binding with a lock modifier is a binding of its own, and its text names the modifier" {
+test "keybinds a binding with a lock modifier is a binding of its own, though its text is another's" {
     const alloc = std.testing.allocator;
     var config = try Config.default(alloc);
     defer config.deinit();
@@ -394,12 +395,10 @@ test "keybinds a binding with a lock modifier is a binding of its own, and its t
     var model: Model = .{};
     defer model.deinit();
     try model.build(alloc, &config.keybind, &defaults.keybind);
-    // Two bindings, with two ids, each copied as the config line it is.
+    // Two bindings, which the config file writes the same way (the lock
+    // modifier is not printed), with two ids.
     try std.testing.expectEqual(@as(usize, 2), model.rows.len);
-    for (model.rows) |row| try std.testing.expectEqualStrings(
-        if (row.identity.keys[0].mods.caps_lock) "keybind = ctrl+caps_lock+f12=new_tab" else "keybind = ctrl+f12=new_tab",
-        row.entry,
-    );
+    for (model.rows) |row| try std.testing.expectEqualStrings("keybind = ctrl+f12=new_tab", row.entry);
     try std.testing.expect(model.rows[0].id != model.rows[1].id);
     try std.testing.expect(!model.rows[0].identity.eql(model.rows[1].identity));
     // The defaults have one of them, and lack the other.
@@ -415,10 +414,7 @@ test "keybinds a binding with a lock modifier is a binding of its own, and its t
     defer bare_model.deinit();
     try bare_model.build(alloc, &bare.keybind, null);
     try std.testing.expectEqual(@as(usize, 2), bare_model.rows.len);
-    for (bare_model.rows) |row| try std.testing.expectEqualStrings(
-        if (row.identity.keys[0].mods.caps_lock) "keybind = caps_lock+f12=reset" else "keybind = f12=reset",
-        row.entry,
-    );
+    for (bare_model.rows) |row| try std.testing.expectEqualStrings("keybind = f12=reset", row.entry);
     try std.testing.expect(!bare_model.rows[0].identity.eql(bare_model.rows[1].identity));
     try std.testing.expect(bare_model.rows[0].identity.keys[0].mods.caps_lock != bare_model.rows[1].identity.keys[0].mods.caps_lock);
     // Two ids, and a rebuild gives each binding its own again: a first build
@@ -465,7 +461,8 @@ test "keybinds a rebuild keeps a binding's id, and gives it to no other binding"
     try model.build(alloc, &only_locked.keybind, null);
     try std.testing.expectEqual(@as(usize, 1), model.rows.len);
     try std.testing.expectEqual(locked, model.rows[0].id);
-    // Replaced by the plain one: a new id, neither of the others.
+    // Replaced by the plain one, written the same: a new id, neither of
+    // the others.
     var only_plain = try Config.default(alloc);
     defer only_plain.deinit();
     try only_plain.keybind.parseCLI(only_plain._arena.?.allocator(), "clear");
