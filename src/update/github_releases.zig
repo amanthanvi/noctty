@@ -1896,7 +1896,7 @@ pub fn takePortableUpdateFailure(alloc: Allocator) !?[]u8 {
 fn setPortableFailureEnvironment(alloc: Allocator, err: anyerror) !void {
     const value = try alloc.dupeSentinel(u8, @errorName(err), 0);
     defer alloc.free(value);
-    if (internal_os.setenv(portable_failure_env, value) < 0) return error.EnvironmentUpdateFailed;
+    if (internal_os.setenv(portable_failure_env, value) != 0) return error.EnvironmentUpdateFailed;
 }
 
 pub fn confirmPortableUpdateStartup(
