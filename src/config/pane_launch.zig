@@ -6,13 +6,14 @@
 //!
 //! `Config.parseManuallyHook` and `consumeManuallyHook` hand each argument to
 //! `note` and `consume`, which keep the command line's accepted `--command=`,
-//! `--initial-command=` and `--default-profile=`, which layer set `command`,
-//! where each `profile-*` line was read and the `--elevated-profile-env=`
-//! values. `finalize`, which `Config.finalize` calls, checks the profile fields
-//! and references, puts the command line's launch values back over the files
-//! read after it, resolves `default-profile`, else the automatic default,
-//! through a machine (`windows_shell.ReferenceHost`, or `fixtures.Machine` in
-//! tests), and puts the elevated profile's variables over `env`.
+//! `--initial-command=`, `--single-instance=` and `--default-profile=`, which
+//! layer set `command`, where each `profile-*` line was read and the
+//! `--elevated-profile-env=` values. `finalize`, which `Config.finalize`
+//! calls, checks the profile fields and references, puts the command line's
+//! launch values back over the files read after it, resolves
+//! `default-profile`, else the automatic default, through a machine
+//! (`windows_shell.ReferenceHost`, or `fixtures.Machine` in tests), and puts
+//! the elevated profile's variables over `env`.
 //! `useRecovery` (Safe Recovery, before `Config.finalize`) sets the `command`
 //! safe mode runs.
 //!
@@ -104,9 +105,12 @@ pub const Stamp = struct {
 ///   `initial-command` (`-e`) and no profile;
 /// - `windowed()`: whether the pane opens in a window, whose list `listed`
 ///   reads;
+/// - `listComplete()`: whether that list is complete. A saved key that an
+///   incomplete one lacks is looked up by itself, through `shell_host`;
 /// - `listed(key)`: that window's profile for `key`, or null;
 /// - `discover(alloc)`: every profile, listed for a pane with no window
-///   (discovery starts WSL probes); `prepare` frees the list;
+///   (discovery starts WSL probes, and leaves out the SSH hosts, which a
+///   restore never opens); `prepare` frees the list;
 /// - `automatic(alloc)`: the automatic default command.
 ///
 /// A key `default-profile` resolved to is answered from the config, with no
@@ -165,9 +169,18 @@ fn startRestored(pane: *Config, saved: ?[]const u8, context: anytype) !Stamp {
     // would run the wrong command.
     pane.@"initial-command" = null;
     // Only its own profile leaves its key on the pane: a later split of the
-    // restored pane would look a refused one up again.
+    // restored pane would look a refused one up again. One that Visual Studio
+    // did not answer for leaves its key too, or the next save would lose it.
+    var unavailable: ?[]const u8 = null;
     if (saved) |key| {
-        if (try startSavedKey(pane, key, context)) |stamp| return .{ .key = key, .user = stamp.user };
+        const started = startSavedKey(pane, key, context) catch |err| switch (err) {
+            error.VisualStudioUnavailable => failed: {
+                unavailable = key;
+                break :failed null;
+            },
+            else => |e| return e,
+        };
+        if (started) |stamp| return .{ .key = key, .user = stamp.user };
     }
     // Restore never connects over SSH by itself: with an SSH
     // `default-profile` the pane gets the automatic shell, in place of the
@@ -175,9 +188,11 @@ fn startRestored(pane: *Config, saved: ?[]const u8, context: anytype) !Stamp {
     // without its profile).
     if (defaultApplies(pane, context.first) and defaultProfile(pane).?.kind == .ssh) {
         setAutomaticCommand(pane, .automatic, try context.automatic(pane._arena.?.allocator()));
-        return .{};
+        return .{ .key = unavailable };
     }
-    return try startDefault(pane, false, context.first);
+    var stamp = try startDefault(pane, false, context.first);
+    if (unavailable) |key| stamp.key = key;
+    return stamp;
 }
 
 /// A Session Layout pane's own profile, by its saved key: `default-profile`'s
@@ -190,17 +205,32 @@ fn startRestored(pane: *Config, saved: ?[]const u8, context: anytype) !Stamp {
 fn startSavedKey(pane: *Config, key: []const u8, context: anytype) !?Stamp {
     if (std.ascii.startsWithIgnoreCase(key, "ssh:")) return null;
     if (defaultProfileForKey(pane, key)) |profile| return try startSaved(pane, profile);
-    if (context.windowed()) return try startSaved(pane, (try context.listed(key)) orelse return null);
+    if (context.windowed()) {
+        if (try context.listed(key)) |profile| return try startSaved(pane, profile);
+        return try startUnlisted(pane, key, context.listComplete(), context);
+    }
     // The allocator the pane's arena was made on (`Config.shallowClone`; the
     // app's, for `apprt.surface.newConfig`): the list is freed before this
     // returns, and the Stamp borrows nothing from it.
     const alloc = pane._arena.?.child_allocator;
     const profiles = try context.discover(alloc);
-    defer windows_shell.deinitProfiles(alloc, profiles);
-    for (profiles) |*profile| {
+    defer windows_shell.deinitProfiles(alloc, profiles.profiles);
+    for (profiles.profiles) |*profile| {
         if (windows_shell.profileKeyEquals(profile.*, key)) return try startSaved(pane, profile);
     }
-    return null;
+    return try startUnlisted(pane, key, profiles.complete, context);
+}
+
+/// A saved key the list lacks: gone when the list is complete. When WSL or
+/// Visual Studio did not answer in time it may still be there, so it is
+/// looked up by itself, which starts a distribution without asking WSL;
+/// `error.VisualStudioUnavailable` when Visual Studio fails that too.
+fn startUnlisted(pane: *Config, key: []const u8, complete: bool, context: anytype) !?Stamp {
+    if (complete) return null;
+    const alloc = pane._arena.?.child_allocator;
+    var profile = (try windows_shell.resolveProfileReference(alloc, key, &.{}, context.shell_host)) orelse return null;
+    defer profile.deinit(alloc);
+    return try startSaved(pane, &profile);
 }
 
 fn startSaved(pane: *Config, profile: *const windows_shell.Profile) !?Stamp {
@@ -217,13 +247,25 @@ pub fn defaultApplies(config: *const Config, first: bool) bool {
     return !(config.@"initial-command" != null and first);
 }
 
+/// Whether the process's first pane runs an `initial-command` (`-e`) that
+/// names its own directory (`wsl.exe --cd <dir>`). It wins over the
+/// `working-directory` setting, whose home is a Windows folder unless
+/// `command` runs WSL too.
+pub fn initialCommandNamesDirectory(config: *const Config, first: bool) bool {
+    const command = config.@"initial-command" orelse return false;
+    return first and windows_shell.wslNamesDirectory(command);
+}
+
 /// `default-profile`'s launch, for a pane nothing chose one for. The load
 /// made the profile's command the default `command`; this gives the pane the
 /// rest of it, as a pick from the picker gets it, except that with no
 /// `profile-working-directory` the directory the ordinary rules gave stays,
 /// as for `command`.
 fn startDefault(pane: *Config, named_directory: bool, first: bool) !Stamp {
-    if (!defaultApplies(pane, first)) return .{};
+    if (!defaultApplies(pane, first)) {
+        if (!named_directory and initialCommandNamesDirectory(pane, first)) pane.@"working-directory" = .inherit;
+        return .{};
+    }
     const profile = defaultProfile(pane).?;
     const directory = pane.@"working-directory";
     var stamp = try startProfile(pane, profile);
@@ -301,9 +343,9 @@ fn hardenSsh(pane: *Config) !void {
 
 /// What `arg` sets of the launch, read before the field parse
 /// (`Config.parseManuallyHook` calls this first): the command line's accepted
-/// `--command=`, `--initial-command=` and `--default-profile=`, the files'
-/// `default-profile`, which layer set `command`, and where a profile line was
-/// read.
+/// `--command=`, `--initial-command=`, `--single-instance=` and
+/// `--default-profile=`, the files' `default-profile`, which layer set
+/// `command`, and where a profile line was read.
 pub fn note(config: *Config, alloc: Allocator, arg: []const u8, iter: anytype) Allocator.Error!void {
     // Only a value the field parse takes changes `command` (and so which layer
     // set it, and what `finalize` puts back); a refused one leaves all of
@@ -318,6 +360,13 @@ pub fn note(config: *Config, alloc: Allocator, arg: []const u8, iter: anytype) A
         if ((try cli.Location.fromIter(iter, alloc)) == .cli) {
             if (try takenCliValue(config, "initial-command", arg)) |value| {
                 config._launch.initial_command_cli = try alloc.dupeSentinel(u8, value, 0);
+            }
+        }
+    }
+    if (std.mem.startsWith(u8, arg, "--single-instance=")) {
+        if ((try cli.Location.fromIter(iter, alloc)) == .cli) {
+            if ((try takenCliValue(config, "single-instance", arg)) != null) {
+                config._launch.single_instance_cli = config.@"single-instance";
             }
         }
     }
@@ -760,9 +809,9 @@ fn recordProfilePlace(config: *Config, alloc: Allocator, arg: []const u8, iter: 
     }
 }
 
-/// `--command=` and `--initial-command=` from the command line once every
-/// layer has been read, over a `command` or `initial-command` line in an
-/// included file (read after the command line). What was kept is the last
+/// `--command=`, `--initial-command=` and `--single-instance=` from the
+/// command line once every layer has been read, over a line of the same key in
+/// an included file (read after the command line). What was kept is the last
 /// value the field parse took (`takenCliValue`), so a later one it refused
 /// does not replace it.
 fn finalizeCliLaunch(config: *Config) Allocator.Error!void {
@@ -773,6 +822,7 @@ fn finalizeCliLaunch(config: *Config) Allocator.Error!void {
         }
     }
     if (config._launch.initial_command_cli) |value| _ = try applyCliValue(config, "initial-command", value);
+    if (config._launch.single_instance_cli) |value| config.@"single-instance" = value;
     finalizeECommand(config);
 }
 
@@ -946,6 +996,13 @@ pub const Ledger = struct {
     command_cli: ?[:0]const u8 = null,
     initial_command_cli: ?[:0]const u8 = null,
 
+    /// `--single-instance=` on the command line, applied again in `finalize`
+    /// like those two: a jump-list profile link and Explorer's "Open noctty
+    /// here" ask for a process of their own, because a running noctty takes
+    /// no profile and no UNC folder from another process. An `-e` with a
+    /// command clears it too.
+    single_instance_cli: ?Config.GtkSingleInstance = null,
+
     /// `--elevated-profile-env=KEY=VALUE` on the command line, which
     /// `new_window_elevated:user:<id>` passes for each of the profile's
     /// variables. `finalize` puts them over `env` once every config file has
@@ -982,6 +1039,7 @@ pub const Ledger = struct {
             .default_profile_file = default_profile_file,
             .command_cli = command_cli,
             .initial_command_cli = initial_command_cli,
+            .single_instance_cli = self.single_instance_cli,
             .profile_places = profile_places,
         };
     }
@@ -1077,10 +1135,13 @@ pub const fixtures = struct {
     /// often `prepare` asked for a list.
     pub const Context = struct {
         first: bool = false,
+        shell_host: Machine = .{},
         /// The profiles the pane's window lists; null for no window.
         window: ?[]const windows_shell.Profile = null,
         /// What a discovery lists.
         discovered: []const windows_shell.Profile = &.{},
+        /// False: a probe timed out, so either list may lack profiles.
+        complete: bool = true,
         listed_count: usize = 0,
         discover_count: usize = 0,
 
@@ -1098,9 +1159,13 @@ pub const fixtures = struct {
             return null;
         }
 
-        pub fn discover(self: *Context, alloc: Allocator) ![]windows_shell.Profile {
+        pub fn listComplete(self: *const Context) bool {
+            return self.complete;
+        }
+
+        pub fn discover(self: *Context, alloc: Allocator) !windows_shell.ProfileDiscovery {
             self.discover_count += 1;
-            return try windows_shell.cloneProfiles(alloc, self.discovered);
+            return .{ .profiles = try windows_shell.cloneProfiles(alloc, self.discovered), .complete = self.complete };
         }
 
         pub fn automatic(_: *const Context, _: Allocator) !Command {
@@ -1222,25 +1287,28 @@ test "default-profile gives way to a command from any layer, and says so only fo
     }
 
     // An included file is read after the command line, but the command
-    // line's command and initial command still win over its lines: a
-    // jump-list link's resets hold, so the profile runs.
+    // line's command, initial command and single-instance still win over its
+    // lines: a jump-list link's resets hold, so the profile runs, and in a
+    // process of its own.
     {
         var cfg = try fixtures.load(alloc, .{
             .file = profile ++ "default-profile = py\n",
-            .argv = &.{ "--command=", "--initial-command=" },
-            .include = "command = vim.exe\ninitial-command = other.exe\n",
+            .argv = &.{ "--single-instance=false", "--command=", "--initial-command=" },
+            .include = "command = vim.exe\ninitial-command = other.exe\nsingle-instance = true\n",
         });
         defer cfg.deinit();
         try testing.expect(cfg._diagnostics.empty());
         try testing.expectEqualStrings("user:py", cfg._launch.default_profile.?.key);
         try testing.expect(nocttyCommand(&cfg) != null);
         try testing.expect(cfg.@"initial-command" == null);
+        try testing.expectEqual(Config.GtkSingleInstance.false, cfg.@"single-instance");
         // And after a rebuild for a conditional state (a theme).
         cfg._conditional_set.insert(.theme);
         var replayed = (try cfg.changeConditionalState(.{ .theme = .dark })).?;
         defer replayed.deinit();
         try testing.expectEqualStrings("user:py", replayed._launch.default_profile.?.key);
         try testing.expect(replayed.@"initial-command" == null);
+        try testing.expectEqual(Config.GtkSingleInstance.false, replayed.@"single-instance");
         // A copy keeps them.
         var copy = try cfg.clone(alloc);
         defer copy.deinit();
@@ -2232,6 +2300,11 @@ test "prepare: a fresh pane runs default-profile's profile, except the first pan
         // pane of it runs the profile.
         .{ .default = "py", .argv = &.{ "-e", "vim.exe" }, .first = true },
         .{ .default = "py", .argv = &.{ "-e", "vim.exe" }, .key = "user:py", .line = true, .directory = "D:\\pinned" },
+        // A directory that command names wins over the setting's, not over
+        // one the launch named.
+        .{ .argv = &.{ "-e", "wsl.exe", "--cd", "/srv" }, .first = true, .directory = "" },
+        .{ .argv = &.{ "-e", "wsl.exe", "--cd", "/srv" }, .first = true, .named_directory = true },
+        .{ .argv = &.{ "-e", "wsl.exe", "--cd", "/srv" } },
         // A directory the launch named wins over the pinned one.
         .{ .default = "py", .named_directory = true, .key = "user:py", .line = true },
         // A wsl.exe profile in home keeps `.home`, which gives `--cd ~`.
@@ -2632,6 +2705,9 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         line: ?[]const u8 = null,
         listed: usize = 0,
         discovered_count: usize = 0,
+        /// Whether the list has every profile, and Visual Studio answers.
+        complete: bool = true,
+        visual_studio_answers: bool = true,
     };
     for ([_]Row{
         // Its own profile, by the saved key, whose case it keeps; in home.
@@ -2647,6 +2723,14 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         // Visual Studio's, hidden or not, with and without a window.
         .{ .config = &plain, .saved = "vs:6bb7cfd9:pwsh", .window = &window, .key = "vs:6bb7cfd9:pwsh", .directory = home, .listed = 1 },
         .{ .config = &plain, .saved = "VS:6BB7CFD9:CMD", .window = null, .discovered = vs, .key = "VS:6BB7CFD9:CMD", .directory = home, .line = vs_cmd_line, .discovered_count = 1 },
+        // A distribution that WSL was too slow to list still starts; one
+        // missing from a complete list is gone.
+        .{ .config = &plain, .saved = "wsl:Ubuntu", .window = null, .complete = false, .key = "wsl:Ubuntu", .directory = "~", .discovered_count = 1 },
+        .{ .config = &plain, .saved = "wsl:Ubuntu", .window = &window, .complete = false, .key = "wsl:Ubuntu", .directory = "~", .listed = 1 },
+        .{ .config = &plain, .saved = "wsl:Ubuntu", .window = &window, .key = null, .listed = 1 },
+        // While Visual Studio does not answer, the pane runs the default
+        // profile and keeps its key for the next restore.
+        .{ .config = &cfg, .saved = "vs:6bb7cfd9:pwsh", .window = null, .complete = false, .visual_studio_answers = false, .key = "vs:6bb7cfd9:pwsh", .directory = "D:\\pinned", .line = "cmd.exe /k py", .discovered_count = 1 },
         // SSH: refused by its prefix in any case before any lookup (an exact
         // SSH lookup misses a case variant), and by its kind after one.
         .{ .config = &plain, .saved = "ssh:prod", .window = &window, .key = null },
@@ -2661,7 +2745,13 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         var pane = try testPane(alloc, row.config);
         defer pane.deinit();
         // The first pane: `-e`'s command does not run in a restored one.
-        var context: fixtures.Context = .{ .first = true, .window = row.window, .discovered = row.discovered };
+        var context: fixtures.Context = .{
+            .first = true,
+            .shell_host = .{ .visual_studio_answers = row.visual_studio_answers },
+            .window = row.window,
+            .discovered = row.discovered,
+            .complete = row.complete,
+        };
         const stamp = try prepare(&pane, .{ .restored = row.saved }, &context);
         testing.expectEqualStrings(row.key orelse "", stamp.key orelse "") catch |err| {
             std.debug.print("restore of {s}\n", .{row.saved orelse "(none)"});

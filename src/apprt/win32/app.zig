@@ -6395,6 +6395,7 @@ pub const App = struct {
         host: ?*Host,
         /// The process's first pane, which runs `initial-command` (`-e`).
         first: bool,
+        shell_host: windows_shell.ReferenceHost = .{},
 
         pub fn windowed(self: LaunchContext) bool {
             return self.host != null;
@@ -6405,8 +6406,14 @@ pub const App = struct {
             return try host.profileForKey(key);
         }
 
-        pub fn discover(self: LaunchContext, alloc: Allocator) ![]windows_shell.Profile {
-            return try listProfilesForConfig(alloc, &self.app.config, windows_shell.listProfiles);
+        pub fn listComplete(self: LaunchContext) bool {
+            return if (self.host) |host| host.profiles_complete else true;
+        }
+
+        pub fn discover(self: LaunchContext, alloc: Allocator) !windows_shell.ProfileDiscovery {
+            var user = try windows_shell.UserProfiles.init(alloc, &self.app.config);
+            defer user.deinit();
+            return try windows_shell.discoverProfiles(alloc, false, &user);
         }
 
         pub fn automatic(_: LaunchContext, alloc: Allocator) !configpkg.Command {
@@ -6415,7 +6422,12 @@ pub const App = struct {
     };
 
     pub fn launchContext(self: *App, host: ?*Host) LaunchContext {
-        return .{ .app = self, .host = host, .first = self.core_app.first };
+        return .{
+            .app = self,
+            .host = host,
+            .first = self.core_app.first,
+            .shell_host = .{ .visual_studio = self.config.@"visual-studio-profiles" },
+        };
     }
 
     /// What `surface` launched, for a pane that repeats its launch or starts
@@ -6761,8 +6773,12 @@ pub const App = struct {
 
     pub fn createWindow(self: *App, title: LPCWSTR) !void {
         // The first window runs the app config itself, and a clone only when
-        // a default profile's variables, line and directory go on it.
-        if (!pane_launch.defaultApplies(&self.config, self.core_app.first)) {
+        // a default profile's variables, line and directory go on it, or
+        // `-e`'s command names its own directory.
+        const first = self.core_app.first;
+        if (!pane_launch.defaultApplies(&self.config, first) and
+            !pane_launch.initialCommandNamesDirectory(&self.config, first))
+        {
             _ = try self.createWindowSurface(&self.config, title, .{});
             return;
         }

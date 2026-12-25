@@ -10651,10 +10651,9 @@ fn envEntriesEqual(a: anytype, b: anytype) bool {
     return true;
 }
 
-/// The profile list where no Host has one: a restore before the first window,
-/// an elevated window from no surface. `list` is `windows_shell.listProfiles`
-/// (tests pass a fake), given the SSH setting and a snapshot of the app
-/// config's user profiles.
+/// The profile list where no Host has one: an elevated window from no
+/// surface. `list` is `windows_shell.listProfiles` (tests pass a fake), given
+/// the SSH setting and a snapshot of the app config's user profiles.
 pub fn listProfilesForConfig(
     alloc: Allocator,
     config: *const configpkg.Config,
@@ -25955,9 +25954,9 @@ test "win32 a profile list built from the app config gets its user profiles and 
     try config.@"profile-env".parseCLI(arena, "vs18-cmd: SEEN=%noctty_test_team_dir%\\bin");
     try config.finalize();
 
-    // With no window (a restore before the first one, an elevated window
-    // from no surface), the list is built from the app config: its user
-    // profiles reach the lister, after the local shells, before SSH.
+    // With no window (an elevated window from no surface), the list is built
+    // from the app config: its user profiles reach the lister, after the
+    // local shells, before SSH.
     const user_lister = struct {
         fn list(a: Allocator, _: bool, user: *const windows_shell.UserProfiles) ![]windows_shell.Profile {
             const shell = try a.alloc(windows_shell.Profile, 1);
@@ -26001,7 +26000,7 @@ test "win32 default-profile runs where nothing chose a launch, and only there" {
     var app: App = undefined;
     var host: Host = undefined;
     var source: Surface = undefined;
-    var created: [10]Surface = undefined;
+    var created: [11]Surface = undefined;
     var session: TestSession = .{};
     var surfaces: [1 + created.len]TestSession.SurfaceOptions = undefined;
     surfaces[0] = .{ .storage = &source, .host = &host, .register = true, .free_launch_profile_key_on_deinit = true };
@@ -26183,6 +26182,14 @@ test "win32 default-profile runs where nothing chose a launch, and only there" {
     app.config.@"working-directory" = .{ .path = "C:\\cli" };
     try app.createWindow(default_title);
     try Expect.profile(&created[9], "C:\\cli");
+
+    // With the directory from a config file instead, one `-e`'s command
+    // names wins over it.
+    app.explicit_startup_working_directory = false;
+    const wsl_argv = [_][:0]const u8{ "wsl.exe", "--cd", "/srv" };
+    app.config.@"initial-command" = .{ .direct = &wsl_argv };
+    try app.createWindow(default_title);
+    try std.testing.expect(Hook.seen.dir == null);
     try std.testing.expectEqual(created.len, Hook.next);
 }
 
