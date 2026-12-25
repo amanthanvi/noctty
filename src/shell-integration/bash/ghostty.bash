@@ -148,9 +148,10 @@ if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
   }
 
   function ssh() {
-    builtin local ssh_term ssh_opts
+    builtin local ssh_term ssh_opts ssh_cpath_dir ssh_cpath ssh_status
     ssh_term="xterm-256color"
     ssh_opts=()
+    ssh_cpath_dir=""
 
     # Configure environment variables for remote session
     if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-env* ]]; then
@@ -184,7 +185,7 @@ if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
         if __ghostty_ssh_cache "$ssh_target" >/dev/null 2>&1; then
           ssh_term="xterm-ghostty"
         elif builtin command -v infocmp >/dev/null 2>&1; then
-          builtin local ssh_terminfo ssh_cpath_dir ssh_cpath
+          builtin local ssh_terminfo
 
           ssh_terminfo=$(infocmp -0 -x xterm-ghostty 2>/dev/null)
 
@@ -219,6 +220,14 @@ if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
 
     # Execute SSH with TERM environment variable
     TERM="$ssh_term" COLORTERM=truecolor builtin command ssh "${ssh_opts[@]}" "$@"
+    ssh_status=$?
+
+    # Nothing connects through the install's control socket after this
+    if [[ -n "$ssh_cpath_dir" ]]; then
+      builtin command rm -f "$ssh_cpath" 2>/dev/null
+      builtin command rmdir "$ssh_cpath_dir" 2>/dev/null
+    fi
+    return "$ssh_status"
   }
 fi
 

@@ -126,6 +126,8 @@ function __ghostty_setup --on-event fish_prompt -d "Setup ghostty integration"
             set -l features (string split ',' -- "$GHOSTTY_SHELL_FEATURES")
             set -l ssh_term xterm-256color
             set -l ssh_opts
+            set -l ssh_cpath_dir
+            set -l ssh_cpath
 
             # Configure environment variables for remote session
             if contains ssh-env $features
@@ -172,8 +174,6 @@ function __ghostty_setup --on-event fish_prompt -d "Setup ghostty integration"
                         set ssh_term xterm-ghostty
                     else if command -q infocmp
                         set -l ssh_terminfo
-                        set -l ssh_cpath_dir
-                        set -l ssh_cpath
 
                         set ssh_terminfo "$(infocmp -0 -x xterm-ghostty 2>/dev/null)"
 
@@ -210,6 +210,14 @@ function __ghostty_setup --on-event fish_prompt -d "Setup ghostty integration"
 
             # Execute SSH with TERM environment variable
             TERM="$ssh_term" COLORTERM=truecolor command ssh $ssh_opts $argv
+            set -l ssh_status $status
+
+            # Nothing connects through the install's control socket after this
+            if test -n "$ssh_cpath_dir"
+                command rm -f "$ssh_cpath" 2>/dev/null
+                command rmdir "$ssh_cpath_dir" 2>/dev/null
+            end
+            return $ssh_status
         end
     end
 

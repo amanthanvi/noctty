@@ -80,6 +80,7 @@ export module ghostty {
             $ssh_opts = ($ssh_opts ++ ["-o" $"ControlPath=($ctrl_path)"])
           } else {
             print -e "terminfo install failed, using xterm-256color"
+            try { rm -rfp ($ctrl_path | path dirname) }
           }
         }
       }

@@ -89,6 +89,7 @@
   fn ssh-integration {|@args|
     var ssh-term = "xterm-256color"
     var ssh-opts = []
+    var ssh-cpath-dir = ""
 
     # Configure environment variables for remote session
     if (has-value $features ssh-env) {
@@ -146,7 +147,7 @@
             echo "Setting up xterm-ghostty terminfo on "$ssh-hostname"..." >&2
 
             use os
-            var ssh-cpath-dir = (os:temp-dir "ghostty-ssh-"$ssh-user".*")
+            set ssh-cpath-dir = (os:temp-dir "ghostty-ssh-"$ssh-user".*")
             var ssh-cpath = $ssh-cpath-dir"/socket"
 
             if (bool ?(echo $ssh-terminfo | (external ssh) $@ssh-opts -o ControlMaster=yes -o ControlPath=$ssh-cpath -o ControlPersist=60s $@args '
@@ -172,8 +173,16 @@
       }
     }
 
-    with [E:TERM = $ssh-term] [E:COLORTERM = truecolor] {
-      (external ssh) $@ssh-opts $@args
+    try {
+      with [E:TERM = $ssh-term] [E:COLORTERM = truecolor] {
+        (external ssh) $@ssh-opts $@args
+      }
+    } finally {
+      # Nothing connects through the install's control socket after this.
+      if (not-eq $ssh-cpath-dir "") {
+        use os
+        nop ?(os:remove-all $ssh-cpath-dir)
+      }
     }
   }
 

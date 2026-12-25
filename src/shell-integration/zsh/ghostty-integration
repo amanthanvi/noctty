@@ -333,9 +333,10 @@ _ghostty_deferred_init() {
         emulate -L zsh
         setopt local_options no_glob_subst
 
-        local ssh_term ssh_opts
+        local ssh_term ssh_opts ssh_cpath_dir ssh_cpath ssh_status
         ssh_term="xterm-256color"
         ssh_opts=()
+        ssh_cpath_dir=""
 
         # Configure environment variables for remote session
         if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-env* ]]; then
@@ -369,7 +370,7 @@ _ghostty_deferred_init() {
             if "$GHOSTTY_BIN_DIR/noctty" +ssh-cache "$ssh_target" >/dev/null 2>&1; then
               ssh_term="xterm-ghostty"
             elif (( $+commands[infocmp] )); then
-              local ssh_terminfo ssh_cpath_dir ssh_cpath
+              local ssh_terminfo
 
               ssh_terminfo=$(infocmp -0 -x xterm-ghostty 2>/dev/null)
 
@@ -404,6 +405,14 @@ _ghostty_deferred_init() {
 
         # Execute SSH with TERM environment variable
         TERM="$ssh_term" COLORTERM=truecolor command ssh "${ssh_opts[@]}" "$@"
+        ssh_status=$?
+
+        # Nothing connects through the install's control socket after this
+        if [[ -n "$ssh_cpath_dir" ]]; then
+          command rm -f "$ssh_cpath" 2>/dev/null
+          command rmdir "$ssh_cpath_dir" 2>/dev/null
+        fi
+        return "$ssh_status"
       }
     fi
 
