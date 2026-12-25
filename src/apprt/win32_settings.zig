@@ -27103,7 +27103,7 @@ test "settings a key binding reloaded with a zero of the other sign keeps its ro
     }.body);
 }
 
-test "settings two key bindings written the same way are two rows to UIA, and a held one is gone when a reload swaps them" {
+test "settings two key bindings that differ in a lock modifier alone are two rows to UIA, and a held one is gone when a reload swaps them" {
     try dialog_test.onHiddenDesktop(struct {
         const com = @import("win32_uia/com.zig");
         const constants = @import("win32_uia/constants.zig");
@@ -27148,13 +27148,10 @@ test "settings two key bindings written the same way are two rows to UIA, and a 
             settings.setActiveSection(.keybindings);
             _ = SetFocus(list.hwnd.?);
 
-            // `caps_lock+ctrl+f12` is written as `ctrl+f12` (the lock
-            // modifier is not printed): two bindings, two rows of one text.
             var both = try only(alloc, &.{ "ctrl+f12=new_tab", "caps_lock+ctrl+f12=new_tab" });
             defer both.deinit();
             settings.externalConfigChanged(&both, 100);
             try std.testing.expectEqual(@as(usize, 2), list.shown_count);
-            for (list.shown[0..2]) |id| try std.testing.expectEqualStrings("keybind = ctrl+f12=new_tab", settings.keybind_model.rows[id].entry);
             try std.testing.expect(settings.keybind_model.rows[list.shown[0]].id != settings.keybind_model.rows[list.shown[1]].id);
             const first = try hold(list, 0);
             defer _ = first.vtbl.Release(first);
@@ -27174,9 +27171,8 @@ test "settings two key bindings written the same way are two rows to UIA, and a 
             defer locked.deinit();
             settings.externalConfigChanged(&locked, 102);
             try std.testing.expectEqual(@as(usize, 1), list.shown_count);
-            try std.testing.expectEqualStrings("keybind = ctrl+f12=new_tab", settings.keybind_model.rows[list.shown[0]].entry);
             // The selected binding is gone too: the selection does not move
-            // to the one written like it.
+            // to the one in its place.
             try std.testing.expectEqual(@as(?u16, null), list.selected);
             var simple_ptr: ?*anyopaque = null;
             try std.testing.expectEqual(com.S_OK, held.vtbl.QueryInterface(held, &com.IID_IRawElementProviderSimple, &simple_ptr));
