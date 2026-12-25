@@ -6134,11 +6134,12 @@ pub const App = struct {
         defer argv.deinit(alloc);
 
         try argv.append(alloc, exe_path);
-        if (target == .class) {
-            const class_arg = try std.fmt.allocPrint(alloc, "--class={s}", .{target.class});
-            defer alloc.free(class_arg);
-            try argv.append(alloc, class_arg);
-        }
+        const class_arg: ?[]const u8 = if (target == .class)
+            try std.fmt.allocPrint(alloc, "--class={s}", .{target.class})
+        else
+            null;
+        defer if (class_arg) |arg| alloc.free(arg);
+        if (class_arg) |arg| try argv.append(alloc, arg);
         if (value.arguments) |arguments| {
             for (arguments) |arg| try argv.append(alloc, arg);
         }
