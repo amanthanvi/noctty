@@ -6367,7 +6367,7 @@ test "stage children are created only where they were named" {
     const link_target = try std.fs.path.join(alloc, &.{ outside_root, "victim.bin" });
     defer alloc.free(link_target);
     std.Io.Dir.symLinkAbsolute(std.testing.io, link_target, link_path, .{}) catch |err| switch (err) {
-        error.AccessDenied, error.PermissionDenied => return,
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
         else => return err,
     };
     try std.testing.expectError(
@@ -6389,7 +6389,7 @@ test "download refuses a stage directory that is not the directory it named" {
     const stage_link = try std.fs.path.join(alloc, &.{ root, "stage" });
     defer alloc.free(stage_link);
     std.Io.Dir.symLinkAbsolute(std.testing.io, outside_root, stage_link, .{ .is_directory = true }) catch |err| switch (err) {
-        error.AccessDenied, error.PermissionDenied => return,
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
         else => return err,
     };
     const dest = try std.fs.path.join(alloc, &.{ stage_link, "setup.exe" });
