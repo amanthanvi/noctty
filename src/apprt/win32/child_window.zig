@@ -119,6 +119,8 @@ pub fn applyChildVisibility(hwnd: HWND, placement: *ChildPlacement, visible: boo
     return true;
 }
 
+/// Both syncs allocate everything before they change the control or `cached`,
+/// so the two agree when one fails and the next call retries it.
 pub fn syncWindowTextUtf8Cached(
     alloc: Allocator,
     hwnd: HWND,
@@ -126,9 +128,9 @@ pub fn syncWindowTextUtf8Cached(
     value: []const u8,
 ) !bool {
     if (ownedStringEquals(cached.*, value)) return false;
-    try appendOwnedString(alloc, cached, value);
     const value_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, value);
     defer alloc.free(value_w);
+    try appendOwnedString(alloc, cached, value);
     _ = sys.SetWindowTextW(hwnd, value_w.ptr);
     return true;
 }
@@ -148,8 +150,10 @@ pub fn syncWindowTextUtf8CachedAfterSet(
     if (ownedStringEquals(cached.*, value)) return false;
     const value_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, value);
     defer alloc.free(value_w);
+    const next = try alloc.dupeSentinel(u8, value, 0);
     _ = sys.SetWindowTextW(hwnd, value_w.ptr);
-    try appendOwnedString(alloc, cached, value);
+    if (cached.*) |existing| alloc.free(existing);
+    cached.* = next;
     return true;
 }
 
