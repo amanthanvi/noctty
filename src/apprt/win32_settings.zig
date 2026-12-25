@@ -3121,6 +3121,7 @@ pub const SettingsWindow = struct {
     fn trackEdit(self: *SettingsWindow, field: SettingField, live_preview: bool) void {
         const pending = self.pending orelse return;
         const transaction = &(self.transaction orelse return);
+        const conflicted = self.hasConflict(field);
         var effects: [1]SettingsTransaction.Effect = undefined;
         const emitted = transaction.dispatch(.{ .edit = .{
             .field = field,
@@ -3139,6 +3140,9 @@ pub const SettingsWindow = struct {
         // Whether the edit shows in the open windows now or only after a save
         // is told by what its preview refreshes.
         self.status_note = if (previewEffect(field) != .none) .previews_live else .applies_on_save;
+        // An edit to the disk value ends a conflict, and one away from it
+        // brings it back: its buttons and the status line follow.
+        if (self.hasConflict(field) != conflicted) self.surfaceNextValidation(false);
         self.updateSaveEnabled();
     }
 
@@ -4293,7 +4297,9 @@ pub const SettingsWindow = struct {
         for (transaction.entries) |entry| {
             if (!entry.dirty) continue;
             const line_start = writer.end;
-            writeSettingDiffLine(&writer, entry.field, entry.baseline, entry.draft) catch {
+            // In a conflict the draft can be the old baseline: what a save
+            // would change is the disk value.
+            writeSettingDiffLine(&writer, entry.field, if (entry.conflict) entry.current else entry.baseline, entry.draft) catch {
                 // A cut-off line may end inside a character, which would blank the page.
                 writer.end = line_start;
                 truncated = true;
@@ -12561,6 +12567,20 @@ test "settings Discard changes gives way to the conflict choices and to the clos
             try std.testing.expect(settings.active_conflict_field != null);
             try std.testing.expect(sys.IsWindowVisible(settings.btn_conflict_keep.?) != 0);
             try std.testing.expect(sys.IsWindowVisible(discard) == 0);
+
+            // Choosing the disk's value here ends the conflict and gives the
+            // row back; the value from before the edit is not the disk's, so
+            // it is a conflict again.
+            settings.pending.?.@"cursor-style" = reloaded.@"cursor-style";
+            settings.trackFieldEdit(.cursor_style);
+            try std.testing.expect(settings.active_conflict_field == null);
+            try std.testing.expect(sys.IsWindowVisible(settings.btn_conflict_keep.?) == 0);
+            try std.testing.expect(sys.IsWindowVisible(discard) != 0);
+            settings.pending.?.@"cursor-style" = settings.original.?.@"cursor-style";
+            settings.trackFieldEdit(.cursor_style);
+            try std.testing.expect(settings.hasPendingChanges());
+            try std.testing.expect(settings.active_conflict_field != null);
+            try std.testing.expect(sys.IsWindowVisible(settings.btn_conflict_keep.?) != 0);
         }
     }.body);
 }
