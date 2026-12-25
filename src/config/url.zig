@@ -195,7 +195,8 @@ const win_unc_root =
 
 // The quotes tell where a path with spaces ends, whatever follows them. An
 // apostrophe with a word character after it belongs to a name (`O'Brien`) and
-// does not close a single-quoted path.
+// does not close a single-quoted path, so two such paths with a word and no
+// space between them (`'C:\a b'to'D:\c d'`) are one match.
 const win_quoted_root =
     "(?:" ++ win_drive_root ++ "|" ++ win_unc_root ++ "|\\.\\.?\\\\)";
 
