@@ -193,13 +193,15 @@ const win_unc_root =
     \\(?<![\w\\/])\\\\(?![.?]\\)[A-Za-z0-9._-]+\$?\\
 ;
 
-// The quotes tell where a path with spaces ends, whatever follows them.
+// The quotes tell where a path with spaces ends, whatever follows them. An
+// apostrophe with a word character after it belongs to a name (`O'Brien`) and
+// does not close a single-quoted path.
 const win_quoted_root =
     "(?:" ++ win_drive_root ++ "|" ++ win_unc_root ++ "|\\.\\.?\\\\)";
 
 const windows_quoted_path =
     "(?<=\")" ++ win_quoted_root ++ "[^\"\\x00-\\x1f<>|?*]+(?=\")" ++
-    "|(?<=')" ++ win_quoted_root ++ "[^'\\x00-\\x1f<>|?*]+(?=')";
+    "|(?<=')" ++ win_quoted_root ++ "[^'\\x00-\\x1f<>|?*]+(?:'(?=\\w)[^'\\x00-\\x1f<>|?*]+)*(?=')";
 
 const windows_drive_path =
     win_drive_root ++ win_path_tail;
@@ -792,6 +794,11 @@ test "url regex Windows paths" {
             .input = "'C:\\Program Files\\x\\y.exe' is not recognized as an internal or external command",
             .expect = &.{"C:\\Program Files\\x\\y.exe"},
         },
+        .{
+            .input = "'C:\\Users\\O'Brien\\my tool.exe' is not recognized as an internal or external command",
+            .expect = &.{"C:\\Users\\O'Brien\\my tool.exe"},
+        },
+        .{ .input = "['C:\\a b.txt', 'C:\\c d.txt']", .expect = &.{ "C:\\a b.txt", "C:\\c d.txt" } },
         .{ .input = "open \"C:\\my docs\\a b.txt\" now", .expect = &.{"C:\\my docs\\a b.txt"} },
         .{ .input = "'.\\folder' is here", .expect = &.{".\\folder"} },
         .{ .input = "open \".\\my docs\\a b.txt\" now", .expect = &.{".\\my docs\\a b.txt"} },
