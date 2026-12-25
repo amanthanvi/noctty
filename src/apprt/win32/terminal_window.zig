@@ -4000,6 +4000,13 @@ pub const Surface = struct {
         return false;
     }
 
+    /// Whether a button pressed in the terminal holds the mouse. Its moves
+    /// and its release are the terminal's over the scrollbar band too, or
+    /// the core would go on with a drag that has ended.
+    fn terminalHoldsMouse(self: *const Surface, hwnd: HWND) bool {
+        return !self.scrollbar_state.dragging and sys.GetCapture() == hwnd;
+    }
+
     pub fn handleScrollbarProxyMouseMove(self: *Surface, hwnd: HWND, lParam: LPARAM) bool {
         if (!self.window_visible or !self.scrollbarScrollable()) return false;
         if (self.scrollbarPolicy() == .never or !self.placement.rect_known) return false;
@@ -4009,7 +4016,7 @@ pub const Surface = struct {
             self.scrollbarHoverWidthPx(),
             lParam,
         );
-        if (proxy.over_band or self.scrollbar_state.dragging) {
+        if ((proxy.over_band and !self.terminalHoldsMouse(hwnd)) or self.scrollbar_state.dragging) {
             self.handleScrollbarMouseMoveLocal(hwnd, proxy.local_x, proxy.local_y);
             return true;
         }
@@ -4041,6 +4048,7 @@ pub const Surface = struct {
             },
             c.WM_LBUTTONUP => blk: {
                 if (!self.scrollbar_state.dragging and !proxy.over_band) break :blk false;
+                if (self.terminalHoldsMouse(hwnd)) break :blk false;
                 self.handleScrollbarLeftButtonUpLocal(proxy.local_x, proxy.local_y);
                 break :blk true;
             },
@@ -5750,6 +5758,32 @@ test "win32 scrollbar UIA range clamps value and exposes viewport bounds" {
     try std.testing.expectEqual(@as(f64, 80), range.maximum);
     try std.testing.expectEqual(@as(f64, 20), range.large_change);
     try std.testing.expectEqual(@as(f64, 1), range.small_change);
+}
+
+test "win32 a drag from the terminal keeps the mouse over the scrollbar band" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            try fixture.app.createWindow(default_title);
+            const surface = fixture.newest();
+            const hwnd = surface.hwnd.?;
+            surface.window_visible = true;
+            surface.placement.rect = .{ .left = 0, .top = 0, .right = 400, .bottom = 300 };
+            surface.placement.rect_known = true;
+            surface.scrollbar = .{ .total = 100, .offset = 80, .len = 20 };
+            defer surface.scrollbar = .zero;
+            const over_band: LPARAM = (10 << 16) | 399;
+
+            // The capture a press in the terminal takes.
+            _ = sys.SetCapture(hwnd);
+            defer _ = sys.ReleaseCapture();
+            try std.testing.expect(!surface.handleScrollbarProxyMouseMove(hwnd, over_band));
+            try std.testing.expect(!surface.handleScrollbarProxyButton(hwnd, c.WM_LBUTTONUP, over_band));
+        }
+    }.body);
 }
 
 test "win32 a committed Restart Manager close keeps every window through WM_CLOSE and quits them from the message loop" {
