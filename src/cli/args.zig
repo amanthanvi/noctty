@@ -82,7 +82,7 @@ pub fn parse(
     assert(info == .@"struct");
 
     // Make an arena for all our allocations if we support it. Otherwise,
-    // use an allocator that always fails. If the arena is already set on
+    // use the given allocator directly. If the arena is already set on
     // the config, then we reuse that. See memory note in parse docs.
     const arena_available = @hasField(T, "_arena");
     var arena_owned: bool = false;
@@ -95,11 +95,7 @@ pub fn parse(
         }
 
         break :arena dst._arena.?.allocator();
-    } else fail: {
-        // Note: this is... not safe...
-        var fail = std.testing.FailingAllocator.init(alloc, .{});
-        break :fail fail.allocator();
-    };
+    } else alloc;
     errdefer if (arena_available and arena_owned) {
         dst._arena.?.deinit();
         dst._arena = null;
