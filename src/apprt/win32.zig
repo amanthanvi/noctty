@@ -5064,7 +5064,7 @@ fn nextTitleUnit(title: []const u8, i: usize) TitleUnit {
     const len = std.unicode.utf8ByteSequenceLength(title[i]) catch {
         return .{ .keep = "", .next = i + 1 };
     };
-    if (i + len > title.len) return .{ .keep = "", .next = title.len };
+    if (i + len > title.len) return .{ .keep = "", .next = i + 1 };
 
     const seq = title[i .. i + len];
     const cp = std.unicode.utf8Decode(seq) catch {
@@ -25380,6 +25380,12 @@ test "win32 title sanitizing strips control bytes from IPC and OSC titles" {
         const out = (try sanitizeTitleAlloc(alloc, "ab\xc2")).?;
         defer alloc.free(out);
         try std.testing.expectEqualStrings("ab", out);
+    }
+    // A lead byte that claims more than is left takes no valid text with it.
+    {
+        const out = (try sanitizeTitleAlloc(alloc, "R\xe9o")).?;
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("Ro", out);
     }
 
     // A dropped unit never stalls the scan.
