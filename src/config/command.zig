@@ -210,11 +210,13 @@ pub const Command = union(enum) {
     pub fn formatEntry(self: Self, formatter: formatterpkg.EntryFormatter) !void {
         switch (self) {
             // The config reader takes one pair of quotes off a value that
-            // starts and ends with one, so such a command gets another.
-            .shell => |v| if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"')
-                try formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, v })
-            else
-                try formatter.formatEntry([]const u8, v),
+            // starts and ends with one, so such a command gets another. A
+            // line the pair makes too long for the reader drops its optional
+            // spaces, as in `EditorCommand.formatEntry`.
+            .shell => |v| if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') {
+                const spaced = formatter.name.len + " = ".len + 2 + v.len <= LineIterator.max_line_len;
+                try formatter.writer.print("{s}{s}\"{s}\"\n", .{ formatter.name, if (spaced) " = " else "=", v });
+            } else try formatter.formatEntry([]const u8, v),
 
             .direct => |v| {
                 var buf: [4096]u8 = undefined;
