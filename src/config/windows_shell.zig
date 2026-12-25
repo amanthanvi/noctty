@@ -19,8 +19,8 @@ const windows = std.os.windows;
 const wsl_probe_timeout_ms: windows.DWORD = 1500;
 const wsl_list_timeout_ms: windows.DWORD = 1500;
 var wsl_probe_mutex: std.Io.Mutex = .init;
-var wsl_probe_cache: ?bool = null;
-var wsl_profile_probe_cache: ?bool = null;
+/// Whether WSL has answered a probe in this process.
+var wsl_responsive = false;
 var ssh_missing_mutex: std.Io.Mutex = .init;
 var ssh_missing_logged = false;
 const wsl_shell_integration_next_step =
@@ -1206,7 +1206,7 @@ pub fn discoverProfiles(
     const shell_profiles = try listProfilesWithLookupAndProbeAndWslListAndOrder(
         alloc,
         lookupExecutable,
-        probeWslExecutableForProfiles,
+        probeWslExecutableCached,
         listWslDistros,
         order_hint,
         &complete,
@@ -4270,32 +4270,17 @@ test "UserProfiles frees profile-order and profile-hidden when no profile is def
     try testing.expectEqualStrings("wsl:docker-desktop", user.hidden[0]);
 }
 
+/// `probeWslExecutable`, asked until it succeeds once: a failure may be one
+/// slow start, so the next listing asks again, while a success stays for the
+/// process.
 fn probeWslExecutableCached(alloc: Allocator, exe_path: []const u8) !bool {
     if (builtin.os.tag != .windows) return true;
 
     wsl_probe_mutex.lockUncancelable(global.io());
     defer wsl_probe_mutex.unlock(global.io());
 
-    if (wsl_probe_cache) |cached| return cached;
-
-    const result = try probeWslExecutable(alloc, exe_path);
-    wsl_probe_cache = result;
-    return result;
-}
-
-fn probeWslExecutableForProfiles(alloc: Allocator, exe_path: []const u8) !bool {
-    if (builtin.os.tag != .windows) return true;
-
-    wsl_probe_mutex.lockUncancelable(global.io());
-    defer wsl_probe_mutex.unlock(global.io());
-
-    if ((wsl_profile_probe_cache orelse false) or (wsl_probe_cache orelse false)) return true;
-
-    const result = try probeWslExecutable(alloc, exe_path);
-    // Profile discovery keeps transient negative results retryable while a
-    // successful probe remains stable for later palette/jump-list refreshes.
-    if (result) wsl_profile_probe_cache = true;
-    return result;
+    if (!wsl_responsive) wsl_responsive = try probeWslExecutable(alloc, exe_path);
+    return wsl_responsive;
 }
 
 fn probeWslExecutable(alloc: Allocator, exe_path: []const u8) !bool {
