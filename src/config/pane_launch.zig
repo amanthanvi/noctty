@@ -6,13 +6,14 @@
 //!
 //! `Config.parseManuallyHook` and `consumeManuallyHook` hand each argument to
 //! `note` and `consume`, which keep the command line's accepted `--command=`,
-//! `--initial-command=` and `--default-profile=`, which layer set `command`,
-//! where each `profile-*` line was read and the `--elevated-profile-env=`
-//! values. `finalize`, which `Config.finalize` calls, checks the profile fields
-//! and references, puts the command line's launch values back over the files
-//! read after it, resolves `default-profile`, else the automatic default,
-//! through a machine (`windows_shell.ReferenceHost`, or `fixtures.Machine` in
-//! tests), and puts the elevated profile's variables over `env`.
+//! `--initial-command=`, `--single-instance=` and `--default-profile=`, which
+//! layer set `command`, where each `profile-*` line was read and the
+//! `--elevated-profile-env=` values. `finalize`, which `Config.finalize`
+//! calls, checks the profile fields and references, puts the command line's
+//! launch values back over the files read after it, resolves
+//! `default-profile`, else the automatic default, through a machine
+//! (`windows_shell.ReferenceHost`, or `fixtures.Machine` in tests), and puts
+//! the elevated profile's variables over `env`.
 //! `useRecovery` (Safe Recovery, before `Config.finalize`) sets the `command`
 //! safe mode runs.
 //!
@@ -342,9 +343,9 @@ fn hardenSsh(pane: *Config) !void {
 
 /// What `arg` sets of the launch, read before the field parse
 /// (`Config.parseManuallyHook` calls this first): the command line's accepted
-/// `--command=`, `--initial-command=` and `--default-profile=`, the files'
-/// `default-profile`, which layer set `command`, and where a profile line was
-/// read.
+/// `--command=`, `--initial-command=`, `--single-instance=` and
+/// `--default-profile=`, the files' `default-profile`, which layer set
+/// `command`, and where a profile line was read.
 pub fn note(config: *Config, alloc: Allocator, arg: []const u8, iter: anytype) Allocator.Error!void {
     // Only a value the field parse takes changes `command` (and so which layer
     // set it, and what `finalize` puts back); a refused one leaves all of
@@ -359,6 +360,13 @@ pub fn note(config: *Config, alloc: Allocator, arg: []const u8, iter: anytype) A
         if ((try cli.Location.fromIter(iter, alloc)) == .cli) {
             if (try takenCliValue(config, "initial-command", arg)) |value| {
                 config._launch.initial_command_cli = try alloc.dupeSentinel(u8, value, 0);
+            }
+        }
+    }
+    if (std.mem.startsWith(u8, arg, "--single-instance=")) {
+        if ((try cli.Location.fromIter(iter, alloc)) == .cli) {
+            if ((try takenCliValue(config, "single-instance", arg)) != null) {
+                config._launch.single_instance_cli = config.@"single-instance";
             }
         }
     }
@@ -799,9 +807,9 @@ fn recordProfilePlace(config: *Config, alloc: Allocator, arg: []const u8, iter: 
     }
 }
 
-/// `--command=` and `--initial-command=` from the command line once every
-/// layer has been read, over a `command` or `initial-command` line in an
-/// included file (read after the command line). What was kept is the last
+/// `--command=`, `--initial-command=` and `--single-instance=` from the
+/// command line once every layer has been read, over a line of the same key in
+/// an included file (read after the command line). What was kept is the last
 /// value the field parse took (`takenCliValue`), so a later one it refused
 /// does not replace it.
 fn finalizeCliLaunch(config: *Config) Allocator.Error!void {
@@ -812,6 +820,7 @@ fn finalizeCliLaunch(config: *Config) Allocator.Error!void {
         }
     }
     if (config._launch.initial_command_cli) |value| _ = try applyCliValue(config, "initial-command", value);
+    if (config._launch.single_instance_cli) |value| config.@"single-instance" = value;
     finalizeECommand(config);
 }
 
@@ -985,6 +994,13 @@ pub const Ledger = struct {
     command_cli: ?[:0]const u8 = null,
     initial_command_cli: ?[:0]const u8 = null,
 
+    /// `--single-instance=` on the command line, applied again in `finalize`
+    /// like those two: a jump-list profile link and Explorer's "Open noctty
+    /// here" ask for a process of their own, because a running noctty takes
+    /// no profile and no UNC folder from another process. An `-e` with a
+    /// command clears it too.
+    single_instance_cli: ?Config.GtkSingleInstance = null,
+
     /// `--elevated-profile-env=KEY=VALUE` on the command line, which
     /// `new_window_elevated:user:<id>` passes for each of the profile's
     /// variables. `finalize` puts them over `env` once every config file has
@@ -1021,6 +1037,7 @@ pub const Ledger = struct {
             .default_profile_file = default_profile_file,
             .command_cli = command_cli,
             .initial_command_cli = initial_command_cli,
+            .single_instance_cli = self.single_instance_cli,
             .profile_places = profile_places,
         };
     }
@@ -1268,25 +1285,28 @@ test "default-profile gives way to a command from any layer, and says so only fo
     }
 
     // An included file is read after the command line, but the command
-    // line's command and initial command still win over its lines: a
-    // jump-list link's resets hold, so the profile runs.
+    // line's command, initial command and single-instance still win over its
+    // lines: a jump-list link's resets hold, so the profile runs, and in a
+    // process of its own.
     {
         var cfg = try fixtures.load(alloc, .{
             .file = profile ++ "default-profile = py\n",
-            .argv = &.{ "--command=", "--initial-command=" },
-            .include = "command = vim.exe\ninitial-command = other.exe\n",
+            .argv = &.{ "--single-instance=false", "--command=", "--initial-command=" },
+            .include = "command = vim.exe\ninitial-command = other.exe\nsingle-instance = true\n",
         });
         defer cfg.deinit();
         try testing.expect(cfg._diagnostics.empty());
         try testing.expectEqualStrings("user:py", cfg._launch.default_profile.?.key);
         try testing.expect(nocttyCommand(&cfg) != null);
         try testing.expect(cfg.@"initial-command" == null);
+        try testing.expectEqual(Config.GtkSingleInstance.false, cfg.@"single-instance");
         // And after a rebuild for a conditional state (a theme).
         cfg._conditional_set.insert(.theme);
         var replayed = (try cfg.changeConditionalState(.{ .theme = .dark })).?;
         defer replayed.deinit();
         try testing.expectEqualStrings("user:py", replayed._launch.default_profile.?.key);
         try testing.expect(replayed.@"initial-command" == null);
+        try testing.expectEqual(Config.GtkSingleInstance.false, replayed.@"single-instance");
         // A copy keeps them.
         var copy = try cfg.clone(alloc);
         defer copy.deinit();

@@ -1080,12 +1080,12 @@ What a new terminal runs, highest first:
 Safe mode reads none of your config, so it never runs a default profile.
 `default-profile`, `profile-order` and `profile-hidden` are not accepted from
 a second `noctty` that hands its arguments to a running one (single-instance
-forwarding). On the command line, `default-profile`, `command` and
-`initial-command` win over those lines in a file included with
-`config-file`, which is otherwise read after the command line. A command-line
-`command` or `initial-command` that is refused (`--command=direct:`) is
-reported and ignored, so the last value the command line gave that is
-accepted is the one that wins. `-e` wins over those lines too, with or
+forwarding). On the command line, `default-profile`, `command`,
+`initial-command` and `single-instance` win over those lines in a file
+included with `config-file`, which is otherwise read after the command line. A
+command-line `command` or `initial-command` that is refused
+(`--command=direct:`) is reported and ignored, so the last value the command
+line gave that is accepted is the one that wins. `-e` wins over those lines too, with or
 without a theme: its command and the settings it implies are applied again
 once every config file has been read. An `-e` with nothing after it is
 refused and changes nothing. A launch that names a

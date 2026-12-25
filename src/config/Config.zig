@@ -1744,7 +1744,9 @@ class: ?[:0]const u8 = null,
 /// invocation clearly carries custom configuration that should not be inherited
 /// by an already-running process.
 ///
-/// The default value is `detect`.
+/// The default value is `detect`. On the command line this wins over a
+/// `single-instance` line in a file included with `config-file`, though that
+/// file is read after the command line.
 @"single-instance": GtkSingleInstance = GtkSingleInstance.default,
 
 /// Deprecated compatibility setting retained for configuration parsing.
@@ -7006,9 +7008,11 @@ pub fn parseManuallyHook(
             return false;
         }
 
-        // `-e` comes after any `--initial-command=` and wins over it, when it
-        // has a command: a refused `-e` changes nothing.
+        // `-e` comes after any `--initial-command=` and `--single-instance=`
+        // and wins over them, when it has a command: a refused `-e` changes
+        // nothing.
         self._launch.initial_command_cli = null;
+        self._launch.single_instance_cli = null;
 
         // See "initial-command" docs for the implied configurations and why.
         self._e_command = command.items;
