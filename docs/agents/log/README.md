@@ -21,15 +21,27 @@ are long (several hundred lines in the largest).
    items. A newer-dated entry, or an item under "Corrected in other files",
    overrides an older one on the same subject; entries that share a date are
    not always newest first, and when they disagree the code decides.
-3. Run `git grep -n <term> docs/agents/log/` for each symbol you will change,
-   each Win32 API you will newly call, and the error you are chasing (the
-   error name, such as `AccessDenied`): an entry can cover a second subject
-   filed elsewhere. Read the entries it finds, in the file they are in.
+3. Search for each symbol you will change, each Win32 API you will newly
+   call, and the error you are chasing (the error name, such as
+   `AccessDenied`): an entry can cover a second subject filed elsewhere.
+
+   ```
+   git grep -nPo "^(?=.*<term>).{0,200}" docs/agents/log/
+   ```
+
+   It prints the first 200 characters of each matching line, in any shell. A
+   plain `git grep -n` prints whole entries, up to 38 KB each, and a tool that
+   cuts long output then hides most of the hits. `<term>` is a regular
+   expression, so escape a `(` or a `[`. When the start of a line does not say
+   why it matched, `git grep -nPo ".{0,80}<term>.{0,80}"` shows the words
+   around the match. Read the entries that bear on your change, in the file
+   they are in.
    Also search the kind of work, not only its symbols: an index item can
    govern a topic your new names will not match (adding a native widget
-   brings the rules in `accessibility.md`). For each matching area, `git grep
-   -n -i <topic word>` its file (`widget`, `focus`, `resize`, `clipboard`),
-   or read the entries whose first line names the topic.
+   brings the rules in `accessibility.md`). For each matching area, run the
+   same command with `-i` and a topic word on its file (`widget`, `focus`,
+   `resize`, `clipboard`), or read the entries whose first line names the
+   topic.
 4. A function an entry calls load-bearing may have lost its callers since:
    re-verify call sites before relying on it.
 
@@ -39,9 +51,9 @@ change, or that none does.
 A comment that cites AGENTS.md (by date, issue number, symbol or an old line
 number such as `AGENTS.md:75`) means a log entry, or text that moved from
 AGENTS.md to a file in `docs/agents/`. Run
-`git grep -n "^- <date>" docs/agents/log/` (several entries share a date, so
-match the subject too), or grep the issue or the symbol the comment names,
-then read that file's header: an item there may correct the entry.
+`git grep -nPo "^- <date>.{0,200}" docs/agents/log/` (several entries share a
+date, so match the subject too), or grep the issue or the symbol the comment
+names, then read that file's header: an item there may correct the entry.
 
 ## Index of area files
 
