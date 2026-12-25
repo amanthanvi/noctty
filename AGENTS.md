@@ -56,7 +56,11 @@ documents below; read the section your task needs, not the whole document.
   90 unnamed `test { ... }` blocks that no filter excludes, so a token that
   matches nothing still reports about 90 passes. A filtered build compiles
   the whole tree (about a minute).
-- **Format:** `zig fmt .` for Zig, `prettier -w .` for everything else.
+- **Format:** `zig fmt <files you changed>`, with Zig 0.17.1; CI checks with
+  `scripts/check-zig-format.ps1` (run it through `scripts/dev-windows.cmd`).
+  Never format the whole tree: `zig fmt .` rewrites the generated
+  `src/build/uucode_tables.zig` and the unpacked packages in `zig-pkg/`. Do not run `prettier -w .`: other files are not
+  kept formatted, and it rewrites about 90 of them.
 - Run `zig build*` through `scripts/dev-windows.cmd` (or an equivalent VS-dev
   and Zig 0.17.1 shell): the ambient shell can miss the native toolchain and
   fail with misleading dependency errors.
@@ -196,11 +200,13 @@ change, diagnose or measure anything, check it for the code you will touch:
 2. In each matching area file, read the header (the lines before its first
    dated entry): its "Corrected in other files" and "See also" items override
    older entries.
-3. Run `git grep -n <term> docs/agents/log/` for each symbol you will change,
-   each Win32 API you will newly call and the error you are chasing (an error
-   name such as `AccessDenied`), and read the entries it finds. Also search
-   the kind of work (a topic word such as `widget`, `focus` or `resize`) in
-   each matching area file, because new symbols will not match an old rule.
+3. Run `git grep -nPo '^(?=.*\Q<term>\E).{0,200}' docs/agents/log/` for each
+   symbol you will change, each Win32 API you will newly call and the error
+   you are chasing (an error name such as `AccessDenied`), then read the
+   entries that bear on your change. `\Q...\E` takes the term as it is
+   written; for several at once, put `(a|b)` in its place. Also search the kind
+   of work (a topic word such as `widget`, `focus` or `resize`) in each
+   matching area file, because new symbols will not match an old rule.
    Do not read whole area files; the largest run to hundreds of lines.
 
 When two entries disagree, the newer date wins, and when that is unclear the

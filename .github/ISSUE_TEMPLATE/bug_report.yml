@@ -46,7 +46,8 @@ body:
   - type: input
     attributes:
       label: Windows version
-      placeholder: Windows 11 24H2
+      description: For a display, speed or crash problem, add your GPU and its driver version.
+      placeholder: Windows 11 24H2, NVIDIA RTX 3060, driver 610.47
     validations:
       required: true
   - type: textarea
@@ -57,5 +58,7 @@ body:
   - type: textarea
     attributes:
       label: Logs or screenshots
-      description: Add logs, stack traces, or screenshots if they help reproduce or explain the bug.
-      render: text
+      description: |
+        Drop in screenshots or a recording, or paste logs between ``` lines.
+
+        If noctty crashed or froze, say whether one tab or the whole app was affected, and whether `noctty +crash-report` lists a dump from that time. Do not attach the dump here: it can hold text from your terminal.

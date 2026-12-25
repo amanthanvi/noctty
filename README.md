@@ -226,8 +226,9 @@ See [docs/windows.md](docs/windows.md#crash-reports-and-diagnostics) for more.
 
 You need:
 
-- Zig 0.17.1 or a later 0.17.x release
-- Visual Studio 2022 with the MSVC toolchain on `PATH`
+- [Zig](https://ziglang.org/download/) 0.17.1 or a later 0.17.x release
+- Visual Studio 2026 or 2022 (Build Tools is enough) with the "Desktop
+  development with C++" workload
 - Git for Windows
 
 ```powershell
@@ -235,6 +236,9 @@ git clone https://github.com/amanthanvi/noctty.git
 cd noctty
 zig build -Demit-exe=true
 ```
+
+If that does not find Visual Studio, run
+`scripts\dev-windows.cmd zig build -Demit-exe=true`, which sets it up first.
 
 The app is built to `zig-out\bin\noctty.exe`, beside Microsoft's pinned ConPTY
 pair, which the first build downloads. Building has no Windows version
