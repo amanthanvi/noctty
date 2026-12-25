@@ -4341,20 +4341,14 @@ pub const App = struct {
 
         // Other copies share this staging directory. Never wait on the
         // UI thread for another process to finish its download.
-        var stage_lock = updatepkg.tryLockStaging(self.core_app.alloc, state_path) catch |err| {
-            self.showUpdateApplyFailure(err);
-            return err;
-        };
+        var stage_lock = try updatepkg.tryLockStaging(self.core_app.alloc, state_path);
         defer stage_lock.close();
-        var staged = updatepkg.verifyStagedWindowsInstall(
+        var staged = try updatepkg.verifyStagedWindowsInstall(
             self.core_app.alloc,
             state_path,
             release_feed_url,
             expected_kind,
-        ) catch |err| {
-            self.showUpdateApplyFailure(err);
-            return err;
-        };
+        );
         defer staged.deinit(self.core_app.alloc);
         // Another process can stage a different version while the session
         // confirmation is open. Consent belongs to the displayed release.
@@ -4362,34 +4356,29 @@ pub const App = struct {
             !std.mem.eql(u8, self.update_notice.?.feed_url, release_feed_url) or
             !ownedBytesEquals(self.update_notice.?.version_text, staged.version_text))
         {
-            self.showUpdateApplyFailure(error.UpdateStateChangedDuringStaging);
             return error.UpdateStateChangedDuringStaging;
         }
 
-        const install_dir = currentInstallDir(self.core_app.alloc) catch |err| {
-            self.showUpdateApplyFailure(err);
-            return err;
-        };
+        const install_dir = try currentInstallDir(self.core_app.alloc);
         defer self.core_app.alloc.free(install_dir);
 
         if (staged.kind == .portable) {
-            updatepkg.recordPortableApplyPending(self.core_app.alloc, state_path, release_feed_url, &staged) catch |err| {
-                self.showUpdateApplyFailure(err);
-                return err;
-            };
+            try updatepkg.recordPortableApplyPending(self.core_app.alloc, state_path, release_feed_url, &staged);
             self.quitConfirmed();
             return;
         }
 
         if (!internal_os.windows_ext.isInstallerManagedInstallDir(global.io(), install_dir)) {
-            self.showUpdateApplyFailure(error.InvalidInstallPath);
             return error.InvalidInstallPath;
         }
 
         const stage_dir = std.fs.path.dirname(staged.artifact_path) orelse return error.InvalidStagedInstallerPath;
         const log_path = try updatepkg.applyLogPathAlloc(self.core_app.alloc, staged.artifact_path);
         defer self.core_app.alloc.free(log_path);
-        try std.Io.Dir.cwd().createDirPath(global.io(), std.fs.path.dirname(log_path).?);
+        std.Io.Dir.cwd().createDirPath(global.io(), std.fs.path.dirname(log_path).?) catch |err| {
+            log.warn("failed to create the installer log folder err={}", .{err});
+            return error.UpdateApplyLaunchFailed;
+        };
 
         const params = try buildInstallerApplyArgs(self.core_app.alloc, install_dir, log_path);
         defer self.core_app.alloc.free(params);
@@ -4411,7 +4400,6 @@ pub const App = struct {
             c.SW_SHOW,
         );
         if (@intFromPtr(result) <= 32) {
-            self.showUpdateApplyFailure(error.UpdateApplyLaunchFailed);
             return error.UpdateApplyLaunchFailed;
         }
 
@@ -10442,6 +10430,13 @@ pub const App = struct {
             defer request.deinit(alloc);
             self.dispatchDeferredOpen(&request) catch |err| {
                 log.warn("deferred shell request failed kind={s} err={}", .{ @tagName(request), err });
+                // The action that queued these has already answered that it was
+                // performed.
+                switch (request) {
+                    .apply_staged_update => self.showUpdateApplyFailure(err),
+                    .elevated_window => _ = self.showHostBanner(.app, .err, "Elevated window could not be opened.") catch false,
+                    else => {},
+                }
             };
         }
         return true;
@@ -11094,6 +11089,45 @@ pub const App = struct {
         }
         app.discardDeferredOpens();
         try std.testing.expectEqual(@as(usize, 0), app.deferred_opens.items.len);
+    }
+
+    test "an install or an elevated window that fails after it was queued says so" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var host: Host = undefined;
+        var surface: Surface = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .hosts = &.{.{ .storage = &host, .register = true, .next_tab_id = 2 }},
+            .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+            .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+        });
+        defer session.deinit();
+
+        const Hook = struct {
+            fn launch(_: *App, _: *const DeferredOpen) anyerror!void {
+                return error.AccessDenied;
+            }
+        };
+        app.test_shell_request = &Hook.launch;
+
+        try app.queueApplyStagedUpdate();
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+        try std.testing.expectEqualStrings(updateApplyFailureMessage(error.AccessDenied), host.banner_text.?);
+
+        try host.setBanner(.none, null);
+        try app.deferShellRequest(.{ .elevated_window = .{
+            .parameters = try std.testing.allocator.dupeSentinel(u8, "--test", 0),
+            .cwd = null,
+        } });
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+        try std.testing.expectEqualStrings("Elevated window could not be opened.", host.banner_text.?);
     }
 
     test "the message loop ticks the core after the opens it ran" {
