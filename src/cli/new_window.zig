@@ -32,7 +32,7 @@ pub const Options = struct {
     /// there is a "normal" config setting on the cli.
     _diagnostics: diagnostics.DiagnosticList = .{},
 
-    pub const ParseManuallyHookError = error{InvalidValue} ||
+    pub const ParseManuallyHookError = error{ InvalidValue, ActionHelpRequested } ||
         homedir.ExpandError ||
         std.Io.Dir.RealPathFileAllocError ||
         Allocator.Error;
@@ -66,12 +66,17 @@ pub const Options = struct {
         return false;
     }
 
-    const CheckArgError = error{InvalidValue} ||
+    const CheckArgError = error{ InvalidValue, ActionHelpRequested } ||
         homedir.ExpandError ||
         std.Io.Dir.RealPathFileAllocError ||
         Allocator.Error;
 
     fn checkArg(self: *Options, alloc: Allocator, arg: []const u8) CheckArgError!?[:0]const u8 {
+        // The hook takes every argument, so the parser never sees these. Sent
+        // on, they opened a window or started noctty and printed no help.
+        // After `-e` they belong to the command, and never get here.
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return actionpkg.help_error;
+
         if (std.mem.cutPrefix(u8, arg, "--class=")) |rest| {
             self.class = try alloc.dupeSentinel(u8, std.mem.trim(u8, rest, &std.ascii.whitespace), 0);
             return null;
@@ -365,6 +370,39 @@ test "automation-new-window cli rejects invalid timeout before ipc" {
             &Hook.perform,
         ));
         try testing.expect(!Hook.called);
+    }
+}
+
+test "new-window --help asks for help and opens nothing" {
+    const testing = std.testing;
+
+    const Hook = struct {
+        var called = false;
+
+        fn perform(_: Allocator, _: apprt.ipc.Target, _: ?[][:0]const u8, _: u64) !bool {
+            called = true;
+            return true;
+        }
+    };
+
+    for ([_]struct { args: []const u8, help: bool }{
+        .{ .args = "--help", .help = true },
+        .{ .args = "-h", .help = true },
+        .{ .args = "--title=x --help", .help = true },
+        .{ .args = "-e tool --help", .help = false },
+    }) |case| {
+        Hook.called = false;
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, case.args);
+        defer iter.deinit();
+        var stderr_buf = std.Io.Writer.Allocating.init(testing.allocator);
+        defer stderr_buf.deinit();
+        const result = runArgsWithPerform(testing.allocator, &iter, &stderr_buf.writer, &Hook.perform);
+        if (case.help) {
+            try testing.expectError(actionpkg.help_error, result);
+        } else {
+            try testing.expectEqual(@as(u8, 0), try result);
+        }
+        try testing.expectEqual(!case.help, Hook.called);
     }
 }
 
