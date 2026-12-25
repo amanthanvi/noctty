@@ -1620,14 +1620,12 @@ pub const App = struct {
         const forwarded = if (self.embedding_mode or self.safe_mode)
             false
         else
-            ipc_server.tryForwardStartupToExistingInstance(self) catch |err| switch (err) {
-                // A busy or rejecting primary must not turn this launch into
-                // false crash-loop evidence. Continue as a local instance.
-                error.IPCFailed => failed: {
-                    log.warn("win32 startup forwarding failed; continuing locally", .{});
-                    break :failed false;
-                },
-                else => return err,
+            ipc_server.tryForwardStartupToExistingInstance(self) catch |err| failed: {
+                // A busy, rejecting, frozen or exiting primary must not turn
+                // this launch into an error dialog and false crash-loop
+                // evidence. Continue as a local instance.
+                log.warn("win32 startup forwarding failed; continuing locally err={}", .{err});
+                break :failed false;
             };
         if (forwarded) {
             // Forwarding is a successful startup outcome for this process.
