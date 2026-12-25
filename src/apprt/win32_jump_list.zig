@@ -804,7 +804,7 @@ fn loadStateForMergeAlloc(alloc: Allocator, path: []const u8) !LoadedState {
         // No later read can do better, so start over; the next persist
         // replaces the file.
         else => {
-            log.warn("jump list recent state is damaged; starting empty path={s} err={}", .{ path, err });
+            log.warn("jump list recent state is damaged; starting empty err={}", .{err});
             return .{};
         },
     };
