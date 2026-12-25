@@ -271,6 +271,7 @@ pub const Catalog = struct {
                 .title = snapshot.commands[snapshot_index].title,
                 .subtitle = "Recent action",
                 .keywords = action,
+                .destructive = actionIsDestructive(action),
                 .recency = .{
                     .mru_rank = @intCast(@min(mru_index, std.math.maxInt(u16))),
                 },
@@ -604,6 +605,8 @@ test "recent history accepts only exact current palette actions" {
     var catalog = try Catalog.init(&item_storage, &payload_storage);
     try catalog.appendRecentActionMru(snapshot, &mru);
     try std.testing.expectEqual(@as(usize, 2), catalog.items().len);
+    try std.testing.expect(!catalog.items()[0].destructive);
+    try std.testing.expect(catalog.items()[1].destructive);
 
     var ranked_storage: [8]Ranked = undefined;
     const results = catalog.rank("!new", .{}, &ranked_storage);
