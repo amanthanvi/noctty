@@ -3302,10 +3302,11 @@ pub const Surface = struct {
             255,
             c.LWA_ALPHA | c.LWA_COLORKEY,
         ) == 0) {
+            const err = std.os.windows.GetLastError();
             _ = sys.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
             _ = sys.DestroyWindow(hwnd);
             self.quick_select_hwnd = null;
-            return windows.unexpectedError(std.os.windows.GetLastError());
+            return windows.unexpectedError(err);
         }
     }
 
