@@ -698,6 +698,8 @@ fn profileWrittenOnCommandLine(config: *const Config, key: []const u8, id: []con
 fn commandLineSetsEnv(config: *const Config) bool {
     for (config._replay_steps.items) |step| switch (step) {
         .arg => |arg| if (arg.location == .cli and std.mem.startsWith(u8, arg.value, "--env=")) return true,
+        // The arguments after `-e` are its command's words.
+        .@"-e" => break,
         else => {},
     };
     return false;
@@ -2023,6 +2025,12 @@ test "filesDefine: a profile the config files alone give" {
         var dark = (try with_env.changeConditionalState(.{ .theme = .dark })).?;
         defer dark.deinit();
         try testing.expect(!filesDefine(&dark, "user:filed"));
+    }
+    // An `--env=` that is a word of `-e`'s command.
+    {
+        var run = try fixtures.load(alloc, .{ .file = files, .argv = &.{ "-e", "docker", "run", "--env=FOO=1", "image" } });
+        defer run.deinit();
+        try testing.expect(filesDefine(&run, "user:filed"));
     }
     // Nothing on the command line.
     {

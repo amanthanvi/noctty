@@ -751,8 +751,8 @@ test "+ssh-cache answers the shell wrappers' call forms" {
     // `noctty +ssh-cache <target>` and take exit 0 as cached, and after an
     // install `noctty +ssh-cache --add=<target>`; PowerShell runs the first
     // and reads $LASTEXITCODE. A target is `user@hostname` from `ssh -G`, or
-    // the bare hostname when it names no user (bash, PowerShell), and never
-    // carries a port.
+    // the bare hostname when it names no user (bash, PowerShell), with the
+    // port as a suffix when it is not 22.
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;

@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const global = @import("../global.zig");
+const redact = @import("../os/redact.zig");
 const win = @import("../os/windows.zig");
 const windows_ext = @import("../os/windows_ext.zig");
 const thread_role = @import("../sync/thread_role.zig");
@@ -532,7 +533,7 @@ fn warnReadOnce(path: []const u8, err: anyerror) void {
     defer read_warning_mutex.unlock(global.io());
     if (read_warning_logged) return;
     read_warning_logged = true;
-    log.warn("SSH config unreadable path={s} err={}", .{ path, err });
+    log.warn("SSH config unreadable path={f} err={}", .{ redact.bytes(path), err });
 }
 
 fn deinitHostList(alloc: Allocator, hosts: *std.ArrayList(Host)) void {

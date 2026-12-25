@@ -19,8 +19,8 @@ const windows = std.os.windows;
 const wsl_probe_timeout_ms: windows.DWORD = 1500;
 const wsl_list_timeout_ms: windows.DWORD = 1500;
 var wsl_probe_mutex: std.Io.Mutex = .init;
-var wsl_probe_cache: ?bool = null;
-var wsl_profile_probe_cache: ?bool = null;
+/// Whether WSL has answered a probe in this process.
+var wsl_responsive = false;
 var ssh_missing_mutex: std.Io.Mutex = .init;
 var ssh_missing_logged = false;
 const wsl_shell_integration_next_step =
@@ -1206,7 +1206,7 @@ pub fn discoverProfiles(
     const shell_profiles = try listProfilesWithLookupAndProbeAndWslListAndOrder(
         alloc,
         lookupExecutable,
-        probeWslExecutableForProfiles,
+        probeWslExecutableCached,
         listWslDistros,
         order_hint,
         &complete,
@@ -4270,32 +4270,17 @@ test "UserProfiles frees profile-order and profile-hidden when no profile is def
     try testing.expectEqualStrings("wsl:docker-desktop", user.hidden[0]);
 }
 
+/// `probeWslExecutable`, asked until it succeeds once: a failure may be one
+/// slow start, so the next listing asks again, while a success stays for the
+/// process.
 fn probeWslExecutableCached(alloc: Allocator, exe_path: []const u8) !bool {
     if (builtin.os.tag != .windows) return true;
 
     wsl_probe_mutex.lockUncancelable(global.io());
     defer wsl_probe_mutex.unlock(global.io());
 
-    if (wsl_probe_cache) |cached| return cached;
-
-    const result = try probeWslExecutable(alloc, exe_path);
-    wsl_probe_cache = result;
-    return result;
-}
-
-fn probeWslExecutableForProfiles(alloc: Allocator, exe_path: []const u8) !bool {
-    if (builtin.os.tag != .windows) return true;
-
-    wsl_probe_mutex.lockUncancelable(global.io());
-    defer wsl_probe_mutex.unlock(global.io());
-
-    if ((wsl_profile_probe_cache orelse false) or (wsl_probe_cache orelse false)) return true;
-
-    const result = try probeWslExecutable(alloc, exe_path);
-    // Profile discovery keeps transient negative results retryable while a
-    // successful probe remains stable for later palette/jump-list refreshes.
-    if (result) wsl_profile_probe_cache = true;
-    return result;
+    if (!wsl_responsive) wsl_responsive = try probeWslExecutable(alloc, exe_path);
+    return wsl_responsive;
 }
 
 fn probeWslExecutable(alloc: Allocator, exe_path: []const u8) !bool {
@@ -4348,7 +4333,8 @@ fn prepareWslDirect(
 ) !Command {
     const resolved_exe = try resolveExecutableForArgv0(alloc, argv, lookup);
     defer if (resolved_exe) |path| alloc.free(path);
-    const target_home = if (target_cwd) |cwd| std.mem.eql(u8, cwd, "~") else false;
+    // With no directory to give, the command's own stands.
+    const replaces_cwd = target_cwd != null;
 
     if (argv.len == 0) {
         if (resolved_exe) |path| return try directCommand(alloc, &.{path});
@@ -4356,16 +4342,16 @@ fn prepareWslDirect(
     }
 
     var count: usize = 1;
-    if (target_cwd != null) count += 2;
+    if (replaces_cwd) count += 2;
 
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
-        if (isCdFlag(argv[i])) {
+        if (replaces_cwd and isCdFlag(argv[i])) {
             if (std.mem.eql(u8, argv[i], "--cd") and i + 1 < argv.len) i += 1;
             continue;
         }
 
-        if (std.mem.eql(u8, argv[i], "~")) {
+        if (replaces_cwd and std.mem.eql(u8, argv[i], "~")) {
             // Treat a bare "~" as our legacy home sentinel for WSL launches.
             // Modern WSL expects "--cd ~" instead of a positional "~".
             continue;
@@ -4384,7 +4370,6 @@ fn prepareWslDirect(
     j += 1;
 
     if (target_cwd) |cwd| {
-        _ = target_home;
         args[j] = try alloc.dupeSentinel(u8, "--cd", 0);
         j += 1;
         args[j] = try alloc.dupeSentinel(u8, cwd, 0);
@@ -4393,12 +4378,12 @@ fn prepareWslDirect(
 
     i = 1;
     while (i < argv.len) : (i += 1) {
-        if (isCdFlag(argv[i])) {
+        if (replaces_cwd and isCdFlag(argv[i])) {
             if (std.mem.eql(u8, argv[i], "--cd") and i + 1 < argv.len) i += 1;
             continue;
         }
 
-        if (std.mem.eql(u8, argv[i], "~")) {
+        if (replaces_cwd and std.mem.eql(u8, argv[i], "~")) {
             continue;
         }
 
@@ -5166,7 +5151,7 @@ fn wslOutputUtf16(raw: []const u8) bool {
 fn parseWslDistros(alloc: Allocator, text: []const u8) Allocator.Error![][]u8 {
     var result: std.ArrayList([]u8) = .empty;
     errdefer {
-        deinitOwnedStringList(alloc, result.items);
+        for (result.items) |name| alloc.free(name);
         result.deinit(alloc);
     }
     var it = std.mem.splitAny(u8, text, "\r\n");
@@ -5174,7 +5159,9 @@ fn parseWslDistros(alloc: Allocator, text: []const u8) Allocator.Error![][]u8 {
         const line = std.mem.trim(u8, line_raw, " \t\r\n\x00");
         if (line.len == 0) continue;
         if (isWslServiceDistro(line)) continue;
-        try result.append(alloc, try alloc.dupe(u8, line));
+        const name = try alloc.dupe(u8, line);
+        errdefer alloc.free(name);
+        try result.append(alloc, name);
     }
     return try result.toOwnedSlice(alloc);
 }
@@ -6277,6 +6264,15 @@ test "wsl -l -q is read as distributions, as WSL absent (complete), or as a fail
     }
 }
 
+test "the distributions read are freed when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: Allocator) !void {
+            const names = try parseWslDistros(alloc, "Ubuntu\r\nDebian\r\n");
+            deinitOwnedStringList(alloc, names);
+        }
+    }.run, .{});
+}
+
 test "wsl -l -q answering none is not complete while Windows has a distribution registered" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -7047,6 +7043,33 @@ test "prepareCommand replaces existing wsl --cd" {
     try testing.expectEqualStrings("/home/aman/src", prepared.direct[2]);
     try testing.expectEqualStrings("--", prepared.direct[3]);
     try testing.expectEqualStrings("bash", prepared.direct[4]);
+}
+
+test "prepareCommand keeps a wsl command's own directory when it has none to give" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // `working-directory = inherit` gives none, and a share has no WSL path.
+    for ([_]?[]const u8{ null, "\\\\server\\share" }) |cwd| {
+        for ([_][]const []const u8{
+            &.{ "wsl.exe", "--cd", "/srv", "--", "bash" },
+            &.{ "wsl.exe", "~" },
+        }) |argv| {
+            const command = try directCommand(alloc, argv);
+            defer command.deinit(alloc);
+            const prepared = try prepareCommandWithLookup(alloc, command, cwd, false, false, struct {
+                fn lookup(a: Allocator, exe: []const u8) !?[]u8 {
+                    if (std.mem.eql(u8, exe, "wsl.exe")) return try a.dupe(u8, "C:\\Windows\\System32\\wsl.exe");
+                    return null;
+                }
+            }.lookup);
+            defer prepared.deinit(alloc);
+
+            try testing.expectEqual(argv.len, prepared.direct.len);
+            try testing.expectEqualStrings("C:\\Windows\\System32\\wsl.exe", prepared.direct[0]);
+            for (argv[1..], prepared.direct[1..]) |want, got| try testing.expectEqualStrings(want, got);
+        }
+    }
 }
 
 test "spawnCwd uses home for wsl-style cwd" {

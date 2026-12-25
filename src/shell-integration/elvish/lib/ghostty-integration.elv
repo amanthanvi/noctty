@@ -14,6 +14,10 @@
     unset-env GHOSTTY_SHELL_INTEGRATION_XDG_DIR
   }
 
+  # Elvish opens a redirect's path as it is, and Windows has no /dev/null.
+  var dev-null = /dev/null
+  if $platform:is-windows { set dev-null = NUL }
+
   # List of enabled shell integration features
   var features = [(str:split ',' $E:GHOSTTY_SHELL_FEATURES)]
 
@@ -85,6 +89,7 @@
   fn ssh-integration {|@args|
     var ssh-term = "xterm-256color"
     var ssh-opts = []
+    var ssh-cpath-dir = ""
 
     # Configure environment variables for remote session
     if (has-value $features ssh-env) {
@@ -95,6 +100,7 @@
     if (has-value $features ssh-terminfo) {
       var ssh-user = ""
       var ssh-hostname = ""
+      var ssh-port = ""
 
       # Parse ssh config
       for line [((external ssh) -G $@args)] {
@@ -106,8 +112,10 @@
             set ssh-user = $ssh-value
           } elif (eq $ssh-key hostname) {
             set ssh-hostname = $ssh-value
+          } elif (eq $ssh-key port) {
+            set ssh-port = $ssh-value
           }
-          if (and (not-eq $ssh-user "") (not-eq $ssh-hostname "")) {
+          if (and (not-eq $ssh-user "") (not-eq $ssh-hostname "") (not-eq $ssh-port "")) {
             break
           }
         }
@@ -115,22 +123,31 @@
 
       if (not-eq $ssh-hostname "") {
         var ghostty = $E:GHOSTTY_BIN_DIR/"noctty"
-        var ssh-target = $ssh-user"@"$ssh-hostname
+        var ssh-target = $ssh-hostname
+        # Each port can be a different machine, so the cache keeps one that is
+        # not 22 as a suffix.
+        if (and (not-eq $ssh-port "") (not-eq $ssh-port 22)) {
+          if (str:contains $ssh-target ":") {
+            set ssh-target = "["$ssh-target"]"
+          }
+          set ssh-target = $ssh-target":"$ssh-port
+        }
+        set ssh-target = $ssh-user"@"$ssh-target
 
         # Check if terminfo is already cached: the positional query exits 0 on
         # a match. Its output is discarded: a match prints the entry, and the
         # deprecated `--host=` spelling also warned on stderr, which elvish
         # would show in the user's terminal.
-        if (bool ?($ghostty +ssh-cache $ssh-target >/dev/null 2>/dev/null)) {
+        if (bool ?($ghostty +ssh-cache $ssh-target >$dev-null 2>$dev-null)) {
           set ssh-term = "xterm-ghostty"
         } elif (has-external infocmp) {
-          var ssh-terminfo = ((external infocmp) -0 -x xterm-ghostty 2>/dev/null | slurp)
+          var ssh-terminfo = ((external infocmp) -0 -x xterm-ghostty 2>$dev-null | slurp)
 
           if (not-eq $ssh-terminfo "") {
             echo "Setting up xterm-ghostty terminfo on "$ssh-hostname"..." >&2
 
             use os
-            var ssh-cpath-dir = (os:temp-dir "ghostty-ssh-"$ssh-user".*")
+            set ssh-cpath-dir = (os:temp-dir "ghostty-ssh-"$ssh-user".*")
             var ssh-cpath = $ssh-cpath-dir"/socket"
 
             if (bool ?(echo $ssh-terminfo | (external ssh) $@ssh-opts -o ControlMaster=yes -o ControlPath=$ssh-cpath -o ControlPersist=60s $@args '
@@ -138,12 +155,12 @@
                   command -v tic >/dev/null 2>&1 || exit 1
                   mkdir -p ~/.terminfo 2>/dev/null && tic -x - 2>/dev/null && exit 0
                   exit 1
-                ' 2>/dev/null)) {
+                ' 2>$dev-null)) {
               set ssh-term = "xterm-ghostty"
               set ssh-opts = (conj $ssh-opts -o ControlPath=$ssh-cpath)
 
               # Cache successful installation
-              $ghostty +ssh-cache --add=$ssh-target >/dev/null
+              $ghostty +ssh-cache --add=$ssh-target >$dev-null
             } else {
               echo "Warning: Failed to install terminfo." >&2
             }
@@ -151,13 +168,21 @@
             echo "Warning: Could not generate terminfo data." >&2
           }
         } else {
-          echo "Warning: ghostty command not available for cache management." >&2
+          echo "Warning: infocmp is not available; cannot generate terminfo data." >&2
         }
       }
     }
 
-    with [E:TERM = $ssh-term E:COLORTERM = truecolor] {
-      (external ssh) $@ssh-opts $@args
+    try {
+      with [E:TERM = $ssh-term] [E:COLORTERM = truecolor] {
+        (external ssh) $@ssh-opts $@args
+      }
+    } finally {
+      # Nothing connects through the install's control socket after this.
+      if (not-eq $ssh-cpath-dir "") {
+        use os
+        nop ?(os:remove-all $ssh-cpath-dir)
+      }
     }
   }
 
@@ -193,7 +218,12 @@
   }
 
   # Report changes to the current directory.
-  fn report-pwd { printf "\e]7;kitty-shell-cwd://%s%s\a" (platform:hostname) $pwd }
+  fn report-pwd {
+    var cwd = $pwd
+    # A Windows path starts with its drive, so the URL needs a slash first.
+    if $platform:is-windows { set cwd = "/"$pwd }
+    printf "\e]7;kitty-shell-cwd://%s%s\a" (platform:hostname) $cwd
+  }
   set after-chdir = (conj $after-chdir {|_| report-pwd })
   report-pwd
 }
