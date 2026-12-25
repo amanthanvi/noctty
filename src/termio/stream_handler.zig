@@ -696,7 +696,7 @@ pub const StreamHandler = struct {
     }
 
     inline fn printRepeat(self: *StreamHandler, count_req: usize) !void {
-        if (!self.capturesSemanticOutput()) {
+        if (!self.capturesSemanticOutput() or !self.semantic_output.active) {
             try self.terminal.printRepeat(count_req);
             return;
         }
