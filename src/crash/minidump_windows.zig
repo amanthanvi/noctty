@@ -159,9 +159,11 @@ fn callPreviousFilter(info: *windows.EXCEPTION_POINTERS) c_long {
 
 test "another faulting thread waits for the dump being written" {
     const Faulting = struct {
+        started: std.atomic.Value(bool) = .init(false),
         returned: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This(), info: *windows.EXCEPTION_POINTERS) void {
+            self.started.store(true, .seq_cst);
             _ = unhandledExceptionFilter(info);
             self.returned.store(true, .seq_cst);
         }
@@ -173,6 +175,7 @@ test "another faulting thread waits for the dump being written" {
     defer writer.store(0, .seq_cst);
 
     const thread = try std.Thread.spawn(.{}, Faulting.run, .{ &faulting, &info });
+    while (!faulting.started.load(.seq_cst)) win32_sys.Sleep(1);
     win32_sys.Sleep(50);
     const returned_early = faulting.returned.load(.seq_cst);
     writer.store(0, .seq_cst);
