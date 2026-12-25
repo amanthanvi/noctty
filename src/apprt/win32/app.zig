@@ -1086,8 +1086,9 @@ pub const App = struct {
     taskbar_progress: ?win32_taskbar_progress.TaskbarProgress = null,
     /// `syncTaskbarButton` is in its `ITaskbarList3` call, which can wait on
     /// Explorer and let a message another process sent run. A `WM_CLOSE`
-    /// then waits for the message loop (`hostWindowProc`): closing the window
-    /// there would free the Host under every caller of the sync.
+    /// then waits for the message loop (`hostWindowProc`, `windowProc`):
+    /// closing the window there would free the Host under every caller of the
+    /// sync.
     taskbar_posting: bool = false,
     /// The desktop and taskbar that own all ready buttons.
     taskbar_shell: ?win32_taskbar_progress.Shell = null,

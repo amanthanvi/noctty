@@ -14755,7 +14755,12 @@ pub fn windowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callcon
         },
 
         c.WM_CLOSE => {
-            if (surface) |v| _ = v.requestClose();
+            if (surface) |v| {
+                // The pane can be its window's last (`App.taskbar_posting`).
+                if (v.app.taskbar_posting) {
+                    _ = sys.PostMessageW(hwnd, c.WM_CLOSE, 0, 0);
+                } else _ = v.requestClose();
+            }
             return 0;
         },
 
@@ -29551,11 +29556,13 @@ test "win32 a close sent during a taskbar post waits for the message loop" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {
         var closing: ?*Host = null;
+        var pane: HWND = undefined;
 
         fn close() void {
             const host = closing orelse return;
             closing = null;
             _ = hostWindowProc(host.hwnd.?, c.WM_CLOSE, 0, 0);
+            _ = windowProc(pane, c.WM_CLOSE, 0, 0);
         }
 
         fn body() !void {
@@ -29564,6 +29571,9 @@ test "win32 a close sent during a taskbar post waits for the message loop" {
             defer f.deinit();
             const w = &f.w;
             const hwnd = w.host.hwnd.?;
+            pane = try createTestHostWindow();
+            defer _ = sys.DestroyWindow(pane);
+            setWindowData(pane, &w.front);
             w.front.taskbar_progress = .{ .state = .set, .progress = 40 };
             closing = &w.host;
             f.recorder.on_state = &close;
@@ -29573,7 +29583,9 @@ test "win32 a close sent during a taskbar post waits for the message loop" {
             try std.testing.expect(closing == null);
             try std.testing.expectEqual(&w.host, w.app.registry.findHostById(w.host.id).?);
             var msg: MSG = undefined;
-            try std.testing.expect(sys.PeekMessageW(&msg, hwnd, c.WM_CLOSE, c.WM_CLOSE, c.PM_REMOVE) != 0);
+            for ([_]HWND{ hwnd, pane }) |closed| {
+                try std.testing.expect(sys.PeekMessageW(&msg, closed, c.WM_CLOSE, c.WM_CLOSE, c.PM_REMOVE) != 0);
+            }
         }
     }.body);
 }
