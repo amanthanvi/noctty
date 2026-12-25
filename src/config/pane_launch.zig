@@ -105,7 +105,7 @@ pub const Stamp = struct {
 ///   `initial-command` (`-e`) and no profile;
 /// - `windowed()`: whether the pane opens in a window, whose list `listed`
 ///   reads;
-/// - `listComplete()`: whether that list is complete. A saved key that an
+/// - `listComplete()`: whether that list is complete. A key that an
 ///   incomplete one lacks is looked up by itself, through `shell_host`;
 /// - `listed(key)`: that window's profile for `key`, or null;
 /// - `discover(alloc)`: every profile, listed for a pane with no window
@@ -148,6 +148,18 @@ fn startInherited(pane: *Config, source: Source, context: anytype) !Stamp {
 fn startSource(pane: *Config, key: ?[]const u8, context: anytype) !Stamp {
     if (key) |source_key| {
         if (defaultProfileForKey(pane, source_key) orelse try context.listed(source_key)) |profile| return try startProfile(pane, profile);
+        const alloc = pane._arena.?.child_allocator;
+        const unlisted = unlistedProfile(alloc, source_key, context.listComplete(), context) catch |err| switch (err) {
+            error.VisualStudioUnavailable => null,
+            else => |e| return e,
+        };
+        if (unlisted) |found| {
+            var profile = found;
+            defer profile.deinit(alloc);
+            var stamp = try startProfile(pane, &profile);
+            stamp.key = source_key;
+            return stamp;
+        }
     }
     return try startDefault(pane, false, context.first);
 }
@@ -221,16 +233,21 @@ fn startSavedKey(pane: *Config, key: []const u8, context: anytype) !?Stamp {
     return try startUnlisted(pane, key, profiles.complete, context);
 }
 
-/// A saved key the list lacks: gone when the list is complete. When WSL or
-/// Visual Studio did not answer in time it may still be there, so it is
-/// looked up by itself, which starts a distribution without asking WSL;
-/// `error.VisualStudioUnavailable` when Visual Studio fails that too.
 fn startUnlisted(pane: *Config, key: []const u8, complete: bool, context: anytype) !?Stamp {
-    if (complete) return null;
     const alloc = pane._arena.?.child_allocator;
-    var profile = (try windows_shell.resolveProfileReference(alloc, key, &.{}, context.shell_host)) orelse return null;
+    var profile = (try unlistedProfile(alloc, key, complete, context)) orelse return null;
     defer profile.deinit(alloc);
     return try startSaved(pane, &profile);
+}
+
+/// The profile of a key the list lacks, for the caller to free: gone when the
+/// list is complete. When WSL or Visual Studio did not answer in time it may
+/// still be there, so it is looked up by itself, which starts a distribution
+/// without asking WSL; `error.VisualStudioUnavailable` when Visual Studio
+/// fails that too.
+fn unlistedProfile(alloc: Allocator, key: []const u8, complete: bool, context: anytype) !?windows_shell.Profile {
+    if (complete) return null;
+    return try windows_shell.resolveProfileReference(alloc, key, &.{}, context.shell_host);
 }
 
 fn startSaved(pane: *Config, profile: *const windows_shell.Profile) !?Stamp {
@@ -2631,6 +2648,16 @@ test "prepare: a split starts the source's profile as it is defined now" {
         try testing.expectEqualStrings(row.mode, pane.env.map.get("MODE") orelse "");
         try testing.expectEqual(row.listed, context.listed_count);
         try testing.expect(!stamp.ssh and stamp.title == null);
+    }
+
+    // A distribution that WSL was too slow to list still starts.
+    {
+        var pane = try testPane(alloc, &cfg);
+        defer pane.deinit();
+        var context: fixtures.Context = .{ .window = profiles, .complete = false };
+        const stamp = try prepare(&pane, .{ .split = "wsl:Ubuntu" }, &context);
+        try testing.expectEqualStrings("wsl:Ubuntu", stamp.key orelse "");
+        try testing.expectEqualStrings("Ubuntu", pane.command.?.direct[2]);
     }
 
     // An SSH profile is hardened on this path too.
