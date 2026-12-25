@@ -2399,13 +2399,13 @@ fn selectionScrollDelta(self: *const Surface, y: f32) ?isize {
 }
 
 fn selectionScrollTick(self: *Surface) !void {
-    // If we're no longer active then we don't do anything.
-    if (!self.selection_scroll_active) return;
-
     // A button released before the first tick found the scroll not active
     // yet and left the timer running, so stop it here.
     if (self.mouse.click_state[@backingInt(input.MouseButton.left)] != .press) {
-        self.queueIo(.{ .selection_scroll = false }, .unlocked);
+        if (self.selection_scroll_active) self.queueIo(
+            .{ .selection_scroll = false },
+            .unlocked,
+        );
         return;
     }
 
@@ -2425,10 +2425,17 @@ fn selectionScrollTick(self: *Surface) !void {
     // If our left-click pin no longer belongs to the active screen, we stop
     // our selection scroll.
     if (self.mouse.activeLeftClickPin(&t.screens) == null) {
-        self.queueIo(
+        if (self.selection_scroll_active) self.queueIo(
             .{ .selection_scroll = false },
             .locked,
         );
+        return;
+    }
+
+    // This was the timer's last tick. The drag that stopped it came back to
+    // the edge too soon to start it again, so do that here.
+    if (!self.selection_scroll_active) {
+        self.queueIo(.{ .selection_scroll = true }, .locked);
         return;
     }
 
@@ -7496,15 +7503,26 @@ test "Surface: a selection drag held at a pane edge scrolls toward it" {
     try testing.expectEqual(4, drag.top());
     try testing.expectEqual(@as(?bool, null), try drag.to(130));
 
-    // Back inside the pane.
+    // Back inside the pane, then below it again before the timer's last tick,
+    // which starts it again.
+    try testing.expectEqual(@as(?bool, false), try drag.to(60));
+    try testing.expectEqual(@as(?bool, null), try drag.to(125));
+    try surface.handleMessage(.{ .selection_scroll_tick = false });
+    try testing.expectEqual(@as(?bool, true), drag.told());
+    try testing.expectEqual(4, drag.top());
+
+    // Back inside the pane to stay.
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqual(5, drag.top());
     try testing.expectEqual(@as(?bool, false), try drag.to(60));
     try surface.handleMessage(.{ .selection_scroll_tick = false });
-    try testing.expectEqual(4, drag.top());
+    try testing.expectEqual(@as(?bool, null), drag.told());
+    try testing.expectEqual(5, drag.top());
 
     // The pane's top pixel row, which a full screen pointer cannot pass.
     try testing.expectEqual(@as(?bool, true), try drag.to(0));
     try surface.handleMessage(.{ .selection_scroll_tick = true });
-    try testing.expectEqual(3, drag.top());
+    try testing.expectEqual(4, drag.top());
     try testing.expectEqual(@as(?bool, false), try drag.to(60));
     try surface.handleMessage(.{ .selection_scroll_tick = false });
 
@@ -7515,7 +7533,7 @@ test "Surface: a selection drag held at a pane edge scrolls toward it" {
     _ = try surface.mouseButtonCallback(.release, .left, .{});
     try surface.handleMessage(.{ .selection_scroll_tick = true });
     try testing.expectEqual(@as(?bool, false), drag.told());
-    try testing.expectEqual(3, drag.top());
+    try testing.expectEqual(4, drag.top());
 }
 
 test "Surface: a copy to a clipboard the runtime does not have copies nothing" {
