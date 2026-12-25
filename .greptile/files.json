@@ -429,6 +429,7 @@
         "src/terminfo/caps.zig",
         "src/terminal/xt_checksum.zig",
         "src/unicode/generated_*.zig",
+        "src/unicode/*_uucode.zig",
         "pkg/translate-c/**",
         "src/font/embedded.zig",
         "vendor/nerd-fonts/**",

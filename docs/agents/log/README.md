@@ -645,9 +645,10 @@ Each item names an area file and the paths and symbols its entries cover.
   inventory behind them (`llvm-pdbutil` file lists, `@embedFile`, provenance
   notes, `src/terminfo/caps.zig`, which carries ncurses' notice,
   `src/terminal/xt_checksum.zig`, which carries xterm's, the Unicode tables
-  checked into `src/build/uucode_tables.zig`,
-  `src/unicode/generated_props.zig` and
-  `src/unicode/generated_symbols.zig`, translate-c's
+  checked into `src/unicode/generated_props.zig` and
+  `src/unicode/generated_symbols.zig`, their generators
+  `src/unicode/*_uucode.zig` (`-Demit-unicode-table-gen`) and the uucode
+  table `SharedDeps.init` has the build generate, translate-c's
   `lib/helpers.zig` (`pkg/translate-c/build.zig.zon`), the
   glyph sources in Nerd Fonts' `font-patcher` and
   `SymbolsNerdFont-Regular.ttf` cmap, and each bundled theme's own

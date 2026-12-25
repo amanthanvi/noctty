@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Get-RepoRoot
 $paths = @('build.zig') + @(& git -C $repoRoot ls-files --cached --others --exclude-standard -- 'src/*.zig' 'src/**/*.zig' 'pkg/*.zig' 'pkg/**/*.zig')
 if ($LASTEXITCODE -ne 0) { throw 'git ls-files failed while collecting Zig sources.' }
-$paths = @($paths | Where-Object { $_ -ne 'src/build/uucode_tables.zig' } | Sort-Object -Unique)
+$paths = @($paths | Sort-Object -Unique)
 
 Push-Location $repoRoot
 try {
