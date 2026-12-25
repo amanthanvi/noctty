@@ -12619,9 +12619,10 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                             // Activating a tab moves focus into its
                             // terminal, which is what Enter on a tab
                             // should do. Arrow/Home/End navigation must
-                            // not: it activates as it moves, so focus is
-                            // pulled back to the strip afterwards or the
-                            // next arrow press would go to the PTY.
+                            // not, nor moving the tab with Ctrl: it
+                            // activates as it moves, so focus is pulled
+                            // back to the strip afterwards or the next
+                            // arrow press would go to the PTY.
                             .activate => {
                                 _ = v.activateTabIndex(index);
                                 return 0;
@@ -12650,6 +12651,7 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                 if (v.activateTabIndex(index)) {
                                     if (v.activeSurface()) |surface| {
                                         runUiActionOrLog("tab key move previous failed", v.app.moveTab(.{ .surface = surface.core() }, .{ .amount = -1 }));
+                                        v.restoreTabStripFocus();
                                         return 0;
                                     }
                                 }
@@ -12658,6 +12660,7 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                 if (v.activateTabIndex(index)) {
                                     if (v.activeSurface()) |surface| {
                                         runUiActionOrLog("tab key move next failed", v.app.moveTab(.{ .surface = surface.core() }, .{ .amount = 1 }));
+                                        v.restoreTabStripFocus();
                                         return 0;
                                     }
                                 }
@@ -12669,6 +12672,7 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                         if (amount != 0) {
                                             runUiActionOrLog("tab key move first failed", v.app.moveTab(.{ .surface = surface.core() }, .{ .amount = amount }));
                                         }
+                                        v.restoreTabStripFocus();
                                         return 0;
                                     }
                                 }
@@ -12680,6 +12684,7 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                         if (amount != 0) {
                                             runUiActionOrLog("tab key move last failed", v.app.moveTab(.{ .surface = surface.core() }, .{ .amount = amount }));
                                         }
+                                        v.restoreTabStripFocus();
                                         return 0;
                                     }
                                 }

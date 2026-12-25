@@ -13819,6 +13819,37 @@ test "win32 moveTab immediately lays out focused tabs and updates numbered label
     }.body);
 }
 
+test "win32 the tab strip's own keys keep the keyboard on the strip" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.use_integrated_titlebar = true;
+            try app.createWindow(default_title);
+            const first = fixture.newest();
+            const host = first.host.?;
+            for (0..2) |_| app.activateSurface(try app.createWindowSurface(&app.config, default_title, .{ .host_id = first.host_id }));
+            try std.testing.expect(host.activateTabIndex(0));
+            const button = host.tabs.items[0].button_hwnd.?;
+
+            var keys = @as([256]u8, @splat(0));
+            keys[c.VK_CONTROL] = 0x80;
+            const keyboard = win32_input.TestingKeyboard.pin(&keys);
+            defer keyboard.release();
+            // The second Home finds the tab at the edge and moves nothing.
+            _ = sys.SetFocus(button);
+            for ([_]WPARAM{ c.VK_RIGHT, c.VK_END, c.VK_LEFT, c.VK_HOME, c.VK_HOME }, [_]usize{ 1, 2, 1, 0, 0 }) |key, index| {
+                _ = sys.SendMessageW(button, c.WM_KEYDOWN, key, 0);
+                try std.testing.expectEqual(@as(?HWND, button), host.tabs.items[index].button_hwnd);
+                try std.testing.expectEqual(@as(?HWND, button), sys.GetFocus());
+            }
+        }
+    }.body);
+}
+
 test "win32 a narrow tab's pane count moves its UIA name, and syncTabButtons announces it" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try win32.runOnHiddenDesktop(struct {
