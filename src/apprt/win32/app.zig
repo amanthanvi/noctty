@@ -1363,7 +1363,7 @@ pub const App = struct {
             if (win32_powershell_install.resolveInstallPath(core_app.alloc)) |ps1_path| {
                 defer core_app.alloc.free(ps1_path);
                 const result = win32_powershell_install.installIfStale(core_app.alloc, ps1_path);
-                log.info("powershell integration install path={s} result={s}", .{ ps1_path, @tagName(result) });
+                log.info("powershell integration install result={s}", .{@tagName(result)});
             } else |err| {
                 std.log.warn("powershell integration install path resolve failed err={}", .{err});
             }
@@ -2519,12 +2519,12 @@ pub const App = struct {
         else
             null;
         win32_layouts.validateName(name) catch |err| {
-            log.warn("named layout launch rejected invalid name name={s} err={}", .{ name, err });
+            log.warn("named layout launch rejected invalid name name={f} err={}", .{ internal_os.redact.bytes(name), err });
             if (banner_host) |host| host.setBanner(.err, "Invalid layout name.") catch {};
             return false;
         };
         const path = self.namedLayoutPath(name) catch |err| {
-            log.warn("named layout launch path resolution failed name={s} err={}", .{ name, err });
+            log.warn("named layout launch path resolution failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
             if (banner_host) |host| host.setBanner(.err, "Layout path is unavailable.") catch {};
             return false;
         };
@@ -2538,22 +2538,22 @@ pub const App = struct {
         defer loaded.deinit();
         switch (loaded) {
             .missing => {
-                log.warn("named layout launch file not found name={s} path={s}", .{ name, path });
+                log.warn("named layout launch file not found name={f}", .{internal_os.redact.bytes(name)});
                 if (banner_host) |host| host.setBanner(.err, "Layout was not found.") catch {};
                 return false;
             },
             .oversized => {
-                log.warn("named layout launch file exceeds size limit name={s} path={s}", .{ name, path });
+                log.warn("named layout launch file exceeds size limit name={f}", .{internal_os.redact.bytes(name)});
                 if (banner_host) |host| host.setBanner(.err, "Layout file is too large.") catch {};
                 return false;
             },
             .transient => |err| {
-                log.warn("named layout launch read failed name={s} path={s} err={}", .{ name, path, err });
+                log.warn("named layout launch read failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
                 if (banner_host) |host| host.setBanner(.err, "Layout could not be read.") catch {};
                 return false;
             },
             .newer_schema => {
-                log.warn("named layout launch file was written by a newer noctty name={s} path={s}", .{ name, path });
+                log.warn("named layout launch file was written by a newer noctty name={f}", .{internal_os.redact.bytes(name)});
                 if (banner_host) |host| host.setBanner(.err, "Layout was saved by a newer noctty.") catch {};
                 return false;
             },
@@ -2589,7 +2589,7 @@ pub const App = struct {
                 // documents instead of quarantining them: the file may well be
                 // the user's own, just too large for one window.
                 win32_layouts.validateLaunchSize(parsed.value.windows[0]) catch |err| {
-                    log.warn("named layout launch rejected oversized document name={s} err={}", .{ name, err });
+                    log.warn("named layout launch rejected oversized document name={f} err={}", .{ internal_os.redact.bytes(name), err });
                     if (banner_host) |host| host.setBanner(.err, "Layout has too many tabs or panes.") catch {};
                     return false;
                 };
@@ -2605,7 +2605,7 @@ pub const App = struct {
                 shape.state = null;
                 shape.fullscreen_maximized = null;
                 const surface = self.restoreSessionWindow(shape) catch |err| {
-                    log.warn("named layout materialization failed name={s} err={}", .{ name, err });
+                    log.warn("named layout materialization failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
                     if (banner_host) |host| host.setBanner(.err, "Layout could not be opened.") catch {};
                     return false;
                 };
@@ -2625,11 +2625,11 @@ pub const App = struct {
             self.core_app.alloc,
             path,
         ) catch |err| {
-            log.warn("named layout quarantine failed name={s} path={s} parse_err={} move_err={}", .{ name, path, parse_error, err });
+            log.warn("named layout quarantine failed name={f} parse_err={} move_err={}", .{ internal_os.redact.bytes(name), parse_error, err });
             return false;
         };
         defer self.core_app.alloc.free(destination);
-        log.warn("named layout quarantined invalid file name={s} path={s} parse_err={}", .{ name, destination, parse_error });
+        log.warn("named layout quarantined invalid file name={f} parse_err={}", .{ internal_os.redact.bytes(name), parse_error });
         return true;
     }
 
