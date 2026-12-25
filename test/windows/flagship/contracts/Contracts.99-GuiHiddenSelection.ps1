@@ -47,7 +47,7 @@ $guiHiddenProblems = & {
         $mine = [regex]::Match($Text, $concurrency)
         $theirs = [regex]::Match($TestText, $concurrency)
         if (-not $mine.Success -or -not $theirs.Success -or $mine.Groups['group'].Value -cne $theirs.Groups['group'].Value -or $mine.Groups['cancel'].Value -cne $theirs.Groups['cancel'].Value) {
-            $found.Add('gui-hidden.yml: concurrency is test.yml''s (a push to main is never cancelled)')
+            $found.Add('gui-hidden.yml: concurrency is test.yml''s (a running push to main is never cancelled)')
         }
         $jobsAt = [regex]::Match($Text, '(?m)^jobs:\s*$')
         $jobsText = $(if ($jobsAt.Success) { $Text.Substring($jobsAt.Index) } else { '' })
@@ -194,7 +194,7 @@ $guiHiddenProblems = & {
         @{ Name = 'the gate under !cancelled()'; Old = '    if: ${{ always() }}'; New = '    if: ${{ !cancelled() }}' }
         @{ Name = 'the gate without the suite flag'; Old = '-Expect changes:always,suite:gui'; New = '-Expect changes:always' }
         @{ Name = 'a write permission'; Old = "permissions:`n  contents: read`n"; New = "permissions:`n  contents: read`n  actions: write`n" }
-        @{ Name = 'a cancelled push to main'; Old = "  cancel-in-progress: true`n"; New = '  cancel-in-progress: ${{ github.ref_name != ''main'' }}' + "`n" }
+        @{ Name = 'a cancelled push to main'; Old = '  cancel-in-progress: ${{ github.ref_name != ''main'' }}' + "`n"; New = "  cancel-in-progress: true`n" }
         @{ Name = 'an unpinned action'; Old = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'; New = 'actions/upload-artifact@v7' }
         @{ Name = 'an extra upload path after a blank line'; Old = "            `${{ runner.temp }}/gui-hidden/receipts/**`n"; New = "            `${{ runner.temp }}/gui-hidden/receipts/**`n`n            `${{ runner.temp }}/gui-hidden-work/**`n" }
         @{ Name = 'the verdict step limited to manual runs'; Old = "      - name: Every needed job succeeded and every skipped job was not needed`n"; New = "      - name: Every needed job succeeded and every skipped job was not needed`n        if: github.event_name == 'workflow_dispatch'`n" }
