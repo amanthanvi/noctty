@@ -3281,8 +3281,11 @@ every build. One fallback happens only inside a running noctty: if the
 bundled pair loads but fails to create a pseudo console, that process moves to
 the in-box conhost for every terminal it opens from then on, and its banner
 says so, while `+version` and the bundle, which run as separate processes,
-still report `bundled`. The shell still
-works, but the in-box conhost is a different
+still report `bundled`. noctty does not mix the two, so while it still has
+terminals open on the bundled pair the new terminal shows an error instead.
+Close the others and the next one can fall back.
+
+After a fallback the shell still works, but the in-box conhost is a different
 terminal path. On the Windows builds measured it re-renders output instead of
 forwarding it, answers DA, DSR and DECRQM itself (reporting synchronized
 output, mode 2026, as unsupported), never returns the OSC 4/10/11/12 colour
