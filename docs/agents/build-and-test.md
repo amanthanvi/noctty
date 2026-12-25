@@ -12,8 +12,7 @@ in [log/](log/README.md).
   `OpenConsole.exe` beside the exe; staging traps: the 2026-10-10 bundled
   ConPTY entry in `log/conpty.md`)
 - **Test (Zig):** `zig build test -Demit-test-exe=true --summary all --test-timeout 120s`
-  (full suite, several thousand tests; it can take tens of minutes, and
-  `-Dtest-shards=4` below shortens it). This is the only invocation that
+  (full suite, several thousand tests, several minutes). This is the only invocation that
   is trustworthy on its own, and `--summary all` is part of it: the count is
   the evidence. `--test-timeout 120s` has Zig 0.17.1's build runner report a
   test still running after two minutes as timed out instead of waiting on it.
