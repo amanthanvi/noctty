@@ -14240,7 +14240,7 @@ const dialog_test = struct {
         const role_scope = thread_role.enter(.ui);
         defer role_scope.exit();
         if (SetThreadDesktop(desktop) == 0) {
-            result.* = error.SkipZigTest;
+            result.* = windows.unexpectedError(windows.GetLastError());
             return;
         }
         // The apartment the App's UI thread has (`App.initComApartment`), on
