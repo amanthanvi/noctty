@@ -12,7 +12,8 @@ in [log/](log/README.md).
   `OpenConsole.exe` beside the exe; staging traps: the 2026-10-10 bundled
   ConPTY entry in `log/conpty.md`)
 - **Test (Zig):** `zig build test -Demit-test-exe=true --summary all --test-timeout 120s`
-  (full suite, several thousand tests, several minutes). This is the only invocation that
+  (full suite, several thousand tests; it can take tens of minutes, and
+  `-Dtest-shards=4` below shortens it). This is the only invocation that
   is trustworthy on its own, and `--summary all` is part of it: the count is
   the evidence. `--test-timeout 120s` has Zig 0.17.1's build runner report a
   test still running after two minutes as timed out instead of waiting on it.
@@ -37,7 +38,9 @@ in [log/](log/README.md).
     so a token that matches nothing still reports about 90 passes, not
     zero. Use `ConPTY` to
     reach the probe tests in `src/pty_transport_probe.zig`. A filtered build
-    compiles the whole tree, about a minute.
+    compiles the whole tree, about a minute. While you iterate on a test under
+    `src/terminal/`, filter `test-lib-vt` instead ([libghostty-vt](#libghostty-vt)):
+    it leaves out most of the app.
     `Build Summary: 41/41 steps succeeded` counts build steps, not tests.
     Filter traps: the 2026-10-06
     entry in `log/test-harnesses.md`.
@@ -61,6 +64,34 @@ in [log/](log/README.md).
   a temporary package-root harness. (test-harnesses.md: 2026-04-18
   `scripts/dev-windows.cmd` and raw `zig test`; 2026-05-01 direct
   `zig test src/apprt.zig`.)
+
+## Reading a failed test run
+
+- Search for `error: '`. Each test that failed, leaked, crashed, timed out or
+  logged an error has one line that starts `error: '<test name>'`. The text
+  below it is everything the process printed since the previous one, mostly
+  other tests' warnings; the test's own output, if it printed any, is at the
+  end.
+- `failed command:` is not a failure: it follows every shard that printed
+  anything. The `run test ghostty-test K/4` lines at the end of the log count
+  the failures (`1 fail`, `1 error logs`).
+- The error a test returned is not printed, and a ReleaseSafe run (CI's ARM64
+  job) prints no trace either. To see it, or to repeat a failure that depends
+  on test order, run that shard's executable with the `--shard` and `--seed`
+  of its `failed command:` line. It prints `FAIL (<error>)` after the test's
+  name (test-harnesses.md: 2026-10-31, a failing test's error name):
+
+  ```
+  zig build -Demit-test-exe=true -Demit-exe=false
+  zig-out\bin\ghostty-test.exe --shard=K/4 --seed=0x... 2> shard.log
+  ```
+
+- Read a CI job's log with
+  `gh run view --job <job id> --attempt <n> --log-failed --repo amanthanvi/noctty`.
+  Without `--attempt`, gh 2.106.0 ignores which attempt the job ID belongs to
+  and prints the newest one, so after a passing rerun the failure is not in it.
+- For a failed "Flagship verification contract checks" step, see
+  [test/windows/flagship/README.md](../../test/windows/flagship/README.md).
 
 ## libghostty-vt
 
