@@ -5,6 +5,7 @@
 # or an approved SKIP. The floor there maps 4,413 of 4,472: 4,332 OK and 74 approved SKIP by exact name (among
 # them A-6's five ssh tests, which run OK under upstream's names) and these 7; 35 are corrected and 24 absent.
 # Columns: floor test<TAB>suite<TAB>qualified name at the tip<TAB>reason.
+# The ledgers a row names that are not in plans/1b/ are at tag v1.4.102 (git show v1.4.102:<path>).
 src/config/Config.zig :: Keybinds :: parseCLI reset clears tables	ghostty-test	config.Config.Keybinds.test.parseCLI reset clears custom tables and restores default tables	the fork's own test replaces it, from before the cut (1A's mapping; fork 77d368791, residual R-ef54ef19a87f4f67)
 src/os/TempDir.zig :: close retains temporary directory	ghostty-test	os.TempDir.test.close retains the temporary directory	the fork's port of upstream 2b32b5b75 (9ddd6c5e1, #326, PKG-23) under its own name; it asserts the same retained directory plus that both handles closed (plans/1b/resolution-ledger.tsv, src/os/TempDir.zig hunk 4/4: a stronger oracle than upstream's; residual R-580ea6a133e65476)
 src/os/open.zig :: macOS untrusted links have no generic opener fallback	ghostty-test	os.open.test.untrusted links have no generic opener fallback	upstream's test skips off macOS (`builtin.target.os.tag != .macos`); the fork refuses the generic opener for unknown and OSC 8 links on every platform (06d74d256, #625) and tests that refusal through genericOpenAllowed (plans/1b/resolution-ledger.tsv, src/os/open.zig hunks 2/5 and 3/5; residual R-cd6f0f14e38087d9)

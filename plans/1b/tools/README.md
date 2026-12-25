@@ -3,9 +3,11 @@
 These scripts wrote Phase 1B's ledgers, and the next upstream window can use them: every revision is an argument. They
 are plain copies of the plan's tools: each file's bytes equal the plan tree's file named below (sha256 of both).
 
-`plans/1b/residual-ledger.tsv` is still in the tree, as the next window's `--decisions` input. The dropped-delta
-ledger, 1A's ledgers and 1A's generator, which the scripts' docs name, are at tag `v1.4.102` under the same paths, and
-so are this README's notes on the later regenerations and on the collapsed uucode rows:
+`plans/1b/residual-ledger.tsv` is still in the tree, as the next window's `--decisions` input. A decision carries over
+only to a row whose attribution and upstream range are unchanged. The merge base and the fork's side both move, so
+expect at least half of the 2,199 rows back as "review required"; their earlier reasons are found by row id. The other
+1B ledgers, 1A's ledgers and 1A's generator, which the scripts' docs and the kept tables name, are at tag `v1.4.102`
+under the same paths, and so are this README's notes on the later regenerations and on the collapsed uucode rows:
 `git show v1.4.102:plans/1b/tools/README.md`.
 
 | File | Plan tree source | sha256 |

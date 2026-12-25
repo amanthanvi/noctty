@@ -20,7 +20,11 @@
 | First release on the base    | `v1.4.100`, at `6e2442927` (2026-12-12)                                                                 |
 | Previous base                | the stepping stone `74d0c72fd` ([`../stone-1a/drift-report.md`](../stone-1a/drift-report.md))           |
 
-The gate evidence for the landing is in #766 and is not repeated here.
+The gate evidence for the landing is in #766 and is not repeated here. Five more pull requests, #788 to #792, landed
+between it and `v1.4.100`: `git diff --stat d6da0a5b5 6e2442927` lists their 15 files. In what `noctty.exe` is built
+from, they changed the Settings handling of the legacy scrollback key (#788: `src/apprt/win32.zig`,
+`src/apprt/win32_settings_reference.zig`, `src/config/origin.zig`). #791 changed a benchmark. The results of the
+policy's checks at the final head are not recorded in this repository.
 
 ## How the merge resolved
 
@@ -29,14 +33,15 @@ The gate evidence for the landing is in #766 and is not repeated here.
 - 2,199 differences from v1.4.0 remain on shared paths, each with its reason
   ([`residual-ledger.tsv`](residual-ledger.tsv)).
 - 189 upstream commits have lines the merge left out, and the left-out lines of 152 more are all in removed runtimes.
-  Each has a disposition (`plans/1b/dropped-commits.tsv`).
+  Each has a disposition (`plans/1b/dropped-commits.tsv`), and so do the 42 commits that deleted lines the fork still
+  has.
 - Every upstream commit the three older reports deferred is an ancestor of v1.4.0, so the merge brought it in. The
   exceptions are six tmux commits from after the tag (see "After v1.4.0"). What is still missing is the Win32 half of
   some commits, and the lines the merge left out on purpose. Both are listed next.
 
 ## Open: upstream work Windows does not have
 
-`T1-`, `TP-` and `C-` rows are in `plans/1b/dropped-delta.tsv` unless another file is named; `R-` rows are in
+`T1-`, `TP-`, `C-` and `U2-` rows are in `plans/1b/dropped-delta.tsv` unless another file is named; `R-` rows are in
 [`residual-ledger.tsv`](residual-ledger.tsv).
 
 1. **Release GPU memory for hidden surfaces:** `c4e16970a`.
@@ -45,7 +50,7 @@ The gate evidence for the landing is in #766 and is not repeated here.
    - Goes in: `src/renderer/generic.zig` (an optional swap chain, `releaseGpuResources`, `setVisible`) and
      `src/renderer/Thread.zig` (the `.visible` message). Release and rebuild must run on the thread that owns the WGL
      or D3D11 context. Measure both backends first; without a clear gain, record an exclusion.
-   - From: 17 `T1-` rows on `src/renderer/generic.zig`, `T1-20d24fb3f3831c21` the first in the file.
+   - From: 17 `T1-` rows on `src/renderer/generic.zig`, `T1-20d24fb3f3831c21` the first by line.
 2. **Edit the config in a terminal tab:** `0a183c923`.
    - Missing: `open_config:new_window` opens Settings, as `open_config` does, and the palette hides its row.
      `getConfigEditCommand` in `src/os/edit.zig` has no caller, and it quotes for a POSIX shell.
@@ -141,7 +146,8 @@ The gate evidence for the landing is in #766 and is not repeated here.
 - **Nix.** #797 settled the text: it regenerated `build.zig.zon.nix` and locked a zig-overlay that has Zig 0.17.1. No
   evaluation of the flake is recorded, because neither the Windows machines nor CI has Nix. Build the flake on a machine
   that has it. From: the 2026-12-13 NIX-ZON-017 entry of `docs/agents/log/build-release-ci.md`, and the rows of
-  `flake.nix`, `flake.lock` and `nix/libghostty-vt.nix` marked "unverified" in both 1B ledgers.
+  `flake.nix`, `flake.lock` and `nix/libghostty-vt.nix` marked "unverified" in both 1B ledgers, with
+  `nix/build-support/check-zig-cache.sh` in the residual ledger.
 - **Two small cleanups** of the three in `plans/1b/dropped-line-cause.md`, section 4. `src/build/SharedDeps.zig` asks
   for the `zig_js` dependency, which the fork's manifest does not declare. `src/renderer/generic.zig` still holds
   macOS display-link code, which never compiles on Windows. The third, `DistResource`'s uncalled functions, was done
@@ -151,7 +157,7 @@ The gate evidence for the landing is in #766 and is not repeated here.
 - **Smaller options** from the deferred table of `plans/upstream-drift-2026-10.md`, not checked again: under
   modifyOtherKeys 2, Ctrl+P sends 0x10 while mode 9001 is off, because the Win32 runtime drops control text
   (`4406cea3e`); and for links, a hover preview that cleans up its text, a rule for the final name behind a symlink,
-  and `x.{CLSID}` folders.
+  `x.{CLSID}` folders, and a Settings row for `link-osc8`.
 
 ## Divergence carried from the October report
 
@@ -185,7 +191,7 @@ stepping-stone branch (#748), and the last in #619. They are newer than the tag,
 | `ff61ef60d`                                        | `5a93f19b1`              | trailing punctuation in POSIX path matches                                           |
 | `7a1dbc215`                                        | `3d43c6ffa`              | skin tone modifiers imply emoji presentation; not the CoreText half                  |
 | `d7c36d2e8`, `df293fe86`                           | `78d754f7d`              | soft wraps kept when IL and DL shift rows                                            |
-| `a0e3e2592`                                        | `96fe32b07`              | a skin tone modifier widens its cluster                                              |
+| `a0e3e2592`                                        | `96fe32b07`, `8a4cc4804` | a skin tone modifier widens its cluster                                              |
 | `4c8ad9817`, `9ee1031ba`                           | `c1fd4b849`              | format an env entry of any length                                                    |
 | `59621b151`                                        | `6172ed421`              | a drain wakes every waiting producer                                                 |
 | `b445ef196`                                        | `75d6ab57d`              | percent-encoded HTML links; not the scheme list, because the fork's is stricter      |
@@ -195,7 +201,7 @@ stepping-stone branch (#748), and the last in #619. They are newer than the tag,
 | `4441aabca`                                        | `46248cb4b`              | the oldest Kitty image is evicted first                                              |
 | `f7b25c812`                                        | `1eb24c32f`              | OSC 7 host names need not follow RFC 1123                                            |
 | `241a7bca3`                                        | `b8942b0cd`              | hex letters in a Unicode escape                                                      |
-| `def58d386`                                        | `81ddd1d17`              | flush the plain `+list-colors` output                                                |
+| `def58d386`                                        | `81ddd1d17`, `8e073b001` | flush the plain `+list-colors` output                                                |
 | `5c1d15f9b`                                        | `9ca33c936`              | a UTF-8 sequence cut off at the end of a config string                               |
 | `8c04d7c2e`                                        | `e8a864f27`              | a `shell:` prefix with no command                                                    |
 | `0aa2f7caf`, `5e7714e71`, `9644c7571`, `c7eb3e8b9` | `eff58fee4`              | `CircBuf` at zero and near-maximum capacity                                          |
@@ -203,7 +209,7 @@ stepping-stone branch (#748), and the last in #619. They are newer than the tag,
 | `2d1f9cf10`                                        | `ba6eac534`              | room for the terminator in a PATH candidate                                          |
 | `0f10e6698`                                        | `4303b9c41`              | decode the valid prefix again after a UTF-8 error; not the speed-up `c1f440966`      |
 | `8411b9551`, `41b725446`                           | `d6f2f4a88`              | placeholder flags and prompt marks in partial row moves                              |
-| `aa7d1b66e`                                        | `376d05fd1`              | `moveCells` flags a row that only has placeholders; not the single-copy speed-up     |
+| `aa7d1b66e`                                        | `376d05fd1`, `83ef05864` | `moveCells` flags a row that only has placeholders; not the single-copy speed-up     |
 | `738d8f7f5`                                        | `bccfc991a`              | `RefCountedSet.deleteItem` checks the table; not the test that needs `d03983f02`     |
 | `636c1d780`                                        | `f940d36af`              | `RefCountedSet.insert` reaps only an item it may displace                            |
 | `faa346b06`                                        | `11c5a8d5e`              | print uses the right margin after a wrap                                             |
@@ -221,4 +227,6 @@ Not taken, and also newer than the tag: tmux `7e7968826`, `c2d93620e`, `9a920818
 `d03983f02` (dead ID reuse in `RefCountedSet`). The merge branch's ports came from an audit of `v1.4.0..1d15433c6`. Its
 list of commits not taken is not in this repository, so the next window reads that range again. For part of it,
 `plans/stone-1a/post-stone-audit.tsv` at the tag helps: its 75 `upstream-main` rows are commits after v1.4.0 (to
-2026-11-14), 62 of them marked "defer to 1B" with a reason.
+2026-11-14), 62 of them marked "defer to 1B" with a reason. Ten are
+in the table above, and the fork already has the other three in its own form: `ef1649c85` (test shards), `f7d91fa45` (a
+search thread test) and `f4830b2f1` (integrity checks while rows grow).
