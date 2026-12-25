@@ -2942,7 +2942,9 @@ The quick terminal uses the same `toggle_quick_terminal` action and
 `quick-terminal-*` configuration family as Ghostty where the settings map to
 Windows. Global keybinds use Win32 `RegisterHotKey` while noctty is running.
 Windows or other applications may reserve hotkeys first; check logs when a
-global binding does not register.
+global binding does not register. A `global:` trigger on a character uses the
+key that types it on the keyboard layout in use when the config loads, with
+Shift added if the character takes it.
 
 `quick-terminal-keyboard-interactivity = exclusive` maps to focused input on
 Windows. Global keyboard capture is intentionally not implemented.

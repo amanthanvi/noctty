@@ -886,10 +886,28 @@ fn hotkeyPhysicalVirtualKey(key: input.Key) ?UINT {
     };
 }
 
-fn hotkeyUnicodeVirtualKey(cp: u21) ?struct { vk: UINT, shift: bool } {
+const UnicodeHotkey = struct { vk: UINT, shift: bool };
+
+/// The key that types `cp` on `layout`, and whether it takes Shift. Digits
+/// stay on the digit keys, which AZERTY types them on with Shift. A character
+/// the layout cannot type is taken from the US position, and so is a letter
+/// that needs AltGr. Null for anything else that needs AltGr, which
+/// `RegisterHotKey` cannot tell from Ctrl+Alt.
+fn hotkeyUnicodeVirtualKey(cp: u21, layout: usize) ?UnicodeHotkey {
+    const us = hotkeyUsVirtualKey(cp);
+    if (cp >= '0' and cp <= '9') return us;
+    const unit = std.math.cast(u16, cp) orelse return us;
+    const scan: u16 = @bitCast(sys.VkKeyScanExW(unit, layout));
+    if (scan == 0xFFFF) return us;
+    // The high byte is the shift state: 1 is Shift, 2 Ctrl, 4 Alt.
+    const shift_state = scan >> 8;
+    if (shift_state > 1) return if (cp >= 'a' and cp <= 'z') us else null;
+    return .{ .vk = scan & 0xFF, .shift = shift_state == 1 };
+}
+
+fn hotkeyUsVirtualKey(cp: u21) ?UnicodeHotkey {
     return switch (cp) {
         'a'...'z' => .{ .vk = c.VK_A + @as(UINT, @intCast(cp - 'a')), .shift = false },
-        'A'...'Z' => .{ .vk = c.VK_A + @as(UINT, @intCast(cp - 'A')), .shift = true },
         '0'...'9' => .{ .vk = c.VK_0 + @as(UINT, @intCast(cp - '0')), .shift = false },
         ')' => .{ .vk = c.VK_0, .shift = true },
         '!' => .{ .vk = c.VK_0 + 1, .shift = true },
@@ -934,7 +952,10 @@ pub fn hotkeySpecForTrigger(trigger: input.Binding.Trigger) ?GlobalHotkeySpec {
         .catch_all => return null,
         .physical => |key| hotkeyPhysicalVirtualKey(key) orelse return null,
         .unicode => |cp| unicode: {
-            const mapped = hotkeyUnicodeVirtualKey(cp) orelse return null;
+            // Case does not count, as for a key pressed in the window.
+            const folded = input.Trigger.foldedCodepoint(cp);
+            const key_cp = if (folded[1] == 0) folded[0] else cp;
+            const mapped = hotkeyUnicodeVirtualKey(key_cp, sys.GetKeyboardLayout(0)) orelse return null;
             if (mapped.shift) mods.shift = true;
             break :unicode mapped.vk;
         },
@@ -3502,7 +3523,7 @@ test "win32 hotkeySpecForTrigger maps physical key triggers" {
 }
 
 test "win32 hotkeySpecForTrigger maps unicode triggers with implicit shift" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    if (!testingUsLayout()) return error.SkipZigTest;
 
     const spec = hotkeySpecForTrigger(.{
         .key = .{ .unicode = '+' },
@@ -3511,6 +3532,32 @@ test "win32 hotkeySpecForTrigger maps unicode triggers with implicit shift" {
 
     try std.testing.expectEqual(@as(UINT, c.MOD_ALT | c.MOD_SHIFT), spec.modifiers);
     try std.testing.expectEqual(@as(UINT, c.VK_OEM_PLUS), spec.vk);
+
+    // A letter's case adds no Shift: in the window `ctrl+A` is Ctrl+A too.
+    const letter = hotkeySpecForTrigger(.{
+        .key = .{ .unicode = 'A' },
+        .mods = .{ .ctrl = true },
+    }).?;
+    try std.testing.expectEqual(@as(UINT, c.MOD_CONTROL), letter.modifiers);
+    try std.testing.expectEqual(@as(UINT, c.VK_A), letter.vk);
+}
+
+test "win32 a global hotkey on a character uses the key that types it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const german = (try TestingLayout.activate("00000407")) orelse return error.SkipZigTest;
+    defer german.deinit();
+
+    for ([_]struct { u21, ?UnicodeHotkey }{
+        .{ '/', .{ .vk = c.VK_0 + 7, .shift = true } },
+        .{ '#', .{ .vk = c.VK_OEM_2, .shift = false } },
+        .{ '\u{F6}', .{ .vk = c.VK_OEM_3, .shift = false } },
+        .{ 'z', .{ .vk = c.VK_Z, .shift = false } },
+        .{ '7', .{ .vk = c.VK_0 + 7, .shift = false } },
+        // AltGr+Q.
+        .{ '@', null },
+    }) |case| {
+        try std.testing.expectEqual(case[1], hotkeyUnicodeVirtualKey(case[0], german.hkl));
+    }
 }
 
 test "win32 hotkeySpecForTrigger rejects unsupported catch-all triggers" {
@@ -3523,7 +3570,7 @@ test "win32 hotkeySpecForTrigger rejects unsupported catch-all triggers" {
 }
 
 test "win32 hotkeySpecEql detects duplicate resolved triggers" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    if (!testingUsLayout()) return error.SkipZigTest;
 
     const physical = hotkeySpecForTrigger(.{
         .key = .{ .physical = .backquote },

@@ -408,6 +408,8 @@ pub extern "user32" fn UnloadKeyboardLayout(hkl: usize) callconv(.winapi) BOOL;
 
 pub extern "user32" fn MapVirtualKeyW(uCode: UINT, uMapType: UINT) callconv(.winapi) UINT;
 
+pub extern "user32" fn VkKeyScanExW(ch: u16, dwhkl: usize) callconv(.winapi) SHORT;
+
 pub extern "user32" fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *MONITORINFO) callconv(.winapi) BOOL;
 
 pub extern "user32" fn GetWindowRect(hWnd: HWND, lpRect: *RECT) callconv(.winapi) BOOL;
