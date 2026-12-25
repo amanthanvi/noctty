@@ -413,7 +413,7 @@ Assert-WorkflowContract `
     -Description 'CI checks that x64 and ARM64 source builds stage the pinned ConPTY pair'
 Assert-WorkflowContract `
     -Path (Join-Path $repoRoot 'test\windows\source-build-conpty.ps1') `
-    -Pattern '(?ms)Assert-ConPtySha256 -Path \$path -Expected \$file\.Sha256.*?Assert-PeMachine -PathToCheck \$path -ExpectedArchitecture \$Architecture.*?ConPTY\\s\*: bundled \\\(' `
+    -Pattern '(?ms)Assert-ConPtySha256 -Path \$path -Expected \$file\.Sha256.*?Assert-PeMachine -PathToCheck \$path -ExpectedArchitecture \$Architecture.*?ConPTY\\s\*: bundled\\r\?\$' `
     -Description 'the source-build ConPTY check uses the release hash and PE checks and requires noctty to select the pair'
 Assert-WorkflowContract `
     -Path $conptyRuntime `
