@@ -72,7 +72,6 @@ pub const windows = @import("windows.zig");
 pub const windows_ext = @import("windows_ext.zig");
 pub const macos = if (builtin.os.tag.isDarwin()) @import("macos.zig") else struct {};
 pub const monotonic = @import("monotonic.zig");
-pub const gui_probe_trace = @import("gui_probe_trace.zig");
 pub const shell = @import("shell.zig");
 pub const stderr = @import("stderr.zig");
 pub const uri = @import("uri.zig");
@@ -298,7 +297,6 @@ test {
     _ = edit;
     _ = i18n;
     _ = monotonic;
-    _ = gui_probe_trace;
     _ = path;
     _ = uri;
     _ = shell;

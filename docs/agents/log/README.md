@@ -183,8 +183,7 @@ Each item names an area file and the paths and symbols its entries cover.
   `build.zig.zon`), repaint during live resize
   (`win32/surface_presentation.zig`), the line a surface logs once its
   renderer has started, which the hidden-desktop suite reads (`logStarted`
-  and its scope `renderer_start` in `src/renderer/Windows.zig`; a new line in
-  the `renderer_windows` scope changes the count #738's hosted probe takes),
+  and its scope `renderer_start` in `src/renderer/Windows.zig`),
   which DLLs a CLI action or the D3D11
   backend loads (the OpenGL32 static import), `win32/wgl.zig` and
   `win32/gl_startup.zig` (the `windows-opengl-driver` selection and
@@ -754,10 +753,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `test/windows/gui-hidden-publish-error.ps1`, and the log prefixes the
   runner reads, `logPrefix` and its test in `src/process_shared.zig`), the
   real-input module
-  `scripts/interactive-win11-realinput.ps1` (`InteractiveWin11RealInput`),
-  the measurement record
-  `test/windows/flagship/measurements/gui-measurements.json` and the
-  contracts `Contracts.99-GuiHidden*.ps1`), the Zig test runner and its
+  `scripts/interactive-win11-realinput.ps1` (`InteractiveWin11RealInput`)
+  and the contracts `Contracts.99-GuiHidden*.ps1`), the Zig test runner and its
   shards (`src/test_runner.zig`, `src/test_shard.zig`, `-Dtest-shards`,
   `addTestRuns` in `build.zig`, and the names tests share across processes), the
   test runner's probe children and thread tests (`src/pty_transport_probe.zig`,

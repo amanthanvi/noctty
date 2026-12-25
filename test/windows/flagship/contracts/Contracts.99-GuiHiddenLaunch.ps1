@@ -5,7 +5,6 @@
 $guiLibPath = Join-Path $repoRoot 'scripts\interactive-win11-lib.ps1'
 $guiRunnerPath = Join-Path $repoRoot 'test\windows\gui-hidden-runner.ps1'
 $guiPlanPath = Join-Path $repoRoot 'test\windows\gui-hidden-plan.json'
-$guiMeasurementsPath = Join-Path $repoRoot 'test\windows\flagship\measurements\gui-measurements.json'
 $guiStatefulPath = Join-Path $repoRoot 'test\windows\interactive-win11-stateful-lib.ps1'
 
 function Get-GuiContractAst([string] $Path) {
@@ -405,7 +404,7 @@ try {
     foreach ($match in [regex]::Matches($guiProcessShared, 'expectEqualStrings\("(?<text>[a-z_0-9():]+ )", comptime logPrefix\(\.(?<level>[a-z]+), \.(?<scope>[a-z_0-9]+)\)\)', 'None', [TimeSpan]::FromSeconds(5))) {
         $guiPrefixes["$($match.Groups['level'].Value)/$($match.Groups['scope'].Value)"] = $match.Groups['text'].Value
     }
-    foreach ($key in @('info/renderer_start', 'warn/renderer_windows', 'debug/opengl', 'info/d3d11', 'info/win32')) {
+    foreach ($key in @('info/renderer_start', 'warn/renderer_windows', 'debug/opengl', 'info/d3d11')) {
         if (-not $guiPrefixes.ContainsKey($key)) { throw "process_shared.zig's logPrefix test names no prefix for $key." }
     }
     $guiInfoRw = $guiPrefixes['info/renderer_start']; $guiWarnRw = $guiPrefixes['warn/renderer_windows']
@@ -534,31 +533,6 @@ try {
         $controlProblems = & $guiRendererPins $mutated $mutatedRunner
         if ($controlProblems.Count -eq 0) { throw "The renderer pin accepted $($control.Name)." }
     }
-    # #738's hosted probe counts every renderer_windows line and its WARP-only check takes exactly one, the WARP notice
-    # (Opus M2 on #740: a start line in that scope made a true WARP-only run read false). Its own functions, taken from
-    # its syntax tree, read a WARP-only log in the real format with the start line, and must still say WARP-only; with
-    # the start line put back in renderer_windows, they must not (the control).
-    $guiProbePath = Join-Path $repoRoot 'test\windows\gui-hosted-probe.ps1'
-    $guiProbeErrors = $null
-    $guiProbeAst = [System.Management.Automation.Language.Parser]::ParseFile($guiProbePath, [ref]$null, [ref]$guiProbeErrors)
-    if ($guiProbeErrors.Count -ne 0) { throw 'gui-hosted-probe.ps1 does not parse.' }
-    $guiSwitchAssignment = @($guiProbeAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$script:BackendSwitchPattern' }, $true))
-    if ($guiSwitchAssignment.Count -ne 1) { throw 'gui-hosted-probe.ps1 must set $script:BackendSwitchPattern once.' }
-    $guiProbeScope = & {
-        . ([scriptblock]::Create($guiSwitchAssignment[0].Extent.Text))
-        foreach ($name in @('Read-ProbeLog', 'Test-WarpOnlyLog')) { . ([scriptblock]::Create((Get-GuiContractFunctionText $guiProbeAst $name))) }
-        $warpLog = @(($guiPrefixes['info/win32'] + 'win32 os_build=26100'), ($guiInfoD3d + 'initialized driver=WARP feature_level=0xb000 flip=sequential targets=offscreen'),
-            ($guiWarnRw + 'D3D11 WARP (software): hardware unavailable or software requested; HRESULT 0x0.'))
-        $results = @{}
-        foreach ($arm in @(@{ Name = 'start'; Line = ($guiInfoRw + 'renderer started backend=d3d11-warp') }, @{ Name = 'control'; Line = ('info(renderer_windows): renderer started backend=d3d11-warp') })) {
-            $logPath = Join-Path $guiScratch "probe-warp-$($arm.Name).log"
-            [IO.File]::WriteAllText($logPath, ((@($warpLog) + $arm.Line) -join "`n") + "`n")
-            $results[$arm.Name] = Test-WarpOnlyLog (Read-ProbeLog $logPath)
-        }
-        $results
-    }
-    if ($guiProbeScope['start'] -ne $true) { throw '#738''s WARP-only check must still pass a WARP-only log that holds the renderer start line.' }
-    if ($guiProbeScope['control'] -ne $false) { throw '#738''s WARP-only check control (the start line in renderer_windows) must fail, or the case proves nothing.' }
     $guiFacts = ConvertTo-GuiHiddenStartupFacts @{ Exists = $true; Hash = ('a' * 64); Modified = '2026-11-21T05:06:57.1234567Z' }
     $guiNoFacts = ConvertTo-GuiHiddenStartupFacts @{ Exists = $false }
     if (-not $guiFacts.exists -or $guiFacts.sha256 -cne ('a' * 64) -or $guiNoFacts.exists -or $null -ne $guiNoFacts.sha256) { throw 'The startup facts misread a fingerprint.' }
@@ -1603,46 +1577,6 @@ finally {
     Remove-Item -LiteralPath $guiScratch -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# ---- (9f) the measurement record's hosted destinations name their workflow, receipt variant and gate, every one has
-# an owner, and Q0's owners are exactly the plan's leaves (design §5.1; Opus L8 on #740).
-$guiDestinationProblems = {
-    param($Measurements, [string[]] $LeafIds)
-    $problems = [System.Collections.Generic.List[string]]::new()
-    foreach ($measurement in @($Measurements.measurements)) {
-        foreach ($obligation in @($measurement.governs)) {
-            foreach ($destination in @($obligation.destinations)) {
-                if ([string]$destination.kind -clike 'hosted*') {
-                    foreach ($field in @('workflow', 'receipt', 'gate')) {
-                        if ([string]::IsNullOrWhiteSpace([string]$destination.$field)) { $problems.Add("$($measurement.id) $field") }
-                    }
-                }
-                if ([string]$destination.kind -cne 'disposition' -and @($destination.owner | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -eq 0) { $problems.Add("$($measurement.id) owner") }
-                if ([string]$measurement.id -ceq 'Q0' -and [string]$destination.kind -ceq 'hosted' -and
-                    ($destination.owner -isnot [array] -or @($destination.owner).Count -ne $LeafIds.Count -or
-                     @(for ($i = 0; $i -lt $LeafIds.Count; $i++) { if ([string]$destination.owner[$i] -cne $LeafIds[$i]) { $i } }).Count -ne 0 -or
-                     [string]$destination.workflow -cne 'gui-hidden.yml')) { $problems.Add('Q0 owners') }
-            }
-        }
-    }
-    return , $problems.ToArray()
-}
-$guiPlanLeafIds = @((Get-Content -LiteralPath $guiPlanPath -Raw | ConvertFrom-Json).leaves | ForEach-Object { [string]$_.id })
-$guiMeasurementText = Get-Content -LiteralPath $guiMeasurementsPath -Raw
-$guiDestinationFound = & $guiDestinationProblems ($guiMeasurementText | ConvertFrom-Json) $guiPlanLeafIds
-if ($guiDestinationFound.Count -ne 0) { throw "gui-measurements.json's destinations are underspecified: $($guiDestinationFound -join '; ')." }
-foreach ($mutation in @(
-        @{ Name = 'a hosted destination without its workflow'; Edit = { param($m) $m.measurements[0].governs[0].destinations[0].workflow = $null } }
-        @{ Name = 'a provisional destination without its receipt variant'; Edit = { param($m) $m.measurements[1].governs[0].destinations[0].receipt = '' } }
-        @{ Name = 'a destination without an owner'; Edit = { param($m) $m.measurements[2].governs[0].destinations[0].owner = $null } }
-        @{ Name = 'Q0 owned by the plan file, not its leaves'; Edit = { param($m) $m.measurements[0].governs[0].destinations[0].owner = 'test/windows/gui-hidden-plan.json' } }
-        @{ Name = 'Q0 owned by one comma-joined string'; Edit = { param($m) $m.measurements[0].governs[0].destinations[0].owner = 'vt-probe,smoke,shell-command,cli-automation,undo,session-restore' } }
-    )) {
-    $mutated = $guiMeasurementText | ConvertFrom-Json
-    & $mutation.Edit $mutated
-    $found = & $guiDestinationProblems $mutated $guiPlanLeafIds
-    if ($found.Count -eq 0) { throw "The destination check accepted $($mutation.Name)." }
-}
-
 # ---- (10) every hosted leaf loads lib before the first write, launch or bootstrap it runs; and no launch that can
 # start the copy or its CLI runs on a hosted path, in the leaves or in the library functions they reach (design §4.1).
 # Order is read from what runs: a write inside a helper runs where the file calls the helper, not where it is defined,
@@ -2165,47 +2099,3 @@ $guiHashCompare = @($guiSessionRestore.FindAll({ param($n) $n -is [System.Manage
     $n.Clauses[0].Item1.Extent.Text.Contains('Get-FileHash -LiteralPath $statePath -Algorithm SHA256') -and
     $n.Clauses[0].Item1.Extent.Text.Contains('[StringComparison]::Ordinal') -and $n.Clauses[0].Item2.Extent.Text -match 'throw' }, $true) | Where-Object { Test-GuiContractInsideHostedSwitch $_ })
 if ($guiHashCompare.Count -ne 1) { throw 'session-restore must compare the saved file''s bytes in hosted mode.' }
-
-# ---- (12) the measurement record: Q0 and P1-P5 from #738's final hosted run, each with at least one obligation and
-# each obligation with a non-empty destination set (CodeRabbit on #740: an empty or missing `governs` ran the
-# destination checks zero times and passed).
-function Get-GuiMeasurementProblems($Record) {
-    $found = [System.Collections.Generic.List[string]]::new()
-    $ids = @($Record.measurements | ForEach-Object { [string]$_.id })
-    if ($Record.schemaVersion -ne 1 -or ($ids -join ',') -cne 'Q0,P1,P2,P3,P4,P5') { $found.Add('gui-measurements.json must hold Q0 and P1-P5, once each, in order.') }
-    foreach ($measurement in @($Record.measurements)) {
-        if ([string]$measurement.outcome -cnotin @('pass', 'fail', 'inconclusive') -or $measurement.runId -ne 44835461408 -or $measurement.attempt -ne 1 -or $measurement.pr -ne 738) {
-            $found.Add("gui-measurements.json's $($measurement.id) must cite #738's final hosted run 44835461408, attempt 1, with a known outcome.")
-        }
-        $governs = $measurement.governs
-        if ($null -eq $governs -or @($governs).Count -lt 1 -or @($governs | Where-Object { $null -eq $_ }).Count -ne 0) {
-            $found.Add("gui-measurements.json's $($measurement.id) governs no obligation.")
-            continue
-        }
-        foreach ($obligation in @($governs)) {
-            if (@($obligation.destinations | Where-Object { $null -ne $_ }).Count -lt 1) { $found.Add("gui-measurements.json's $($measurement.id) leaves an obligation with no destination.") }
-            foreach ($destination in @($obligation.destinations | Where-Object { $null -ne $_ })) {
-                if ([string]$destination.kind -cnotin @('hosted', 'hosted:test-tools', 'hosted:product-identity', 'hosted:provisional', 'parity', 'visible', 'bench', 'unit', 'disposition')) {
-                    $found.Add("gui-measurements.json's $($measurement.id) names an unknown destination kind.")
-                }
-                if ([string]$destination.kind -ceq 'disposition' -and [string]::IsNullOrWhiteSpace([string]$destination.reason)) {
-                    $found.Add("gui-measurements.json's $($measurement.id) has a disposition without its reason.")
-                }
-            }
-        }
-    }
-    return , $found.ToArray()
-}
-$guiMeasurementsText = Get-Content -LiteralPath $guiMeasurementsPath -Raw
-$guiMeasurementProblems = Get-GuiMeasurementProblems ($guiMeasurementsText | ConvertFrom-Json)
-if ($guiMeasurementProblems.Count -ne 0) { throw ($guiMeasurementProblems -join ' ') }
-foreach ($control in @(
-        @{ Name = 'P5 governing an empty list'; Change = { param($r) ($r.measurements | Where-Object { $_.id -ceq 'P5' }).governs = @() } }
-        @{ Name = 'P5 with no governs'; Change = { param($r) ($r.measurements | Where-Object { $_.id -ceq 'P5' }).PSObject.Properties.Remove('governs') } }
-        @{ Name = 'an obligation with no destination'; Change = { param($r) @(($r.measurements | Where-Object { $_.id -ceq 'P5' }).governs)[0].destinations = @() } }
-    )) {
-    $mutated = $guiMeasurementsText | ConvertFrom-Json
-    & $control.Change $mutated
-    $controlProblems = Get-GuiMeasurementProblems $mutated
-    if ($controlProblems.Count -eq 0) { throw "The measurement record check accepted $($control.Name)." }
-}

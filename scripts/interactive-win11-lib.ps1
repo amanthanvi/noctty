@@ -295,8 +295,8 @@ public static class InteractiveWin11HostedDesktop {
 }
 
 // The hosted launcher's native half: a process started suspended on a named desktop, its standard output and error
-// (when given) going to files that are the only handles it inherits (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, as
-// gui-hosted-probe.ps1's Start does), and a file's identity for the per-launch check.
+// (when given) going to files that are the only handles it inherits (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), and a
+// file's identity for the per-launch check.
 public static class InteractiveWin11HostedLaunch {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Startup {
         public int cb; public string reserved, desktop, title;
