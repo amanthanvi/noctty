@@ -4349,13 +4349,15 @@ fn prepareWslDirect(
 
     // Only the options are wsl.exe's: a `~` or `--cd` after them belongs to
     // the Linux command. The pane's directory replaces theirs; with none,
-    // theirs stays, and `~` and `--cd=<dir>` become the `--cd <dir>` that
-    // modern WSL documents.
+    // theirs stays. wsl.exe takes a `~` only as its first word and refuses
+    // `--cd=<dir>`, so both become `--cd <dir>`. The last `--cd` wins, so
+    // the one for `~` goes first and gives way to a directory the line names.
     var rest = argv[1..];
     while (wslOptionLen(rest)) |len| {
         if (target_cwd == null or !isWslDirectoryOption(rest[0])) {
-            if (std.mem.eql(u8, rest[0], "~")) try args.append(alloc, "--cd");
-            if (std.mem.startsWith(u8, rest[0], "--cd="))
+            if (std.mem.eql(u8, rest[0], "~"))
+                try args.insertSlice(alloc, 1, &.{ "--cd", "~" })
+            else if (std.mem.startsWith(u8, rest[0], "--cd="))
                 try args.appendSlice(alloc, &.{ "--cd", rest[0]["--cd=".len..] })
             else
                 try args.appendSlice(alloc, rest[0..len]);
@@ -7050,7 +7052,17 @@ test "prepareCommand replaces the directory in wsl.exe's options only with one t
         },
         .{
             .argv = &.{ "wsl.exe", "-d", "Ubuntu", "~" },
-            .want = &.{ exe, "-d", "Ubuntu", "--cd", "~" },
+            .want = &.{ exe, "--cd", "~", "-d", "Ubuntu" },
+        },
+        // wsl.exe obeys the last `--cd`, so /srv wins on both lines.
+        .{
+            .argv = &.{ "wsl.exe", "--cd", "/srv", "~", "-d", "Ubuntu" },
+            .want = &.{ exe, "--cd", "~", "--cd", "/srv", "-d", "Ubuntu" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "~", "--cd=/srv", "-d", "Ubuntu" },
+            .home = true,
+            .want = &.{ exe, "--cd", "~", "--cd", "/srv", "-d", "Ubuntu" },
         },
         .{
             .argv = &.{ "wsl.exe", "--cd=/srv", "-d", "Ubuntu" },
