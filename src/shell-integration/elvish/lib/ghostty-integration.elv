@@ -167,7 +167,7 @@
             echo "Warning: Could not generate terminfo data." >&2
           }
         } else {
-          echo "Warning: ghostty command not available for cache management." >&2
+          echo "Warning: infocmp is not available; cannot generate terminfo data." >&2
         }
       }
     }

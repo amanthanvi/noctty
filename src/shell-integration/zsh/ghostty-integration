@@ -397,7 +397,7 @@ _ghostty_deferred_init() {
                 print "Warning: Could not generate terminfo data." >&2
               fi
             else
-              print "Warning: ghostty command not available for cache management." >&2
+              print "Warning: infocmp is not available; cannot generate terminfo data." >&2
             fi
           fi
         fi
