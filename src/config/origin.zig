@@ -538,7 +538,19 @@ fn stepSets(config: *const Config, refused: Refused, text: []const u8, location:
     if (value != null and takesAnyText(key)) return true;
     // A line that did not parse set nothing; the loader noted it there.
     if (location != .none and refused.at(config, name, location)) return false;
-    return true;
+    return !ofNoProfile(config, key, value orelse "");
+}
+
+/// Whether a line that gives the `profile-*` key `key` the value `value`
+/// writes a field of a profile no `profile-command` line names, live or
+/// removed. `finalize` drops such a field, and notes the problem at the last
+/// line that wrote it only (`pane_launch.finalizeProfiles`).
+fn ofNoProfile(config: *const Config, key: Key, value: []const u8) bool {
+    const parsed = switch (profileKind(key) orelse return false) {
+        .command => return false,
+        inline else => |kind| profile_map.check(kind, std.mem.trim(u8, value, &std.ascii.whitespace)),
+    } catch return false;
+    return !config.@"profile-command".contains(parsed.id);
 }
 
 /// Whether `key`'s field takes any text it is given: a string, or a list of
@@ -1510,6 +1522,8 @@ test "origin: a profile field's origin is the last step that wrote it, by id and
         \\profile-env = py: TEMP=t
         \\profile-working-directory = PY: home
         \\config-file = x.conf
+        \\profile-working-directory = ghost: first
+        \\profile-working-directory = ghost: second
         \\
     ;
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "\n" });
@@ -1544,6 +1558,9 @@ test "origin: a profile field's origin is the last step that wrote it, by id and
     try std.testing.expect(problems.ofProfile(.@"font-size", "py", null) == .default);
     // The removal leaves the folder as it was: line 9 is still its origin.
     try expectFile(problems.ofProfile(.@"profile-working-directory", "py", null), path, 9, .config);
+    // And of the key: neither line for a profile that does not exist set it,
+    // though only the last is reported.
+    try expectFile(problems.of(.@"profile-working-directory", null), path, 9, .config);
 }
 
 test "origin: whether another layer gives a profile field a value, without the lines of one file" {
