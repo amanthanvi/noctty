@@ -859,6 +859,8 @@ fn hotkeyPhysicalVirtualKey(key: input.Key) ?UINT {
         .meta_left => c.VK_LWIN,
         .meta_right => c.VK_RWIN,
         .context_menu => c.VK_APPS,
+        .pause => c.VK_PAUSE,
+        .caps_lock => c.VK_CAPITAL,
         .numpad_multiply => c.VK_MULTIPLY,
         .numpad_add => c.VK_ADD,
         .numpad_separator => c.VK_SEPARATOR,
@@ -1841,16 +1843,17 @@ test "win32 keyFromVirtualKey identifies the ISO and ABNT keys" {
     try std.testing.expectEqual(input.Key.intl_ro, keyFromVirtualKey(c.VK_ABNT_C1, 0));
 }
 
-test "win32 global hotkeys can name the ISO and ABNT keys" {
-    for ([_]struct { input.Key, UINT }{
-        .{ .intl_backslash, c.VK_OEM_102 },
-        .{ .intl_ro, c.VK_ABNT_C1 },
-    }) |case| {
-        const spec = hotkeySpecForTrigger(.{
-            .mods = .{ .ctrl = true },
-            .key = .{ .physical = case[0] },
-        }).?;
-        try std.testing.expectEqual(case[1], spec.vk);
+test "win32 a global hotkey can name every key a key event names" {
+    for (1..256) |code| {
+        const vk: UINT = @intCast(code);
+        const key = keyFromVirtualKey(vk, 0);
+        switch (key) {
+            .unidentified => continue,
+            // `RegisterHotKey` takes these as modifiers of another key.
+            .shift_left, .shift_right, .control_left, .control_right, .alt_left, .alt_right => continue,
+            else => {},
+        }
+        try std.testing.expectEqual(@as(?UINT, vk), hotkeyPhysicalVirtualKey(key));
     }
 }
 
