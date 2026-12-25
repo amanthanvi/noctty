@@ -31843,7 +31843,7 @@ fn testLayoutSaved(root: []const u8, comptime name: []const u8) !bool {
     };
 }
 
-test "win32 prompt_save_layout opens after a failed overlay control creation, which leaves no control behind" {
+test "win32 prompt_save_layout and the docked search open after a failed control creation, which leaves no control behind" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {
         const WH_CBT: c_int = 5;
@@ -31934,6 +31934,20 @@ test "win32 prompt_save_layout opens after a failed overlay control creation, wh
                 try std.testing.expect((style & c.WS_VISIBLE) != 0);
             }
             host.hideOverlay();
+
+            // The docked search guards on its edit too, which is there when
+            // the close button fails.
+            refused_id = c.SEARCH_CLOSE_ID;
+            refusals = 0;
+            if (pane.ensureSearchBarControls()) |_| {
+                return error.TestExpectedFailure;
+            } else |_| {}
+            try std.testing.expectEqual(@as(u32, 1), refusals);
+            try std.testing.expect(pane.search_bar_bg_hwnd == null);
+            try std.testing.expect(pane.search_bar_edit_hwnd == null);
+            refused_id = 0;
+            try pane.ensureSearchBarControls();
+            try std.testing.expect(pane.search_bar_close_hwnd != null);
         }
     }.body);
 }
