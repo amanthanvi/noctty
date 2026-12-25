@@ -278,9 +278,16 @@ fn runArgsWithPerform(
         if (opts.class) |class| .{ .class = class } else .detect,
         if (opts._arguments.items.len == 0) null else opts._arguments.items,
         opts.timeout,
-    ) catch |err| {
-        try stderr.print("Sending the IPC or fallback launch failed: {}\n", .{err});
-        return 5;
+    ) catch |err| switch (err) {
+        // Refused before anything is sent.
+        error.MixedLaunchLayoutArguments, error.InvalidAutomationAction => {
+            try stderr.writeAll("--launch-layout takes a valid layout name and no other arguments.\n");
+            return 1;
+        },
+        else => {
+            try stderr.print("Sending the IPC or fallback launch failed: {}\n", .{err});
+            return 5;
+        },
     }) return 0;
 
     try stderr.print("+new-window could not find or start a matching noctty instance.\n", .{});
@@ -445,28 +452,33 @@ test "automation-new-window cli rejects invalid timeout before ipc" {
     }
 }
 
-test "automation-new-window cli maps fallback and transport failures to five" {
+test "automation-new-window cli maps layout usage errors to one and other failures to five" {
     const testing = std.testing;
 
     const Hook = struct {
-        var fail_transport = false;
+        var failure: ?anyerror = null;
 
-        fn perform(_: Allocator, _: apprt.ipc.Target, _: ?[][:0]const u8, timeout_ms: u64) !bool {
+        fn perform(_: Allocator, _: apprt.ipc.Target, _: ?[][:0]const u8, timeout_ms: u64) anyerror!bool {
             try testing.expectEqual(@as(u64, 10_000), timeout_ms);
-            if (fail_transport) return error.IPCFailed;
+            if (failure) |err| return err;
             return false;
         }
     };
 
-    for ([_]bool{ false, true }) |fail_transport| {
-        Hook.fail_transport = fail_transport;
+    for ([_]struct { ?anyerror, u8 }{
+        .{ null, 5 },
+        .{ error.IPCFailed, 5 },
+        .{ error.MixedLaunchLayoutArguments, 1 },
+        .{ error.InvalidAutomationAction, 1 },
+    }) |case| {
+        Hook.failure = case[0];
         var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, "--working-directory=.");
         defer iter.deinit();
 
         var stderr_buf = std.Io.Writer.Allocating.init(testing.allocator);
         defer stderr_buf.deinit();
 
-        try testing.expectEqual(@as(u8, 5), try runArgsWithPerform(
+        try testing.expectEqual(case[1], try runArgsWithPerform(
             testing.allocator,
             &iter,
             &stderr_buf.writer,
