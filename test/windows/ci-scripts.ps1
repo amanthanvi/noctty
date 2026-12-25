@@ -307,6 +307,23 @@ $eofLogged = @(ConvertFrom-ZigTestLines -Lines (New-Lines @(@(1.0, '1/2 a...OK')
 Assert-True ($eofLogged[1].Result -ceq 'incomplete' -and $eofLogged[1].Seconds -eq 3.5) 'An incomplete last test is charged the time up to the last line.'
 Assert-True (@(ConvertFrom-ZigTestLines -Lines (New-Lines @(@(1.0, 'All 3 tests passed.')))).Count -eq 0) 'Lines outside a test are ignored.'
 
+# --- Skip budget: a total over the budget names the skips to look at --------
+# The script's other cases are in Contracts.96-HiddenHarnesses.ps1.
+$skipDir = Join-Path ([System.IO.Path]::GetTempPath()) ("noctty-ci-skips-$([guid]::NewGuid().ToString('N'))")
+$null = New-Item -ItemType Directory -Path $skipDir
+try {
+    # In order: allowlisted, approved for every machine, approved with a requirement, new.
+    $skipNames = @('font.x.test.allowed', 'Command.test.Command: os pre exec 1', 'main.test.ConPTY transport probe child dispatch only', 'new.test.skips here')
+    $skipLines = @(1..4 | ForEach-Object { "$_/4 $($skipNames[$_ - 1])...SKIP" }) + '0 passed; 4 skipped; 0 failed.'
+    Set-Content -LiteralPath (Join-Path $skipDir 'test.log') -Value $skipLines
+    @{ schema_version = 1; familyPrefix = 'font.'; runners = @{ r = @{ maxTotalSkipped = 3; allowedSkips = @($skipNames[0]) } } } |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $skipDir 'budget.json')
+    $skipOutput = & pwsh -NoProfile -File (Join-Path $repoRoot 'scripts\check-test-skips.ps1') -TestLog (Join-Path $skipDir 'test.log') -Runner r -BudgetFile (Join-Path $skipDir 'budget.json') 2>&1 | Out-String
+    $skipNamed = @($skipNames | Where-Object { $skipOutput.Contains($_) }) -join '|'
+    Assert-True ($LASTEXITCODE -eq 1 -and $skipNamed -ceq "$($skipNames[2])|$($skipNames[3])") "A total over the budget must name the skips that no allowlist or unconditional approval covers, and only those (exit $LASTEXITCODE, output: $skipOutput)."
+}
+finally { Remove-Item -LiteralPath $skipDir -Recurse -Force -ErrorAction SilentlyContinue }
+
 # --- Nightly bench trend: which earlier run is the baseline ----------------
 . (Join-Path $repoRoot 'scripts\ci-bench-trend.ps1') -LibraryOnly
 $trendCalls = [System.Collections.Generic.List[string]]::new()
