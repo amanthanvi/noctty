@@ -2290,17 +2290,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             .reset => self.programStatus(.reset),
         },
 
-        .progress_report => |v| {
-            self.last_progress_report = v;
-            if (!self.config.progress_style) return;
-            _ = self.rt_app.performAction(
-                .{ .surface = self },
-                .progress_report,
-                v,
-            ) catch |err| {
-                log.warn("apprt failed to report progress err={}", .{err});
-            };
-        },
+        .progress_report => |v| self.progressReport(v),
 
         .selection_scroll_tick => |active| {
             self.selection_scroll_active = active;
@@ -2567,6 +2557,19 @@ fn programStatus(self: *Surface, event: apprt.action.ProgramStatus) void {
         event,
     ) catch |err| {
         log.warn("apprt failed to apply program status err={}", .{err});
+    };
+}
+
+/// Hand a progress report (OSC 9;4) to the apprt.
+fn progressReport(self: *Surface, report: terminal.osc.Command.ProgressReport) void {
+    self.last_progress_report = report;
+    if (!self.config.progress_style) return;
+    _ = self.rt_app.performAction(
+        .{ .surface = self },
+        .progress_report,
+        report,
+    ) catch |err| {
+        log.warn("apprt failed to report progress err={}", .{err});
     };
 }
 
@@ -8488,6 +8491,16 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 // mode ConPTY asked for (`StreamHandler.resetFromBinding`).
                 self.io.terminal_stream.handler.resetFromBinding();
             }
+            // What ESC c asks of the surface through its mailbox.
+            _ = self.rt_app.performAction(
+                .{ .surface = self },
+                .mouse_shape,
+                .text,
+            ) catch |err| {
+                log.warn("apprt failed to reset the mouse shape err={}", .{err});
+            };
+            self.programStatus(.reset);
+            self.progressReport(.{ .state = .remove });
             // ConPTY's own buffer still holds the old screen and cursor.
             self.queueIo(.{ .pty_clear = .{ .keep_cursor_row = false } }, .unlocked);
         },

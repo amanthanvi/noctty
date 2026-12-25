@@ -117,7 +117,7 @@ src/termio/mailbox.zig	send		ui|reader	upstream	relock from Surface (UI) and the
 #false-edge	src/termio/Termio.zig:resize	src/terminal/Terminal.zig:resize	if (self.screens.get(.alternate)) |alt| try alt.resize(.{	primary.resize is terminal.Screen's
 #false-edge	src/termio/Termio.zig:resize	src/terminal/Terminal.zig:resize	try primary.resize(.{	primary.resize is terminal.Screen's
 #false-edge	src/termio/Termio.zig:resize	src/termio/Exec.zig:resize	return try self.subprocess.resize(grid_size, screen_size);	subprocess.resize / backend.resize / exec.resize is the backend's
-#false-edge	src/termio/Termio.zig:resize	src/termio/Termio.zig:resizeBeforeThreadStart	try self.backend.resize(grid_size, size.terminal());	subprocess.resize / backend.resize / exec.resize is the backend's
+#false-edge	src/termio/Termio.zig:resize	src/termio/Termio.zig:resizeBeforeThreadStart	self.backend.resize(grid_size, size.terminal()) catch |err| {	subprocess.resize / backend.resize / exec.resize is the backend's
 #false-edge	src/termio/Termio.zig:resize	src/termio/Termio.zig:resizeBeforeThreadStart	try self.terminal.resize(	subprocess.resize / backend.resize / exec.resize is the backend's
 #false-edge	src/termio/Termio.zig:resize	src/termio/backend.zig:resize	.exec => |*exec| try exec.resize(grid_size, screen_size),	subprocess.resize / backend.resize / exec.resize is the backend's
 #false-edge	src/termio/Termio.zig:resize	src/terminal/Screen.zig:resize	try self.pages.resize(.{	pages.resize is the PageList's (Screen.zig names Termio in a comment from c5c0c462b)

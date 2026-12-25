@@ -2952,40 +2952,22 @@ pub fn scrollUp(self: *Terminal, count: usize) !void {
     // discarded rows first, as Terminal.index does for a linefeed (f030fa954;
     // terminal-core.md KITTY2 part 2, rule (4)). Before upstream 77190bd02
     // this route went through cursorScrollAbove, which moved the rows into
-    // history with their pins. Full width, the rows below the discarded ones
-    // move too, under pins that stay, so the whole region is invalidated:
-    // a command or a pending prompt there would land on another row. Inside
-    // left and right margins no row is
-    // discarded: on one page only the cells between the margins move and
-    // every row keeps its metadata, so only a command whose cells that
-    // changes is dropped. A row it copies across a page boundary takes the
-    // source row's metadata, and deleteLines drops the record before that.
+    // history with their pins. The rows below the discarded ones move too,
+    // under pins that stay, so the whole region is invalidated: a command or
+    // a pending prompt there would land on another row. Inside left and right
+    // margins no row is discarded, and deleteLines drops a command whose
+    // cells the move changes.
     const screen = self.screens.active;
-    if (screen.no_scrollback and self.scrolling_region.top == 0) {
-        const region_height: usize = @as(usize, self.scrolling_region.bottom) + 1;
-        const discarded = @min(count, region_height);
-        if (discarded > 0) {
-            if (self.scrolling_region.left == 0 and
-                self.scrolling_region.right == self.cols - 1)
-            {
-                screen.semantic_command.invalidateRange(
-                    &screen.pages,
-                    .{ .active = .{} },
-                    .{ .active = .{ .y = self.scrolling_region.bottom } },
-                );
-            } else if (!self.lineMoveCopiesAcrossPage(
-                self.scrolling_region.top,
-                self.scrolling_region.bottom,
-                discarded,
-            )) {
-                screen.semantic_command.invalidateMarginShift(&screen.pages, .{
-                    .top = self.scrolling_region.top,
-                    .bottom = self.scrolling_region.bottom,
-                    .left = self.scrolling_region.left,
-                    .right = self.scrolling_region.right,
-                }, discarded);
-            }
-        }
+    if (screen.no_scrollback and count > 0 and
+        self.scrolling_region.top == 0 and
+        self.scrolling_region.left == 0 and
+        self.scrolling_region.right == self.cols - 1)
+    {
+        screen.semantic_command.invalidateRange(
+            &screen.pages,
+            .{ .active = .{} },
+            .{ .active = .{ .y = self.scrolling_region.bottom } },
+        );
     }
 
     // Move to the top of the scroll region
@@ -3015,22 +2997,31 @@ fn lineMoveCopiesAcrossPage(
 }
 
 /// Drop the last-command record before a left/right-margin line move that
-/// copies a row across a page boundary (lineMoveCopiesAcrossPage): the copy
-/// takes the source row's metadata, prompt mark included, which the record's
-/// checks do not model, so it fails closed. A move that copies within one
-/// page or only clears in place, or a full-width one, is left to the
-/// callers' own rules.
-fn dropCommandBeforeCrossPageMarginMove(
+/// changes what it reads. Each of the active rows `top` to `bottom` takes the
+/// cells between the margins from `shift` rows below it, or above it when
+/// `shift` is negative. A move that copies a row across a page boundary
+/// (lineMoveCopiesAcrossPage) takes the source row's metadata, prompt mark
+/// included, which the record's checks do not model, so it always drops the
+/// record. A full-width move is left to the callers' own rules.
+fn dropCommandBeforeMarginMove(
     self: *Terminal,
     top: usize,
     bottom: usize,
-    count: usize,
+    shift: isize,
 ) void {
     if (self.scrolling_region.left == 0 and
         self.scrolling_region.right == self.cols - 1) return;
-    if (!self.lineMoveCopiesAcrossPage(top, bottom, count)) return;
     const screen = self.screens.active;
-    screen.semantic_command.dropCompleted(&screen.pages);
+    if (self.lineMoveCopiesAcrossPage(top, bottom, @abs(shift))) {
+        screen.semantic_command.dropCompleted(&screen.pages);
+        return;
+    }
+    screen.semantic_command.invalidateMarginShift(&screen.pages, .{
+        .top = top,
+        .bottom = bottom,
+        .left = self.scrolling_region.left,
+        .right = self.scrolling_region.right,
+    }, shift);
 }
 
 /// Whether scrollUp moves the scrolled-out rows into scrollback, shifting
@@ -3338,20 +3329,20 @@ pub fn insertLines(self: *Terminal, count: usize) void {
     const left_right = self.scrolling_region.left > 0 or
         self.scrolling_region.right < self.cols - 1;
 
-    // A row that path copies across a page boundary takes the source row's
-    // prompt mark, so the last-command record fails closed before it.
-    self.dropCommandBeforeCrossPageMarginMove(
-        self.screens.active.cursor.y,
-        self.scrolling_region.bottom,
-        count,
-    );
-
     // Remaining rows from our cursor to the bottom of the scroll region.
     const rem = self.scrolling_region.bottom - self.screens.active.cursor.y + 1;
 
     // We can only insert lines up to our remaining lines in the scroll
     // region. So we take whichever is smaller.
     const adjusted_count = @min(count, rem);
+
+    // Between left and right margins the cells move under the last-command
+    // record's pins.
+    self.dropCommandBeforeMarginMove(
+        self.screens.active.cursor.y,
+        self.scrolling_region.bottom,
+        -@as(isize, @intCast(adjusted_count)),
+    );
 
     // Create a new tracked pin which we'll use to navigate the page list
     // so that if we need to adjust capacity it will be properly tracked.
@@ -3533,20 +3524,20 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
     const left_right = self.scrolling_region.left > 0 or
         self.scrolling_region.right < self.cols - 1;
 
-    // A row that path copies across a page boundary takes the source row's
-    // prompt mark, so the last-command record fails closed before it.
-    self.dropCommandBeforeCrossPageMarginMove(
-        self.screens.active.cursor.y,
-        self.scrolling_region.bottom,
-        count,
-    );
-
     // Remaining rows from our cursor to the bottom of the scroll region.
     const rem = self.scrolling_region.bottom - self.screens.active.cursor.y + 1;
 
     // We can only insert lines up to our remaining lines in the scroll
     // region. So we take whichever is smaller.
     const adjusted_count = @min(count, rem);
+
+    // Between left and right margins the cells move under the last-command
+    // record's pins.
+    self.dropCommandBeforeMarginMove(
+        self.screens.active.cursor.y,
+        self.scrolling_region.bottom,
+        @intCast(adjusted_count),
+    );
 
     // Create a new tracked pin which we'll use to navigate the page list
     // so that if we need to adjust capacity it will be properly tracked.
@@ -13601,6 +13592,82 @@ test "Terminal: scrollUp in margins drops a command when the left margin splits 
     // Row 0's glyph at columns 14-15 lies in the command's output region,
     // and the move clears its head, one column left of the margin.
     try testing.expect(!try testScrollUpMarginsWideGlyph(13, 0));
+}
+
+test "Terminal: scrollUp in margins bringing a prompt mark into a command's text drops the command" {
+    const alloc = testing.allocator;
+    var t = try init(std.testing.io, alloc, .{ .cols = 30, .rows = 4, .max_scrollback_bytes = 0 });
+    defer t.deinit(alloc);
+    const s = t.screens.active;
+
+    // A command on rows 0 and 1, its output on row 2 and the next prompt on
+    // row 3.
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("PS> ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.semanticPromptStartInput();
+    try s.testWriteString("one\ntwo");
+    s.cursorSetSemanticContent(.output);
+    try s.semanticPromptStartOutput();
+    try s.testWriteString("\nout");
+    try s.semanticPromptEndCommand();
+    try s.testWriteString("\n");
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("PS> ");
+    {
+        const command = (try s.lastCommandString(alloc)) orelse
+            return error.TestExpectedCommand;
+        defer alloc.free(command);
+        try testing.expectEqualStrings("one\ntwo", command);
+    }
+
+    // Every cell between the margins is blank, but row 1 takes row 3's
+    // prompt mark, where the command would then seem to end.
+    t.modes.set(.enable_left_and_right_margin, true);
+    t.setTopAndBottomMargin(1, 4);
+    t.setLeftAndRightMargin(15, 25);
+    try t.scrollUp(2);
+    try testing.expect((try s.lastCommandString(alloc)) == null);
+}
+
+test "Terminal: a margin line move over a command with scrollback drops the command" {
+    const alloc = testing.allocator;
+    for ([_]TestMarginMove{ .su, .sd, .dl, .il }) |op| {
+        var t = try init(std.testing.io, alloc, .{ .cols = 30, .rows = 4, .max_scrollback_bytes = 1024 });
+        defer t.deinit(alloc);
+        const s = t.screens.active;
+        try testing.expect(!s.no_scrollback);
+
+        // "one" is the last completed command. The move brings the row beside
+        // it onto its row: the next prompt's unsubmitted input from below, or
+        // an earlier command from above.
+        const down = op == .sd or op == .il;
+        const lines: [2][]const u8 = if (down) .{ "two", "one" } else .{ "one", "two" };
+        for (lines, 0..) |line, y| {
+            s.cursorAbsolute(0, @intCast(y));
+            s.cursorSetSemanticContent(.{ .prompt = .initial });
+            try s.testWriteString("PS> ");
+            s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+            try s.semanticPromptStartInput();
+            try s.testWriteString(line);
+            if (y == 1 and !down) break;
+            s.cursorSetSemanticContent(.output);
+            try s.semanticPromptStartOutput();
+            try s.semanticPromptEndCommand();
+        }
+        {
+            const command = (try s.lastCommandString(alloc)) orelse
+                return error.TestExpectedCommand;
+            defer alloc.free(command);
+            try testing.expectEqualStrings("one", command);
+        }
+
+        t.modes.set(.enable_left_and_right_margin, true);
+        t.setTopAndBottomMargin(1, 4);
+        t.setLeftAndRightMargin(5, 20);
+        try testMarginMove(&t, op, 1);
+        try testing.expect(s.semantic_command.completed == null);
+    }
 }
 
 /// "PS> one" completed with no output on active row `y` of a 480x135 screen

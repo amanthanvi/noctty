@@ -311,18 +311,22 @@ pub const MarginRegion = struct {
 };
 
 /// Drop the completed command when a move inside left and right margins
-/// changes one of its cells. Such a move (Terminal.deleteLines in a region
-/// narrower than the screen) first normalises every row of `region` the way
-/// Terminal.rowWillBeShifted does: a wide character the left margin splits
-/// loses its head (one column outside the region) and its tail, one the
-/// right margin splits loses its head and its spill (one column outside),
-/// and a spacer head that ends the row becomes a plain cell when the region
-/// reaches the last column or the first two. It then rewrites each cell of
-/// `region` with the normalised cell `shift` rows below it, or a blank past
-/// the region's bottom, and keeps every tracked pin and, on one page, every
-/// row's metadata. So the pending and active prompts keep their rows, and a
-/// completed command keeps reading what it read unless one of those cells,
-/// as the move leaves it, falls in its recovered span.
+/// changes one of its cells or ends its text early. Such a move
+/// (Terminal.insertLines or deleteLines in a region narrower than the screen)
+/// first normalises every row of `region` the way Terminal.rowWillBeShifted
+/// does: a wide character the left margin splits loses its head (one column
+/// outside the region) and its tail, one the right margin splits loses its
+/// head and its spill (one column outside), and a spacer head that ends the
+/// row becomes a plain cell when the region reaches the last column or the
+/// first two. It then rewrites each cell of `region` with the normalised cell
+/// `shift` rows below it (above it when `shift` is negative), or a blank past
+/// the region's edge, and keeps every tracked pin. So the pending and active
+/// prompts keep their rows, and a completed command keeps reading what it
+/// read unless one of those cells, as the move leaves it, falls in its
+/// recovered span, or a row of its text takes a prompt mark. Each row takes
+/// the mark of the row its cells come from when that one is the stronger
+/// (Page.moveCells), blank cells or not, and a mark below the command's first
+/// row starts another prompt there.
 ///
 /// Not for a move that copies a row across a page boundary: that copy takes
 /// the source row's metadata, prompt mark included (Page.clonePartialRowFrom),
@@ -332,12 +336,17 @@ pub fn invalidateMarginShift(
     self: *SemanticCommand,
     pages: *PageList,
     region: MarginRegion,
-    shift: usize,
+    shift: isize,
 ) void {
     self.dropUnreadable(pages);
     const command = self.completed orelse return;
     const span_start = command.prompt.*;
     const span_end = completedEnd(pages, command);
+
+    // A command above the region, often far up the scrollback, is found so
+    // once and not again for every row.
+    const region_top = pages.pin(.{ .active = .{ .y = @intCast(region.top) } }) orelse return;
+    if (span_end.before(region_top)) return;
 
     var y = region.top;
     while (y <= region.bottom) : (y += 1) {
@@ -380,17 +389,35 @@ pub fn invalidateMarginShift(
             return;
         }
 
+        // The row the move takes this row's cells from, if it has one.
+        const src: ?Pin = src: {
+            const from = @as(isize, @intCast(y)) + shift;
+            if (from < @as(isize, @intCast(region.top)) or
+                from > @as(isize, @intCast(region.bottom))) break :src null;
+            break :src pages.pin(.{ .active = .{ .y = @intCast(from) } });
+        };
+
+        // The mark that comes with them.
+        if (src) |p| {
+            const mark = row.rowAndCell().row.semantic_prompt;
+            if (span_start.before(row_start) and
+                mark.combine(p.rowAndCell().row.semantic_prompt) != mark)
+            {
+                if (pages.highlightSemanticContent(span_start, .input)) |input| {
+                    if (!input.end.before(row_start)) {
+                        self.clearCompleted(pages);
+                        return;
+                    }
+                }
+            }
+        }
+
         // The move: each cell between the margins is overwritten by the
-        // normalised cell `shift` rows below it.
+        // normalised cell `shift` rows away.
         const lo = @max(region.left, first);
         const hi = @min(region.right, last);
         if (lo > hi) continue;
-        const incoming: []const pagepkg.Cell = incoming: {
-            if (y + shift > region.bottom) break :incoming &.{};
-            const p = pages.pin(.{ .active = .{ .y = @intCast(y + shift) } }) orelse
-                break :incoming &.{};
-            break :incoming p.cells(.all);
-        };
+        const incoming: []const pagepkg.Cell = if (src) |p| p.cells(.all) else &.{};
         for (lo..hi + 1) |x| {
             if (cellIsRead(cells[x]) or
                 (x < incoming.len and incomingIsRead(incoming, x, region)))

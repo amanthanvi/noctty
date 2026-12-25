@@ -2326,7 +2326,7 @@ pub const ReadThread = struct {
     const ReadEnd = enum { stopped, eof };
 
     /// Read `fd` and hand each chunk to `sink.output(chunk, read_ns)` until
-    /// `stop` is set or the output ends.
+    /// `stop` is set, the output ends or a read fails.
     ///
     /// The read is a synchronous ReadFile that only output, EOF or a cancel
     /// ends. On a pseudo console noctty created, EOF does not come while we
@@ -2350,9 +2350,11 @@ pub const ReadThread = struct {
                     // `cancelReadUntilExit`; `stop` decides.
                     .OPERATION_ABORTED => continue,
                     .BROKEN_PIPE => return .eof,
+                    // A read can fail for other reasons, such as the kernel
+                    // running short of memory. That ends this pane's output.
                     else => |err| {
                         log.err("io reader error err={}", .{err});
-                        unreachable;
+                        return .eof;
                     },
                 }
             }

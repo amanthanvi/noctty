@@ -343,8 +343,25 @@ pub const StreamHandler = struct {
             .tab_clear_all => self.terminal.tabClear(.all),
             .tab_set => self.terminal.tabSet(),
             .tab_reset => self.terminal.tabReset(),
-            .index => try self.index(),
-            .next_line => try self.nextLine(),
+            .index => {
+                const captured = self.capturesSemanticOutput();
+                self.index() catch |err| {
+                    if (captured) self.semantic_output.omitRemainder();
+                    return err;
+                };
+                if (captured) self.semantic_output.recordLinefeed();
+            },
+            .next_line => {
+                const captured = self.capturesSemanticOutput();
+                self.nextLine() catch |err| {
+                    if (captured) self.semantic_output.omitRemainder();
+                    return err;
+                };
+                if (captured) {
+                    self.semantic_output.recordCarriageReturn();
+                    self.semantic_output.recordLinefeed();
+                }
+            },
             .reverse_index => try self.reverseIndex(),
             .full_reset => {
                 self.fullReset() catch |err| {
@@ -679,7 +696,7 @@ pub const StreamHandler = struct {
     }
 
     inline fn printRepeat(self: *StreamHandler, count_req: usize) !void {
-        if (!self.capturesSemanticOutput()) {
+        if (!self.capturesSemanticOutput() or !self.semantic_output.active) {
             try self.terminal.printRepeat(count_req);
             return;
         }
@@ -1106,7 +1123,8 @@ pub const StreamHandler = struct {
     /// The reset the `reset` binding starts (`Surface.performBindingAction`),
     /// which the pty does not see. It runs on the UI thread with the renderer
     /// state mutex held, which the reader also holds while it runs this
-    /// handler.
+    /// handler. The UI thread also drains the surface's messages, so this
+    /// sends none: the caller does itself what `fullReset`'s ask for.
     pub fn resetFromBinding(self: *StreamHandler) void {
         // ConPTY asks for Win32 input mode once per session and again only
         // after a RIS it parsed itself (adaptDispatch.cpp `HardReset`,
@@ -1115,6 +1133,11 @@ pub const StreamHandler = struct {
         const win32_input = self.terminal.modes.get(.win32_input);
         self.terminal.fullReset();
         self.terminal.modes.set(.win32_input, win32_input);
+
+        self.terminal.mouse_shape = .text;
+        self.kitty_clipboard_grants.deinit(self.alloc);
+        self.kitty_clipboard_grants = .{};
+        self.program_status_reported = false;
     }
 
     /// Record a Kitty clipboard protocol session grant so future
@@ -2366,6 +2389,12 @@ test "semantic output capture follows real stream handler parser" {
     stream.nextSlice("X\r\n\tY");
     const controls = stream.handler.semantic_output.finish();
     try std.testing.expectEqualStrings("X\r\n\tY", controls.slice());
+
+    // NEL and IND move to another line as well.
+    stream.handler.semantic_output.begin(true);
+    stream.nextSlice("one\x1bEtwo\x1bDthree");
+    const line_moves = stream.handler.semantic_output.finish();
+    try std.testing.expectEqualStrings("one\r\ntwo\nthree", line_moves.slice());
 
     stream.handler.semantic_output.begin(true);
     stream.nextSlice(
@@ -4401,6 +4430,34 @@ test "KITTYANIM: the reset binding ends a chunked a=f load, and a static a=T loa
     try std.testing.expect(h.term.screens.active.kitty_images.imageById(1) == null);
 
     try expectKittyStaticLoad(&h);
+}
+
+test "the reset binding forgets the pointer shape, clipboard grants and program status" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try h.init(alloc, .{});
+    defer h.deinit(alloc);
+
+    h.stream.nextSlice("\x1b]22;pointer\x1b\\\x1b]7501;state=working\x1b\\");
+    {
+        var message = try h.expectSurfaceMessage();
+        defer message.deinit();
+        try std.testing.expect(message == .program_status);
+    }
+    try std.testing.expectEqual(.pointer, h.term.mouse_shape);
+    try h.stream.handler.kittyClipboardGrant("password", .read);
+
+    // The binding runs on the thread that drains the surface's messages, so
+    // it sends none.
+    h.stream.handler.resetFromBinding();
+    try std.testing.expect(h.nextSurfaceMessage() == null);
+    try std.testing.expectEqual(.text, h.term.mouse_shape);
+    try std.testing.expectEqual(@as(usize, 0), h.stream.handler.kitty_clipboard_grants.entries.items.len);
+
+    // OSC 9;4 drives the progress bar again.
+    h.stream.nextSlice("\x1b]9;4;1;60\x1b\\");
+    const message = try h.expectSurfaceMessage();
+    try std.testing.expectEqual(@as(?u8, 60), message.progress_report.progress);
 }
 
 test "KITTYANIM: a direct a=f chunk during a static chunked load joins it, as upstream's" {

@@ -13880,6 +13880,30 @@ test "Screen: last-command extracts most recent completed semantic regions" {
     try testing.expectEqualStrings("  Write-Output second", command);
 }
 
+test "Screen: last-command reads every line of a multi-line command" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(std.testing.io, alloc, .{ .cols = 40, .rows = 8, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    // Neither line of the prompt nor of the command fills its row.
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("~/src\n$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.semanticPromptStartInput();
+    try s.testWriteString("first \\\nsecond");
+    s.cursorSetSemanticContent(.output);
+    try s.semanticPromptStartOutput();
+    try s.testWriteString("\noutput");
+    try s.semanticPromptEndCommand();
+
+    const command = try s.lastCommandString(alloc) orelse
+        return error.TestUnexpectedResult;
+    defer alloc.free(command);
+    try testing.expectEqualStrings("first \\\nsecond", command);
+}
+
 test "Screen: last-command survives a prompt on the top row after reset" {
     const testing = std.testing;
     const alloc = testing.allocator;

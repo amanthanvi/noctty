@@ -447,15 +447,18 @@ pub const Session = struct {
     /// `inline fn` methods are inline frames of their own, and so is every
     /// function LLVM inlined into its caller in a release build, which
     /// `locate` alone names by the caller it went into (measured: acceptance
-    /// test 10's site shapes in a ReleaseSafe test build, 1B.6).
+    /// test 10's site shapes in a ReleaseSafe test build, 1B.6). Null when a
+    /// frame cannot be named: it may be the acquiring function, and a caller
+    /// further out is not.
     pub fn locateSite(self: *const Session, a: Allocator, address: u64, skip: Skip) Allocator.Error!?Location {
         const count = self.api.SymAddrIncludeInlineTrace(sessionHandle(), address);
-        var context: u32 = 0;
-        var frame_index: u32 = 0;
-        if (count > 0 and self.api.SymQueryInlineTrace(sessionHandle(), address, 0, address, address, &context, &frame_index) != 0) {
+        if (count > 0) {
+            var context: u32 = 0;
+            var frame_index: u32 = 0;
+            if (self.api.SymQueryInlineTrace(sessionHandle(), address, 0, address, address, &context, &frame_index) == 0) return null;
             var k: u32 = 0;
             while (k < count) : (k += 1) {
-                const frame = (try self.inlineFrame(a, address, context + k)) orelse continue;
+                const frame = (try self.inlineFrame(a, address, context + k)) orelse return null;
                 if (skip.takes(frame)) {
                     frame.deinit(a);
                     continue;
