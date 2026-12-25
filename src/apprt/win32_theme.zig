@@ -1200,9 +1200,29 @@ test "window theme policy actively resets sticky DWM state in high contrast" {
     try std.testing.expectEqual(NativeControlTheme.system, policy.native_controls);
 }
 
-test "settings window policy gives native controls the dark theme" {
+extern "dwmapi" fn DwmGetWindowAttribute(HWND, u32, *anyopaque, u32) callconv(.winapi) i32;
+
+/// The backdrop DWM holds for a test's window, which it does from Windows 11
+/// 22H2.
+pub fn testBackdrop(hwnd: HWND) !u32 {
+    var backdrop: u32 = 0;
+    if (DwmGetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, @ptrCast(&backdrop), @sizeOf(u32)) < 0) return error.SkipZigTest;
+    return backdrop;
+}
+
+test "settings window policy explicitly disables system backdrop" {
     const policy = windowThemePolicy(.settings, true, false, 1, 2);
     try std.testing.expectEqual(NativeControlTheme.explorer_dark, policy.native_controls);
+
+    const sys = @import("win32/sys.zig");
+    // Never shown.
+    const static = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const hwnd = sys.CreateWindowExW(0, static, static, 0, 0, 0, 1, 1, null, null, null, null) orelse return error.TestWindowNotCreated;
+    defer _ = sys.DestroyWindow(hwnd);
+    // Below Windows 11 22H2 there is no backdrop to disable.
+    if (!WindowThemeAdapter.setBackdrop(hwnd, DWMSBT_TRANSIENTWINDOW)) return;
+    WindowThemeAdapter.applySettings(hwnd, settingsColors(darkTheme(), std.mem.zeroes(SettingsSystemColors), false));
+    try std.testing.expectEqual(DWMSBT_NONE, try testBackdrop(hwnd));
 }
 
 test "DWM system backdrop constants match Win32 ABI" {

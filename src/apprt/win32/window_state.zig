@@ -49,6 +49,7 @@ const placementTestHost = test_support.placementTestHost;
 const prompt_label_class = child_window.prompt_label_class;
 const rectEquals = chrome_layout.rectEquals;
 const runOnHiddenDesktop = test_support.runOnHiddenDesktop;
+const testBackdrop = win32_theme.testBackdrop;
 const testBackgroundAlpha = test_support.testBackgroundAlpha;
 const testHostIsLayered = test_support.testHostIsLayered;
 const testLayeredAlpha = test_support.testLayeredAlpha;
@@ -3791,15 +3792,6 @@ test "win32 a Settings Reset of the opacity row alone, with the theme preview ke
             try std.testing.expect(app.settings_window.hasPendingChanges());
         }
     }.body);
-}
-
-extern "dwmapi" fn DwmGetWindowAttribute(HWND, u32, *anyopaque, u32) callconv(.winapi) i32;
-
-fn testBackdrop(hwnd: HWND) !u32 {
-    var backdrop: u32 = 0;
-    // DWMWA_SYSTEMBACKDROP_TYPE, which Windows has from build 22621.
-    if (DwmGetWindowAttribute(hwnd, 38, @ptrCast(&backdrop), @sizeOf(u32)) < 0) return error.SkipZigTest;
-    return backdrop;
 }
 
 test "win32 background blur follows the window's opacity through a theme rebuild, a toggle and a reload" {

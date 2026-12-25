@@ -16223,7 +16223,7 @@ test "settings Enter in the search goes to the first setting found, on another p
 
             // A setting this Windows does not support cannot take the focus:
             // its page's rail button does.
-            const blurs = settings.handle.os_build >= consts.OS_BUILD_WIN11_22H2;
+            const blurs = field_model.descriptor(.background_blur).support.availableOn(settings.handle.os_build);
             _ = SetFocus(search);
             typeSearch(settings, "blur");
             try std.testing.expect(settings.handleAccelerator(search, WM_KEYDOWN, VK_RETURN, 0));
@@ -17901,8 +17901,7 @@ test "settings background blur can be changed from Windows 11 22H2, and names th
     try std.testing.expectEqualStrings("Setting", paletteDescriptor(.font_size).item.subtitle);
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
-            for ([_]u32{ consts.OS_BUILD_WIN11_22H2 - 1, consts.OS_BUILD_WIN11_22H2 }) |os_build| {
-                const editable = os_build == consts.OS_BUILD_WIN11_22H2;
+            for ([_]u32{ consts.OS_BUILD_WIN11_22H2 - 1, consts.OS_BUILD_WIN11_22H2 }, [_]bool{ false, true }) |os_build, editable| {
                 const fixture = try dialog_test.Fixture.prepare(true);
                 defer fixture.finish();
                 fixture.config.@"background-blur" = .true;
