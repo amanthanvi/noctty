@@ -2099,6 +2099,18 @@ test "win32 bounded UTF-8 prefix never splits a codepoint" {
     try std.testing.expectEqual(value.len, utf8PrefixLen(value, value.len + 10));
 }
 
+test "win32 a title too long for the terminal's accessible name is shortened" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var title: [300:0]u8 = undefined;
+    @memset(&title, 'a');
+    title[title.len] = 0;
+    var surface: Surface = .{ .app = undefined, .title = &title };
+    var buf: [256]u8 = undefined;
+    const name = terminalAccessibilityName(&surface, &buf);
+    try std.testing.expectEqual(buf.len, name.len);
+    try std.testing.expect(std.mem.startsWith(u8, name, "Terminal: aaa"));
+}
+
 test "win32 settings save rejects files above the read cap" {
     const alloc = std.testing.allocator;
     var scratch = try save_target.Scratch.init();
@@ -14772,7 +14784,9 @@ pub fn terminalAccessibilityHwnd(ctx: *anyopaque) ?HWND {
 pub fn terminalAccessibilityName(ctx: *anyopaque, buf: []u8) []const u8 {
     const surface: *Surface = @ptrCast(@alignCast(ctx));
     const title = surface.effectiveTitle() orelse "Terminal";
-    return std.fmt.bufPrint(buf, "Terminal: {s}", .{title}) catch "Terminal";
+    // A title too long for `buf` keeps its start.
+    const shown = title[0..utf8PrefixLen(title, buf.len -| "Terminal: ".len)];
+    return std.fmt.bufPrint(buf, "Terminal: {s}", .{shown}) catch "Terminal";
 }
 
 pub fn terminalAccessibilityFocused(ctx: *anyopaque) bool {
