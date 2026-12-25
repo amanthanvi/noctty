@@ -184,7 +184,7 @@ fn installLocked(alloc: Allocator, path: []const u8) InstallResult {
         // Present but unreadable (a sharing violation, say): it may be a
         // newer build's, so leave it for the next launch.
         else => {
-            log.warn("powershell integration left alone: unreadable path={s} err={}", .{ path, err });
+            log.warn("powershell integration left alone: unreadable err={}", .{err});
             return .skipped;
         },
     };
@@ -197,7 +197,7 @@ fn installLocked(alloc: Allocator, path: []const u8) InstallResult {
         }
     }
     return writeAtomically(path) catch |err| {
-        log.warn("powershell integration install failed path={s} err={}", .{ path, err });
+        log.warn("powershell integration install failed err={}", .{err});
         return .failed;
     };
 }
