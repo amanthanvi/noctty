@@ -145,7 +145,8 @@ pub fn list(alloc: Allocator, arena_alloc: Allocator) ![]Entry {
 
 /// Enumerate installed theme files with the same directory priority as
 /// `open`: current user themes first, legacy user themes second, and bundled
-/// resources last. Duplicate names keep the first location deterministically.
+/// resources last. Duplicate names, which may differ in case as `open` finds
+/// either on Windows, keep the first location deterministically.
 pub fn listFromDirectories(alloc: Allocator, dirs: []const Directory) ![]Entry {
     var themes: std.ArrayList(Entry) = .empty;
     errdefer {
@@ -198,7 +199,7 @@ pub fn freeList(alloc: Allocator, themes: []Entry) void {
 
 fn containsThemeName(themes: []const Entry, name: []const u8) bool {
     for (themes) |theme| {
-        if (std.mem.eql(u8, theme.name, name)) return true;
+        if (std.ascii.eqlIgnoreCase(theme.name, name)) return true;
     }
     return false;
 }
@@ -413,7 +414,7 @@ test "theme list keeps first duplicate by directory priority" {
         file.close(std.testing.io);
     }
     {
-        var file = try tmp.dir.createFile(std.testing.io, "resources/Dupe", .{});
+        var file = try tmp.dir.createFile(std.testing.io, "resources/dupe", .{});
         file.close(std.testing.io);
     }
     {
