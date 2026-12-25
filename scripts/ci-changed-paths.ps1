@@ -14,9 +14,9 @@ has no switch and runs for every change.
 The table below is an allowlist of files that the compiled jobs never read. A
 file it does not name runs everything, so a new directory costs minutes until
 someone classifies it and never costs a missed test. Push, schedule and manual
-runs always run everything, except a nightly that scripts/ci-run-scope.ps1 found
-already covered (CI_RUN_SCOPE is `checks`): it runs no compiled job. Any failure
-to read the diff runs everything.
+runs always run everything, except a nightly or a push that
+scripts/ci-run-scope.ps1 found already covered (CI_RUN_SCOPE is `checks`): it
+runs no compiled job. Any failure to read the diff runs everything.
 
 What the compiled jobs read (verified against the sources; the guards in
 test/windows/ci-scripts.ps1 re-check it on every change):
@@ -191,9 +191,9 @@ try {
         $selection = Get-CiJobSelection -ChangedPaths $Paths
         $reason = "$($Paths.Count) listed path(s)"
     }
-    elseif ($EventName -ceq 'schedule' -and $env:CI_RUN_SCOPE -ceq 'checks') {
+    elseif ($EventName -cin @('schedule', 'push') -and $env:CI_RUN_SCOPE -ceq 'checks') {
         $selection = New-CiSelection $false
-        $reason = 'an earlier nightly passed on this commit'
+        $reason = 'an earlier run covered these files'
     }
     elseif ($EventName -eq 'pull_request') {
         if ([string]::IsNullOrWhiteSpace($BaseSha) -or [string]::IsNullOrWhiteSpace($HeadSha)) {

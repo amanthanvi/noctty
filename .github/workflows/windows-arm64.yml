@@ -26,6 +26,11 @@ jobs:
     name: Changed paths
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # The run scope step looks up a merged pull request's gate.
+      actions: read
+      checks: read
     outputs:
       arm64_tests: ${{ steps.filter.outputs.arm64_tests }}
       arm64_build: ${{ steps.filter.outputs.arm64_build }}
@@ -36,6 +41,13 @@ jobs:
           # The diff needs the merge base.
           fetch-depth: 0
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      # As in test.yml: a merge whose files already passed this gate runs nothing again.
+      - name: Decide whether an earlier run already covered this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/ci-run-scope.ps1 -Gate 'Native Windows ARM64 Tests'
 
       - name: Decide which jobs the change needs
         id: filter
