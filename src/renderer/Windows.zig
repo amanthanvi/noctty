@@ -302,7 +302,7 @@ fn fallBack(self: *Windows) !void {
 
 fn tryFallback(self: *Windows) bool {
     const old = self.active.d3d11;
-    const now = std.Io.Timestamp.now(global.io(), .real).toMilliseconds();
+    const now = std.Io.Timestamp.now(global.io(), .awake).toMilliseconds();
     if (now < self.fallback_retry_ms) return false;
     if (comptime build_config.renderer_test_tools) self.fallback_attempts +|= 1;
     self.fallBack() catch |err| {
