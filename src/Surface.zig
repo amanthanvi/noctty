@@ -2401,6 +2401,13 @@ fn selectionScrollTick(self: *Surface) !void {
     // If we're no longer active then we don't do anything.
     if (!self.selection_scroll_active) return;
 
+    // A button released before the first tick found the scroll not active
+    // yet and left the timer running, so stop it here.
+    if (self.mouse.click_state[@backingInt(input.MouseButton.left)] != .press) {
+        self.queueIo(.{ .selection_scroll = false }, .unlocked);
+        return;
+    }
+
     // If we don't have a left mouse button down then we
     // don't do anything.
     if (self.mouse.left_click_count == 0) return;
@@ -7320,6 +7327,60 @@ test "Surface: triple-click drag extends selection through blank line" {
         .x = 39,
         .y = 1,
     } }).?, selection.end());
+}
+
+test "Surface: a selection drag scrolls only while the button is held" {
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    // Twelve rows in a six-row pane, which starts three rows down.
+    const fixture = try TestMouseSurface.create(
+        testing.allocator,
+        .none,
+        "r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\nr7\r\nr8\r\nr9\r\nr10\r\nr11",
+    );
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    surface.io.renderer_state = &surface.renderer_state;
+    surface.io.mailbox = try termio.Mailbox.initSPSC(testing.allocator);
+    defer surface.io.mailbox.deinit(testing.allocator);
+    surface.io.terminal.scrollViewport(.{ .row = 3 });
+
+    const Drag = struct {
+        fixture: *TestMouseSurface,
+
+        /// Moves the pointer to pixel row `y` and returns what that tells the
+        /// IO thread's autoscroll timer: start, stop, or nothing.
+        fn to(self: @This(), y: f32) !?bool {
+            self.fixture.rt_surface.cursor_pos = .{ .x = 25, .y = y };
+            try self.fixture.surface.cursorPosCallback(self.fixture.rt_surface.cursor_pos, .{});
+            return self.told();
+        }
+
+        /// The last message to that timer, if any.
+        fn told(self: @This()) ?bool {
+            const queue = self.fixture.surface.io.mailbox.spsc.queue;
+            const message = queue.pop(std.testing.io) orelse return null;
+            return message.selection_scroll;
+        }
+
+        /// The first row on screen.
+        fn top(self: @This()) u32 {
+            const pages = &self.fixture.surface.io.terminal.screens.active.pages;
+            return pages.pointFromPin(.screen, pages.getTopLeft(.viewport)).?.screen.y;
+        }
+    };
+    const drag: Drag = .{ .fixture = fixture };
+    _ = fixture.at(1, 2);
+    _ = try surface.mouseButtonCallback(.press, .left, .{});
+    try testing.expectEqual(@as(?bool, true), try drag.to(125));
+
+    // Released before the timer's first tick, which then stops it.
+    _ = try surface.mouseButtonCallback(.release, .left, .{});
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqual(@as(?bool, false), drag.told());
+    try testing.expectEqual(3, drag.top());
 }
 
 const Link = struct {
