@@ -378,9 +378,13 @@ test "focus pane is allocation free and revisioned" {
     defer split.deinit();
     try split.commit(&runtime);
     const revision = runtime.revision;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    runtime.state.allocator = failing.allocator();
+    defer runtime.state.allocator = allocator;
     try std.testing.expect(try runtime.focusPane(original));
     try std.testing.expectEqual(revision + 1, runtime.revision);
     try std.testing.expect(!try runtime.focusPane(original));
+    try std.testing.expect(!failing.has_induced_failure);
 }
 
 test "activating a pane shows it without making its window the focused one" {
@@ -454,7 +458,11 @@ test "restore rollback removes only the failed window without allocation" {
     const failed_tab = second.created.tab.?;
     const failed_pane = second.created.pane.?;
 
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    runtime.state.allocator = failing.allocator();
     runtime.rollbackWindow(failed_window);
+    runtime.state.allocator = allocator;
+    try std.testing.expect(!failing.has_induced_failure);
     try runtime.state.validate();
     try std.testing.expect(runtime.state.window(surviving_window) != null);
     try std.testing.expect(runtime.state.window(failed_window) == null);
