@@ -4621,6 +4621,8 @@ const TerminalTextRangeProvider = struct {
             if (moved.count == 0) break;
             const next = textUnitRange(self.text, effective_unit, moved.offset);
             if (next.start == candidate.start and next.end == candidate.end) break;
+            // The empty line after a last newline would make this a caret.
+            if (next.start == next.end) break;
             candidate = next;
             moved_count += step;
         }
@@ -6900,6 +6902,18 @@ test "TerminalTextRangeProvider reads every line of a walk past blank lines" {
     try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Line, -3, &moved));
     try std.testing.expectEqual(@as(i32, -3), moved);
     try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 0, .end = 1 }, range.range);
+
+    // The empty line after a last newline has no text to take the range to.
+    var last = try TerminalTextRangeProvider.createOwned(
+        std.testing.allocator,
+        provider,
+        try std.testing.allocator.dupe(u8, "a\n"),
+        .{ .start = 0, .end = 1 },
+    );
+    defer _ = TerminalTextRangeProvider.Release(&last.base);
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&last.base, com.TextUnit_Line, 1, &moved));
+    try std.testing.expectEqual(@as(i32, 0), moved);
+    try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 0, .end = 1 }, last.range);
 }
 
 test "TerminalTextRangeProvider endpoint movement collapses crossing ranges" {
