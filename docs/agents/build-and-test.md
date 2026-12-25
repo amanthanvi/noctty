@@ -11,17 +11,21 @@ in [log/](log/README.md).
 - **Build:** `zig build` (also stages the pinned `conpty.dll` and
   `OpenConsole.exe` beside the exe; staging traps: the 2026-10-10 bundled
   ConPTY entry in `log/conpty.md`)
-- **Test (Zig):** `zig build test -Demit-test-exe=true --summary all --test-timeout 120s`
+- **Test (Zig):** `zig build test -Demit-test-exe=true -Dtest-shards=4 --summary all --test-timeout 240s`
   (full suite, several thousand tests, several minutes). This is the only invocation that
   is trustworthy on its own, and `--summary all` is part of it: the count is
-  the evidence. `--test-timeout 120s` has Zig 0.17.1's build runner report a
-  test still running after two minutes as timed out instead of waiting on it.
-  CI passes a timeout on every `zig build test` step: 240 s on its full-suite
-  runs, where three Debug tests take 45-60 s on Zig 0.17.1 (test-harnesses.md:
-  2026-11-27 ZIG017-DEBUG-TEST-TIME-01).
-  - `-Dtest-shards=4` runs it as four concurrent processes with the same
-    count, about a third of the time (test-harnesses.md: 2026-11-11
-    TEST-SHARDS-01).
+  the evidence. `--test-timeout 240s` has Zig 0.17.1's build runner report a
+  test still running after four minutes as timed out instead of waiting on it.
+  CI's full-suite runs pass the same timeout, and all but `release.yml`'s the
+  same shards; they add `-Dcustom-shaders=true`, so their count is higher. Three
+  Debug tests take 45-60 s on Zig 0.17.1 (test-harnesses.md: 2026-11-27
+  ZIG017-DEBUG-TEST-TIME-01).
+  - `-Dtest-shards=4` runs it as four concurrent processes of one executable.
+    The build runner adds their counts, so the total is the same as with one
+    process, in about a third of the time (test-harnesses.md: 2026-11-11
+    TEST-SHARDS-01). Without it the suite runs one test at a time on one core.
+    Leave it out with `--fuzz`, or to find out whether a failure comes from
+    tests running side by side.
   - On Zig 0.17.1, `-Dtest-optimize` selects the test executable's mode
     independently of `-Doptimize`. It takes `debug` (the default), `safe`,
     `fast` or `small`. Use `-Dtest-optimize=safe` for a ReleaseSafe build and
