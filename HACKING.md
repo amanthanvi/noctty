@@ -177,8 +177,9 @@ powershell -ExecutionPolicy Bypass -File scripts/fetch-zig-deps.ps1
 `scripts/dev-windows.cmd` opens a Command Prompt with the Visual Studio and
 Zig environment set up, or runs the command you give it in one.
 `scripts/dev-windows.ps1` only checks that setup and exits: the PowerShell
-you run it from does not get `cl` or that Zig on its `PATH`, and is left with
-a `ZIG_LOCAL_CACHE_DIR` that points into this checkout.
+you run it from does not get `cl` or that Zig on its `PATH`. Run it with
+`powershell -File`, because a direct call also leaves that PowerShell with a
+`ZIG_LOCAL_CACHE_DIR` that points into this checkout, unless one was set.
 Both use the Zig in `ZIG_HOME` when it is set. They find Visual Studio 2026
 or 2022 with the C++ tools through `vswhere`, or failing that at the default
 install paths (where a folder counts only if its MSVC toolset has libraries
@@ -274,7 +275,8 @@ written to the working directory.
 ## Formatting
 
 - Zig: `zig fmt <files you changed>`, with Zig 0.17.1. CI checks `build.zig`,
-  `src` and `pkg` with `scripts/check-zig-format.ps1`. `zig fmt .` also
+  `src` and `pkg` with `scripts/check-zig-format.ps1` (run it through
+  `scripts/dev-windows.cmd`). `zig fmt .` also
   rewrites the generated `src/build/uucode_tables.zig` and the packages
   unpacked under `zig-pkg/`.
 - Other files are not checked. Match the text around your edit; `prettier -w .`

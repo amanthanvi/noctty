@@ -26,17 +26,19 @@ are long (several hundred lines in the largest).
    `AccessDenied`): an entry can cover a second subject filed elsewhere.
 
    ```
-   git grep -nPo "^(?=.*(<term>)).{0,200}" docs/agents/log/
+   git grep -nPo '^(?=.*(<term>)).{0,200}' docs/agents/log/
    ```
 
-   It prints the first 200 characters of each matching line, in any shell. A
-   plain `git grep -n` prints whole entries, up to 38 KB each, and a tool that
-   cuts long output then hides most of the hits. `<term>` is a Perl regular
-   expression: escape a `(` or a `[`, and write alternatives as `a|b`, not
-   `a\|b`, which finds nothing. When the start of a line does not say why it
-   matched, `git grep -nPo ".{0,80}(<term>).{0,80}" docs/agents/log/` shows
-   the words around the match. Read the entries that bear on your change, in
-   the file they are in.
+   It prints the first 200 characters of each matching line. The single quotes
+   are for Git Bash and PowerShell, where double quotes would expand a `$`;
+   `cmd` needs double quotes. A plain `git grep -n` prints whole entries, up
+   to 38 KB each, and a tool that cuts long output then hides most of the
+   hits. `<term>` is a Perl regular expression: escape `(`, `[`, `+`, `$` and
+   `\` (an unescaped `resize()` finds every `resize`), and write alternatives
+   as `a|b`, not `a\|b`, which finds nothing. When the start of a line does
+   not say why it matched, `git grep -nPo '.{0,80}(<term>).{0,80}'
+   docs/agents/log/` shows the words around the match. Read the entries that
+   bear on your change, in the file they are in.
    Also search the kind of work, not only its symbols: an index item can
    govern a topic your new names will not match (adding a native widget
    brings the rules in `accessibility.md`). For each matching area, run the
@@ -52,7 +54,7 @@ change, or that none does.
 A comment that cites AGENTS.md (by date, issue number, symbol or an old line
 number such as `AGENTS.md:75`) means a log entry, or text that moved from
 AGENTS.md to a file in `docs/agents/`. Run
-`git grep -nPo "^- <date>.{0,200}" docs/agents/log/` (several entries share a
+`git grep -nPo '^- <date>.{0,200}' docs/agents/log/` (several entries share a
 date, so match the subject too), or grep the issue or the symbol the comment
 names, then read that file's header: an item there may correct the entry.
 

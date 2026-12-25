@@ -151,7 +151,9 @@ powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -Version 1.
 `-SkipBuild` packages what an earlier run for the same version and
 architecture left in `zig-out`. It refuses the output of a `zig build` you ran
 yourself: only the packaging scripts write the
-`noctty-build-capabilities.json` it checks.
+`noctty-build-capabilities.json` it checks. It does not check the optimize
+mode, and `scripts/build-package-windows.ps1` without `-Optimize` leaves a
+Debug build.
 
 The packaging script caches the verified NuGet package outside the source tree
 under `%LOCALAPPDATA%\noctty\cache\conpty\<version>`. A valid cached package is
