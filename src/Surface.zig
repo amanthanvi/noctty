@@ -2399,23 +2399,21 @@ fn selectionScrollDelta(self: *const Surface, y: f32) ?isize {
 }
 
 fn selectionScrollTick(self: *Surface) !void {
-    // A button released before the first tick found the scroll not active
-    // yet and left the timer running, so stop it here.
-    if (self.mouse.click_state[@backingInt(input.MouseButton.left)] != .press) {
+    const pos = try self.rt_surface.getCursorPos();
+    const pos_vp = self.posToViewport(pos.x, pos.y);
+    const dragging = self.mouse.click_state[@backingInt(input.MouseButton.left)] == .press and
+        self.mouse.left_click_count > 0;
+    const delta_: ?isize = if (dragging) self.selectionScrollDelta(pos.y) else null;
+
+    // A drag that ended or came back inside before the first tick found the
+    // scroll not active yet and left the timer running, so stop it here.
+    const delta = delta_ orelse {
         if (self.selection_scroll_active) self.queueIo(
             .{ .selection_scroll = false },
             .unlocked,
         );
         return;
-    }
-
-    // If we don't have a left mouse button down then we
-    // don't do anything.
-    if (self.mouse.left_click_count == 0) return;
-
-    const pos = try self.rt_surface.getCursorPos();
-    const pos_vp = self.posToViewport(pos.x, pos.y);
-    const delta = self.selectionScrollDelta(pos.y) orelse return;
+    };
 
     // We need our locked state for the remainder
     self.renderer_state.mutex.lockUncancelable();
@@ -7448,6 +7446,15 @@ test "Surface: a selection drag held at a pane edge scrolls toward it" {
     try surface.handleMessage(.{ .selection_scroll_tick = true });
     try testing.expectEqual(4, drag.top());
     try testing.expectEqual(@as(?bool, false), try drag.to(60));
+    try surface.handleMessage(.{ .selection_scroll_tick = false });
+
+    // Below the pane and back inside before the timer's first tick, which
+    // then stops it.
+    try testing.expectEqual(@as(?bool, true), try drag.to(125));
+    try testing.expectEqual(@as(?bool, null), try drag.to(60));
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqual(@as(?bool, false), drag.told());
+    try testing.expectEqual(4, drag.top());
     try surface.handleMessage(.{ .selection_scroll_tick = false });
 
     // The bottom pixel row, the last one a full screen pointer reaches.
