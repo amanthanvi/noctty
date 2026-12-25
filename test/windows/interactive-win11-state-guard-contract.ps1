@@ -95,7 +95,7 @@ try {
     & { . ([scriptblock]::Create($observableControl)); Assert-Control (Test-InteractiveWin11ClipboardObservable 0 0) 'The clipboard-observability control did not take 0/0 as observed.' }
     $passed++
 
-    # #740's hidden-desktop runner, a seventh caller (merged after #744): its guard state, from the runner's own
+    # #740's hidden-desktop runner, a caller merged after #744: its guard state, from the runner's own
     # Get-GuiHiddenGuardState over a 0/0 and an observed guard, is unobservable and held. The control: the runner's
     # old two-argument call, which said held for a 0/0 guard.
     $runnerText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'gui-hidden-runner.ps1') -Raw
