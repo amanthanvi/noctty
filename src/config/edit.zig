@@ -32,16 +32,16 @@ pub fn openPath(alloc_gpa: Allocator) ![]const u8 {
     }
 
     // Try to create file and go on if it already exists
-    _ = std.Io.Dir.createFileAbsolute(
+    if (std.Io.Dir.createFileAbsolute(
         io,
         config_path,
         .{ .exclusive = true },
-    ) catch |err| {
-        switch (err) {
-            error.PathAlreadyExists => {},
-            else => return err,
-        }
-    };
+    )) |file| {
+        file.close(io);
+    } else |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    }
 
     return config_path;
 }

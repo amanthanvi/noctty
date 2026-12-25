@@ -376,6 +376,11 @@ setting them changes nothing on Windows:
   are applied (see [Notifications and progress](#notifications-and-progress)).
 - `quick-terminal-space-behavior`: copied into the quick-terminal settings,
   where nothing reads it.
+- `language`: noctty's interface has no translations on Windows, so it is
+  always in English.
+- `window-colorspace`: the renderer passes it to its shaders, and only the
+  Metal shader, which this build does not use, reads it. Colors are always
+  sRGB.
 - `accent-follow-system`: it made the active tab's border and underline follow
   the Windows accent; the tab strip no longer uses an accent colour, and the
   active tab takes the terminal's background instead.
