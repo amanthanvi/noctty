@@ -136,7 +136,8 @@ function Test-ThreadGateWorkflowSplit {
 function Test-MainPushConcurrency {
     param([Parameter(Mandatory)] [string] $Text)
 
-    $group = '  group: ${{ github.workflow }}-${{ github.ref_name != ''main'' && github.ref || github.event_name == ''push'' && !contains(github.event.head_commit.message, ''release: prepare'') && ''main-push'' || github.run_id }}'
+    # Quoted: the colon and space in 'release: prepare' would end a plain YAML scalar and break the whole workflow.
+    $group = '  group: "${{ github.workflow }}-${{ github.ref_name != ''main'' && github.ref || github.event_name == ''push'' && !contains(github.event.head_commit.message, ''release: prepare'') && ''main-push'' || github.run_id }}"'
     $cancel = '  cancel-in-progress: ${{ github.ref_name != ''main'' }}'
     $block = [regex]::Matches($Text, '(?m)^concurrency:\r?\n(?<group>.+?)\r?\n(?<cancel>.+?)\r?\n')
     return $block.Count -eq 1 -and $block[0].Groups['group'].Value -ceq $group -and $block[0].Groups['cancel'].Value -ceq $cancel
@@ -154,6 +155,7 @@ foreach ($concurrent in @(
             $concurrent.Text.Replace('github.event_name == ''push'' && ', '')
             $concurrent.Text.Replace('!contains(github.event.head_commit.message, ''release: prepare'') && ', '')
             $concurrent.Text.Replace('github.ref_name != ''main'' && github.ref || ', '')
+            $concurrent.Text.Replace('github.run_id }}"', 'github.run_id }}').Replace('  group: "', '  group: ')
         )) {
         if ($mutation -ceq $concurrent.Text -or (Test-MainPushConcurrency -Text $mutation)) {
             throw "$($concurrent.Workflow): the main push concurrency contract accepted a mutation."

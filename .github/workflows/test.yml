@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name != 'main' && github.ref || github.event_name == 'push' && !contains(github.event.head_commit.message, 'release: prepare') && 'main-push' || github.run_id }}
+  group: "${{ github.workflow }}-${{ github.ref_name != 'main' && github.ref || github.event_name == 'push' && !contains(github.event.head_commit.message, 'release: prepare') && 'main-push' || github.run_id }}"
   cancel-in-progress: ${{ github.ref_name != 'main' }}
 # A pull request's new push cancels its older run. Pushes to main share one group whose running run always finishes:
 # at most one waits, and a newer merge replaces it, so merges close together test the newest commit, not each one.
