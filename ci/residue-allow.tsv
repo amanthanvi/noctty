@@ -11,9 +11,7 @@
 # merged 1B tree: v1.4.0's count for upstream's code, the fork head's for fork code that tree keeps, so the v1.4.0
 # tree alone fails the fork's rows stale, and upstream's GTK runtime and Metal renderer, which 1B removes, have none.
 # The bundle's own dump tool, ci/astdump.zig, keeps its feature tests on std and its zig_version_string use (r42):
-# it builds with both pinned compilers by design. So do two fork files (1B.9): src/differential_oracle_build.zig,
-# the differential oracle's build overlay, whose one feature test on std picks each compiler's zig lib path, since
-# test/differential-oracle/stage.py builds it on 0.15.2 cut trees by design; and src/test_runner.zig, the copied
+# it builds with both pinned compilers by design. So does one fork file (1B.9): src/test_runner.zig, the copied
 # build-runner protocol: its compiler guard and its `.zig_version` message (its zig_version uses), and the version
 # string that message and its --results record carry.
 # `setup-zig-step` (r41; r42: bound) names the one workflow step per
@@ -40,7 +38,6 @@ content	src/lib/compat/testing.zig	//! Code taken from 0.15.2 `std.testing`. See
 feature-tests	src/lib/tinyio/posix.zig	8	upstream's own feature tests on std at v1.4.0 (platform checks), by exact count
 feature-tests	src/os/file.zig	3	upstream's own feature tests on std at v1.4.0 (platform checks), by exact count
 feature-tests	ci/astdump.zig	3	the gate's own dump tool: its three feature tests on std select the 1A compiler's Ast or the 1B compiler's (legacy nodes, legacyAsm, ParseOptions), since it builds with both pinned compilers by design and after the cutover the self-test still builds the 1A astdump with 0.15.2 (the user's decision, round 42), by exact count
-feature-tests	src/differential_oracle_build.zig	1	the differential oracle's build overlay, which test/differential-oracle/stage.py copies onto a pre-cutover source copy (the stone, v1.4.0) built with that side's compiler: its one feature test on std picks 0.17's LazyPath.zig_lib or the 1A compiler's zig_lib_directory, since it builds with both pinned compilers by design (as ci/astdump.zig's)
 content	src/os/mach.zig	/// This is based heavily on the Zig 0.15.2 PageAllocator implementation,	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/os/mach.zig	/// with only the posix implementation. Zig 0.15.2 is MIT licensed.	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured
 content	src/quirks.zig	/// always optimized away in `ReleaseFast` mode, at least in Zig 0.15.2.	upstream's own comment at v1.4.0: the Zig release its code came from, or one it measured

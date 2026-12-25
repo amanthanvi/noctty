@@ -215,8 +215,8 @@ fn occupiedAround(host: *const Host) window_start.Occupied {
 /// The steps of a new window's start that need the window, in this order,
 /// each once.
 pub const Stage = enum {
-    /// In `App.createHost`, right after `CreateWindowEx` and the shell
-    /// compositor attach, while the window is hidden and has no tab.
+    /// In `App.createHost`, after `CreateWindowEx`, while the window is
+    /// hidden and has no tab.
     created,
     /// In the `Surface.init` that created the window, after core init: the
     /// window's first show.
@@ -259,9 +259,7 @@ pub fn advance(host: *Host, comptime at: Stage) !(if (at == .before_show) bool e
 fn onCreated(host: *Host, pending: *const Pending) !void {
     const hwnd = host.hwnd orelse return;
     if (pending.plan.hide_border) win32_theme.WindowThemeAdapter.setHostBorderVisible(hwnd, false);
-    // After the shell compositor attach: the frame change resizes the
-    // client area, and the host's WM_SIZE resizes its compositor target
-    // (window-frame.md 2026-09-23).
+    // The frame change resizes the client area (window-frame.md 2026-09-23).
     restoreRequestedHostWindowStyle(hwnd, pending.plan.style);
     // A copy starts hidden where it will show, on its source's monitor, so
     // core init runs at that monitor's DPI.

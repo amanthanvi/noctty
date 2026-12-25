@@ -257,12 +257,8 @@ Win32-validated VT protocol coverage is tracked in
   OpenGL cannot start) adds hardware and WARP text rendering and hands images,
   custom shaders and background images to OpenGL; see
   [D3D11 renderer beta](windows.md#d3d11-renderer-beta).
-- Window chrome is painted with GDI. The D3D11/DirectComposition +
-  DirectWrite shell pipeline is not started at launch (its device graph cost
-  about 156 ms to first swap and 79 driver threads for banner text alone; a
-  noisy dev-machine measurement for #329, merged 2026-10-11, recorded in
-  [ADR 0002](adr/0002-use-directcomposition-shell-with-retained-opengl-terminal.md));
-  it never touches the terminal renderer.
+- Window chrome is painted with GDI
+  ([ADR 0002](adr/0002-use-directcomposition-shell-with-retained-opengl-terminal.md)).
 - Presentation is power- and visibility-aware: focused non-saver cadence is
   unchanged, unfocused and saver pacing is capped, and minimized or
   DWM-cloaked windows stop presenting. Details and measurement fields are in

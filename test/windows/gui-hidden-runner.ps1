@@ -74,10 +74,10 @@ session unlocked during a local run: OpenInputDesktop fails on a locked workstat
 windows.gui-hidden.suite), written whole and then followed by result.json.sha256, its hash, the completion mark the
 error publisher checks, and receipts/: one JSON object per leaf run now and run.json (the build's hashes and head,
 the hosted image's name and version, the two AutoRun booleans, the guards), of allowlisted values: booleans, numbers
-and short strings without a path separator, quote or bracket (Write-GuiHiddenRecord, from gui-hosted-probe.ps1's record
-writer, #738). No path, command line, window title or environment value enters either; a failed leaf's receipt carries
-its failure kinds and its log's line counts, never a line. The console gets leaf ids and failure kinds; everything else (logs, the
-runner's errors, the guard's receipts, copies) stays under -Work. A run of some leaves (-Leaves) is for diagnosis: its
+and short strings without a path separator, quote or bracket (Write-GuiHiddenRecord). No path, command line, window
+title or environment value enters either; a failed leaf's receipt carries its failure kinds and its log's line counts,
+never a line. The console gets leaf ids and failure kinds; everything else (logs, the runner's errors, the guard's
+receipts, copies) stays under -Work. A run of some leaves (-Leaves) is for diagnosis: its
 result is `skip` when they pass, never `pass`. Exit codes: 0 pass, 1 a leaf failed, 2 a validation, staging, generation
 or runner failure (with a result when -Out could be opened), 3 a tripped state guard.
 #>
@@ -566,7 +566,7 @@ public static class GuiHiddenRunnerNative {
         return ExitedBy(handle, creation, failedAt, terminating, long.MaxValue, between) && ExitedBy(handle, creation, failedAt, terminating, stopAt());
     }
 
-    // The job's completion-port reader (gui-hosted-probe.ps1's JobWatch, #738, PROBE-JOB-WATCH-OPEN-FIRST-01): every
+    // The job's completion-port reader (PROBE-JOB-WATCH-OPEN-FIRST-01): every
     // waiting message's process is opened first and its handle held; one opened process is read only when no message
     // waits, and a read that waits for its process's exit opens the messages that arrive meanwhile (OpenWaiting); the
     // reader runs above normal priority, and a fault ends the reading, never the process.
@@ -741,7 +741,7 @@ catch {
     exit 2
 }
 
-# ---- the record: values only (gui-hosted-probe.ps1's allowlist, #738)
+# ---- the record: values only
 
 # Booleans, numbers, null, short strings without a path separator, quote or bracket, and maps (keys plain names) and
 # lists of them. A value outside it becomes `rejected-value`, its place listed, so no path or command line can enter.
@@ -1400,7 +1400,7 @@ function Get-GuiHiddenResultStatus([int] $Exit, [bool] $Subset, [bool] $AllPasse
     return [pscustomobject]@{ Status = $status; Leaves = $leaves }
 }
 
-# A value of a known shape, else 'unknown' (gui-hosted-probe.ps1's rule for the hosted image's name and version, #738).
+# A value of a known shape, else 'unknown' (the hosted image's name and version).
 function Get-GuiHiddenShaped([string] $Value, [string] $Pattern) {
     if ($Value -and $Value -cmatch $Pattern) { return $Value }
     return 'unknown'

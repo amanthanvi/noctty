@@ -711,9 +711,9 @@ pub const Surface = struct {
             // window the shell is missing.
             host.shell_id = null;
             // As `createHost` unwinds: the Host stays registered through
-            // WM_DESTROY, which detaches its shell compositor.
+            // WM_DESTROY, whose handler reads it.
             if (host.hwnd) |host_hwnd| {
-                if (sys.DestroyWindow(host_hwnd) == 0) app.detachShellCompositorWindow(host_hwnd);
+                _ = sys.DestroyWindow(host_hwnd);
             }
             app.removeHost(host);
         };

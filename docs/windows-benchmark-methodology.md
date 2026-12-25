@@ -282,7 +282,7 @@ derive from `GetTickCount64`, whose resolution is about 15.6 ms.
 
 Run `test/windows/bench-windows.ps1` directly on an interactive Windows 11
 desktop with `ReleaseFast`, Consolas 16 pt, 45 rows, 140 columns, seed 121, and
-at least five runs. The evidence schema records the executable hash, commit,
+at least five runs. The evidence file records the executable hash, commit,
 machine/display fingerprint, endpoint, observers, and threshold provenance.
 
 - Interactive throughput starts after a ready/go barrier. No workload assumes
@@ -491,7 +491,7 @@ command above and compare against the medians here.
 
 Every target PID returned by `Start-Process` is recorded with its run name,
 resolved executable path, start time, cleanup method, confirmed exit, and exit
-time. Evidence emission fails schema validation if cleanup did not confirm the
+time. The harness refuses to write evidence if cleanup did not confirm the
 exact returned process exited.
 
 `bench-thresholds.json` records every current value as provisional and inactive.
@@ -511,14 +511,14 @@ Threshold provenance is attached to every measured metric whether or not
 `-Gate` was passed, so a baseline record still carries the direction, value,
 `active`, `provisional`, `source` and `passed` that the comparison produced;
 the evidence additionally carries the declared `baseline` and the resulting
-`provenance_matched` state. The schema requires a `threshold` object on any
-metric that reports a median with `pass` or `fail` status. `-Gate` decides only
+`provenance_matched` state. The harness stops when a measured metric has no
+entry in the threshold file. `-Gate` decides only
 whether a breach turns into a failing metric status and a nonzero exit, and it
 fails closed when the selected metrics have no applicable active threshold,
 the baseline provenance differs, or results contain an error, skipped, or
 adapter-required status. Until a reviewed threshold is activated, run
-interactive metrics as baseline collection without `-Gate`; a schema-valid
-`pass` record then means collection succeeded, not that a product budget was
+interactive metrics as baseline collection without `-Gate`; a `pass` record
+then means collection succeeded, not that a product budget was
 certified. The separate
 headless CI regression gates below use their documented workload-specific
 baseline and tolerance rather than this interactive threshold file.

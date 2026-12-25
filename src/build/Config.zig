@@ -50,14 +50,13 @@ release_symbols: bool = false,
 /// Whether the modules built with this config's build options get the
 /// runtime thread-role layer: `build_options.thread_roles`, which
 /// `src/sync/thread_role.zig` reads. False here, so every lib-vt build, build
-/// tool, benchmark and conpty-host gets the plain mutex; `SharedDeps.add`
-/// builds the app exe and the test exe with a copy that sets it in the modes
-/// `threadRoles` names (PLAN.md §2.7's build scope).
+/// tool and benchmark gets the plain mutex; `SharedDeps.add` builds the app
+/// exe and the test exe with a copy that sets it in the modes `threadRoles`
+/// names (PLAN.md §2.7's build scope).
 thread_roles: bool = false,
 
 /// Artifacts
 emit_bench: bool = false,
-emit_conpty_host: bool = false,
 emit_docs: bool = false,
 emit_exe: bool = false,
 emit_helpgen: bool = false,
@@ -408,16 +407,6 @@ pub fn init(b: *std.Build, appVersion: []const u8, libVersion: []const u8) !Conf
         "Build and install the benchmark executables.",
     ) orelse false;
 
-    config.emit_conpty_host = b.option(
-        bool,
-        "emit-conpty-host",
-        "Build and install the standalone Windows ConPTY host spike.",
-    ) orelse false;
-
-    if (config.emit_conpty_host and target.result.os.tag != .windows) {
-        return error.ConptyHostRequiresWindowsTarget;
-    }
-
     config.emit_helpgen = b.option(
         bool,
         "emit-helpgen",
@@ -431,7 +420,6 @@ pub fn init(b: *std.Build, appVersion: []const u8, libVersion: []const u8) !Conf
     ) orelse emit_docs: {
         // If we are emitting any other artifacts then we default to false.
         if (config.emit_bench or
-            config.emit_conpty_host or
             config.emit_test_exe or
             config.emit_helpgen or
             config.emit_lib_vt) break :emit_docs false;

@@ -193,8 +193,6 @@ fn appendPosixSingleQuoted(
 
 /// Translate one Windows path into its POSIX form for a WSL pane.
 ///
-/// Kept local to `src/apprt` (no imports outside this module root, which CI's
-/// raw `zig test src/apprt/win32_compositor_native.zig` step compiles under):
 /// - A drive-absolute path (`X:\a\b`, `x:/a/b`, or root `X:\`) becomes
 ///   `/mnt/x/a/b` (or `/mnt/x`) with a lowercase drive letter and forward
 ///   slashes. Assumes WSL's default `/mnt` automount root (if `/etc/wsl.conf`

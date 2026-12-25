@@ -308,12 +308,7 @@ it — see the [screen-reader matrix](accessibility-matrix.md).
 
 With the default OpenGL renderer, terminal presentation is owned by WGL
 `SwapBuffers`; the opt-in D3D11 beta presents through its own flip-model swap
-chain. A separate
-D3D11/DirectComposition shell pipeline (recoverable top-level targets,
-transparent DPI-sized D2D surfaces, DirectWrite host banner text) exists in
-the source but is not started: `App.init` gives its backend no driver, so
-chrome text is drawn with GDI. That pipeline
-does not replace or call the terminal renderer. The default terminal renderer
+chain. Window chrome is drawn with GDI. The default terminal renderer
 has an OpenGL 4.3-via-WGL floor; below it, noctty falls back to the
 `renderer = d3d11` beta (feature level 11.0, with Microsoft's WARP software
 renderer as its own fallback) with a banner, and shows a startup diagnostic

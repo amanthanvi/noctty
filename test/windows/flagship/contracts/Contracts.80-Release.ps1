@@ -43,7 +43,7 @@ $releaseTestRunGateStep = Get-YamlStepBlock `
 $releasePreflightActionSha256 =
     'df0d1ff83a0279bdea87435a84a07c5971d66e1cb4240a28081a97af8ae30c3b'
 $releaseWorkflowSha256 =
-    '7a8baca1e8f6056678afe2f855fb1aa461251ebf24cd36f69f37af4d6937fe98'
+    'a98cb9a82a02fa7d87d4c8b94e69fbcc5a409f9649321711ae305b8374a9cb29'
 $readinessWorkflowSha256 =
     'bf1577cdad936c2b73ca7e20e20c07b4e184367dc6ec48afea87b78ee08019ba'
 # Full-file pins deliberately make every workflow edit a semantic-review event,
