@@ -3,6 +3,7 @@
 Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
+- 2026-11-21 PS-PATH-LOOKUP-01 and PS-SCRIPT-SCOPE-LAYOUT-01, and 2026-11-20 PS-ARGUMENT-BINDING-01: the GUI selection's script walk they were measured against, its functions and its fixtures are gone; the PowerShell behaviour they measured stands: item (2) of the 2026-12-25 entry on hand-run harness contracts in test-harnesses.md.
 - The 2026-11-26 ZIG017-OPENFILE-DIR-01 entry, QF3-2, says `loadFile` skips a directory at a default config path. It now returns `NotAFile` to `loadOptionalFile`, which records a diagnostic. See the 2026-12-14 Incomplete updater policy entry in config.md.
 
 See also:
