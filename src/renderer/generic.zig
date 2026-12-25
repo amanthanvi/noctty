@@ -1761,6 +1761,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // when rebuilding the frame fails due to memory pressure.
             defer self.font_shaper.endFrame();
 
+            // Snapshot the grid dimensions before the reset below and the
+            // update so we can detect a resize (overlay open/close, window
+            // resize, font-size change) and drop stale search matches.
+            const pre_update_rows = self.terminal_state.rows;
+            const pre_update_cols = self.terminal_state.cols;
+
             // We fully deinit and reset the terminal state every so often
             // so that a particularly large terminal state doesn't cause
             // the renderer to hold on to retained memory.
@@ -1837,13 +1843,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     state.terminal.scrollViewport(.bottom);
                 }
 
-                // Snapshot the grid dimensions before updating so we
-                // can detect a resize (overlay open/close, window
-                // resize, font-size change) and drop stale search
-                // matches below.
-                const pre_update_rows = self.terminal_state.rows;
-                const pre_update_cols = self.terminal_state.cols;
-
                 // Clone before advancing playback or beginning the snapshot.
                 // A failed clone must leave the frame pending and every
                 // successful beginUpdate must reach endUpdate.
@@ -1864,8 +1863,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // Cached search pins target row geometry. If the grid
                 // changed, drop them so highlights are recomputed
                 // against the fresh viewport before repaint. A state that
-                // was empty (the periodic reset above) is not a resize, and
-                // the search thread would not send its matches again.
+                // was empty (the periodic reset above, if no update followed
+                // it) is not a resize, and the search thread would not send
+                // its matches again.
                 const dims_changed = pre_update_rows != 0 and
                     (self.terminal_state.rows != pre_update_rows or
                         self.terminal_state.cols != pre_update_cols);
