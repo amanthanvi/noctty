@@ -1797,10 +1797,12 @@ both exited before either command line was read, nothing says what the
 (`onlyUnreadPairs` in the process verdict, `inconclusive` on the leaf), the
 runner prints a notice and runs that leaf once more in a new directory and a
 new copy. The second run must hold every rule. The leaf's receipt is the second
-run's, with the whole first one under `firstAttempt`. A stray process, a
-refused argument, a file outside the copy, a live unread process or any other
-failure beside the pair gets no second run, and nor does the role-dump leaf,
-whose dump the workflow reads from the first run's directory.
+run's, with the whole first one under `firstAttempt`, and `result.json` counts
+the leaf in `suite.leavesRunTwice` and lists the renderers of both runs. A
+stray process, a refused argument, a file outside the copy, a live unread
+process or any other failure beside the pair gets no second run, and nor does
+the role-dump leaf, whose dump the workflow reads from the first run's
+directory.
 
 **The real-input module.** `scripts/interactive-win11-realinput.ps1`
 (`InteractiveWin11RealInput`) holds the input and foreground calls. Window-lib

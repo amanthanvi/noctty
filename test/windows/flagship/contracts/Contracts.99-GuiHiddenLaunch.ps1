@@ -1020,8 +1020,11 @@ foreach ($other in @(
     if ($verdict.passed -or $verdict.onlyUnreadPairs) { throw "The process verdict passed $($other.Name), or named an unread pair as its only failure." }
     if ($null -eq $guiStrayVerdict) { $guiStrayVerdict = $verdict }
 }
+# A child the launcher recorded is accounted, so it is no unread pair: counted as one, it hid the stray beside it.
+$guiRecordedChild = Get-GuiHiddenProcessVerdict (& $guiPair -Extra @((& $guiRow 930 'noctty.exe' 100 93 -Exited $true))) ($guiLauncher + @{ 710 = [long]71 }) 12 1 $guiVerdictToken 100
+if ($guiRecordedChild.passed -or $guiRecordedChild.onlyUnreadPairs -or $guiRecordedChild.nocttyUnaccounted -ne 1) { throw 'The process verdict took a stray noctty for an unread pair beside a child the launcher recorded.' }
 & {
-    foreach ($name in @('Invoke-GuiHiddenLeafAttempts', 'Get-GuiHiddenLogDigest', 'Get-GuiHiddenFailureKinds')) {
+    foreach ($name in @('Invoke-GuiHiddenLeafAttempts', 'Get-GuiHiddenRunSummary', 'Get-GuiHiddenLogDigest', 'Get-GuiHiddenFailureKinds')) {
         . ([scriptblock]::Create((Get-GuiContractFunctionText $guiRunnerAst $name)))
     }
     # The leaf's own judgement, its three statements run as they stand: `inconclusive` is the unread pair with every
@@ -1085,6 +1088,21 @@ foreach ($other in @(
         if (($roots -join ' ') -cne 'work work-2' -or $rejected -ne 0 -or $receipt.passed -ne $case.Passed -or $receipt.firstAttempt.passed -ne $false -or
             $receipt.firstAttempt.processes.onlyUnreadPairs -ne $true -or $receipt.firstAttempt.processes.nocttyUnaccounted -ne 1) { throw "$($case.Name): the receipt does not hold both runs." }
     }
+    # result.json shows what both runs did and counts the leaf, once however often it fell back.
+    $showed = { param([string] $Leaf, [string] $Renderer, [int] $Fallbacks, $First)
+        $run = [ordered]@{ leaf = $Leaf; launchPolicy = [ordered]@{ renderer = 'unset' }; rendererObserved = @($Renderer); rendererStartups = @("${Renderer}:started"); rendererFallbackLogs = $Fallbacks }
+        if ($First) { $run.firstAttempt = $First }
+        return $run }
+    foreach ($case in @(
+            @{ Name = 'no second run'; Records = @((& $showed 'smoke' 'opengl' 0)); Want = '0|opengl|opengl|opengl:started|0' }
+            @{ Name = 'a fallback in the first run only'; Records = @((& $showed 'smoke' 'opengl' 0), (& $showed 'shell-command' 'opengl' 0 (& $showed 'shell-command' 'd3d11-warp' 1))); Want = '1|opengl|d3d11-warp+opengl|d3d11-warp:started; opengl:started|1' }
+            @{ Name = 'a fallback in both runs'; Records = @((& $showed 'shell-command' 'd3d11-warp' 1 (& $showed 'shell-command' 'd3d11-warp' 1))); Want = '1|opengl|d3d11-warp|d3d11-warp:started|1' }
+        )) {
+        $got = @((Get-GuiHiddenRunSummary $case.Records).Values) -join '|'
+        if ($got -cne $case.Want) { throw "The result's run summary gave '$got' for $($case.Name), not '$($case.Want)'." }
+    }
+    if ($guiRunnerAst.Extent.Text -cnotmatch "'suite\.leavesRunTwice' = \`$runSummary\.leavesRunTwice" -or
+        @([regex]::Matches($guiRunnerAst.Extent.Text, '(?m)^            (renderer\w+) = \$runSummary\.\1$')).Count -ne 4) { throw 'The result must report the run summary.' }
     # The suite loop runs every leaf through it.
     $calls = @(Get-NamedCommands -Ast $guiRunnerAst -Name 'Invoke-GuiHiddenLeaf')
     $loops = @(Get-NamedCommands -Ast $guiRunnerAst -Name 'Invoke-GuiHiddenLeafAttempts')

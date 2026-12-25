@@ -988,7 +988,7 @@ function Get-GuiHiddenProcessVerdict($Rows, [hashtable] $Launcher, [int] $TotalP
             $cli = & $exitedForwarder $row
             $fromKnownCli = $null -ne $cli -and $accounted.ContainsKey($cli.Pid)
             $forwarded = $fromKnownCli -and $argvKept
-            if ($fromKnownCli -and $argvGone) { $unreadPairs++ }
+            if ($fromKnownCli -and $argvGone -and -not $recorded) { $unreadPairs++ }
         }
         if ($row.InCopy -and ($recorded -or $viaShell -or $forwarded)) { $accounted[$row.Pid] = $true }
     }
@@ -1325,6 +1325,20 @@ function Invoke-GuiHiddenLeafAttempts($Leaf, [string] $Bin, [System.Collections.
     $second = Invoke-GuiHiddenLeaf -Leaf $Leaf -Bin $Bin -Build $Build -RunRoot "$RunRoot-2" -RoleControl $RoleControl
     $second.firstAttempt = $first
     return $second
+}
+
+# What the runs showed, for result.json: both runs of a leaf that ran twice, so a fallback only its first run took is not
+# lost, and how many leaves did.
+function Get-GuiHiddenRunSummary($LeafRecords) {
+    $runs = @($LeafRecords | ForEach-Object { $_; if ($_.firstAttempt) { $_.firstAttempt } })
+    return [ordered]@{
+        leavesRunTwice = $runs.Count - @($LeafRecords).Count
+        # Read back from each copy's config (Get-GuiHiddenConfigPolicy's `renderer`): `unset` is the default, OpenGL.
+        rendererConfigured = (@($runs | ForEach-Object { if ($_.launchPolicy -and $_.launchPolicy.renderer -and $_.launchPolicy.renderer -cne 'unset') { [string]$_.launchPolicy.renderer } elseif ($_.launchPolicy) { 'opengl' } } | Where-Object { $_ } | Sort-Object -Unique) -join '+')
+        rendererObserved = (@($runs | ForEach-Object { @($_.rendererObserved) } | Where-Object { $_ } | Sort-Object -Unique) -join '+')
+        rendererStartups = (@($runs | ForEach-Object { @($_.rendererStartups) } | Where-Object { $_ } | Sort-Object -Unique) -join '; ')
+        rendererFallbackLeaves = @($runs | Where-Object { $_.rendererFallbackLogs -gt 0 } | ForEach-Object { $_.leaf } | Sort-Object -Unique).Count
+    }
 }
 
 # ---- main
@@ -1726,11 +1740,12 @@ if ($outReady) {
     $commit = $runRecord.implementationSha
     $runId = $(if ($env:GITHUB_RUN_ID -match '\A[0-9]+\z') { $env:GITHUB_RUN_ID } else { $null })
     $runAttempt = $(if ($env:GITHUB_RUN_ATTEMPT -match '\A[0-9]+\z') { [int]$env:GITHUB_RUN_ATTEMPT } else { $null })
-    $fallbackLeaves = @($leafRecords | Where-Object { $_.rendererFallbackLogs -gt 0 }).Count
+    $runSummary = Get-GuiHiddenRunSummary $leafRecords
     $measurements = [ordered]@{
         'suite.leavesPlanned' = $runRecord.leavesPlanned
         'suite.leavesSelected' = $runRecord.leavesSelected
         'suite.subset' = $subset
+        'suite.leavesRunTwice' = $runSummary.leavesRunTwice
         'build.measureHead' = $runRecord.measureHead
         'harness.dirty' = $runRecord.implementationDirty
         'guards.clipboardBefore' = $runRecord.clipboardSequenceBefore
@@ -1773,11 +1788,10 @@ if ($outReady) {
         environment = [ordered]@{
             os = 'Windows'; architecture = 'x86_64'; hosted = [bool](Test-GuiHiddenHosted); desktop = 'private'
             imageOs = $runRecord.imageOs; imageVersion = $runRecord.imageVersion
-            # Read back from each copy's config (Get-GuiHiddenConfigPolicy's `renderer`): `unset` is the default, OpenGL.
-            rendererConfigured = (@($leafRecords | ForEach-Object { if ($_.launchPolicy -and $_.launchPolicy.renderer -and $_.launchPolicy.renderer -cne 'unset') { [string]$_.launchPolicy.renderer } elseif ($_.launchPolicy) { 'opengl' } } | Where-Object { $_ } | Sort-Object -Unique) -join '+')
-            rendererObserved = (@($leafRecords | ForEach-Object { @($_.rendererObserved) } | Where-Object { $_ } | Sort-Object -Unique) -join '+')
-            rendererStartups = (@($leafRecords | ForEach-Object { @($_.rendererStartups) } | Where-Object { $_ } | Sort-Object -Unique) -join '; ')
-            rendererFallbackLeaves = $fallbackLeaves
+            rendererConfigured = $runSummary.rendererConfigured
+            rendererObserved = $runSummary.rendererObserved
+            rendererStartups = $runSummary.rendererStartups
+            rendererFallbackLeaves = $runSummary.rendererFallbackLeaves
         }
         measurements = $measurements
         assertions = @(
