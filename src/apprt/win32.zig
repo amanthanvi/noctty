@@ -12701,6 +12701,10 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                 if (v.closeTabFromStrip(index)) return 0;
                             },
                         }
+                    } else if (wParam == c.VK_SPACE) {
+                        // The BUTTON class clicks on Space whatever is held
+                        // with it, and a click activates the tab.
+                        return 0;
                     }
                 },
                 // Shift+F10 is a system key, so it arrives here and not as a

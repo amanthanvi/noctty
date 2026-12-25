@@ -13846,6 +13846,13 @@ test "win32 the tab strip's own keys keep the keyboard on the strip" {
                 try std.testing.expectEqual(@as(?HWND, button), host.tabs.items[index].button_hwnd);
                 try std.testing.expectEqual(@as(?HWND, button), sys.GetFocus());
             }
+
+            // Ctrl+Space on another tab does not activate it.
+            const other = host.tabs.items[1].button_hwnd.?;
+            _ = sys.SetFocus(other);
+            _ = sys.SendMessageW(other, c.WM_KEYDOWN, c.VK_SPACE, 0);
+            _ = sys.SendMessageW(other, c.WM_KEYUP, c.VK_SPACE, 0);
+            try std.testing.expectEqual(@as(usize, 0), host.active_tab);
         }
     }.body);
 }
