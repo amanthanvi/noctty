@@ -1075,6 +1075,7 @@ pub const HostControls = struct {
                         .title = command_entry.title,
                         .subtitle = command_entry.description,
                         .keywords = action_text,
+                        .destructive = win32_palette.catalog.actionIsDestructive(action_text),
                     },
                     .payload = .{ .action = .{
                         .snapshot_index = index,
