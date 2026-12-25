@@ -9,6 +9,7 @@ const os_windows = @import("../../os/windows.zig");
 const windows_ext = @import("../../os/windows_ext.zig");
 const win32_types = @import("../win32_types.zig");
 const c = @import("consts.zig");
+const config_problems = @import("config_problems.zig");
 const sys = @import("sys.zig");
 
 const BOOL = win32_types.BOOL;
@@ -116,11 +117,7 @@ pub const OpenGLStartupString = struct {
         result.len = @intCast(len);
         // The dialog converts its whole text to UTF-16, which fails on one
         // byte that is not UTF-8. The cut above can leave part of a character.
-        if (!std.unicode.utf8ValidateSlice(result.value())) {
-            for (result.bytes[0..len]) |*byte| {
-                if (byte.* >= 0x80) byte.* = '?';
-            }
-        }
+        config_problems.replaceInvalidUtf8(result.bytes[0..len]);
         return result;
     }
 
