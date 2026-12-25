@@ -1534,7 +1534,6 @@ const text_status_index = 2;
 const text_help_index = 3;
 const text_first_label_index = 4;
 const settings_text_count = text_first_label_index + settings_label_specs.len;
-const background_blur_label = field_model.descriptor(.background_blur).nativeNames().?.caption.?;
 
 const FormItem = struct {
     control_index: usize,
@@ -3509,7 +3508,7 @@ pub const SettingsWindow = struct {
     /// defaults are not). A row that cannot be reset (Windows does not support
     /// it) is never marked.
     fn rowDiffersFromDefault(self: *const SettingsWindow, comptime row: field_model.FormField) bool {
-        if (comptime !row.resettable()) return false;
+        if (!row.descriptor.support.availableOn(self.handle.os_build)) return false;
         const pending = if (self.pending) |*config| config else return false;
         const defaults = if (self.defaults) |*config| config else return false;
         if (comptime row.field) |field| return !settingValueEql(
@@ -3530,7 +3529,7 @@ pub const SettingsWindow = struct {
     /// differs from the default, or it holds text not staged yet (a number
     /// half typed, a font list being typed) that a reset throws away.
     fn rowNeedsReset(self: *const SettingsWindow, comptime row: field_model.FormField) bool {
-        if (comptime !row.resettable()) return false;
+        if (!row.descriptor.support.availableOn(self.handle.os_build)) return false;
         if (self.rowDiffersFromDefault(row)) return true;
         if (comptime row.field) |field| {
             inline for (comptime std.enums.values(RawScalarField)) |raw| {
@@ -7766,7 +7765,7 @@ pub const SettingsWindow = struct {
                         else => makeEdit(form, hinstance, spec.id, style | if (row.kind() == .integer) ES_NUMBER else 0),
                     };
                     if (@field(self.fields, spec.binding)) |control| {
-                        if (row.descriptor.support != .available) _ = sys.EnableWindow(control, 0);
+                        if (!row.descriptor.support.availableOn(self.handle.os_build)) _ = sys.EnableWindow(control, 0);
                         if (spec.role == .edit and row.descriptor.placeholder.len != 0)
                             _ = sys.SendMessageW(control, 0x1501, 0, @bitCast(@intFromPtr(std.unicode.utf8ToUtf16LeStringLiteral(row.descriptor.placeholder)))); // EM_SETCUEBANNER
                     }
@@ -16233,12 +16232,14 @@ test "settings Enter in the search goes to the first setting found, on another p
             try std.testing.expectEqual(Section.privacy, settings.active_section);
             try std.testing.expectEqual(settings.fields.combo_clipboard_read.?, GetFocus().?);
 
-            // Blur is editable and search focuses its checkbox.
+            // A setting this Windows does not support cannot take the focus:
+            // its page's rail button does.
+            const blurs = settings.handle.os_build >= consts.OS_BUILD_WIN11_22H2;
             _ = SetFocus(search);
             typeSearch(settings, "blur");
             try std.testing.expect(settings.handleAccelerator(search, WM_KEYDOWN, VK_RETURN, 0));
             try std.testing.expectEqual(Section.appearance, settings.active_section);
-            try std.testing.expectEqual(settings.fields.chk_bg_blur.?, GetFocus().?);
+            try std.testing.expectEqual(if (blurs) settings.fields.chk_bg_blur.? else settings.btn_section_appearance.?, GetFocus().?);
         }
     }.body);
 }
@@ -17906,23 +17907,35 @@ test "settings dropdowns list the text of their labels in order" {
     }.body);
 }
 
-test "settings background blur can be changed" {
+test "settings background blur can be changed from Windows 11 22H2, and names that Windows where it cannot" {
+    try std.testing.expectEqualStrings("Setting (Windows 11 22H2 or later)", paletteDescriptor(.background_blur).item.subtitle);
+    try std.testing.expectEqualStrings("Setting", paletteDescriptor(.font_size).item.subtitle);
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
-            const fixture = try dialog_test.Fixture.start();
-            defer fixture.finish();
-            const settings = &fixture.settings;
-            const blur = settings.fields.chk_bg_blur.?;
+            for ([_]u32{ consts.OS_BUILD_WIN11_22H2 - 1, consts.OS_BUILD_WIN11_22H2 }) |os_build| {
+                const editable = os_build == consts.OS_BUILD_WIN11_22H2;
+                const fixture = try dialog_test.Fixture.prepare(true);
+                defer fixture.finish();
+                fixture.config.@"background-blur" = .true;
+                const settings = &fixture.settings;
+                settings.handle.os_build = os_build;
+                try settings.openField(.background_blur);
+                const blur = settings.fields.chk_bg_blur.?;
+                try std.testing.expectEqual(editable, sys.IsWindowEnabled(blur) != 0);
+                try std.testing.expectEqual(if (editable) blur else settings.sectionButton(.appearance).?, sys.GetFocus().?);
+                // Where it cannot be changed, it offers no reset either.
+                const index = settings.controlIndex(blur).?;
+                try std.testing.expectEqual(editable, settings.differs_from_default[index]);
 
-            try std.testing.expect(sys.IsWindowEnabled(blur) != 0);
-            var wide: [128]u16 = undefined;
-            const n = sys.GetWindowTextW(blur, &wide, @intCast(wide.len));
-            var utf8: [256]u8 = undefined;
-            const len = try std.unicode.utf16LeToUtf8(&utf8, wide[0..@intCast(n)]);
-            try std.testing.expectEqualStrings(background_blur_label, utf8[0..len]);
-            try std.testing.expectEqualStrings("Background blur", background_blur_label);
-            // The section blurb no longer promises it.
-            try std.testing.expect(std.mem.indexOf(u8, Section.appearance.placeholderText(), "blur") == null);
+                var wide: [128]u16 = undefined;
+                const n = sys.GetWindowTextW(blur, &wide, @intCast(wide.len));
+                var utf8: [256]u8 = undefined;
+                const caption = utf8[0..try std.unicode.utf16LeToUtf8(&utf8, wide[0..@intCast(n)])];
+                try std.testing.expectEqualStrings("Background blur (Windows 11 22H2 or later)", caption);
+
+                _ = sys.SendMessageW(blur, BM_CLICK, 0, 0);
+                try std.testing.expectEqual(!editable, settings.pending.?.@"background-blur".enabled());
+            }
         }
     }.body);
 }
@@ -17935,7 +17948,7 @@ test "settings descriptor support matches every native editor enabled state" {
             const settings = &fixture.settings;
             dialog_test.makeAllSections(settings);
             inline for (field_model.descriptors) |spec| {
-                const expected_enabled = spec.support == .available;
+                const expected_enabled = spec.support.availableOn(settings.handle.os_build);
                 if (spec.field) |field| {
                     try std.testing.expectEqual(expected_enabled, sys.IsWindowEnabled(settings.settingDestination(field).hwnd.?) != 0);
                 }
@@ -18754,8 +18767,9 @@ test "settings marks each field that differs from its default, and its Reset but
                 const control = settings.controlHwnd(index).?;
                 // Every row Windows supports differs here; the others are never
                 // marked, and offer no reset.
-                try std.testing.expectEqual(row.resettable(), settings.differs_from_default[index]);
-                if (comptime !row.resettable()) {
+                const available = row.descriptor.support.availableOn(settings.handle.os_build);
+                try std.testing.expectEqual(available, settings.differs_from_default[index]);
+                if (!available) {
                     try std.testing.expect(settings.reset_buttons[index] == null);
                     try std.testing.expect(settings.marker_rects[index] == null);
                 } else {
@@ -18796,7 +18810,7 @@ test "settings marks each field that differs from its default, and its Reset but
             try std.testing.expect(sys.IsWindowEnabled(settings.btn_save.?) != 0);
             settings.discardChangesNow();
             inline for (field_model.form_fields, 0..) |row, index| {
-                try std.testing.expectEqual(row.resettable(), settings.differs_from_default[index]);
+                try std.testing.expectEqual(row.descriptor.support.availableOn(settings.handle.os_build), settings.differs_from_default[index]);
             }
             settings.setActiveSection(.appearance);
             try std.testing.expect(sys.IsWindowVisible(settings.reset_buttons[settings.controlIndex(settings.fields.edit_font_size.?).?].?) != 0);
@@ -20144,23 +20158,6 @@ test "settings rows keep room for a Reset button, and markers sit clear of every
 
 fn rectsOverlap(a: RECT, b: RECT) bool {
     return a.left < b.right and b.left < a.right and a.top < b.bottom and b.top < a.bottom;
-}
-
-test "settings palette row for background blur opens its editor" {
-    try std.testing.expectEqualStrings("Setting", paletteDescriptor(.background_blur).item.subtitle);
-    try std.testing.expectEqualStrings("Setting", paletteDescriptor(.font_size).item.subtitle);
-
-    try dialog_test.onHiddenDesktop(struct {
-        fn body() !void {
-            const fixture = try dialog_test.Fixture.start();
-            defer fixture.finish();
-            const settings = &fixture.settings;
-
-            try settings.openField(.background_blur);
-            try std.testing.expectEqual(Section.appearance, settings.active_section);
-            try std.testing.expectEqual(settings.fields.chk_bg_blur.?, sys.GetFocus().?);
-        }
-    }.body);
 }
 
 fn wrappedTextHeight(settings: *const SettingsWindow, control: HWND, width: i32) i32 {
@@ -22249,7 +22246,7 @@ const ReferenceList = struct {
         const rows = reference_form_rows[id];
         if (rows.len == 0) return null;
         const row = field_model.form_fields[rows[0]];
-        if (row.descriptor.support == .unsupported_on_windows) return null;
+        if (!row.descriptor.support.availableOn(self.ownerConst().handle.os_build)) return null;
         return row.field;
     }
 
