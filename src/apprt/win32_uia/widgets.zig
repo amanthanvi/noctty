@@ -4165,6 +4165,17 @@ pub const TerminalProvider = struct {
             );
         }
 
+        if (self.state.role == .edit) {
+            // Only the control knows its margins, font and scrolling. The
+            // reply's low word is the character's UTF-16 index.
+            const x: usize = @intCast(std.math.clamp(client_point.x, 0, @max(0, client_rect.right - 1)));
+            const y: usize = @intCast(std.math.clamp(client_point.y, 0, @max(0, client_rect.bottom - 1)));
+            const reply = SendMessageW(self.hwnd, win32_consts.EM_CHARFROMPOS, 0, @bitCast(x | y << 16));
+            const index = @as(usize, @bitCast(reply)) & 0xFFFF;
+            const before = utf8PrefixForUtf16Limit(snapshot.document_text, index) catch return 0;
+            return before.len;
+        }
+
         const visible_offset = byteOffsetForClientPoint(snapshot.visibleText(), client_rect, client_point);
         return visibleOffsetToDocumentOffset(snapshot.document_text, snapshot.visible_range, visible_offset);
     }
@@ -7202,6 +7213,59 @@ test "TerminalProvider RangeFromPoint returns document-coordinate offsets" {
     try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 11, .end = 11 }, concrete.range);
     try std.testing.expectEqual(@as(u32, 1), state_data.value_calls);
     try std.testing.expectEqual(@as(u32, 1), state_data.snapshot_calls);
+}
+
+test "TerminalProvider RangeFromPoint finds the character an edit control shows at the point" {
+    const win32 = @import("../win32/sys.zig");
+    const EM_POSFROMCHAR: u32 = 0x00D6;
+    const document = "é🔥 hello";
+    const hwnd = win32.CreateWindowExW(
+        0,
+        std.unicode.utf8ToUtf16LeStringLiteral("EDIT"),
+        std.unicode.utf8ToUtf16LeStringLiteral(document),
+        win32_consts.WS_POPUP,
+        0,
+        0,
+        240,
+        24,
+        null,
+        null,
+        null,
+        null,
+    ) orelse return error.SkipZigTest;
+    defer _ = win32.DestroyWindow(hwnd);
+
+    var state_data = TestTerminalStateData{
+        .value_text = document,
+        .visible_range = .{ .start = 0, .end = document.len },
+    };
+    var state = testTerminalState(&state_data);
+    state.role = .edit;
+    var p = try TerminalProvider.create(std.testing.allocator, hwnd, state);
+    defer _ = TerminalProvider.Release(&p.base);
+
+    // The "o", the ninth UTF-16 unit.
+    const position: usize = @bitCast(SendMessageW(hwnd, EM_POSFROMCHAR, 8, 0));
+    var point: POINT = .{
+        .x = @intCast((position & 0xFFFF) + 1),
+        .y = @intCast(((position >> 16) & 0xFFFF) + 1),
+    };
+    try std.testing.expect(ClientToScreen(hwnd, &point) != 0);
+
+    var range: ?*com.ITextRangeProvider = null;
+    try std.testing.expectEqual(
+        com.S_OK,
+        TerminalProvider.RangeFromPoint(&p.text_iface, .{
+            .x = @floatFromInt(point.x),
+            .y = @floatFromInt(point.y),
+        }, &range),
+    );
+    defer _ = TerminalTextRangeProvider.Release(range.?);
+    const offset = document.len - 1;
+    try std.testing.expectEqual(
+        terminal_text.OffsetRange{ .start = offset, .end = offset },
+        TerminalTextRangeProvider.fromBase(range.?).range,
+    );
 }
 
 test "TerminalProvider point mapping uses client coordinates and UTF-8 boundaries" {
