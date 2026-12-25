@@ -15,3 +15,24 @@ build the project.
 cd example/<dir>
 zig build run
 ```
+
+## Optimised Builds
+
+`zig build` makes a Debug build, and a Debug `ghostty-vt` handles terminal
+output much more slowly than an optimised one. To optimise both the example and
+the library:
+
+```shell-session
+zig build run --release=fast
+```
+
+`-Doptimize=ReleaseFast` optimises only the example's own code, because the
+example's `build.zig` does not pass the mode on to the library. In your own
+project, pass it on:
+
+```zig
+const optimize = b.standardOptimizeOption(.{});
+const ghostty = b.lazyDependency("ghostty", .{ .optimize = optimize });
+```
+
+For the CMake examples, see [dist/cmake/README.md](../dist/cmake/README.md).
