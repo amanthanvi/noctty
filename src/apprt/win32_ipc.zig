@@ -789,14 +789,16 @@ pub fn writeAll(pipe: Pipe, src: []const u8) !void {
                 null,
             ) == 0) {
                 const err = std.os.windows.GetLastError();
-                if (pipeIoPending(err)) {
-                    if (sys.GetTickCount64() -| started_at >= io_timeout_ms) {
-                        return error.IpcTimeout;
-                    }
-                    std.Io.sleep(global.io(), .fromNanoseconds(poll_interval_ns), .awake) catch {};
-                    continue;
+                if (!pipeIoPending(err)) return windows.unexpectedError(err);
+            }
+            // A PIPE_NOWAIT write to a full pipe succeeds with 0 bytes
+            // written, so that means "wait for the reader", not failure.
+            if (write_len == 0) {
+                if (sys.GetTickCount64() -| started_at >= io_timeout_ms) {
+                    return error.IpcTimeout;
                 }
-                return windows.unexpectedError(err);
+                std.Io.sleep(global.io(), .fromNanoseconds(poll_interval_ns), .awake) catch {};
+                continue;
             }
             break :write write_len;
         };
@@ -1193,6 +1195,32 @@ test "win32 IPC silent client read is bounded" {
     try writeAll(.{ .handle = client }, "x");
     try readExactWithTimeout(server, &byte, 0);
     try std.testing.expectEqual(@as(u8, 'x'), byte[0]);
+
+    // A payload over the pipe's 1 KiB buffer waits for a reader that has not
+    // started yet.
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 8 * 1024);
+    defer alloc.free(payload);
+    @memset(payload, 'p');
+    const received = try alloc.alloc(u8, payload.len);
+    defer alloc.free(received);
+    @memset(received, 0);
+    const DelayedReader = struct {
+        fn run(pipe: windows.HANDLE, dst: []u8) void {
+            std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
+            readExactWithTimeout(pipe, dst, std.math.maxInt(u64)) catch {};
+        }
+    };
+    const reader = try std.Thread.spawn(.{}, DelayedReader.run, .{ client, received });
+    writeAll(.{ .handle = server }, payload) catch |err| {
+        // Closing the server's end is what lets the blocked reader return.
+        _ = windows.CloseHandle(server);
+        server_open = false;
+        reader.join();
+        return err;
+    };
+    reader.join();
+    try std.testing.expectEqualSlices(u8, payload, received);
 
     const DelayedWriter = struct {
         fn run(pipe: windows.HANDLE) void {
