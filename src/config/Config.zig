@@ -6163,9 +6163,9 @@ test "link and quick-select values load from a config file as written, and read 
 
     var formatted: std.Io.Writer.Allocating = .init(alloc);
     defer formatted.deinit();
-    inline for (.{ "link", "quick-select-patterns", "quick-select-alphabet" }) |name| {
-        try formatterpkg.formatEntry(@FieldType(Config, name), name, @field(cfg, name), &formatted.writer);
-    }
+    try formatterpkg.formatEntry(RepeatableLink, "link", cfg.link, &formatted.writer);
+    try formatterpkg.formatEntry(QuickSelectPatterns, "quick-select-patterns", cfg.@"quick-select-patterns", &formatted.writer);
+    try formatterpkg.formatEntry(QuickSelectAlphabet, "quick-select-alphabet", cfg.@"quick-select-alphabet", &formatted.writer);
     var again = try testLoadProfileText(alloc, formatted.written());
     defer again.deinit();
 
