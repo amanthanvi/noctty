@@ -523,6 +523,19 @@ fn sendAutomationAckRequest(
     request: []u8,
     response_timeout_ms: u64,
 ) !bool {
+    // The server decides when an unclaimed request expires, and claimed work
+    // is waited for, however long it takes (docs/automation.md).
+    return sendAckRequest(alloc, pipe_name, elevated, request, response_timeout_ms, std.math.maxInt(u64));
+}
+
+fn sendAckRequest(
+    alloc: Allocator,
+    pipe_name: [:0]const u16,
+    elevated: bool,
+    request: []u8,
+    response_timeout_ms: u64,
+    ack_timeout_ms: u64,
+) !bool {
     const pipe = connectToIpcPipe(alloc, pipe_name, elevated) catch |err| switch (err) {
         // All three mean "no instance we can reach"; see `connectToIpcPipe`.
         error.FileNotFound, error.PipeUnreachable, error.UntrustedIpcServer => return false,
@@ -535,7 +548,7 @@ fn sendAutomationAckRequest(
         automationRequestDeadline(response_timeout_ms),
     );
     try win32_ipc.writeAll(.{ .handle = pipe }, request);
-    return win32_ipc.readAckWithTimeout(pipe, std.math.maxInt(u64));
+    return win32_ipc.readAckWithTimeout(pipe, ack_timeout_ms);
 }
 
 pub fn sendFocusIpc(
@@ -968,12 +981,18 @@ fn trySendStartupLaunchLayoutIpc(
         .name => |name| name,
     };
     win32_ipc.validateLaunchLayoutName(layout_name) catch return false;
-    return try sendLaunchLayoutIpc(
+    const encoded = try win32_ipc.encodeLaunchLayoutRequest(alloc, layout_name, 0);
+    defer alloc.free(encoded);
+    // This process has no window yet, so it cannot wait on a frozen instance
+    // as a verb does: a live one answers unclaimed work within the first
+    // timeout, and the second is for opening the layout.
+    return try sendAckRequest(
         alloc,
         pipe_name,
         elevated,
-        layout_name,
+        encoded,
         win32_ipc.automation_response_timeout_ms,
+        2 * win32_ipc.automation_response_timeout_ms,
     );
 }
 
