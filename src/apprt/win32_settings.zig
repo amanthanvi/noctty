@@ -12845,12 +12845,12 @@ test "settings action bar pins normal conflict prompt and stacked actions" {
     }
 
     // Degenerate probe: a client smaller than anything `cappedMinimum` can
-    // produce must still not invert the viewport.
+    // produce must still leave the form a control row.
     var minimum: SettingsWindow = .{ .handle = undefined, .dpi = 288, .close_prompt_visible = true };
     const client: RECT = .{ .left = 0, .top = 0, .right = 720, .bottom = 520 };
     const pane = paneBounds(&minimum, client);
     try std.testing.expect(closePromptLayoutGeometry(&minimum, pane.width, client.bottom).actions.stacked);
-    try std.testing.expect(settingsContentViewportTop(&minimum, client) <= settingsContentViewportBottom(&minimum, client));
+    try std.testing.expect(settingsContentViewportBottom(&minimum, client) - settingsContentViewportTop(&minimum, client) >= minimum.px(settings_control_height));
 }
 
 test "settings checkbox and label classification agrees with form model" {
