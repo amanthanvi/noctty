@@ -1038,7 +1038,11 @@ pub fn resizeBeforeThreadStart(
     self.size = size;
     const grid_size = size.grid();
 
-    try self.backend.resize(grid_size, size.terminal());
+    // As in `resize`, a pty that refuses must not keep the grid and the
+    // renderer at the old size.
+    self.backend.resize(grid_size, size.terminal()) catch |err| {
+        log.warn("pty resize failed, resizing the terminal anyway err={}", .{err});
+    };
 
     {
         self.renderer_state.mutex.lockUncancelable();
@@ -1910,10 +1914,6 @@ test "Termio.resize resizes the pty once, and the terminal when the pty refuses"
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    // `resize` runs on the IO thread.
-    const role = thread_role.fixture(.termio);
-    defer role.exit();
-
     const Probe = struct {
         var calls: usize = 0;
         var refuse = false;
@@ -1951,18 +1951,29 @@ test "Termio.resize resizes the pty once, and the terminal when the pty refuses"
     var td: ThreadData = undefined;
     var summary: std.ArrayList(u8) = .empty;
     defer summary.deinit(alloc);
-    const Step = struct { refuse: bool, cols: u32, rows: u32 };
+    const Step = struct { before_start: bool = false, refuse: bool, cols: u32, rows: u32 };
     for ([_]Step{
         .{ .refuse = false, .cols = 100, .rows = 30 },
         .{ .refuse = true, .cols = 120, .rows = 40 },
+        .{ .before_start = true, .refuse = true, .cols = 90, .rows = 20 },
     }) |step| {
         Probe.calls = 0;
         Probe.refuse = step.refuse;
-        const result = io.resize(&td, .{
+        const new_size: renderer.Size = .{
             .screen = .{ .width = step.cols * 10, .height = step.rows * 20 },
             .cell = .{ .width = 10, .height = 20 },
             .padding = .{},
-        });
+        };
+        const result = if (step.before_start) result: {
+            const role = thread_role.fixture(.ui);
+            defer role.exit();
+            break :result io.resizeBeforeThreadStart(new_size);
+        } else result: {
+            // `resize` runs on the IO thread.
+            const role = thread_role.fixture(.termio);
+            defer role.exit();
+            break :result io.resize(&td, new_size);
+        };
         var messages: usize = 0;
         while (mailbox.pop(testing.io)) |_| messages += 1;
         try summary.print(alloc, "{s}: pty resizes {d}, {s}, grid {d}x{d}, renderer messages {d}; ", .{
@@ -1976,7 +1987,8 @@ test "Termio.resize resizes the pty once, and the terminal when the pty refuses"
     }
     try testing.expectEqualStrings(
         "accepted: pty resizes 1, ok, grid 100x30, renderer messages 1; " ++
-            "refused: pty resizes 1, ok, grid 120x40, renderer messages 1; ",
+            "refused: pty resizes 1, ok, grid 120x40, renderer messages 1; " ++
+            "refused: pty resizes 1, ok, grid 90x20, renderer messages 1; ",
         summary.items,
     );
 }
