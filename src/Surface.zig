@@ -8874,7 +8874,8 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .scroll_page_fractional => |fraction| {
             const rows: f32 = @floatFromInt(self.size.grid().rows);
-            const delta: isize = @intFromFloat(@trunc(fraction * rows));
+            // A config can name any float, `nan` and `inf` included.
+            const delta = std.math.lossyCast(isize, @trunc(fraction * rows));
             self.queueIo(.{
                 .scroll_viewport = .{ .delta = delta },
             }, .unlocked);
@@ -11960,6 +11961,34 @@ test "queueIo frees allocated writes in readonly mode" {
         .alloc = testing.allocator,
         .data = data,
     } }, .unlocked);
+}
+
+test "Surface: scroll_page_fractional takes any float a config can name" {
+    const testing = std.testing;
+
+    const surface = try testing.allocator.create(Surface);
+    defer testing.allocator.destroy(surface);
+    @memset(std.mem.asBytes(surface), 0);
+    surface.size = .{
+        .screen = .{ .width = 400, .height = 120 },
+        .cell = .{ .width = 10, .height = 20 },
+        .padding = .{},
+    };
+    surface.io.mailbox = try termio.Mailbox.initSPSC(testing.allocator);
+    defer surface.io.mailbox.deinit(testing.allocator);
+
+    const Case = struct { action: []const u8, delta: isize };
+    for ([_]Case{
+        .{ .action = "scroll_page_fractional:-1.5", .delta = -9 },
+        .{ .action = "scroll_page_fractional:nan", .delta = 0 },
+        .{ .action = "scroll_page_fractional:-inf", .delta = std.math.minInt(isize) },
+        .{ .action = "scroll_page_fractional:1e30", .delta = std.math.maxInt(isize) },
+    }) |case| {
+        const action = try input.Binding.Action.parse(case.action);
+        try testing.expect(try surface.performBindingAction(action));
+        const message = surface.io.mailbox.spsc.queue.pop(testing.io).?;
+        try testing.expectEqual(case.delta, message.scroll_viewport.delta);
+    }
 }
 
 test "Mouse.click_state holds every button" {
