@@ -4,6 +4,10 @@ updates:
   # .github/actions/release-preflight, uses none). Dependabot moves each pin
   # and the version comment beside it.
   #
+  # That is the intent. As of 2026-12-24 no pull request has ever arrived, so
+  # move the pins by hand until one does. What the runs did, and where to look,
+  # is in the log entry named below.
+  #
   # A pull request that moves a pin in release.yml, release-readiness.yml or
   # chocolatey-publish.yml fails the flagship contracts until their digests in
   # Contracts.80-Release.ps1 and Contracts.94-ChocolateyPublish.ps1 are

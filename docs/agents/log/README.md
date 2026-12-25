@@ -820,7 +820,8 @@ Each item names an area file and the paths and symbols its entries cover.
   config line `Get-InteractiveWin11HostedPolicyConfig` writes, the shared
   helper's legacy `--command=cmd.exe`), a bash
   probe's `HISTFILE`, a failing test's error name (the installed test
-  executable), the skip budget (`scripts/check-test-skips.ps1`,
+  executable), timing an exe you just built or copied, the skip budget
+  (`scripts/check-test-skips.ps1`,
   `test/windows/test-skip-budget.json`) and the nightly per-test log it reads
   (`scripts/ci-test-timing.ps1`), the list of the tests that ran and its
   compare (`scripts/capture-test-ran-list.ps1`,
