@@ -7437,6 +7437,44 @@ test "Surface: a copy to a clipboard the runtime does not have copies nothing" {
     try testing.expect(!try surface.copySelectionToClipboards(sel, &.{.selection}, .plain));
 }
 
+test "Surface: a select all in copy mode after a screen switch is copy mode's selection" {
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    const fixture = try TestMouseSurface.create(testing.allocator, .none, "shell");
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    const screens = &surface.io.terminal.screens;
+
+    // Copy mode starts at the shell, then a program opens the other screen.
+    const shell = screens.active;
+    const start = shell.pages.pin(.{ .active = .{} }).?;
+    try shell.select(terminal.Selection.init(start, start, false));
+    surface.copy_mode_active = true;
+    surface.copy_mode_screen = .primary;
+    {
+        var stream = surface.io.terminal.vtStream();
+        defer stream.deinit();
+        stream.nextSlice("\x1b[?1049h\x1b[Hfull screen");
+    }
+    try testing.expectEqual(.alternate, screens.active_key);
+
+    // A copy takes all of it, not a new selection at the cursor.
+    try testing.expect(try surface.performBindingAction(.select_all));
+    {
+        surface.renderer_state.mutex.lockUncancelable();
+        defer surface.renderer_state.mutex.unlock();
+        try testing.expect(try surface.ensureCopyModeSelectionLocked());
+    }
+    try expectSelectionText(surface, "full screen");
+
+    // Leaving copy mode leaves nothing selected on either screen.
+    try surface.finishCopyMode();
+    try testing.expect(screens.active.selection == null);
+    try testing.expect(shell.selection == null);
+}
+
 const Link = struct {
     action: input.Link.Action,
     selection: terminal.Selection,
@@ -9117,6 +9155,9 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             const sel = self.io.terminal.screens.active.selectAll();
             if (sel) |s| {
+                // The program may have switched screens in copy mode, whose
+                // selection then moves to this one.
+                if (self.copy_mode_active) _ = try self.ensureCopyModeSelectionLocked();
                 try self.setSelectionAndCopy(s);
                 try self.queueRender();
             }
