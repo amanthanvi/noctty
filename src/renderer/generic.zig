@@ -2186,9 +2186,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // If we need to reinitialize our shaders, do so.
             if (self.reinitialize_shaders) {
-                self.reinitialize_shaders = false;
                 self.shaders.deinit(self.alloc);
                 try self.initShaders();
+                self.reinitialize_shaders = false;
                 if (apprt.runtime == apprt.win32) log.debug("drawFrame shaders reinitialized", .{});
             }
 
