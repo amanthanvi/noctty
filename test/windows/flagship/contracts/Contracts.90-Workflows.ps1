@@ -3201,7 +3201,7 @@ function Get-FrozenSetProblems([System.Collections.IDictionary] $Texts) {
         if ($null -eq $subject) { $found.Add("frozen set: $key is missing."); continue }
         $actual = Get-CanonicalTextSha256 -Text $subject
         if (-not [string]::Equals($actual, $frozenSetSha256[$key], [StringComparison]::Ordinal)) {
-            $found.Add("frozen set: $key changed (canonical SHA-256 $actual); re-pin it only with a design change that unfreezes it.")
+            $found.Add("frozen set: $key changed (canonical SHA-256 $actual, pinned $($frozenSetSha256[$key]) in Contracts.90-Workflows.ps1); re-pin it only with a design change that unfreezes it.")
         }
     }
     foreach ($path in @($frozenSetSha256.Keys | ForEach-Object { ($_ -split '#', 2)[0] } | Select-Object -Unique)) {

@@ -354,9 +354,10 @@ function Get-ZigFixtureProblems {
 function Invoke-ZigFixtureBatch {
     param([Parameter(Mandatory)] [string] $RepoRoot)
 
+    # A run without the fragments that register fixtures (-Only) builds nothing. @($null) holds one item.
+    if ($null -eq $script:ZigFixtures) { return }
     $fixtures = @($script:ZigFixtures)
     $script:ZigFixtures = $null
-    if ($fixtures.Count -eq 0) { return }
     if (-not (Test-FlagshipZigFixtureExecutionEnabled)) {
         foreach ($fixture in $fixtures) {
             Write-Host "ZIG-FIXTURE-EXECUTION-SKIPPED [$($fixture.Filter)]: deferred to the mandatory full Zig suite in the tests job."
@@ -450,6 +451,34 @@ function Get-CanonicalTextSha256 {
     finally {
         $sha256.Dispose()
     }
+}
+
+# A reviewed text is pinned by its canonical SHA-256. A stale pin is a contract
+# failure that names both values, every place the pinned one is written, and
+# what to do. Returns the text's real digest, so a fragment that goes on reports
+# each stale pin once and nothing that fails only because of it.
+function Resolve-ReviewedDigest {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $Text,
+        [Parameter(Mandatory)] [string] $Pinned,
+        [Parameter(Mandatory)] [string] $What
+    )
+
+    $found = Get-CanonicalTextSha256 -Text $Text
+    if ($found -cne $Pinned) {
+        $places = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1' |
+            Select-String -SimpleMatch $Pinned |
+            ForEach-Object { "$($_.Filename):$($_.LineNumber)" })
+        Add-ContractFailure `
+            -Description "Changed since its last review: $What" `
+            -SourceFragment $script:CurrentContractFragment `
+            -Detail (@(
+                "pinned $Pinned"
+                "found  $found"
+                "Review the diff. If it is meant, replace the pinned value with the found one in $($places -join ' and ')."
+            ) -join "`n  ")
+    }
+    $found
 }
 
 function Test-YamlStepEnvelopeDigest {

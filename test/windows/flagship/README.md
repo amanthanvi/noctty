@@ -14,7 +14,8 @@ Versioned, machine-readable contracts for the flagship runtime rewrite.
   table-contract failure collector.
 - `contracts/Contracts.*.ps1`: ordered per-target contract fragments. A thrown
   code assertion stops only its fragment; table rows continue and report every
-  failed row.
+  failed row. A fragment may read what `Contracts.00-Foundation.ps1` defines and
+  nothing another fragment defines, so any subset of them can run.
 
 Validate the contracts:
 
@@ -24,7 +25,19 @@ pwsh -NoProfile -File test/windows/flagship/Test-VerificationContracts.ps1
 ```
 
 Both forms resolve fragments relative to the entry point, independent of the
-caller's current directory.
+caller's current directory. Each prints the seconds every fragment took.
+
+While you edit a contract, or a file one checks, run only the fragments you
+need. `-Only` takes the start of their names, or their paths, and adds
+`Contracts.00-Foundation.ps1`:
+
+```powershell
+./test/windows/flagship/Test-VerificationContracts.ps1 -Only 80,98-Soak
+```
+
+It builds Zig only when `Contracts.20-Zig.ps1` is among them. It exits 1 on a
+failure and 0 otherwise, but its last line says `PARTIAL, not evidence`: run
+without `-Only` before you push.
 
 ### Zig fixtures
 
@@ -42,7 +55,7 @@ reported. CI skips the build because the
 mandatory full Zig suite in the same job covers it, but it still runs the
 judge on synthetic output at the end of `Contracts.20-Zig.ps1`.
 
-## Regenerating protected workflow digests
+## Updating protected workflow digests
 
 `contracts/Contracts.80-Release.ps1` freezes nine canonical SHA-256 values:
 the full release and readiness workflows, the composite action file
@@ -56,50 +69,13 @@ workflow steps that call the action are `uses:` steps with no `run` body, so
 they have an envelope pin only. A legitimate workflow edit requires semantic
 review of the full file and protected steps before replacing any digest.
 
-From the repository root, calculate the candidate values with the same
-canonicalization and extraction helpers used by the contracts. The names and
-their order are those of the variables near the top of
-`Contracts.80-Release.ps1`:
-
-```powershell
-$repoRoot = (Resolve-Path '.').Path
-. (Join-Path $repoRoot 'test/windows/flagship/contracts/ContractHelpers.ps1')
-
-$releasePath = Join-Path $repoRoot '.github/workflows/release.yml'
-$readinessPath = Join-Path $repoRoot '.github/workflows/release-readiness.yml'
-$actionPath = Join-Path $repoRoot '.github/actions/release-preflight/action.yml'
-$release = Get-Content -LiteralPath $releasePath -Raw
-$readiness = Get-Content -LiteralPath $readinessPath -Raw
-$action = Get-Content -LiteralPath $actionPath -Raw
-# The action's steps sit two spaces less deep than a workflow's. The contract
-# indents every line by two spaces before it looks for the step; so must this.
-$actionAsSteps = @($action.TrimEnd() -split '\r?\n' | ForEach-Object { "  $_" }) -join "`n"
-
-$releasePreflight = Get-YamlStepBlock -Content $release -Name 'Release preflight' -Source $releasePath
-$readinessPreflight = Get-YamlStepBlock -Content $readiness -Name 'Validate release configuration' -Source $readinessPath
-$actionPreflight = Get-YamlStepBlock -Content $actionAsSteps -Name 'Validate release configuration' -Source $actionPath
-$testRunGate = Get-YamlStepBlock -Content $release -Name 'Require successful Test workflow for release SHA' -Source $releasePath
-
-$pins = [ordered]@{
-    releasePreflightScriptSha256 = (Get-CanonicalTextSha256 -Text (Get-YamlLiteralRunScript -Content $actionPreflight -Source "$actionPath :: Validate release configuration"))
-    releasePreflightActionStepSha256 = (Get-CanonicalTextSha256 -Text $actionPreflight)
-    releasePreflightActionSha256 = (Get-CanonicalTextSha256 -Text $action)
-    releaseTestRunGateScriptSha256 = (Get-CanonicalTextSha256 -Text (Get-YamlLiteralRunScript -Content $testRunGate -Source "$releasePath :: Require successful Test workflow for release SHA"))
-    releaseTestRunGateStepSha256 = (Get-CanonicalTextSha256 -Text $testRunGate)
-    releasePreflightStepSha256 = (Get-CanonicalTextSha256 -Text $releasePreflight)
-    readinessPreflightStepSha256 = (Get-CanonicalTextSha256 -Text $readinessPreflight)
-    releaseWorkflowSha256 = (Get-CanonicalTextSha256 -Text $release)
-    readinessWorkflowSha256 = (Get-CanonicalTextSha256 -Text $readiness)
-}
-$pins.GetEnumerator() | ForEach-Object { '{0} = {1}' -f $_.Key, $_.Value }
-```
-
-On an unedited tree the nine printed values equal the nine committed ones.
-Update only the corresponding values near the top of
-`Contracts.80-Release.ps1`. A `release.yml` edit also re-pins its value in
-`Contracts.90-Workflows.ps1`'s `$frozenSetSha256`, which must equal
-Contracts.80's `$releaseWorkflowSha256`. Then rerun the contract entry point.
-The mutation tests must remain green.
+After the review, run `Test-VerificationContracts.ps1 -Only 80`. It reports
+every stale digest at once, each with the pinned value, the value it found and
+the file and line of every place the pinned one is written. A `release.yml` edit
+names two: its value in `Contracts.90-Workflows.ps1`'s `$frozenSetSha256` must
+equal Contracts.80's `$releaseWorkflowSha256`. If you did not make the change,
+check that `-Only 80` passes on `main` first. Replace those values, then run
+the whole entry point. The mutation tests must remain green.
 
 Hosted Windows CI runs the x64 portable smoke through
 `Invoke-PortableSmoke.ps1`. The full composite runs only on opted-in

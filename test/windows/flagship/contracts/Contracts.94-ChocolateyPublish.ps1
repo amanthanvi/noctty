@@ -23,8 +23,9 @@ function Test-ChocolateyPublishWorkflow {
 
     $problems = [System.Collections.Generic.List[string]]::new()
     $canonical = ConvertTo-CanonicalText -Text $Text
-    if (-not $SkipDigest -and (Get-CanonicalTextSha256 -Text $Text) -cne $chocolateyPublishWorkflowSha256) {
-        $problems.Add('the workflow differs from its pinned digest: review the change, then update the digest')
+    $digest = Get-CanonicalTextSha256 -Text $Text
+    if (-not $SkipDigest -and $digest -cne $chocolateyPublishWorkflowSha256) {
+        $problems.Add("the workflow changed since its last review: review the diff, then replace the pinned $chocolateyPublishWorkflowSha256 with $digest in Contracts.94-ChocolateyPublish.ps1")
     }
     $pushStepName = 'Push to Chocolatey'
     $expectedSteps = @(
