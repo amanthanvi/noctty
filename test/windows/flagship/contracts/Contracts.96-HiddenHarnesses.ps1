@@ -207,16 +207,16 @@ Assert-HiddenMutation 'Restart Manager private delegation guard' $restartManager
 
 # The process-tree walk, Get-Descendants (the profile matrix finds the shell under noctty with it),
 # follows ParentProcessId, which is a number and not an identity: Windows reuses numbers, so a
-# process whose parent exited can name a newer process that took its number. Here noctty (100) took the number of an older process whose stale children (500,
-# and 600 under it) still name it, and noctty's own real parent is 600, so the links form the cycle
-# 100 -> 500 -> 600 -> 100. Its real descendants are cmd.exe (101) and conhost.exe (102); the stale
-# 500 is a pwsh.exe listed first, which a walk without the age rule takes for noctty's shell, and the
-# stale 103 names 101 but is older than it (not older than noctty), which a rule that compares a
-# child with the root instead of its own parent keeps. With
-# one start time for all, only the visited set ends the cycle; a start time CIM did not return
-# proves nothing. The fake CIM query drops CreationDate unless it is asked for, as CIM does, and
-# records the deadline. The walk runs in a runspace of its own with a deadline, because a walk that
-# regresses hangs instead of throwing.
+# process whose parent exited can name a newer process that took its number. Here noctty (100) took
+# the number of an older process whose stale children (500, and 600 under it) still name it, and
+# noctty's own real parent is 600, so the links form the cycle 100 -> 500 -> 600 -> 100. Its real
+# descendants are cmd.exe (101) and conhost.exe (102); the stale 500 is a pwsh.exe listed first,
+# which a walk without the age rule takes for noctty's shell, and the stale 103 names 101 but is
+# older than it (not older than noctty), which a rule that compares a child with the root instead of
+# its own parent keeps. With one start time for all, only the visited set ends the cycle; a start
+# time CIM did not return proves nothing. The fake CIM query drops CreationDate unless it is asked
+# for, as CIM does, and records the deadline. The walk runs in a runspace of its own with a deadline,
+# because a walk that regresses hangs instead of throwing.
 $walkStart = [datetime]'2026-10-25T02:00:00Z'
 function New-WalkProcess([int] $Id, [int] $Parent, [string] $Name, $Created) {
     [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; Name = $Name; ExecutablePath = "C:\fixture\$Name"; CommandLine = $Name; CreationDate = $Created }
