@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const global = @import("../../global.zig");
+const internal_os = @import("../../os/main.zig");
 const renderer_state = @import("../../renderer/State.zig");
 const sys = @import("sys.zig");
 const bench_trace = @import("bench_trace.zig");
@@ -535,7 +536,7 @@ pub const RenderTrace = struct {
         defer self.target_mutex.unlock(mutexIo());
         const io = global.io();
         const file = std.Io.Dir.createFileAbsolute(io, trace_path, .{ .truncate = true }) catch |err| {
-            log.warn("render trace snapshot open failed path={s} err={}", .{ trace_path, err });
+            log.warn("render trace snapshot open failed path={f} err={}", .{ internal_os.redact.bytes(trace_path), err });
             return;
         };
         defer file.close(io);
