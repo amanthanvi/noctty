@@ -1456,10 +1456,10 @@ pub const RecoveryLedgerLock = struct {
         const file = try sys.dirCreateFileOnce(std.Io.Dir.cwd(), lock_path, .{ .truncate = false, .read = true });
         errdefer file.close(io);
 
-        const deadline = std.Io.Timestamp.now(io, .real).toMilliseconds() + wait_ms;
+        const deadline = std.Io.Timestamp.now(io, .awake).toMilliseconds() + wait_ms;
         while (true) {
             if (try tryLockExclusive(file)) return .{ .file = file };
-            if (std.Io.Timestamp.now(io, .real).toMilliseconds() >= deadline) {
+            if (std.Io.Timestamp.now(io, .awake).toMilliseconds() >= deadline) {
                 file.close(io);
                 return null;
             }
