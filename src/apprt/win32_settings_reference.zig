@@ -10,7 +10,6 @@ const pane_launch = @import("../config/pane_launch.zig");
 const cli_parse = @import("../cli/args.zig");
 const formatter = @import("../config/formatter.zig");
 const help_strings = @import("help_strings");
-const field_model = @import("win32_settings_fields.zig");
 
 pub const Key = Config.Key;
 /// Every key, in the order `Config.zig` declares them (the order of the
@@ -95,13 +94,6 @@ pub const notes: [key_count]?[]const u8 = notes: {
         if (!@hasField(Config, entry.key)) @compileError("Windows note for a key Config does not have: " ++ entry.key);
         for (windows_notes[0..i]) |other| if (std.mem.eql(u8, other.key, entry.key)) @compileError("Windows note listed twice: " ++ entry.key);
         if (@hasField(Key, entry.key)) result[index(@field(Key, entry.key))] = entry.note;
-    }
-    // One list, not two: a Settings control Windows does not support is a key
-    // with a note, and a key with a note that has a control is disabled.
-    for (field_model.descriptors) |spec| {
-        const noted = result[index(spec.key)] != null;
-        if (noted != (spec.support == .unsupported_on_windows))
-            @compileError("Settings support and the Windows note disagree for " ++ @tagName(spec.key));
     }
     break :notes result;
 };

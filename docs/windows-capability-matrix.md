@@ -352,9 +352,8 @@ window showed. Not seen: fullscreen, a bright or busy background, other GPUs, an
 noctty keeps the full upstream configuration surface so that a shared config
 file loads.
 Searching `src/` (outside `Config.zig`, the doc generators and the tests'
-deny-lists) on `e6dae0919` finds no code that acts on these keys beyond the
-Settings control marked "not supported on Windows", so setting them changes
-nothing on Windows:
+deny-lists) on `e6dae0919` finds no code that acts on these keys, so setting them
+changes nothing on Windows:
 
 - `focus-follows-mouse`, `window-inherit-font-size`, `resize-overlay`,
   `resize-overlay-position` and `resize-overlay-duration`: the Win32 runtime has no code for them (a new

@@ -3882,10 +3882,8 @@ pub const SettingsWindow = struct {
                 row.top = @min(row.top, label_rect.top);
             };
             row.left -= self.px(settings_marker_gap + settings_marker_width);
-            if (resettable_rows[item.control_index]) {
-                const end = childRectIn(viewport, self.rowEnd(item.control_index) orelse control) orelse row;
-                row.right = @max(row.right, end.right) + self.px(settings_reset_gap + settings_reset_width);
-            }
+            const end = childRectIn(viewport, self.rowEnd(item.control_index) orelse control) orelse row;
+            row.right = @max(row.right, end.right) + self.px(settings_reset_gap + settings_reset_width);
             if (point.x >= row.left and point.x < row.right and point.y >= row.top and point.y < row.bottom) return item.control_index;
         }
         return null;
@@ -3896,7 +3894,6 @@ pub const SettingsWindow = struct {
     /// which writes the default as that key's line, and Discard takes it back.
     fn resetRow(self: *SettingsWindow, index: usize) void {
         inline for (field_model.form_fields, 0..) |row, i| if (i == index) {
-            if (comptime !row.resettable()) return;
             return self.resetFormRow(row);
         };
     }
@@ -12894,20 +12891,12 @@ fn settingsFormItemRects(items: []const FormItem, pane_width: i32, dpi: u32, out
         }
         start = end;
     }
-    // Every row that can be reset keeps the room, so a control never moves or
-    // narrows when its Reset button comes or goes. A field Windows does not
-    // support never has one, and keeps the lane for its caption.
+    // Every row keeps the room, so a control never moves or narrows when its
+    // Reset button comes or goes.
     for (items, output[0..items.len]) |item, *rects| {
-        if (item.control_index < form_field_count and resettable_rows[item.control_index]) withResetRoom(rects, dpi);
+        if (item.control_index < form_field_count) withResetRoom(rects, dpi);
     }
 }
-
-/// Whether form row `i` (`field_model.form_fields[i]`) can be reset.
-const resettable_rows = rows: {
-    var result: [form_field_count]bool = undefined;
-    for (field_model.form_fields, 0..) |row, i| result[i] = row.resettable();
-    break :rows result;
-};
 
 fn settingsContentExtent(rects: []const RECT, bottom_padding: i32) i32 {
     var bottom: i32 = 0;
@@ -20106,10 +20095,9 @@ test "settings rows keep room for a Reset button, and markers sit clear of every
             var rects: [settings_max_form_items]SettingsFieldRects = undefined;
             settingsFormItemRects(items, width, dpi, rects[0..items.len]);
             for (items, rects[0..items.len], 0..) |item, row, i| {
-                // A display row or a field Windows does not support has no
-                // Reset button, and keeps the whole lane.
+                // A display row has no Reset button, and keeps the whole lane.
                 const reset = row.reset orelse {
-                    try std.testing.expect(item.control_index >= form_field_count or !resettable_rows[item.control_index]);
+                    try std.testing.expect(item.control_index >= form_field_count);
                     continue;
                 };
                 try std.testing.expectEqual(row.control.right + scaleForDpi(settings_reset_gap, dpi), reset.left);

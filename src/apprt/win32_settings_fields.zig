@@ -20,13 +20,11 @@ pub const Support = enum {
     available,
     /// Its labels name the Windows it needs on every build.
     windows_11_22h2,
-    unsupported_on_windows,
 
     pub fn availableOn(self: Support, os_build: u32) bool {
         return switch (self) {
             .available => true,
             .windows_11_22h2 => os_build >= consts.OS_BUILD_WIN11_22H2,
-            .unsupported_on_windows => false,
         };
     }
 
@@ -34,7 +32,6 @@ pub const Support = enum {
         return switch (self) {
             .available => "Setting",
             .windows_11_22h2 => "Setting (" ++ build_reason ++ ")",
-            .unsupported_on_windows => "Setting (" ++ windows_reason ++ ")",
         };
     }
 
@@ -42,12 +39,10 @@ pub const Support = enum {
         return switch (self) {
             .available => text,
             .windows_11_22h2 => text ++ " (" ++ build_reason ++ ")",
-            .unsupported_on_windows => text ++ " (" ++ windows_reason ++ ")",
         };
     }
 
     const build_reason = "Windows 11 22H2 or later";
-    const windows_reason = "not supported on Windows";
 };
 pub const DefaultDisplay = enum { value, inherited, automatic };
 pub const Validation = union(enum) {
@@ -202,7 +197,6 @@ pub const Descriptor = struct {
     }
 
     pub fn applyNote(comptime self: Descriptor) []const u8 {
-        if (self.support == .unsupported_on_windows) return "Not supported on Windows.";
         return switch (self.apply) {
             .live => "Applies when you save.",
             .new_terminals => "Applies to new terminals after saving.",
@@ -301,12 +295,6 @@ pub const FormField = struct {
 
     pub fn kind(self: FormField) Kind {
         return if (self.descriptor.kind == .notifications) .boolean else self.descriptor.kind;
-    }
-
-    /// Whether Settings offers to put this row back to its default. A field
-    /// Windows does not support is disabled and keeps what the file says.
-    pub fn resettable(self: FormField) bool {
-        return self.descriptor.support != .unsupported_on_windows;
     }
 
     /// This row's default, as `Descriptor.writeDefault` writes it: one
@@ -826,8 +814,6 @@ test "settings model names each form row's default from Config.default" {
         // A row of a projected key names its own member only.
         if (comptime row.descriptor.projections.len != 0) try std.testing.expectEqualStrings("On", out.written());
     }
-    // Every row offers a reset.
-    inline for (form_fields) |row| try std.testing.expect(row.resettable());
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     inline for (form_fields) |row| if (comptime row.field == .font_size) try row.writeDefault(&out.writer, &defaults);

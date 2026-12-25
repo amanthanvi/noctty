@@ -9477,7 +9477,7 @@ test "win32 settings a reset of each kind of field saves its default and leaves 
     var defaults = try configpkg.Config.default(alloc);
     defer defaults.deinit();
     var kinds: std.EnumSet(field_model.Kind) = .empty;
-    inline for (field_model.form_fields) |row| if (comptime row.resettable()) {
+    inline for (field_model.form_fields) |row| {
         errdefer std.debug.print("settings reset of {s}\n", .{row.native.binding});
         kinds.insert(row.descriptor.kind);
         const key: SettingsConfigKey = row.descriptor.key;
@@ -9509,7 +9509,7 @@ test "win32 settings a reset of each kind of field saves its default and leaves 
             try std.testing.expect(!pending.changed(&reloaded, other));
         }
         try std.testing.expect(!defaults.changed(&reloaded, row.descriptor.key) or row.descriptor.kind == .notifications);
-    };
+    }
     // Every editable field kind participates in reset.
     inline for (comptime std.enums.values(field_model.Kind)) |kind| {
         try std.testing.expect(kinds.contains(kind));
