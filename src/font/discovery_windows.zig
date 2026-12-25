@@ -799,19 +799,22 @@ pub const Windows = struct {
         face: freetype.Face,
         face_index: i32,
     ) error{OutOfMemory}!Record {
-        var family_name = try dupFaceString(alloc, face.handle.*.family_name, "Unknown");
+        const family_name = try faceName(
+            alloc,
+            face,
+            face.handle.*.family_name,
+            "Unknown",
+            .{ name_id_typographic_family, name_id_family },
+        );
         errdefer alloc.free(family_name);
-        // FreeType writes a question mark for every character outside ASCII.
-        if (std.mem.indexOfScalar(u8, family_name, '?') != null) {
-            if (try sfntName(alloc, face, name_id_typographic_family) orelse
-                try sfntName(alloc, face, name_id_family)) |decoded|
-            {
-                alloc.free(family_name);
-                family_name = decoded;
-            }
-        }
 
-        const style_name = try dupFaceString(alloc, face.handle.*.style_name, "Regular");
+        const style_name = try faceName(
+            alloc,
+            face,
+            face.handle.*.style_name,
+            "Regular",
+            .{ name_id_typographic_subfamily, name_id_subfamily },
+        );
         errdefer alloc.free(style_name);
 
         const full_name = try buildFullName(alloc, family_name, style_name);
@@ -887,6 +890,7 @@ pub const Windows = struct {
 
     // OpenType name-table constants.
     const name_id_family = 1;
+    const name_id_subfamily = 2;
     const name_id_typographic_family = 16;
     const name_id_typographic_subfamily = 17;
     const platform_unicode = 0;
@@ -896,6 +900,28 @@ pub const Windows = struct {
     const ms_encoding_unicode_full = 10;
     const mac_encoding_roman = 0;
     const ms_lang_en_us = 0x0409;
+
+    /// The face name FreeType gives in `ptr`, or `fallback` if it gives none.
+    /// FreeType writes a question mark for every character outside ASCII, so
+    /// a name with one is read from the name table, from the first of `ids`
+    /// that is there.
+    fn faceName(
+        alloc: Allocator,
+        face: freetype.Face,
+        ptr: anytype,
+        fallback: []const u8,
+        ids: [2]u16,
+    ) error{OutOfMemory}![:0]const u8 {
+        const name = try dupFaceString(alloc, ptr, fallback);
+        errdefer alloc.free(name);
+        if (std.mem.indexOfScalar(u8, name, '?') == null) return name;
+        for (ids) |id| {
+            const decoded = try sfntName(alloc, face, id) orelse continue;
+            alloc.free(name);
+            return decoded;
+        }
+        return name;
+    }
 
     /// Read a name from the face's name table, if present.
     fn sfntName(
@@ -1926,15 +1952,15 @@ test "windowsInspectFaceNerdFontFixture" {
 }
 
 test "windowsLocalizedFamilyNames" {
-    // A vendored font with its family records rewritten as Japanese ones.
-    // Each then reads the stored UTF-16 text one byte late, which makes
-    // "JetB" four CJK characters.
+    // A vendored font with its family records, and in the second run its
+    // style records, rewritten as Japanese ones. Each then reads the stored
+    // UTF-16 text one byte late, which makes "JetB" four CJK characters.
     const alloc = testing.allocator;
     const name = "䨀攀琀䈀";
     var lib = try freetype.Library.init();
     defer lib.deinit();
 
-    // With its English names, and with no other family name at all.
+    // With its English names, and with no other names at all.
     for ([_]bool{ true, false }) |keep_english| {
         const data = try alloc.dupe(u8, @import("embedded.zig").test_nerd_font);
         defer alloc.free(data);
@@ -1944,7 +1970,7 @@ test "windowsLocalizedFamilyNames" {
         for (0..count) |i| {
             const entry = data[table + 6 + 12 * i ..][0..12];
             const name_id = std.mem.readInt(u16, entry[6..8], .big);
-            if (name_id != 1 and name_id != 16) continue;
+            if (name_id != 1 and name_id != 16 and (keep_english or name_id != 2)) continue;
             // The font also has an English (UK) typographic family.
             if (keep_english and std.mem.readInt(u16, entry[4..6], .big) != 0x0809) continue;
             if (std.mem.readInt(u16, entry[0..2], .big) != 3) {
@@ -1961,7 +1987,10 @@ test "windowsLocalizedFamilyNames" {
         defer face.deinit();
         var record = try Windows.inspectFace(alloc, lib, "\\fixture\\localized.ttf", face, 0);
         defer record.deinit(alloc);
-        if (!keep_english) try testing.expectEqualStrings(name, record.family_name);
+        if (!keep_english) {
+            try testing.expectEqualStrings(name, record.family_name);
+            try testing.expectEqualStrings("刀攀最甀", record.style_name);
+        }
         try testing.expect(Windows.matchesDescriptor(record, .{ .family = name }));
         try testing.expect(Windows.score(.{ .family = name }, record) & (1 << 19) != 0);
         try testing.expect(Windows.matchesDescriptor(record, .{ .family = "JetBrainsMono" }) == keep_english);
