@@ -135,7 +135,8 @@ pub const PwdError = Allocator.Error || error{
     /// A share or device path, in any spelling, after translation.
     NetworkOrDevicePath,
     /// A C0 or DEL byte, which could split a CreateProcess current directory
-    /// or environment value, or a window title.
+    /// or environment value, or a window title; or bytes that are not UTF-8
+    /// (a Linux name can hold any), which no launch or title can carry.
     UnsafeBytes,
 };
 
@@ -157,7 +158,7 @@ pub fn pwd(alloc: Allocator, report: Report) PwdError![]const u8 {
     // on: spawning already replaces it with the home folder and links to such
     // paths are never opened. Keeping it would let later readers (relative
     // link resolution, session files) touch it.
-    if (!os_path.isSafeWindowsPath(path)) return error.UnsafeBytes;
+    if (!os_path.isSafeWindowsPath(path) or !std.unicode.utf8ValidateSlice(path)) return error.UnsafeBytes;
     if (os_path.isNetworkOrDevicePath(path)) return error.NetworkOrDevicePath;
     return path;
 }
@@ -1553,6 +1554,9 @@ test "security regression pwd refuses percent-decoded control bytes" {
     // DEL is the one control byte the OSC parser passes on.
     try std.testing.expectError(error.UnsafeBytes, pwd(std.testing.allocator, .{ .conemu = "C:\\a\x7fb" }));
     try std.testing.expectError(error.UnsafeBytes, pwd(std.testing.allocator, .{ .conemu = "C:\\a\x01b" }));
+    // A Linux directory name that is not UTF-8.
+    const linux = try testUrlPath(arena.allocator(), "file://localhost/tmp/%FF");
+    try std.testing.expectError(error.UnsafeBytes, pwd(arena.allocator(), .{ .url_path = linux }));
 }
 
 test "pwd reads the plain path of OSC 9;9" {
