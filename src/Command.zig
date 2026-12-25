@@ -647,7 +647,11 @@ fn windowsShouldSearchPath(path: []const u8) bool {
 /// named on the command line. A folder can have the name without it
 /// (`C:\msys64\mingw64` beside `mingw64.exe`).
 fn windowsApplicationName(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    if (mem.findScalar(u8, windowsPathBasename(path), '.') != null) return path;
+    const base = windowsPathBasename(path);
+    if (base.len == 0 or mem.findScalar(u8, base, '.') != null) return path;
+    // The std lookups below convert a path into a buffer of this many units
+    // without checking that it fits.
+    if (path.len > std.os.windows.PATH_MAX_WIDE) return path;
     const io = global.io();
     const cwd = std.Io.Dir.cwd();
     if (cwd.openDir(io, path, .{})) |folder| {
@@ -1525,6 +1529,15 @@ test "Command: an explicit path without an extension runs the .exe" {
     const tool = try std.fs.path.join(alloc, &.{ try td.dir.realPathFileAlloc(testing.io, ".", alloc), "tool" });
     const tool_exe = try std.mem.concat(alloc, u8, &.{ tool, ".exe" });
     try testing.expectEqualStrings(tool_exe, try windowsApplicationName(alloc, tool));
+
+    // A folder's path has no name to complete, and a path too long to look up
+    // is left for `CreateProcessW` to refuse.
+    const folder = try std.mem.concat(alloc, u8, &.{ tool, "\\" });
+    try testing.expectEqualStrings(folder, try windowsApplicationName(alloc, folder));
+    const long = try alloc.alloc(u8, 40_000);
+    @memset(long, 'a');
+    @memcpy(long[0..3], "C:\\");
+    try testing.expectEqualStrings(long, try windowsApplicationName(alloc, long));
 }
 
 test "Command: os pre exec 1" {
