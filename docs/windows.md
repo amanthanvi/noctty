@@ -3064,7 +3064,9 @@ refused by default.
 `--working-directory` accepts `home`, `inherit`, `~/...`, or a drive-letter
 absolute path. UNC paths are refused so the running instance never
 authenticates to a remote SMB host; this is a syntax check, so a mapped
-drive or junction can still resolve off-box.
+drive or junction can still resolve off-box. `noctty +new-window` run in a
+network folder leaves that folder out and says so, and the window opens where
+a new window normally does.
 
 A normal launch while an instance is running drops any argument the instance
 would refuse, logs a warning, and forwards the rest so you still get a
