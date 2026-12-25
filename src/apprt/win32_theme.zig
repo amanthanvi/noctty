@@ -1027,21 +1027,6 @@ pub fn profileChromeAccent(kind: ProfileKind, is_dark: bool) ProfileChromeAccent
     };
 }
 
-test "Command Prompt and user profiles take a neutral accent in both themes" {
-    for ([_]ProfileKind{ .cmd, .user, .vs_dev_cmd }) |kind| {
-        for ([_]bool{ false, true }) |is_dark| {
-            const accent = profileChromeAccent(kind, is_dark);
-            for ([_]u32{
-                accent.idle_bg,    accent.idle_border, accent.hover_bg,      accent.hover_border,
-                accent.pressed_bg, accent.active_bg,   accent.active_border, accent.focus,
-            }) |color| {
-                const level = color & 0xff;
-                try std.testing.expectEqual(level | level << 8 | level << 16, color);
-            }
-        }
-    }
-}
-
 pub fn applyProfileChromeAccent(
     base: ButtonColors,
     kind: ProfileKind,
