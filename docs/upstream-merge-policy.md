@@ -720,11 +720,8 @@ zig build test -Demit-test-exe=true
 pwsh -NoProfile -File scripts/check-source-format.ps1
 ```
 
-Use `scripts/check-zig-format.ps1` rather than a bare `zig fmt --check src`.
-The tracked generated table `src/build/uucode_tables.zig` is not `zig fmt`
-clean under the pinned Zig 0.17.1, so the bare command fails on an unmodified
-checkout and cannot serve as a merge-window gate. The script formats every
-other tracked Zig source under `src/` and `pkg/` plus `build.zig`.
+`scripts/check-zig-format.ps1` is the check CI runs. It covers `build.zig` and
+every Zig source under `src/` and `pkg/` that git does not ignore.
 
 When scripts or validation harnesses change, also run:
 
