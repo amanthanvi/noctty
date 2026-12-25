@@ -15,6 +15,11 @@ python -I ci/zig017_lint.py --base origin/main --head HEAD
 python -I ci/win32_ident_lint.py --base origin/main --head HEAD --mode enforce
 ```
 
+`ci/test_lints.py` runs its controls in up to four processes, after the two that
+assert a time limit have run alone. It fails unless every control reports once.
+`--jobs 1`, a test name or a unittest option runs them one at a time in one
+process, as unittest does.
+
 For the approved 1A proxy and extra-occurrence twin, supply a read-only repo
 containing the old fork pin and `trial-hybrid`, plus a fresh output directory:
 
