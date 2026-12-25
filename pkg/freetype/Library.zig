@@ -1,11 +1,13 @@
 const Library = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c.zig").c;
 const Face = @import("face.zig").Face;
 const errors = @import("errors.zig");
 const Error = errors.Error;
 const intToError = errors.intToError;
+const MappedFile = @import("windows.zig").MappedFile;
 
 handle: c.FT_Library,
 
@@ -34,6 +36,14 @@ pub fn version(self: Library) Version {
 
 /// Call FT_New_Face to open a font from a file.
 pub fn initFace(self: Library, path: [:0]const u8, index: i32) Error!Face {
+    // On Windows, FreeType takes a path in the ANSI code page. Ours is
+    // UTF-8, which is the same only for ASCII.
+    if (comptime builtin.os.tag == .windows) {
+        for (path) |byte| {
+            if (!std.ascii.isAscii(byte)) return self.initMappedFace(path, index);
+        }
+    }
+
     var face: Face = undefined;
     try intToError(c.FT_New_Face(
         self.handle,
@@ -41,6 +51,18 @@ pub fn initFace(self: Library, path: [:0]const u8, index: i32) Error!Face {
         index,
         &face.handle,
     ));
+    return face;
+}
+
+/// Call FT_Open_Face to open a font from a file that we map ourselves.
+fn initMappedFace(self: Library, path: []const u8, index: i32) Error!Face {
+    var args = std.mem.zeroes(c.FT_Open_Args);
+    args.flags = c.FT_OPEN_STREAM;
+    args.stream = try MappedFile.open(path);
+
+    // FreeType closes the stream with the face, and also if this fails.
+    var face: Face = undefined;
+    try intToError(c.FT_Open_Face(self.handle, &args, index, &face.handle));
     return face;
 }
 
