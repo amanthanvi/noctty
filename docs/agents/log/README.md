@@ -457,7 +457,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `terminal/kitty/windows.zig`, the `t=t` delete through the opened handle
   in `os/windows.zig` `deleteOpenedFile`, and the length of a path before
   Zig converts it);
-  link and quick-select path detection and opening (`os/local_path.zig`
+  link and quick-select path detection and opening (`src/config/url.zig`
+  `regex` and what a search with it costs; `os/local_path.zig`
   `linkTarget` and `isLocalShape`; the opener's gate:
   `prepareWin32OpenTarget`, `prepareWin32LocalFile`, `isSafeLinkText`,
   `local_path.Found.storedName`, and its hidden-desktop probe
