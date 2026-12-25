@@ -775,11 +775,22 @@ pub fn rollback(
     const backup_share = try std.fs.path.join(alloc, &.{ backup_root, "share" });
     defer alloc.free(backup_share);
 
+    const displaced_share_kind = pathKind(displaced_share) catch null;
+    if (displaced_share_kind != .directory) {
+        // A swap that failed before it displaced share\ left the old one in
+        // place. Deleting it to copy the same files back loses them when the
+        // copy fails, and cannot finish while a process holds one open.
+        if (verifyBackupManifest(alloc, backup_root, install_root, true)) |_| {
+            return;
+        } else |err| switch (err) {
+            error.FileNotFound, error.IncompletePortableUpdateRollback => {},
+            else => return err,
+        }
+    }
     removePathIfExists(install_share) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
-    const displaced_share_kind = pathKind(displaced_share) catch null;
     const restored_share_by_rename = restored: {
         if (displaced_share_kind != .directory) break :restored false;
         std.Io.Dir.renameAbsolute(displaced_share, install_share, updateIo()) catch break :restored false;
@@ -1506,24 +1517,31 @@ test "portable rollback succeeds when the swap failed on a file held without del
     defer alloc.free(backup_root);
     const displaced_root = try std.fs.path.join(alloc, &.{ root, "displaced" });
     defer alloc.free(displaced_root);
-    const dll_path = try std.fs.path.join(alloc, &.{ install_root, "ghostty-vt.dll" });
-    defer alloc.free(dll_path);
 
-    // Another process reading the DLL without FILE_SHARE_DELETE: it can be
-    // read and copied, but neither renamed nor replaced.
-    const dll_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, dll_path);
-    defer alloc.free(dll_w);
-    const holder = win32_sys.CreateFileW(
-        dll_w.ptr,
-        win32_types.GENERIC_READ,
-        win32_types.FILE_SHARE_READ | win32_types.FILE_SHARE_WRITE,
-        null,
-        win32_types.OPEN_EXISTING,
-        win32_types.FILE_ATTRIBUTE_NORMAL,
-        null,
-    );
-    try std.testing.expect(holder != std.os.windows.INVALID_HANDLE_VALUE);
-    defer std.os.windows.CloseHandle(holder);
+    // Another process reading the DLL and a file under share\ without
+    // FILE_SHARE_DELETE: they can be read and copied, but neither renamed,
+    // replaced nor deleted.
+    const held_names = [_][]const u8{ "ghostty-vt.dll", "share\\theme.txt" };
+    var holders: [held_names.len]std.os.windows.HANDLE = @splat(std.os.windows.INVALID_HANDLE_VALUE);
+    defer for (holders) |holder| {
+        if (holder != std.os.windows.INVALID_HANDLE_VALUE) std.os.windows.CloseHandle(holder);
+    };
+    for (held_names, &holders) |name, *holder| {
+        const held_path = try std.fs.path.join(alloc, &.{ install_root, name });
+        defer alloc.free(held_path);
+        const held_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, held_path);
+        defer alloc.free(held_w);
+        holder.* = win32_sys.CreateFileW(
+            held_w.ptr,
+            win32_types.GENERIC_READ,
+            win32_types.FILE_SHARE_READ | win32_types.FILE_SHARE_WRITE,
+            null,
+            win32_types.OPEN_EXISTING,
+            win32_types.FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        try std.testing.expect(holder.* != std.os.windows.INVALID_HANDLE_VALUE);
+    }
 
     try prepareBackup(alloc, install_root, backup_root);
     // The swap replaced noctty.com, then could not move the held DLL aside.
@@ -1534,7 +1552,7 @@ test "portable rollback succeeds when the swap failed on a file held without del
     defer alloc.free(partial);
     try std.testing.expectEqualStrings("new noctty.com", partial);
 
-    // Rollback leaves the untouched, still held DLL alone and restores the
+    // Rollback leaves the untouched, still held files alone and restores the
     // rest, so the helper goes on to relaunch the old build.
     try rollback(alloc, install_root, backup_root, displaced_root);
     for ([_][2][]const u8{
