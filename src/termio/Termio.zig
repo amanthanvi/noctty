@@ -26,6 +26,7 @@ const windows_ext = internal_os.windows_ext;
 const configpkg = @import("../config.zig");
 const ProcessInfo = @import("../pty.zig").ProcessInfo;
 const BenchmarkEndMarker = @import("bench_marker.zig").BenchmarkEndMarker;
+const absolutizeTracePath = @import("../apprt/win32/bench_trace.zig").absolutizeTracePath;
 const compat_file = @import("../lib/compat/file.zig");
 
 const log = std.log.scoped(.io_exec);
@@ -76,7 +77,14 @@ const OutputTrace = struct {
             "NOCTTY_TERMIO_TRACE_FILE",
         ) catch return .{}) orelse return .{};
 
-        return initWithClaimedPath(alloc, &output_trace_file_claimed, owned);
+        // `writeSnapshot` opens the path with `createFileAbsolute`, which
+        // asserts that it is absolute.
+        const absolute = absolutizeTracePath(alloc, owned) catch |err| {
+            log.warn("termio trace path could not be absolutized err={}", .{err});
+            return .{};
+        };
+
+        return initWithClaimedPath(alloc, &output_trace_file_claimed, absolute);
     }
 
     fn initWithClaimedPath(
