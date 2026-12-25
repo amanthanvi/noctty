@@ -1054,6 +1054,9 @@ pub const SurfaceControls = struct {
         const host = self.host orelse return;
         const hwnd = host.hwnd orelse return;
 
+        // A failure here must not leave part of the bar: the guard above
+        // reads the edit alone, and the next open would skip the rest.
+        errdefer self.destroySearchBarControls();
         self.search_bar_bg_hwnd = sys.CreateWindowExW(
             0,
             prompt_label_class,

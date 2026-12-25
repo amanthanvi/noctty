@@ -76,7 +76,8 @@ pub const PIXELFORMATDESCRIPTOR = extern struct {
 };
 
 pub const MSG = extern struct {
-    hwnd: HWND,
+    /// Null for a message to the thread, such as a thread timer's.
+    hwnd: ?HWND,
     message: UINT,
     wParam: WPARAM,
     lParam: LPARAM,
@@ -407,6 +408,8 @@ pub extern "user32" fn ActivateKeyboardLayout(hkl: usize, Flags: UINT) callconv(
 pub extern "user32" fn UnloadKeyboardLayout(hkl: usize) callconv(.winapi) BOOL;
 
 pub extern "user32" fn MapVirtualKeyW(uCode: UINT, uMapType: UINT) callconv(.winapi) UINT;
+
+pub extern "user32" fn VkKeyScanExW(ch: u16, dwhkl: usize) callconv(.winapi) SHORT;
 
 pub extern "user32" fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *MONITORINFO) callconv(.winapi) BOOL;
 

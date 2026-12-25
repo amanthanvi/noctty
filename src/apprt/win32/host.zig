@@ -488,14 +488,12 @@ fn keyEventTogglesCommandPalette(
     return bindingActionsToggleCommandPalette(generic.actionsSlice());
 }
 
-/// A menu item's text: the label, then the shortcut after a tab. In a menu
-/// `&` marks the next character as the mnemonic and a tab starts the
-/// shortcut column, and a `profile-name` may contain either, so the label
-/// doubles `&` and turns a tab into a space.
+/// A menu item's text. In a menu `&` marks the next character as the
+/// mnemonic and a tab starts the shortcut column, and a `profile-name` may
+/// contain either, so the label doubles `&` and turns a tab into a space.
 fn buildDropdownProfileLabel(
     alloc: Allocator,
     profile: *const windows_shell.Profile,
-    index: usize,
 ) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -504,7 +502,6 @@ fn buildDropdownProfileLabel(
         '\t' => try out.append(alloc, ' '),
         else => try out.append(alloc, byte),
     };
-    if (index < 9) try out.print(alloc, "\tCtrl+Shift+{d}", .{index + 1});
     return try out.toOwnedSlice(alloc);
 }
 
@@ -1683,6 +1680,8 @@ pub const Host = struct {
     pub fn redoClosedTabEntry(self: *Host, value: *CloseTabUndo) !bool {
         if (value.tab != null) return false;
         const index = self.findTabIndexById(value.tab_id) orelse return false;
+        // As the close it redoes (`detachTabForUndo`).
+        self.cancelConfirmFromTab(&self.tabs.items[index]);
         const previous_tab_id = if (self.active_tab < self.tabs.items.len)
             self.tabs.items[self.active_tab].id
         else
@@ -1728,8 +1727,13 @@ pub const Host = struct {
             try self.tabs.insert(self.app.core_app.alloc, index, removed);
             value.tab = null;
             self.active_tab = previous_active;
-            var restored_it = self.tabs.items[index].tree.iterator();
-            while (restored_it.next()) |entry| entry.view.host_active = true;
+            // The caller lays nothing out for a redo that fails, and the
+            // tab's panes are hidden and its button is gone. Activation also
+            // takes the focus back from the pane that got it meanwhile.
+            self.prepareActiveTabVisibility(self.active_tab);
+            self.layout() catch |layout_err| log.warn("tab close redo rollback layout failed err={}", .{layout_err});
+            self.refreshChrome() catch |chrome_err| log.warn("tab close redo rollback chrome sync failed err={}", .{chrome_err});
+            if (self.activeSurface()) |surface| self.app.activateSurface(surface);
             return err;
         };
         if (shell_prepared) |*prepared| self.app.applyShellEffects(prepared.effects(), .{});
@@ -1748,6 +1752,9 @@ pub const Host = struct {
         const tab_index = self.livePaneTabIndex(value.source_surface, value.source_pane) orelse return false;
         const created_tab = self.livePaneTabIndex(value.created_surface, value.created_pane) orelse return false;
         if (created_tab != tab_index) return false;
+        // The pane becomes redo history, like a closed tab's panes
+        // (`detachTabForUndo`).
+        self.cancelConfirmFromPane(value.created_surface);
         const previous_tab_id = if (self.active_tab < self.tabs.items.len)
             self.tabs.items[self.active_tab].id
         else
@@ -2090,6 +2097,8 @@ pub const Host = struct {
             &.{&value.alternate_tree},
             &.{ self.tabs.items[live_target].shell_id, self.tabs.items[source_index].shell_id },
         )) return false;
+        // As the drag it redoes: a prompt of the source tab loses its tab.
+        self.cancelConfirmFromTab(&self.tabs.items[source_index]);
         var shell_prepared: ?win32_shell.runtime.Prepared = null;
         if (self.app.shell_runtime_initialized) {
             shell_prepared = try self.app.shell_runtime.prepare(.{ .set_transfer_applied = .{
@@ -6268,6 +6277,9 @@ pub const Host = struct {
 
     fn startTitlebarHoverFade(self: *Host, role: TitlebarButtonRole) void {
         if (role == .none) return;
+        // The tick repaints only the button that owns the one fade slot, so
+        // a button that loses it mid-fade repaints here, at rest.
+        self.invalidateTitlebarButtonRole(self.titlebar_hover_fade_role);
         const duration = self.titlebarHoverFadeDuration();
         if (duration == 0) {
             self.titlebar_hover_fade = .{};
@@ -6996,8 +7008,10 @@ pub const Host = struct {
         if (self.banner_expires_at != null) return;
         if (!infoBannersExpire()) return;
         const duration_ms = bannerMessageDurationMs();
-        self.banner_expires_at = sys.GetTickCount64() + duration_ms;
-        _ = sys.SetTimer(hwnd, c.BANNER_TIMER_ID, duration_ms, null);
+        const deadline = sys.GetTickCount64() + duration_ms;
+        // Without a timer there is no countdown, and the next call tries again.
+        if (sys.SetTimer(hwnd, c.BANNER_TIMER_ID, duration_ms, null) == 0) return;
+        self.banner_expires_at = deadline;
     }
 
     /// The banner child answered `WM_PAINT` (never `WM_PRINTCLIENT`, which
@@ -7049,7 +7063,8 @@ pub const Host = struct {
         const deadline = self.banner_expires_at orelse return;
         const now = sys.GetTickCount64();
         if (now < deadline) {
-            _ = sys.SetTimer(hwnd, c.BANNER_TIMER_ID, @intCast(@min(deadline - now, std.math.maxInt(u31))), null);
+            const left: UINT = @intCast(@min(deadline - now, std.math.maxInt(u31)));
+            if (sys.SetTimer(hwnd, c.BANNER_TIMER_ID, left, null) == 0) self.banner_expires_at = null;
             return;
         }
         self.banner_expires_at = null;
@@ -8639,12 +8654,15 @@ pub const Host = struct {
 
     /// Cancel a confirm that a terminal in `tab` asked for.
     fn cancelConfirmFromTab(self: *Host, tab: *Tab) void {
+        var it = tab.tree.iterator();
+        while (it.next()) |entry| self.cancelConfirmFromPane(entry.view);
+    }
+
+    /// Cancel a confirm that `surface` asked for.
+    fn cancelConfirmFromPane(self: *Host, surface: *Surface) void {
         const payload = self.confirm_payload orelse return;
         const userdata = payload.userdata orelse return;
-        var it = tab.tree.iterator();
-        while (it.next()) |entry| {
-            if (@as(*anyopaque, @ptrCast(entry.view)) == userdata) return self.hideOverlay();
-        }
+        if (@as(*anyopaque, @ptrCast(surface)) == userdata) self.hideOverlay();
     }
 
     pub const holdProgramConfirm = overlay_session.HostControls.holdProgramConfirm;
@@ -8876,8 +8894,7 @@ pub const Host = struct {
     fn ensureSearchTimer(self: *Host) void {
         if (self.search_timer_active) return;
         const hwnd = self.hwnd orelse return;
-        _ = sys.SetTimer(hwnd, c.SEARCH_TIMER_ID, c.SEARCH_TIMER_INTERVAL_MS, null);
-        self.search_timer_active = true;
+        self.search_timer_active = sys.SetTimer(hwnd, c.SEARCH_TIMER_ID, c.SEARCH_TIMER_INTERVAL_MS, null) != 0;
     }
 
     fn killSearchTimer(self: *Host) void {
@@ -8919,8 +8936,7 @@ pub const Host = struct {
     pub fn ensureScrollbarTimer(self: *Host) void {
         if (self.scrollbar_timer_active) return;
         const hwnd = self.hwnd orelse return;
-        _ = sys.SetTimer(hwnd, c.SCROLLBAR_TIMER_ID, c.SCROLLBAR_TIMER_INTERVAL_MS, null);
-        self.scrollbar_timer_active = true;
+        self.scrollbar_timer_active = sys.SetTimer(hwnd, c.SCROLLBAR_TIMER_ID, c.SCROLLBAR_TIMER_INTERVAL_MS, null) != 0;
     }
 
     pub fn killScrollbarTimer(self: *Host) void {
@@ -9229,8 +9245,12 @@ pub const Host = struct {
         return true;
     }
 
+    /// Show the [▾] menu. `self` may be gone when it returns: a window can
+    /// close while its menu is open.
     pub fn showOverflowMenu(self: *Host) void {
-        const alloc = self.app.core_app.alloc;
+        const app = self.app;
+        const host_id = self.id;
+        const alloc = app.core_app.alloc;
         const hwnd = self.hwnd orelse return;
         const button = self.overflow_hwnd orelse return;
 
@@ -9245,11 +9265,11 @@ pub const Host = struct {
         const menu = sys.CreatePopupMenu() orelse return;
         defer _ = sys.DestroyMenu(menu);
 
-        // Profile list — each profile gets a numbered shortcut hint
+        // Profile list
         const selected_idx = self.selectedProfileIndex();
         if (self.shownProfiles()) |profiles| {
             for (profiles, 0..) |*profile, i| {
-                const label_utf8 = buildDropdownProfileLabel(alloc, profile, i) catch continue;
+                const label_utf8 = buildDropdownProfileLabel(alloc, profile) catch continue;
                 defer alloc.free(label_utf8);
                 const label_w = std.unicode.utf8ToUtf16LeAllocZ(alloc, label_utf8) catch continue;
                 defer alloc.free(label_w);
@@ -9273,8 +9293,9 @@ pub const Host = struct {
         const cmd = sys.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_LEFTALIGN | c.TPM_TOPALIGN, rect.left, rect.bottom, 0, hwnd, null);
         _ = sys.PostMessageW(hwnd, c.WM_NULL, 0, 0);
 
-        // Guard: host may have been destroyed during the modal menu loop
-        if (self.hwnd == null) return;
+        // A modal menu pumps window messages. A close can free the Host,
+        // so resolve its identity through the still-live App before reading it.
+        const live = app.registry.findHostById(host_id) orelse return;
         // The BUTTON class takes focus on the click that opened the menu,
         // and nothing gives it back when the menu closes without a
         // command: the next keystroke went to the chevron, not the shell.
@@ -9283,10 +9304,10 @@ pub const Host = struct {
         // when the pointer opened the menu. A keyboard user who reached
         // the chevron with Ctrl+F6 and opened it with Space expects Escape to
         // put them back on the chevron, as every menu does.
-        if (cmd <= 0 and self.focus_input_mode == .pointer and sys.GetFocus() == button) {
-            refocusHostAfterActivation(self);
+        if (cmd <= 0 and live.focus_input_mode == .pointer and sys.GetFocus() == button) {
+            refocusHostAfterActivation(live);
         }
-        self.handleOverflowMenuCommand(cmd);
+        live.handleOverflowMenuCommand(cmd);
     }
 
     fn handleOverflowMenuCommand(self: *Host, cmd: BOOL) void {
@@ -9294,7 +9315,7 @@ pub const Host = struct {
         const cmd_id = @as(usize, @intCast(cmd));
 
         // Profile item dispatch — open the selected profile in a new tab
-        if (cmd_id >= c.CTX_PROFILE_BASE and cmd_id < c.CTX_PROFILE_BASE + 100) {
+        if (cmd_id >= c.CTX_PROFILE_BASE) {
             const profile_index = cmd_id - c.CTX_PROFILE_BASE;
             // Validate index against current profiles (may have changed during modal menu)
             if (self.shownProfiles()) |profiles| {
@@ -12738,12 +12759,9 @@ test "win32 a profile's menu item keeps an ampersand and a tab in its label" {
         .label = "Q&A\tshell",
         .command = .{ .shell = "cmd.exe" },
     };
-    const first = try buildDropdownProfileLabel(alloc, &profile, 0);
-    defer alloc.free(first);
-    try std.testing.expectEqualStrings("Q&&A shell\tCtrl+Shift+1", first);
-    const tenth = try buildDropdownProfileLabel(alloc, &profile, 9);
-    defer alloc.free(tenth);
-    try std.testing.expectEqualStrings("Q&&A shell", tenth);
+    const label = try buildDropdownProfileLabel(alloc, &profile);
+    defer alloc.free(label);
+    try std.testing.expectEqualStrings("Q&&A shell", label);
 }
 
 test "win32 buttonLabelRightInset reserves slot and target badge space" {

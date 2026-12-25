@@ -2547,7 +2547,7 @@ pub const Surface = struct {
                 try surface.core_surface.handleMessage(.{ .window_visibility = visible });
                 var message: MSG = undefined;
                 if (sys.PeekMessageW(&message, surface.host.?.hwnd, c.WM_WINHOSTTY_CONSOLE_VISIBILITY, c.WM_WINHOSTTY_CONSOLE_VISIBILITY, c.PM_REMOVE) == 0) return error.MissingVisibilityRequest;
-                applyConsoleWindowVisibility(message.hwnd, message.wParam != 0);
+                applyConsoleWindowVisibility(message.hwnd.?, message.wParam != 0);
             }
             fn drain(owner_hwnd: HWND) void {
                 var message: MSG = undefined;
@@ -3304,10 +3304,11 @@ pub const Surface = struct {
             255,
             c.LWA_ALPHA | c.LWA_COLORKEY,
         ) == 0) {
+            const err = std.os.windows.GetLastError();
             _ = sys.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
             _ = sys.DestroyWindow(hwnd);
             self.quick_select_hwnd = null;
-            return windows.unexpectedError(std.os.windows.GetLastError());
+            return windows.unexpectedError(err);
         }
     }
 
@@ -3638,7 +3639,10 @@ pub const Surface = struct {
             0,
             c.LWA_ALPHA | c.LWA_COLORKEY,
         ) == 0) {
-            return lastError();
+            const err = lastError();
+            _ = sys.DestroyWindow(scrollbar_hwnd);
+            self.scrollbar_hwnd = null;
+            return err;
         }
         self.scrollbar_uia_provider = self.createChromeUiaProvider(scrollbar_hwnd, .{
             .ctx = @ptrCast(self),
@@ -4006,7 +4010,9 @@ pub const Surface = struct {
             self.scrollbarHoverWidthPx(),
             lParam,
         );
-        if (proxy.over_band or self.scrollbar_state.dragging) {
+        // The band is not the bar's while a button pressed in the terminal
+        // holds the mouse: the selection it drags goes on under it.
+        if (self.scrollbar_state.dragging or (proxy.over_band and sys.GetCapture() != hwnd)) {
             self.handleScrollbarMouseMoveLocal(hwnd, proxy.local_x, proxy.local_y);
             return true;
         }
@@ -4037,7 +4043,8 @@ pub const Surface = struct {
                 break :blk true;
             },
             c.WM_LBUTTONUP => blk: {
-                if (!self.scrollbar_state.dragging and !proxy.over_band) break :blk false;
+                // Any other release over the band ends a press in the terminal.
+                if (!self.scrollbar_state.dragging) break :blk false;
                 self.handleScrollbarLeftButtonUpLocal(proxy.local_x, proxy.local_y);
                 break :blk true;
             },
@@ -4805,15 +4812,17 @@ pub const Surface = struct {
     }
 
     /// Whether the core has a press of `button` and no release. The release of
-    /// a button it does not hold has reached it already (`mouseCaptureLost`).
+    /// a button it does not hold has reached it already (`mouseCaptureLost`),
+    /// or belongs to a scrollbar drag that ended before it: the bar went away
+    /// (`setScrollbar`), or another window took the capture.
     fn coreHoldsButton(self: *const Surface, button: input.MouseButton) bool {
         return self.core_surface.mouse.click_state[@intCast(@backingInt(button))] == .press;
     }
 
     /// Something else took the mouse capture while a button was down: quick
-    /// select's overlay, another application, or the scrollbar when a drag ends
-    /// over it. The release can go there too, so the core gets it now, or it
-    /// would go on dragging with no button down.
+    /// select's overlay, another application, or the end of a scrollbar drag.
+    /// The release can go elsewhere too, so the core gets it now, or it would
+    /// go on dragging with no button down.
     pub fn mouseCaptureLost(self: *Surface) void {
         if (!self.mouse_captured) return;
         self.mouse_captured = false;
@@ -5168,6 +5177,7 @@ pub const Surface = struct {
             self.clearScrollbarMarkers();
         }
         if (!self.scrollbarScrollable()) {
+            if (self.scrollbar_state.dragging) _ = sys.ReleaseCapture();
             self.scrollbar_state = .{};
         } else {
             const now_ms = sys.GetTickCount64();
@@ -5829,6 +5839,32 @@ test "win32 a pane that loses the mouse capture gives its core the release" {
             // opens.
             _ = sys.SetCapture(surface.host.?.hwnd.?);
             try std.testing.expectEqual(input.MouseButtonState.release, core.mouse.click_state[left]);
+        }
+    }.body);
+}
+
+test "win32 a drag from the terminal keeps the mouse over the scrollbar band" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            try fixture.app.createWindow(default_title);
+            const surface = fixture.newest();
+            const hwnd = surface.hwnd.?;
+            surface.window_visible = true;
+            surface.placement.rect = .{ .left = 0, .top = 0, .right = 400, .bottom = 300 };
+            surface.placement.rect_known = true;
+            surface.scrollbar = .{ .total = 100, .offset = 80, .len = 20 };
+            defer surface.scrollbar = .zero;
+            const over_band: LPARAM = (10 << 16) | 399;
+
+            // The capture a press in the terminal takes.
+            _ = sys.SetCapture(hwnd);
+            defer _ = sys.ReleaseCapture();
+            try std.testing.expect(!surface.handleScrollbarProxyMouseMove(hwnd, over_band));
+            try std.testing.expect(!surface.handleScrollbarProxyButton(hwnd, c.WM_LBUTTONUP, over_band));
         }
     }.body);
 }

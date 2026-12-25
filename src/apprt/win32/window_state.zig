@@ -789,7 +789,7 @@ fn enterFullscreen(host: *Host) !void {
     const monitor = try windowMonitor(hwnd);
     back.monitor = monitor;
     host.top_level.fullscreen = back;
-    try applyWindowStyle(host);
+    try applyWindowStyle(host, c.WS_VISIBLE);
 
     const screen = fullscreenRect(host, monitor.info.rcMonitor);
     if (sys.SetWindowPos(
@@ -905,7 +905,7 @@ fn leaveFullscreen(host: *Host) !void {
     defer refreshBackgroundOpacity(host);
     const back = try fullscreenReturn(host.top_level.fullscreen.?, hwnd);
     host.top_level.fullscreen = null;
-    try applyWindowStyle(host);
+    try applyWindowStyle(host, c.WS_VISIBLE);
 
     // A maximized window is maximized again and given back the normal
     // rect it had before. Moving it to its maximized rect first, while
@@ -964,7 +964,7 @@ fn setDecorationsVisible(host: *Host, visible: bool) !void {
     const used_integrated_titlebar_before = host.usingIntegratedTitlebar();
     host.top_level.decorations_visible = visible;
 
-    applyWindowStyle(host) catch |err| {
+    applyDecorationStyle(host) catch |err| {
         rollbackDecorationsVisible(host, previous_visible, false);
         return err;
     };
@@ -987,7 +987,7 @@ fn setDecorationsVisible(host: *Host, visible: bool) !void {
 
 fn rollbackDecorationsVisible(host: *Host, previous_visible: bool, integrated_titlebar_changed: bool) void {
     host.top_level.decorations_visible = previous_visible;
-    applyWindowStyle(host) catch |err| {
+    applyDecorationStyle(host) catch |err| {
         log.warn("win32 decoration rollback style update failed err={}", .{err});
     };
     if (integrated_titlebar_changed) host.handleNcMouseLeave();
@@ -1075,7 +1075,7 @@ fn takeSourceState(host: *Host, pending: *const Pending) !void {
     const top_level = &host.top_level;
     top_level.fullscreen = placed.fullscreen;
 
-    try applyWindowStyle(host);
+    try applyWindowStyle(host, c.WS_VISIBLE);
     try applyTopmost(host);
     try applyBackgroundOpacity(host);
 
@@ -1108,7 +1108,32 @@ fn keepsFrameUndecorated(host: *const Host) bool {
     return undecoratedKeepsFrame(host.app.os_build, host.quick_terminal);
 }
 
-fn applyWindowStyle(host: *Host) !void {
+/// The style after a decoration change, in the state the window was in. On
+/// Windows 10 the change replaces the frame, and that style write takes the
+/// window out of its maximized state where it stands. It is maximized again,
+/// as leaving fullscreen does, because the old frame's maximized rect does
+/// not fit the new one. A minimized window has no such rect and keeps its
+/// state through the write.
+fn applyDecorationStyle(host: *Host) !void {
+    const hwnd = host.hwnd orelse return;
+    var placement: WINDOWPLACEMENT = std.mem.zeroes(WINDOWPLACEMENT);
+    placement.length = @sizeOf(WINDOWPLACEMENT);
+    // Maximizing would show a hidden window.
+    const maximized = sys.IsZoomed(hwnd) != 0 and sys.IsWindowVisible(hwnd) != 0;
+    if (maximized and sys.GetWindowPlacement(hwnd, &placement) == 0) return lastError();
+    try applyWindowStyle(host, c.WS_VISIBLE | c.WS_MINIMIZE);
+    if (!maximized or sys.IsZoomed(hwnd) != 0) return;
+    const foreground = sys.GetForegroundWindow();
+    try maximizeWithPlacement(hwnd, &placement);
+    // Maximizing activates the window, and a config reload reaches windows
+    // behind the one in use.
+    const front = foreground orelse return;
+    if (front != hwnd and sys.GetForegroundWindow() == hwnd) _ = sys.SetForegroundWindow(front);
+}
+
+/// `kept` is what the write keeps of the window's own state: `WS_VISIBLE`,
+/// and more where the caller wants it.
+fn applyWindowStyle(host: *Host, kept: u32) !void {
     const hwnd = host.hwnd orelse return;
     const keeps_frame = keepsFrameUndecorated(host);
     const current: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWL_STYLE))));
@@ -1118,7 +1143,7 @@ fn applyWindowStyle(host: *Host) !void {
     const style = hostStyle(
         host.top_level.decorations_visible or keeps_frame,
         host.top_level.isFullscreen(),
-    ) | (current & c.WS_VISIBLE);
+    ) | (current & kept);
     // On Windows 11 a decoration toggle keeps the frame, so the style is
     // already right, and writing it anyway would drop WS_MAXIMIZE: a
     // maximized window left un-maximized in its maximized rect.
@@ -4369,6 +4394,44 @@ test "win32 a background tab's config change, goto_tab and a tab click leave the
             try std.testing.expect(try app.performAction(.{ .surface = first.core() }, .goto_tab, .next));
             try std.testing.expectEqual(second, host.activeSurface().?);
             try std.testing.expectEqual(@as(?u8, null), shownAlpha(hwnd));
+        }
+    }.body);
+}
+
+test "win32 toggling decorations keeps a maximized or minimized window's state" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn normalRect(hwnd: HWND) !RECT {
+            var placement: WINDOWPLACEMENT = std.mem.zeroes(WINDOWPLACEMENT);
+            placement.length = @sizeOf(WINDOWPLACEMENT);
+            if (sys.GetWindowPlacement(hwnd, &placement) == 0) return lastError();
+            return placement.rcNormalPosition;
+        }
+
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            // Windows 11 keeps the frame and never had the fault.
+            fixture.app.os_build = 19045;
+            try fixture.app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            const hwnd = host.hwnd.?;
+
+            _ = sys.ShowWindow(hwnd, c.SW_MAXIMIZE);
+            const normal = try normalRect(hwnd);
+            for (0..2) |_| {
+                try std.testing.expect(try perform(host, pane, .toggle_window_decorations, {}));
+                try std.testing.expect(sys.IsZoomed(hwnd) != 0);
+                try std.testing.expectEqualDeep(normal, try normalRect(hwnd));
+            }
+
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWMINNOACTIVE);
+            for (0..2) |_| {
+                try std.testing.expect(try perform(host, pane, .toggle_window_decorations, {}));
+                try std.testing.expect(sys.IsIconic(hwnd) != 0);
+            }
         }
     }.body);
 }

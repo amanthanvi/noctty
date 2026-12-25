@@ -22844,11 +22844,28 @@ test "win32 undoing then redoing an in-place tab close leaves the same tab in fr
     // message commits to the model between the redo's prepare and commit.
     // The redo has to survive it, not fail with a stale revision.
     const Interleave = struct {
+        var model_alloc: ?Allocator = null;
         fn run(target: *App, pane: win32_shell.model.PaneId) !void {
             try std.testing.expect(try target.shell_runtime.focusPane(pane));
+            if (model_alloc) |alloc| target.shell_runtime.state.allocator = alloc;
         }
     };
     app.test_before_structural_shell_commit = &Interleave.run;
+
+    // A retry that runs out of memory leaves C as it was: in front on both
+    // sides, and shown.
+    try std.testing.expect(surface_c.window_visible);
+    var no_memory: [0]u8 = .{};
+    var failing = std.heap.FixedBufferAllocator.init(&no_memory);
+    const working_alloc = app.shell_runtime.state.allocator;
+    Interleave.model_alloc = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, host.applyLatestStructuralRedo());
+    app.shell_runtime.state.allocator = working_alloc;
+    Interleave.model_alloc = null;
+    try std.testing.expectEqual(@as(?*Surface, &surface_c), host.activeSurface());
+    try std.testing.expect(surface_c.window_visible);
+    try app.validateShellNativeMapping();
+
     _ = try host.applyLatestStructuralRedo();
     try std.testing.expectEqual(@as(?*Surface, &surface_d), host.activeSurface());
     try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
@@ -23378,7 +23395,10 @@ test "win32 split_create structural undo removes and redoes the split" {
     };
     app.test_before_structural_shell_commit = &FocusInterleave.run;
 
+    // A prompt of the pane goes with it into redo history.
+    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try std.testing.expect(try host.undoSplitCreateEntry(&split_create));
+    try std.testing.expect(surface_b.pending_clipboard_op == null);
     try std.testing.expectEqual(@as(?SplitTreeSurface.Node.Handle, null), host.tabs.items[0].findHandle(&surface_b));
     try std.testing.expectEqual(@as(?*Surface, &surface_a), host.tabs.items[0].focusedSurface());
     try std.testing.expect(split_create.detached);
@@ -31946,7 +31966,7 @@ fn testLayoutSaved(root: []const u8, comptime name: []const u8) !bool {
     };
 }
 
-test "win32 prompt_save_layout opens after a failed overlay control creation, which leaves no control behind" {
+test "win32 prompt_save_layout and the docked search open after a failed control creation, which leaves no control behind" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {
         const WH_CBT: c_int = 5;
@@ -32037,6 +32057,20 @@ test "win32 prompt_save_layout opens after a failed overlay control creation, wh
                 try std.testing.expect((style & c.WS_VISIBLE) != 0);
             }
             host.hideOverlay();
+
+            // The docked search guards on its edit too, which is there when
+            // the close button fails.
+            refused_id = c.SEARCH_CLOSE_ID;
+            refusals = 0;
+            if (pane.ensureSearchBarControls()) |_| {
+                return error.TestExpectedFailure;
+            } else |_| {}
+            try std.testing.expectEqual(@as(u32, 1), refusals);
+            try std.testing.expect(pane.search_bar_bg_hwnd == null);
+            try std.testing.expect(pane.search_bar_edit_hwnd == null);
+            refused_id = 0;
+            try pane.ensureSearchBarControls();
+            try std.testing.expect(pane.search_bar_close_hwnd != null);
         }
     }.body);
 }
