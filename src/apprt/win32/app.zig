@@ -14855,7 +14855,7 @@ pub const App = struct {
             try win32_program_status.writeSanitized(&body, msg, win32_program_status.max_shown_text_bytes);
         }
 
-        log.debug("program status notification tab={d} title={s}", .{ index + 1, title.buffered() });
+        log.debug("program status notification tab={d} title={f}", .{ index + 1, internal_os.redact.bytes(title.buffered()) });
         self.notifications.show(.{ .pane = surface.core().id }, title.buffered(), body.buffered());
     }
 
