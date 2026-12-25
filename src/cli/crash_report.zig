@@ -75,11 +75,12 @@ fn runInner(
     for (reports.items) |report| {
         var buf: [128]u8 = undefined;
         const now = std.Io.Timestamp.now(global.io(), .real).toNanoseconds();
-        const diff = now - report.mtime;
-        const since = if (diff <= 0) "now" else s: {
+        const since: []const u8 = if (report.mtime) |mtime| s: {
+            const diff = now - mtime;
+            if (diff <= 0) break :s "now";
             const d = Config.Duration{ .duration = @intCast(diff) };
             break :s try std.mem.print(&buf, "{f} ago", .{d.round(std.time.ns_per_s)});
-        };
+        } else "time unknown";
         try stdout.print("{s} ({s})\n", .{ report.name, since });
     }
 
@@ -87,7 +88,7 @@ fn runInner(
 }
 
 fn lt(_: void, lhs: crash.Report, rhs: crash.Report) bool {
-    return lhs.mtime > rhs.mtime;
+    return (lhs.mtime orelse 0) > (rhs.mtime orelse 0);
 }
 
 fn appendReports(

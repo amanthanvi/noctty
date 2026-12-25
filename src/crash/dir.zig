@@ -60,20 +60,21 @@ pub const ReportIterator = struct {
             const entry = try self.it.next(io) orelse return null;
             if (entry.kind != .file) continue;
 
-            const stat = dir.statFile(io, entry.name, .{}) catch |err| switch (err) {
+            const mtime: ?i128 = if (dir.statFile(io, entry.name, .{})) |stat|
+                stat.mtime.toNanoseconds()
+            else |err| switch (err) {
                 // Deleted since the directory was read.
                 error.FileNotFound => continue,
-                else => |e| return e,
+                else => null,
             };
-            return .{
-                .name = entry.name,
-                .mtime = stat.mtime.toNanoseconds(),
-            };
+            return .{ .name = entry.name, .mtime = mtime };
         }
     }
 };
 
 pub const Report = struct {
     name: []const u8,
-    mtime: i128,
+    /// Null when the file cannot be opened: on Windows, std's `statFile` opens
+    /// it for reading, which another process or its permissions can refuse.
+    mtime: ?i128,
 };

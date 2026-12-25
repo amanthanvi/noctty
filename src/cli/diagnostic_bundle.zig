@@ -467,19 +467,24 @@ test "diagnostic manifest defaults exclude sensitive data" {
     ) != null);
 }
 
-test "diagnostic crash dump copy uses canonical output path and skips a dump it cannot copy" {
+test "diagnostic crash dump copy uses canonical output path and skips a dump it cannot read" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     try tmp.dir.createDirPath(std.testing.io, "crash");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "crash/report.dmp", .data = "test dump" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "crash/blocked.dmp", .data = "blocked dump" });
-    // A directory with something in it cannot be replaced by the copy.
-    try tmp.dir.createDirPath(std.testing.io, "bundle/crash-dumps/blocked.dmp/child");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "crash/held.dmp", .data = "held dump" });
+    try tmp.dir.createDirPath(std.testing.io, "bundle");
 
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
+    // Both opens of this dump, to read its time and to copy it, are refused
+    // after std's retry of about four seconds.
+    const held_path = try std.fs.path.join(alloc, &.{ root, "crash", "held.dmp" });
+    defer alloc.free(held_path);
+    const held = try sys.HeldFile.hold(held_path, .deny_read);
+    defer held.release();
     const crash_path = try std.fs.path.join(alloc, &.{ root, "crash" });
     const output_path = try std.fs.path.join(alloc, &.{ root, "bundle" });
     defer alloc.free(output_path);
@@ -493,7 +498,7 @@ test "diagnostic crash dump copy uses canonical output path and skips a dump it 
         true,
         &writer,
     ));
-    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "Skipped crash dump blocked.dmp: "));
+    try std.testing.expectEqualStrings("Skipped crash dump held.dmp: FileBusy\n", writer.buffered());
 
     const copied = try tmp.dir.readFileAlloc(std.testing.io, "bundle/crash-dumps/report.dmp", alloc, .limited(1024));
     defer alloc.free(copied);
