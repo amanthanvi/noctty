@@ -20,7 +20,7 @@ const Key = [Hash.digest_length]u8;
 pub const filename = "font-discovery.bin";
 // Bump the format for any change to the records or inspection rules.
 // Also invalidate across upgrades (including changes to FreeType).
-const header = "noctty-fonts-v1\x00" ++ build_config.version_string ++ "\x00";
+const header = "noctty-fonts-v2\x00" ++ build_config.version_string ++ "\x00";
 const max_bytes = 8 * 1024 * 1024;
 const max_faces = 65536;
 const max_collection = 512;
@@ -176,7 +176,7 @@ fn decode(self: *Cache, data: []const u8) !void {
             return error.InvalidCache;
         remaining -= count;
         const faces = try alloc.alloc(Record, count);
-        for (faces, 0..) |*face, index| face.* = try readFace(&r, @intCast(index));
+        for (faces, 0..) |*face, index| face.* = try readFace(alloc, &r, @intCast(index));
         try self.entries.putNoClobber(alloc, key, faces);
     }
 }
@@ -251,7 +251,7 @@ const Flags = packed struct(u8) {
     typographic_style: bool,
 };
 
-fn validName(name: []const u8) bool {
+pub fn validName(name: []const u8) bool {
     if (name.len > 4096 or !std.unicode.utf8ValidateSlice(name)) return false;
     for (name) |c| if (std.ascii.isControl(c)) return false;
     return true;
@@ -263,7 +263,16 @@ fn readName(r: *std.Io.Reader) ![:0]const u8 {
     return name;
 }
 
-fn readFace(r: *std.Io.Reader, index: i32) !Record {
+fn readNames(alloc: Allocator, r: *std.Io.Reader) ![]const [:0]const u8 {
+    const count = try r.takeInt(u16, .little);
+    // Each takes at least its terminator.
+    if (count > r.bufferedLen()) return error.InvalidCache;
+    const result = try alloc.alloc([:0]const u8, count);
+    for (result) |*name| name.* = try readName(r);
+    return result;
+}
+
+fn readFace(alloc: Allocator, r: *std.Io.Reader, index: i32) !Record {
     const flags: Flags = @bitCast(try r.takeByte());
     const weight = try r.takeInt(u16, .little);
     if (weight != 0 and (weight < 100 or weight > 1000)) return error.InvalidCache;
@@ -275,6 +284,7 @@ fn readFace(r: *std.Io.Reader, index: i32) !Record {
         .full_name = try readName(r),
         .typographic_family = if (flags.typographic_family) try readName(r) else null,
         .typographic_style = if (flags.typographic_style) try readName(r) else null,
+        .localized_families = try readNames(alloc, r),
         .weight = weight,
         .monospace = flags.monospace,
         .bold = flags.bold,
@@ -318,6 +328,9 @@ fn writeFace(w: *std.Io.Writer, face: Record) !void {
         const name = maybe orelse continue;
         try w.writeAll(name[0 .. name.len + 1]);
     }
+    // A name table has at most 65535 entries.
+    try w.writeInt(u16, @intCast(face.localized_families.len), .little);
+    for (face.localized_families) |name| try w.writeAll(name[0 .. name.len + 1]);
     if (face.weight_axis) |axis| {
         try w.writeInt(i32, @intFromFloat(axis.minimum * 65536), .little);
         try w.writeInt(i32, @intFromFloat(axis.maximum * 65536), .little);
@@ -436,6 +449,7 @@ test "font cache validates collection sizes and fields even with a valid checksu
         .full_name = "Example",
         .typographic_family = null,
         .typographic_style = "Light",
+        .localized_families = &.{ "例", "예" },
         .weight = 300,
         .weight_axis = .{ .minimum = 100.5, .maximum = 700 },
         .monospace = true,
