@@ -15,7 +15,7 @@ of a nightly or of a push, is always full: it keeps its run ID, so its own faile
 finished, and a person who re-runs a push wants the full matrix.
 
 A push to main is `checks` when it merged a pull request whose head has exactly the same files, and the required gate
-(-Gate) passed on that head. Main then holds the bytes that run tested. A release preparation (one that changes
+(-Gate) passed on that head in a pull request run of this same workflow file. Main then holds the bytes that run tested. A release preparation (one that changes
 site/version.js) is always full, because release.yml needs a full run of that exact commit.
 
 Every doubt is `full`: another event, a squashed or direct push, an unreadable answer, an error. A `checks` run uploads
@@ -33,6 +33,8 @@ param(
     [datetimeoffset] $Now = [datetimeoffset]::UtcNow,
     # The required check whose pass on a pull request head covers a merge of the same files.
     [string] $Gate,
+    # This workflow, as owner/repo/.github/workflows/<file>@<ref>: a gate of the same name from another file does not count.
+    [string] $WorkflowRef = $env:GITHUB_WORKFLOW_REF,
     # Dot-source for the functions only.
     [switch] $LibraryOnly
 )
@@ -53,17 +55,26 @@ function Get-CiMerge {
 
 # The scope of a push to main. $Merge is Get-CiMerge's answer.
 function Get-CiPushScope {
-    param([string] $Repository, [string] $Gate, [string] $RunAttempt, [object] $Merge, [Parameter(Mandatory)] [scriptblock] $Api)
+    param([string] $Repository, [string] $Gate, [string] $WorkflowRef, [string] $RunAttempt, [object] $Merge, [Parameter(Mandatory)] [scriptblock] $Api)
 
     if ([string]::IsNullOrWhiteSpace($Gate)) { return @{ Scope = 'full'; Reason = 'no gate to look up' } }
+    if ($WorkflowRef -cnotmatch '/(?<path>\.github/workflows/(?<file>[A-Za-z0-9._-]+))@') { return @{ Scope = 'full'; Reason = 'this workflow file is unknown' } }
+    $workflow = @{ File = $Matches.file; Path = $Matches.path }
     if ($RunAttempt -cne '1') { return @{ Scope = 'full'; Reason = "attempt '$RunAttempt' of this run" } }
     if ($null -eq $Merge) { return @{ Scope = 'full'; Reason = 'not a merge commit' } }
     if ($Merge.Release) { return @{ Scope = 'full'; Reason = 'a release preparation' } }
     if (-not $Merge.SameTree) { return @{ Scope = 'full'; Reason = 'main moved since the pull request branched' } }
+    $runs = & $Api "repos/$Repository/actions/workflows/$($workflow.File)/runs?event=pull_request&head_sha=$($Merge.Head)&per_page=100"
+    $suites = @($runs.workflow_runs | Where-Object {
+            $null -ne $_ -and $_.path -ceq $workflow.Path -and $_.event -ceq 'pull_request' -and $_.head_sha -ceq $Merge.Head
+        } | ForEach-Object { [long] $_.check_suite_id })
+    if ($suites.Count -eq 0) { return @{ Scope = 'full'; Reason = "no pull request run of $($workflow.File) on the head" } }
     $listing = & $Api "repos/$Repository/commits/$($Merge.Head)/check-runs?check_name=$([uri]::EscapeDataString($Gate))&filter=latest&per_page=100"
-    # The newest one from GitHub Actions, the app the ruleset names (15368), under exactly the gate's name.
+    # The newest one those runs reported through GitHub Actions, the app the ruleset names (15368), under exactly the
+    # gate's name.
     $last = @($listing.check_runs | Where-Object {
-            $null -ne $_ -and $_.name -ceq $Gate -and $_.head_sha -ceq $Merge.Head -and $_.app.id -eq 15368
+            $null -ne $_ -and $_.name -ceq $Gate -and $_.head_sha -ceq $Merge.Head -and $_.app.id -eq 15368 -and
+            [long] $_.check_suite.id -in $suites
         } | Sort-Object { [long] $_.id } -Descending) | Select-Object -First 1
     if ($null -eq $last) { return @{ Scope = 'full'; Reason = "no '$Gate' on the pull request head" } }
     if ($last.status -cne 'completed' -or $last.conclusion -cne 'success') { return @{ Scope = 'full'; Reason = "'$Gate' on the pull request head is $($last.status) $($last.conclusion)" } }
@@ -107,7 +118,7 @@ $api = {
 }
 try {
     $decision = if ($EventName -ceq 'push') {
-        Get-CiPushScope -Repository $Repository -Gate $Gate -RunAttempt $RunAttempt -Merge (Get-CiMerge -Sha $Sha) -Api $api
+        Get-CiPushScope -Repository $Repository -Gate $Gate -WorkflowRef $WorkflowRef -RunAttempt $RunAttempt -Merge (Get-CiMerge -Sha $Sha) -Api $api
     }
     else {
         Get-CiRunScope -EventName $EventName -Repository $Repository -Sha $Sha -RunId $RunId -RunAttempt $RunAttempt -Now $Now -Api $api

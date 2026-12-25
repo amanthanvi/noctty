@@ -167,9 +167,14 @@ Assert-True ($scopeCalls.Count -gt 0 -and $scopeCalls[0] -clike "repos/owner/rep
 $pushHead = 'c' * 40
 $pushMerge = @{ Head = $pushHead; SameTree = $true; Release = $false }
 function New-GateRun {
-    param([string] $Conclusion = 'success', [string] $Name = 'The Gate', [string] $Status = 'completed', [long] $Id = 5, [int] $App = 15368, [string] $Head = $pushHead)
-    return [pscustomobject]@{ id = $Id; name = $Name; status = $Status; conclusion = $Conclusion; head_sha = $Head; app = [pscustomobject]@{ id = $App } }
+    param([string] $Conclusion = 'success', [string] $Name = 'The Gate', [string] $Status = 'completed', [long] $Id = 5, [int] $App = 15368, [string] $Head = $pushHead, [long] $Suite = 70)
+    return [pscustomobject]@{ id = $Id; name = $Name; status = $Status; conclusion = $Conclusion; head_sha = $Head; app = [pscustomobject]@{ id = $App }; check_suite = [pscustomobject]@{ id = $Suite } }
 }
+function New-PullRun {
+    param([long] $Suite = 70, [string] $Path = '.github/workflows/gate.yml', [string] $Event = 'pull_request', [string] $Head = $pushHead)
+    return [pscustomobject]@{ check_suite_id = $Suite; path = $Path; event = $Event; head_sha = $Head }
+}
+$pushRef = 'owner/repo/.github/workflows/gate.yml@refs/heads/main'
 foreach ($case in @(
         @{ Name = 'the gate passed on the same files'; Merge = $pushMerge; Checks = @((New-GateRun)); Expect = 'checks' }
         @{ Name = 'a re-run'; Attempt = '2'; Merge = $pushMerge; Checks = @((New-GateRun)); Expect = 'full' }
@@ -183,12 +188,24 @@ foreach ($case in @(
         @{ Name = 'the gate still runs'; Merge = $pushMerge; Checks = @((New-GateRun $null -Status 'in_progress')); Expect = 'full' }
         @{ Name = 'another app reports the name'; Merge = $pushMerge; Checks = @((New-GateRun -App 1)); Expect = 'full' }
         @{ Name = 'the gate of another commit'; Merge = $pushMerge; Checks = @((New-GateRun -Head ('d' * 40))); Expect = 'full' }
+        @{ Name = 'another workflow reports the name'; Merge = $pushMerge; Checks = @((New-GateRun -Suite 71)); Expect = 'full' }
+        @{ Name = 'another workflow passes after this one failed'; Merge = $pushMerge; Checks = @((New-GateRun 'failure'), (New-GateRun -Id 6 -Suite 71)); Expect = 'full' }
+        @{ Name = 'another workflow fails after this one passed'; Merge = $pushMerge; Checks = @((New-GateRun), (New-GateRun 'failure' -Id 6 -Suite 71)); Expect = 'checks' }
+        @{ Name = 'no pull request run'; Merge = $pushMerge; Checks = @((New-GateRun)); Runs = @(); Expect = 'full' }
+        @{ Name = 'a run of another file'; Merge = $pushMerge; Checks = @((New-GateRun)); Runs = @((New-PullRun -Path '.github/workflows/other.yml')); Expect = 'full' }
+        @{ Name = 'a run of another event'; Merge = $pushMerge; Checks = @((New-GateRun)); Runs = @((New-PullRun -Event 'schedule')); Expect = 'full' }
+        @{ Name = 'a run of another commit'; Merge = $pushMerge; Checks = @((New-GateRun)); Runs = @((New-PullRun -Head ('d' * 40))); Expect = 'full' }
+        @{ Name = 'an unknown workflow file'; Ref = 'gate.yml'; Merge = $pushMerge; Checks = @((New-GateRun)); Expect = 'full' }
     )) {
     $listing = [pscustomobject]@{ check_runs = $case.Checks }
-    $found = (Get-CiPushScope -Repository 'owner/repo' -Gate 'The Gate' -RunAttempt $(if ($case.Attempt) { $case.Attempt } else { '1' }) -Merge $case.Merge -Api { param($Path) $listing }.GetNewClosure()).Scope
+    $pullRuns = [pscustomobject]@{ workflow_runs = $(if ($case.ContainsKey('Runs')) { $case.Runs } else { @((New-PullRun)) }) }
+    $caseRef = if ($case.Ref) { $case.Ref } else { $pushRef }
+    $found = (Get-CiPushScope -Repository 'owner/repo' -Gate 'The Gate' -WorkflowRef $caseRef -RunAttempt $(if ($case.Attempt) { $case.Attempt } else { '1' }) -Merge $case.Merge -Api {
+            param($Path) if ($Path -clike 'repos/owner/repo/actions/workflows/gate.yml/runs?event=pull_request&*') { $pullRuns } elseif ($Path -clike '*/check-runs?*') { $listing } else { throw "unexpected lookup $Path" }
+        }.GetNewClosure()).Scope
     Assert-True ($found -ceq $case.Expect) "Push scope case '$($case.Name)': expected $($case.Expect), found $found."
 }
-Assert-True ((Get-CiPushScope -Repository 'owner/repo' -Gate '' -Merge $pushMerge -Api { param($Path) throw 'no lookup without a gate' }).Scope -ceq 'full') 'A push without a gate to look up must stay full.'
+Assert-True ((Get-CiPushScope -Repository 'owner/repo' -Gate '' -WorkflowRef $pushRef -RunAttempt '1' -Merge $pushMerge -Api { param($Path) throw 'no lookup without a gate' }).Scope -ceq 'full') 'A push without a gate to look up must stay full.'
 # Get-CiMerge on real commits: a clean merge, a merge after main moved, a release preparation, and a plain commit.
 $mergeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("noctty-ci-merge-$([guid]::NewGuid().ToString('N'))")
 try {
