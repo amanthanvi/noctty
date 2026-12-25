@@ -81,13 +81,12 @@ test "unicode props: tables match uucode" {
     const testing = std.testing;
     const table = @import("props_table.zig").table;
 
-    const min = 0xFF + 1; // start outside ascii
-    const max = std.math.maxInt(u21) + 1;
-    for (min..max) |cp| {
+    for (0..std.math.maxInt(u21) + 1) |cp| {
         const t = table.get(@intCast(cp));
         const uu = get(@intCast(cp));
         if (!t.eql(uu)) {
-            std.log.warn("mismatch cp=U+{x} t={f} uu={f}", .{ cp, t, uu });
+            // Regenerate generated_props.zig: -Demit-unicode-table-gen=true.
+            std.debug.print("mismatch cp=U+{x} t={f} uu={f}\n", .{ cp, t, uu });
             try testing.expect(false);
         }
     }

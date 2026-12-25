@@ -59,7 +59,8 @@ test "unicode symbols: tables match uucode" {
             uucode.get(.is_symbol, @intCast(cp));
 
         if (t != uu) {
-            std.log.warn("mismatch cp=U+{x} t={} uu={}", .{ cp, t, uu });
+            // Regenerate generated_symbols.zig: -Demit-unicode-table-gen=true.
+            std.debug.print("mismatch cp=U+{x} t={} uu={}\n", .{ cp, t, uu });
             try testing.expect(false);
         }
     }
