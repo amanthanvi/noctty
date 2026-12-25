@@ -14065,7 +14065,7 @@ pub fn writeImeWindowFormsTrace(
 
     const io = global.io();
     const file = std.Io.Dir.createFileAbsolute(io, trace_path, .{ .truncate = true }) catch |err| {
-        log.warn("win32 IME form trace create failed path={s} err={}", .{ trace_path, err });
+        log.warn("win32 IME form trace create failed path={f} err={}", .{ internal_os.redact.bytes(trace_path), err });
         return;
     };
     defer file.close(io);
@@ -14112,11 +14112,11 @@ pub fn writeImeWindowFormsTrace(
             },
         },
     }, .{})}) catch |err| {
-        log.warn("win32 IME form trace write failed path={s} err={}", .{ trace_path, err });
+        log.warn("win32 IME form trace write failed path={f} err={}", .{ internal_os.redact.bytes(trace_path), err });
         return;
     };
     stream.flush() catch |err| {
-        log.warn("win32 IME form trace flush failed path={s} err={}", .{ trace_path, err });
+        log.warn("win32 IME form trace flush failed path={f} err={}", .{ internal_os.redact.bytes(trace_path), err });
         return;
     };
 }
