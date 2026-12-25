@@ -10,7 +10,7 @@ Invoke-ContractTable -Contracts @(
         Content = {
             $testWorkflowText
         }
-        Pattern = '(?ms)^on:\s+push:\s+branches: \[main\]\s+pull_request:\s+types: \[opened, synchronize, reopened, ready_for_review\]\s'
+        Pattern = '(?ms)^on:\s+push:\s+branches: \[main\]\s+pull_request:\s+types:\s+- opened\s+- synchronize\s+- reopened\s+- ready_for_review\s'
         Kind = 'Text'
         Description = 'push CI is main-only while pull-request CI remains enabled'
     }
@@ -92,7 +92,7 @@ function Test-ThreadGateWorkflowSplit {
     if ($TestText -match '(?m)^  selftest-(?:full|appending):' -or
         $SelftestText -notmatch '(?ms)^on:\s+workflow_dispatch:\s+pull_request:\s+paths:\s+- "ci/\*\*"\s+- "\.github/workflows/test\.yml"\s+- "\.github/workflows/thread-gate-selftest\.yml"' -or
         # A draft runs neither long job; marking it ready does.
-        $SelftestText -notmatch '(?m)^    types: \[opened, synchronize, reopened, ready_for_review\]\s*$' -or
+        $SelftestText -notmatch '(?m)^    types:\r?\n      - opened\r?\n      - synchronize\r?\n      - reopened\r?\n      - ready_for_review\r?\n' -or
         [regex]::Matches($SelftestText, '(?m)^    if: github\.event\.pull_request\.draft != true\s*$').Count -ne 2 -or
         $SelftestText -match '(?m)^  push:' -or
         # No schedule until the jobs are sharded: neither finishes within a hosted job's limit (lead, 2026-11-22).
@@ -147,7 +147,8 @@ $selftestSplitControls = @(
     @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace('github.event.pull_request.number', 'github.ref_name') },
     @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace('actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548', 'actions/setup-python@v6') },
     @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace('timeout-minutes: 185', 'timeout-minutes: 8') },
-    @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace(', ready_for_review', '') },
+    @{ TestText = $testWorkflowText; SelftestText = ($selftestWorkflowText -replace '(?m)^      - ready_for_review\r?\n', '') },
+    @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace('    if: github.event.pull_request.draft != true', '    if: true') },
     @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace("if: steps.select.outputs.enabled == 'true'", 'if: always()') }
 )
 foreach ($mutation in $selftestSplitControls) {
@@ -535,6 +536,36 @@ $knownFlags = & {
     . (Join-Path $repoRoot 'scripts\ci-changed-paths.ps1') -LibraryOnly
     @((Get-CiJobFlags -Selection (New-CiSelection $true)).Keys)
 }
+# A draft runs a reduced set: the path filter step gets the draft value, and marking the pull request ready starts a
+# run of its own. Without the second, a ready pull request would wait for its required check for ever.
+function Test-DraftScope {
+    param([Parameter(Mandatory)] [string] $Text)
+
+    try {
+        $job = Get-YamlJobText -Content $Text -Name 'changes' -Source 'draft scope'
+        $step = Get-YamlJobStepBlock -JobText $job -Name 'Decide which jobs the change needs' -Source 'draft scope'
+    }
+    catch { return $false }
+    return $step -match '(?m)^          PR_DRAFT: \$\{\{ github\.event\.pull_request\.draft \}\}\s*$' -and
+        $Text -match '(?m)^  pull_request:\r?\n    types:\r?\n      - opened\r?\n      - synchronize\r?\n      - reopened\r?\n      - ready_for_review\r?\n'
+}
+$draftMutations = 0
+foreach ($drafted in @(@{ Workflow = $testWorkflow; Text = $testWorkflowText }, @{ Workflow = $windowsArmWorkflow; Text = $windowsArmWorkflowText })) {
+    if (-not (Test-DraftScope -Text $drafted.Text)) {
+        throw "$($drafted.Workflow): the path filter must know a draft, and marking a draft ready must start a run."
+    }
+    foreach ($mutation in @(
+            ($drafted.Text -replace '(?m)^          PR_DRAFT: .*\r?\n', '')
+            $drafted.Text.Replace('PR_DRAFT: ${{ github.event.pull_request.draft }}', "PR_DRAFT: 'false'")
+            ($drafted.Text -replace '(?m)^      - ready_for_review\r?\n', '')
+            ($drafted.Text -replace '(?m)^      - synchronize\r?\n', '')
+        )) {
+        if ($mutation -ceq $drafted.Text -or (Test-DraftScope -Text $mutation)) { throw "$($drafted.Workflow): the draft scope contract accepted a mutation." }
+        $draftMutations++
+    }
+}
+Write-Host "Draft scope: $draftMutations/$draftMutations mutations rejected"
+
 foreach ($gated in @(
         @{ Workflow = $testWorkflow; Text = $testWorkflowText; Gate = 'windows'; GateName = '${{ github.event.pull_request.draft && ''Windows Build And Tests (draft)'' || ''Windows Build And Tests'' }}'
             # The one filtered job the required gate leaves out: the
@@ -544,11 +575,9 @@ foreach ($gated in @(
     )) {
     $changesJob = Get-YamlJobText -Content $gated.Text -Name 'changes' -Source $gated.Workflow
     if ($changesJob -notmatch '(?m)^\s+run: \./scripts/ci-changed-paths\.ps1 -EventName \$env:EVENT_NAME -BaseSha \$env:BASE_SHA -HeadSha \$env:HEAD_SHA\s*$' -or
-        $changesJob -notmatch '(?m)^          PR_DRAFT: \$\{\{ github\.event\.pull_request\.draft \}\}\s*$' -or
-        $gated.Text -notmatch '(?m)^    types: \[opened, synchronize, reopened, ready_for_review\]\s*$' -or
         $changesJob -notmatch '(?m)^\s+fetch-depth: 0\s*$' -or
         $changesJob -notmatch '(?m)^    runs-on: ubuntu-') {
-        throw "$($gated.Workflow): the changes job must run the path filter on a full-history checkout, know a draft, and run again when a draft becomes ready."
+        throw "$($gated.Workflow): the changes job must run the path filter on a full-history checkout."
     }
     $outputNames = @([regex]::Matches($changesJob, '(?m)^      (\w+): \$\{\{ steps\.filter\.outputs\.(\w+) \}\}\s*$') | ForEach-Object {
             if ($_.Groups[1].Value -cne $_.Groups[2].Value) { throw "$($gated.Workflow): changes output '$($_.Groups[1].Value)' reads '$($_.Groups[2].Value)'." }

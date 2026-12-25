@@ -39,7 +39,7 @@ $guiHiddenProblems = & {
             if ([regex]::Matches($JobText, '(?m)^      - name:[ \t]+' + [regex]::Escape($Name) + '[ \t]*\r?$').Count -ne 1) { return $null }
             return Get-YamlStepBlock -Content $JobText -Name $Name -Source "gui-hidden.yml :: $Job"
         }
-        & $need '(?m)^on:\r?\n  push:\r?\n    branches: \[main\]\r?\n  pull_request:\r?\n    types: \[opened, synchronize, reopened, ready_for_review\]\r?\n  schedule:\r?\n    - cron: "[0-9 *]+"\r?\n  workflow_dispatch:\r?\n    inputs:\r?\n      soak_seconds:\r?\n' 'triggers on push to main, every pull request (and again when a draft becomes ready), a schedule and dispatch with soak_seconds'
+        & $need '(?m)^on:\r?\n  push:\r?\n    branches: \[main\]\r?\n  pull_request:\r?\n    types:\r?\n      - opened\r?\n      - synchronize\r?\n      - reopened\r?\n      - ready_for_review\r?\n  schedule:\r?\n    - cron: "[0-9 *]+"\r?\n  workflow_dispatch:\r?\n    inputs:\r?\n      soak_seconds:\r?\n' 'triggers on push to main, every pull request (and again when a draft becomes ready), a schedule and dispatch with soak_seconds'
         if ($Text -match '(?m)^\s*(?:paths|paths-ignore|branches-ignore)\s*:') { $found.Add('gui-hidden.yml: no paths, paths-ignore or branches-ignore filter (PKG-65: a skipped workflow leaves a required check pending)') }
         & $need '(?m)^permissions:\r?\n  contents: read\r?\n\r?\n' 'top-level permissions are contents: read alone'
         if ([regex]::Matches($Text, '(?m)^\s*[a-z-]+: write\s*$').Count -ne 0 -or [regex]::Matches($Text, '(?m)^\s*permissions:').Count -ne 1) { $found.Add('gui-hidden.yml: no other permissions block and no write permission') }
@@ -65,6 +65,7 @@ $guiHiddenProblems = & {
         if ($changes -match '(?m)^    (?:if|needs|continue-on-error):') { $found.Add('gui-hidden.yml: changes always runs, on its own') }
         $filter = Get-YamlStepBlock -Content $changes -Name 'Decide whether the change needs the GUI suite' -Source 'gui-hidden.yml :: changes'
         if ($filter -notmatch '(?m)^        id: filter\s*$' -or $filter -notmatch '(?m)^        run: \./scripts/ci-gui-selection\.ps1 -EventName \$env:EVENT_NAME -BaseSha \$env:BASE_SHA -HeadSha \$env:HEAD_SHA\s*$') { $found.Add('gui-hidden.yml: the filter step runs scripts/ci-gui-selection.ps1 with the event, base and head') }
+        if ($filter -notmatch '(?m)^          PR_DRAFT: \$\{\{ github\.event\.pull_request\.draft \}\}\s*$') { $found.Add('gui-hidden.yml: the filter step knows a draft') }
         $tests = Get-YamlStepBlock -Content $changes -Name 'GUI selection tests (walker, selection)' -Source 'gui-hidden.yml :: changes'
         if ($tests -notmatch '(?m)^        run: \./test/windows/gui-hidden-scripts\.ps1\s*$' -or $tests -match '(?m)^        (?:if|continue-on-error):') { $found.Add('gui-hidden.yml: changes runs test/windows/gui-hidden-scripts.ps1 unconditionally') }
         # A failed changes job keeps the suite from starting, so changes publishes and uploads the error result itself,
@@ -186,8 +187,9 @@ $guiHiddenProblems = & {
     $testText = [IO.File]::ReadAllText($testWorkflowPath)
     foreach ($problem in (Get-GuiHiddenWorkflowProblems $workflowText $testText)) { $problems.Add($problem) }
     $workflowControls = @(
-        @{ Name = 'a workflow-level paths filter'; Old = "  pull_request:`n    types: [opened, synchronize, reopened, ready_for_review]`n"; New = "  pull_request:`n    types: [opened, synchronize, reopened, ready_for_review]`n    paths: ['src/**']`n" }
-        @{ Name = 'no run when a draft becomes ready'; Old = ', ready_for_review]'; New = ']' }
+        @{ Name = 'a workflow-level paths filter'; Old = "      - ready_for_review`n"; New = "      - ready_for_review`n    paths: ['src/**']`n" }
+        @{ Name = 'no run when a draft becomes ready'; Old = "      - ready_for_review`n"; New = '' }
+        @{ Name = 'a selection that does not know a draft'; Old = "          PR_DRAFT: `${{ github.event.pull_request.draft }}`n"; New = '' }
         @{ Name = 'a log directory in the upload'; Old = "            `${{ runner.temp }}/gui-hidden/receipts/**`n"; New = "            `${{ runner.temp }}/gui-hidden/receipts/**`n            `${{ runner.temp }}/gui-hidden-work/**/logs/**`n" }
         @{ Name = 'the retention dropped'; Old = "          retention-days: 90`n"; New = '' }
         @{ Name = 'a shorter retention'; Old = 'retention-days: 90'; New = 'retention-days: 14' }

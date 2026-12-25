@@ -235,6 +235,7 @@ $flags = Get-CiJobFlags -Selection $selection
 if ($EventName -ceq 'pull_request' -and $Draft -ceq 'true') {
     Write-Host 'Draft: only the x64 tests stay on. Marking the pull request ready runs the rest.'
     $flags = Select-CiDraftFlags -Flags $flags
+    if ($env:GITHUB_STEP_SUMMARY) { Add-CiFileLine -Path $env:GITHUB_STEP_SUMMARY -Line @('', 'Draft: of the compiled jobs, only the x64 tests can run. Marking the pull request ready runs the rest.', '') }
 }
 foreach ($name in $flags.Keys) { Write-CiOutput -Name $name -Value $flags[$name].ToString().ToLowerInvariant() }
 # A failed `git diff` was handled above (everything runs), but Actions ends a pwsh

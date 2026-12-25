@@ -236,7 +236,12 @@ $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $gui = $true
 $reason = "event '$EventName' runs the suite"
 try {
-    if ($script:CiGuiArguments.PathsGiven) {
+    if ($EventName -ceq 'pull_request' -and $env:PR_DRAFT -ceq 'true') {
+        $gui = $false
+        $reason = 'a draft pull request waits until it is ready'
+        if ($env:GITHUB_STEP_SUMMARY) { Add-CiFileLine -Path $env:GITHUB_STEP_SUMMARY -Line @('### Hidden-desktop GUI suite', '', "gui=false ($reason).", '') }
+    }
+    elseif ($script:CiGuiArguments.PathsGiven) {
         $priorRefs = $(if (-not [string]::IsNullOrWhiteSpace($BaseSha) -and -not [string]::IsNullOrWhiteSpace($HeadSha)) { Get-CiGuiPriorRefs -RepoRoot $repoRoot -Base $BaseSha -Head $HeadSha } else { @($BaseSha) })
         $list = Get-CiGuiList -RepoRoot $repoRoot -BaseRef $priorRefs
         $gui = Get-CiGuiSelection -ChangedPaths $Paths -GuiList $list
@@ -266,11 +271,6 @@ catch {
     Write-Warning "Could not decide from the diff ($($_.Exception.Message)); running the GUI suite."
     $gui = $true
     $reason = 'selection unavailable'
-}
-
-if ($EventName -ceq 'pull_request' -and $env:PR_DRAFT -ceq 'true') {
-    $gui = $false
-    $reason = 'a draft pull request waits until it is ready'
 }
 
 Write-Host "GUI suite selection ($reason)"

@@ -4,7 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
@@ -868,9 +872,9 @@ jobs:
   # request can need, so this one check covers them (the experimental ConPTY
   # probes, and the report-only and dispatch-only jobs, aside).
   windows:
+    name: ${{ github.event.pull_request.draft && 'Windows Build And Tests (draft)' || 'Windows Build And Tests' }}
     # A draft reports under another name, so the required check stays unreported
     # and nothing can merge on the reduced run.
-    name: ${{ github.event.pull_request.draft && 'Windows Build And Tests (draft)' || 'Windows Build And Tests' }}
     needs:
       [
         changes,

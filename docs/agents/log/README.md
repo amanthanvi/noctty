@@ -575,7 +575,8 @@ Each item names an area file and the paths and symbols its entries cover.
   of an action's buffered stdout: `src/cli/list_colors.zig`, listing font
   names in `src/cli/list_fonts.zig`) and the
   `noctty.com` wrapper.
-- [build-release-ci.md](build-release-ci.md): `build.zig`
+- [build-release-ci.md](build-release-ci.md): what a draft pull request runs
+  (`Select-CiDraftFlags`), `build.zig`
   (including the `bench:*` steps' `addBenchCoreImport`, and the test
   executable's mode, `-Dtest-optimize` through `Config.testModule`) and
   resources, Zig 0.17's build graph (the configure process, its cache and
