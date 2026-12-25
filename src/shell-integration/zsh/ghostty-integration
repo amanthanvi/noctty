@@ -344,7 +344,7 @@ _ghostty_deferred_init() {
 
         # Install terminfo on remote host if needed
         if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-terminfo* ]]; then
-          local ssh_user ssh_hostname
+          local ssh_key ssh_value ssh_user ssh_hostname
 
           while IFS=' ' read -r ssh_key ssh_value; do
             case "$ssh_key" in

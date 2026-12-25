@@ -159,7 +159,7 @@ if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
 
     # Install terminfo on remote host if needed
     if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-terminfo* ]]; then
-      builtin local ssh_user ssh_hostname
+      builtin local ssh_key ssh_value ssh_user ssh_hostname
 
       while IFS=' ' read -r ssh_key ssh_value; do
         case "$ssh_key" in
