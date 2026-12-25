@@ -367,7 +367,7 @@ $cases = @(
     @(201, 415, 'Edit', 'Window padding X', 'Window padding X (left/right or single value)', 'new terminal'),
     @(201, 416, 'Edit', 'Window padding Y', 'Window padding Y (top/bottom or single value)', 'new terminal'),
     @(201, 411, 'ComboBox', 'Window padding balance', 'Window padding balance', 'new terminal'),
-    @(201, 410, 'CheckBox', 'Background blur (not supported on Windows)', $null, 'save'),
+    @(201, 410, 'CheckBox', 'Background blur (Win 11 22H2+)', $null, 'save'),
     @(202, 401, 'Edit', 'Scrollback limit', 'Scrollback limit (bytes; 0 = off; new terminals only)', 'new terminal'),
     @(202, 403, 'ComboBox', 'Close confirmation', 'Close confirmation', 'save'),
     @(202, 404, 'ComboBox', 'Copy on select', 'Copy on select', 'save'),
@@ -519,7 +519,7 @@ try {
                     $cueChecks++
                     if ($case[1] -eq 401) { $absentCueChecks++ }
                 }
-                $disabled = $case[1] -eq 410
+                $disabled = $case[1] -eq 410 -and [Environment]::OSVersion.Version.Build -lt 22621
                 Assert-Contract ([Set91.Native]::IsWindowEnabled($hwnd) -eq (-not $disabled)) "Wrong native enablement: $($case[1])"
                 [void][Set91.Native]::Send($viewport, 0x115, 6, 0)
                 if ([Set91.Native]::FullyClipped($hwnd, $viewport)) {
@@ -537,11 +537,7 @@ try {
                 if ($case[2] -ne 'Button') {
                     Assert-Contract (-not [string]::IsNullOrWhiteSpace([string]$observed.helpText)) "Descriptor HelpText missing: $($case[1])"
                     Assert-Contract ($observed.helpText.Length -gt 30) "Descriptor HelpText lacks field explanation: $($case[1])"
-                    if ($disabled) {
-                        Assert-Contract ($observed.helpText -match 'not supported on Windows') "Unsupported reason absent from HelpText: $($case[1])"
-                    } else {
-                        Assert-Contract ($observed.helpText -match [regex]::Escape($case[5])) "Saved-apply policy absent from HelpText: $($case[1])"
-                    }
+                    Assert-Contract ($observed.helpText -match [regex]::Escape($case[5])) "Saved-apply policy absent from HelpText: $($case[1])"
                     if ($helpPromises.ContainsKey($case[1])) {
                         foreach ($promise in $helpPromises[$case[1]]) {
                             Assert-Contract ($observed.helpText -match $promise) "Unit/range/help promise absent: $($case[1]) / $promise"

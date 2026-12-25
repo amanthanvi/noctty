@@ -1084,14 +1084,14 @@ palette: Palette = .{},
 /// 0.999 up counts as opaque). With the default OpenGL renderer only the
 /// terminal background is translucent: text, the tab strip, the title bar
 /// and the other window chrome stay solid, and what is behind the window
-/// shows through unblurred. A window with a pane on the Direct3D 11 beta
-/// (`renderer = d3d11`), which presents with its alpha ignored, fades as a
-/// whole instead, text and chrome included, as a layered window; once every
-/// pane of it runs OpenGL (a D3D11 pane can fall back), only its background
-/// is translucent. At 0 the window chrome's own background between and
-/// around the panes keeps 1/255 of its color: effectively, not exactly,
-/// transparent. High Contrast shows every window opaque, and
-/// `background-blur` has no effect (see below).
+/// shows through, blurred only with `background-blur`. A window with a pane
+/// on the Direct3D 11 beta (`renderer = d3d11`), which presents with its
+/// alpha ignored, fades as a whole instead, text and chrome included, as a
+/// layered window; once every pane of it runs OpenGL (a D3D11 pane can fall
+/// back), only its background is translucent. At 0 the window chrome's own
+/// background between and around the panes keeps 1/255 of its color:
+/// effectively, not exactly, transparent. High Contrast shows every window
+/// opaque.
 @"background-opacity": f64 = 1.0,
 
 /// Applies background opacity to cells with an explicit background color
@@ -1125,12 +1125,17 @@ palette: Palette = .{},
 ///     reasonable for a good looking blur. Higher blur intensities may
 ///     cause strange rendering and performance issues.
 ///
-/// In the Windows-only fork this setting is accepted but has no effect on
-/// any Windows build, and enabling it logs a warning. noctty asks DWM for no
-/// backdrop material such as Mica or Acrylic, so the background
-/// `background-opacity` makes translucent shows what is behind the window
-/// unblurred (and a window with a Direct3D 11 pane fades as a whole), and
-/// blur intensities are ignored along with the rest of the setting.
+/// On Windows this needs Windows 11 22H2 (build 22621) or later and the
+/// OpenGL renderer; an older Windows logs a warning, and a window with a
+/// Direct3D 11 pane fades without blur. Windows draws the blur, its Desktop
+/// Acrylic material: it picks the intensity, so every positive value means
+/// `true`, and adds a tint of its own to what shows through.
+///
+/// With blur on, the window is not see-through while it is not focused:
+/// Windows shows a solid color instead of the blur, and nothing behind the
+/// window shows. Windows does the same while Transparency effects are off,
+/// in battery saver and on low-end hardware. With blur off, the window stays
+/// see-through in all of these.
 @"background-blur": BackgroundBlur = .false,
 
 /// The opacity level (opposite of transparency) of an unfocused split.
@@ -12901,9 +12906,7 @@ pub const BackgroundBlur = union(enum) {
         };
     }
 
-    /// Windows has no blur mechanism at all (see the `background-blur` docs),
-    /// so this only answers whether the user asked for blur; any positive
-    /// radius means the same thing as `true`.
+    /// Windows chooses Acrylic intensity; every positive radius enables it.
     pub fn win32BlurRequested(self: BackgroundBlur) bool {
         return self.enabled();
     }

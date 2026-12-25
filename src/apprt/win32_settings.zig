@@ -1534,7 +1534,6 @@ const text_status_index = 2;
 const text_help_index = 3;
 const text_first_label_index = 4;
 const settings_text_count = text_first_label_index + settings_label_specs.len;
-const background_blur_label = field_model.descriptor(.background_blur).nativeNames().?.caption.?;
 
 const FormItem = struct {
     control_index: usize,
@@ -3506,10 +3505,10 @@ pub const SettingsWindow = struct {
 
     /// Whether `row`'s draft differs from its default, as the app takes both
     /// (`effectiveSettingValue`: the copies are of a finalized config, the
-    /// defaults are not). A row that cannot be reset (Windows does not support
-    /// it) is never marked.
+    /// defaults are not). A row that cannot be reset (this Windows build does
+    /// not support it) is never marked.
     fn rowDiffersFromDefault(self: *const SettingsWindow, comptime row: field_model.FormField) bool {
-        if (comptime !row.resettable()) return false;
+        if (!row.descriptor.support.availableOn(self.handle.os_build)) return false;
         const pending = if (self.pending) |*config| config else return false;
         const defaults = if (self.defaults) |*config| config else return false;
         if (comptime row.field) |field| return !settingValueEql(
@@ -3530,7 +3529,7 @@ pub const SettingsWindow = struct {
     /// differs from the default, or it holds text not staged yet (a number
     /// half typed, a font list being typed) that a reset throws away.
     fn rowNeedsReset(self: *const SettingsWindow, comptime row: field_model.FormField) bool {
-        if (comptime !row.resettable()) return false;
+        if (!row.descriptor.support.availableOn(self.handle.os_build)) return false;
         if (self.rowDiffersFromDefault(row)) return true;
         if (comptime row.field) |field| {
             inline for (comptime std.enums.values(RawScalarField)) |raw| {
@@ -3883,10 +3882,8 @@ pub const SettingsWindow = struct {
                 row.top = @min(row.top, label_rect.top);
             };
             row.left -= self.px(settings_marker_gap + settings_marker_width);
-            if (resettable_rows[item.control_index]) {
-                const end = childRectIn(viewport, self.rowEnd(item.control_index) orelse control) orelse row;
-                row.right = @max(row.right, end.right) + self.px(settings_reset_gap + settings_reset_width);
-            }
+            const end = childRectIn(viewport, self.rowEnd(item.control_index) orelse control) orelse row;
+            row.right = @max(row.right, end.right) + self.px(settings_reset_gap + settings_reset_width);
             if (point.x >= row.left and point.x < row.right and point.y >= row.top and point.y < row.bottom) return item.control_index;
         }
         return null;
@@ -3897,7 +3894,6 @@ pub const SettingsWindow = struct {
     /// which writes the default as that key's line, and Discard takes it back.
     fn resetRow(self: *SettingsWindow, index: usize) void {
         inline for (field_model.form_fields, 0..) |row, i| if (i == index) {
-            if (comptime !row.resettable()) return;
             return self.resetFormRow(row);
         };
     }
@@ -3988,7 +3984,7 @@ pub const SettingsWindow = struct {
         var offered = false;
         var available = false;
         inline for (field_model.form_fields, 0..) |row, i| if (i == index) {
-            if (comptime row.resettable()) {
+            if (row.descriptor.support.availableOn(self.handle.os_build)) {
                 offered = true;
                 available = self.rowNeedsReset(row);
                 text.writeAll("&Reset to default") catch {};
@@ -5038,10 +5034,10 @@ pub const SettingsWindow = struct {
 
     /// Enter in the search field: focus the first setting found, on the shown
     /// page, or else on the first page (in rail order) that has one. A setting
-    /// that cannot be changed (Windows does not support it) is passed over;
-    /// with none to focus the page's rail button takes the focus. On the All
-    /// settings page the list takes it, on the first key found, and on
-    /// Keybindings it does when no row of the form was found.
+    /// that cannot be changed (this Windows build does not support it) is
+    /// passed over; with none to focus the page's rail button takes the focus.
+    /// On the All settings page the list takes it, on the first key found, and
+    /// on Keybindings it does when no row of the form was found.
     fn goToFirstMatch(self: *SettingsWindow) void {
         if (!self.search_query.active() or self.search_total == 0) return;
         // The field the focus lands on is spoken; the count would follow it.
@@ -7766,7 +7762,7 @@ pub const SettingsWindow = struct {
                         else => makeEdit(form, hinstance, spec.id, style | if (row.kind() == .integer) ES_NUMBER else 0),
                     };
                     if (@field(self.fields, spec.binding)) |control| {
-                        if (row.descriptor.support != .available) _ = sys.EnableWindow(control, 0);
+                        if (!row.descriptor.support.availableOn(self.handle.os_build)) _ = sys.EnableWindow(control, 0);
                         if (spec.role == .edit and row.descriptor.placeholder.len != 0)
                             _ = sys.SendMessageW(control, 0x1501, 0, @bitCast(@intFromPtr(std.unicode.utf8ToUtf16LeStringLiteral(row.descriptor.placeholder)))); // EM_SETCUEBANNER
                     }
@@ -12895,20 +12891,12 @@ fn settingsFormItemRects(items: []const FormItem, pane_width: i32, dpi: u32, out
         }
         start = end;
     }
-    // Every row that can be reset keeps the room, so a control never moves or
-    // narrows when its Reset button comes or goes. A field Windows does not
-    // support never has one, and keeps the lane for its caption.
+    // Every row keeps the room, so a control never moves or narrows when its
+    // Reset button comes or goes.
     for (items, output[0..items.len]) |item, *rects| {
-        if (item.control_index < form_field_count and resettable_rows[item.control_index]) withResetRoom(rects, dpi);
+        if (item.control_index < form_field_count) withResetRoom(rects, dpi);
     }
 }
-
-/// Whether form row `i` (`field_model.form_fields[i]`) can be reset.
-const resettable_rows = rows: {
-    var result: [form_field_count]bool = undefined;
-    for (field_model.form_fields, 0..) |row, i| result[i] = row.resettable();
-    break :rows result;
-};
 
 fn settingsContentExtent(rects: []const RECT, bottom_padding: i32) i32 {
     var bottom: i32 = 0;
@@ -16233,13 +16221,14 @@ test "settings Enter in the search goes to the first setting found, on another p
             try std.testing.expectEqual(Section.privacy, settings.active_section);
             try std.testing.expectEqual(settings.fields.combo_clipboard_read.?, GetFocus().?);
 
-            // A setting Windows does not support cannot take the focus: its
-            // page's rail button does.
+            // A setting this Windows does not support cannot take the focus:
+            // its page's rail button does.
+            const blurs = field_model.descriptor(.background_blur).support.availableOn(settings.handle.os_build);
             _ = SetFocus(search);
             typeSearch(settings, "blur");
             try std.testing.expect(settings.handleAccelerator(search, WM_KEYDOWN, VK_RETURN, 0));
             try std.testing.expectEqual(Section.appearance, settings.active_section);
-            try std.testing.expectEqual(settings.btn_section_appearance.?, GetFocus().?);
+            try std.testing.expectEqual(if (blurs) settings.fields.chk_bg_blur.? else settings.btn_section_appearance.?, GetFocus().?);
         }
     }.body);
 }
@@ -17718,6 +17707,13 @@ test "settings labels fit on one line in the narrowest two-column lane" {
                         return error.LabelWiderThanLane;
                     }
                 }
+                // Background blur's caption, which names the Windows it
+                // needs, fits between its switch and its Reset button's room.
+                var lane_rects: [1]SettingsFieldRects = undefined;
+                settingsFormItemRects(formItemsForSection(.appearance)[0..1], scaleForDpi(settings_two_column_min_width, dpi), dpi, &lane_rects);
+                const room = toggleParts(settings, lane_rects[0].control, .{ .on = false, .pressed = false, .focused = false, .hot = false, .enabled = true }).label;
+                const blur = settings.fields.chk_bg_blur.?;
+                try std.testing.expectEqual(wrappedTextHeight(settings, blur, lane * 4), wrappedTextHeight(settings, blur, room.right - room.left));
             }
         }
     }.body);
@@ -17907,23 +17903,36 @@ test "settings dropdowns list the text of their labels in order" {
     }.body);
 }
 
-test "settings background blur is shown but cannot be changed" {
+test "settings background blur can be changed from Windows 11 22H2, and names that Windows where it cannot" {
+    try std.testing.expectEqualStrings("Setting (Win 11 22H2+)", paletteDescriptor(.background_blur).item.subtitle);
+    try std.testing.expectEqualStrings("Setting", paletteDescriptor(.font_size).item.subtitle);
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
-            const fixture = try dialog_test.Fixture.start();
-            defer fixture.finish();
-            const settings = &fixture.settings;
-            const blur = settings.fields.chk_bg_blur.?;
+            for ([_]u32{ consts.OS_BUILD_WIN11_22H2 - 1, consts.OS_BUILD_WIN11_22H2 }, [_]bool{ false, true }) |os_build, editable| {
+                const fixture = try dialog_test.Fixture.prepare(true);
+                defer fixture.finish();
+                fixture.config.@"background-blur" = .true;
+                const settings = &fixture.settings;
+                settings.handle.os_build = os_build;
+                try settings.openField(.background_blur);
+                const blur = settings.fields.chk_bg_blur.?;
+                try std.testing.expectEqual(editable, sys.IsWindowEnabled(blur) != 0);
+                try std.testing.expectEqual(if (editable) blur else settings.sectionButton(.appearance).?, sys.GetFocus().?);
+                // Where it cannot be changed, it offers no reset either.
+                const index = settings.controlIndex(blur).?;
+                try std.testing.expectEqual(editable, settings.differs_from_default[index]);
 
-            try std.testing.expect(sys.IsWindowEnabled(blur) == 0);
-            var wide: [128]u16 = undefined;
-            const n = sys.GetWindowTextW(blur, &wide, @intCast(wide.len));
-            var utf8: [256]u8 = undefined;
-            const len = try std.unicode.utf16LeToUtf8(&utf8, wide[0..@intCast(n)]);
-            try std.testing.expectEqualStrings(background_blur_label, utf8[0..len]);
-            try std.testing.expect(std.mem.indexOf(u8, background_blur_label, "not supported on Windows") != null);
-            // The section blurb no longer promises it.
-            try std.testing.expect(std.mem.indexOf(u8, Section.appearance.placeholderText(), "blur") == null);
+                var wide: [128]u16 = undefined;
+                const n = sys.GetWindowTextW(blur, &wide, @intCast(wide.len));
+                var utf8: [256]u8 = undefined;
+                const caption = utf8[0..try std.unicode.utf16LeToUtf8(&utf8, wide[0..@intCast(n)])];
+                try std.testing.expectEqualStrings("Background blur (Win 11 22H2+)", caption);
+                var name: [256]u8 = undefined;
+                try std.testing.expectEqualStrings(caption, try uiaStringProperty(&settings.control_uia_providers[index].?.base, @import("win32_uia/constants.zig").UIA_NamePropertyId, &name));
+
+                _ = sys.SendMessageW(blur, BM_CLICK, 0, 0);
+                try std.testing.expectEqual(!editable, settings.pending.?.@"background-blur".enabled());
+            }
         }
     }.body);
 }
@@ -17936,7 +17945,7 @@ test "settings descriptor support matches every native editor enabled state" {
             const settings = &fixture.settings;
             dialog_test.makeAllSections(settings);
             inline for (field_model.descriptors) |spec| {
-                const expected_enabled = spec.support == .available;
+                const expected_enabled = spec.support.availableOn(settings.handle.os_build);
                 if (spec.field) |field| {
                     try std.testing.expectEqual(expected_enabled, sys.IsWindowEnabled(settings.settingDestination(field).hwnd.?) != 0);
                 }
@@ -18553,31 +18562,6 @@ test "settings UIA checkbox and combo actions update the draft and discard resto
     }.body);
 }
 
-test "CHROME unsupported settings are disabled and UIA names explain why" {
-    try dialog_test.onHiddenDesktop(struct {
-        fn body() !void {
-            const com = @import("win32_uia/com.zig");
-            const constants = @import("win32_uia/constants.zig");
-            const fixture = try dialog_test.Fixture.startWith(true);
-            defer fixture.finish();
-            const settings = &fixture.settings;
-            dialog_test.makeAllSections(settings);
-
-            const control = settings.fields.chk_bg_blur.?;
-            try std.testing.expect(sys.IsWindowEnabled(control) == 0);
-            const provider = settings.control_uia_providers[settings.controlIndex(control).?].?;
-            var name = com.VARIANT.empty();
-            try std.testing.expectEqual(com.S_OK, provider.base.vtbl.GetPropertyValue(&provider.base, constants.UIA_NamePropertyId, &name));
-            defer _ = com.VariantClear(&name);
-            try std.testing.expectEqual(@as(u16, com.VT_BSTR), name.vt);
-            const bstr = name.value.bstr.?;
-            var utf8: [256]u8 = undefined;
-            const len = try std.unicode.utf16LeToUtf8(&utf8, bstr[0..com.SysStringLen(bstr)]);
-            try std.testing.expect(std.mem.indexOf(u8, utf8[0..len], "not supported on Windows") != null);
-        }
-    }.body);
-}
-
 test "link previews open on their dropdown and keep the draft value" {
     try std.testing.expectEqualStrings("Setting", paletteDescriptor(.link_previews).item.subtitle);
     try dialog_test.onHiddenDesktop(struct {
@@ -18755,8 +18739,9 @@ test "settings marks each field that differs from its default, and its Reset but
                 const control = settings.controlHwnd(index).?;
                 // Every row Windows supports differs here; the others are never
                 // marked, and offer no reset.
-                try std.testing.expectEqual(row.resettable(), settings.differs_from_default[index]);
-                if (comptime !row.resettable()) {
+                const available = row.descriptor.support.availableOn(settings.handle.os_build);
+                try std.testing.expectEqual(available, settings.differs_from_default[index]);
+                if (!available) {
                     try std.testing.expect(settings.reset_buttons[index] == null);
                     try std.testing.expect(settings.marker_rects[index] == null);
                 } else {
@@ -18797,7 +18782,7 @@ test "settings marks each field that differs from its default, and its Reset but
             try std.testing.expect(sys.IsWindowEnabled(settings.btn_save.?) != 0);
             settings.discardChangesNow();
             inline for (field_model.form_fields, 0..) |row, index| {
-                try std.testing.expectEqual(row.resettable(), settings.differs_from_default[index]);
+                try std.testing.expectEqual(row.descriptor.support.availableOn(settings.handle.os_build), settings.differs_from_default[index]);
             }
             settings.setActiveSection(.appearance);
             try std.testing.expect(sys.IsWindowVisible(settings.reset_buttons[settings.controlIndex(settings.fields.edit_font_size.?).?].?) != 0);
@@ -18939,7 +18924,8 @@ test "settings a row's context menu offers its reset, with the default and the s
             try std.testing.expectEqualStrings("&Reset to default (automatic)\t" ++ reset_shortcut_text, shown());
             try std.testing.expect(settings.pending.?.command == null);
 
-            // A row Windows does not support offers none.
+            // A row this Windows does not support offers none.
+            settings.handle.os_build = consts.OS_BUILD_WIN11_22H2 - 1;
             settings.setActiveSection(.appearance);
             const offered = calls;
             _ = sys.SendMessageW(viewport, WM_CONTEXTMENU, @intFromPtr(settings.fields.chk_bg_blur.?), keyboard);
@@ -20100,10 +20086,6 @@ test "settings a context menu that is no row's stays the window's own" {
             const at: LPARAM = @bitCast(@as(usize, @as(u16, @bitCast(@as(i16, @intCast(point.x))))) | (@as(usize, @as(u16, @bitCast(@as(i16, @intCast(point.y))))) << 16));
             try std.testing.expect(!settings.showRowMenu(viewport, at));
             try std.testing.expectEqual(@as(usize, 0), calls);
-            // Background blur keeps no room for a Reset button, so just right
-            // of it is no row either.
-            const blur = childRectIn(viewport, settings.fields.chk_bg_blur.?).?;
-            try std.testing.expectEqual(@as(?usize, null), settings.rowAtPoint(.{ .x = blur.right + settings.px(settings_reset_gap) + 2, .y = blur.top + 2 }));
             // A row's own window always has its menu.
             try std.testing.expect(settings.showRowMenu(settings.fields.edit_font_size.?, -1));
             try std.testing.expectEqual(@as(usize, 1), calls);
@@ -20119,10 +20101,9 @@ test "settings rows keep room for a Reset button, and markers sit clear of every
             var rects: [settings_max_form_items]SettingsFieldRects = undefined;
             settingsFormItemRects(items, width, dpi, rects[0..items.len]);
             for (items, rects[0..items.len], 0..) |item, row, i| {
-                // A display row or a field Windows does not support has no
-                // Reset button, and keeps the whole lane.
+                // A display row has no Reset button, and keeps the whole lane.
                 const reset = row.reset orelse {
-                    try std.testing.expect(item.control_index >= form_field_count or !resettable_rows[item.control_index]);
+                    try std.testing.expect(item.control_index >= form_field_count);
                     continue;
                 };
                 try std.testing.expectEqual(row.control.right + scaleForDpi(settings_reset_gap, dpi), reset.left);
@@ -20149,23 +20130,6 @@ test "settings rows keep room for a Reset button, and markers sit clear of every
 
 fn rectsOverlap(a: RECT, b: RECT) bool {
     return a.left < b.right and b.left < a.right and a.top < b.bottom and b.top < a.bottom;
-}
-
-test "settings palette row for background blur says it cannot be changed and focus stays on the section" {
-    try std.testing.expect(std.mem.indexOf(u8, paletteDescriptor(.background_blur).item.subtitle, "not supported") != null);
-    try std.testing.expectEqualStrings("Setting", paletteDescriptor(.font_size).item.subtitle);
-
-    try dialog_test.onHiddenDesktop(struct {
-        fn body() !void {
-            const fixture = try dialog_test.Fixture.start();
-            defer fixture.finish();
-            const settings = &fixture.settings;
-
-            try settings.openField(.background_blur);
-            try std.testing.expectEqual(Section.appearance, settings.active_section);
-            try std.testing.expectEqual(settings.sectionButton(.appearance).?, sys.GetFocus().?);
-        }
-    }.body);
 }
 
 fn wrappedTextHeight(settings: *const SettingsWindow, control: HWND, width: i32) i32 {
@@ -22248,13 +22212,14 @@ const ReferenceList = struct {
 
     /// The field that edits the row's key from its page, when it has one: the
     /// first of the key's Settings controls (only All settings has any). A
-    /// setting Windows does not support has a control, disabled, and no Edit.
+    /// setting this Windows build does not support has a control, disabled,
+    /// and no Edit.
     fn editField(self: *const ReferenceList, id: u16) ?SettingField {
         if (self.kind != .reference) return null;
         const rows = reference_form_rows[id];
         if (rows.len == 0) return null;
         const row = field_model.form_fields[rows[0]];
-        if (row.descriptor.support == .unsupported_on_windows) return null;
+        if (!row.descriptor.support.availableOn(self.ownerConst().handle.os_build)) return null;
         return row.field;
     }
 
@@ -22314,7 +22279,7 @@ const ReferenceList = struct {
                 if (settings_reference.notes[id]) |note| try body.print("{s}\n\n", .{note});
                 try body.writeAll(row.doc);
                 try settings.reference_model.writeLocation(location, row);
-                // One with a disabled control says why in its Windows note.
+                // One with a disabled control says why in its documentation.
                 if (reference_form_rows[id].len == 0) {
                     if (location.end != 0) try location.writeAll("\n");
                     try location.writeAll(reference_read_only_note);
@@ -26454,13 +26419,14 @@ test "settings F2 on the All settings page edits a key on its own page, and a ke
             _ = sys.SendMessageW(window, WM_CONTEXTMENU, @intFromPtr(window), keyboard);
             try std.testing.expectEqual(@as(c_int, 2), items);
 
-            // A setting Windows does not support has a control, disabled: no
-            // Edit, and its Windows note says why rather than the read-only line.
+            // A setting this Windows does not support has a control, disabled:
+            // no Edit, and its text says why rather than the read-only line.
+            settings.handle.os_build = consts.OS_BUILD_WIN11_22H2 - 1;
             window = try selectReferenceKey(settings, .@"background-blur");
             try std.testing.expectEqual(@as(i32, 0), list.ensureMetrics().?.edit_width);
-            const blur_help = referenceUiaRowHelp(list, list.selectedPosition().?, &text);
-            try std.testing.expect(std.mem.indexOf(u8, blur_help, "F2 edits") == null);
-            try std.testing.expect(std.mem.indexOf(u8, blur_help, reference_read_only_note) == null);
+            const unsupported_help = referenceUiaRowHelp(list, list.selectedPosition().?, &text);
+            try std.testing.expect(std.mem.indexOf(u8, unsupported_help, "F2 edits") == null);
+            try std.testing.expect(std.mem.indexOf(u8, unsupported_help, reference_read_only_note) == null);
             _ = fixture.pumpKey(@intCast(VK_F2));
             try std.testing.expectEqual(Section.reference, settings.active_section);
             _ = sys.SendMessageW(window, WM_CONTEXTMENU, @intFromPtr(window), keyboard);

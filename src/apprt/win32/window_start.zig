@@ -78,6 +78,15 @@ pub const TopLevel = struct {
         /// What each pane's renderer draws its background at, or null for its
         /// own config's `background-opacity`, as before #640.
         pane_opacity: ?f64 = null,
+
+        /// The backdrop DWM draws behind the window: acrylic where
+        /// `background-blur` asks for a `blur` and the background alone is
+        /// translucent, else none. Null below Windows 11 22H2, whose DWM has
+        /// no such attribute.
+        pub fn backdrop(self: Shows, blur: bool, os_build: u32) ?u32 {
+            if (os_build < c.OS_BUILD_WIN11_22H2) return null;
+            return if (blur and self.background != null) c.DWMSBT_TRANSIENTWINDOW else c.DWMSBT_NONE;
+        }
     };
 
     /// `panes_draw_alpha`: every pane of the window whose renderer runs
@@ -1364,4 +1373,17 @@ test "win32 an OpenGL window shows its opacity in the background only, a D3D11 w
     }) |case| {
         try std.testing.expectEqualDeep(case.shows, case.top_level.shows(case.opengl, case.high_contrast, case.blur_behind_failed));
     }
+}
+
+test "win32 background blur is asked of DWM only behind a background that alone is translucent, from Windows 11 22H2" {
+    const translucent: TopLevel = .{ .opacity = 0.5 };
+    const Case = struct { shows: TopLevel.Shows = translucent.shows(true, false, false), blur: bool = true, os_build: u32 = c.OS_BUILD_WIN11_22H2, backdrop: ?u32 = c.DWMSBT_NONE };
+    for ([_]Case{
+        .{ .backdrop = c.DWMSBT_TRANSIENTWINDOW },
+        .{ .blur = false },
+        // No translucent background, as with High Contrast or a D3D11 pane
+        // (the test above).
+        .{ .shows = (TopLevel{}).shows(true, false, false) },
+        .{ .os_build = c.OS_BUILD_WIN11_22H2 - 1, .backdrop = null },
+    }) |case| try std.testing.expectEqual(case.backdrop, case.shows.backdrop(case.blur, case.os_build));
 }

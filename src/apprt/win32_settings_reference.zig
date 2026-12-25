@@ -10,7 +10,6 @@ const pane_launch = @import("../config/pane_launch.zig");
 const cli_parse = @import("../cli/args.zig");
 const formatter = @import("../config/formatter.zig");
 const help_strings = @import("help_strings");
-const field_model = @import("win32_settings_fields.zig");
 
 pub const Key = Config.Key;
 /// Every key, in the order `Config.zig` declares them (the order of the
@@ -48,8 +47,7 @@ comptime {
 /// What Windows does with a config key that it accepts but does not honour
 /// in full. The keys are the ones `docs/windows-capability-matrix.md` lists
 /// under "Settings accepted without effect" (a contract test keeps the two
-/// the same), which include background blur, whose Settings control is
-/// disabled as "not supported on Windows" (`field_model.Support`).
+/// the same).
 pub const WindowsNote = struct {
     /// A `Config` field name: `_xdg-terminal-exec` is internal and has no row.
     key: []const u8,
@@ -60,7 +58,6 @@ const no_effect = "Has no effect on Windows.";
 const gtk_only = "Has no effect on Windows: it belongs to the Linux GTK runtime, which this build does not have. It is kept so a shared config file still loads.";
 
 pub const windows_notes = [_]WindowsNote{
-    .{ .key = "background-blur", .note = "Has no effect on Windows: no window here can show a blur behind it. Setting it logs a warning." },
     .{ .key = "bell-features", .note = "On Windows, the border feature has no effect; the others work." },
     .{ .key = "focus-follows-mouse", .note = no_effect },
     .{ .key = "window-inherit-font-size", .note = no_effect ++ " A new window or tab starts with the configured font size." },
@@ -97,13 +94,6 @@ pub const notes: [key_count]?[]const u8 = notes: {
         if (!@hasField(Config, entry.key)) @compileError("Windows note for a key Config does not have: " ++ entry.key);
         for (windows_notes[0..i]) |other| if (std.mem.eql(u8, other.key, entry.key)) @compileError("Windows note listed twice: " ++ entry.key);
         if (@hasField(Key, entry.key)) result[index(@field(Key, entry.key))] = entry.note;
-    }
-    // One list, not two: a Settings control Windows does not support is a key
-    // with a note, and a key with a note that has a control is disabled.
-    for (field_model.descriptors) |spec| {
-        const noted = result[index(spec.key)] != null;
-        if (noted != (spec.support == .unsupported_on_windows))
-            @compileError("Settings support and the Windows note disagree for " ++ @tagName(spec.key));
     }
     break :notes result;
 };
@@ -937,9 +927,9 @@ test "settings reference rows carry the effective value, its count and the locat
     try unread_model.writeLocation(&writer, &unread_model.rows[index(.@"font-size")]);
     try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "Not set in {s}. Line 1 of {s} mentions it, and does not take effect.", .{ path, path }), writer.buffered());
 
-    // A key Windows does not honour says so in what the search reads.
-    const blur = &model.rows[index(.@"background-blur")];
-    try testing.expect(std.mem.indexOf(u8, blur.search, "has no effect on windows") != null);
+    // A key Windows does not honour in full says so in what the search reads.
+    const bell = &model.rows[index(.@"bell-features")];
+    try testing.expect(std.mem.indexOf(u8, bell.search, "the border feature has no effect") != null);
 }
 
 test "settings reference a config that sets nothing has no key away from its default" {

@@ -48,7 +48,7 @@ const appMessageWindowProc = win32.appMessageWindowProc;
 const appQuitConfirmAccept = win32.appQuitConfirmAccept;
 const appendOwnedString = paint_text.appendOwnedString;
 const applyAutomationWorkingDirectory = win32.applyAutomationWorkingDirectory;
-const applyDwmThemeWithBuild = win32.applyDwmThemeWithBuild;
+const applyDwmTheme = win32.applyDwmTheme;
 const applyNewWindowArguments = win32.applyNewWindowArguments;
 const applyQuickSlotPreferenceOrder = win32.applyQuickSlotPreferenceOrder;
 const applySplitWorkingDirectoryFromSource = win32.applySplitWorkingDirectoryFromSource;
@@ -1040,8 +1040,7 @@ pub const App = struct {
     com_initialized: bool = false,
     /// Kernel build number from `RtlGetVersion`. 0 if probe failed.
     /// 22000 = Win11 21H2; 22621 = Win11 22H2 (the floor for
-    /// `DWMWA_SYSTEMBACKDROP_TYPE`, which host windows always write as
-    /// `DWMSBT_NONE` — see `applyDwmThemeWithBuild`).
+    /// `DWMWA_SYSTEMBACKDROP_TYPE`; see `TopLevel.Shows.backdrop`).
     /// Future chrome gates read this directly; no runtime config flag,
     /// per §12 Q1.
     os_build: u32 = 0,
@@ -1270,7 +1269,6 @@ pub const App = struct {
                 .{},
             );
         }
-        if (self.config.@"background-blur".win32BlurRequested()) logBackgroundBlurUnsupported();
         warnPortableIgnoredLocalData(core_app.alloc);
         // Snapshot the CLI --config-file override BEFORE any code has
         // a chance to chdir. See the field comment above.
@@ -1373,6 +1371,7 @@ pub const App = struct {
         // integrated-titlebar path; older builds stay on the stock
         // non-client caption/buttons path.
         self.os_build = probeWindowsBuild();
+        if (self.config.@"background-blur".win32BlurRequested()) logBackgroundBlurUnsupported(self.os_build);
         self.use_integrated_titlebar = shouldUseIntegratedTitlebar(
             self.os_build,
             self.config.@"window-show-tab-bar",
@@ -5149,7 +5148,7 @@ pub const App = struct {
                         self.config.deinit();
                         self.config = config;
                         self.restoreSettingsPreview();
-                        if (background_blur_newly_requested) logBackgroundBlurUnsupported();
+                        if (background_blur_newly_requested) logBackgroundBlurUnsupported(self.os_build);
                         self.config_revision +%= 1;
                         if (self.config_revision == 0) self.config_revision = 1;
                         // Also with no Host open: a discovery still running
@@ -7330,7 +7329,7 @@ pub const App = struct {
                 host.handleNcMouseLeave();
             }
             if (host.hwnd) |hwnd| {
-                applyDwmThemeWithBuild(hwnd, &self.resolved_theme, shown, self.os_build);
+                applyDwmTheme(hwnd, &self.resolved_theme, shown);
                 if (frame_mode_changed) {
                     _ = sys.SetWindowPos(
                         hwnd,
@@ -7755,7 +7754,7 @@ pub const App = struct {
             log.warn("ChangeWindowMessageFilterEx failed kind=TaskbarButtonCreated err={d}", .{sys.GetLastError()});
         }
         setWindowIcon(hwnd, self.hinstance);
-        applyDwmThemeWithBuild(hwnd, &self.resolved_theme, self.shownConfig(), self.os_build);
+        applyDwmTheme(hwnd, &self.resolved_theme, self.shownConfig());
         host.current_dpi = sys.GetDpiForWindow(hwnd);
         if (host.current_dpi == 0) host.current_dpi = 96;
         host.chrome_font = host.createChromeFont();

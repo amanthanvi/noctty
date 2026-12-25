@@ -49,6 +49,7 @@ const placementTestHost = test_support.placementTestHost;
 const prompt_label_class = child_window.prompt_label_class;
 const rectEquals = chrome_layout.rectEquals;
 const runOnHiddenDesktop = test_support.runOnHiddenDesktop;
+const testBackdrop = win32_theme.testBackdrop;
 const testBackgroundAlpha = test_support.testBackgroundAlpha;
 const testHostIsLayered = test_support.testHostIsLayered;
 const testLayeredAlpha = test_support.testLayeredAlpha;
@@ -1143,10 +1144,11 @@ fn applyWindowStyle(host: *Host) !void {
 /// Shows `host`'s opacity as `TopLevel.shows` decides from its panes'
 /// renderers. Every Win32 side effect of `background-opacity` is here: the
 /// layered fade of a D3D11 window; the blur-behind, buffered chrome paint and
-/// solid child controls of a window whose background alone is translucent;
-/// and what each pane's renderer draws its background at. An opaque window
-/// makes none of these calls once it is opaque. Only the layered alpha can
-/// fail, and it is applied last, after everything the window shows is set.
+/// solid child controls of a window whose background alone is translucent, and
+/// the backdrop `background-blur` puts behind it; and what each pane's renderer
+/// draws its background at. An opaque window makes none of these calls but the
+/// backdrop's once it is opaque. Only the layered alpha can fail, and it is
+/// applied last, after everything the window shows is set.
 fn applyBackgroundOpacity(host: *Host) !void {
     const hwnd = host.hwnd orelse return;
     if (builtin.is_test) {
@@ -1179,6 +1181,10 @@ fn applyBackgroundOpacity(host: *Host) !void {
         // Every control repaints with the alpha it needs now, panes too:
         // pixels GDI drew while the window was opaque have alpha 0.
         _ = sys.RedrawWindow(hwnd, null, null, c.RDW_INVALIDATE | c.RDW_ALLCHILDREN);
+    }
+    if (shown.backdrop(host.app.config.@"background-blur".win32BlurRequested(), host.app.os_build)) |backdrop| {
+        if (!win32_theme.WindowThemeAdapter.setBackdrop(hwnd, backdrop))
+            log.warn("win32 DWM refused backdrop {d}; the window keeps the one it has", .{backdrop});
     }
     for (host.tabs.items) |*tab| {
         var it = tab.tree.iterator();
@@ -3784,6 +3790,46 @@ test "win32 a Settings Reset of the opacity row alone, with the theme preview ke
             try std.testing.expect(app.shownConfig().@"window-theme" == .light);
             try std.testing.expect(std.meta.eql(resolved, app.resolved_theme));
             try std.testing.expect(app.settings_window.hasPendingChanges());
+        }
+    }.body);
+}
+
+test "win32 background blur follows the window's opacity through a theme rebuild, a toggle and a reload" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.os_build = c.OS_BUILD_WIN11_22H2;
+            test_pane_renderer = .opengl;
+            defer test_pane_renderer = null;
+
+            app.config.@"background-opacity" = 0.5;
+            app.config.@"background-blur" = .true;
+            try app.createWindow(default_title);
+            const pane = fixture.newest();
+            const hwnd = pane.host.?.hwnd.?;
+            try std.testing.expectEqual(c.DWMSBT_TRANSIENTWINDOW, try testBackdrop(hwnd));
+
+            // The theme leaves the backdrop alone: a reload applies the
+            // opacity after it, and the blur must not flash off in between.
+            app.config.@"background-blur" = .false;
+            app.reconfigureTheme(.caller_applies);
+            try std.testing.expectEqual(c.DWMSBT_TRANSIENTWINDOW, try testBackdrop(hwnd));
+            app.config.@"background-blur" = .true;
+
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .toggle_background_opacity, {}));
+            try std.testing.expectEqual(c.DWMSBT_NONE, try testBackdrop(hwnd));
+            try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .toggle_background_opacity, {}));
+            try std.testing.expectEqual(c.DWMSBT_TRANSIENTWINDOW, try testBackdrop(hwnd));
+
+            var reloaded = try app.config.clone(std.testing.allocator);
+            defer reloaded.deinit();
+            reloaded.@"background-blur" = .false;
+            try reloadConfig(app, &reloaded);
+            try std.testing.expectEqual(c.DWMSBT_NONE, try testBackdrop(hwnd));
         }
     }.body);
 }

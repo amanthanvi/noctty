@@ -711,7 +711,6 @@ const forwarded_argv_allowed_keys = [_][]const u8{
     "cursor-opacity",
     "background-opacity",
     "background-opacity-cells",
-    "background-blur",
     "unfocused-split-opacity",
     "unfocused-split-fill",
     "bold-color",
@@ -757,16 +756,18 @@ pub fn forwardedKeyAllowed(key: []const u8) bool {
 }
 
 /// Presentation keys the Win32 runtime reads from the app's config for every
-/// window, so a forwarded value would be accepted and ignored: the theme and
-/// split divider (`resolveTheme`), `accent-follow-system` (which no longer
+/// window, so a forwarded value would be accepted and ignored: the blur
+/// (`window_state.applyBackgroundOpacity`), the theme and split divider
+/// (`resolveTheme`), `accent-follow-system` (which no longer
 /// has any effect but still parses), the titlebar colors
-/// (`clientTitlebarTheme`, `applyDwmThemeWithBuild`), the tab bar
+/// (`clientTitlebarTheme`, `applyDwmTheme`), the tab bar
 /// (`Host.shouldShowTabBar`, `App.tab_bar_visible`) and where a new tab goes
 /// (`windowNewTabInsertIndex`). They stay off the allowlist until a window
 /// can have its own, and the senders leave them out instead of having the
 /// whole request refused (`withoutAppWideArguments`,
 /// `normalizeForwardedStartupArg`).
 const forwarded_argv_app_wide_keys = [_][]const u8{
+    "background-blur",
     "window-theme",
     "accent-follow-system",
     "window-titlebar-background",
@@ -2572,6 +2573,7 @@ test "win32 forwarded new-window argv refuses everything off the allowlist" {
     // Read from the app's config for every window: a forwarded value would
     // be accepted and do nothing.
     for ([_][]const u8{
+        "background-blur",
         "window-theme",
         "accent-follow-system",
         "window-titlebar-background",

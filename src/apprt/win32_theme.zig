@@ -322,7 +322,6 @@ const WindowThemePolicy = struct {
     immersive_dark: u32,
     caption_color: u32,
     text_color: u32,
-    backdrop_type: u32,
     native_controls: NativeControlTheme,
 };
 
@@ -335,20 +334,17 @@ fn windowThemePolicy(
     high_contrast: bool,
     caption_color: u32,
     text_color: u32,
-    backdrop_type: u32,
 ) WindowThemePolicy {
     if (high_contrast) return .{
         .immersive_dark = 0,
         .caption_color = dwm_color_default,
         .text_color = dwm_color_default,
-        .backdrop_type = DWMSBT_NONE,
         .native_controls = .system,
     };
     return .{
         .immersive_dark = @intFromBool(is_dark),
         .caption_color = caption_color,
         .text_color = text_color,
-        .backdrop_type = backdrop_type,
         .native_controls = switch (kind) {
             .host => .system,
             .settings => if (is_dark) .explorer_dark else .explorer_light,
@@ -363,8 +359,6 @@ pub const WindowThemeAdapter = struct {
         high_contrast: bool,
         caption_color: u32,
         text_color: u32,
-        backdrop_type: u32,
-        supports_backdrop: bool,
     ) void {
         applyWindow(hwnd, windowThemePolicy(
             .host,
@@ -372,8 +366,7 @@ pub const WindowThemeAdapter = struct {
             high_contrast,
             caption_color,
             text_color,
-            backdrop_type,
-        ), supports_backdrop);
+        ));
     }
 
     /// Show or hide the border Windows 11 draws around a framed window. An
@@ -384,6 +377,12 @@ pub const WindowThemeAdapter = struct {
         _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, @ptrCast(&color), @sizeOf(u32));
     }
 
+    /// A host's goes with its opacity (`window_state.applyBackgroundOpacity`).
+    /// False when DWM refuses it: the window keeps the backdrop it has.
+    pub fn setBackdrop(hwnd: HWND, backdrop_type: u32) bool {
+        return DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, @ptrCast(&backdrop_type), @sizeOf(u32)) >= 0;
+    }
+
     pub fn applySettings(hwnd: HWND, colors: SettingsColors) void {
         applyWindow(hwnd, windowThemePolicy(
             .settings,
@@ -391,8 +390,8 @@ pub const WindowThemeAdapter = struct {
             colors.high_contrast,
             colors.window_bg,
             colors.text,
-            DWMSBT_NONE,
-        ), true);
+        ));
+        _ = setBackdrop(hwnd, DWMSBT_NONE);
     }
 
     pub fn applyNativeControl(hwnd: HWND, colors: SettingsColors) void {
@@ -402,7 +401,6 @@ pub const WindowThemeAdapter = struct {
             colors.high_contrast,
             colors.window_bg,
             colors.text,
-            DWMSBT_NONE,
         );
         const theme: ?[*:0]const u16 = switch (policy.native_controls) {
             .system => null,
@@ -422,7 +420,7 @@ pub const WindowThemeAdapter = struct {
         _ = SetWindowTheme(hwnd, theme, null);
     }
 
-    fn applyWindow(hwnd: HWND, policy: WindowThemePolicy, supports_backdrop: bool) void {
+    fn applyWindow(hwnd: HWND, policy: WindowThemePolicy) void {
         const hr = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -437,12 +435,6 @@ pub const WindowThemeAdapter = struct {
         );
         _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, @ptrCast(&policy.caption_color), @sizeOf(u32));
         _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, @ptrCast(&policy.text_color), @sizeOf(u32));
-        if (supports_backdrop) _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            @ptrCast(&policy.backdrop_type),
-            @sizeOf(u32),
-        );
     }
 };
 
@@ -1201,18 +1193,36 @@ test "settings high contrast uses only exact system color roles" {
 }
 
 test "window theme policy actively resets sticky DWM state in high contrast" {
-    const policy = windowThemePolicy(.host, true, true, 1, 2, 4);
+    const policy = windowThemePolicy(.host, true, true, 1, 2);
     try std.testing.expectEqual(@as(u32, 0), policy.immersive_dark);
     try std.testing.expectEqual(dwm_color_default, policy.caption_color);
     try std.testing.expectEqual(dwm_color_default, policy.text_color);
-    try std.testing.expectEqual(DWMSBT_NONE, policy.backdrop_type);
     try std.testing.expectEqual(NativeControlTheme.system, policy.native_controls);
 }
 
+extern "dwmapi" fn DwmGetWindowAttribute(HWND, u32, *anyopaque, u32) callconv(.winapi) i32;
+
+/// The backdrop DWM holds for a test's window, which it does from Windows 11
+/// 22H2.
+pub fn testBackdrop(hwnd: HWND) !u32 {
+    var backdrop: u32 = 0;
+    if (DwmGetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, @ptrCast(&backdrop), @sizeOf(u32)) < 0) return error.SkipZigTest;
+    return backdrop;
+}
+
 test "settings window policy explicitly disables system backdrop" {
-    const policy = windowThemePolicy(.settings, true, false, 1, 2, DWMSBT_NONE);
-    try std.testing.expectEqual(DWMSBT_NONE, policy.backdrop_type);
+    const policy = windowThemePolicy(.settings, true, false, 1, 2);
     try std.testing.expectEqual(NativeControlTheme.explorer_dark, policy.native_controls);
+
+    const sys = @import("win32/sys.zig");
+    // Never shown.
+    const static = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const hwnd = sys.CreateWindowExW(0, static, static, 0, 0, 0, 1, 1, null, null, null, null) orelse return error.TestWindowNotCreated;
+    defer _ = sys.DestroyWindow(hwnd);
+    // Below Windows 11 22H2 there is no backdrop to disable.
+    if (!WindowThemeAdapter.setBackdrop(hwnd, DWMSBT_TRANSIENTWINDOW)) return;
+    WindowThemeAdapter.applySettings(hwnd, settingsColors(darkTheme(), std.mem.zeroes(SettingsSystemColors), false));
+    try std.testing.expectEqual(DWMSBT_NONE, try testBackdrop(hwnd));
 }
 
 test "DWM system backdrop constants match Win32 ABI" {

@@ -742,7 +742,7 @@ $cases = @(
     @(201, 405, 'ComboBox', 'Window theme', 'window-theme'),
     @(201, 409, 'ComboBox', 'Cursor style', 'cursor-style'),
     @(201, 411, 'ComboBox', 'Window padding balance', 'window-padding-balance'),
-    @(201, 410, 'CheckBox', 'Background blur (not supported on Windows)', 'background-blur'),
+    @(201, 410, 'CheckBox', 'Background blur (Win 11 22H2+)', 'background-blur'),
     @(202, 403, 'ComboBox', 'Close confirmation', 'confirm-close-surface'),
     @(202, 404, 'ComboBox', 'Copy on select', 'copy-on-select'),
     @(202, 407, 'CheckBox', 'Clipboard trimming', 'clipboard-trim-trailing-spaces'),
@@ -1155,7 +1155,7 @@ try {
             $record.probe = $observed
             Assert-Contract $observed.pass 'UIA pattern/operation/name contract failed.'
             Assert-Contract (-not $observed.offscreen) 'Visible exercised field incorrectly reports UIA IsOffscreen=true.'
-            $disabled = $case[1] -eq 410
+            $disabled = $case[1] -eq 410 -and [Environment]::OSVersion.Version.Build -lt 22621
             Assert-Contract ([bool]$observed.enabled -eq (-not $disabled)) 'Unexpected enabled state.'
             Assert-Contract ((Get-FileHash -LiteralPath $config).Hash -eq $beforeHash) 'UIA operation wrote config before Save.'
             if ($disabled) {

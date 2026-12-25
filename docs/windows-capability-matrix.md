@@ -23,7 +23,7 @@ Last reviewed: 2026-10-16 (jump list, native settings and scrollbar rows; render
 | [Configuration](https://ghostty.org/docs/config) and [option reference](https://ghostty.org/docs/config/reference) | Same config grammar and generated docs. Config lives at `%LOCALAPPDATA%\noctty\config.ghostty`; live reload via `Ctrl+Shift+,`.                                                                                                                                                                                                                                                                                                        |
 | [Custom keybindings](https://ghostty.org/docs/config/keybind)                                                      | Same `keybind = trigger=action` grammar and `+list-keybinds` flow; defaults are the shared non-macOS set with Windows-specific exceptions.                                                                                                                                                                                                                                                                                             |
 | [Color Theme](https://ghostty.org/docs/features/theme)                                                             | Built-in themes, separate light/dark themes, custom themes, and `+list-themes` ship on Windows.                                                                                                                                                                                                                                                                                                                                        |
-| [Configuration: `background-opacity`](https://ghostty.org/docs/config/reference)                                   | Below 0.999, while every pane of a window draws with OpenGL (the default), only the terminal background is translucent: text, the tab strip, the title bar and the other chrome stay solid, and what is behind shows through unblurred. A window with a D3D11 pane fades as a whole. It can be toggled live; High Contrast shows windows opaque, and `background-blur` has no effect. See [background blur](#background-blur).         |
+| [Configuration: `background-opacity`](https://ghostty.org/docs/config/reference)                                   | Below 0.999, while every pane of a window draws with OpenGL (the default), only the terminal background is translucent: text, the tab strip, the title bar and the other chrome stay solid, and what is behind shows through, blurred only with `background-blur`. A window with a D3D11 pane fades as a whole. It can be toggled live; High Contrast shows windows opaque. See [background blur](#background-blur).                   |
 | [Terminal API (VT)](https://ghostty.org/docs/vt) and [VT reference](https://ghostty.org/docs/vt/reference)         | The shared Ghostty terminal core carries the documented VT/OSC/Kitty surface. Win32-validated coverage: [windows-vt-conformance.md](windows-vt-conformance.md).                                                                                                                                                                                                                                                                        |
 | [Kitty keyboard protocol](https://ghostty.org/docs/vt)                                                             | Win32 supplies press, repeat, release, lock, and sided modifier state to the shared encoder. See [keyboard input](#keyboard-input).                                                                                                                                                                                                                                                                                                    |
 | [Features overview: windows, tabs, and splits](https://ghostty.org/docs/features)                                  | Native Win32 windows, tabs, and splits ship today in noctty.                                                                                                                                                                                                                                                                                                                                                                           |
@@ -43,7 +43,7 @@ Last reviewed: 2026-10-16 (jump list, native settings and scrollbar rows; render
 | [Action reference: `toggle_secure_input`](https://ghostty.org/docs/config/keybind/reference) | A local sensitive-input indicator only; no Windows equivalent of macOS Secure Keyboard Entry, and system-wide keyboard hooks are not blocked.                                                                                                                                                                                                                                 |
 | [Configuration: `auto-update`](https://ghostty.org/docs/config/reference)                    | Choose GitHub Releases or an internal HTTPS mirror, with automatic checks, automatic downloads or manual checks only. Setup and portable copies can download verified updates in the app. Portable updates also require a signed manifest covering every payload file. Installation always needs your approval. See [windows.md](windows.md#updates).                         |
 | [Configuration: `window-save-state`](https://ghostty.org/docs/config/reference)              | Persists windows, tabs, splits, profiles, working directories, and titles under `%LOCALAPPDATA%\noctty\session-state.json`. `window-save-state-scrollback` opts in to bounded plain-text pane snapshots; child processes are not restored.                                                                                                                                    |
-| [Configuration: `background-blur`](https://ghostty.org/docs/config/reference)                | Accepted but inert on every Windows build: noctty asks DWM for no backdrop material, so a translucent background shows what is behind unblurred. Enabling it logs a warning. See [background blur](#background-blur).                                                                                                                                                         |
+| [Configuration: `background-blur`](https://ghostty.org/docs/config/reference)                | Blurs a translucent background with Windows' Desktop Acrylic, on Windows 11 build 22621 or later and with OpenGL in every pane. Windows adds a tint, and the window is a solid color, not see-through, while it is not focused. Older builds ignore it and log a warning. See [background blur](#background-blur).                                                            |
 | [Configuration: `unfocused-split-opacity`](https://ghostty.org/docs/config/reference)        | Unfocused splits are dimmed by the renderer on OpenGL and D3D11, toward `unfocused-split-fill` in sRGB space as upstream does, and `split-divider-color` colors the gap between panes. The overlay scrollbar and a docked search bar are not dimmed, the gap and the focus accent do not scale with DPI, and High Contrast keeps system colors with no dim.                   |
 | [Features overview](https://ghostty.org/docs/features)                                       | Accessibility is partial: UI Automation covers the daily chrome and terminal text, but caption buttons, overlay rows, and menus are uncovered. Only NVDA has been measured, with mixed results. See [accessibility notes](#accessibility) and the [screen-reader matrix](accessibility-matrix.md).                                                                            |
 | OSC 52 primary/selection clipboard selectors                                                 | Windows has one native clipboard: writes with selectors `c`, `s`, and `p` all target it; read replies still echo the requested selector.                                                                                                                                                                                                                                      |
@@ -325,49 +325,36 @@ D3D11 surface ignores them. See
 
 ### Background blur
 
-`background-blur` has no visible effect on Windows in this build, on any build
-number, and noctty never asks for a DWM backdrop material. Since #640 a window
-whose panes all draw with OpenGL shows `background-opacity` per pixel: it turns
-on `DwmEnableBlurBehindWindow` with an empty region, which keeps the alpha the
-renderer draws but blurs nothing, and paints its GDI chrome with an alpha
-(`chrome_scene.AlphaPaint`). A window with a D3D11 pane is still a layered
-window that fades as a whole, because DirectComposition presents that pane with
-its alpha ignored. With blur-behind in place, `DWMSBT_TRANSIENTWINDOW` would
-show acrylic, but Windows lays a light frosted layer over the theme's background
-with it (the #640 contributor's observation, not measured here), so that is left
-for a change of its own.
+`background-blur` blurs what shows through a translucent background, on Windows
+11 build 22621 or later. noctty asks DWM for its Desktop Acrylic backdrop
+(`DWMWA_SYSTEMBACKDROP_TYPE`, `DWMSBT_TRANSIENTWINDOW`), which shows through the
+alpha an OpenGL window already keeps for `background-opacity`. How it looks is
+Windows' choice, and with blur on the window is not see-through while it is not
+focused ([details](windows.md#windows-tabs-and-splits)).
 
-Before #640, when every translucent window was layered, this was measured on
-Windows 11 build 26200 over a finely striped desktop, which a real
-blur would smear: with `--background-opacity=0.8 --background-blur=true` the
-host window read back `WS_EX_LAYERED`, `LWA_ALPHA` alpha 204, and
-`DWMWA_SYSTEMBACKDROP_TYPE` 4 (`DWMSBT_TABBEDWINDOW`), and its screenshot was
-byte-identical to the same run with `--background-blur=false` (backdrop 1).
-Flipping the attribute from outside the process on the same window with
-`WS_EX_LAYERED` stripped by hand changed nothing either, so the layered alpha
-that implements `background-opacity` is not the obstacle — a synthetic window
-that does extend its frame renders a visibly different material per backdrop
-type whether or not it is layered. The obstacle is that noctty never opts in.
+noctty asks for no backdrop in an opaque window, under High Contrast, or in a
+window with a D3D11 pane, which fades as a whole because DirectComposition
+presents that pane with its alpha ignored. If DWM refuses a change, a warning is
+logged and the window keeps the backdrop it had until its opacity is next
+applied: a refused blur leaves plain translucency, a refused removal leaves the
+blur. An older Windows build logs one warning, at startup or when a reload turns
+the setting on, and Settings disables the checkbox there.
 
-A blur now needs a backdrop material whose tint leaves the theme's background
-alone, and a D3D11 window would also need its composition swap chain to carry
-alpha. Enabling `background-blur` logs one
-warning instead, at startup or when a config reload turns it on; like every
-other log line in this runtime it goes to stderr, so it is visible where stderr
-is captured. The Settings window shows the checkbox disabled, labelled "not
-supported on Windows", so nobody there toggles it and waits for a change.
+Seen on one screen: Windows 11 build 26200, Intel Iris Xe, OpenGL, a `#1e1e1e`
+background at opacity 0.8 over a dark wallpaper. The blur removed the wallpaper's
+detail and made the background lighter and greyer (mean RGB 34, 36, 39; 25, 27,
+30 without it); without focus every pixel was 41, 41, 41 and nothing behind the
+window showed. Not seen: fullscreen, a bright or busy background, other GPUs, and
+`window-show-tab-bar = never`.
 
 ### Settings accepted without effect
 
 noctty keeps the full upstream configuration surface so that a shared config
-file loads, and only `background-blur` (below) logs a warning when it is set.
+file loads.
 Searching `src/` (outside `Config.zig`, the doc generators and the tests'
-deny-lists) on `e6dae0919` finds no code that acts on these keys beyond that
-warning and the Settings controls marked "not supported on Windows", so
-setting them changes nothing on Windows:
+deny-lists) on `e6dae0919` finds no code that acts on these keys, so setting them
+changes nothing on Windows:
 
-- `background-blur`: no window here can show a blur behind it (see
-  [Background blur](#background-blur)).
 - `focus-follows-mouse`, `window-inherit-font-size`, `resize-overlay`,
   `resize-overlay-position` and `resize-overlay-duration`: the Win32 runtime has no code for them (a new
   window or tab does not inherit an adjusted font size).
@@ -423,8 +410,8 @@ Copy name puts a key's name on the clipboard, and Open config file opens the
 file through the `.txt` association (as the escape hatch below does), which
 takes no line number, so the page shows the line instead. A key that has a
 Settings control is edited from its row on that control's own page (F2 or
-Edit), so the edit takes the control's Save path; the others, and the two
-whose controls Windows does not support, are read-only and say so. Edits are staged until Save and applied through an atomic,
+Edit), so the edit takes the control's Save path; the others, and one whose
+control this Windows does not support, are read-only and say why. Edits are staged until Save and applied through an atomic,
 source-preserving config patch; Discard changes asks how many fields would be
 lost before it throws the draft away. A field that differs from its built-in
 default is marked, and its Reset button, its context menu and

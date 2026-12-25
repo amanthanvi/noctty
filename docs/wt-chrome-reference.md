@@ -123,7 +123,7 @@ Windows Terminal's chrome is a custom-frame Win32 window with WM_NCCALCSIZE zero
 - **22621+ (Win11 SV2):** DWMWA_SYSTEMBACKDROP_TYPE is publicly supported and functional.
 - **22000-22620 (Win11 RTM / 22H2 pre-release):** WT's code notes a "slightly different API surface" existed but the current codebase only uses the SV2 API.
 - **Windows 10:** the attribute does not exist.
-- **Noctty:** writes `DWMSBT_NONE` on 22621+ and skips the attribute below that; the window uses an opaque solid color. It never requests a material. Since #640 a translucent window whose panes all draw with OpenGL has blur-behind with an empty region, which keeps the terminal's alpha but blurs nothing, and acrylic over it would lay a light tint on the theme's background. See [windows-capability-matrix.md](windows-capability-matrix.md#background-blur).
+- **Noctty:** on 22621+, asks for `DWMSBT_TRANSIENTWINDOW` when `background-blur` is on and only the terminal background is translucent (every pane on OpenGL), else for `DWMSBT_NONE`; it skips the attribute below that. See [windows-capability-matrix.md](windows-capability-matrix.md#background-blur).
 
 ### Fallback
 - No Mica: titlebar painted with solid background brush color via GDI `FillRect` + `BeginBufferedPaint` in `_OnPaint()`.

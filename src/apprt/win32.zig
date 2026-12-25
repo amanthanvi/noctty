@@ -5412,23 +5412,15 @@ test "split-divider-color recolors the pane gap" {
     }
 }
 
-/// One notice for a setting Win32 cannot honour, shared by startup and the
+/// One notice for a setting this Windows cannot honour, shared by startup and the
 /// config-change path so the two cannot drift. Not a config diagnostic: the
 /// value parses and other platforms honour it.
-pub fn logBackgroundBlurUnsupported() void {
+pub fn logBackgroundBlurUnsupported(os_build: u32) void {
+    if (os_build >= c.OS_BUILD_WIN11_22H2) return;
     log.warn(
-        "background-blur has no effect on Windows in this build: noctty asks DWM for " ++
-            "no backdrop material, so a translucent background-opacity shows what is " ++
-            "behind the window without blur",
+        "background-blur requires Windows 11 build 22621 or later; background-opacity remains available",
         .{},
     );
-}
-
-/// Whether this Windows build accepts `DWMWA_SYSTEMBACKDROP_TYPE` at all.
-/// Older builds reject the attribute with `E_INVALIDARG`, so the write is
-/// skipped there rather than failing on every theme apply.
-fn supportsDwmSystemBackdropAttribute(os_build: u32) bool {
-    return os_build >= c.OS_BUILD_WIN11_22H2;
 }
 
 pub fn configuredHostWindowPosition(config: *const configpkg.Config) ?struct { x: i32, y: i32 } {
@@ -5647,7 +5639,7 @@ test "TABLINE the active tab's label reads on mid-tone terminal backgrounds" {
     try std.testing.expectEqual(rgb(0, 0, 0), readableOn(rgb(0x40, 0x40, 0x40), rgb(0x77, 0x77, 0x77), 21));
 }
 
-pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *const configpkg.Config, os_build: u32) void {
+pub fn applyDwmTheme(hwnd: HWND, theme: *const ThemeColors, config: *const configpkg.Config) void {
     const caption_color = titlebarCaptionColor(theme, config);
     const text_color = titlebarTextColor(theme, config);
     win32_theme.WindowThemeAdapter.applyHost(
@@ -5656,14 +5648,6 @@ pub fn applyDwmThemeWithBuild(hwnd: HWND, theme: *const ThemeColors, config: *co
         isHighContrastActive(),
         caption_color,
         text_color,
-        // No backdrop material, so `background-blur` has no effect
-        // (window-frame.md, 2026-09-14). Since #640 a translucent OpenGL
-        // window has blur-behind with an empty region, under which
-        // `DWMSBT_TRANSIENTWINDOW` would show acrylic; with it Windows lays a
-        // light layer over the theme's background (the #640 contributor's
-        // observation, not measured here): a change of its own.
-        c.DWMSBT_NONE,
-        supportsDwmSystemBackdropAttribute(os_build),
     );
 }
 
@@ -9493,7 +9477,7 @@ test "win32 settings a reset of each kind of field saves its default and leaves 
     var defaults = try configpkg.Config.default(alloc);
     defer defaults.deinit();
     var kinds: std.EnumSet(field_model.Kind) = .empty;
-    inline for (field_model.form_fields) |row| if (comptime row.resettable()) {
+    inline for (field_model.form_fields) |row| {
         errdefer std.debug.print("settings reset of {s}\n", .{row.native.binding});
         kinds.insert(row.descriptor.kind);
         const key: SettingsConfigKey = row.descriptor.key;
@@ -9525,11 +9509,10 @@ test "win32 settings a reset of each kind of field saves its default and leaves 
             try std.testing.expect(!pending.changed(&reloaded, other));
         }
         try std.testing.expect(!defaults.changed(&reloaded, row.descriptor.key) or row.descriptor.kind == .notifications);
-    };
-    // Every kind of field was reset but background blur, the only field of
-    // its kind, which Windows does not support.
+    }
+    // Every editable field kind participates in reset.
     inline for (comptime std.enums.values(field_model.Kind)) |kind| {
-        try std.testing.expectEqual(kind != .blur, kinds.contains(kind));
+        try std.testing.expect(kinds.contains(kind));
     }
 }
 
@@ -23903,74 +23886,6 @@ test "win32 quitTimerDelayMs rounds up to the next millisecond" {
     try std.testing.expectEqual(@as(UINT, 1501), quitTimerDelayMs(.{
         .duration = (1500 * std.time.ns_per_ms) + 1,
     }));
-}
-
-test "win32 supportsDwmSystemBackdropAttribute gates unsupported builds" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-
-    try std.testing.expect(!supportsDwmSystemBackdropAttribute(c.OS_BUILD_WIN10_22H2));
-    try std.testing.expect(!supportsDwmSystemBackdropAttribute(c.OS_BUILD_WIN11_21H2));
-    try std.testing.expect(supportsDwmSystemBackdropAttribute(c.OS_BUILD_WIN11_22H2));
-}
-
-test "win32 host backdrop stays DWMSBT_NONE with background blur configured" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-    // `windowThemePolicy` forces `DWMSBT_NONE` on its own under High
-    // Contrast, so on such a machine this assertion would hold even with the
-    // old `DWMSBT_TABBEDWINDOW` argument restored. Skip rather than pass
-    // vacuously; the accessibility override has its own coverage in
-    // `win32_theme.zig`.
-    if (isHighContrastActive()) return error.SkipZigTest;
-
-    // Read-only: writing DWM theme attributes stays private to
-    // `win32_theme.zig`, so the seed below goes through `WindowThemeAdapter`.
-    const dwm = struct {
-        const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
-        extern "dwmapi" fn DwmGetWindowAttribute(HWND, u32, *anyopaque, u32) callconv(.winapi) i32;
-    };
-
-    const hwnd = try createTestHostWindow();
-    defer _ = sys.DestroyWindow(hwnd);
-
-    const theme = darkTheme();
-
-    // Seed the attribute with the value the pre-fix build asked for, so a
-    // pass cannot come from `DWMSBT_NONE` merely being the system default.
-    win32_theme.WindowThemeAdapter.applyHost(
-        hwnd,
-        theme,
-        false,
-        win32_theme.dwm_color_default,
-        win32_theme.dwm_color_default,
-        c.DWMSBT_TABBEDWINDOW,
-        true,
-    );
-
-    // A Windows build that does not know the attribute rejects both the seed
-    // and this query; there is nothing to assert there.
-    var backdrop: u32 = 0xFFFF_FFFF;
-    if (dwm.DwmGetWindowAttribute(
-        hwnd,
-        dwm.DWMWA_SYSTEMBACKDROP_TYPE,
-        @ptrCast(&backdrop),
-        @sizeOf(u32),
-    ) != 0) return error.SkipZigTest;
-    try std.testing.expectEqual(c.DWMSBT_TABBEDWINDOW, backdrop);
-
-    // The configuration that used to request `DWMSBT_TABBEDWINDOW`.
-    var config: configpkg.Config = .{};
-    config.@"background-opacity" = 0.85;
-    config.@"background-blur" = .true;
-
-    applyDwmThemeWithBuild(hwnd, &theme, &config, c.OS_BUILD_WIN11_22H2);
-
-    try std.testing.expectEqual(@as(i32, 0), dwm.DwmGetWindowAttribute(
-        hwnd,
-        dwm.DWMWA_SYSTEMBACKDROP_TYPE,
-        @ptrCast(&backdrop),
-        @sizeOf(u32),
-    ));
-    try std.testing.expectEqual(c.DWMSBT_NONE, backdrop);
 }
 
 test "win32 configuredHostWindowPosition requires both coordinates" {
