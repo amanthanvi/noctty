@@ -296,10 +296,11 @@ findings and timings after every commit, and writes a separate summary JSON.
 
 Test runs the live armed gate, the Python tests and the fast self-test. On a
 pull request the fast step uses `selftest_jobs.py` to select changes under
-`ci/` or to the two workflow files. The long jobs do not run for `test.yml` or
-for the files `selftest_jobs.py` lists as `UNREAD` (the live residue allowance,
-the lints, the role points), because neither mode reads them. On other Test events it runs directly.
-The fast step runs `--check-layout` and 23 controls in both the installed
+`ci/` or to the two workflow files. A change to `test.yml` alone starts no
+long job. For the files `selftest_jobs.py` lists as `UNREAD` (the live residue
+allowance, the lints, the role points), both long jobs start, find nothing
+selected and stop before the self-test, because neither mode reads them. On other Test events it runs directly.
+The fast step runs `--check-layout` and 25 controls in both the installed
 and scratch layouts, with an eight-minute step timeout. These controls cover
 fixture integrity, path selection, dump headers, container names and sealed
 process exits. The live armed gate checks the current source and table.
