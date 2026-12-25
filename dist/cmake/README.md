@@ -89,6 +89,9 @@ add_executable(myapp main.c)
 target_link_libraries(myapp PRIVATE ghostty-vt-static-linux-amd64)
 ```
 
+These libraries are always built with `-Doptimize=ReleaseFast`, also when
+`CMAKE_BUILD_TYPE` is `Debug`.
+
 ### Using zig cc as the C/CXX compiler
 
 When cross-compiling, the host C compiler can't link binaries for the
