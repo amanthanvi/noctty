@@ -6556,7 +6556,6 @@ pub fn mouseButtonCallback(
 
             break :pin try screen.pages.trackPin(pin);
         };
-        errdefer screen.pages.untrackPin(pin);
 
         // If we move our cursor too much between clicks then we reset
         // the multi-click state.
