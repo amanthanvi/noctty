@@ -175,38 +175,50 @@ it.
 
 ## After v1.4.0
 
-The merge branch ported these upstream commits by hand. They are newer than the tag, so the next window meets them
-again in `v1.4.0..`:
+The fork ported these upstream commits by hand: down to `636c1d780` on the merge branch, then down to `dcdb1674c` on the
+stepping-stone branch (#748), and the last in #619. They are newer than the tag, so the next window meets them again in
+`v1.4.0..`:
 
-| Upstream                                           | Fork        | Subject and what was left out                                                    |
-| -------------------------------------------------- | ----------- | -------------------------------------------------------------------------------- |
-| `f84279102`                                        | `1de29373d` | surface messages identified by surface ID                                        |
-| `ff61ef60d`                                        | `5a93f19b1` | trailing punctuation in POSIX path matches                                       |
-| `7a1dbc215`                                        | `3d43c6ffa` | skin tone modifiers imply emoji presentation; not the CoreText half              |
-| `d7c36d2e8`, `df293fe86`                           | `78d754f7d` | soft wraps kept when IL and DL shift rows                                        |
-| `a0e3e2592`                                        | `96fe32b07` | a skin tone modifier widens its cluster                                          |
-| `4c8ad9817`                                        | `c1fd4b849` | format an env entry of any length                                                |
-| `59621b151`                                        | `6172ed421` | a drain wakes every waiting producer                                             |
-| `b445ef196`                                        | `75d6ab57d` | percent-encoded HTML links; not the scheme list, because the fork's is stricter  |
-| `f761046d6`                                        | `9a99e2b8c` | a pending wrap at the right margin in the formatter                              |
-| `44385f07c`                                        | `1165517cb` | a Kitty placeholder targets only a virtual placement                             |
-| `383a6f6ae`                                        | `c20802e66` | the newest numbered Kitty image                                                  |
-| `4441aabca`                                        | `46248cb4b` | the oldest Kitty image is evicted first                                          |
-| `f7b25c812`                                        | `1eb24c32f` | OSC 7 host names need not follow RFC 1123                                        |
-| `241a7bca3`                                        | `b8942b0cd` | hex letters in a Unicode escape                                                  |
-| `def58d386`                                        | `81ddd1d17` | flush the plain `+list-colors` output                                            |
-| `5c1d15f9b`                                        | `9ca33c936` | a UTF-8 sequence cut off at the end of a config string                           |
-| `8c04d7c2e`                                        | `e8a864f27` | a `shell:` prefix with no command                                                |
-| `0aa2f7caf`, `5e7714e71`, `9644c7571`, `c7eb3e8b9` | `eff58fee4` | `CircBuf` at zero and near-maximum capacity                                      |
-| `ef21f065f`, `efd4a82bd`                           | `f76cc05e4` | a fallback face that fails to load                                               |
-| `2d1f9cf10`                                        | `ba6eac534` | room for the terminator in a PATH candidate                                      |
-| `0f10e6698`                                        | `4303b9c41` | decode the valid prefix again after a UTF-8 error; not the speed-up `c1f440966`  |
-| `8411b9551`, `41b725446`                           | `d6f2f4a88` | placeholder flags and prompt marks in partial row moves                          |
-| `aa7d1b66e`                                        | `376d05fd1` | `moveCells` flags a row that only has placeholders; not the single-copy speed-up |
-| `738d8f7f5`                                        | `bccfc991a` | `RefCountedSet.deleteItem` checks the table; not the test that needs `d03983f02` |
-| `636c1d780`                                        | `f940d36af` | `RefCountedSet.insert` reaps only an item it may displace                        |
-| `7e4cc4fae011`                                     | #619        | tmux: free parsed layouts when list-windows is rejected; not the control half    |
+| Upstream                                           | Fork                     | Subject and what was left out                                                        |
+| -------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------ |
+| `f84279102`                                        | `1de29373d`              | surface messages identified by surface ID                                            |
+| `ff61ef60d`                                        | `5a93f19b1`              | trailing punctuation in POSIX path matches                                           |
+| `7a1dbc215`                                        | `3d43c6ffa`              | skin tone modifiers imply emoji presentation; not the CoreText half                  |
+| `d7c36d2e8`, `df293fe86`                           | `78d754f7d`              | soft wraps kept when IL and DL shift rows                                            |
+| `a0e3e2592`                                        | `96fe32b07`              | a skin tone modifier widens its cluster                                              |
+| `4c8ad9817`, `9ee1031ba`                           | `c1fd4b849`              | format an env entry of any length                                                    |
+| `59621b151`                                        | `6172ed421`              | a drain wakes every waiting producer                                                 |
+| `b445ef196`                                        | `75d6ab57d`              | percent-encoded HTML links; not the scheme list, because the fork's is stricter      |
+| `f761046d6`                                        | `9a99e2b8c`              | a pending wrap at the right margin in the formatter                                  |
+| `44385f07c`                                        | `1165517cb`              | a Kitty placeholder targets only a virtual placement                                 |
+| `383a6f6ae`                                        | `c20802e66`              | the newest numbered Kitty image                                                      |
+| `4441aabca`                                        | `46248cb4b`              | the oldest Kitty image is evicted first                                              |
+| `f7b25c812`                                        | `1eb24c32f`              | OSC 7 host names need not follow RFC 1123                                            |
+| `241a7bca3`                                        | `b8942b0cd`              | hex letters in a Unicode escape                                                      |
+| `def58d386`                                        | `81ddd1d17`              | flush the plain `+list-colors` output                                                |
+| `5c1d15f9b`                                        | `9ca33c936`              | a UTF-8 sequence cut off at the end of a config string                               |
+| `8c04d7c2e`                                        | `e8a864f27`              | a `shell:` prefix with no command                                                    |
+| `0aa2f7caf`, `5e7714e71`, `9644c7571`, `c7eb3e8b9` | `eff58fee4`              | `CircBuf` at zero and near-maximum capacity                                          |
+| `ef21f065f`, `efd4a82bd`                           | `f76cc05e4`              | a fallback face that fails to load                                                   |
+| `2d1f9cf10`                                        | `ba6eac534`              | room for the terminator in a PATH candidate                                          |
+| `0f10e6698`                                        | `4303b9c41`              | decode the valid prefix again after a UTF-8 error; not the speed-up `c1f440966`      |
+| `8411b9551`, `41b725446`                           | `d6f2f4a88`              | placeholder flags and prompt marks in partial row moves                              |
+| `aa7d1b66e`                                        | `376d05fd1`              | `moveCells` flags a row that only has placeholders; not the single-copy speed-up     |
+| `738d8f7f5`                                        | `bccfc991a`              | `RefCountedSet.deleteItem` checks the table; not the test that needs `d03983f02`     |
+| `636c1d780`                                        | `f940d36af`              | `RefCountedSet.insert` reaps only an item it may displace                            |
+| `faa346b06`                                        | `11c5a8d5e`              | print uses the right margin after a wrap                                             |
+| `02cf8a6a2`                                        | `422b76c0a`              | libghostty-vt: callback outputs start zeroed; not the sized callback structs         |
+| `5ce2325ec`                                        | `8da37cea7`              | a resize clears the cursor pin's garbage flag                                        |
+| `de202be94`                                        | `64b13ac16`              | a triple-click drag keeps its selection over blank lines                             |
+| `3e29fcd62`, `b543fbed1`                           | `7f71bf112`, `91ee86491` | rows stay dirty after a failed render update                                         |
+| `1b8b3f55b`                                        | `054144575`              | pins remapped when the column-growth backfill stops early                            |
+| `321a32a42`                                        | `e1f8343ec`, `76c069022` | the cursor row when a resize adds rows and removes columns                           |
+| `8ad3f607f`                                        | `464daf5d1`              | prompt marks through column reflow; not the blank rows that keep the prompt's height |
+| `dcdb1674c`                                        | `f89c85391`              | a clone's padding rows cleared only to their page's width                            |
+| `7e4cc4fae011`                                     | #619                     | tmux: free parsed layouts when list-windows is rejected; not the control half        |
 
 Not taken, and also newer than the tag: tmux `7e7968826`, `c2d93620e`, `9a9208188`, `2ddcda8e8` and `cd00d09c6`, and
-`d03983f02` (dead ID reuse in `RefCountedSet`). The ports came from an audit of `v1.4.0..1d15433c6`. Its list of
-commits not taken is not in this repository, so the next window reads that range again.
+`d03983f02` (dead ID reuse in `RefCountedSet`). The merge branch's ports came from an audit of `v1.4.0..1d15433c6`. Its
+list of commits not taken is not in this repository, so the next window reads that range again. For part of it,
+`plans/stone-1a/post-stone-audit.tsv` at the tag helps: its 75 `upstream-main` rows are commits after v1.4.0 (to
+2026-11-14), 62 of them marked "defer to 1B" with a reason.
