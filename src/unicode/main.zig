@@ -58,30 +58,54 @@ test "codepointWidth" {
     try testing.expectEqual(2, codepointWidth(0x2E3B)); // three-em dash (clamped)
 }
 
-/// The rows of the bundled ConPTY width table (`testdata/conpty_width.tsv`,
-/// written by `test/windows/hidden-win11-conpty-width.ps1`) whose width is
-/// not `widthOf`'s, each printed. Counts the `unicode18` rows into
-/// `unicode18_rows`; a row that is not `<hex>\t<width>\t<kind>` is an error.
-fn conptyWidthMismatches(tsv: []const u8, widthOf: *const fn (u21) u2, unicode18_rows: *usize) !usize {
-    const std = @import("std");
-    var mismatches: usize = 0;
-    var lines = std.mem.splitScalar(u8, tsv, '\n');
-    while (lines.next()) |raw| {
+/// A row of the bundled ConPTY width table: the code points `first` to
+/// `last`, each measured at `width`.
+const ConptyWidthRow = struct {
+    first: u21,
+    last: u21,
+    width: u2,
+    unicode18: bool,
+
+    /// The row a line holds, or null for a blank line or a comment. A row that
+    /// is not `<hex>[-<hex>]\t<width>\t<kind>` is an error.
+    fn parse(raw: []const u8) !?ConptyWidthRow {
+        const std = @import("std");
         // .gitattributes keeps the table LF; a CR from another checkout is no row's.
         const line = std.mem.trimEnd(u8, raw, "\r");
-        if (line.len == 0 or line[0] == '#') continue;
+        if (line.len == 0 or line[0] == '#') return null;
         var cols = std.mem.splitScalar(u8, line, '\t');
-        const cp = try std.fmt.parseInt(u21, cols.next() orelse return error.BadRow, 16);
+        var ends = std.mem.splitScalar(u8, cols.next() orelse return error.BadRow, '-');
+        const first = try std.fmt.parseInt(u21, ends.next() orelse return error.BadRow, 16);
+        const last = if (ends.next()) |end| try std.fmt.parseInt(u21, end, 16) else first;
+        if (last < first or ends.next() != null) return error.BadRow;
         const width = try std.fmt.parseInt(u2, cols.next() orelse return error.BadRow, 10);
         const kind = cols.next() orelse return error.BadRow;
         if (cols.next() != null) return error.BadRow;
-        if (std.mem.eql(u8, kind, "unicode18")) {
-            unicode18_rows.* += 1;
-        } else if (!std.mem.eql(u8, kind, "control")) return error.BadRow;
-        const have = widthOf(cp);
-        if (have != width) {
-            std.debug.print("U+{X:0>4} ({s}): the bundled ConPTY gives {d}, noctty {d}\n", .{ cp, kind, width, have });
-            mismatches += 1;
+        const unicode18 = std.mem.eql(u8, kind, "unicode18");
+        if (!unicode18 and !std.mem.eql(u8, kind, "control")) return error.BadRow;
+        return .{ .first = first, .last = last, .width = width, .unicode18 = unicode18 };
+    }
+};
+
+/// The code points of the bundled ConPTY width table
+/// (`testdata/conpty_width.tsv`, written by
+/// `test/windows/hidden-win11-conpty-width.ps1`) whose width is not
+/// `widthOf`'s, each printed. Counts the `unicode18` code points into
+/// `unicode18_count`.
+fn conptyWidthMismatches(tsv: []const u8, widthOf: *const fn (u21) u2, unicode18_count: *usize) !usize {
+    const std = @import("std");
+    var mismatches: usize = 0;
+    var lines = std.mem.splitScalar(u8, tsv, '\n');
+    while (lines.next()) |line| {
+        const row = try ConptyWidthRow.parse(line) orelse continue;
+        for (row.first..@as(usize, row.last) + 1) |i| {
+            const cp: u21 = @intCast(i);
+            if (row.unicode18) unicode18_count.* += 1;
+            const have = widthOf(cp);
+            if (have != row.width) {
+                std.debug.print("U+{X:0>4}: the bundled ConPTY gives {d}, noctty {d}\n", .{ cp, row.width, have });
+                mismatches += 1;
+            }
         }
     }
     return mismatches;
@@ -92,7 +116,7 @@ test "unicode: widths match the bundled ConPTY's measured widths" {
     // another width than the bundled ConPTY moves noctty's cursor to another
     // column than ConPTY's, and ConPTY draws from its own buffer. The table
     // is the probe's measurement of the pinned OpenConsole; its 990 unicode18
-    // rows are pinned in src/build/uucode_config.zig (conpty_width_pins).
+    // code points are pinned in src/build/uucode_config.zig (conpty_width_pins).
     const std = @import("std");
     const testing = std.testing;
     const uucode = @import("uucode");
@@ -102,28 +126,31 @@ test "unicode: widths match the bundled ConPTY's measured widths" {
     try testing.expectEqual(@as(usize, 0), try conptyWidthMismatches(tsv, &codepointWidth, &unicode18));
     try testing.expectEqual(@as(usize, 990), unicode18);
 
-    // Each unicode18 row is a pin against Unicode 18, which makes it Wide.
+    // Each unicode18 code point is a pin against Unicode 18, which makes it Wide.
     var pinned: usize = 0;
     var lines = std.mem.splitScalar(u8, tsv, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trimEnd(u8, raw, "\r");
-        if (!std.mem.endsWith(u8, line, "\tunicode18")) continue;
-        const cp = try std.fmt.parseInt(u21, line[0..std.mem.findScalar(u8, line, '\t').?], 16);
-        try testing.expectEqual(uucode.types.EastAsianWidth.wide, uucode.get(.east_asian_width, cp));
-        pinned += 1;
+    while (lines.next()) |line| {
+        const row = try ConptyWidthRow.parse(line) orelse continue;
+        if (!row.unicode18) continue;
+        for (row.first..@as(usize, row.last) + 1) |i| {
+            const cp: u21 = @intCast(i);
+            try testing.expectEqual(uucode.types.EastAsianWidth.wide, uucode.get(.east_asian_width, cp));
+            pinned += 1;
+        }
     }
     try testing.expectEqual(@as(usize, 990), pinned);
 }
 
 test "unicode: the ConPTY width check reports a planted disagreement" {
     // The negative control of the test above: U+4E00 planted at width 1,
-    // which noctty gives 2, is the one row reported.
+    // which noctty gives 2, and a range of two at width 2, which it gives 1.
     const testing = @import("std").testing;
     var unicode18: usize = 0;
-    const planted = "# planted\n0041\t1\tcontrol\n4E00\t1\tcontrol\n1F6D9\t1\tunicode18\n";
-    try testing.expectEqual(@as(usize, 1), try conptyWidthMismatches(planted, &codepointWidth, &unicode18));
-    try testing.expectEqual(@as(usize, 1), unicode18);
+    const planted = "# planted\n0041\t1\tcontrol\n4E00\t1\tcontrol\n1F6D9\t1\tunicode18\n1FAF9-1FAFA\t2\tunicode18\n";
+    try testing.expectEqual(@as(usize, 3), try conptyWidthMismatches(planted, &codepointWidth, &unicode18));
+    try testing.expectEqual(@as(usize, 3), unicode18);
     try testing.expectError(error.BadRow, conptyWidthMismatches("0041\t1\n", &codepointWidth, &unicode18));
+    try testing.expectError(error.BadRow, conptyWidthMismatches("0042-0041\t1\tcontrol\n", &codepointWidth, &unicode18));
 }
 
 test {
