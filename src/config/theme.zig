@@ -6,6 +6,7 @@ const internal_os = @import("../os/main.zig");
 const cli_diags = @import("../cli/diagnostics.zig");
 const file_load = @import("file_load.zig");
 const global = @import("../global.zig");
+const win32_sys = @import("../apprt/win32/sys.zig");
 
 /// Location of possible themes. The order of this enum matters because it
 /// defines the priority of theme search (from top to bottom).
@@ -201,7 +202,26 @@ fn containsThemeName(themes: []const Entry, name: []const u8) bool {
     for (themes) |theme| {
         if (std.ascii.eqlIgnoreCase(theme.name, name)) return true;
     }
+    // Windows ignores the case of letters outside ASCII as well.
+    if (builtin.os.tag != .windows) return false;
+    for (name) |byte| {
+        if (byte >= 0x80) break;
+    } else return false;
+    var name_buf: [std.fs.max_name_bytes]u16 = undefined;
+    const name_w = nameToWide(&name_buf, name) orelse return false;
+    for (themes) |theme| {
+        var theme_buf: [std.fs.max_name_bytes]u16 = undefined;
+        const theme_w = nameToWide(&theme_buf, theme.name) orelse continue;
+        if (win32_sys.eqlIgnoreCaseWtf16(name_w, theme_w)) return true;
+    }
     return false;
+}
+
+/// A file name in UTF-16, which never takes more units than it has bytes.
+fn nameToWide(buf: *[std.fs.max_name_bytes]u16, name: []const u8) ?[]const u16 {
+    if (name.len > buf.len) return null;
+    const len = std.unicode.wtf8ToWtf16Le(buf, name) catch return null;
+    return buf[0..len];
 }
 
 /// Open the given named theme. If there are any errors then messages
@@ -421,6 +441,13 @@ test "theme list keeps first duplicate by directory priority" {
         var file = try tmp.dir.createFile(std.testing.io, "resources/LegacyWins", .{});
         file.close(std.testing.io);
     }
+    // Two spellings of one name to Windows, in letters outside ASCII too.
+    if (builtin.os.tag == .windows) {
+        for ([_][]const u8{ "user/\u{C9}t\u{E9}", "resources/\u{E9}t\u{C9}" }) |name| {
+            var file = try tmp.dir.createFile(std.testing.io, name, .{});
+            file.close(std.testing.io);
+        }
+    }
 
     var user_buf: [std.fs.max_path_bytes]u8 = undefined;
     var legacy_user_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -435,7 +462,7 @@ test "theme list keeps first duplicate by directory priority" {
     });
     defer freeList(std.testing.allocator, entries);
 
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqual(@as(usize, if (builtin.os.tag == .windows) 3 else 2), entries.len);
     var found_user = false;
     var found_legacy_user = false;
     for (entries) |entry| {
