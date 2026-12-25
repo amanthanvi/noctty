@@ -459,7 +459,7 @@ function Get-CanonicalTextSha256 {
 # each stale pin once and nothing that fails only because of it.
 function Resolve-ReviewedDigest {
     param(
-        [Parameter(Mandatory)] [string] $Text,
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $Text,
         [Parameter(Mandatory)] [string] $Pinned,
         [Parameter(Mandatory)] [string] $What
     )

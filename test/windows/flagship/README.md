@@ -73,7 +73,8 @@ After the review, run `Test-VerificationContracts.ps1 -Only 80`. It reports
 every stale digest at once, each with the pinned value, the value it found and
 the file and line of every place the pinned one is written. A `release.yml` edit
 names two: its value in `Contracts.90-Workflows.ps1`'s `$frozenSetSha256` must
-equal Contracts.80's `$releaseWorkflowSha256`. Replace those values, then run
+equal Contracts.80's `$releaseWorkflowSha256`. If you did not make the change,
+check that `-Only 80` passes on `main` first. Replace those values, then run
 the whole entry point. The mutation tests must remain green.
 
 Hosted Windows CI runs the x64 portable smoke through

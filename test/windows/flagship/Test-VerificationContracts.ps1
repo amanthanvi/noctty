@@ -29,10 +29,11 @@ if ($fragments.Count -eq 0) {
         -SourceFragment 'Test-VerificationContracts.ps1'
 }
 
-# The fragments run in this scope and could assign $Only. The last line reads this name, which they cannot change.
-Set-Variable -Name contractRunIsPartial -Value ([bool] $Only) -Option ReadOnly
+# The fragments run in this scope and could assign $Only. The last line reads this name, which an assignment cannot change.
+Set-Variable -Name contractRunIsPartial -Value $PSBoundParameters.ContainsKey('Only') -Option ReadOnly
 if ($contractRunIsPartial) {
     $onlyPatterns = @($Only -split ',' | Where-Object { $_.Trim() } | ForEach-Object { 'Contracts.{0}*' -f ($_.Trim() -replace '^.*Contracts\.') })
+    if ($onlyPatterns.Count -eq 0) { throw '-Only names no contract fragment.' }
     foreach ($onlyPattern in $onlyPatterns) {
         if (-not ($fragments.Name -like $onlyPattern)) { throw "No contract fragment matches '$onlyPattern'." }
     }

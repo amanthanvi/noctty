@@ -83,10 +83,11 @@ $reviewedFailures = $script:ContractFailures
 try {
     Initialize-ContractFailureCollection
     $reviewedControl = Resolve-ReviewedDigest 'another text' $readinessWorkflowSha256 'the control'
+    $reviewedCount = @($script:ContractFailures).Count
     $reviewedDetail = @($script:ContractFailures).Detail -join '|'
 }
 finally { $script:ContractFailures = $reviewedFailures }
-if ($reviewedDetail -notlike "pinned $readinessWorkflowSha256*found  $reviewedControl*in Contracts.80-Release.ps1:*") {
+if ($reviewedCount -ne 1 -or $reviewedDetail -notlike "pinned $readinessWorkflowSha256*found  $reviewedControl*in Contracts.80-Release.ps1:*") {
     throw "A stale pin is not reported with its values and its place: '$reviewedDetail'"
 }
 # Full-file pins deliberately make every workflow edit a semantic-review event,
