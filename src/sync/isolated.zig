@@ -199,18 +199,15 @@ pub const Child = struct {
     }
 };
 
-/// The child's environment: this process's, without the build runner's
+/// Makes this process's environment the child's: without the build runner's
 /// progress pipe, the symbolise mode or the run's dump directory, with the
 /// test's name, and with `dump_dir` as its dump directory if one is given.
-pub fn childEnvironment(a: Allocator, qualified: []const u8, dump_dir: ?[]const u8) !std.process.Environ.Map {
-    var env = try std.testing.environ.createMap(a);
-    errdefer env.deinit();
+fn childEnvironment(env: *std.process.Environ.Map, qualified: []const u8, dump_dir: ?[]const u8) !void {
     _ = env.orderedRemove("ZIG_PROGRESS");
     _ = env.orderedRemove(symbolise.raw_env);
     _ = env.orderedRemove(dump.env_var);
     try env.put(child_env, qualified);
     if (dump_dir) |dir| try env.put(dump.env_var, dir);
-    return env;
 }
 
 const Deadline = struct {
@@ -242,8 +239,9 @@ pub fn run(src: std.builtin.SourceLocation, dumps: Dumps) !Child {
     const dir_utf8: ?[]u8 = if (dir) |d| try std.unicode.wtf16LeToWtf8Alloc(a, d.path) else null;
     defer if (dir_utf8) |d| a.free(d);
 
-    var env = try childEnvironment(a, qualified, dir_utf8);
+    var env = try std.testing.environ.createMap(a);
     defer env.deinit();
+    try childEnvironment(&env, qualified, dir_utf8);
     const io = std.testing.io;
     const exe = try std.process.executablePathAlloc(io, a);
     defer a.free(exe);
@@ -591,16 +589,16 @@ test "a test's qualified name comes from its block's @src()" {
 }
 
 test "a child's environment drops the progress pipe and the run's dump directory and names its test" {
-    const a = testing.allocator;
-    var env = try childEnvironment(a, "sync.isolated.test.x", null);
+    var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
+    for ([_][]const u8{ "ZIG_PROGRESS", dump.env_var, symbolise.raw_env }) |name| try env.put(name, "C:\\run");
+    try childEnvironment(&env, "sync.isolated.test.x", null);
     try testing.expectEqualStrings("sync.isolated.test.x", env.get(child_env).?);
     try testing.expect(env.get("ZIG_PROGRESS") == null);
     try testing.expect(env.get(dump.env_var) == null);
     try testing.expect(env.get(symbolise.raw_env) == null);
-    var own = try childEnvironment(a, "sync.isolated.test.x", "C:\\child\\own");
-    defer own.deinit();
-    try testing.expectEqualStrings("C:\\child\\own", own.get(dump.env_var).?);
+    try childEnvironment(&env, "sync.isolated.test.x", "C:\\child\\own");
+    try testing.expectEqualStrings("C:\\child\\own", env.get(dump.env_var).?);
 }
 
 test "the table variable must name a drive-absolute path" {
