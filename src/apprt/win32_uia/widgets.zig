@@ -5005,6 +5005,9 @@ fn lineByteRangeForOffset(text: []const u8, offset: usize) terminal_text.OffsetR
 
     var end = safe_offset;
     while (end < text.len and text[end] != '\n') : (end += 1) {}
+    // A blank line takes its newline: an empty range would turn a walk by
+    // lines into the walk of a caret, which reads nothing from there on.
+    if (start == end and end < text.len) end += 1;
 
     return .{
         .start = utf8BoundaryAtOrBefore(text, start),
@@ -6796,6 +6799,39 @@ test "TerminalTextRangeProvider normalizes a non-degenerate move to the requeste
         TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Document, 1, &moved),
     );
     try std.testing.expectEqual(@as(i32, 0), moved);
+}
+
+test "TerminalTextRangeProvider reads every line of a walk past blank lines" {
+    const document = "a\n\n\nb";
+    var state_data = TestTerminalStateData{ .value_text = document };
+    var provider = try TerminalProvider.create(
+        std.testing.allocator,
+        @ptrFromInt(0x1),
+        testTerminalState(&state_data),
+    );
+    defer _ = TerminalProvider.Release(&provider.base);
+
+    var range = try TerminalTextRangeProvider.createOwned(
+        std.testing.allocator,
+        provider,
+        try std.testing.allocator.dupe(u8, document),
+        .{ .start = 0, .end = 0 },
+    );
+    defer _ = TerminalTextRangeProvider.Release(&range.base);
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.ExpandToEnclosingUnit(&range.base, com.TextUnit_Line));
+
+    var moved: i32 = 0;
+    for ([_][]const u8{ "a", "\n", "\n", "b" }, 0..) |line, index| {
+        try std.testing.expectEqual(@as(i32, if (index == 0) 0 else 1), moved);
+        try std.testing.expectEqualStrings(line, document[range.range.start..range.range.end]);
+        try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Line, 1, &moved));
+    }
+    try std.testing.expectEqual(@as(i32, 0), moved);
+
+    // And back.
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Line, -3, &moved));
+    try std.testing.expectEqual(@as(i32, -3), moved);
+    try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 0, .end = 1 }, range.range);
 }
 
 test "TerminalTextRangeProvider endpoint movement collapses crossing ranges" {
