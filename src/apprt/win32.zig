@@ -5804,7 +5804,7 @@ fn settingsRestoreSurface(app: *App, saved: ?u64) ?*Surface {
     );
     for (order) |candidate| {
         if (candidate) |id| {
-            if (app.registry.findSurfaceById(id)) |surface| return surface;
+            if (app.registry.findLiveSurfaceById(id)) |surface| return surface;
         }
     }
     return null;
