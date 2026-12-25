@@ -26,17 +26,17 @@ are long (several hundred lines in the largest).
    `AccessDenied`): an entry can cover a second subject filed elsewhere.
 
    ```
-   git grep -nPo '^(?=.*(<term>)).{0,200}' docs/agents/log/
+   git grep -nPo '^(?=.*\Q<term>\E).{0,200}' docs/agents/log/
    ```
 
    It prints the first 200 characters of each matching line. The single quotes
    are for Git Bash and PowerShell, where double quotes would expand a `$`;
    `cmd` needs double quotes. A plain `git grep -n` prints whole entries, up
    to 38 KB each, and a tool that cuts long output then hides most of the
-   hits. `<term>` is a Perl regular expression: escape `(`, `[`, `+`, `$` and
-   `\` (an unescaped `resize()` finds every `resize`), and write alternatives
-   as `a|b`, not `a\|b`, which finds nothing. When the start of a line does
-   not say why it matched, `git grep -nPo '.{0,80}(<term>).{0,80}'
+   hits. `\Q...\E` takes the term as it is written, so `resize()` or a path
+   needs no escaping. For several terms at once, put `(a|b)` in its place: that
+   is a regular expression, and `a\|b` finds nothing. When the start of a line
+   does not say why it matched, `git grep -nPo '.{0,80}\Q<term>\E.{0,80}'
    docs/agents/log/` shows the words around the match. Read the entries that
    bear on your change, in the file they are in.
    Also search the kind of work, not only its symbols: an index item can

@@ -200,13 +200,13 @@ change, diagnose or measure anything, check it for the code you will touch:
 2. In each matching area file, read the header (the lines before its first
    dated entry): its "Corrected in other files" and "See also" items override
    older entries.
-3. Run `git grep -nPo '^(?=.*(<term>)).{0,200}' docs/agents/log/` for each
+3. Run `git grep -nPo '^(?=.*\Q<term>\E).{0,200}' docs/agents/log/` for each
    symbol you will change, each Win32 API you will newly call and the error
    you are chasing (an error name such as `AccessDenied`), then read the
-   entries that bear on your change. `<term>` is a regular expression: write
-   `a|b`, and escape `(`, `[`, `+` and `$`. Also search the kind of work (a
-   topic word such as `widget`, `focus` or `resize`) in each matching area
-   file, because new symbols will not match an old rule.
+   entries that bear on your change. `\Q...\E` takes the term as it is
+   written; for several at once, put `(a|b)` in its place. Also search the kind
+   of work (a topic word such as `widget`, `focus` or `resize`) in each
+   matching area file, because new symbols will not match an old rule.
    Do not read whole area files; the largest run to hundreds of lines.
 
 When two entries disagree, the newer date wins, and when that is unclear the
