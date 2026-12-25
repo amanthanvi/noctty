@@ -4186,6 +4186,9 @@ fn loadReaderAs(self: *Config, alloc: Allocator, reader: *std.Io.Reader, path: [
         .include => .include,
     }, &decoded, &decoded_reader) catch |err| switch (err) {
         error.InvalidUtf16 => return,
+        // UTF-16 is read whole before it is decoded, so a read that fails
+        // partway skips the file.
+        error.ReadFailed => return self.noteReadFailure(role.word(), path, true),
         else => |e| return e,
     };
 
@@ -4225,6 +4228,14 @@ test "a config file whose read fails partway through is a problem, and what was 
     try whole.loadReader(alloc, &reader, "C:\\noctty-test\\more.conf");
     try testing.expect(whole._diagnostics.empty());
     try testing.expect(whole.@"font-size" == 13);
+    // A UTF-16 file is skipped with the same problem.
+    var utf16 = try Config.default(alloc);
+    defer utf16.deinit();
+    var utf16_buf: [16]u8 = undefined;
+    var utf16_failing = cli.args.TestFailingReader.init("\xff\xfef\x00o\x00", &utf16_buf);
+    try utf16.loadReader(alloc, &utf16_failing.interface, "C:\\noctty-test\\more.conf");
+    try testing.expectEqual(@as(usize, 1), utf16._diagnostics.items().len);
+    try testing.expectEqualStrings("error reading config-file C:\\noctty-test\\more.conf: error.ReadFailed", utf16._diagnostics.items()[0].message);
 }
 
 /// A read of `what` (`config-file`, `theme`) at `path` that failed partway
@@ -4829,7 +4840,7 @@ fn noteUnopenableDefaultFile(self: *Config, path: []const u8, err: anyerror) All
 fn writeConfigTemplate(path: []const u8) !void {
     log.info("creating template config file: path={s}", .{path});
     if (std.fs.path.dirname(path)) |dir_path| {
-        try std.Io.Dir.cwd().createDirPath(global.io(), dir_path);
+        try internal_os.makeDirPath(global.io(), dir_path);
     }
     // Recheck on the opened file so a config created since the template
     // decision is preserved. Never truncate an existing file with content.

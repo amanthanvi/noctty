@@ -2352,7 +2352,9 @@ test "windows font cache reuses inspections across launches and listing reads no
     for ([_]Fixture{
         .{ .name = "variable.ttf", .data = embedded.variable },
         .{ .name = "regular.ttf", .data = embedded.test_nerd_font },
-        .{ .name = "bold.ttf", .data = embedded.test_nerd_font_bold },
+        // Not ASCII, which FreeType's own open would read in the ANSI code
+        // page.
+        .{ .name = "b\u{f6}ld.ttf", .data = embedded.test_nerd_font_bold },
     }) |fixture| try tmp.dir.writeFile(testing.io, .{ .sub_path = fixture.name, .data = fixture.data });
 
     var fixture: CacheFixture = .{ .dir = tmp.dir };
@@ -2390,7 +2392,7 @@ test "windows font cache reuses inspections across launches and listing reads no
     try testing.expectEqual(1, warm.coverage_reads);
 
     // Overwriting a file need not change the directory or registry stamps.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bold.ttf", .data = embedded.geist_mono });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b\u{f6}ld.ttf", .data = embedded.geist_mono });
     var replaced = try fixture.fresh(dir);
     defer replaced.deinit();
     replaced.refresh();

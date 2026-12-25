@@ -41,6 +41,11 @@ const log = std.log.scoped(.terminal_tmux_viewer);
 /// our most realistic use cases without resizing.
 const COMMAND_QUEUE_INITIAL = 8;
 
+/// The fewest cells a pane counts for when the panes of a session are held
+/// to `Layout.max_cells` together. A terminal of any size allocates a few
+/// pages up front, so tiny panes aren't free.
+const MIN_PANE_CELLS = 100_000;
+
 /// A viewer is a tmux control mode client that attempts to create
 /// a remote view of a tmux session, including providing the ability to send
 /// new input to the session.
@@ -666,11 +671,18 @@ pub const Viewer = struct {
             }
             panes.deinit(self.alloc);
         }
+
+        // The panes we already have keep their terminals until we're done.
+        var cells: usize = 0;
+        for (self.panes.values()) |*pane| {
+            cells += paneCells(pane.terminal.cols, pane.terminal.rows);
+        }
         for (windows) |window| try initLayout(
             self.io,
             self.alloc,
             &self.panes,
             &panes,
+            &cells,
             window.layout,
         );
 
@@ -1160,21 +1172,28 @@ pub const Viewer = struct {
         stream.nextSlice(data);
     }
 
+    fn paneCells(cols: size.CellCountInt, rows: size.CellCountInt) usize {
+        return @max(@as(usize, cols) * rows, MIN_PANE_CELLS);
+    }
+
     /// Walk `layout` and make sure every pane in it has an entry in
     /// `panes_new`.
     ///
     /// Panes that already exist in `panes_old` are copied over as is.
-    /// New panes get a fresh terminal sized to match the layout.
+    /// New panes get a fresh terminal sized to match the layout, and their
+    /// cells are added to `cells`.
     ///
     /// The layout comes from the control mode stream, which any program
     /// running in the terminal can write to. Returns `error.InvalidLayout`
-    /// if a new pane's size is zero or too large for a terminal. Callers
-    /// treat any error as fatal and move the viewer to the defunct state.
+    /// if a new pane's size is zero or too large for a terminal, or if it
+    /// takes `cells` over `Layout.max_cells`. Callers treat any error as
+    /// fatal and move the viewer to the defunct state.
     fn initLayout(
         io: std.Io,
         gpa_alloc: Allocator,
         panes_old: *const PanesMap,
         panes_new: *PanesMap,
+        cells: *usize,
         layout: Layout,
     ) !void {
         switch (layout.content) {
@@ -1186,6 +1205,7 @@ pub const Viewer = struct {
                         gpa_alloc,
                         panes_old,
                         panes_new,
+                        cells,
                         l,
                     );
                 }
@@ -1215,6 +1235,9 @@ pub const Viewer = struct {
                     layout.height,
                 ) orelse return error.InvalidLayout;
                 if (cols == 0 or rows == 0) return error.InvalidLayout;
+
+                cells.* += paneCells(cols, rows);
+                if (cells.* > Layout.max_cells) return error.InvalidLayout;
 
                 var t: Terminal = try .init(io, gpa_alloc, .{
                     .cols = cols,
@@ -2096,6 +2119,55 @@ test "layout change with a pane over max_cells becomes defunct" {
                 .window_id = 0,
                 .layout = "d5a6,83x44,0,0[83x22,0,0,0,2217x45106,0,23,2]",
                 .visible_layout = "d5a6,83x44,0,0[83x22,0,0,0,2217x45106,0,23,2]",
+                .raw_flags = "*",
+            } } },
+            .contains_tags = &.{.exit},
+            .check = (struct {
+                fn check(v: *Viewer, _: []const Viewer.Action) anyerror!void {
+                    try testing.expectEqual(.defunct, v.state);
+                    try testing.expect(!v.panes.contains(2));
+                }
+            }).check,
+        },
+    });
+}
+
+test "layout change with panes over max_cells together becomes defunct" {
+    var viewer = try Viewer.init(testing.io, testing.allocator);
+    defer viewer.deinit();
+
+    try testViewer(&viewer, &.{
+        .{ .input = .{ .tmux = .{ .block_end = "" } } },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "test",
+            } } },
+            .contains_command = "display-message",
+        },
+        .{
+            .input = .{ .tmux = .{ .block_end = "3.5a" } },
+            .contains_command = "list-windows",
+        },
+        .{
+            .input = .{ .tmux = .{
+                .block_end =
+                \\$0 @0 83 44 b7dd,83x44,0,0,0
+                ,
+            } },
+            .contains_tags = &.{ .windows, .command },
+        },
+        .{ .input = .{ .tmux = .{ .block_end = "" } } },
+        .{ .input = .{ .tmux = .{ .block_end = "" } } },
+        .{ .input = .{ .tmux = .{ .block_end = "" } } },
+        .{ .input = .{ .tmux = .{ .block_end = "" } } },
+        .{ .input = .{ .tmux = .{ .block_end = "" } } },
+        // Pane 2 has max_cells cells, which leaves none for pane 0.
+        .{
+            .input = .{ .tmux = .{ .layout_change = .{
+                .window_id = 0,
+                .layout = "d4a9,83x44,0,0[83x22,0,0,0,10000x10000,0,23,2]",
+                .visible_layout = "d4a9,83x44,0,0[83x22,0,0,0,10000x10000,0,23,2]",
                 .raw_flags = "*",
             } } },
             .contains_tags = &.{.exit},
