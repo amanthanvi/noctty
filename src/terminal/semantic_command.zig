@@ -311,17 +311,17 @@ pub const MarginRegion = struct {
 };
 
 /// Drop the completed command when a move inside left and right margins
-/// changes one of its cells. Such a move (Terminal.deleteLines in a region
-/// narrower than the screen) first normalises every row of `region` the way
-/// Terminal.rowWillBeShifted does: a wide character the left margin splits
-/// loses its head (one column outside the region) and its tail, one the
-/// right margin splits loses its head and its spill (one column outside),
-/// and a spacer head that ends the row becomes a plain cell when the region
-/// reaches the last column or the first two. It then rewrites each cell of
-/// `region` with the normalised cell `shift` rows below it, or a blank past
-/// the region's bottom, and keeps every tracked pin and, on one page, every
-/// row's metadata. So the pending and active prompts keep their rows, and a
-/// completed command keeps reading what it read unless one of those cells,
+/// changes one of its cells. Such a move (Terminal.insertLines or deleteLines
+/// in a region narrower than the screen) first normalises every row of
+/// `region` the way Terminal.rowWillBeShifted does: a wide character the left
+/// margin splits loses its head (one column outside the region) and its tail,
+/// one the right margin splits loses its head and its spill (one column
+/// outside), and a spacer head that ends the row becomes a plain cell when
+/// the region reaches the last column or the first two. It then rewrites each
+/// cell of `region` with the normalised cell `shift` rows below it (above it
+/// when `shift` is negative), or a blank past the region's edge, and keeps
+/// every tracked pin. So the pending and active prompts keep their rows, and
+/// a completed command keeps reading what it read unless one of those cells,
 /// as the move leaves it, falls in its recovered span.
 ///
 /// Not for a move that copies a row across a page boundary: that copy takes
@@ -332,12 +332,17 @@ pub fn invalidateMarginShift(
     self: *SemanticCommand,
     pages: *PageList,
     region: MarginRegion,
-    shift: usize,
+    shift: isize,
 ) void {
     self.dropUnreadable(pages);
     const command = self.completed orelse return;
     const span_start = command.prompt.*;
     const span_end = completedEnd(pages, command);
+
+    // A command above the region, often far up the scrollback, is found so
+    // once and not again for every row.
+    const region_top = pages.pin(.{ .active = .{ .y = @intCast(region.top) } }) orelse return;
+    if (span_end.before(region_top)) return;
 
     var y = region.top;
     while (y <= region.bottom) : (y += 1) {
@@ -381,13 +386,15 @@ pub fn invalidateMarginShift(
         }
 
         // The move: each cell between the margins is overwritten by the
-        // normalised cell `shift` rows below it.
+        // normalised cell `shift` rows away.
         const lo = @max(region.left, first);
         const hi = @min(region.right, last);
         if (lo > hi) continue;
         const incoming: []const pagepkg.Cell = incoming: {
-            if (y + shift > region.bottom) break :incoming &.{};
-            const p = pages.pin(.{ .active = .{ .y = @intCast(y + shift) } }) orelse
+            const from = @as(isize, @intCast(y)) + shift;
+            if (from < @as(isize, @intCast(region.top)) or
+                from > @as(isize, @intCast(region.bottom))) break :incoming &.{};
+            const p = pages.pin(.{ .active = .{ .y = @intCast(from) } }) orelse
                 break :incoming &.{};
             break :incoming p.cells(.all);
         };
