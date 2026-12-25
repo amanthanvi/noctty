@@ -1,0 +1,5 @@
+# Finished merge ledgers, 24 MB of one-line rows. `git grep` names a match in one
+# ("Binary file ... matches") instead of printing it ahead of every src/ hit;
+# `git grep -a` and `git diff --text` still show the rows.
+1b/**/*.tsv -diff
+stone-1a/**/*.tsv -diff
