@@ -1737,7 +1737,11 @@ pub const HostControls = struct {
             self.abortPaletteAction("Command changed; reopen the palette and try again.");
             return;
         }
-        const action = snap.commands[snapshot_index].action;
+        // Hiding the overlay ends a live theme preview and frees its config,
+        // which holds the text of a `text:`, `csi:` or `esc:` command.
+        var action_arena = std.heap.ArenaAllocator.init(self.app.core_app.alloc);
+        defer action_arena.deinit();
+        const action = try snap.commands[snapshot_index].action.clone(action_arena.allocator());
         const surface = self.activeSurface() orelse {
             self.abortPaletteAction("No active terminal is available for this command.");
             return;
