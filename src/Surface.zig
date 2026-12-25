@@ -12100,6 +12100,9 @@ test "Surface: the Win32 runtime declares every hook this file probes by name" {
         "requestWindowVisibility",
         "noteRendererCoreWakeupNotify",
         "receivesAppWideActions",
+        "captureUndoReset",
+        "captureUndoClearScreen",
+        "invalidateRedoForSnapshotlessLocalAction",
     }) |name| {
         errdefer std.debug.print("apprt.Surface does not declare the hook {s}\n", .{name});
         try std.testing.expect(@hasDecl(apprt.Surface, name));
