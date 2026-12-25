@@ -4745,28 +4745,6 @@ const TerminalTextRangeProvider = struct {
     }
 };
 
-/// Handle `WM_GETOBJECT` for the palette list HWND. `state` gives the
-/// provider a way to query live name text from the owning Host.
-/// Returns the `LRESULT` the window proc should return, or null when
-/// the caller should fall through to `DefWindowProcW`.
-pub fn handlePaletteListGetObject(
-    alloc: std.mem.Allocator,
-    hwnd: com.HWND,
-    wParam: com.WPARAM,
-    lParam: com.LPARAM,
-    state: PaletteListState,
-) ?com.LRESULT {
-    if (lParam != com.UiaRootObjectId) return null;
-
-    const provider = PaletteListProvider.create(alloc, hwnd, state) catch |err| {
-        std.log.warn("uia: PaletteListProvider.create failed err={}", .{err});
-        return null;
-    };
-    defer _ = PaletteListProvider.Release(&provider.base);
-
-    return com.UiaReturnRawElementProvider(hwnd, wParam, lParam, &provider.base);
-}
-
 /// Return an already-owned palette provider for `WM_GETOBJECT`. A stable
 /// provider identity is required when the widget also raises events between
 /// accessibility queries.
