@@ -417,12 +417,6 @@ pub fn restoreSessionState(self: *App) !bool {
     defer if (ledger_path) |value| {
         markRecoveryAttemptAtPath(self.core_app.alloc, value, &self.recovery_startup, .session_restored);
     };
-    // Debug-only fault for the restore crash-loop harness: the process
-    // ends mid-restore, as a release abort does (ExitProcess(3)), without
-    // the breakpoint a Debug panic raises.
-    if (builtin.mode == .debug and global.environ().containsConstant("NOCTTY_DEBUG_CRASH_SESSION_RESTORE")) {
-        std.process.exit(3);
-    }
 
     var restored = false;
     for (parsed.value.windows) |window| {

@@ -523,29 +523,6 @@ Run with:
 powershell.exe -ExecutionPolicy Bypass -File .\interactive-win11-palette-theme.ps1 -ResetState
 ```
 
-## interactive-win11-issue149-colors.ps1
-
-Validates issue #149 through the real default config discovery path and the
-retained WGL presentation path. It first verifies foreground, background, and
-palette index 1 through the public `+show-config --changes-only=false` API. It
-then uses `PrintWindow` client-framebuffer readback rather than desktop
-screenshots, and verifies default colors, bundled `Cobalt2`, explicit overrides
-after the theme, live config reload, new-tab and new-split inheritance. The
-configured payload paints independent bands for the default foreground and
-palette index 1. `-MinimumDpi 144` makes a high-DPI run mandatory when that
-desktop is available. Its config sets `unfocused-split-opacity = 1`: the
-new-split phase reads both panes for the exact colors, and the pane that loses
-focus to the new split would otherwise be dimmed.
-
-Run with:
-
-```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\interactive-win11-issue149-colors.ps1 -ResetState -MinimumDpi 144
-```
-
-The harness is intentionally red-capable: supplying a wrong literal such as
-`-ExpectedThemeBackground 010203` must fail on the Cobalt2 framebuffer phase.
-
 ## interactive-win11-session-restore.ps1
 
 Validates a three-tab session save/restart restore with the second tab selected,
@@ -695,9 +672,8 @@ desktop evidence separate. The Server 2022 run is not a Windows 10 desktop pass.
 
 Shared by the hidden-desktop harnesses that run on a developer machine
 (`hidden-win11-docked-search.ps1`, `-single-tab-close`, `-dpi-geometry`,
-`-quick-terminal-identity`, `-session-restore`, `-default-shell`,
-`-restore-quarantine`, `-app-delivery`, `-restart-manager`, `-list-profiles` and
-`-pkg23-ctrl-click`, the soak,
+`-quick-terminal-identity`, `-session-restore`, `-restart-manager`,
+`-list-profiles` and `-pkg23-ctrl-click`, the soak,
 `interactive-win11-soak.ps1`, for its desktop, job and driver launch, and `hidden-win11-working-set.ps1`
 for its desktop and guards); each dot-sources it and still runs on
 its own. It holds the private desktop, the owned kill-on-close job, the two

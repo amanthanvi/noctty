@@ -268,7 +268,8 @@ Mouse input for console-API children goes the other way: a child that sets
 `ENABLE_MOUSE_INPUT` makes the bundled ConPTY ask noctty for SGR mouse
 reporting (`CSI ?1003;1006h`, `VtIo::Writer::WriteSGR1006`) and decode
 noctty's reports into `MOUSE_EVENT` records, which a `ReadConsoleInputW`
-reader receives (measured, `test/windows/hidden-win11-herdr-mouse.ps1`). herdr
+reader receives (measured: the 2026-10-11 Win32 input mode entry in
+`docs/agents/log/input.md`). herdr
 0.8.2 in its default client/server mode reads those and its pane focus follows
 clicks under noctty (`pane current`: `w1:p1`, `w1:p2`, `w1:p1`) and under
 WezTerm (`w1:p1`, `w1:p2`, `w1:p3`, with the split's pane reported as `w1:p3`
