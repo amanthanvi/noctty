@@ -85,12 +85,9 @@ test "unicode props: tables match uucode" {
     const max = std.math.maxInt(u21) + 1;
     for (min..max) |cp| {
         const t = table.get(@intCast(cp));
-        const uu = if (cp > uucode.config.max_code_point)
-            1
-        else
-            uucode.get(.width, @intCast(cp));
-        if (t.width != uu) {
-            std.log.warn("mismatch cp=U+{x} t={} uu={}", .{ cp, t.width, uu });
+        const uu = get(@intCast(cp));
+        if (!t.eql(uu)) {
+            std.log.warn("mismatch cp=U+{x} t={f} uu={f}", .{ cp, t, uu });
             try testing.expect(false);
         }
     }
