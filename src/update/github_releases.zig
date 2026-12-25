@@ -1778,6 +1778,15 @@ pub fn preflightPortableUpdateStartup(
     defer alloc.free(portable_root);
     const state_path = try defaultStatePath(alloc);
     defer alloc.free(state_path);
+    return preflightPortableUpdateStartupIn(alloc, running_version, portable_root, state_path);
+}
+
+fn preflightPortableUpdateStartupIn(
+    alloc: Allocator,
+    running_version: []const u8,
+    portable_root: []const u8,
+    state_path: []const u8,
+) !bool {
     var state = try loadState(alloc, state_path);
     defer state.deinit(alloc);
     const phase = state.portable_apply_phase orelse return false;
@@ -5927,7 +5936,7 @@ test "confirmed portable cleanup failure cannot rearm startup gating" {
     try std.Io.Dir.accessAbsolute(std.testing.io, displaced_held_path, .{});
 }
 
-test "a portable copy moved after its update forgets the finished update" {
+test "a portable copy moved while an update was pending or after it finished starts" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5936,23 +5945,30 @@ test "a portable copy moved after its update forgets the finished update" {
     defer alloc.free(root);
     const state_path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
     defer alloc.free(state_path);
-    var state: State = .{
-        .staged_version = try alloc.dupe(u8, "1.3.200"),
-        .staged_kind = .portable,
-        .staged_portable_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\noctty.zip"),
-        .staged_payload_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\payload\\noctty"),
-        .portable_apply_phase = .confirmed,
-        .portable_backup_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\backup"),
-    };
-    defer state.deinit(alloc);
-    try saveState(state_path, &state);
+    for ([_]portable_apply.Phase{ .pending, .confirmed }) |phase| {
+        var state: State = .{
+            .staged_version = try alloc.dupe(u8, "1.3.200"),
+            .staged_kind = .portable,
+            .staged_portable_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\noctty.zip"),
+            .staged_payload_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\payload\\noctty"),
+            .portable_apply_phase = phase,
+            .portable_backup_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\backup"),
+        };
+        defer state.deinit(alloc);
+        try saveState(state_path, &state);
 
-    try finalizePortableConfirmation(alloc, state_path);
+        try std.testing.expect(!try preflightPortableUpdateStartupIn(alloc, "1.3.200", root, state_path));
 
-    var loaded = try loadState(alloc, state_path);
-    defer loaded.deinit(alloc);
-    try std.testing.expect(loaded.portable_apply_phase == null);
-    try std.testing.expect(loaded.staged_version == null);
+        var loaded = try loadState(alloc, state_path);
+        defer loaded.deinit(alloc);
+        try std.testing.expect(loaded.portable_apply_phase == null);
+        // The update that never ran is reported; the finished one is only
+        // forgotten.
+        const failure = try takePortableUpdateFailure(alloc);
+        defer if (failure) |message| alloc.free(message);
+        try std.testing.expectEqual(phase == .pending, failure != null);
+        try std.testing.expectEqual(phase == .confirmed, loaded.staged_version == null);
+    }
 }
 
 test "portable relaunch replays original argv" {
