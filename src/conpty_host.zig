@@ -458,7 +458,7 @@ fn serve(io: std.Io, alloc: Allocator, args: []const [:0]const u8) !void {
     const server = OverlappedPipe{ .handle = pipe, .event = accept_event };
 
     var stdout_buffer: [1024]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buffer);
     try stdout_writer.interface.print(
         "CONPTY_HOST_READY pipe={s} host_pid={} shell_pid={} ring_capacity={} security=current-user\n",
         .{ pipe_name, windows.GetCurrentProcessId(), shell_pid, ring_size },
