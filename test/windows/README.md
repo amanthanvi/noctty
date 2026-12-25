@@ -27,6 +27,8 @@ an allowlist: a file it does not name runs everything. Push, schedule and manual
 runs always run everything, except a nightly on a commit whose last nightly
 passed: `scripts/ci-run-scope.ps1` leaves it the `checks` job and the benchmark
 trend. The Monday nightly is always full, and so is one after a failed nightly.
+A merge to `main` with exactly the files of a pull request head that passed the
+required gate runs no compiled job either, unless it changes `site/version.js`.
 
 The test checks fixed cases and the table against the repository: every rule
 must match a tracked file; every repository path a Zig source names in a string

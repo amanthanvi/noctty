@@ -613,10 +613,10 @@ foreach ($gated in @(
         if ($expected[$job] -cnotin $knownFlags) { throw "$($gated.Workflow): the gate expects '$job' under the unknown flag '$($expected[$job])'." }
     }
 }
-# The nightly's run scope: test.yml's changes job runs scripts/ci-run-scope.ps1 before the path filter that reads its
+# The run scope of a nightly and of a merge to main: the changes job runs scripts/ci-run-scope.ps1 before the path filter that reads its
 # answer, unconditionally, with the token its lookup needs and no permission beyond reading.
 function Test-RunScopeStep {
-    param([Parameter(Mandatory)] [string] $JobText)
+    param([Parameter(Mandatory)] [string] $JobText, [Parameter(Mandatory)] [string] $Gate)
 
     try {
         $scope = Get-YamlJobStepBlock -JobText $JobText -Name 'Decide whether an earlier run already covered this commit' -Source 'changes job'
@@ -624,23 +624,28 @@ function Test-RunScopeStep {
     }
     catch { return $false }
     return $JobText.IndexOf($scope) -lt $JobText.IndexOf($filter) -and
-        $scope -match '(?m)^        run: \./scripts/ci-run-scope\.ps1\s*$' -and
+        $scope -match ("(?m)^        run: \./scripts/ci-run-scope\.ps1 -Gate '" + [regex]::Escape($Gate) + "'\s*$") -and
         $scope -match '(?m)^          GH_TOKEN: \$\{\{ github\.token \}\}\s*$' -and
         $scope -notmatch '(?m)^        [''"]?(?:if|continue-on-error)[''"]?[ \t]*:' -and
-        $JobText -match '(?m)^    permissions:\r?\n      contents: read\r?\n(?:      #.*\r?\n)*      actions: read\r?\n    outputs:'
+        $JobText -match '(?m)^    permissions:\r?\n      contents: read\r?\n(?:      #.*\r?\n)*      actions: read\r?\n      checks: read\r?\n    outputs:'
 }
-$runScopeJob = Get-YamlJobText -Content $testWorkflowText -Name 'changes' -Source $testWorkflow
-if (-not (Test-RunScopeStep -JobText $runScopeJob)) {
-    throw "${testWorkflow}: the changes job must decide the run scope before the path filter, unconditionally and with read permissions alone."
-}
-foreach ($mutation in @(
-        $runScopeJob.Replace('run: ./scripts/ci-run-scope.ps1', 'run: ./scripts/ci-run-scope.ps1 -EventName schedule')
-        $runScopeJob.Replace('      - name: Decide whether an earlier run', "      - name: Decide whether an earlier run`n        if: false`n        #")
-        $runScopeJob.Replace('GH_TOKEN: ${{ github.token }}', 'GH_TOKEN: x')
-        $runScopeJob.Replace('      actions: read', '      actions: write')
-        $runScopeJob.Replace('        id: filter', '        id: filter-moved').Replace('Decide which jobs the change needs', 'Decide later')
+foreach ($scoped in @(
+        @{ Workflow = $testWorkflow; Text = $testWorkflowText; Gate = 'Windows Build And Tests' }
+        @{ Workflow = $windowsArmWorkflow; Text = $windowsArmWorkflowText; Gate = 'Native Windows ARM64 Tests' }
     )) {
-    if ($mutation -ceq $runScopeJob -or (Test-RunScopeStep -JobText $mutation)) { throw "${testWorkflow}: the run scope step accepted a mutation." }
+    $runScopeJob = Get-YamlJobText -Content $scoped.Text -Name 'changes' -Source $scoped.Workflow
+    if (-not (Test-RunScopeStep -JobText $runScopeJob -Gate $scoped.Gate)) {
+        throw "$($scoped.Workflow): the changes job must decide the run scope before the path filter, unconditionally and with read permissions alone."
+    }
+    foreach ($mutation in @(
+            $runScopeJob.Replace("-Gate '$($scoped.Gate)'", "-Gate 'Windows Checks'")
+            $runScopeJob.Replace('      - name: Decide whether an earlier run', "      - name: Decide whether an earlier run`n        if: false`n        #")
+            $runScopeJob.Replace('GH_TOKEN: ${{ github.token }}', 'GH_TOKEN: x')
+            $runScopeJob.Replace('      actions: read', '      actions: write')
+            $runScopeJob.Replace('        id: filter', '        id: filter-moved').Replace('Decide which jobs the change needs', 'Decide later')
+        )) {
+        if ($mutation -ceq $runScopeJob -or (Test-RunScopeStep -JobText $mutation -Gate $scoped.Gate)) { throw "$($scoped.Workflow): the run scope step accepted a mutation." }
+    }
 }
 $armTestStep = Get-YamlStepBlock -Content $windowsArmWorkflowText -Name 'Run ARM64 Zig tests' -Source $windowsArmWorkflow
 $armBuildStep = Get-YamlStepBlock -Content $windowsArmWorkflowText -Name 'Build and package ARM64 binaries' -Source $windowsArmWorkflow

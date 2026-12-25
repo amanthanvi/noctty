@@ -163,7 +163,72 @@ foreach ($case in @(
     Assert-True ($found -ceq $case.Expect) "Run scope case '$($case.Name)': expected $($case.Expect), found $found."
 }
 Assert-True ($scopeCalls.Count -gt 0 -and $scopeCalls[0] -clike "repos/owner/repo/actions/workflows/test.yml/runs?*event=schedule*status=completed*head_sha=$scopeSha*") 'The lookup must ask for finished nightlies on the commit.'
-# The scope reaches the flags through the environment, for a nightly alone.
+# A push to main: the merge of a pull request head whose gate passed on the same files.
+$pushHead = 'c' * 40
+$pushMerge = @{ Head = $pushHead; SameTree = $true; Release = $false }
+function New-GateRun {
+    param([string] $Conclusion = 'success', [string] $Name = 'The Gate', [string] $Status = 'completed', [long] $Id = 5, [int] $App = 15368, [string] $Head = $pushHead, [long] $Suite = 70)
+    return [pscustomobject]@{ id = $Id; name = $Name; status = $Status; conclusion = $Conclusion; head_sha = $Head; app = [pscustomobject]@{ id = $App }; check_suite = [pscustomobject]@{ id = $Suite } }
+}
+function New-PullRun {
+    param([long] $Suite = 70, [string] $Path = '.github/workflows/gate.yml', [string] $Event = 'pull_request', [string] $Head = $pushHead)
+    return [pscustomobject]@{ check_suite_id = $Suite; path = $Path; event = $Event; head_sha = $Head }
+}
+$pushRef = 'owner/repo/.github/workflows/gate.yml@refs/heads/main'
+foreach ($case in @(
+        @{ Name = 'the gate passed on the same files'; Merge = $pushMerge; Checks = @((New-GateRun)); Expect = 'checks' }
+        @{ Name = 'a re-run'; Attempt = '2'; Merge = $pushMerge; Checks = @((New-GateRun)); Expect = 'full' }
+        @{ Name = 'a direct or squashed push'; Merge = $null; Checks = @((New-GateRun)); Expect = 'full' }
+        @{ Name = 'main moved since the branch'; Merge = @{ Head = $pushHead; SameTree = $false; Release = $false }; Checks = @((New-GateRun)); Expect = 'full' }
+        @{ Name = 'a release preparation'; Merge = @{ Head = $pushHead; SameTree = $true; Release = $true }; Checks = @((New-GateRun)); Expect = 'full' }
+        @{ Name = 'no gate on the head'; Merge = $pushMerge; Checks = @(); Expect = 'full' }
+        @{ Name = 'a draft gate alone'; Merge = $pushMerge; Checks = @((New-GateRun -Name 'The Gate (draft)')); Expect = 'full' }
+        @{ Name = 'the gate failed'; Merge = $pushMerge; Checks = @((New-GateRun 'failure')); Expect = 'full' }
+        @{ Name = 'a newer gate failed'; Merge = $pushMerge; Checks = @((New-GateRun), (New-GateRun 'failure' -Id 6)); Expect = 'full' }
+        @{ Name = 'the gate still runs'; Merge = $pushMerge; Checks = @((New-GateRun $null -Status 'in_progress')); Expect = 'full' }
+        @{ Name = 'another app reports the name'; Merge = $pushMerge; Checks = @((New-GateRun -App 1)); Expect = 'full' }
+        @{ Name = 'the gate of another commit'; Merge = $pushMerge; Checks = @((New-GateRun -Head ('d' * 40))); Expect = 'full' }
+        @{ Name = 'another workflow reports the name'; Merge = $pushMerge; Checks = @((New-GateRun -Suite 71)); Expect = 'full' }
+        @{ Name = 'another workflow passes after this one failed'; Merge = $pushMerge; Checks = @((New-GateRun 'failure'), (New-GateRun -Id 6 -Suite 71)); Expect = 'full' }
+        @{ Name = 'another workflow fails after this one passed'; Merge = $pushMerge; Checks = @((New-GateRun), (New-GateRun 'failure' -Id 6 -Suite 71)); Expect = 'checks' }
+        @{ Name = 'no pull request run'; Merge = $pushMerge; Checks = @((New-GateRun)); Runs = @(); Expect = 'full' }
+        @{ Name = 'a run of another file'; Merge = $pushMerge; Checks = @((New-GateRun)); Runs = @((New-PullRun -Path '.github/workflows/other.yml')); Expect = 'full' }
+        @{ Name = 'a run of another event'; Merge = $pushMerge; Checks = @((New-GateRun)); Runs = @((New-PullRun -Event 'schedule')); Expect = 'full' }
+        @{ Name = 'a run of another commit'; Merge = $pushMerge; Checks = @((New-GateRun)); Runs = @((New-PullRun -Head ('d' * 40))); Expect = 'full' }
+        @{ Name = 'an unknown workflow file'; Ref = 'gate.yml'; Merge = $pushMerge; Checks = @((New-GateRun)); Expect = 'full' }
+    )) {
+    $listing = [pscustomobject]@{ check_runs = $case.Checks }
+    $pullRuns = [pscustomobject]@{ workflow_runs = $(if ($case.ContainsKey('Runs')) { $case.Runs } else { @((New-PullRun)) }) }
+    $caseRef = if ($case.Ref) { $case.Ref } else { $pushRef }
+    $found = (Get-CiPushScope -Repository 'owner/repo' -Gate 'The Gate' -WorkflowRef $caseRef -RunAttempt $(if ($case.Attempt) { $case.Attempt } else { '1' }) -Merge $case.Merge -Api {
+            param($Path) if ($Path -clike 'repos/owner/repo/actions/workflows/gate.yml/runs?event=pull_request&*') { $pullRuns } elseif ($Path -clike '*/check-runs?*') { $listing } else { throw "unexpected lookup $Path" }
+        }.GetNewClosure()).Scope
+    Assert-True ($found -ceq $case.Expect) "Push scope case '$($case.Name)': expected $($case.Expect), found $found."
+}
+Assert-True ((Get-CiPushScope -Repository 'owner/repo' -Gate '' -WorkflowRef $pushRef -RunAttempt '1' -Merge $pushMerge -Api { param($Path) throw 'no lookup without a gate' }).Scope -ceq 'full') 'A push without a gate to look up must stay full.'
+# Get-CiMerge on real commits: a clean merge, a merge after main moved, a release preparation, and a plain commit.
+$mergeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("noctty-ci-merge-$([guid]::NewGuid().ToString('N'))")
+try {
+    [void](New-Item -ItemType Directory -Path (Join-Path $mergeRoot 'site'))
+    $git = { & git -C $mergeRoot -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null @args 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) { throw "git $($args[0]) failed" } }
+    $write = { param($Name, $Text) [System.IO.File]::WriteAllText((Join-Path $mergeRoot $Name), $Text) }
+    & $git init -q -b main
+    & $write 'a.txt' '1'; & $write 'site/version.js' '1'; & $git add -A; & $git commit -q -m base
+    Assert-True ($null -eq (Get-CiMerge -Sha 'HEAD' -RepoRoot $mergeRoot)) 'A commit without two parents is no merge.'
+    & $git switch -q -c one; & $write 'a.txt' '2'; & $git commit -q -am one
+    & $git switch -q main; & $git merge -q --no-ff -m merge-one one
+    $merge = Get-CiMerge -Sha 'HEAD' -RepoRoot $mergeRoot
+    Assert-True ($merge.SameTree -and -not $merge.Release -and $merge.Head -ceq (& git -C $mergeRoot rev-parse one)) 'A merge onto an unmoved main holds the head''s files.'
+    & $git switch -q -c two; & $write 'b.txt' '1'; & $git add -A; & $git commit -q -m two
+    & $git switch -q main; & $write 'c.txt' '1'; & $git add -A; & $git commit -q -m moved; & $git merge -q --no-ff -m merge-two two
+    Assert-True (-not (Get-CiMerge -Sha 'HEAD' -RepoRoot $mergeRoot).SameTree) 'A merge onto a moved main has files no run tested.'
+    & $git switch -q -c release; & $write 'site/version.js' '2'; & $git commit -q -am release
+    & $git switch -q main; & $git merge -q --no-ff -m merge-release release
+    $merge = Get-CiMerge -Sha 'HEAD' -RepoRoot $mergeRoot
+    Assert-True ($merge.SameTree -and $merge.Release) 'A release preparation is recognised by site/version.js.'
+}
+finally { Remove-Item -LiteralPath $mergeRoot -Recurse -Force -ErrorAction Ignore }
+# The scope reaches the flags through the environment, for a nightly and a push alone.
 $outputFile = Join-Path ([System.IO.Path]::GetTempPath()) ("noctty-ci-scope-$([guid]::NewGuid().ToString('N')).txt")
 try {
     $env:GITHUB_OUTPUT = $outputFile
@@ -171,11 +236,13 @@ try {
             @{ Event = 'schedule'; Scope = 'checks'; On = 0 }
             @{ Event = 'schedule'; Scope = 'full'; On = 10 }
             @{ Event = 'schedule'; Scope = ''; On = 10 }
-            @{ Event = 'push'; Scope = 'checks'; On = 10 }
+            @{ Event = 'push'; Scope = 'checks'; On = 0 }
+            @{ Event = 'push'; Scope = ''; On = 10 }
+            @{ Event = 'pull_request'; Scope = 'checks'; On = 10 }
             @{ Event = 'workflow_dispatch'; Scope = 'checks'; On = 10 }
         )) {
         $env:CI_RUN_SCOPE = $case.Scope
-        & (Join-Path $repoRoot 'scripts\ci-changed-paths.ps1') -EventName $case.Event 6>$null | Out-Null
+        & (Join-Path $repoRoot 'scripts\ci-changed-paths.ps1') -EventName $case.Event -BaseSha 'not-a-sha' -HeadSha 'not-a-sha' 3>$null 6>$null | Out-Null
         $on = @(Get-Content -LiteralPath $outputFile | Where-Object { $_ -clike '*=true' }).Count
         Assert-True ($on -eq $case.On) "A '$($case.Event)' run with the scope '$($case.Scope)' must switch on $($case.On) flags, found $on."
         Remove-Item -LiteralPath $outputFile

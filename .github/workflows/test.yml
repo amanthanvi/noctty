@@ -33,7 +33,9 @@ concurrency:
 # job did not succeed, and fails when a job ran or was skipped against its flag.
 # Push, schedule and manual runs run everything, except a nightly on a commit
 # whose last nightly passed: that one runs `checks` and the benchmark trend
-# (scripts/ci-run-scope.ps1). The Monday nightly is always full.
+# (scripts/ci-run-scope.ps1). The Monday nightly is always full. A merge to main
+# whose files are exactly those of a pull request head that passed this gate runs
+# `checks` alone, too, unless it prepares a release.
 jobs:
   changes:
     name: Changed paths
@@ -41,8 +43,9 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      # The run scope step looks up earlier nightlies.
+      # The run scope step looks up earlier nightlies and a merged pull request's gate.
       actions: read
+      checks: read
     outputs:
       tests: ${{ steps.filter.outputs.tests }}
       bench: ${{ steps.filter.outputs.bench }}
@@ -64,7 +67,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./scripts/ci-run-scope.ps1
+        run: ./scripts/ci-run-scope.ps1 -Gate 'Windows Build And Tests'
 
       - name: Decide which jobs the change needs
         id: filter
