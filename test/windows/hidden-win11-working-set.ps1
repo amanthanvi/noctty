@@ -1133,7 +1133,7 @@ function Invoke-WorkingSetDriver {
                 }
                 # Complete only when the walk reached the end, the document holds the last block's last line, and
                 # the walk counted the whole bottom-of-scrollback document: the history rows and the viewport
-                # (Get-ExpectedUiaLines, 328 at 140 x 43; Sol, round 2).
+                # (Get-ExpectedUiaLines, 328 at 140 x 43).
                 $lastLine = 'ws line {0:D6} the quick brown fox' -f ($script:BlockLines - 1)
                 $expectedLines = Get-ExpectedUiaLines
                 $holdsFixture = $whole.Contains($lastLine)
