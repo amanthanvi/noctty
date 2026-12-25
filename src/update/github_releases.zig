@@ -1793,7 +1793,14 @@ pub fn preflightPortableUpdateStartup(
         setPortableFailureEnvironment(alloc, error.StagedKindMismatch) catch {};
         return false;
     }
-    var layout = try portableStageLayout(alloc, state_path, &state);
+    // The recorded paths are absolute, so they stop matching when the portable
+    // folder moves or its drive gets another letter.
+    var layout = portableStageLayout(alloc, state_path, &state) catch |err| {
+        if (phase != .pending) return err;
+        _ = abandonPendingPortableApply(alloc, state_path, portable_root) catch false;
+        setPortableFailureEnvironment(alloc, err) catch {};
+        return false;
+    };
     defer layout.deinit(alloc);
 
     const env_token = update_util.processEnviron().getAlloc(alloc, portable_confirmation_env) catch null;
