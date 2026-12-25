@@ -459,6 +459,8 @@ pub const Surface = struct {
     size: apprt.SurfaceSize = .{ .width = 800, .height = 600 },
     cursor_pos: apprt.CursorPos = .{ .x = -1, .y = -1 },
     right_press_consumed: bool = false,
+    /// A press took the mouse capture and its release has not given it back.
+    mouse_captured: bool = false,
     title: ?[:0]const u8 = null,
     title_override: ?[:0]const u8 = null,
     tab_title_override: ?[:0]const u8 = null,
@@ -4729,6 +4731,7 @@ pub const Surface = struct {
         const button = mouseButtonFromMessage(msg) orelse return true;
         const state = mouseButtonStateFromMessage(msg) orelse return true;
         const mods = mouseModsFromWParam(wParam);
+        if (state == .release and !self.coreHoldsButton(button)) return true;
 
         self.cursor_pos = cursorPosFromLParam(lParam);
         if (state == .press) {
@@ -4739,8 +4742,10 @@ pub const Surface = struct {
             if (self.hwnd) |hwnd| {
                 _ = sys.SetFocus(hwnd);
                 _ = sys.SetCapture(hwnd);
+                self.mouse_captured = true;
             }
         } else {
+            self.mouse_captured = false;
             _ = sys.ReleaseCapture();
         }
 
@@ -4767,6 +4772,7 @@ pub const Surface = struct {
             else => return,
         };
         const mods = mouseModsFromWParam(wParam);
+        if (state == .release and !self.coreHoldsButton(button)) return;
 
         self.cursor_pos = cursorPosFromLParam(lParam);
         if (state == .press) {
@@ -4774,8 +4780,10 @@ pub const Surface = struct {
             if (self.hwnd) |h| {
                 _ = sys.SetFocus(h);
                 _ = sys.SetCapture(h);
+                self.mouse_captured = true;
             }
         } else {
+            self.mouse_captured = false;
             _ = sys.ReleaseCapture();
         }
 
@@ -4785,6 +4793,29 @@ pub const Surface = struct {
         _ = self.core_surface.mouseButtonCallback(state, button, mods) catch |err| {
             log.err("win32 xbutton callback failed err={} button={} state={}", .{ err, button, state });
         };
+    }
+
+    /// Whether the core has a press of `button` and no release. The release of
+    /// a button it does not hold has reached it already (`mouseCaptureLost`).
+    fn coreHoldsButton(self: *const Surface, button: input.MouseButton) bool {
+        return self.core_surface.mouse.click_state[@intCast(@backingInt(button))] == .press;
+    }
+
+    /// Something else took the mouse capture while a button was down: quick
+    /// select's overlay, another application, or the scrollbar when a drag ends
+    /// over it. The release can go there too, so the core gets it now, or it
+    /// would go on dragging with no button down.
+    pub fn mouseCaptureLost(self: *Surface) void {
+        if (!self.mouse_captured) return;
+        self.mouse_captured = false;
+        if (!self.core_initialized) return;
+        for (0..self.core_surface.mouse.click_state.len) |i| {
+            const button: input.MouseButton = @fromBackingInt(@intCast(i));
+            if (!self.coreHoldsButton(button)) continue;
+            _ = self.core_surface.mouseButtonCallback(.release, button, self.core_surface.mouse.mods) catch |err| {
+                log.err("win32 mouse release on capture loss failed err={} button={}", .{ err, button });
+            };
+        }
     }
 
     pub fn wheelNormalizationContext(self: *const Surface) WheelNormalizationContext {
@@ -5744,6 +5775,45 @@ test "win32 scrollbar UIA range clamps value and exposes viewport bounds" {
     try std.testing.expectEqual(@as(f64, 80), range.maximum);
     try std.testing.expectEqual(@as(f64, 20), range.large_change);
     try std.testing.expectEqual(@as(f64, 1), range.small_change);
+}
+
+test "win32 a pane that loses the mouse capture gives its core the release" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            try fixture.app.createWindow(default_title);
+            const surface = fixture.newest();
+
+            // What a release reads of the core, which this window's never
+            // started: its teardown must not stop it.
+            const core = &surface.core_surface;
+            var mutex: rendererpkg.StateMutex = .{};
+            core.io.terminal = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{ .cols = 10, .rows = 10 });
+            defer core.io.terminal.deinit(std.testing.allocator);
+            core.renderer_state = .{ .mutex = &mutex, .terminal = &core.io.terminal };
+            core.mouse = .{};
+            core.inspector = null;
+            core.selection_scroll_active = false;
+            core.config.copy_on_select = .none;
+            core.config.mouse_reporting = false;
+            core.config.mouse_shift_capture = .never;
+            surface.core_initialized = true;
+            defer surface.core_initialized = false;
+
+            // A drag, then the capture goes to another window, as when quick
+            // select opens.
+            const left: usize = @intCast(@backingInt(input.MouseButton.left));
+            core.mouse.click_state[left] = .press;
+            _ = sys.SetCapture(surface.hwnd.?);
+            surface.mouse_captured = true;
+            _ = sys.SetCapture(surface.host.?.hwnd.?);
+            defer _ = sys.ReleaseCapture();
+            try std.testing.expectEqual(input.MouseButtonState.release, core.mouse.click_state[left]);
+        }
+    }.body);
 }
 
 test "win32 a committed Restart Manager close keeps every window through WM_CLOSE and quits them from the message loop" {

@@ -14589,7 +14589,11 @@ pub fn windowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callcon
         },
 
         c.WM_CAPTURECHANGED => {
-            if (surface) |v| v.handleScrollbarCaptureChanged();
+            if (surface) |v| {
+                v.handleScrollbarCaptureChanged();
+                // A second button's press takes the capture again.
+                if (lParamBits(lParam) != @intFromPtr(hwnd)) v.mouseCaptureLost();
+            }
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
 
