@@ -303,23 +303,15 @@ pub fn defaultStatePath(alloc: Allocator) ![]u8 {
     });
 }
 
-/// Make directory `path` and its parents as 0.15's `makePath` did: a `path`
-/// that is already a directory, through a link or junction too, is left as it
-/// is. Zig 0.17's `createDirPath` reads an existing last component without
-/// following it and refuses a link with `error.NotDir`, before the identity
-/// check a stage directory gets next (`lockedHandleMatchesPath`, then
-/// `InvalidUpdateStageRoot`), which is the check that refuses a link there,
-/// one planted before the create or after it. The state folder itself may be
-/// a link (a moved folder linked back): its state is read and saved through
-/// it, and only staging refuses it (ZIG017-CREATEDIRPATH-LINK-01).
+/// Make directory `path` and its parents. A `path` that is already a
+/// directory, through a link or junction too, is left as it is, so that the
+/// identity check a stage directory gets next (`lockedHandleMatchesPath`, then
+/// `InvalidUpdateStageRoot`) is the check that refuses a link there, one
+/// planted before the create or after it. The state folder itself may be a
+/// link (a moved folder linked back): its state is read and saved through it,
+/// and only staging refuses it (ZIG017-CREATEDIRPATH-LINK-01).
 fn makeDirPath(path: []const u8) !void {
-    const io = updateIo();
-    if (std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = true })) |existing| {
-        existing.close(io);
-    } else |err| switch (err) {
-        error.FileNotFound => try std.Io.Dir.cwd().createDirPath(io, path),
-        else => |e| return e,
-    }
+    return internal_os.makeDirPath(updateIo(), path);
 }
 
 fn openStateLock(path: []const u8) !std.Io.File {
