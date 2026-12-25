@@ -10098,7 +10098,7 @@ const settings_action_bar_height: i32 = 64;
 const settings_action_padding: i32 = settings_metrics.space_6;
 const settings_action_gap: i32 = settings_metrics.space_4;
 /// The least room the prompt's question gets beside its buttons, enough for
-/// any one of its words: with less the buttons stack below it.
+/// any one of its words: with less it goes above them.
 const settings_prompt_min_width: i32 = 96;
 const settings_field_label_height: i32 = settings_metrics.space_6;
 const settings_label_control_gap: i32 = settings_metrics.space_2;
@@ -10200,7 +10200,7 @@ fn promptActionRowGeometry(available_width: i32, available_height: i32, dpi: u32
     const preferred_height = scaleForDpi(settings_control_height, dpi);
     const button_count: i32 = if (discard) 2 else 3;
     const preferred_total = preferred_first + preferred_second + preferred_third + (button_count - 1) * gap;
-    if (available_width >= preferred_total + gap + scaleForDpi(settings_prompt_min_width, dpi)) return .{
+    if (available_width >= preferred_total) return .{
         .first_x = available_width - preferred_total,
         .first_width = preferred_first,
         .second_x = available_width - preferred_total + if (discard) @as(i32, 0) else preferred_first + gap,
@@ -12806,6 +12806,9 @@ test "settings action bar pins normal conflict prompt and stacked actions" {
         .{ .w = 2560, .h = 1440, .dpi = 144 },
         .{ .w = 1366, .h = 768, .dpi = 192 },
         .{ .w = 1920, .h = 1080, .dpi = 288 },
+        // The client that work area leaves less the taskbar, the caption and
+        // the frame.
+        .{ .w = 1872, .h = 820, .dpi = 288 },
         .{ .w = 1366, .h = 768, .dpi = 288 },
         .{ .w = 1280, .h = 720, .dpi = 288 },
         .{ .w = 1024, .h = 640, .dpi = 288 },
@@ -12828,16 +12831,19 @@ test "settings action bar pins normal conflict prompt and stacked actions" {
             viewport_bottom - viewport_top >= capped.px(settings_control_height),
         );
 
+        const pane_width = paneBounds(&capped, client).width;
         const bar = closePromptLayoutGeometry(
             &capped,
-            paneBounds(&capped, client).width,
+            pane_width,
             actionBarAvailableHeight(&capped, client),
         );
         try std.testing.expect(bar.bar_height > 0);
         try std.testing.expect(bar.actions_top + bar.actions.button_height <= bar.bar_height);
         // The question has room for its words beside the buttons, or the
-        // whole pane above them.
-        if (!bar.actions.stacked) try std.testing.expect(bar.actions.first_x - capped.px(settings_action_gap) >= capped.px(settings_prompt_min_width));
+        // whole pane above them. Where the buttons fit in one row (376
+        // logical px), a line of it always shows.
+        try std.testing.expect(bar.prompt_width == pane_width or bar.prompt_width >= capped.px(settings_prompt_min_width));
+        if (pane_width >= capped.px(376)) try std.testing.expect(bar.prompt_height >= capped.px(20));
         try std.testing.expectEqual(client.bottom - bar.bar_height - capped.px(settings_pane_padding), viewport_bottom);
     }
 
@@ -13072,6 +13078,9 @@ fn closePromptMeasuredHeight(self: *SettingsWindow, pane_width: i32) i32 {
 const ClosePromptLayoutGeometry = struct {
     actions: ActionRowGeometry,
     normal_actions: NormalActionRowGeometry,
+    /// The close prompt's question: beside its buttons, or, when they stack or
+    /// leave it too little room, above them, across the whole pane.
+    prompt_width: i32 = 0,
     prompt_height: i32,
     bar_height: i32,
     prompt_top: i32,
@@ -13200,12 +13209,11 @@ fn closePromptLayoutGeometry(self: *SettingsWindow, pane_width: i32, client_heig
         actions.third_y + actions.button_height
     else
         actions.button_height;
-    const prompt_width = if (actions.stacked)
-        pane_width
-    else
-        @max(1, actions.first_x - self.px(settings_action_gap));
+    const beside_width = actions.first_x - self.px(settings_action_gap);
+    const prompt_above = actions.stacked or beside_width < self.px(settings_prompt_min_width);
+    const prompt_width = if (prompt_above) pane_width else beside_width;
     const measured_prompt_height = closePromptMeasuredHeight(self, prompt_width);
-    if (actions.stacked) {
+    if (prompt_above) {
         const remaining = @max(0, available_height - 2 * padding - action_span);
         const prompt_height = @min(measured_prompt_height, @max(0, remaining - self.px(settings_action_gap)));
         const prompt_gap = if (prompt_height > 0) @min(self.px(settings_action_gap), remaining - prompt_height) else 0;
@@ -13213,6 +13221,7 @@ fn closePromptLayoutGeometry(self: *SettingsWindow, pane_width: i32, client_heig
         return .{
             .actions = actions,
             .normal_actions = normalActionRowGeometry(pane_width, 0, false, self.dpi),
+            .prompt_width = prompt_width,
             .prompt_height = prompt_height,
             .bar_height = actions_top + action_span + padding,
             .prompt_top = padding,
@@ -13224,6 +13233,7 @@ fn closePromptLayoutGeometry(self: *SettingsWindow, pane_width: i32, client_heig
     return .{
         .actions = actions,
         .normal_actions = normalActionRowGeometry(pane_width, 0, false, self.dpi),
+        .prompt_width = prompt_width,
         .prompt_height = prompt_height,
         .bar_height = @min(available_height, 2 * padding + row_height),
         .prompt_top = padding + @divTrunc(row_height - prompt_height, 2),
@@ -13597,7 +13607,6 @@ fn layoutChildren(self: *SettingsWindow) void {
     if (keybind_rect) |placed| form.add(self.keybind_list.hwnd.?, gutter + placed.left, placed.top - scroll_y, placed.right - placed.left, placed.bottom - placed.top);
 
     const row_top = action_bar_top + action_bar.actions_top;
-    const action_gap = self.px(settings_action_gap);
     const normal_actions = action_bar.normal_actions;
     if (!self.close_prompt_visible) frame.add(self.btn_save, pane_left + normal_actions.save_x, row_top + normal_actions.save_y, normal_actions.save_width, normal_actions.button_height);
     frame.add(self.btn_conflict_keep, pane_left + normal_actions.keep_mine_x, row_top + normal_actions.keep_mine_y, normal_actions.keep_mine_width, normal_actions.button_height);
@@ -13606,8 +13615,7 @@ fn layoutChildren(self: *SettingsWindow) void {
     const close_top = action_bar_top + action_bar.actions_top;
     if (self.close_prompt_visible) {
         // The prompt's question, in the status line's window.
-        const prompt_width = if (close_actions.stacked) column_width else @max(0, close_actions.first_x - action_gap);
-        frame.addText(self.text_status, pane_left, action_bar_top + action_bar.prompt_top, prompt_width, action_bar.prompt_height);
+        frame.addText(self.text_status, pane_left, action_bar_top + action_bar.prompt_top, action_bar.prompt_width, action_bar.prompt_height);
         frame.add(self.btn_discard_changes, pane_left + close_actions.second_x, close_top + close_actions.second_y, close_actions.second_width, close_actions.button_height);
     } else {
         if (action_bar.status_separate) {
