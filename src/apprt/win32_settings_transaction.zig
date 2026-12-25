@@ -194,12 +194,11 @@ pub fn Transaction(
                 target.previewed;
             if (needs_preview_effect and effects.len < 1) return error.EffectBufferTooSmall;
 
-            // Once the disk value moved on, a draft back at the baseline is
-            // still an edit: saving it would change the disk value.
-            const disk_changed = !valueEql(target.current, target.baseline);
+            // Measured against the disk value, which a save would change: once
+            // that moved on, a draft back at the baseline is still an edit.
             target.draft = change.value;
-            target.dirty = disk_changed or !valueEql(target.draft, target.baseline);
-            target.conflict = disk_changed and !valueEql(target.current, target.draft);
+            target.dirty = !valueEql(target.draft, target.current);
+            target.conflict = target.dirty and !valueEql(target.current, target.baseline);
             self.draft_revision +%= 1;
 
             target.previewed = change.live_preview;
@@ -520,8 +519,16 @@ test "settings transaction detects and resolves same-field external conflict" {
     try std.testing.expectEqual(TestField.font_size, external[0].conflict_detected);
     try std.testing.expectEqual(@as(usize, 1), transaction.conflictCount());
 
+    // Edited to what the disk holds, the draft has nothing to save.
+    _ = try transaction.dispatch(.{ .edit = .{
+        .field = .font_size,
+        .value = .{ .integer = 16 },
+    } }, &effects);
+    try std.testing.expectEqual(@as(usize, 0), transaction.dirtyCount());
+    try std.testing.expectEqual(@as(usize, 0), transaction.conflictCount());
+
     // Edited back to the old baseline, the draft is still not what the disk
-    // holds: the edit and its conflict stay.
+    // holds: it is an edit in conflict again.
     _ = try transaction.dispatch(.{ .edit = .{
         .field = .font_size,
         .value = .{ .integer = 12 },

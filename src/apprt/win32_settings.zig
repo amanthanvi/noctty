@@ -3916,9 +3916,7 @@ pub const SettingsWindow = struct {
         if (self.transaction) |*transaction| if (transaction.pending_apply_id != null) return self.setResetNote(row, .reset_failed);
         // A reset is measured against what the file holds now. When the file
         // changed under an edit (a conflict), its value becomes the baseline
-        // first, as Keep mine does: otherwise a default equal to the old
-        // baseline reads as an edit given up, the field takes the file's
-        // value back, and the note says it has the default.
+        // first, as Keep mine does: the reset is the user's answer to it.
         if (comptime row.field) |field| {
             // Nothing here can fail: the values are copied, not allocated.
             // A half-typed number goes with its error: the field shows the default.
@@ -4088,28 +4086,16 @@ pub const SettingsWindow = struct {
         const index = @backingInt(field);
         self.owned_text_changed[index] = false;
 
-        if (ownedSettingEql(pending, original, field)) {
-            self.owned_dirty[index] = false;
-            self.owned_conflict[index] = false;
-            if (!ownedSettingEql(current, original, field)) {
-                copyOwnedSetting(original, current, field) catch |err| {
-                    std.log.warn("settings: owned baseline adoption failed field={s} err={}", .{ @tagName(field), err });
-                    return;
-                };
-                copyOwnedSetting(pending, current, field) catch |err| {
-                    std.log.warn("settings: owned draft adoption failed field={s} err={}", .{ @tagName(field), err });
-                    return;
-                };
-                self.refreshOwnedControl(field);
-            }
-        } else if (ownedSettingEql(pending, current, field)) {
-            copyOwnedSetting(original, current, field) catch |err| {
+        if (ownedSettingEql(pending, current, field)) {
+            if (!ownedSettingEql(original, current, field)) copyOwnedSetting(original, current, field) catch |err| {
                 std.log.warn("settings: owned baseline convergence failed field={s} err={}", .{ @tagName(field), err });
                 return;
             };
             self.owned_dirty[index] = false;
             self.owned_conflict[index] = false;
         } else {
+            // Back at the old baseline after the file changed, it is still an
+            // edit, as for a scalar field (`SettingsTransaction.edit`).
             self.owned_dirty[index] = true;
             self.owned_conflict[index] = !ownedSettingEql(current, original, field);
         }
@@ -4300,9 +4286,9 @@ pub const SettingsWindow = struct {
         for (transaction.entries) |entry| {
             if (!entry.dirty) continue;
             const line_start = writer.end;
-            // In a conflict the draft can be the old baseline: what a save
-            // would change is the disk value.
-            writeSettingDiffLine(&writer, entry.field, if (entry.conflict) entry.current else entry.baseline, entry.draft) catch {
+            // From what the disk holds, which a save would change: in a
+            // conflict the draft can be the old baseline.
+            writeSettingDiffLine(&writer, entry.field, entry.current, entry.draft) catch {
                 // A cut-off line may end inside a character, which would blank the page.
                 writer.end = line_start;
                 truncated = true;
@@ -4313,7 +4299,7 @@ pub const SettingsWindow = struct {
         if (!truncated) if (self.original) |*original| if (self.pending) |*pending| {
             const owned = writeOwnedSettingDiffs(
                 &writer,
-                original,
+                if (self.current) |*current| current else original,
                 pending,
                 self.owned_dirty,
                 self.owned_conflict,
@@ -19284,11 +19270,29 @@ test "settings a reset after the file changed under an edit is the default, to s
             try std.testing.expect(!ownedSettingEql(&settings.original.?, &settings.pending.?, .font_family));
             try std.testing.expect(std.mem.endsWith(u8, try statusTextOf(settings, &buf), "back to its default. Save to keep it."));
 
+            // Typed back to the value from before the file changed, it is
+            // still an edit, in conflict with the file's font. The file's own
+            // font is no edit.
+            typeInto(family, "Consolas");
+            settings.syncOwnedControl(.font_family);
+            fixture.config.@"font-family" = try parseFontFamilyEditText(arena, "Lucida Console");
+            settings.externalConfigChanged(&fixture.config, 3);
+            typeInto(family, "Cascadia Mono");
+            settings.syncOwnedControl(.font_family);
+            try std.testing.expectEqualStrings("Cascadia Mono", settings.pending.?.@"font-family".list.items[0]);
+            try std.testing.expect(settings.owned_dirty[@backingInt(OwnedSettingField.font_family)]);
+            try std.testing.expect(settings.owned_conflict[@backingInt(OwnedSettingField.font_family)]);
+            var diff: [256]u8 = undefined;
+            try std.testing.expectEqualStrings("Font family: Lucida Console -> Cascadia Mono (conflict)\n", settings.pendingDiffText(&diff));
+            typeInto(family, "Lucida Console");
+            settings.syncOwnedControl(.font_family);
+            try std.testing.expect(!settings.hasPendingChanges());
+
             // A number typed, then the file sets another: the same.
             const size = settings.fields.edit_font_size.?;
             typeInto(size, "16");
             fixture.config.@"font-size" = 18;
-            settings.externalConfigChanged(&fixture.config, 3);
+            settings.externalConfigChanged(&fixture.config, 4);
             try std.testing.expect(settings.hasConflict(.font_size));
             settings.resetRow(settings.controlIndex(size).?);
             try std.testing.expectEqual(@as(f32, 12), settings.pending.?.@"font-size");
@@ -19300,7 +19304,7 @@ test "settings a reset after the file changed under an edit is the default, to s
             // And after the file's own value was typed, which ends the conflict.
             typeInto(size, "16");
             fixture.config.@"font-size" = 20;
-            settings.externalConfigChanged(&fixture.config, 4);
+            settings.externalConfigChanged(&fixture.config, 5);
             typeInto(size, "20");
             try std.testing.expect(!settings.hasConflict(.font_size));
             settings.resetRow(settings.controlIndex(size).?);
@@ -28082,7 +28086,7 @@ const OwnedDiffs = struct { lines: usize, truncated: bool };
 /// default command costs only its own line, not the short ones before it.
 fn writeOwnedSettingDiffs(
     writer: *std.Io.Writer,
-    original: *const Config,
+    disk: *const Config,
     pending: *const Config,
     dirty: [owned_setting_field_count]bool,
     conflict: [owned_setting_field_count]bool,
@@ -28092,7 +28096,7 @@ fn writeOwnedSettingDiffs(
         const index = @backingInt(field);
         if (!dirty[index] and !conflict[index]) continue;
         const line_start = writer.end;
-        writeOwnedSettingDiffLine(writer, original, pending, field, conflict[index]) catch {
+        writeOwnedSettingDiffLine(writer, disk, pending, field, conflict[index]) catch {
             writer.end = line_start;
             result.truncated = true;
             break;
@@ -28104,13 +28108,13 @@ fn writeOwnedSettingDiffs(
 
 fn writeOwnedSettingDiffLine(
     writer: *std.Io.Writer,
-    original: *const Config,
+    disk: *const Config,
     pending: *const Config,
     field: OwnedSettingField,
     conflict: bool,
 ) !void {
     try writer.print("{s}: ", .{field.label()});
-    try writeOwnedSettingValue(writer, original, field);
+    try writeOwnedSettingValue(writer, disk, field);
     try writer.writeAll(" -> ");
     try writeOwnedSettingValue(writer, pending, field);
     if (conflict) try writer.writeAll(" (conflict)");
