@@ -37,7 +37,7 @@ pub fn run(alloc: Allocator) !u8 {
     defer iter.deinit();
 
     var buf: [256]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(global.io(), &buf);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(global.io(), &buf);
     const stderr = &stderr_writer.interface;
     defer stderr.flush() catch {};
 

@@ -248,6 +248,7 @@ function Invoke-Cli([string] $Raw, [string] $Mode = 'pipes', [string] $InputPath
     $script:caseIndex++
     $out = Join-Path $OutputDir "case-$script:caseIndex.stdout.txt"
     $err = Join-Path $OutputDir "case-$script:caseIndex.stderr.txt"
+    if ($Mode -eq 'append') { foreach ($path in $out, $err) { [IO.File]::WriteAllText($path, "kept`n") } }
     $processClock = [Diagnostics.Stopwatch]::StartNew()
     $child = [ComCliNative]::Launch($com, $Raw, $BinDir, $desktopPath, $Mode, $InputPath, $out, $err, $Flags)
     try {
@@ -384,6 +385,14 @@ try {
         finally { $subcontroller.Dispose() }
     }
     Test-Case 'stdout file and success exit code' { Assert-Version (Invoke-Cli '+version' 'files') }
+    Test-Case 'stdout and stderr appended to existing files' {
+        $version = Invoke-Cli '+version' 'append'
+        Assert-Condition ($version.Code -eq 0 -and $version.Out.StartsWith("kept`n", [StringComparison]::Ordinal) -and $version.Out.Contains('Build Config') -and $version.Err -ceq "kept`n") 'Appended stdout mismatch.'
+        $refused = Invoke-Cli '+new-tab --timeout=10001' 'append'
+        Assert-Condition ($refused.Code -eq 1 -and $refused.Out -ceq "kept`n" -and $refused.Err.StartsWith("kept`n", [StringComparison]::Ordinal) -and $refused.Err.Contains('+new-tab failed.')) 'Appended stderr mismatch.'
+        $invalid = Invoke-Cli '+pkg74-invalid-action' 'append'
+        Assert-Condition ($invalid.Code -eq 1 -and $invalid.Out -ceq "kept`n" -and $invalid.Err.StartsWith("kept`n", [StringComparison]::Ordinal) -and $invalid.Err.Contains('unknown CLI action')) 'Appended invalid-action stderr mismatch.'
+    }
     Test-Case 'version alias and action delimiter' {
         Assert-Version (Invoke-Cli '--version')
         Assert-Version (Invoke-Cli '+version -- +pkg74-invalid-action')

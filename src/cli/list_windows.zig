@@ -57,11 +57,11 @@ pub fn run(alloc: Allocator) !u8 {
     defer iter.deinit();
 
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(global.io(), &stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(global.io(), &stdout_buf);
     const stdout = &stdout_writer.interface;
 
     var stderr_buf: [1024]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(global.io(), &stderr_buf);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(global.io(), &stderr_buf);
     const stderr = &stderr_writer.interface;
 
     const result = runArgs(alloc, &iter, stdout, stderr);

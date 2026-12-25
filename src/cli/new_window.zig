@@ -7,6 +7,7 @@ const args = @import("args.zig");
 const diagnostics = @import("diagnostics.zig");
 const homedir = @import("../os/homedir.zig");
 const global = @import("../global.zig");
+const working_directory = @import("automation_working_directory.zig");
 
 pub const Options = struct {
     /// We store an I/O implementation to make maintenance easier.
@@ -32,7 +33,7 @@ pub const Options = struct {
     /// there is a "normal" config setting on the cli.
     _diagnostics: diagnostics.DiagnosticList = .{},
 
-    pub const ParseManuallyHookError = error{InvalidValue} ||
+    pub const ParseManuallyHookError = error{ InvalidValue, ActionHelpRequested } ||
         homedir.ExpandError ||
         std.Io.Dir.RealPathFileAllocError ||
         Allocator.Error;
@@ -66,12 +67,15 @@ pub const Options = struct {
         return false;
     }
 
-    const CheckArgError = error{InvalidValue} ||
+    const CheckArgError = error{ InvalidValue, ActionHelpRequested } ||
         homedir.ExpandError ||
         std.Io.Dir.RealPathFileAllocError ||
         Allocator.Error;
 
     fn checkArg(self: *Options, alloc: Allocator, arg: []const u8) CheckArgError!?[:0]const u8 {
+        // The hook takes every argument, so `args.parse` never sees these.
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return actionpkg.help_error;
+
         if (std.mem.cutPrefix(u8, arg, "--class=")) |rest| {
             self.class = try alloc.dupeSentinel(u8, std.mem.trim(u8, rest, &std.ascii.whitespace), 0);
             return null;
@@ -84,6 +88,7 @@ pub const Options = struct {
         }
 
         if (std.mem.cutPrefix(u8, arg, "--working-directory=")) |rest| {
+            self._working_directory_seen = true;
             const stripped = std.mem.trim(u8, rest, &std.ascii.whitespace);
             if (std.mem.eql(u8, stripped, "home")) return try alloc.dupeSentinel(u8, arg, 0);
             if (std.mem.eql(u8, stripped, "inherit")) return try alloc.dupeSentinel(u8, arg, 0);
@@ -96,7 +101,6 @@ pub const Options = struct {
             };
             var realpath_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const realpath = realpath_buf[0..try cwd.realPathFile(self._io, expanded, &realpath_buf)];
-            self._working_directory_seen = true;
             return try alloc.printSentinel("--working-directory={s}", .{realpath}, 0);
         }
 
@@ -127,15 +131,19 @@ pub const Options = struct {
 /// All of the arguments after the `+new-window` argument (except for the
 /// `--class` flag) are normally sent to the remote noctty instance and parsed
 /// as command line flags. These flags override certain settings when creating
-/// the first surface in the new window. Currently,
-/// `--working-directory`, `--command`, and `--title` are supported.
+/// the first surface in the new window. A running instance accepts
+/// `--working-directory`, `--title` and settings for the look of one window,
+/// such as `--window-width`, `--font-size` and `--background`. Settings that it
+/// applies to all of its windows, such as `--window-theme`, are left out with a
+/// warning. Any other setting makes it refuse the whole request, and no window
+/// opens.
 /// `--launch-layout=<name>` is handled separately: it sends only the validated
 /// layout name over a dedicated IPC request and cannot be combined with other
 /// arguments.
-/// `-e` will also work as an alias for `--command`, except that if
-/// `-e` is found on the command line all following arguments will become part
-/// of the command and no more arguments will be parsed for configuration
-/// settings.
+/// `--command` and `-e` work only if no instance is running and noctty has to
+/// start one: a running instance refuses to run a command it is sent. If `-e`
+/// is found on the command line all following arguments will become part of the
+/// command and no more arguments will be parsed for configuration settings.
 ///
 /// If `--working-directory` is found on the command line and is a relative
 /// path (i.e. doesn't start with `/`) it will be resolved to an absolute path
@@ -145,7 +153,8 @@ pub const Options = struct {
 ///
 /// For an ordinary new-window request, if `--working-directory` is _not_ found
 /// on the command line, the directory that `noctty +new-window` is run from
-/// will be passed to noctty. Layout requests use their saved pane directories.
+/// will be passed to noctty, unless it is a network path, which a running
+/// instance refuses. Layout requests use their saved pane directories.
 ///
 /// On Win32, `+new-window` uses a native named-pipe IPC channel to forward the
 /// collected command-line arguments into an already-running `noctty.exe`
@@ -162,7 +171,8 @@ pub const Options = struct {
 ///   * `--timeout=<ms>`: Response timeout in milliseconds, from 0 through
 ///     10000. The default is 10000.
 ///
-///   * `--command`: The command to be executed in the first surface of the new window.
+///   * `--command`: The command to be executed in the first surface of the new
+///     window. A running instance refuses it.
 ///
 ///   * `--working-directory=<directory>`: The working directory to pass to noctty.
 ///
@@ -174,7 +184,7 @@ pub const Options = struct {
 ///
 ///   * `-e`: Any arguments after this will be interpreted as a command to
 ///     execute inside the first surface of the new window instead of the
-///     default command.
+///     default command. A running instance refuses it.
 ///
 /// Available since: 1.2.0
 pub fn run(alloc: Allocator) !u8 {
@@ -182,7 +192,7 @@ pub fn run(alloc: Allocator) !u8 {
     defer iter.deinit();
 
     var buffer: [1024]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(global.io(), &buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(global.io(), &buffer);
     const stderr = &stderr_writer.interface;
 
     const result = runArgs(alloc, &iter, stderr);
@@ -250,12 +260,18 @@ fn runArgsWithPerform(
         const cwd: std.Io.Dir = .cwd();
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const wd = buf[0..try cwd.realPathFile(global.io(), ".", &buf)];
-        // This should be inserted at the beginning of the list, just in case `-e` was used.
-        try opts._arguments.insert(alloc, 0, try alloc.printSentinel(
-            "--working-directory={s}",
-            .{wd},
-            0,
-        ));
+        // The user did not ask for this directory, so one the running instance
+        // refuses is left out rather than costing them the window.
+        if (working_directory.allowed(wd)) {
+            // This should be inserted at the beginning of the list, just in case `-e` was used.
+            try opts._arguments.insert(alloc, 0, try alloc.printSentinel(
+                "--working-directory={s}",
+                .{wd},
+                0,
+            ));
+        } else {
+            try stderr.writeAll("Not passing the current directory: it is not on a local drive.\n");
+        }
     }
 
     var arena = ArenaAllocator.init(alloc_gpa);
@@ -267,9 +283,16 @@ fn runArgsWithPerform(
         if (opts.class) |class| .{ .class = class } else .detect,
         if (opts._arguments.items.len == 0) null else opts._arguments.items,
         opts.timeout,
-    ) catch |err| {
-        try stderr.print("Sending the IPC or fallback launch failed: {}\n", .{err});
-        return 5;
+    ) catch |err| switch (err) {
+        // Refused before anything is sent.
+        error.MixedLaunchLayoutArguments, error.InvalidAutomationAction => {
+            try stderr.writeAll("--launch-layout takes a valid layout name and no other arguments.\n");
+            return 1;
+        },
+        else => {
+            try stderr.print("Sending the IPC or fallback launch failed: {}\n", .{err});
+            return 5;
+        },
     }) return 0;
 
     try stderr.print("+new-window could not find or start a matching noctty instance.\n", .{});
@@ -338,6 +361,72 @@ test "automation-new-window cli forwards class timeout and passthrough arguments
     try testing.expectEqualStrings("", stderr_buf.written());
 }
 
+test "automation-new-window cli asks for help before -e only" {
+    const testing = std.testing;
+
+    const Hook = struct {
+        var called = false;
+
+        fn perform(_: Allocator, _: apprt.ipc.Target, arguments: ?[][:0]const u8, _: u64) !bool {
+            called = true;
+            const argv = arguments.?;
+            try testing.expectEqualStrings("--help", argv[argv.len - 1]);
+            return true;
+        }
+    };
+    Hook.called = false;
+
+    var stderr_buf = std.Io.Writer.Allocating.init(testing.allocator);
+    defer stderr_buf.deinit();
+
+    for ([_][]const u8{ "--help", "-h", "--title=kept --help" }) |command_line| {
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, command_line);
+        defer iter.deinit();
+        try testing.expectError(error.ActionHelpRequested, runArgsWithPerform(
+            testing.allocator,
+            &iter,
+            &stderr_buf.writer,
+            &Hook.perform,
+        ));
+        try testing.expect(!Hook.called);
+    }
+
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, "-e tool --help");
+    defer iter.deinit();
+    try testing.expectEqual(@as(u8, 0), try runArgsWithPerform(
+        testing.allocator,
+        &iter,
+        &stderr_buf.writer,
+        &Hook.perform,
+    ));
+    try testing.expect(Hook.called);
+}
+
+test "automation-new-window cli sends a symbolic working directory alone" {
+    const testing = std.testing;
+
+    const Hook = struct {
+        fn perform(_: Allocator, _: apprt.ipc.Target, arguments: ?[][:0]const u8, _: u64) !bool {
+            try testing.expectEqual(@as(usize, 1), arguments.?.len);
+            try testing.expectEqualStrings("--working-directory=home", arguments.?[0]);
+            return true;
+        }
+    };
+
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, "--working-directory=home");
+    defer iter.deinit();
+
+    var stderr_buf = std.Io.Writer.Allocating.init(testing.allocator);
+    defer stderr_buf.deinit();
+
+    try testing.expectEqual(@as(u8, 0), try runArgsWithPerform(
+        testing.allocator,
+        &iter,
+        &stderr_buf.writer,
+        &Hook.perform,
+    ));
+}
+
 test "automation-new-window cli rejects invalid timeout before ipc" {
     const testing = std.testing;
 
@@ -368,28 +457,33 @@ test "automation-new-window cli rejects invalid timeout before ipc" {
     }
 }
 
-test "automation-new-window cli maps fallback and transport failures to five" {
+test "automation-new-window cli maps layout usage errors to one and other failures to five" {
     const testing = std.testing;
 
     const Hook = struct {
-        var fail_transport = false;
+        var failure: ?anyerror = null;
 
-        fn perform(_: Allocator, _: apprt.ipc.Target, _: ?[][:0]const u8, timeout_ms: u64) !bool {
+        fn perform(_: Allocator, _: apprt.ipc.Target, _: ?[][:0]const u8, timeout_ms: u64) anyerror!bool {
             try testing.expectEqual(@as(u64, 10_000), timeout_ms);
-            if (fail_transport) return error.IPCFailed;
+            if (failure) |err| return err;
             return false;
         }
     };
 
-    for ([_]bool{ false, true }) |fail_transport| {
-        Hook.fail_transport = fail_transport;
+    for ([_]struct { ?anyerror, u8 }{
+        .{ null, 5 },
+        .{ error.IPCFailed, 5 },
+        .{ error.MixedLaunchLayoutArguments, 1 },
+        .{ error.InvalidAutomationAction, 1 },
+    }) |case| {
+        Hook.failure = case[0];
         var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, "--working-directory=.");
         defer iter.deinit();
 
         var stderr_buf = std.Io.Writer.Allocating.init(testing.allocator);
         defer stderr_buf.deinit();
 
-        try testing.expectEqual(@as(u8, 5), try runArgsWithPerform(
+        try testing.expectEqual(case[1], try runArgsWithPerform(
             testing.allocator,
             &iter,
             &stderr_buf.writer,
