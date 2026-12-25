@@ -4749,6 +4749,10 @@ pub const Surface = struct {
         const button = mouseButtonFromMessage(msg) orelse return true;
         const state = mouseButtonStateFromMessage(msg) orelse return true;
         const mods = mouseModsFromWParam(wParam);
+        // The core has no press for the release of a scrollbar drag whose bar
+        // went away under it (`setScrollbar`).
+        if (state == .release and
+            self.core_surface.mouse.click_state[@intCast(@backingInt(button))] == .release) return true;
 
         self.cursor_pos = cursorPosFromLParam(lParam);
         if (state == .press) {
@@ -5144,6 +5148,7 @@ pub const Surface = struct {
             self.clearScrollbarMarkers();
         }
         if (!self.scrollbarScrollable()) {
+            if (self.scrollbar_state.dragging) _ = sys.ReleaseCapture();
             self.scrollbar_state = .{};
         } else {
             const now_ms = sys.GetTickCount64();
