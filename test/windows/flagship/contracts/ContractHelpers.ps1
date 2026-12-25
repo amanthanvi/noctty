@@ -354,9 +354,10 @@ function Get-ZigFixtureProblems {
 function Invoke-ZigFixtureBatch {
     param([Parameter(Mandatory)] [string] $RepoRoot)
 
+    # A run without the fragments that register fixtures (-Only) builds nothing. @($null) holds one item.
+    if ($null -eq $script:ZigFixtures) { return }
     $fixtures = @($script:ZigFixtures)
     $script:ZigFixtures = $null
-    if ($fixtures.Count -eq 0) { return }
     if (-not (Test-FlagshipZigFixtureExecutionEnabled)) {
         foreach ($fixture in $fixtures) {
             Write-Host "ZIG-FIXTURE-EXECUTION-SKIPPED [$($fixture.Filter)]: deferred to the mandatory full Zig suite in the tests job."

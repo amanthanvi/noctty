@@ -14,7 +14,8 @@ Versioned, machine-readable contracts for the flagship runtime rewrite.
   table-contract failure collector.
 - `contracts/Contracts.*.ps1`: ordered per-target contract fragments. A thrown
   code assertion stops only its fragment; table rows continue and report every
-  failed row.
+  failed row. A fragment may read what `Contracts.00-Foundation.ps1` defines and
+  nothing another fragment defines, so any subset of them can run.
 
 Validate the contracts:
 
@@ -24,7 +25,19 @@ pwsh -NoProfile -File test/windows/flagship/Test-VerificationContracts.ps1
 ```
 
 Both forms resolve fragments relative to the entry point, independent of the
-caller's current directory.
+caller's current directory. Each prints the seconds every fragment took.
+
+While you edit a contract, or a file one checks, run only the fragments you
+need. `-Only` takes the start of their names, or their paths, and adds
+`Contracts.00-Foundation.ps1`:
+
+```powershell
+./test/windows/flagship/Test-VerificationContracts.ps1 -Only 80,98-Soak
+```
+
+It builds Zig only when `Contracts.20-Zig.ps1` is among them. It exits 1 on a
+failure and 0 otherwise, but its last line says `PARTIAL, not evidence`: run
+without `-Only` before you push.
 
 ### Zig fixtures
 
@@ -56,12 +69,12 @@ workflow steps that call the action are `uses:` steps with no `run` body, so
 they have an envelope pin only. A legitimate workflow edit requires semantic
 review of the full file and protected steps before replacing any digest.
 
-After the review, run `Test-VerificationContracts.ps1`. It reports
+After the review, run `Test-VerificationContracts.ps1 -Only 80`. It reports
 every stale digest at once, each with the pinned value, the value it found and
 the file and line of every place the pinned one is written. A `release.yml` edit
 names two: its value in `Contracts.90-Workflows.ps1`'s `$frozenSetSha256` must
 equal Contracts.80's `$releaseWorkflowSha256`. Replace those values, then run
-it again. The mutation tests must remain green.
+the whole entry point. The mutation tests must remain green.
 
 Hosted Windows CI runs the x64 portable smoke through
 `Invoke-PortableSmoke.ps1`. The full composite runs only on opted-in
