@@ -459,7 +459,7 @@ pub const Surface = struct {
     size: apprt.SurfaceSize = .{ .width = 800, .height = 600 },
     cursor_pos: apprt.CursorPos = .{ .x = -1, .y = -1 },
     right_press_consumed: bool = false,
-    /// A press took the mouse capture and its release has not given it back.
+    /// A press took the mouse capture and no release has given it back.
     mouse_captured: bool = false,
     title: ?[:0]const u8 = null,
     title_override: ?[:0]const u8 = null,
@@ -4731,7 +4731,10 @@ pub const Surface = struct {
         const button = mouseButtonFromMessage(msg) orelse return true;
         const state = mouseButtonStateFromMessage(msg) orelse return true;
         const mods = mouseModsFromWParam(wParam);
-        if (state == .release and !self.coreHoldsButton(button)) return true;
+        if (state == .release) {
+            self.releaseMouseCapture(wParam);
+            if (!self.coreHoldsButton(button)) return true;
+        }
 
         self.cursor_pos = cursorPosFromLParam(lParam);
         if (state == .press) {
@@ -4744,9 +4747,6 @@ pub const Surface = struct {
                 _ = sys.SetCapture(hwnd);
                 self.mouse_captured = true;
             }
-        } else {
-            self.mouse_captured = false;
-            _ = sys.ReleaseCapture();
         }
 
         self.core_surface.cursorPosCallback(self.cursor_pos, mods) catch |err| {
@@ -4772,7 +4772,10 @@ pub const Surface = struct {
             else => return,
         };
         const mods = mouseModsFromWParam(wParam);
-        if (state == .release and !self.coreHoldsButton(button)) return;
+        if (state == .release) {
+            self.releaseMouseCapture(wParam);
+            if (!self.coreHoldsButton(button)) return;
+        }
 
         self.cursor_pos = cursorPosFromLParam(lParam);
         if (state == .press) {
@@ -4782,9 +4785,6 @@ pub const Surface = struct {
                 _ = sys.SetCapture(h);
                 self.mouse_captured = true;
             }
-        } else {
-            self.mouse_captured = false;
-            _ = sys.ReleaseCapture();
         }
 
         self.core_surface.cursorPosCallback(self.cursor_pos, mods) catch |err| {
@@ -4793,6 +4793,15 @@ pub const Surface = struct {
         _ = self.core_surface.mouseButtonCallback(state, button, mods) catch |err| {
             log.err("win32 xbutton callback failed err={} button={} state={}", .{ err, button, state });
         };
+    }
+
+    /// Give back the capture a press took, unless `wParam` says that another
+    /// button is still down: its drag goes on, and its release needs it.
+    fn releaseMouseCapture(self: *Surface, wParam: WPARAM) void {
+        const buttons = c.MK_LBUTTON | c.MK_RBUTTON | c.MK_MBUTTON | c.MK_XBUTTON1 | c.MK_XBUTTON2;
+        if ((wParam & buttons) != 0) return;
+        self.mouse_captured = false;
+        _ = sys.ReleaseCapture();
     }
 
     /// Whether the core has a press of `button` and no release. The release of
@@ -5807,14 +5816,18 @@ test "win32 a pane that loses the mouse capture gives its core the release" {
             surface.core_initialized = true;
             defer surface.core_initialized = false;
 
-            // A drag, then the capture goes to another window, as when quick
-            // select opens.
+            // A drag, which another button's release leaves its capture.
             const left: usize = @intCast(@backingInt(input.MouseButton.left));
             core.mouse.click_state[left] = .press;
             _ = sys.SetCapture(surface.hwnd.?);
-            surface.mouse_captured = true;
-            _ = sys.SetCapture(surface.host.?.hwnd.?);
             defer _ = sys.ReleaseCapture();
+            surface.mouse_captured = true;
+            _ = surface.handleMouseButton(c.WM_RBUTTONUP, c.MK_LBUTTON, 0);
+            try std.testing.expectEqual(surface.hwnd, sys.GetCapture());
+
+            // Then the capture goes to another window, as when quick select
+            // opens.
+            _ = sys.SetCapture(surface.host.?.hwnd.?);
             try std.testing.expectEqual(input.MouseButtonState.release, core.mouse.click_state[left]);
         }
     }.body);
