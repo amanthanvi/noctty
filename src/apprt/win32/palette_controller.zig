@@ -2152,13 +2152,15 @@ pub const HostControls = struct {
     pub fn syncCommandPaletteBanner(self: *Host) !bool {
         if (self.overlay_mode != .command_palette) return false;
         _ = self.overlay_edit_hwnd orelse return false;
-        self.rebuildPaletteList();
         // Query guidance comes from the same rich catalog that owns the
         // visible rows. Clear action-outcome banners from the previous query;
         // `syncOverlayHint`/paint then render the current rich presentation.
         // A message kept from a program's prompt is no query's outcome and
-        // stays for the banner (`clearOverlayBanner`).
-        try self.clearOverlayBanner();
+        // stays for the banner (`clearOverlayBanner`). This comes before the
+        // rebuild, whose theme preview may report a failure of its own.
+        const cleared = self.clearOverlayBanner();
+        self.rebuildPaletteList();
+        try cleared;
         _ = try self.syncOverlayLabel();
         _ = try self.syncOverlayHint();
         _ = try self.syncOverlayButtons();
