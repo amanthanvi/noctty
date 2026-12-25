@@ -158,7 +158,7 @@ $zigGrep = @(& git -C $repoRoot grep --no-color --full-name --text -n -E "($zigF
 # 0 is a match and 1 is none. A git that crashes exits with a negative number.
 if ($LASTEXITCODE -notin 0, 1) { throw "git grep failed (exit code $LASTEXITCODE)." }
 foreach ($row in $zigGrep) {
-    if ($row -notmatch '^([^:]+):(\d+):') { throw 'git grep printed a line without a path and a line number.' }
+    if ($row -notmatch '^([^:]+):([0-9]+):') { throw 'git grep printed a line without a path and a line number.' }
     if (-not $zigFileSet.Contains($Matches[1])) { continue }
     if (-not $zigCandidates.Contains($Matches[1])) { $zigCandidates[$Matches[1]] = [System.Collections.Generic.List[int]]::new() }
     $zigCandidates[$Matches[1]].Add([int] $Matches[2])
