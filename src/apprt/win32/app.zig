@@ -6590,6 +6590,9 @@ pub const App = struct {
         try app.config.@"profile-command".parseCLI(arena, "tool: new.exe");
         try app.config.@"profile-env".parseCLI(arena, "tool: MODE=new");
         app.config.@"tab-inherit-working-directory" = true;
+        // Unset, `finalize` makes it home, which the last split below is to
+        // get from its source pane.
+        app.config.@"working-directory" = .{ .path = "C:\\configured" };
         try app.config.finalize();
 
         const Seen = struct {
