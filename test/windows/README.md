@@ -1838,8 +1838,12 @@ contract pins each of those lines to its source.
 All are allowlisted values only: booleans, numbers and short strings without a
 path separator, quote or bracket. No path, command line, window title,
 environment value, screen capture or process listing; a failed leaf's receipt
-carries its failure kinds and its log's line counts, never a line. The
-console gets leaf ids and failure kinds. The logs, the runner's errors, the
+carries its failure kinds and its log's line counts, never a line, plus a
+reason from the runner's own fixed list (`$script:GuiHiddenLeafReasons`) when
+the leaf printed it as `gui-hidden reason: <name>` on a line of its own. The
+smoke leaf names two: `still-running-after-close` (noctty took `WM_CLOSE` and
+did not exit in time) and `close-not-delivered`. The
+console gets leaf ids and failure kinds, those reasons included. The logs, the runner's errors, the
 state guard's receipts and the copies stay under `-Work`.
 Beside the receipts, the hosted suite upload carries `receipts/scope.txt`, a
 fixed sentence from `gui-hidden.yml` (no run value) saying the artifact covers

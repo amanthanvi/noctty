@@ -134,6 +134,9 @@ try {
             }
             catch {
                 $failureReason = "WM_CLOSE was not delivered to the host window: $($_.Exception.Message)"
+                # The hidden-desktop runner publishes these fixed lines ($script:GuiHiddenLeafReasons), never the
+                # message, which PowerShell wraps in the log.
+                Write-Host 'gui-hidden reason: close-not-delivered'
             }
             if ($closeDelivered) {
                 $closeProcess = $process
@@ -148,6 +151,8 @@ try {
                 }
                 catch {
                     $failureReason = "noctty graceful-close validation failed: $($_.Exception.Message)"
+                    $closeProcess.Refresh()
+                    if (-not $closeProcess.HasExited) { Write-Host 'gui-hidden reason: still-running-after-close' }
                 }
             }
         }

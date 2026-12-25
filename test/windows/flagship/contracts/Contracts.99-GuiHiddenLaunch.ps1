@@ -1021,7 +1021,9 @@ foreach ($other in @(
     if ($null -eq $guiStrayVerdict) { $guiStrayVerdict = $verdict }
 }
 & {
-    . ([scriptblock]::Create((Get-GuiContractFunctionText $guiRunnerAst 'Invoke-GuiHiddenLeafAttempts')))
+    foreach ($name in @('Invoke-GuiHiddenLeafAttempts', 'Get-GuiHiddenLogDigest', 'Get-GuiHiddenFailureKinds')) {
+        . ([scriptblock]::Create((Get-GuiContractFunctionText $guiRunnerAst $name)))
+    }
     # The leaf's own judgement, its three statements run as they stand: `inconclusive` is the unread pair with every
     # other rule of the leaf held. Each rule broken alone fails the leaf and leaves it no second run.
     $leafAst = $guiRunnerAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-GuiHiddenLeaf' }, $true)
@@ -1078,6 +1080,42 @@ foreach ($other in @(
     $calls = @(Get-NamedCommands -Ast $guiRunnerAst -Name 'Invoke-GuiHiddenLeaf')
     $loops = @(Get-NamedCommands -Ast $guiRunnerAst -Name 'Invoke-GuiHiddenLeafAttempts')
     if ($calls.Count -ne 2 -or $loops.Count -ne 1) { throw 'The suite must run each leaf once through Invoke-GuiHiddenLeafAttempts, which runs it at most twice.' }
+
+    # ---- (9h) smoke's close: the hosted branch as it stands, its window, send and wait replaced, names the wait that
+    # failed on a line of its own; the runner publishes that name and nothing else of the log.
+    $reasons = @($guiRunnerAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$script:GuiHiddenLeafReasons' }, $true))
+    if ($reasons.Count -ne 1) { throw 'The runner must list the reasons it publishes once.' }
+    . ([scriptblock]::Create($reasons[0].Extent.Text))
+    $smokeAst = Get-GuiContractAst (Join-Path $repoRoot 'test\windows\interactive-win11-smoke.ps1')
+    $close = @($smokeAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -ceq '$smokePassed -and $env:NOCTTY_GUI_HIDDEN_DESKTOP' }, $true))
+    $window = '[InteractiveWin11HostedLaunch]::HostWindows($process.Id)'
+    if ($close.Count -ne 1 -or -not $close[0].Clauses[0].Item2.Extent.Text.Contains($window)) { throw 'The smoke leaf lost its hosted close branch.' }
+    $closeBody = [scriptblock]::Create(($close[0].Clauses[0].Item2.Statements.Extent.Text -join "`n").Replace($window, '[IntPtr]1'))
+    function Invoke-InteractiveWin11Message { if ($case.Send) { throw $case.Send } }
+    function Wait-InteractiveWin11Until { $process.HasExited = $case.Exits; if ($case.Wait) { throw $case.Wait } }
+    function Get-InteractiveWin11ProcessExitCode { return $case.Code }
+    $logPath = Join-Path ([IO.Path]::GetTempPath()) "noctty-gui-reason-$([guid]::NewGuid().ToString('N')).log"
+    try {
+        foreach ($case in @(
+                @{ Name = 'a clean close'; Exits = $true; Code = 0; Closed = $true; Kinds = 'exit-1' }
+                @{ Name = 'a WM_CLOSE not delivered'; Send = 'SendMessageTimeoutW timed out'; Kinds = 'exit-1,close-not-delivered' }
+                @{ Name = 'a noctty still running after the close'; Wait = 'Timed out waiting for noctty smoke graceful exit'; Kinds = 'exit-1,still-running-after-close' }
+                @{ Name = 'a noctty that exited as the wait ended'; Wait = 'Timed out waiting for noctty smoke graceful exit'; Exits = $true; Kinds = 'exit-1' }
+                @{ Name = 'a nonzero exit after the close'; Exits = $true; Code = 3; Kinds = 'exit-1' }
+            )) {
+            $process = [pscustomobject]@{ Id = 1; Handle = [IntPtr]1; HasExited = $false; ExitCode = 0 } | Add-Member -MemberType ScriptMethod -Name Refresh -Value { } -PassThru
+            $TimeoutSeconds = 5; $closePassed = $false; $closeDelivered = $false; $failureReason = $null
+            $log = @(. $closeBody 6>&1 | ForEach-Object { [string]$_ })
+            [IO.File]::WriteAllLines($logPath, [string[]]$log)
+            $kinds = @(Get-GuiHiddenFailureKinds @{ exitCode = 1; failureLog = (Get-GuiHiddenLogDigest $logPath) }) -join ','
+            if ($closePassed -ne [bool]$case.Closed -or $kinds -cne $case.Kinds) { throw "The smoke leaf's $($case.Name) gave closePassed $closePassed and '$kinds', not '$($case.Kinds)'." }
+        }
+        # A reason inside another line (a window title, an environment value) and one the runner does not list name nothing.
+        [IO.File]::WriteAllLines($logPath, [string[]]@('title: gui-hidden reason: still-running-after-close', 'gui-hidden reason: C:\Users\someone', 'Exception: x'))
+        $digest = Get-GuiHiddenLogDigest $logPath
+        if (@($digest.reasons).Count -ne 0 -or $digest.lines -ne 3 -or $digest.exceptionLines -ne 1) { throw 'The log digest published a reason from another line, or lost its counts.' }
+    }
+    finally { Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue }
 }
 
 # ---- (9c) the reader's exit checks on real processes (OpenJoiner, ExitedBy and the reads they judge), its pin and

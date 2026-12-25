@@ -76,11 +76,11 @@ error publisher checks, and receipts/: one JSON object per leaf run now and run.
 the hosted image's name and version, the two AutoRun booleans, the guards), of allowlisted values: booleans, numbers
 and short strings without a path separator, quote or bracket (Write-GuiHiddenRecord, from gui-hosted-probe.ps1's record
 writer, #738). No path, command line, window title or environment value enters either; a failed leaf's receipt carries
-its failure kinds and its log's line counts, never a line. The console gets
+its failure kinds, its log's line counts and any fixed reason the leaf named, never another line. The console gets
 leaf ids and failure kinds; everything else (logs, the runner's errors, the guard's receipts, copies) stays under -Work.
 A leaf that failed only because a noctty.com and the noctty.exe it forwarded both exited before their command lines
-were read runs once more, and its receipt holds both runs (Invoke-GuiHiddenLeafAttempts). A run of some leaves (-Leaves) is for diagnosis: its
-result is `skip` when they pass, never `pass`. Exit codes: 0 pass, 1 a leaf failed, 2 a validation, staging, generation
+were read runs once more, and its receipt holds both runs (Invoke-GuiHiddenLeafAttempts). A run of some leaves
+(-Leaves) is for diagnosis: its result is `skip` when they pass, never `pass`. Exit codes: 0 pass, 1 a leaf failed, 2 a validation, staging, generation
 or runner failure (with a result when -Out could be opened), 3 a tripped state guard.
 #>
 [CmdletBinding()]
@@ -1108,17 +1108,22 @@ function Get-GuiHiddenConfigPolicy([string] $Path) {
     return $policy
 }
 
-# A failed leaf's own log, for the uploaded receipt: counts only, never a line. A character filter cannot tell a
+# The reasons a leaf may name for its failure, each on a line of its own: `gui-hidden reason: <name>`.
+$script:GuiHiddenLeafReasons = @('close-not-delivered', 'still-running-after-close')
+
+# A failed leaf's own log, for the uploaded receipt: counts, never a line. A character filter cannot tell a
 # window title or an environment value from a diagnostic (CodeRabbit on #740), so the lines stay under -Work and the
-# receipt says how many there were and whether the leaf ended in a PowerShell exception. Nothing reaches the console
-# (Sol L8 on #740).
+# receipt says how many there were, whether the leaf ended in a PowerShell exception, and which of the fixed reasons
+# above it named: the text published is this script's own, and a whole line has to match it. Only those reasons reach
+# the console (Sol L8 on #740).
 function Get-GuiHiddenLogDigest([string] $Path) {
-    $digest = [ordered]@{ lines = 0; exceptionLines = 0; unavailable = $false }
+    $digest = [ordered]@{ lines = 0; exceptionLines = 0; reasons = @(); unavailable = $false }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $digest }
     # Best-effort (CodeRabbit on #740): a log another process holds must not cost the failed leaf its receipt.
     try { $lines = @([IO.File]::ReadAllLines($Path)) } catch { $digest.unavailable = $true; return $digest }
     $digest.lines = $lines.Count
     $digest.exceptionLines = @($lines | Where-Object { $_ -match 'Exception:' }).Count
+    $digest.reasons = @($script:GuiHiddenLeafReasons | Where-Object { $lines -ccontains "gui-hidden reason: $_" })
     return $digest
 }
 
@@ -1128,6 +1133,7 @@ function Get-GuiHiddenFailureKinds($Record) {
     if ($Record.error) { $kinds.Add("runner-$($Record.stage)") }
     if ($Record.timedOut) { $kinds.Add('timeout') }
     if ($null -ne $Record.exitCode -and $Record.exitCode -ne 0) { $kinds.Add("exit-$($Record.exitCode)") }
+    foreach ($reason in $Record.failureLog.reasons) { $kinds.Add($reason) }
     if ($Record.processes -and -not $Record.processes.passed) { $kinds.Add('processes') }
     if ($Record.defaultWindows -gt 0 -or $Record.defaultWalkFailed) { $kinds.Add('default-desktop') }
     if ($Record.receipt -and -not $Record.receipt.valid) { $kinds.Add('receipt-invalid') }
