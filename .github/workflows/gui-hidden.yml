@@ -6,7 +6,7 @@ name: GUI Hidden Desktop
 # Nothing here uses the runner's own interactive desktop, real input or the foreground.
 #
 # Job layout, as test.yml's: `changes` decides from the changed files whether the suite is needed
-# (scripts/ci-gui-selection.ps1: any path the Zig graph reads, or any path in the computed GUI list),
+# (scripts/ci-changed-paths.ps1: any path the Zig graph reads, or any path $script:CiGuiPattern names),
 # `suite` runs only then, and `gui-hidden-gate` always runs and fails when a needed job did not succeed
 # or a job ran or was skipped against its flag (scripts/ci-gate.ps1). A job skipped by an `if:`
 # reports success, so no workflow-level `paths:` filter is used: a skipped workflow would leave a
@@ -36,17 +36,15 @@ concurrency:
 jobs:
   changes:
     name: GUI suite paths
-    # Windows, like the suite: the walker reads Windows paths, and one image keeps it and its
-    # fixtures comparable.
-    runs-on: windows-2025
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       gui: ${{ steps.filter.outputs.gui }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The diff needs the merge base, and the base walk reads the base tree.
+          # The diff needs the merge base.
           fetch-depth: 0
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -58,31 +56,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: ./scripts/ci-gui-selection.ps1 -EventName $env:EVENT_NAME -BaseSha $env:BASE_SHA -HeadSha $env:HEAD_SHA
-
-      - name: GUI selection tests (walker, selection)
-        shell: pwsh
-        run: ./test/windows/gui-hidden-scripts.ps1
-
-      # A failed selection or walker step (a runner that does not parse fails the walk) keeps the
-      # suite job from starting, so its publisher never runs: publish the error result here, with
-      # the same standalone publisher and artifact name (Sol on #740). The job and the gate still fail.
-      - name: Publish an error result when the selection failed
-        if: failure()
-        shell: pwsh
-        run: pwsh -NoProfile -File test/windows/gui-hidden-publish-error.ps1 -Kind gui-selection -Out (Join-Path $env:RUNNER_TEMP 'gui-hidden')
-
-      - name: Upload the selection's error result
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gui-hidden-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/gui-hidden/result.json
-            ${{ runner.temp }}/gui-hidden/result.json.sha256
-            ${{ runner.temp }}/gui-hidden/receipts/**
-          retention-days: 90
-          if-no-files-found: warn
+        run: ./scripts/ci-changed-paths.ps1 -EventName $env:EVENT_NAME -BaseSha $env:BASE_SHA -HeadSha $env:HEAD_SHA
 
   suite:
     name: Windows Server 2025 Hidden-Desktop GUI

@@ -1508,9 +1508,12 @@ private desktop of its own, against a fresh portable copy of the receipt-bound
 measurement build, through `.github/workflows/gui-hidden.yml`, and locally.
 In the workflow, the `gui-hidden-gate` job runs on every pull request and
 push; the suite itself runs on every push, scheduled and manual run, and on a
-pull request when the selection (`scripts/ci-gui-selection.ps1`) sets
-`gui=true`: its change needs the suite, or the selection cannot decide. A
-docs-only pull request skips the suite and the gate still passes.
+pull request when `scripts/ci-changed-paths.ps1` sets `gui=true`: the change
+touches a path the Zig graph reads or one `$script:CiGuiPattern` names, or the
+diff cannot be read. A docs-only pull request skips the suite and the gate
+still passes. `ci-scripts.ps1` follows what the suite's job runs and fails when
+it reaches a file the pattern misses, so a leaf keeps its helpers beside it in
+`test/windows/`.
 
 ```text
 pwsh -NoProfile -File test/windows/gui-hidden-runner.ps1 -MeasureRepo <repo> -Work <new dir> -Out <new or empty dir> [-Leaves smoke,undo]
@@ -1744,83 +1747,13 @@ result when `-Out` could be opened, the runner's own initialization included),
 self-test, or a suite step that died or did not parse first), the workflow's
 last step runs `test/windows/gui-hidden-publish-error.ps1`, a script of its
 own that loads nothing of the runner (the runner also runs it when its own
-initialization fails). A failed `changes` job (a runner that does not parse
-fails the walk) keeps the suite job from starting, so `changes` runs the same
-publisher and uploads the same artifact itself. It leaves a complete result alone: one that parses,
+initialization fails). It leaves a complete result alone: one that parses,
 matches the result schema, names this scenario, and has a matching
 `result.json.sha256`. Anything else, a truncated `result.json` included, it
 keeps as `result.incomplete.json` and replaces with an `error` result.
 
-The script walk's edge definition (design §4.3) covers the ways it lists to run
-a script, not every way PowerShell has. A name with a path separator is a path
-lookup in every form (`&`, `.`, a bare word, `Get-Command`), whatever its leaf,
-unless it is `Microsoft.PowerShell.*\Verb-Noun` and the walker's own session
-finds that module exporting that command. With no extension, a lookup resolves
-only when its `.ps1` is the one sibling with `.ps1` or a PATHEXT extension
-(matched case-insensitively), whatever `-CommandType` would pick; a native or
-batch sibling, or none, leaves it unresolved. A relative one is unresolved.
-
-cmd and batch files are refused: any invocation of `cmd` or of a `.cmd` or
-`.bat` file is unresolved, in every form (`&`, `.`, a bare path, `Start-Process`,
-a pipeline, a batch file's arguments), and fails the walk (see the two
-outcomes below). Every review round from 5 to 8 found a new silent hole in
-reading cmd's language or a batch file's forwarding (`%*`, a helper named by a
-plain word, a switch glued to `/C`), and no GUI member runs a resolvable cmd or
-batch line;
-only the anchored legacy-only lines (`$script:CiScriptClosureLegacyEdges`) are
-exempt. The PowerShell readers stay for `&`, `.` and bare launches, where
-PowerShell quotes each scalar argument: there the value after a valued option
-(`-ExecutionPolicy`) is read, and a variable or computed value passes only as
-one known string, since an array expands into several arguments; a literal
-passes, and `-File`'s value is read as a path. `Start-Process` of `pwsh` or
-`powershell` is refused (unresolved): it joins its arguments without quoting
-and PowerShell tokenizes them again, so no element rule is sound, and no GUI
-member starts PowerShell that way.
-
-Fixture results and real selection are separate. The walker tests'
-synthetic fixtures in `gui-hidden-scripts.ps1` only assert whether a walk
-fails; they set no selector output (its small-tree checks run the real
-selector on a synthetic tree, and see it fall back). In real selection, the
-selector walks the GUI closure (the plan's leaves and what they reach, over
-the head and the prior trees) and classifies the changed paths against it:
-a docs-only change still skips the suite, and a change to a member selects
-it. When a real GUI member gains an unresolved edge, an unlisted cmd call
-say, that walk fails: the selector falls back (`gui=true`, "selection
-unavailable"), but the `changes` job's next step, `gui-hidden-scripts.ps1`,
-walks the real closure and fails, so the suite job never starts, `changes`
-uploads a `gui-selection` error result, and `gui-hidden-gate` fails. Expect
-a selection error then, not suite results; fix it by removing the edge or,
-for a legacy-only line, listing it with its guard in
-`$script:CiScriptClosureLegacyEdges`.
-
-Known gaps, which no GUI member uses with a script target today:
-`[Diagnostics.Process]::Start` and `Invoke-Item` of a script or batch file, a
-runspace's `CreatePipeline` or `Pipeline.Commands`, `.ScriptBlock.Invoke()` of
-a `Get-Command` result, an alias made through `New-Item` on the `alias:` drive
-with a path the walker cannot read, a repo folder added to `$env:PATH`, which
-makes a bare name run a `.ps1` there (the walk reads a bare name as a command
-on PATH), the arguments of a tracked executable other than a shell, which are
-not read (the repository tracks no executable), a command run outside cmd
-and PowerShell by another launcher such as `conhost.exe`, a variable launch
-target (`& $p`) that a dot-sourced helper rewrites after the leaf set it (the
-walk reads `$p` from the leaf's own assignments), a `*ExePath` or
-`*CliPath` helper named for ComSpec (`Get-ComSpecCliPath`), read as the
-program it names although it may return cmd, and a `Start-Process` FilePath
-given `-WorkingDirectory` that is a variable or a value the walker reads as a
-named program (a `Join-Path` or `Get-Command` leaf, such as session-restore's
-`$cli`, `noctty.com` beside the exe): it is not checked against that
-directory, while a bare literal name is unresolved unless it is a listed
-system program. A script a
-leaf passes to noctty for its terminal to run (`-e pwsh -File <script>`) is
-beyond it too: neither the closure nor the leaf's receipt sees that script, so
-a leaf must not run a repo script that way. The launch contract's scan for
-direct process starts on a hosted path (Contracts.99-GuiHiddenLaunch) does not
-count an instance `Process.Start()` whose `StartInfo` a leaf fills in itself;
-no hosted file starts a process that way.
-
-`gui-hidden-scripts.ps1` holds the path-selection and script-walk fixtures,
-and Contracts.99-GuiHiddenLaunch.ps1 and Contracts.99-GuiHiddenSelection.ps1
-pin the rest. `flagship/measurements/gui-measurements.json` records the
+Contracts.99-GuiHiddenLaunch.ps1 and Contracts.99-GuiHiddenSelection.ps1 pin the
+launcher, the runner's verdicts, the workflow and the plan. `flagship/measurements/gui-measurements.json` records the
 measurement outcomes later lanes depend on (Q0 and #738's P1-P5).
 
 ## bench-frame-pacing.ps1
