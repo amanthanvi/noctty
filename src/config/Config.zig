@@ -1246,6 +1246,10 @@ palette: Palette = .{},
 /// arguments are provided, the command will be executed using `/bin/sh -c`
 /// to offload shell argument expansion.
 ///
+/// In a config file, a command that both starts and ends with a double quote
+/// loses that outer pair when it is read, as every config value does, so it
+/// needs one more pair around it, which Settings writes.
+///
 /// To avoid shell expansion altogether, prefix the command with `direct:`, e.g.
 /// `direct:nvim foo`. This will avoid the roundtrip to `/bin/sh` but will also
 /// not support any shell parsing such as arguments with spaces, filepaths with
