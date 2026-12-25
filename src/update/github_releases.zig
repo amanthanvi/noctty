@@ -2405,10 +2405,10 @@ fn finalizePortableConfirmation(alloc: Allocator, state_path: []const u8) !void 
 
 fn cleanupPortableRecoveryPaths(backup_path: []const u8, displaced_path: []const u8) void {
     portable_apply.cleanupBackup(backup_path) catch |err| {
-        log.warn("portable update backup cleanup failed path={s} err={}", .{ backup_path, err });
+        log.warn("portable update backup cleanup failed err={}", .{err});
     };
     portable_apply.cleanupUpdatePath(displaced_path) catch |err| {
-        log.warn("portable update displaced cleanup failed path={s} err={}", .{ displaced_path, err });
+        log.warn("portable update displaced cleanup failed err={}", .{err});
     };
 }
 

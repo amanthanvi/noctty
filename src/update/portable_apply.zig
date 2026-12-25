@@ -904,18 +904,12 @@ fn syncDirectory(alloc: Allocator, path: []const u8) !void {
         null,
     );
     if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
-        log.debug("directory sync open unsupported path={s} err={}", .{
-            path,
-            std.os.windows.GetLastError(),
-        });
+        log.debug("directory sync open unsupported err={}", .{std.os.windows.GetLastError()});
         return;
     }
     defer std.os.windows.CloseHandle(handle);
     if (win32_sys.FlushFileBuffers(handle) == 0) {
-        log.debug("directory sync unsupported path={s} err={}", .{
-            path,
-            std.os.windows.GetLastError(),
-        });
+        log.debug("directory sync unsupported err={}", .{std.os.windows.GetLastError()});
     }
 }
 
