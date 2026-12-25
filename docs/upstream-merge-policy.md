@@ -24,6 +24,12 @@ Each window produces a dated drift report under `plans/`. A window may produce
 several sync PRs, but each subsystem appears in at most one of them, so review,
 validation, and rollback remain bounded.
 
+`plans/` keeps what the next window needs. The rest of the evidence of the
+windows up to v1.4.0 (older drift reports, resolution and dropped-delta
+ledgers, the Zig 0.17 codemod) is at tag `v1.4.102` under the same paths:
+`git show v1.4.102:<path>` prints a file, and
+`git ls-tree -r --name-only v1.4.102 plans/` lists them.
+
 ## Merge scope
 
 The following paths are eligible for upstream merges. Eligibility does not make
@@ -273,7 +279,7 @@ existing in the fork.
 
 A real merge (`git merge` of an upstream revision, as in the Ghostty 1.4.0
 catch-up) resolves each conflict by the ownership class of its path. `owner()`
-in `plans/stone-1a/generate_stone_ledgers.py` assigns the class. It tests
+in `plans/1b/tools/generate_v140_ledgers.py` assigns the class. It tests
 class 1 first, so a fork-owned seam stays class 1 where another pattern would
 also match.
 
@@ -285,7 +291,7 @@ also match.
 | 4     | The libghostty-vt C API: `src/terminal/c/**`, `include/ghostty/**`, `src/lib_vt.zig`                                                                                                                              | Upstream                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | 5     | Other shared core: everything no other class names                                                                                                                                                                | Per file, which means no default: each hunk is decided and recorded with its rule and its reason                                                                                                                                                                                                                                                                                                                                |
 | 6     | Shell integration: `src/shell-integration/**`                                                                                                                                                                     | Fork, taking upstream's security fixes                                                                                                                                                                                                                                                                                                                                                                                          |
-| 7     | Build, CI, packaging, repository files and tests, as `owner()` matches them: `build.zig*`, `src/build/**`, `pkg/**`, `.github/**`, `nix*`, `flake*`, `CODEOWNERS`, `typos*`, `valgrind*`, `.gitignore`, `test/**` | Fork for CI, packaging and repository files; upstream's build port, adapted; the fork's own harnesses (`test/windows/**`) stay the fork's. By default a test hunk takes the side the code it tests took. Where that code was hand-merged from both sides, both sides' tests are kept. Each upstream test that is not taken is ledgered as an absence, as in `plans/stone-1a/test-absences.tsv`, so the ran-test floor counts it |
+| 7     | Build, CI, packaging, repository files and tests, as `owner()` matches them: `build.zig*`, `src/build/**`, `pkg/**`, `.github/**`, `nix*`, `flake*`, `CODEOWNERS`, `typos*`, `valgrind*`, `.gitignore`, `test/**` | Fork for CI, packaging and repository files; upstream's build port, adapted; the fork's own harnesses (`test/windows/**`) stay the fork's. By default a test hunk takes the side the code it tests took. Where that code was hand-merged from both sides, both sides' tests are kept. Each upstream test that is not taken is ledgered as an absence, as in `plans/1b/test-absences.tsv`, so the ran-test floor counts it       |
 | 8     | Docs: top-level Markdown and Markdown under `src/`                                                                                                                                                                | Fork                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 A class chooses a default side and nothing else. Four things say when the
@@ -297,8 +303,11 @@ merge".
 Every conflict hunk is decided on its own and recorded, whatever its class.
 Class 5 shows why: the stepping stone's 48 class 5 hunks went 17 to the fork,
 14 to upstream, 12 rewritten by hand, 4 keeping both sides and 1 neither. A
-merge keeps three ledgers, and `plans/stone-1a/` holds the stepping stone's as
-the model:
+merge keeps three ledgers. The v1.4.0 merge's are the model: its residual
+ledger is `plans/1b/residual-ledger.tsv`, and the other two are at tag
+`v1.4.102` (`git show v1.4.102:plans/1b/resolution-ledger.tsv` and
+`git show v1.4.102:plans/1b/dropped-delta.tsv`). The scripts in
+`plans/1b/tools/` write the dropped-delta and residual ledgers:
 
 - **The resolution ledger** (`resolution-ledger.tsv`): one row per conflict
   hunk, with the side taken (fork, upstream, both, hand or neither), the rule
@@ -700,10 +709,11 @@ Ghostty line, while `patch` is fork-owned beginning at `100`: `1.3.100`,
 `1.3.101`, and so on. The exact upstream base does not appear in the public
 tag. The current base is upstream's `v1.4.0` release (`83fb95624`, tagged
 2026-10-27), a released upstream tag, so `upstreamBaseVersion` is `1.4.0`
-and the fork's releases on it are `1.4.100` and later. Its landing merge
-commit and dated drift report are recorded here when the merge lands. The
-previous base was the stepping stone `74d0c72fd` from 2026-07-20, landed on
-`main` by the merge commit `f739b4c7b` (#748), with its dated drift report
+and the fork's releases on it are `1.4.100` and later. It landed on `main` on
+2026-12-12 by the merge commit `d6da0a5b5` (#766). Its dated drift report,
+`plans/1b/drift-report.md`, lists what is still open. The previous base was the
+stepping stone `74d0c72fd` from 2026-07-20, landed on `main` by the merge
+commit `f739b4c7b` (#748), with its dated drift report
 `plans/stone-1a/drift-report.md`; the stone was post-`v1.3.1` upstream main,
 represented as `1.3.2-dev`, not a released upstream tag, so
 `upstreamBaseVersion` stayed `1.3.2`. Before it the base was `ba398dfff` from

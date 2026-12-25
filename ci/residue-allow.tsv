@@ -22,8 +22,8 @@
 # build.zig.zon). Active toolchain pins and production shims have no other allowance. The history docs
 # are named here from 1B.3: the rows whose reason begins "the history docs".
 prefix	docs/agents/log/	the self-correction log
-prefix	plans/stone-1a/	the history docs (1B.3, §7.8): the stepping stone's ledgers and drift report, which record the 1A tree's code and toolchain as they were
-prefix	plans/1b/	the history docs (1B.3, §7.8): the 1B merge's ledgers, which record each side's code as merged, the 1A toolchain's lines among them
+prefix	plans/stone-1a/	the history docs (1B.3, §7.8): the stepping stone's drift report and decisions, which record the 1A tree's code and toolchain as they were
+prefix	plans/1b/	the history docs (1B.3, §7.8): the 1B merge's drift report, residual ledger and test-floor files, which record each side's code as merged, the 1A toolchain's lines among them
 zig-version-use	src/build/zig.zig	requireZig: the build's check that the running compiler meets the minimum
 zig-version-use	src/test_runner.zig	the copied test runner: its comptime guard that the compiler is the Zig its build-runner protocol was copied from (0.17), and std.zig.Server's `.zig_version` message, which upstream Zig's runner sends the build runner
 zig-version-string-use	src/cli/version.zig	the version printer: the compiler's version string, read once to print it (round 35's Opus M2)
@@ -56,9 +56,7 @@ count	ci/zigtok.py	6	the two compilers whose tokenizers it ports and was checked
 count	ci/zigast.py	1	the 1A compiler's dialect name, which its token cross-check passes to zigtok.py
 count	ci/fixture/lock-inventory-threads.tsv	2	the frozen fixture, approved at 31796f5d0: row reasons written then
 count	ci/fixture/role-runs.tsv	3	the frozen fixture, approved at 31796f5d0: the soak's advisory run and its comments, which controls 83, 88 and 89 read
-count	plans/upstream-drift-2026-08.md	1	the history docs (1B.3, §7.8): a dated upstream drift report, frozen when written
-count	plans/upstream-drift-2026-09.md	3	the history docs (1B.3, §7.8): a dated upstream drift report, frozen when written
-count	plans/upstream-drift-2026-10.md	5	the history docs (1B.3, §7.8): a dated upstream drift report, frozen when written
+count	plans/upstream-drift-2026-10.md	1	the history docs (1B.3, §7.8): what is still needed of a dated upstream drift report
 count	docs/security-audit-paste-paths.md	3	the history docs (1B.3, §7.8): a dated security audit of the code and toolchain at its base revision, annotated as such (1B.6 items 12 and 18 added the third, beside 0.17.1's result)
 count	ci/fixture/build.zig.zon	1	the frozen fixture's build.zig.zon, the fixture revision's pin, which the self-test jobs read at run time to install the 1A compiler (§7.8's named exception, round 40's Opus M3 (b))
 count	ci/README.md	5	the 1B migration tools' documentation: the self-test's 0.15.2 controls (the binary-repeat twins and the import-spelling matrix, measured on Windows Zig 0.15.2) and the removed-identifier generator's two std inputs

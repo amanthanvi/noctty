@@ -1,9 +1,12 @@
 # Phase 1B ledger generators
 
-Plain copies of the plan's tools that generated Phase 1B's ledgers (1B.8, the lead's QR-91 (b)), so that
-`plans/1b/dropped-delta.tsv` and `plans/1b/residual-ledger.tsv` can be regenerated from this repository. They are
-unchanged: each file's bytes equal the plan tree's file named below (sha256 of both). 1A's equivalent is
-`plans/stone-1a/generate_stone_ledgers.py`.
+These scripts wrote Phase 1B's ledgers, and the next upstream window can use them: every revision is an argument. They
+are plain copies of the plan's tools: each file's bytes equal the plan tree's file named below (sha256 of both).
+
+`plans/1b/residual-ledger.tsv` is still in the tree, as the next window's `--decisions` input. The dropped-delta
+ledger, 1A's ledgers and 1A's generator, which the scripts' docs name, are at tag `v1.4.102` under the same paths, and
+so are this README's notes on the later regenerations and on the collapsed uucode rows:
+`git show v1.4.102:plans/1b/tools/README.md`.
 
 | File | Plan tree source | sha256 |
 |---|---|---|
@@ -30,39 +33,6 @@ From the repository root, with `<out>` a scratch directory outside the tree:
         --merge 738e3400f --tip 707db3620 --forward e95d0bff3 --forward 076e5806f --forward fcc104228 \
         --decisions <the reviewed ledger> --output <out>/residual-ledger.tsv
 
-## At the 1B.9 code head (8a4cc4804)
-
-1B.9 regenerated both ledgers once, with the same arguments and `--tip 8a4cc4804`, from the committed 1B.8 ledgers:
-`--decisions plans/1b/residual-ledger.tsv`, and `--prior plans/1b/dropped-delta.tsv` as committed, collapsed. With
-that prior the generator leaves the 79,997 uucode rows pending: they take D-uucode-file's disposition, reason,
-evidence and method once their count and the sha256 of their ids match its range, and are collapsed again. Every
-other row new at the tip was read; a row whose change comes only from 1B.9's port of an upstream commit reads
-`port of <sha> (§7.6)`.
-
-## At forward merge 3 (3cbcd6d37)
-
-1B.9's last forward merge (main bb74e9ece) regenerated both ledgers once more, from the ledgers committed at the 1B.9
-code head, with `--tip 3cbcd6d37`, `--forward bb74e9ece` added to the residual generator's fork-side parents, and
-`--fork bb74e9ece` for the dropped-delta generator. The residual generator left 6 rows to read. The dropped-delta
-generator left the 79,997 uucode rows, which match D-uucode-file and are collapsed again, and 22 others, each read.
-
-## At forward merge 4 (5e59dfb11)
-
-TD D166's forward merge (main fde39050e, #780) regenerated both ledgers from the 1B.11 records at the gated tip
-fb1161118 (`zig017\1b\1b11-records\`, B1's reads: one residual row re-keyed, 64 dropped-delta rows from 1B.9's
-notices commits), not from the ledgers committed at forward merge 3, with `--tip 5e59dfb11`, `--forward fde39050e`
-added to the residual generator's fork-side parents, and `--fork fde39050e` for the dropped-delta generator. The
-residual generator left 13 rows to read: 12 re-key rows #780 changed or whose diff it realigned, and #780's own
-Shaders hunk. The dropped-delta generator left the 79,997 uucode rows, which match D-uucode-file and are collapsed
-again, and 24 others, each read: main's #780 lines the merge respells for Zig 0.17.1, its SetLastError extern the
-branch already declares, image.zig's State realigned by #780's insertion, the four harnesses of 1B.11's 75b482f8b,
-and upstream lines regrouped beside #780's. The residual ledger, without its Reviewed line, passes `--check`.
-
-`plans/1b/dropped-delta.tsv` stores the 79,997 fork-delta rows of `src/build/uucode_tables.zig` as one row,
-`D-uucode-file` (QR-90 (a)); its header gives the rule that reproduces their count and the sha256 of their ids from a
-regenerated ledger. To use the committed ledger as `--prior`, give every one of those ids D-uucode-file's
-disposition, reason, evidence and method.
-
-Both committed ledgers carry header lines the generators do not write: the collapse rule above, and a "Reviewed"
-line with the real review count and the disposition totals. (`generate_v140_ledgers.py`'s own "N require review"
-counts every disposition outside 1A's vocabulary, so it does not apply to 1B's.) Drop those lines before a `--check`.
+The committed residual ledger carries a "Reviewed" header line that the generator does not write, with the real review
+count and the disposition totals. (`generate_v140_ledgers.py`'s own "N require review" counts every disposition outside
+1A's vocabulary, so it does not apply to 1B's.) Drop that line before a `--check`.

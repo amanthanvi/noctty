@@ -152,6 +152,15 @@ The gate evidence for the landing is in #766 and is not repeated here.
   (`4406cea3e`); and for links, a hover preview that cleans up its text, a rule for the final name behind a symlink,
   and `x.{CLSID}` folders.
 
+## Divergence carried from the October report
+
+A Kitty graphics `t=f` or `t=t` path opens through `open` in `src/os/local_path.zig`, which refuses what upstream loads:
+a share reached through a link or a mapped drive, a path that is not drive-absolute, an alternate data stream, a drive
+whose DOS name is not a direct volume (SUBST), and a reparse tag that is no link and no cloud placeholder. The
+maintainer approved this on 2026-10-30
+([`../upstream-drift-2026-10.md`](../upstream-drift-2026-10.md#deliberate-exclusions-and-residual-risk)). Keep carrying
+it.
+
 ## Closed since the ledgers
 
 | Upstream                                                                             | What the ledger left open                                     | Closed by                                                                                   |
