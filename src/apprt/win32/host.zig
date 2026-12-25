@@ -9292,7 +9292,7 @@ pub const Host = struct {
         const cmd_id = @as(usize, @intCast(cmd));
 
         // Profile item dispatch — open the selected profile in a new tab
-        if (cmd_id >= c.CTX_PROFILE_BASE and cmd_id < c.CTX_PROFILE_BASE + 100) {
+        if (cmd_id >= c.CTX_PROFILE_BASE) {
             const profile_index = cmd_id - c.CTX_PROFILE_BASE;
             // Validate index against current profiles (may have changed during modal menu)
             if (self.shownProfiles()) |profiles| {
