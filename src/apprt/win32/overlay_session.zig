@@ -303,6 +303,13 @@ test "win32 a prompt that replaces another dismisses it" {
     try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
     try std.testing.expect(surface_b.pending_clipboard_op == null);
     try std.testing.expect(try host.restoreClosedTabEntry(&entry.payload.close_tab));
+
+    // So does closing it again by redo.
+    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    try std.testing.expect(try host.redoClosedTabEntry(&entry.payload.close_tab));
+    try std.testing.expectEqual(HostOverlayMode.none, host.overlay_mode);
+    try std.testing.expect(surface_b.pending_clipboard_op == null);
+    try std.testing.expect(try host.restoreClosedTabEntry(&entry.payload.close_tab));
 }
 
 pub const HostControls = struct {

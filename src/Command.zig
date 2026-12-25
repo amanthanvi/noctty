@@ -342,11 +342,10 @@ fn fork() !posix.pid_t {
 fn startWindows(self: *Command, arena: Allocator) !void {
     if (self.args.len == 0 or self.args[0].len == 0) return error.InvalidExe;
 
-    const application_w = try std.unicode.utf8ToUtf16LeAllocZ(arena, self.path);
     const application_name_w: ?[*:0]u16 = if (windowsShouldSearchPath(self.path))
         null
     else
-        application_w.ptr;
+        (try std.unicode.utf8ToUtf16LeAllocZ(arena, try windowsApplicationName(arena, self.path))).ptr;
     const cwd = try safeWindowsCurrentDirectory(arena, self.path, self.cwd);
     const cwd_w = if (cwd) |v| try std.unicode.utf8ToUtf16LeAllocZ(arena, v) else null;
     const command_line_w = if (self.windows_command_line != null and !self.windows_cmd_shell)
@@ -641,6 +640,24 @@ fn windowsShouldSearchPath(path: []const u8) bool {
     if (std.mem.startsWith(u8, path, "\\\\")) return false;
     if (path[0] == '\\' or path[0] == '/') return false;
     return windowsPathBasename(path).len == path.len;
+}
+
+/// The `lpApplicationName` for an explicit path. `CreateProcessW` takes that
+/// parameter as an exact file name, without the `.exe` it adds to a program
+/// named on the command line. A folder can have the name without it
+/// (`C:\msys64\mingw64` beside `mingw64.exe`).
+fn windowsApplicationName(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    if (mem.findScalar(u8, windowsPathBasename(path), '.') != null) return path;
+    const io = global.io();
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.openDir(io, path, .{})) |folder| {
+        folder.close(io);
+    } else |_| if (cwd.access(io, path, .{})) |_| {
+        return path;
+    } else |err| if (err != error.FileNotFound) {
+        return path;
+    }
+    return try mem.concat(arena, u8, &.{ path, ".exe" });
 }
 
 fn isWindowsDriveAbsolutePath(path: []const u8) bool {
@@ -1478,6 +1495,36 @@ test "Command: windowsShouldSearchPath false for explicit paths" {
     try testing.expect(!windowsShouldSearchPath("bin\\pwsh.exe"));
     try testing.expect(!windowsShouldSearchPath("\\\\server\\share\\pwsh.exe"));
     try testing.expect(!windowsShouldSearchPath("\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"));
+}
+
+test "Command: an explicit path without an extension runs the .exe" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const windir = try testing.environ.getAlloc(alloc, "WINDIR");
+    const cmd_path = try std.fs.path.joinZ(alloc, &.{ windir, "System32", "cmd" });
+    var cmd: Command = .{
+        .path = cmd_path,
+        .args = &.{ cmd_path, "/d", "/c", "exit", "3" },
+        .windows_create_no_window = true,
+        .os_pre_exec = null,
+        .rt_pre_exec = null,
+        .rt_post_fork = null,
+        .rt_pre_exec_info = undefined,
+        .rt_post_fork_info = undefined,
+    };
+    try cmd.testingStart();
+    const exit = try cmd.wait(true);
+    try testing.expectEqual(@as(u32, 3), exit.Exited);
+
+    // A folder of that name is not the program.
+    var td = try TempDir.init();
+    defer td.deinit();
+    try td.dir.createDir(testing.io, "tool", .default_dir);
+    const tool = try std.fs.path.join(alloc, &.{ try td.dir.realPathFileAlloc(testing.io, ".", alloc), "tool" });
+    const tool_exe = try std.mem.concat(alloc, u8, &.{ tool, ".exe" });
+    try testing.expectEqualStrings(tool_exe, try windowsApplicationName(alloc, tool));
 }
 
 test "Command: os pre exec 1" {

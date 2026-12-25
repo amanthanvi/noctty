@@ -344,15 +344,14 @@ above:
   `noctty` on `PATH` (Scoop does): run it from the install folder as
   `.\noctty.com`, or by its full path.
 
-The [▾] menu prints `Ctrl+Shift+1` to `Ctrl+Shift+9` beside the first nine
-profiles. No default keybinding uses those chords, and nothing outside the
-profile picker overlay acts on them. That overlay, with its quick slots
-(`Alt+1` to `Alt+3`), has no keybinding or menu entry: it opens on the first
-window of a launch that restores no session, when the environment variable
-`NOCTTY_WIN32_STARTUP_PROFILE_PICKER` is `1`. Where this page says "profile
-picker", it means that overlay; the palette and the [▾] menu list the same
-profiles. The menu lists the profiles noctty has loaded, so its first opening
-in a new window may show none.
+No default keybinding opens a profile by number. Only the profile picker
+overlay acts on `Ctrl+Shift+1` to `Ctrl+Shift+9`. That overlay, with its quick
+slots (`Alt+1` to `Alt+3`), has no keybinding or menu entry: it opens on the
+first window of a launch that restores no session, when the environment
+variable `NOCTTY_WIN32_STARTUP_PROFILE_PICKER` is `1`. Where this page says
+"profile picker", it means that overlay; the palette and the [▾] menu list the
+same profiles. The menu lists the profiles noctty has loaded, so its first
+opening in a new window may show none.
 
 For commands launched through `cmd.exe /C`, noctty sets
 `NoDefaultCurrentDirectoryInExePath` in that wrapper's environment when it is
@@ -2949,7 +2948,11 @@ The quick terminal uses the same `toggle_quick_terminal` action and
 `quick-terminal-*` configuration family as Ghostty where the settings map to
 Windows. Global keybinds use Win32 `RegisterHotKey` while noctty is running.
 Windows or other applications may reserve hotkeys first; check logs when a
-global binding does not register.
+global binding does not register. A `global:` trigger on a character uses the
+key that types it on the keyboard layout in use when the config loads, with
+Shift added if the character takes it. A digit is always the digit key,
+with no Shift added, and a character other than `a` to `z` that needs AltGr is
+skipped with a warning in the log.
 
 `quick-terminal-keyboard-interactivity = exclusive` maps to focused input on
 Windows. Global keyboard capture is intentionally not implemented.

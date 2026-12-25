@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const win32_types = @import("../win32_types.zig");
 const sys = @import("sys.zig");
 const pixel_format = @import("pixel_format.zig");
+const internal_os = @import("../../os/main.zig");
 
 const log = std.log.scoped(.win32);
 
@@ -528,7 +529,7 @@ pub const MemoryStageTrace = struct {
 
         const io = global.io();
         const file = std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false }) catch |err| {
-            log.warn("memory stage trace open failed path={s} err={}", .{ path, err });
+            log.warn("memory stage trace open failed path={f} err={}", .{ internal_os.redact.bytes(path), err });
             return false;
         };
         defer file.close(io);

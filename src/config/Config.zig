@@ -6096,9 +6096,10 @@ pub fn finalize(self: *Config) !void {
         window_save_state_scrollback_max_lines,
     );
 
-    // Minimum window size
-    if (self.@"window-width" > 0) self.@"window-width" = @max(10, self.@"window-width");
-    if (self.@"window-height" > 0) self.@"window-height" = @max(4, self.@"window-height");
+    // Minimum window size, and at most the largest grid a terminal can have:
+    // a larger one overflows as a size in pixels.
+    if (self.@"window-width" > 0) self.@"window-width" = std.math.clamp(self.@"window-width", 10, std.math.maxInt(u16));
+    if (self.@"window-height" > 0) self.@"window-height" = std.math.clamp(self.@"window-height", 4, std.math.maxInt(u16));
 
     // We warn when the quit-after-last-window-closed-delay is set to a very
     // short value because it can cause Ghostty to quit before the first
@@ -7865,7 +7866,7 @@ pub const WorkingDirectory = union(enum) {
             else => return,
         };
 
-        if (!std.mem.startsWith(u8, path, "~/")) return;
+        if (!std.mem.startsWith(u8, path, "~")) return;
 
         var environ_map = global.environMap() catch |err| {
             log.warn(
@@ -12533,7 +12534,7 @@ pub const QuickTerminalSize = struct {
                     input[0 .. input.len - "%".len],
                 ) catch return error.InvalidValue;
 
-                if (percentage < 0) return error.InvalidValue;
+                if (std.math.isNan(percentage) or percentage < 0) return error.InvalidValue;
                 return .{ .percentage = percentage };
             }
 
@@ -12699,6 +12700,7 @@ pub const QuickTerminalSize = struct {
         try testing.expectError(error.MissingUnit, v.parseCLI("bobr"));
         try testing.expectError(error.InvalidValue, v.parseCLI("bobr%"));
         try testing.expectError(error.InvalidValue, v.parseCLI("-32%"));
+        try testing.expectError(error.InvalidValue, v.parseCLI("nan%"));
         try testing.expectError(error.InvalidValue, v.parseCLI("-69px"));
     }
     test "calculate QuickTerminalSize" {
@@ -13792,6 +13794,18 @@ test "window session scrollback defaults off and clamps the configured line coun
         window_save_state_scrollback_max_lines,
         cfg.@"window-save-state-scrollback",
     );
+}
+
+test "window size is held to a grid a terminal can have" {
+    const testing = std.testing;
+
+    var cfg = try Config.default(testing.allocator);
+    defer cfg.deinit();
+    cfg.@"window-width" = 250_000_000;
+    cfg.@"window-height" = 1;
+    try cfg.finalize();
+    try testing.expectEqual(@as(u32, 65535), cfg.@"window-width");
+    try testing.expectEqual(@as(u32, 4), cfg.@"window-height");
 }
 
 test "clone preserves conditional state" {

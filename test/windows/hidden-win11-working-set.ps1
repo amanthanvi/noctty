@@ -41,12 +41,12 @@ and on this harness's), the shell System32's cmd.exe started directly with /D (t
   uia-walk            scrollback-default's output, then a UIA client in this driver reads the pane's whole
                       DocumentRange once and walks it line by line (TextPattern, Move by Line) to its end. It reads
                       only what UIA exposes at the bottom of the scrollback (win32_uia/text.zig
-                      `accessibleHistoryRows`: min(40,000 cells / columns, 500) history rows plus the viewport, 329
+                      `accessibleHistoryRows`: min(40,000 cells / columns, 500) history rows plus the viewport, 328
                       lines here), not a scrolling walk of the whole scrollback: the window slides only with a
                       scrolled viewport (`snapshotDocumentWindow`), which this workload never scrolls. The walk is
                       complete only when it ended, the document holds the last block's last line, and the walk
-                      counted the whole document: 329 lines on this grid (the history rows, the viewport and the one
-                      line more a walk counts). The client finds the pane from this copy's own window handle only.
+                      counted the whole document: 328 lines on this grid (the history rows and the viewport). The
+                      client finds the pane from this copy's own window handle only.
   session-capture     scrollback-default's output with window-save-state = always and
                       window-save-state-scrollback = 10000 (the session line cap), then 10 checkpoints, each a new tab
                       and its close, then a session write after the close that holds a new snapshot of the base pane
@@ -680,12 +680,12 @@ function Read-SharedText([string] $Path) {
 # The payload the product gives a full checkpoint and a full walk on the expected grid (Sol, round 2): a session
 # snapshot pre-limited by its budget to (budget - overhead) / (columns + 1) lines, at most the line cap (3,717 at 140
 # columns; the formatter's retry halves it, which must not count), and a UIA document of the history rows plus the
-# viewport, which a walk by line counts with one line more at its end (329 at 140 x 43, in every run measured).
+# viewport, which a walk by line counts once each (328 at 140 x 43).
 function Get-ExpectedSessionLines {
     return [int][Math]::Min($script:SessionLineCap, [Math]::Floor(($script:SessionBudgetBytes - $script:SessionOverheadBytes) / ($script:Cols + 1)))
 }
 function Get-ExpectedUiaLines {
-    return [int]([Math]::Min([Math]::Floor($script:UiaHistoryCells / $script:Cols), $script:UiaHistoryMaxRows) + $script:GridRows + 1)
+    return [int]([Math]::Min([Math]::Floor($script:UiaHistoryCells / $script:Cols), $script:UiaHistoryMaxRows) + $script:GridRows)
 }
 
 # The workload's name exactly as one of the six, compared ordinally (Sol, round 5: a culture-aware comparison skips a
@@ -1131,8 +1131,8 @@ function Invoke-WorkingSetDriver {
                     if ($range.Move([System.Windows.Automation.Text.TextUnit]::Line, 1) -eq 0) { $ended = $true; break }
                 }
                 # Complete only when the walk reached the end, the document holds the last block's last line, and
-                # the walk counted the whole bottom-of-scrollback document: the history rows, the viewport and the
-                # one line more a walk counts (Get-ExpectedUiaLines, 329 at 140 x 43; Sol, round 2).
+                # the walk counted the whole bottom-of-scrollback document: the history rows and the viewport
+                # (Get-ExpectedUiaLines, 328 at 140 x 43).
                 $lastLine = 'ws line {0:D6} the quick brown fox' -f ($script:BlockLines - 1)
                 $expectedLines = Get-ExpectedUiaLines
                 $holdsFixture = $whole.Contains($lastLine)

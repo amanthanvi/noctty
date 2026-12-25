@@ -280,7 +280,8 @@ pub fn rowFromCursor(layout: Layout, cursor_y: f32, drag_anchor_offset: f32) usi
     const raw_h = ratio * track_h;
     const thumb_h = @max(raw_h, @min(min_h, track_h));
     const travel = track_h - thumb_h;
-    if (travel <= 0) return 0;
+    // The thumb fills the track of a pane this short, so it cannot move.
+    if (travel <= 0) return layout.top_row;
 
     const thumb_top = cursor_y - drag_anchor_offset;
     const frac = std.math.clamp((thumb_top - track.top) / travel, 0.0, 1.0);
@@ -598,6 +599,13 @@ test "rowFromCursor honors drag anchor offset" {
     const row = rowFromCursor(l, cursor_y, anchor);
     try std.testing.expect(row >= l.top_row - 1);
     try std.testing.expect(row <= l.top_row + 1);
+}
+
+test "rowFromCursor keeps the row when the thumb fills the track" {
+    var l = testLayout();
+    l.pane.bottom = thumb_min_height_dp;
+    l.top_row = l.total_rows - l.viewport_rows;
+    try std.testing.expectEqual(l.top_row, rowFromCursor(l, 10, 5));
 }
 
 test "pointOverTrack respects hover width" {

@@ -398,16 +398,7 @@ fn paletteListProc(
                     lParam,
                     provider,
                 )) |lr| return lr;
-                return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
             }
-            const state = host.paletteListUiaState();
-            if (win32_uia.handlePaletteListGetObject(
-                std.heap.page_allocator,
-                hwnd,
-                wParam,
-                lParam,
-                state,
-            )) |lr| return lr;
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
         else => return sys.DefWindowProcW(hwnd, msg, wParam, lParam),
@@ -1084,6 +1075,7 @@ pub const HostControls = struct {
                         .title = command_entry.title,
                         .subtitle = command_entry.description,
                         .keywords = action_text,
+                        .destructive = win32_palette.catalog.actionIsDestructive(action_text),
                     },
                     .payload = .{ .action = .{
                         .snapshot_index = index,
@@ -1498,7 +1490,7 @@ pub const HostControls = struct {
                 _ = self.activateTabIndex(index);
             },
             .pane => |surface_id| {
-                const surface = self.app.registry.findSurfaceById(surface_id) orelse {
+                const surface = self.app.registry.findLiveSurfaceById(surface_id) orelse {
                     self.abortPaletteAction("Pane is no longer available; reopen the palette.");
                     return;
                 };
@@ -1736,7 +1728,11 @@ pub const HostControls = struct {
             self.abortPaletteAction("Command changed; reopen the palette and try again.");
             return;
         }
-        const action = snap.commands[snapshot_index].action;
+        // Hiding the overlay ends a live theme preview and frees its config,
+        // which holds the text of a `text:`, `csi:` or `esc:` command.
+        var action_arena = std.heap.ArenaAllocator.init(self.app.core_app.alloc);
+        defer action_arena.deinit();
+        const action = try snap.commands[snapshot_index].action.clone(action_arena.allocator());
         const surface = self.activeSurface() orelse {
             self.abortPaletteAction("No active terminal is available for this command.");
             return;
@@ -2151,13 +2147,15 @@ pub const HostControls = struct {
     pub fn syncCommandPaletteBanner(self: *Host) !bool {
         if (self.overlay_mode != .command_palette) return false;
         _ = self.overlay_edit_hwnd orelse return false;
-        self.rebuildPaletteList();
         // Query guidance comes from the same rich catalog that owns the
         // visible rows. Clear action-outcome banners from the previous query;
         // `syncOverlayHint`/paint then render the current rich presentation.
         // A message kept from a program's prompt is no query's outcome and
-        // stays for the banner (`clearOverlayBanner`).
-        try self.clearOverlayBanner();
+        // stays for the banner (`clearOverlayBanner`). This comes before the
+        // rebuild, whose theme preview may report a failure of its own.
+        const cleared = self.clearOverlayBanner();
+        self.rebuildPaletteList();
+        try cleared;
         _ = try self.syncOverlayLabel();
         _ = try self.syncOverlayHint();
         _ = try self.syncOverlayButtons();

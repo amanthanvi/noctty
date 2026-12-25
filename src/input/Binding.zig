@@ -2126,7 +2126,7 @@ pub const Trigger = struct {
 
     /// The codepoint we use for comparisons. Case folding can result
     /// in more codepoints so we need to use a 3 element array.
-    fn foldedCodepoint(cp: u21) [3]u21 {
+    pub fn foldedCodepoint(cp: u21) [3]u21 {
         // ASCII fast path
         if (uucode.ascii.isAlphabetic(cp)) {
             return .{ uucode.ascii.toLower(cp), 0, 0 };

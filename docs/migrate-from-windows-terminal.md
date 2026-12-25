@@ -149,9 +149,7 @@ the new-tab button opens the current profile choice in a new window. A
 `keybind = ...=text:wsl.exe -d Ubuntu\r` line types the command into the
 program that has focus: at a shell prompt it runs a nested shell inside the
 current tab instead of opening a new one, and in an editor or other program it
-inserts the text. The [▾] menu prints `Ctrl+Shift+1` to
-`Ctrl+Shift+9` beside the first nine profiles, but nothing acts on those
-chords. See
+inserts the text. See
 [Windows shell behavior](windows.md#shells) for the details. Rebind anything
 you would rather keep:
 

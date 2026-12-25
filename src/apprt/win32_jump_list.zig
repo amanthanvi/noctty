@@ -337,7 +337,7 @@ fn parseRecentStateAlloc(alloc: Allocator, raw: []const u8) !std.json.Parsed(Rec
     if (header.value.schema_version != 1) return error.UnsupportedVersion;
 
     return try std.json.parseFromSlice(RecentState, alloc, raw, .{
-        .ignore_unknown_fields = false,
+        .ignore_unknown_fields = true,
     });
 }
 
@@ -798,7 +798,16 @@ fn loadStateForMergeAlloc(alloc: Allocator, path: []const u8) !LoadedState {
         else => return err,
     };
     defer alloc.free(raw);
-    return try decodeStateAlloc(alloc, raw);
+    return decodeStateAlloc(alloc, raw) catch |err| switch (err) {
+        // A newer build's file is that build's to read.
+        error.OutOfMemory, error.UnsupportedVersion => return err,
+        // No later read can do better, so start over; the next persist
+        // replaces the file.
+        else => {
+            log.warn("jump list recent state is damaged; starting empty err={}", .{err});
+            return .{};
+        },
+    };
 }
 
 fn loadStateAlloc(alloc: Allocator, path: []const u8) LoadedState {
@@ -1087,7 +1096,6 @@ pub const JumpList = struct {
     recent_events: RecentEventList = .{},
     profile_events: ProfileEventList = .{},
     pending_recent_additions: RecentList = .{},
-    pending_recent_removals: RecentList = .{},
     pending_recent_uses: RecentList = .{},
     pending_recent_events: RecentEventList = .{},
     pending_profile_events: ProfileEventList = .{},
@@ -1121,8 +1129,9 @@ pub const JumpList = struct {
         const owned_state_path = try alloc.dupe(u8, state_path);
         errdefer alloc.free(owned_state_path);
         // Do not publish an empty taskbar list when an existing state file is
-        // temporarily unreadable or invalid. Failing initialization preserves
-        // the Shell's last committed list; a later process can retry safely.
+        // temporarily unreadable or a newer build's. Failing initialization
+        // preserves the Shell's last committed list; a later process can
+        // retry safely.
         const loaded = try loadStateForMergeAlloc(alloc, state_path);
         return .{
             .alloc = alloc,
@@ -1150,7 +1159,6 @@ pub const JumpList = struct {
         self.recent_events.deinit(self.alloc);
         self.profile_events.deinit(self.alloc);
         self.pending_recent_additions.deinit(self.alloc);
-        self.pending_recent_removals.deinit(self.alloc);
         self.pending_recent_uses.deinit(self.alloc);
         self.pending_recent_events.deinit(self.alloc);
         self.pending_profile_events.deinit(self.alloc);
@@ -1291,9 +1299,6 @@ pub const JumpList = struct {
             log.warn("jump list recent reinstatement failed err={}", .{err});
             return;
         };
-        if (reinstated) {
-            _ = self.pending_recent_removals.removePath(self.alloc, normalized) catch {};
-        }
         _ = self.pending_recent_uses.insert(self.alloc, normalized) catch |err| {
             log.warn("jump list recent-use snapshot failed err={}", .{err});
             return;
@@ -1460,6 +1465,7 @@ pub const JumpList = struct {
             log.warn("jump list event ordering failed err={}", .{err});
             return false;
         };
+        self.clampFutureEvents(&merged, eventTimestamp());
         self.applyPendingState(&merged) catch |err| {
             log.warn("jump list state merge failed err={}", .{err});
             return false;
@@ -1511,7 +1517,6 @@ pub const JumpList = struct {
         merged.profile_events = .{};
 
         self.pending_recent_additions.deinit(self.alloc);
-        self.pending_recent_removals.deinit(self.alloc);
         self.pending_recent_events.deinit(self.alloc);
         self.pending_profile_events.deinit(self.alloc);
         self.pending_profile_hides.deinit(self.alloc);
@@ -1587,6 +1592,22 @@ pub const JumpList = struct {
             if (sequence == std.math.maxInt(u64)) return error.EventSequenceExhausted;
             sequence += 1;
             event.order_seq = sequence;
+        }
+    }
+
+    /// A saved event later than `now_ns` was stamped while the clock was set
+    /// ahead, and would outrank every new event until the clock caught up.
+    /// Move it back to the oldest pending event, which wins the tie by its
+    /// sequence.
+    fn clampFutureEvents(self: *const JumpList, merged: *LoadedState, now_ns: i64) void {
+        var limit_ns = now_ns;
+        for (self.pending_recent_events.items.items) |event| limit_ns = @min(limit_ns, event.changed_ns);
+        for (self.pending_profile_events.items.items) |event| limit_ns = @min(limit_ns, event.changed_ns);
+        for (merged.recent_events.items.items) |*event| {
+            if (event.changed_ns > now_ns) event.changed_ns = limit_ns;
+        }
+        for (merged.profile_events.items.items) |*event| {
+            if (event.changed_ns > now_ns) event.changed_ns = limit_ns;
         }
     }
 
@@ -1762,13 +1783,17 @@ pub const JumpList = struct {
     /// directories become tombstones and removed profiles are hidden,
     /// unless the item was used since the last commit.
     fn applyRemoved(self: *JumpList, removed: *const RemovedArguments) !void {
+        // Only these: an earlier removal still waiting to be saved keeps the
+        // time it was made, so a later use in another process outranks it.
+        var removals: RecentList = .{};
+        defer removals.deinit(self.alloc);
         if (try self.recents.removeArguments(
             self.alloc,
             removed.items.items,
             &self.pending_recent_uses,
-            &self.pending_recent_removals,
+            &removals,
         )) {
-            for (self.pending_recent_removals.items.items) |path| {
+            for (removals.items.items) |path| {
                 _ = try self.removed_recents.insert(self.alloc, path);
                 _ = self.pending_recent_additions.removePath(self.alloc, path) catch false;
                 try self.pending_recent_events.upsert(
@@ -2290,14 +2315,38 @@ test "jump_list JSON round trips and corrupt or oversized state starts empty" {
     defer corrupt.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), corrupt.recents.items.items.len);
     try std.testing.expectEqual(@as(usize, 0), corrupt.hidden_profiles.items.items.len);
+    {
+        var jump = try JumpList.init(std.testing.allocator, corrupt_path);
+        defer {
+            jump.persist_dirty = false;
+            jump.deinit();
+        }
+        jump.noteRecent("C:\\after-damage");
+        try std.testing.expect(jump.persist());
+    }
+    var repaired = try loadStateForMergeAlloc(std.testing.allocator, corrupt_path);
+    defer repaired.deinit(std.testing.allocator);
+    try std.testing.expect(try repaired.recents.contains(std.testing.allocator, "C:\\after-damage"));
+
+    // A newer build's file is left alone, and its extra fields within this
+    // schema version are skipped.
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "newer.json", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, "{\"schema_version\":2}");
+    }
+    const newer_path = try tmp.dir.realPathFileAlloc(std.testing.io, "newer.json", std.testing.allocator);
+    defer std.testing.allocator.free(newer_path);
     try std.testing.expectError(
-        error.SyntaxError,
-        loadStateForMergeAlloc(std.testing.allocator, corrupt_path),
+        error.UnsupportedVersion,
+        JumpList.init(std.testing.allocator, newer_path),
     );
-    try std.testing.expectError(
-        error.SyntaxError,
-        JumpList.init(std.testing.allocator, corrupt_path),
+    var extended = try parseRecentStateAlloc(
+        std.testing.allocator,
+        "{\"schema_version\":1,\"directories\":[\"C:\\\\kept\"],\"added_later\":{\"generation\":7}}",
     );
+    defer extended.deinit();
+    try std.testing.expectEqualStrings("C:\\kept", extended.value.directories[0]);
 
     {
         var file = try tmp.dir.createFile(std.testing.io, "oversized.json", .{});
@@ -2556,7 +2605,6 @@ test "jump_list persistence merge applies local events to the latest snapshot" {
     defer jump.deinit();
 
     try std.testing.expect(try jump.pending_recent_additions.insert(alloc, "D:\\local"));
-    try std.testing.expect(try jump.pending_recent_removals.insert(alloc, "C:\\removed"));
     try jump.pending_recent_events.upsert(alloc, "D:\\local", .used, 20);
     try jump.pending_recent_events.upsert(alloc, "C:\\removed", .removed, 21);
     try std.testing.expect(try jump.pending_profile_hides.insert(alloc, "wsl:new-hidden"));
@@ -2619,7 +2667,6 @@ test "jump_list later cross-process use outranks an observed removal" {
     };
     defer jump.deinit();
 
-    try std.testing.expect(try jump.pending_recent_removals.insert(alloc, "C:\\reused"));
     try jump.pending_recent_events.upsert(
         alloc,
         "C:\\reused",
@@ -2652,6 +2699,15 @@ test "jump_list later cross-process use outranks an observed removal" {
     const latest_profile = merged.profile_events.latest("wsl:Ubuntu").?;
     try std.testing.expectEqual(ProfileEventKind.used, latest_profile.kind);
     try std.testing.expectEqual(@as(i64, 400), latest_profile.changed_ns);
+
+    // At 150 those uses can only come from a clock that was set ahead, so
+    // the removals win.
+    try jump.assignPendingEventSequences(&merged);
+    jump.clampFutureEvents(&merged, 150);
+    try jump.applyPendingState(&merged);
+    try std.testing.expect(!try merged.recents.contains(alloc, "C:\\reused"));
+    try std.testing.expect(try merged.removed_recents.contains(alloc, "C:\\reused"));
+    try std.testing.expect(merged.hidden_profiles.contains("wsl:Ubuntu"));
 }
 
 test "jump_list equal timestamps use locked persistence sequence" {
@@ -3041,6 +3097,15 @@ test "jump_list a finished rebuild records the user's removals in the model" {
     try std.testing.expect(try jump.recents.insert(alloc, "C:\\kept"));
     try testAddProfile(&jump, "pwsh");
 
+    // An earlier removal that has not been saved yet keeps its own time.
+    try std.testing.expect(try jump.recents.insert(alloc, "C:\\earlier"));
+    var earlier: RemovedArguments = .{};
+    defer earlier.deinit(alloc);
+    try earlier.items.append(alloc, try buildWorkingDirectoryArgumentsAlloc(alloc, "C:\\earlier"));
+    try jump.applyRemoved(&earlier);
+    jump.pending_recent_events.items.items[0].changed_ns = 10;
+    jump.persist_dirty = false;
+
     const job = try jump.snapshotRebuild();
     defer job.deinit();
     job.id = 7;
@@ -3055,6 +3120,10 @@ test "jump_list a finished rebuild records the user's removals in the model" {
     try std.testing.expectEqual(@as(usize, 1), jump.recents.items.items.len);
     try std.testing.expectEqualStrings("C:\\kept", jump.recents.items.items[0]);
     try std.testing.expect(try jump.removed_recents.contains(alloc, "C:\\removed"));
+    try std.testing.expectEqual(
+        @as(i64, 10),
+        (try jump.pending_recent_events.latest(alloc, "C:\\earlier")).?.changed_ns,
+    );
     try std.testing.expect(jump.hidden_profiles.contains("pwsh"));
     try std.testing.expect(jump.persist_dirty);
     try std.testing.expectEqual(@as(u8, 1), jump.rebuild_retry_count);

@@ -218,10 +218,13 @@ const ArcRadials = struct {
 /// `rect` and sweeps `percent` of the circle clockwise. GDI draws arcs
 /// counterclockwise from the first point to the second, so the arc starts
 /// where the clockwise sweep ends and ends at the top.
+///
+/// `Arc` draws the whole ellipse when the two points are equal, so the
+/// points lie far enough out that 1% never rounds to the top.
 fn progressArcRadials(rect: RECT, percent: u8) ArcRadials {
     const cx: f32 = @as(f32, @floatFromInt(rect.left + rect.right)) / 2;
     const cy: f32 = @as(f32, @floatFromInt(rect.top + rect.bottom)) / 2;
-    const r: f32 = @floatFromInt(rect.right - rect.left);
+    const r: f32 = @floatFromInt(4 * (rect.right - rect.left));
     const sweep = std.math.tau * @as(f32, @floatFromInt(percent)) / 100;
     const angle = std.math.pi / 2.0 - sweep;
     return .{
@@ -287,17 +290,22 @@ test "progress arc starts at the top and sweeps clockwise" {
     // The arc always ends at the top.
     const quarter = progressArcRadials(rect, 25);
     try testing.expectEqual(@as(i32, 10), quarter.end.x);
-    try testing.expectEqual(@as(i32, -10), quarter.end.y);
+    try testing.expectEqual(@as(i32, -70), quarter.end.y);
     // A quarter sweeps to 3 o'clock.
-    try testing.expectEqual(@as(i32, 30), quarter.start.x);
+    try testing.expectEqual(@as(i32, 90), quarter.start.x);
     try testing.expectEqual(@as(i32, 10), quarter.start.y);
     // Half sweeps to 6 o'clock, three quarters to 9 o'clock.
     const half = progressArcRadials(rect, 50);
     try testing.expectEqual(@as(i32, 10), half.start.x);
-    try testing.expectEqual(@as(i32, 30), half.start.y);
+    try testing.expectEqual(@as(i32, 90), half.start.y);
     const three_quarters = progressArcRadials(rect, 75);
-    try testing.expectEqual(@as(i32, -10), three_quarters.start.x);
+    try testing.expectEqual(@as(i32, -70), three_quarters.start.x);
     try testing.expectEqual(@as(i32, 10), three_quarters.start.y);
+
+    // Equal points draw the whole ring. A 13 pixel ring (144 DPI) puts the
+    // center on a half pixel, where 1% is closest to the top.
+    const one = progressArcRadials(.{ .left = 100, .top = 20, .right = 113, .bottom = 33 }, 1);
+    try testing.expect(one.start.x != one.end.x or one.start.y != one.end.y);
 }
 
 test "win32 GDI text length accepts empty sentinel slices" {

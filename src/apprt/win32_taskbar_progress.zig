@@ -96,6 +96,8 @@ pub fn clampPercent(progress: ?u8) ?u8 {
         null;
 }
 
+/// An error or a pause without a percentage fills the bar: an empty one
+/// would not show its color (as `win32_program_status.taskbarReport`).
 pub fn mapProgressReport(report: ProgressReport) ProgressMapping {
     const progress = clampPercent(report.progress);
     return switch (report.state) {
@@ -107,11 +109,11 @@ pub fn mapProgressReport(report: ProgressReport) ProgressMapping {
         } else .{ .flags = TBPF_INDETERMINATE },
         .@"error" => .{
             .flags = TBPF_ERROR,
-            .value = .{ .completed = progress orelse 0, .total = 100 },
+            .value = .{ .completed = progress orelse 100, .total = 100 },
         },
         .pause => .{
             .flags = TBPF_PAUSED,
-            .value = .{ .completed = progress orelse 0, .total = 100 },
+            .value = .{ .completed = progress orelse 100, .total = 100 },
         },
     };
 }
@@ -334,6 +336,17 @@ test "taskbar progress maps determinate states to shell colors and values" {
     try std.testing.expectEqual(
         ProgressMapping{ .flags = TBPF_PAUSED, .value = .{ .completed = 42, .total = 100 } },
         mapProgressReport(.{ .state = .pause, .progress = 42 }),
+    );
+}
+
+test "taskbar progress fills the bar for an error or a pause without a percentage" {
+    try std.testing.expectEqual(
+        ProgressMapping{ .flags = TBPF_ERROR, .value = .{ .completed = 100, .total = 100 } },
+        mapProgressReport(.{ .state = .@"error" }),
+    );
+    try std.testing.expectEqual(
+        ProgressMapping{ .flags = TBPF_PAUSED, .value = .{ .completed = 100, .total = 100 } },
+        mapProgressReport(.{ .state = .pause }),
     );
 }
 
