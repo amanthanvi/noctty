@@ -93,12 +93,13 @@ pub const MonitorInfo = struct {
 /// Returns a value clamped to [1, edge_dimension].
 fn resolveSize(size: SizePercent, edge_dimension: i32) i32 {
     const dim: i32 = switch (size) {
-        .pixels => |px| @as(i32, @intCast(px)),
+        .pixels => |px| std.math.cast(i32, px) orelse edge_dimension,
         .percent => |pct| blk: {
             if (pct <= 0) break :blk 1;
             const edge_f: f64 = @floatFromInt(edge_dimension);
             const raw: f64 = edge_f * (@as(f64, pct) / 100.0);
-            break :blk @as(i32, @intFromFloat(@round(raw)));
+            // Before the cast: a huge percentage does not fit an i32.
+            break :blk @as(i32, @intFromFloat(@round(@min(raw, edge_f))));
         },
     };
     return std.math.clamp(dim, 1, edge_dimension);
@@ -341,6 +342,17 @@ test "pixel size" {
     const end = computeEndRect(cfg, test_monitor);
     try testing.expectEqual(@as(i32, 400), end.height());
     try testing.expectEqual(@as(i32, 1920), end.width());
+}
+
+test "a size too large for an i32 clamps to monitor" {
+    for ([_]SizePercent{
+        .{ .pixels = std.math.maxInt(u32) },
+        .{ .percent = 1e12 },
+        .{ .percent = std.math.inf(f32) },
+    }) |size| {
+        const end = computeEndRect(.{ .position = .top, .size = size }, test_monitor);
+        try testing.expectEqual(@as(i32, 1080), end.height());
+    }
 }
 
 test "percent over 100 clamps to monitor" {
