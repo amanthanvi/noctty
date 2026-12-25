@@ -812,7 +812,7 @@ pub fn buttonColorsFromTheme(
         }
     }
     if (pressed) {
-        colors.bg = if (overlay) adjustColor(theme.overlay_bg, -4, -4, -4) else adjustColor(theme.chrome_bg, -8, -8, -8);
+        colors.bg = if (overlay) adjustColor(theme.button_overlay_bg, -14, -14, -14) else adjustColor(theme.chrome_bg, -8, -8, -8);
         if (active) colors.bg = adjustColor(theme.button_active_bg, -18, -20, -20);
         if (accept) colors.bg = adjustColor(theme.button_accept_bg, -14, -20, -32);
     }
@@ -824,7 +824,10 @@ pub fn buttonColorsFromTheme(
         };
     }
 
-    if (high_contrast and hovered and !pressed and !disabled) {
+    // A pressed plain button takes the highlight too: the darker shade of its
+    // system color can be that color again (black cannot get darker).
+    const highlighted = if (pressed) !active and !accept else hovered;
+    if (high_contrast and highlighted and !disabled) {
         colors = .{ .bg = theme.button_active_bg, .border = theme.button_active_border, .fg = theme.button_active_fg };
     }
     return colors;
@@ -838,7 +841,7 @@ test "CHROME57 light button hover darkens without becoming pressed" {
         const pressed = buttonColorsFromTheme(&theme, false, overlay, true, true, false, false, false);
         try std.testing.expect((hover.bg & 0xff) + 6 <= (idle.bg & 0xff));
         try std.testing.expect((hover.border & 0xff) < (idle.border & 0xff));
-        try std.testing.expect(hover.bg != pressed.bg);
+        try std.testing.expect((pressed.bg & 0xff) < (hover.bg & 0xff));
     }
 }
 
@@ -860,6 +863,8 @@ test "CHROME57 High Contrast hover uses readable system highlight colours" {
             const fg: RGB = .{ .r = @truncate(hover.fg), .g = @truncate(hover.fg >> 8), .b = @truncate(hover.fg >> 16) };
             try std.testing.expect(bg.contrast(fg) >= 4.5);
             try std.testing.expect(hover.bg != theme.button_bg);
+            // Pressed from the keyboard, with no pointer over it.
+            try std.testing.expectEqualDeep(hover, buttonColorsFromTheme(&theme, false, overlay, false, true, false, false, true));
         }
     }
 }
