@@ -19,8 +19,7 @@ const windows = std.os.windows;
 const wsl_probe_timeout_ms: windows.DWORD = 1500;
 const wsl_list_timeout_ms: windows.DWORD = 1500;
 var wsl_probe_mutex: std.Io.Mutex = .init;
-var wsl_probe_cache: ?bool = null;
-var wsl_profile_probe_cache: ?bool = null;
+var wsl_profile_probe_cache = false;
 var ssh_missing_mutex: std.Io.Mutex = .init;
 var ssh_missing_logged = false;
 const wsl_shell_integration_next_step =
@@ -1184,7 +1183,7 @@ pub fn listProfiles(
     const shell_profiles = try listProfilesWithLookupAndProbeAndWslListAndOrder(
         alloc,
         lookupExecutable,
-        probeWslExecutableCached,
+        probeWslExecutableForProfiles,
         listWslDistros,
         order_hint,
         null,
@@ -4272,26 +4271,13 @@ test "UserProfiles frees profile-order and profile-hidden when no profile is def
     try testing.expectEqualStrings("wsl:docker-desktop", user.hidden[0]);
 }
 
-fn probeWslExecutableCached(alloc: Allocator, exe_path: []const u8) !bool {
-    if (builtin.os.tag != .windows) return true;
-
-    wsl_probe_mutex.lockUncancelable(global.io());
-    defer wsl_probe_mutex.unlock(global.io());
-
-    if (wsl_probe_cache) |cached| return cached;
-
-    const result = try probeWslExecutable(alloc, exe_path);
-    wsl_probe_cache = result;
-    return result;
-}
-
 fn probeWslExecutableForProfiles(alloc: Allocator, exe_path: []const u8) !bool {
     if (builtin.os.tag != .windows) return true;
 
     wsl_probe_mutex.lockUncancelable(global.io());
     defer wsl_probe_mutex.unlock(global.io());
 
-    if ((wsl_profile_probe_cache orelse false) or (wsl_probe_cache orelse false)) return true;
+    if (wsl_profile_probe_cache) return true;
 
     const result = try probeWslExecutable(alloc, exe_path);
     // Profile discovery keeps transient negative results retryable while a
