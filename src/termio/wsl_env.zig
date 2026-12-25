@@ -223,11 +223,6 @@ fn selectorArgs(alloc: Allocator, argv: []const [:0]const u8) Allocator.Error!?[
     errdefer out.deinit(alloc);
 
     var i: usize = 1;
-    // A `~` right after wsl.exe is `--cd ~`, not the command: options follow it.
-    if (argv.len > 1 and std.mem.eql(u8, argv[1], "~")) {
-        try out.appendSlice(alloc, &.{ "--cd", "~" });
-        i = 2;
-    }
     options: while (i < argv.len) : (i += 1) {
         const arg = argv[i];
         // The command to run starts at `--`, at `-e`/`--exec`, or at the first
@@ -866,10 +861,6 @@ test "probeArgv keeps the distribution and user selection" {
         .{
             .argv = &.{ "C:\\Windows\\System32\\wsl.exe", "--cd", "~", "-d", "Ubuntu" },
             .expected = &.{ "C:\\Windows\\System32\\wsl.exe", "--cd", "~", "-d", "Ubuntu", "--exec", "infocmp", "xterm-ghostty" },
-        },
-        .{
-            .argv = &.{ "wsl.exe", "~", "-d", "Ubuntu" },
-            .expected = &.{ "wsl.exe", "--cd", "~", "-d", "Ubuntu", "--exec", "infocmp", "xterm-ghostty" },
         },
         .{
             .argv = &.{ "wsl.exe", "--user", "root", "--distribution", "Debian", "--system", "--shell-type", "login" },
