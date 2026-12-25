@@ -992,7 +992,7 @@ fn shouldDeferTextToCharMessage(
     if (key.modifier()) return false;
 
     switch (key) {
-        .enter, .backspace, .tab, .escape => return false,
+        .enter, .numpad_enter, .backspace, .tab, .escape => return false,
         else => {},
     }
 
@@ -2209,13 +2209,16 @@ test "win32 shouldDeferTextToCharMessage only defers plain text keys" {
         .{ .len = 1, .unshifted_codepoint = '=', .deferred_utf16_units = 1 },
         true,
     ));
-    try std.testing.expect(!shouldDeferTextToCharMessage(
-        .press,
-        .enter,
-        .{},
-        .{ .unshifted_codepoint = 0x0D },
-        true,
-    ));
+    // Both Enter keys keep their identity and type a lone CR.
+    for ([_]input.Key{ .enter, .numpad_enter }) |key| {
+        try std.testing.expect(!shouldDeferTextToCharMessage(
+            .press,
+            key,
+            .{},
+            .{ .deferred_utf16_units = 1 },
+            true,
+        ));
+    }
 }
 
 test "win32 sysChar lets only Alt+Space reach the window menu" {
