@@ -2545,7 +2545,7 @@ pub const Surface = struct {
                 try surface.core_surface.handleMessage(.{ .window_visibility = visible });
                 var message: MSG = undefined;
                 if (sys.PeekMessageW(&message, surface.host.?.hwnd, c.WM_WINHOSTTY_CONSOLE_VISIBILITY, c.WM_WINHOSTTY_CONSOLE_VISIBILITY, c.PM_REMOVE) == 0) return error.MissingVisibilityRequest;
-                applyConsoleWindowVisibility(message.hwnd, message.wParam != 0);
+                applyConsoleWindowVisibility(message.hwnd.?, message.wParam != 0);
             }
             fn drain(owner_hwnd: HWND) void {
                 var message: MSG = undefined;

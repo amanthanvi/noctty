@@ -76,7 +76,8 @@ pub const PIXELFORMATDESCRIPTOR = extern struct {
 };
 
 pub const MSG = extern struct {
-    hwnd: HWND,
+    /// Null for a message to the thread, such as a thread timer's.
+    hwnd: ?HWND,
     message: UINT,
     wParam: WPARAM,
     lParam: LPARAM,
