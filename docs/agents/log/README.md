@@ -26,16 +26,17 @@ are long (several hundred lines in the largest).
    `AccessDenied`): an entry can cover a second subject filed elsewhere.
 
    ```
-   git grep -nPo "^(?=.*<term>).{0,200}" docs/agents/log/
+   git grep -nPo "^(?=.*(<term>)).{0,200}" docs/agents/log/
    ```
 
    It prints the first 200 characters of each matching line, in any shell. A
    plain `git grep -n` prints whole entries, up to 38 KB each, and a tool that
-   cuts long output then hides most of the hits. `<term>` is a regular
-   expression, so escape a `(` or a `[`. When the start of a line does not say
-   why it matched, `git grep -nPo ".{0,80}<term>.{0,80}"` shows the words
-   around the match. Read the entries that bear on your change, in the file
-   they are in.
+   cuts long output then hides most of the hits. `<term>` is a Perl regular
+   expression: escape a `(` or a `[`, and write alternatives as `a|b`, not
+   `a\|b`, which finds nothing. When the start of a line does not say why it
+   matched, `git grep -nPo ".{0,80}(<term>).{0,80}" docs/agents/log/` shows
+   the words around the match. Read the entries that bear on your change, in
+   the file they are in.
    Also search the kind of work, not only its symbols: an index item can
    govern a topic your new names will not match (adding a native widget
    brings the rules in `accessibility.md`). For each matching area, run the
@@ -861,9 +862,9 @@ true and was not), the evidence (what was measured, on what, with what result,
 and what is only inferred), and the rule (what to do now, naming files and
 symbols). The entry is done when:
 
-- you have run `git grep -n` across `docs/agents/log/` for every symbol it
-  names and read the hits, and the entry names each earlier entry it corrects
-  or qualifies by date, subject and file;
+- you have searched `docs/agents/log/` for every symbol it names, with the
+  command in step 3 above, and read the hits, and the entry names each earlier
+  entry it corrects or qualifies by date, subject and file;
 - each corrected entry in another area file has a line in that file's
   "Corrected in other files";
 - when its rule also governs code another area's trigger names, that area
