@@ -13594,6 +13594,42 @@ test "Terminal: scrollUp in margins drops a command when the left margin splits 
     try testing.expect(!try testScrollUpMarginsWideGlyph(13, 0));
 }
 
+test "Terminal: scrollUp in margins bringing a prompt mark into a command's text drops the command" {
+    const alloc = testing.allocator;
+    var t = try init(std.testing.io, alloc, .{ .cols = 30, .rows = 4, .max_scrollback_bytes = 0 });
+    defer t.deinit(alloc);
+    const s = t.screens.active;
+
+    // A command on rows 0 and 1, its output on row 2 and the next prompt on
+    // row 3.
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("PS> ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.semanticPromptStartInput();
+    try s.testWriteString("one\ntwo");
+    s.cursorSetSemanticContent(.output);
+    try s.semanticPromptStartOutput();
+    try s.testWriteString("\nout");
+    try s.semanticPromptEndCommand();
+    try s.testWriteString("\n");
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("PS> ");
+    {
+        const command = (try s.lastCommandString(alloc)) orelse
+            return error.TestExpectedCommand;
+        defer alloc.free(command);
+        try testing.expectEqualStrings("one\ntwo", command);
+    }
+
+    // Every cell between the margins is blank, but row 1 takes row 3's
+    // prompt mark, where the command would then seem to end.
+    t.modes.set(.enable_left_and_right_margin, true);
+    t.setTopAndBottomMargin(1, 4);
+    t.setLeftAndRightMargin(15, 25);
+    try t.scrollUp(2);
+    try testing.expect((try s.lastCommandString(alloc)) == null);
+}
+
 test "Terminal: a margin line move over a command with scrollback drops the command" {
     const alloc = testing.allocator;
     for ([_]TestMarginMove{ .su, .sd, .dl, .il }) |op| {
