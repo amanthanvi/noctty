@@ -353,6 +353,7 @@ pub fn stableStringId(kind: Kind, key: []const u8) universal.StableId {
 
 pub fn actionIsDestructive(action: []const u8) bool {
     const destructive = [_][]const u8{
+        "close_all_windows",
         "close_window",
         "close_tab",
         "close_surface",

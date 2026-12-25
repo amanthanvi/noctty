@@ -171,6 +171,10 @@ test "default actions populate universal catalog with unique stable IDs" {
     try std.testing.expectEqual(@as(usize, 1), left_out);
     try std.testing.expectEqual(command.defaults.len - 1, universal_catalog.items().len);
     try std.testing.expect(universal_catalog.items().len > 0);
+    // Every command that closes something says so.
+    for (universal_catalog.items()) |item| {
+        if (std.mem.startsWith(u8, item.keywords, "close_")) try std.testing.expect(item.destructive);
+    }
 }
 
 test "the Win32 palette lists Open Config once, the Settings row, not Open Config in New Terminal Window" {
