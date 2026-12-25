@@ -119,10 +119,14 @@ function ConvertTo-CiRepoPath {
 function Get-CiPathNeeds {
     param([Parameter(Mandatory)] [string] $Path)
     $repoPath = ConvertTo-CiRepoPath $Path
-    foreach ($rule in $script:CiPathRules) {
-        if ($repoPath -cmatch $rule.Pattern) { return $rule.Needs }
-    }
-    return 'zig'
+    $needs = 'zig'
+    foreach ($rule in $script:CiPathRules) { if ($repoPath -cmatch $rule.Pattern) { $needs = $rule.Needs; break } }
+    # Windows opens docs/Windows.md as docs/windows.md, so a spelling that only
+    # another case would classify otherwise runs everything.
+    $anyCase = 'zig'
+    foreach ($rule in $script:CiPathRules) { if ($repoPath -imatch $rule.Pattern) { $anyCase = $rule.Needs; break } }
+    if ($needs -cne $anyCase) { return 'zig' }
+    return $needs
 }
 
 # The job switches for a list of changed files. An empty list (no diff to read)

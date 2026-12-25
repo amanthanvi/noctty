@@ -681,7 +681,8 @@ Each item names an area file and the paths and symbols its entries cover.
   (`Resolve-ArtifactMetadataPath`), `scripts/release-run-generator.ps1`
   (`Invoke-ReleaseGenerator`), `scripts/release-publisher-outcome.ps1`
   (`Set-ReleasePublisherOutcome`), and `scripts/release-submit-winget.ps1`
-  (`Test-WinGetVersionSubmitted`); GitHub Actions CI (path filter, caching, runners, the gates
+  (`Test-WinGetVersionSubmitted`); GitHub Actions CI (the path filter
+  `scripts/ci-changed-paths.ps1`, caching, runners, the gates
   the `main: CI gates` ruleset requires and their `always()`, Dependabot's
   `.github/dependabot.yml`, the action pins and the workflow digests the
   contracts pin), CRLF and

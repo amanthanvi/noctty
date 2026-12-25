@@ -65,6 +65,8 @@ $cases = @(
     @{ Name = 'the Python checks'; Paths = @('ci/test_lints.py', 'ci/residue-allow.tsv', 'ci/fixture/lock-inventory-threads.tsv'); Expect = '' }
     @{ Name = 'the lock table a unit test reads'; Paths = @('ci/lock-inventory-threads.tsv'); Expect = $allFlags }
     @{ Name = 'the line endings of that table'; Paths = @('ci/.gitattributes'); Expect = $allFlags }
+    @{ Name = 'that table in another case'; Paths = @('ci/Lock-Inventory-Threads.tsv'); Expect = $allFlags }
+    @{ Name = 'the docs a unit test reads in another case'; Paths = @('docs/Windows.md'); Expect = $allFlags }
     @{ Name = 'Nix packaging'; Paths = @('build.zig.zon.nix', 'flake.lock', 'nix/libghostty-vt.nix'); Expect = '' }
     @{ Name = 'release and updater tests'; Paths = @('test/windows/release-promote.ps1', 'test/windows/direct-update-contract.ps1', 'test/windows/direct-update-ui.cs', 'test/windows/history-inventory.md'); Expect = '' }
     @{ Name = 'another workflow'; Paths = @('.github/workflows/dev-shell.yml', '.github/workflows/gui-hidden.yml'); Expect = '' }
@@ -151,6 +153,12 @@ foreach ($rule in $script:CiPathRules) {
 $zigLabelOnly = @{
     'src/cli/vt_probe.zig' = @('test/windows/interactive-win11-command-finish.ps1', 'test/windows/interactive-win11-progress.ps1')
 }
+# The class 'tests' skips the build, bench and libghostty-vt jobs, so each file with it lists the sources that may read
+# it: from a unit test, never @embedFile, and never a source that libghostty-vt's own tests compile too.
+$testsReaders = @{ 'docs/windows.md' = @('src/config/Config.zig') }
+# Windows opens a file by any case, so a path in a source is looked up that way.
+$trackedByName = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($file in $tracked) { $trackedByName[$file] = $file }
 $zigFiles = @($tracked | Where-Object { $_ -like '*.zig' -and ($_ -like 'src/*' -or $_ -like 'pkg/*' -or $_ -eq 'build.zig') })
 $zigNamedFiles = 0
 foreach ($zigFile in $zigFiles) {
@@ -164,13 +172,11 @@ foreach ($zigFile in $zigFiles) {
             # A path in a literal starts the literal or follows ./ or ../; one that
             # follows another separator (C:/site/index.html) is some other tree.
             foreach ($candidate in [regex]::Matches($text, '(?<![\w:/.-])(?:\.{1,2}/)*((?:scripts|docs|site|plans|images|example|dist|include|vendor|test|\.github)/[\w./-]+)')) {
-                $name = $candidate.Groups[1].Value
-                if (-not $trackedSet.Contains($name)) { continue }
+                $name = $null
+                if (-not $trackedByName.TryGetValue($candidate.Groups[1].Value, [ref] $name)) { continue }
                 if ($zigLabelOnly.ContainsKey($zigFile) -and $name -in $zigLabelOnly[$zigFile]) { continue }
                 $zigNamedFiles++
-                # A source outside the build scripts can only open a repository file from a test.
-                $allowed = if ($zigFile -like 'src/*' -and $zigFile -notlike 'src/build/*') { @('zig', 'tests') } else { @('zig') }
-                Assert-True ((Get-CiPathNeeds $name) -cin $allowed) "${zigFile}:${lineNumber} names '$name', which the path filter classifies as '$(Get-CiPathNeeds $name)'; a file the Zig graph reads must run every compiled job."
+                Assert-True ((Get-CiPathNeeds $name) -cin @('zig', 'tests')) "${zigFile}:${lineNumber} names '$name', which the path filter classifies as '$(Get-CiPathNeeds $name)'; a file the Zig graph reads must run every compiled job."
             }
         }
     }
@@ -188,17 +194,30 @@ foreach ($file in $tracked) {
 $unreadNames = @($needsByName.Keys | Where-Object { -not ($needsByName[$_] -cmatch '^(zig|tests)$') })
 $labelNames = @($zigLabelOnly.Values | ForEach-Object { $_ } | ForEach-Object { $_.Substring($_.LastIndexOf('/') + 1) })
 $compiledTree = @('build.zig', 'src', 'pkg', 'vendor', 'include', 'dist/windows', 'dist/cmake', 'example', 'CMakeLists.txt', ':!*.md')
-$found = @($unreadNames | & git -C $repoRoot grep -n -I -w -F -f - -- @compiledTree)
-Assert-True ($LASTEXITCODE -in 0, 1) "git grep for the unread file names failed with exit code $LASTEXITCODE."
-$global:LASTEXITCODE = 0
+# The lines (file:line:text) of the compiled tree, comments aside, that hold one of these names as a word, in any case.
+function Find-CompiledNames {
+    param([string[]] $Names)
+    $found = @($Names | & git -C $repoRoot grep -n -I -i -w -F -f - -- @compiledTree)
+    if ($LASTEXITCODE -notin 0, 1) { throw "git grep for file names failed with exit code $LASTEXITCODE." }
+    $global:LASTEXITCODE = 0
+    return @($found | Where-Object { ($_ -split ':', 3)[2] -notmatch '^\s*(//|# |;|\*)' })
+}
 $labelsSeen = 0
-foreach ($line in $found) {
-    $text = ($line -split ':', 3)[2].TrimStart()
-    if ($text -match '^(//|# |;|\*)') { continue }
-    if (@($labelNames | Where-Object { $text.Contains($_) }).Count -gt 0) { $labelsSeen++; continue }
-    Assert-True $false "Compiled code names a file the path filter keeps from the compiled jobs; give it the class of the jobs that read it: $line"
+foreach ($line in Find-CompiledNames $unreadNames) {
+    $file = ($line -split ':', 2)[0]
+    if ($zigLabelOnly.ContainsKey($file) -and @($labelNames | Where-Object { $line.Contains($_) }).Count -gt 0) { $labelsSeen++; continue }
+    Assert-True $false "Compiled code names a file the path filter keeps from the compiled jobs. Give the file the class of the jobs that read it or, if the code never opens it, add it to `$zigLabelOnly: $line"
 }
 Assert-True ($labelsSeen -gt 0) 'The file-name search did not find the known labels in src/cli/vt_probe.zig; it is broken.'
+$testsFiles = @($tracked | Where-Object { (Get-CiPathNeeds $_) -ceq 'tests' })
+Assert-True (($testsFiles -join ',') -ceq (@($testsReaders.Keys | Sort-Object) -join ',')) "The files of the class 'tests' ($($testsFiles -join ', ')) must be the ones `$testsReaders lists."
+foreach ($file in $testsFiles) {
+    $readers = @(Find-CompiledNames @($file.Substring($file.LastIndexOf('/') + 1)))
+    Assert-True ($readers.Count -gt 0) "The file-name search found no reader of $file; it is broken, or the file no longer needs the class 'tests'."
+    foreach ($line in $readers) {
+        Assert-True ((($line -split ':', 2)[0]) -cin $testsReaders[$file] -and $line -notmatch '@embedFile') "Only a unit test in $($testsReaders[$file] -join ', ') may read $file, which the path filter gives the class 'tests'; give it the class 'zig' or review the reader: $line"
+    }
+}
 
 # --- Guard: files the compiled jobs run ------------------------------------
 # Follows every repository file a compiled job's scripts name, through
@@ -214,8 +233,8 @@ function Get-ScriptReferences {
     if ($slash -ge 0) { $dir = $RelativePath.Substring(0, $slash + 1) }
     $found = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $names = [System.Collections.Generic.List[string]]::new()
-    foreach ($m in [regex]::Matches($text, '[''"]([\w.\\/-]+\.(?:ps1|cmd|c|cs|py|tsv|json|psd1|glsl))[''"]')) { $names.Add($m.Groups[1].Value) }
-    foreach ($m in [regex]::Matches($text, '(?<![\w.-])((?:scripts|test|dist|src|ci|nix)[/\\][\w./\\-]+\.(?:ps1|cmd|c|cs|py|tsv|json|zig))')) { $names.Add($m.Groups[1].Value) }
+    foreach ($m in [regex]::Matches($text, '[''"]([\w.\\/-]+\.(?:ps1|cmd|c|cs|py|tsv|json|psd1|glsl|txt))[''"]')) { $names.Add($m.Groups[1].Value) }
+    foreach ($m in [regex]::Matches($text, '(?<![\w.-])((?:scripts|test|dist|src|ci|nix)[/\\][\w./\\-]+\.(?:ps1|cmd|c|cs|py|tsv|json|zig|txt))')) { $names.Add($m.Groups[1].Value) }
     foreach ($name in $names) {
         $relative = $name.Replace('\', '/')
         if ($relative.StartsWith('./')) { $relative = $relative.Substring(2) }
