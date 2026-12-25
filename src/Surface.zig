@@ -3976,6 +3976,8 @@ fn copySelectionToClipboards(
     assert(contents.items.len > 0);
     var copied = false;
     for (clipboards) |clipboard| {
+        // The runtime ignores a write to a clipboard it does not have.
+        if (!self.rt_surface.supportsClipboard(clipboard)) continue;
         self.rt_surface.setClipboard(
             clipboard,
             contents.items,
@@ -7419,6 +7421,21 @@ test "Surface: a selection drag held at a pane edge scrolls toward it" {
     try surface.handleMessage(.{ .selection_scroll_tick = true });
     try testing.expectEqual(@as(?bool, false), drag.told());
     try testing.expectEqual(3, drag.top());
+}
+
+test "Surface: a copy to a clipboard the runtime does not have copies nothing" {
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    const fixture = try TestMouseSurface.create(testing.allocator, .none, "alpha");
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    surface.config.app_notifications.@"clipboard-copy" = false;
+
+    // What `copy-on-select = primary` copies to.
+    const sel = surface.io.terminal.screens.active.selectAll().?;
+    try testing.expect(!try surface.copySelectionToClipboards(sel, &.{.selection}, .plain));
 }
 
 const Link = struct {
