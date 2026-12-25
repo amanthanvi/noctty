@@ -208,8 +208,8 @@ pub fn writeFileAtomicOrInPlace(
 ) !WriteDisposition {
     atomic_failure.* = null;
     var temporary_created = false;
-    // Once replacement fails, retain the unique temporary record if the
-    // in-place fallback also fails. Recovery folds it into the next append.
+    // Once replacement fails, a failed in-place fallback leaves the temporary
+    // file to the caller, which drops it (`retainRecoveryPersistDiagnosis`).
     errdefer if (temporary_created and atomic_failure.* == null) {
         deleteFileIfPresent(temporary_path) catch {};
     };
