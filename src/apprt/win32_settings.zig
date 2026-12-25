@@ -7180,8 +7180,11 @@ pub const SettingsWindow = struct {
     }
 
     fn adoptCurrentConfig(self: *SettingsWindow) !void {
-        try self.adoptConfig(self.handle.currentConfig(self.handle.ctx));
+        const copies = try self.copiesOf(self.handle.currentConfig(self.handle.ctx));
+        // Before the draft: the page is brought up to date as one that takes
+        // edits again (`syncProfileButtons`).
         self.paidRefresh();
+        self.adoptCopies(copies);
     }
 
     /// The draft started over from the running settings: nothing is owed
@@ -7264,9 +7267,7 @@ pub const SettingsWindow = struct {
     /// Whatever it still cannot take keeps the timer going.
     fn retryRefresh(self: *SettingsWindow) void {
         if (self.owes_draft) {
-            const copies = self.copiesOf(self.handle.currentConfig(self.handle.ctx)) catch return;
-            self.adoptCopies(copies);
-            self.paidRefresh();
+            self.adoptCurrentConfig() catch return;
             self.refreshAllControls();
             self.updateSaveEnabled();
             return;
@@ -25252,11 +25253,10 @@ test "settings a page held for an owed draft moves and hides no profile, by key,
             giveProfilePage(fixture, &listed, true);
             for (settings.profile_buttons) |maybe| try std.testing.expect(sys.IsWindowEnabled(maybe.?) == 0);
 
-            // The draft comes: the buttons are as the page has them, and a
-            // move is taken again.
+            // The draft comes: the open row's buttons are as the page has
+            // them, and a move is taken again.
             _ = sys.SendMessageW(window, WM_ACTIVATE, 1, 0);
             try std.testing.expect(!settings.owes_draft);
-            try selectProfileRow(list, settings.profile_model.findField(.profile, "py", null) orelse return error.TestExpectedRow);
             try std.testing.expect(sys.IsWindowEnabled(settings.profile_buttons[0].?) != 0);
             try std.testing.expect(sys.IsWindowEnabled(settings.profile_buttons[2].?) != 0);
             _ = sys.SendMessageW(hwnd, WM_SYSKEYDOWN, focus_cue.vk_up, 1 << 29);
