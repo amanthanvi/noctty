@@ -23326,7 +23326,10 @@ test "win32 split_create structural undo removes and redoes the split" {
     };
     app.test_before_structural_shell_commit = &FocusInterleave.run;
 
+    // A prompt of the pane goes with it into redo history.
+    try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
     try std.testing.expect(try host.undoSplitCreateEntry(&split_create));
+    try std.testing.expect(surface_b.pending_clipboard_op == null);
     try std.testing.expectEqual(@as(?SplitTreeSurface.Node.Handle, null), host.tabs.items[0].findHandle(&surface_b));
     try std.testing.expectEqual(@as(?*Surface, &surface_a), host.tabs.items[0].focusedSurface());
     try std.testing.expect(split_create.detached);

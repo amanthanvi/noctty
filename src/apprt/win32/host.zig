@@ -1680,6 +1680,8 @@ pub const Host = struct {
     pub fn redoClosedTabEntry(self: *Host, value: *CloseTabUndo) !bool {
         if (value.tab != null) return false;
         const index = self.findTabIndexById(value.tab_id) orelse return false;
+        // As the close it redoes (`detachTabForUndo`).
+        self.cancelConfirmFromTab(&self.tabs.items[index]);
         const previous_tab_id = if (self.active_tab < self.tabs.items.len)
             self.tabs.items[self.active_tab].id
         else
@@ -1750,6 +1752,9 @@ pub const Host = struct {
         const tab_index = self.livePaneTabIndex(value.source_surface, value.source_pane) orelse return false;
         const created_tab = self.livePaneTabIndex(value.created_surface, value.created_pane) orelse return false;
         if (created_tab != tab_index) return false;
+        // The pane becomes redo history, like a closed tab's panes
+        // (`detachTabForUndo`).
+        self.cancelConfirmFromPane(value.created_surface);
         const previous_tab_id = if (self.active_tab < self.tabs.items.len)
             self.tabs.items[self.active_tab].id
         else
@@ -2092,6 +2097,8 @@ pub const Host = struct {
             &.{&value.alternate_tree},
             &.{ self.tabs.items[live_target].shell_id, self.tabs.items[source_index].shell_id },
         )) return false;
+        // As the drag it redoes: a prompt of the source tab loses its tab.
+        self.cancelConfirmFromTab(&self.tabs.items[source_index]);
         var shell_prepared: ?win32_shell.runtime.Prepared = null;
         if (self.app.shell_runtime_initialized) {
             shell_prepared = try self.app.shell_runtime.prepare(.{ .set_transfer_applied = .{
@@ -8642,12 +8649,15 @@ pub const Host = struct {
 
     /// Cancel a confirm that a terminal in `tab` asked for.
     fn cancelConfirmFromTab(self: *Host, tab: *Tab) void {
+        var it = tab.tree.iterator();
+        while (it.next()) |entry| self.cancelConfirmFromPane(entry.view);
+    }
+
+    /// Cancel a confirm that `surface` asked for.
+    fn cancelConfirmFromPane(self: *Host, surface: *Surface) void {
         const payload = self.confirm_payload orelse return;
         const userdata = payload.userdata orelse return;
-        var it = tab.tree.iterator();
-        while (it.next()) |entry| {
-            if (@as(*anyopaque, @ptrCast(entry.view)) == userdata) return self.hideOverlay();
-        }
+        if (@as(*anyopaque, @ptrCast(surface)) == userdata) self.hideOverlay();
     }
 
     pub const holdProgramConfirm = overlay_session.HostControls.holdProgramConfirm;
