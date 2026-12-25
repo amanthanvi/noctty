@@ -183,6 +183,10 @@ Read it before you start noctty or a harness.
 - Changes land by pull request against `main`; the `main: CI gates` ruleset
   requires CI. Keep one logical change per PR with the validation results in
   the description ([CONTRIBUTING.md](CONTRIBUTING.md)).
+- Open a PR as a draft while more pushes are coming, and mark it ready
+  (`gh pr ready <number> --repo amanthanvi/noctty`) when they stop. A draft
+  runs `Windows Checks` and the x64 tests; the full run costs over 200 runner
+  minutes, and each push cancels the one before it.
 
 ## Self-Correction Log
 

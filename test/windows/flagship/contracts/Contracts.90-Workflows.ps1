@@ -10,7 +10,7 @@ Invoke-ContractTable -Contracts @(
         Content = {
             $testWorkflowText
         }
-        Pattern = '(?ms)^on:\s+push:\s+branches: \[main\]\s+pull_request: \{\}'
+        Pattern = '(?ms)^on:\s+push:\s+branches: \[main\]\s+pull_request:\s+types: \[opened, synchronize, reopened, ready_for_review\]\s'
         Kind = 'Text'
         Description = 'push CI is main-only while pull-request CI remains enabled'
     }
@@ -91,6 +91,9 @@ function Test-ThreadGateWorkflowSplit {
 
     if ($TestText -match '(?m)^  selftest-(?:full|appending):' -or
         $SelftestText -notmatch '(?ms)^on:\s+workflow_dispatch:\s+pull_request:\s+paths:\s+- "ci/\*\*"\s+- "\.github/workflows/test\.yml"\s+- "\.github/workflows/thread-gate-selftest\.yml"' -or
+        # A draft runs neither long job; marking it ready does.
+        $SelftestText -notmatch '(?m)^    types: \[opened, synchronize, reopened, ready_for_review\]\s*$' -or
+        [regex]::Matches($SelftestText, '(?m)^    if: github\.event\.pull_request\.draft != true\s*$').Count -ne 2 -or
         $SelftestText -match '(?m)^  push:' -or
         # No schedule until the jobs are sharded: neither finishes within a hosted job's limit (lead, 2026-11-22).
         $SelftestText -match '(?m)^\s*(?:schedule:|- cron:)' -or
@@ -144,6 +147,7 @@ $selftestSplitControls = @(
     @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace('github.event.pull_request.number', 'github.ref_name') },
     @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace('actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548', 'actions/setup-python@v6') },
     @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace('timeout-minutes: 185', 'timeout-minutes: 8') },
+    @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace(', ready_for_review', '') },
     @{ TestText = $testWorkflowText; SelftestText = $selftestWorkflowText.Replace("if: steps.select.outputs.enabled == 'true'", 'if: always()') }
 )
 foreach ($mutation in $selftestSplitControls) {
@@ -532,17 +536,19 @@ $knownFlags = & {
     @((Get-CiJobFlags -Selection (New-CiSelection $true)).Keys)
 }
 foreach ($gated in @(
-        @{ Workflow = $testWorkflow; Text = $testWorkflowText; Gate = 'windows'; GateName = 'Windows Build And Tests'
+        @{ Workflow = $testWorkflow; Text = $testWorkflowText; Gate = 'windows'; GateName = '${{ github.event.pull_request.draft && ''Windows Build And Tests (draft)'' || ''Windows Build And Tests'' }}'
             # The one filtered job the required gate leaves out: the
             # experimental probes, which may fail (continue-on-error).
             Own = @('windows-conpty-probes') }
-        @{ Workflow = $windowsArmWorkflow; Text = $windowsArmWorkflowText; Gate = 'native-arm64'; GateName = 'Native Windows ARM64 Tests'; Own = @() }
+        @{ Workflow = $windowsArmWorkflow; Text = $windowsArmWorkflowText; Gate = 'native-arm64'; GateName = '${{ github.event.pull_request.draft && ''Native Windows ARM64 Tests (draft)'' || ''Native Windows ARM64 Tests'' }}'; Own = @() }
     )) {
     $changesJob = Get-YamlJobText -Content $gated.Text -Name 'changes' -Source $gated.Workflow
     if ($changesJob -notmatch '(?m)^\s+run: \./scripts/ci-changed-paths\.ps1 -EventName \$env:EVENT_NAME -BaseSha \$env:BASE_SHA -HeadSha \$env:HEAD_SHA\s*$' -or
+        $changesJob -notmatch '(?m)^          PR_DRAFT: \$\{\{ github\.event\.pull_request\.draft \}\}\s*$' -or
+        $gated.Text -notmatch '(?m)^    types: \[opened, synchronize, reopened, ready_for_review\]\s*$' -or
         $changesJob -notmatch '(?m)^\s+fetch-depth: 0\s*$' -or
         $changesJob -notmatch '(?m)^    runs-on: ubuntu-') {
-        throw "$($gated.Workflow): the changes job must run the path filter on a full-history checkout."
+        throw "$($gated.Workflow): the changes job must run the path filter on a full-history checkout, know a draft, and run again when a draft becomes ready."
     }
     $outputNames = @([regex]::Matches($changesJob, '(?m)^      (\w+): \$\{\{ steps\.filter\.outputs\.(\w+) \}\}\s*$') | ForEach-Object {
             if ($_.Groups[1].Value -cne $_.Groups[2].Value) { throw "$($gated.Workflow): changes output '$($_.Groups[1].Value)' reads '$($_.Groups[2].Value)'." }

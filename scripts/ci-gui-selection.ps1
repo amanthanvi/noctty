@@ -21,6 +21,8 @@ from the merge base, which can describe a member neither tip has.
 
 Push, schedule and manual runs need the suite. So do an empty diff, blank lines only, an unreadable diff and any
 failure to compute the list: deciding is an optimisation, and failing to decide runs the suite.
+
+A draft pull request (PR_DRAFT is `true`) runs no suite; marking it ready starts a run that decides as above.
 #>
 [CmdletBinding()]
 param(
@@ -264,6 +266,11 @@ catch {
     Write-Warning "Could not decide from the diff ($($_.Exception.Message)); running the GUI suite."
     $gui = $true
     $reason = 'selection unavailable'
+}
+
+if ($EventName -ceq 'pull_request' -and $env:PR_DRAFT -ceq 'true') {
+    $gui = $false
+    $reason = 'a draft pull request waits until it is ready'
 }
 
 Write-Host "GUI suite selection ($reason)"

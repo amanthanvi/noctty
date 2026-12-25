@@ -3,7 +3,8 @@ name: Test
 on:
   push:
     branches: [main]
-  pull_request: {}
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
@@ -32,6 +33,10 @@ concurrency:
 # `windows` keeps the check name the single serial job had, fails when a needed
 # job did not succeed, and fails when a job ran or was skipped against its flag.
 # Push, schedule and manual runs run everything.
+#
+# A draft pull request runs `checks` and `tests` alone: more pushes are coming,
+# and each would cancel the other jobs part-way. Marking it ready starts the full
+# run (`ready_for_review`), and only that run reports the required gate.
 jobs:
   changes:
     name: Changed paths
@@ -61,6 +66,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: ./scripts/ci-changed-paths.ps1 -EventName $env:EVENT_NAME -BaseSha $env:BASE_SHA -HeadSha $env:HEAD_SHA
 
   checks:
@@ -862,7 +868,9 @@ jobs:
   # request can need, so this one check covers them (the experimental ConPTY
   # probes, and the report-only and dispatch-only jobs, aside).
   windows:
-    name: Windows Build And Tests
+    # A draft reports under another name, so the required check stays unreported
+    # and nothing can merge on the reduced run.
+    name: ${{ github.event.pull_request.draft && 'Windows Build And Tests (draft)' || 'Windows Build And Tests' }}
     needs:
       [
         changes,

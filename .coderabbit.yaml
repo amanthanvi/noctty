@@ -13,7 +13,8 @@ reviews:
   auto_review:
     enabled: true
     auto_incremental_review: true
-    drafts: false
+    # A draft runs reduced CI while review rounds go on, so review it too.
+    drafts: true
   path_filters:
     - "!zig-out/**"
     - "!.zig-cache/**"
