@@ -38,9 +38,7 @@ in [log/](log/README.md).
     so a token that matches nothing still reports about 90 passes, not
     zero. Use `ConPTY` to
     reach the probe tests in `src/pty_transport_probe.zig`. A filtered build
-    compiles the whole tree, about a minute. While you iterate on a test under
-    `src/terminal/`, filter `test-lib-vt` instead ([libghostty-vt](#libghostty-vt)):
-    it leaves out most of the app.
+    compiles the whole tree, about a minute.
     `Build Summary: 41/41 steps succeeded` counts build steps, not tests.
     Filter traps: the 2026-10-06
     entry in `log/test-harnesses.md`.
@@ -82,9 +80,13 @@ in [log/](log/README.md).
   name (test-harnesses.md: 2026-10-31, a failing test's error name):
 
   ```
-  zig build -Demit-test-exe=true -Demit-exe=false
+  zig build -Demit-test-exe=true -Demit-exe=false <the failed step's other -D options>
   zig-out\bin\ghostty-test.exe --shard=K/4 --seed=0x... 2> shard.log
   ```
+
+  Keep those options (CI's suite passes `-Dcustom-shaders=true`): a shard is
+  every fourth test in the executable, so a different set of tests can put the
+  failing one in another shard.
 
 - Read a CI job's log with
   `gh run view --job <job id> --attempt <n> --log-failed --repo amanthanvi/noctty`.
