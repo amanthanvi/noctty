@@ -26,7 +26,9 @@ in [log/](log/README.md).
     independently of `-Doptimize`. It takes `debug` (the default), `safe`,
     `fast` or `small`. Use `-Dtest-optimize=safe` for a ReleaseSafe build and
     check the summary's `compile test ghostty-test safe` line (build-release-ci.md:
-    2026-11-18 TEST-OPTIMIZE-01 and 2026-11-27 ZIG017-AARCH64-THUNKS-01).
+    2026-11-18 TEST-OPTIMIZE-01). Both modes link for
+    `-Dtarget=aarch64-windows-msvc`; Debug needs the function sections
+    `build.zig` sets there (2026-12-24 ZIG017-AARCH64-THUNKS-02).
   - Bare `zig build test` errors in this fork.
   - `-Dtest-filter=<token>` (one token: quote it or use a no-space
     substring, or `zig build` reads the rest as step names) runs the tests

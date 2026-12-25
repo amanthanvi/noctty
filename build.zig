@@ -339,6 +339,14 @@ pub fn build(b: *std.Build) !void {
         });
         if (config.emit_test_exe) b.installArtifact(test_exe);
         _ = try deps.add(test_exe);
+        // ARM64 branches reach 128 MiB, and lld puts range thunks only between
+        // sections: one .text section larger than that does not link
+        // (ZIG017-AARCH64-THUNKS-02 in docs/agents/log/build-release-ci.md).
+        if (config.target.result.cpu.arch == .aarch64 and
+            config.target.result.os.tag == .windows)
+        {
+            test_exe.link_function_sections = true;
+        }
         // The installer script, for the test that holds its toast activator
         // CLSID to the runtime's (`@embedFile` cannot leave src/).
         test_exe.root_module.addAnonymousImport("noctty_iss", .{
