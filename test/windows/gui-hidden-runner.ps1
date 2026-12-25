@@ -1333,7 +1333,7 @@ function Invoke-GuiHiddenLeafAttempts($Leaf, [string] $Bin, [System.Collections.
 function Get-GuiHiddenRunSummary($LeafRecords) {
     $runs = @($LeafRecords | ForEach-Object { $_; if ($_.firstAttempt) { $_.firstAttempt } })
     return [ordered]@{
-        leavesRunTwice = $runs.Count - @($LeafRecords).Count
+        leavesRunTwice = $runs.Count - $LeafRecords.Count
         # Read back from each copy's config (Get-GuiHiddenConfigPolicy's `renderer`): `unset` is the default, OpenGL.
         rendererConfigured = (@($runs | ForEach-Object { if ($_.launchPolicy -and $_.launchPolicy.renderer -and $_.launchPolicy.renderer -cne 'unset') { [string]$_.launchPolicy.renderer } elseif ($_.launchPolicy) { 'opengl' } } | Where-Object { $_ } | Sort-Object -Unique) -join '+')
         rendererObserved = (@($runs | ForEach-Object { @($_.rendererObserved) } | Where-Object { $_ } | Sort-Object -Unique) -join '+')

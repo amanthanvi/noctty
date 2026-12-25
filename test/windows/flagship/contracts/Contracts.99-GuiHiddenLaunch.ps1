@@ -1098,7 +1098,10 @@ if ($guiRecordedChild.passed -or $guiRecordedChild.onlyUnreadPairs -or $guiRecor
             @{ Name = 'a fallback in the first run only'; Records = @((& $showed 'smoke' 'opengl' 0), (& $showed 'shell-command' 'opengl' 0 (& $showed 'shell-command' 'd3d11-warp' 1))); Want = '1|opengl|d3d11-warp+opengl|d3d11-warp:started; opengl:started|1' }
             @{ Name = 'a fallback in both runs'; Records = @((& $showed 'shell-command' 'd3d11-warp' 1 (& $showed 'shell-command' 'd3d11-warp' 1))); Want = '1|opengl|d3d11-warp|d3d11-warp:started|1' }
         )) {
-        $got = @((Get-GuiHiddenRunSummary $case.Records).Values) -join '|'
+        # A list, as the runner has, and made with New-Object: @() around one of those throws.
+        $records = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($record in $case.Records) { $records.Add($record) }
+        $got = @((Get-GuiHiddenRunSummary $records).Values) -join '|'
         if ($got -cne $case.Want) { throw "The result's run summary gave '$got' for $($case.Name), not '$($case.Want)'." }
     }
     if ($guiRunnerAst.Extent.Text -cnotmatch "'suite\.leavesRunTwice' = \`$runSummary\.leavesRunTwice" -or
