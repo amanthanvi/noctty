@@ -22306,7 +22306,8 @@ const ReferenceList = struct {
                 if (settings_reference.notes[id]) |note| try body.print("{s}\n\n", .{note});
                 try body.writeAll(row.doc);
                 try settings.reference_model.writeLocation(location, row);
-                // One with a disabled control says why in its Windows note.
+                // One with a disabled control says why in its Windows note, or,
+                // for Background blur, in its documentation.
                 if (reference_form_rows[id].len == 0) {
                     if (location.end != 0) try location.writeAll("\n");
                     try location.writeAll(reference_read_only_note);

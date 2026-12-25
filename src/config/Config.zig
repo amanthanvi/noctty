@@ -1129,9 +1129,13 @@ palette: Palette = .{},
 /// OpenGL renderer; an older Windows logs a warning, and a window with a
 /// Direct3D 11 pane fades without blur. Windows draws the blur, its Desktop
 /// Acrylic material: it picks the intensity, so every positive value means
-/// `true`, adds a tint of its own to what shows through, and shows a
-/// solid color instead while the window is not focused, while Transparency
-/// effects are off and in battery saver.
+/// `true`, and adds a tint of its own to what shows through.
+///
+/// With blur on, the window is not see-through while it is not focused:
+/// Windows shows a solid color instead of the blur, and nothing behind the
+/// window shows. Windows does the same while Transparency effects are off,
+/// in battery saver and on low-end hardware. With blur off, the window stays
+/// see-through in all of these.
 @"background-blur": BackgroundBlur = .false,
 
 /// The opacity level (opposite of transparency) of an unfocused split.
