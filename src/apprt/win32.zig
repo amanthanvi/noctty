@@ -23132,6 +23132,29 @@ test "win32 the core close token sees a pane retained for undo out of its tab" {
     try std.testing.expect(!retained.attached());
     try std.testing.expect(surface_a.core_surface.closeToken().attached());
 
+    // `+perform-action` by surface id refuses it, and still reaches a pane
+    // in a live tab.
+    for (ids[0..2], [_]?anyerror{ null, error.NoAutomationTarget }) |id, expected| {
+        const request = try CoreApp.Message.AutomationActionRequest.create(
+            std.testing.allocator,
+            .{ .surface_id = id },
+            "toggle_mouse_reporting",
+            std.math.maxInt(u64),
+            struct {
+                fn nowMs() u64 {
+                    return sys.GetTickCount64();
+                }
+            }.nowMs,
+        );
+        defer request.release();
+        request.retain(); // The mailbox consumer's reference.
+        try std.testing.expect(core_app.mailbox.push(std.testing.io, .{ .automation_action = request }, .instant) != 0);
+        try core_app.tick(&app);
+        try std.testing.expectEqual(expected, request.err);
+    }
+    try std.testing.expect(surface_a.core_surface.config.mouse_reporting);
+    try std.testing.expect(!surface_b.core_surface.config.mouse_reporting);
+
     // Back in a live tab, attached again.
     try std.testing.expect(try host.restoreClosedTabEntry(&entry.payload.close_tab));
     try std.testing.expect(surface_b.core_surface.closeToken().attached());
