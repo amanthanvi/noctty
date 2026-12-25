@@ -1915,8 +1915,8 @@ pub fn settingsFileOpenable(
     _ = try settingsFileProbe(alloc, detail, what, path);
 }
 
-/// `settingsFileOpenable`, saying whether something is there: false for a
-/// missing file, true for one that opens and for a directory.
+/// `settingsFileOpenable`, saying whether a file is there: false for a missing
+/// one and for a directory.
 fn settingsFileProbe(
     alloc: Allocator,
     detail: ?*win32_settings.FailureDetail,
@@ -1929,8 +1929,7 @@ fn settingsFileProbe(
     // 0.17 would wait about four seconds per file first. Busy and a refusing
     // ACL stop the save alike, and the user saves again (re-check item 34).
     const file = sys.dirOpenFileOnce(std.Io.Dir.cwd(), path, .{ .allow_directory = false }) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        error.IsDir => return true,
+        error.FileNotFound, error.IsDir => return false,
         else => {
             log.warn("settings save: could not open {s} to check it for edits path={s} err={}", .{ what, path, err });
             try setSettingsFailureDetail(alloc, detail, "{s} {s}", .{ what, path });
@@ -2003,8 +2002,9 @@ fn settingsThemeOpenable(
     }
 }
 
-/// The loader uses the first directory that has `name` and never looks at the
-/// rest, so a later copy that is locked does not matter.
+/// The loader uses the first directory that has a file `name`, going on past a
+/// folder of that name, and never looks at the rest, so a later copy that is
+/// locked does not matter.
 fn settingsThemeNameOpenable(
     alloc: Allocator,
     detail: ?*win32_settings.FailureDetail,
@@ -8318,6 +8318,7 @@ test "win32 settings disk check looks only at the theme copy the loader would us
     try tmp.dir.createDir(std.testing.io, "user", .default_dir);
     try tmp.dir.createDir(std.testing.io, "bundled", .default_dir);
     try tmp.dir.createDir(std.testing.io, "empty", .default_dir);
+    try tmp.dir.createDirPath(std.testing.io, "cloned/Mine");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "user/Mine", .data = "cursor-style = bar\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bundled/Mine", .data = "cursor-style = block\n" });
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
@@ -8328,6 +8329,8 @@ test "win32 settings disk check looks only at the theme copy the loader would us
     defer alloc.free(bundled);
     const empty = try std.fs.path.join(alloc, &.{ root, "empty" });
     defer alloc.free(empty);
+    const cloned = try std.fs.path.join(alloc, &.{ root, "cloned" });
+    defer alloc.free(cloned);
     const user_copy = try std.fs.path.join(alloc, &.{ user, "Mine" });
     defer alloc.free(user_copy);
     const bundled_copy = try std.fs.path.join(alloc, &.{ bundled, "Mine" });
@@ -8343,10 +8346,11 @@ test "win32 settings disk check looks only at the theme copy the loader would us
     defer std.os.windows.CloseHandle(held);
     try settingsThemeNameOpenable(alloc, null, "Mine", &.{ user, bundled });
     // Where the locked copy is the first one that exists, it is the one the
-    // load needs; a directory without the name is passed over.
+    // load needs; a directory without the name is passed over, and so is one
+    // where the name is a folder.
     var detail: win32_settings.FailureDetail = .{};
     defer detail.clear(alloc);
-    try std.testing.expectError(error.FileUnopenable, settingsThemeNameOpenable(alloc, &detail, "Mine", &.{ empty, bundled, user }));
+    try std.testing.expectError(error.FileUnopenable, settingsThemeNameOpenable(alloc, &detail, "Mine", &.{ empty, cloned, bundled, user }));
     const expected = try std.fmt.allocPrint(alloc, "the theme file {s}", .{bundled_copy});
     defer alloc.free(expected);
     try std.testing.expectEqualStrings(expected, detail.text.?);
