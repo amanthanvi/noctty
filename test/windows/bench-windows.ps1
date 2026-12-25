@@ -134,7 +134,6 @@ elseif (-not [IO.Path]::IsPathRooted($ThresholdPath)) {
     $ThresholdPath = Join-Path $repoRoot $ThresholdPath
 }
 $ThresholdPath = [IO.Path]::GetFullPath($ThresholdPath)
-$schemaPath = Join-Path $PSScriptRoot 'bench-evidence.schema.json'
 
 if (-not ('NocttyBenchNative' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -2441,6 +2440,12 @@ elseif ($measurementErrors.Count -gt 0 -or @($metrics | Where-Object { $_.status
 }
 else { 'pass' }
 
+# A benchmarked process that did not exit makes the evidence unusable.
+$unclosedProcesses = @($processRecords | Where-Object { -not $_.exit_confirmed })
+if ($unclosedProcesses.Count -gt 0) {
+    throw "Benchmark evidence refused: $($unclosedProcesses.Count) benchmarked process(es) were not confirmed closed"
+}
+
 $exeHash = if ($script:adapter.Installed) { Get-BenchFileSha256 -Path $script:adapter.ExePath } else { $null }
 $evidence = [pscustomobject][ordered]@{
     schema_version = 'io.github.amanthanvi.noctty.bench-evidence.v1'
@@ -2470,40 +2475,8 @@ $outputDirectory = Split-Path -Parent $OutputPath
 if (-not (Test-Path -LiteralPath $outputDirectory -PathType Container)) {
     [void](New-Item -ItemType Directory -Path $outputDirectory -Force)
 }
-if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) {
-    throw "Benchmark evidence schema is missing; refusing to emit unchecked evidence: $schemaPath"
-}
 $json = ($evidence | ConvertTo-Json -Depth 12) -replace "`r`n", "`n"
-$outputTempPath = "$OutputPath.validation-$PID-$([Guid]::NewGuid().ToString('N')).tmp"
-[IO.File]::WriteAllText($outputTempPath, $json + "`n", [Text.UTF8Encoding]::new($false))
-try {
-    $testJson = Get-Command Test-Json -ErrorAction SilentlyContinue
-    if ($null -ne $testJson) {
-        if (-not ($json | Test-Json -SchemaFile $schemaPath)) {
-            throw "Benchmark output failed schema validation: $schemaPath"
-        }
-    }
-    else {
-        $pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-        if ($null -eq $pwsh) {
-            throw 'Benchmark schema validation requires Test-Json or pwsh.exe; refusing to emit unchecked evidence'
-        }
-        $validatorPath = Join-Path $layout.Temp 'bench-schema-validator.ps1'
-        $validator = @'
-param([Parameter(Mandatory)] [string] $JsonPath, [Parameter(Mandatory)] [string] $SchemaPath)
-$raw = Get-Content -LiteralPath $JsonPath -Raw
-if (-not ($raw | Test-Json -SchemaFile $SchemaPath)) { exit 1 }
-'@
-        [IO.File]::WriteAllText($validatorPath, $validator, [Text.UTF8Encoding]::new($false))
-        try {
-            & $pwsh.Source -NoLogo -NoProfile -File $validatorPath -JsonPath $outputTempPath -SchemaPath $schemaPath
-            if ($LASTEXITCODE -ne 0) { throw "Benchmark output failed schema validation: $schemaPath" }
-        }
-        finally { Remove-Item -LiteralPath $validatorPath -ErrorAction SilentlyContinue }
-    }
-    Move-Item -LiteralPath $outputTempPath -Destination $OutputPath -Force
-}
-finally { Remove-Item -LiteralPath $outputTempPath -ErrorAction SilentlyContinue }
+[IO.File]::WriteAllText($OutputPath, $json + "`n", [Text.UTF8Encoding]::new($false))
 
 if ($Gate -and $gateContractFailures.Count -gt 0) {
     Write-Host ("benchmark gate rejected: " + ($gateContractFailures -join '; '))

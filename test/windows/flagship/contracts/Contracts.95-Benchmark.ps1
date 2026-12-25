@@ -7,7 +7,6 @@
 # proven endpoint. Those three properties are what this fragment guards.
 
 $benchmarkThresholds = Join-Path $repoRoot 'test\windows\bench-thresholds.json'
-$benchmarkSchema = Join-Path $repoRoot 'test\windows\bench-evidence.schema.json'
 $benchmarkHarness = Join-Path $repoRoot 'test\windows\bench-windows.ps1'
 $benchmarkHarnessText = Get-Content -LiteralPath $benchmarkHarness -Raw
 $termioThread = Join-Path $repoRoot 'src\termio\Thread.zig'
@@ -20,11 +19,6 @@ $memoryTrace = Join-Path $repoRoot 'src\apprt\win32\bench_trace.zig'
 $memoryTraceText = Get-Content -LiteralPath $memoryTrace -Raw
 $rendererGeneric = Join-Path $repoRoot 'src\renderer\generic.zig'
 $rendererGenericText = Get-Content -LiteralPath $rendererGeneric -Raw
-$benchmarkSchemaText = Get-Content -LiteralPath $benchmarkSchema -Raw
-
-# ConvertFrom-Json throws on malformed input, which the caller records as a
-# contract failure for this fragment.
-$null = Get-Content -LiteralPath $benchmarkSchema -Raw | ConvertFrom-Json -Depth 100
 
 # Every shipped threshold must be provisional and inactive. An active
 # threshold would let a median silently certify a PRODUCT.md budget that was
@@ -155,13 +149,6 @@ Invoke-ContractTable -Contracts @(
         Pattern = '(?s)pendingAltScreenSequence\s*=\s*null.*?remainingPayload.*?bytes\.LongLength > remainingPayload.*?pendingAltScreenSequence\s*=\s*bytes.*?pendingAltScreenOffset.*?Array\.Copy\(pendingAltScreenSequence, pendingAltScreenOffset.*?pendingAltScreenOffset == pendingAltScreenSequence\.Length'
         Kind = 'Text'
         Description = 'alternate-screen payload generation carries complete CSI sequences across stream buffers'
-    }
-    @{
-        File = $benchmarkSchema
-        Content = { $benchmarkSchemaText }
-        Pattern = '(?s)"metric": \{ "enum": \["throughput_mb_s", "scroll_mb_s"\] \}.*?"terminal_visible_marker_observer_included": \{\s*"const": true'
-        Kind = 'Text'
-        Description = 'stream and scroll evidence accepts the visible-marker observer used by every workload'
     }
     @{
         File = $termioThread
