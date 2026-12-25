@@ -1678,7 +1678,7 @@ pub fn persistMergedRecoveryReadyAtPath(
     var persisted_attempts: [win32_recovery.max_attempts]win32_recovery.StartupAttempt = undefined;
     @memcpy(persisted_attempts[0..merged.attempts.len], merged.attempts);
     const persisted = persisted_attempts[0..merged.attempts.len];
-    try persistRecoveryRecordAtPath(alloc, path, persisted);
+    try persistRecoveryRecordAtPath(alloc, path, persisted, startup.attempts[startup.count - 1].started_at_unix_ms);
     @memcpy(startup.attempts[0..persisted.len], persisted);
     startup.count = persisted.len;
 }
@@ -1726,7 +1726,7 @@ pub fn markRecoveryAttemptAtPath(
         log.warn("win32 recovery: {s} marker merge failed err={}", .{ @tagName(mark), err });
         return;
     };
-    persistRecoveryRecordAtPath(alloc, path, merged_attempts[0..merged.attempts.len]) catch |err| {
+    persistRecoveryRecordAtPath(alloc, path, merged_attempts[0..merged.attempts.len], target_started_at) catch |err| {
         log.warn("win32 recovery: {s} marker persist failed err={}", .{ @tagName(mark), err });
         return;
     };
@@ -2417,7 +2417,7 @@ fn beginRecoveryStartupAtPath(
         return result;
     };
     result.count = appended.attempts.len;
-    persistRecoveryRecordAtPath(alloc, path, result.attempts[0..result.count]) catch |err| {
+    persistRecoveryRecordAtPath(alloc, path, result.attempts[0..result.count], started_at) catch |err| {
         log.warn("win32 recovery: startup marker persist failed err={}", .{err});
         return result;
     };
@@ -2429,10 +2429,14 @@ fn beginRecoveryStartupAtPath(
     return result;
 }
 
+/// `own_started_at_unix_ms` names this launch's attempt in `attempts`, where
+/// another instance's later start can follow it: a failed write is recorded
+/// on that one.
 fn persistRecoveryRecordAtPath(
     alloc: Allocator,
     path: []const u8,
     attempts: []win32_recovery.StartupAttempt,
+    own_started_at_unix_ms: u64,
 ) !void {
     try makeParentDirAbsolute(path);
     const encoded = try win32_recovery.encodeAlloc(alloc, .{ .attempts = attempts });
@@ -2462,7 +2466,7 @@ fn persistRecoveryRecordAtPath(
         &atomic_failure,
     ) catch |err| {
         if (atomic_failure) |failure| {
-            recordRecoveryPersistFailure(attempts, failure.move_error);
+            recordRecoveryPersistFailure(attempts, own_started_at_unix_ms, failure.move_error);
             retainRecoveryPersistDiagnosis(
                 alloc,
                 temporary_path,
@@ -2475,7 +2479,7 @@ fn persistRecoveryRecordAtPath(
     switch (disposition) {
         .atomic => {},
         .in_place => |failure| {
-            recordRecoveryPersistFailure(attempts, failure.move_error);
+            recordRecoveryPersistFailure(attempts, own_started_at_unix_ms, failure.move_error);
             const diagnosed = try win32_recovery.encodeAlloc(alloc, .{ .attempts = attempts });
             defer alloc.free(diagnosed);
             win32_session_persistence.writeFileInPlace(path, diagnosed) catch |err| {
@@ -2493,12 +2497,15 @@ fn persistRecoveryRecordAtPath(
 
 fn recordRecoveryPersistFailure(
     attempts: []win32_recovery.StartupAttempt,
+    own_started_at_unix_ms: u64,
     raw_win32_error: u32,
 ) void {
-    if (attempts.len == 0) return;
-    const latest = &attempts[attempts.len - 1];
-    if (latest.ready_at_unix_ms != null) latest.phase = .ready_persist_failed;
-    latest.last_win32_error = raw_win32_error;
+    for (attempts) |*attempt| {
+        if (attempt.started_at_unix_ms != own_started_at_unix_ms) continue;
+        if (attempt.ready_at_unix_ms != null) attempt.phase = .ready_persist_failed;
+        attempt.last_win32_error = raw_win32_error;
+        return;
+    }
 }
 
 fn retainRecoveryPersistDiagnosis(
@@ -27335,8 +27342,10 @@ test "win32 recovery fallback failure is consumed by next startup" {
             .ready_at_unix_ms = 150,
             .phase = .ready,
         },
+        // Another instance started before this one was ready.
+        .{ .started_at_unix_ms = 120 },
     };
-    if (persistRecoveryRecordAtPath(std.testing.allocator, target, &ready_attempts)) {
+    if (persistRecoveryRecordAtPath(std.testing.allocator, target, &ready_attempts, 100)) {
         _ = windows.CloseHandle(held);
         return error.TestExpectedError;
     } else |_| {
@@ -27344,10 +27353,11 @@ test "win32 recovery fallback failure is consumed by next startup" {
     }
     try std.testing.expectEqual(win32_recovery.StartupPhase.ready_persist_failed, ready_attempts[0].phase);
     try std.testing.expect(ready_attempts[0].last_win32_error != null);
+    try std.testing.expectEqual(@as(?u32, null), ready_attempts[1].last_win32_error);
 
     const startup = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 200, recovery_ledger_lock_wait_ms);
     try std.testing.expectEqual(win32_recovery.Decision.normal, startup.decision);
-    try std.testing.expectEqual(@as(usize, 2), startup.count);
+    try std.testing.expectEqual(@as(usize, 3), startup.count);
     try std.testing.expectEqual(@as(?u64, 150), startup.attempts[0].ready_at_unix_ms);
     try std.testing.expectEqual(win32_recovery.StartupPhase.ready_persist_failed, startup.attempts[0].phase);
     try std.testing.expect(startup.attempts[0].last_win32_error != null);
@@ -27435,7 +27445,7 @@ test "win32 recovery ready-write failure before atomic replace leaves nothing fo
     // spend a retry rather than treat the launch as resolved. The identity of
     // the error is not the contract — which one Windows reports for a path
     // under a regular file is its business — only that it is not swallowed.
-    if (persistRecoveryRecordAtPath(std.testing.allocator, target, &ready)) {
+    if (persistRecoveryRecordAtPath(std.testing.allocator, target, &ready, 100)) {
         return error.TestExpectedError;
     } else |_| {}
 
