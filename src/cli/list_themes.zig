@@ -4,6 +4,7 @@ const actionpkg = @import("action.zig");
 const Config = @import("../config/Config.zig");
 const configpkg = @import("../config.zig");
 const themepkg = @import("../config/theme.zig");
+const diagnostics = @import("diagnostics.zig");
 const tui = @import("tui.zig");
 const global = @import("../global.zig");
 
@@ -66,42 +67,33 @@ const ThemeListElement = struct {
     }
 };
 
-/// The `list-themes` command is used to preview or list all the available
-/// themes for noctty.
+/// The `list-themes` command lists the themes noctty can use, one per line: the
+/// name `theme` takes, then where the theme was found (`user`, `legacy_user` or
+/// `resources`).
 ///
-/// If this command is run from a TTY, a TUI preview of the themes will be
-/// shown. While in the preview, `F1` will bring up a help screen and `ESC` will
-/// exit the preview. Other keys that can be used to navigate the preview are
-/// listed in the help screen.
+/// To preview themes, open the command palette in noctty (`Ctrl+Shift+P`) and
+/// type `%`.
 ///
-/// If this command is not run from a TTY, or the output is piped to another
-/// command, a plain list of theme names will be printed to the screen. A plain
-/// list can be forced using the `--plain` CLI flag.
+/// Two directories are searched. A theme in the first hides one with the same
+/// name in the second:
 ///
-/// Two different directories will be searched for themes.
+///   * Your own themes: `%LOCALAPPDATA%\noctty\themes`, or
+///     `%XDG_CONFIG_HOME%\noctty\themes` if that variable is set. A portable
+///     copy uses `themes` next to `noctty.exe`.
 ///
-/// The first directory is the `themes` subdirectory of your noctty
-/// configuration directory. This is `$XDG_CONFIG_HOME/noctty/themes` or
-/// `~/.config/noctty/themes`.
-///
-/// The second directory is the `themes` subdirectory of the resources
-/// directory. noctty ships with a multitude of themes that will be installed
-/// into this directory. In this Windows fork, the resources directory is the
-/// `share/ghostty/themes` tree next to the built application. If you're
-/// running noctty from the source, this is the `zig-out/share/ghostty/themes`
-/// directory.
-///
-/// You can also set the `GHOSTTY_RESOURCES_DIR` environment variable to point
-/// to the resources directory.
+///   * The themes that come with noctty: `share\ghostty\themes` in the install
+///     folder. Set `GHOSTTY_RESOURCES_DIR` to use another resources directory.
 ///
 /// Flags:
 ///
 ///   * `--path`: Show the full path to the theme.
 ///
-///   * `--plain`: Force a plain listing of themes.
+///   * `--plain`: Accepted for compatibility. The list is always plain on
+///     Windows.
 ///
-///   * `--color`: Specify the color scheme of the themes included in the list.
-///                This can be `dark`, `light`, or `all`. The default is `all`.
+///   * `--color`: List only `dark` or `light` themes, judged by their
+///     background. This reads every theme file; one that cannot be read is
+///     named on stderr and left out. The default is `all`.
 pub fn run(gpa_alloc: std.mem.Allocator) !u8 {
     var opts: Options = .{};
     defer opts.deinit();
@@ -156,22 +148,105 @@ pub fn run(gpa_alloc: std.mem.Allocator) !u8 {
         return 0;
     }
 
-    var theme_config = try Config.default(gpa_alloc);
+    try writeThemes(gpa_alloc, stdout, stderr, themes.items, opts);
+
+    // Don't forget to flush!
+    try stdout.flush();
+    try stderr.flush();
+    return 0;
+}
+
+/// Print the themes `opts` asks for. Only `--color` needs what is in a theme
+/// file, so only it reads them; one it cannot read is named on `stderr` and
+/// left out.
+fn writeThemes(
+    alloc: std.mem.Allocator,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    themes: []const ThemeListElement,
+    opts: Options,
+) !void {
+    var theme_config = try Config.default(alloc);
     defer theme_config.deinit();
-    for (themes.items) |theme| {
-        try theme_config.loadFile(theme_config._arena.?.allocator(), theme.path);
-        if (!shouldIncludeTheme(opts.color, theme_config)) {
-            continue;
+    const default_background = theme_config.background;
+
+    for (themes) |theme| {
+        if (opts.color != .all) {
+            // The themes share one config; a theme that sets no background has
+            // the default one, not the previous theme's.
+            theme_config.background = default_background;
+            const problems = theme_config._diagnostics.items().len;
+            theme_config.loadFile(theme_config._arena.?.allocator(), theme.path) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                try stderr.print("skipped theme \"{s}\": cannot read {s}: {t}\n", .{ theme.theme, theme.path, err });
+                continue;
+            };
+            // A read that fails partway or text that does not decode is a
+            // problem with no line. An unknown key has one, and the theme is
+            // still usable.
+            if (fileProblem(theme_config._diagnostics.items()[problems..])) |problem| {
+                try stderr.print("skipped theme \"{s}\": {s}\n", .{ theme.theme, problem });
+                continue;
+            }
+            if (!shouldIncludeTheme(opts.color, theme_config)) continue;
         }
         if (opts.path)
             try stdout.print("{s} ({t}) {s}\n", .{ theme.theme, theme.location, theme.path })
         else
             try stdout.print("{s} ({t})\n", .{ theme.theme, theme.location });
     }
+}
 
-    // Don't forget to flush!
-    try stdout.flush();
-    return 0;
+fn fileProblem(problems: []const diagnostics.Diagnostic) ?[]const u8 {
+    for (problems) |problem| {
+        if (problem.location == .none) return problem.message;
+    }
+    return null;
+}
+
+test "list-themes reads theme files only to filter by color, and skips a bad one" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", alloc);
+    defer alloc.free(root);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bright", .data = "background = #ffffff\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "night", .data = "background = #000000\nbogus = 1\n" });
+    // No background of its own: the default, which is dark.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "plain", .data = "foreground = #ffffff\n" });
+    // UTF-16 with a lone surrogate: read, but not text.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "garbled", .data = "\xff\xfe\x00\xd8" });
+
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    // "missing" stands for a file that cannot be opened.
+    var themes: [5]ThemeListElement = undefined;
+    for (&themes, [_][]const u8{ "bright", "garbled", "missing", "night", "plain" }) |*theme, name| theme.* = .{
+        .location = .user,
+        .path = try std.fs.path.join(arena.allocator(), &.{ root, name }),
+        .theme = name,
+    };
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(alloc);
+    defer err.deinit();
+
+    try writeThemes(alloc, &out.writer, &err.writer, &themes, .{});
+    try testing.expectEqualStrings("bright (user)\ngarbled (user)\nmissing (user)\nnight (user)\nplain (user)\n", out.written());
+    try testing.expectEqualStrings("", err.written());
+
+    out.clearRetainingCapacity();
+    try writeThemes(alloc, &out.writer, &err.writer, &themes, .{ .color = .dark });
+    try testing.expectEqualStrings("night (user)\nplain (user)\n", out.written());
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, err.written(), "\n"));
+    try testing.expect(std.mem.indexOf(u8, err.written(), "skipped theme \"garbled\": ") != null);
+    try testing.expect(std.mem.indexOf(u8, err.written(), "skipped theme \"missing\": cannot read ") != null);
+
+    out.clearRetainingCapacity();
+    try writeThemes(alloc, &out.writer, &err.writer, &themes, .{ .color = .light });
+    try testing.expectEqualStrings("bright (user)\n", out.written());
 }
 
 fn resolveAutoThemePath(alloc: std.mem.Allocator) ![]u8 {
