@@ -14406,7 +14406,9 @@ pub fn windowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callcon
             if (surface) |v| {
                 v.deferred_char.clear();
                 v.ime_composing = false;
-                v.core_surface.preeditCallback(null) catch {};
+                // A closing pane can lose the focus, and with it the
+                // composition, once its core is gone.
+                if (v.core_initialized) v.core_surface.preeditCallback(null) catch {};
             }
             return 0;
         },
