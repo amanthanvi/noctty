@@ -7009,8 +7009,10 @@ pub const Host = struct {
         if (self.banner_expires_at != null) return;
         if (!infoBannersExpire()) return;
         const duration_ms = bannerMessageDurationMs();
-        self.banner_expires_at = sys.GetTickCount64() + duration_ms;
-        _ = sys.SetTimer(hwnd, c.BANNER_TIMER_ID, duration_ms, null);
+        const deadline = sys.GetTickCount64() + duration_ms;
+        // Without a timer there is no countdown, and the next call tries again.
+        if (sys.SetTimer(hwnd, c.BANNER_TIMER_ID, duration_ms, null) == 0) return;
+        self.banner_expires_at = deadline;
     }
 
     /// The banner child answered `WM_PAINT` (never `WM_PRINTCLIENT`, which
@@ -7062,7 +7064,8 @@ pub const Host = struct {
         const deadline = self.banner_expires_at orelse return;
         const now = sys.GetTickCount64();
         if (now < deadline) {
-            _ = sys.SetTimer(hwnd, c.BANNER_TIMER_ID, @intCast(@min(deadline - now, std.math.maxInt(u31))), null);
+            const left: UINT = @intCast(@min(deadline - now, std.math.maxInt(u31)));
+            if (sys.SetTimer(hwnd, c.BANNER_TIMER_ID, left, null) == 0) self.banner_expires_at = null;
             return;
         }
         self.banner_expires_at = null;
@@ -8892,8 +8895,7 @@ pub const Host = struct {
     fn ensureSearchTimer(self: *Host) void {
         if (self.search_timer_active) return;
         const hwnd = self.hwnd orelse return;
-        _ = sys.SetTimer(hwnd, c.SEARCH_TIMER_ID, c.SEARCH_TIMER_INTERVAL_MS, null);
-        self.search_timer_active = true;
+        self.search_timer_active = sys.SetTimer(hwnd, c.SEARCH_TIMER_ID, c.SEARCH_TIMER_INTERVAL_MS, null) != 0;
     }
 
     fn killSearchTimer(self: *Host) void {
@@ -8935,8 +8937,7 @@ pub const Host = struct {
     pub fn ensureScrollbarTimer(self: *Host) void {
         if (self.scrollbar_timer_active) return;
         const hwnd = self.hwnd orelse return;
-        _ = sys.SetTimer(hwnd, c.SCROLLBAR_TIMER_ID, c.SCROLLBAR_TIMER_INTERVAL_MS, null);
-        self.scrollbar_timer_active = true;
+        self.scrollbar_timer_active = sys.SetTimer(hwnd, c.SCROLLBAR_TIMER_ID, c.SCROLLBAR_TIMER_INTERVAL_MS, null) != 0;
     }
 
     pub fn killScrollbarTimer(self: *Host) void {
