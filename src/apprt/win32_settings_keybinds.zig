@@ -462,8 +462,10 @@ test "keybinds a reload that only flips a float parameter's zero, or reads nan a
     for ([_][2][]const u8{
         .{ "ctrl+f12=scroll_page_fractional:0", "ctrl+f12=scroll_page_fractional:-0" },
         .{ "ctrl+f12=scroll_page_fractional:nan", "ctrl+f12=scroll_page_fractional:nan" },
+        // The same for a letter's case, which the binding set folds.
+        .{ "ctrl+a=new_tab", "ctrl+A=new_tab" },
     }) |lines| {
-        errdefer std.debug.print("keybinds float lines {s} then {s}\n", .{ lines[0], lines[1] });
+        errdefer std.debug.print("keybinds lines {s} then {s}\n", .{ lines[0], lines[1] });
         var first = try Config.default(alloc);
         defer first.deinit();
         try first.keybind.parseCLI(first._arena.?.allocator(), "clear");
