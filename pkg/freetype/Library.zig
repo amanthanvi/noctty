@@ -40,7 +40,7 @@ pub fn initFace(self: Library, path: [:0]const u8, index: i32) Error!Face {
     // UTF-8, which is the same only for ASCII.
     if (comptime builtin.os.tag == .windows) {
         for (path) |byte| {
-            if (!std.ascii.isAscii(byte)) return self.initMappedFace(path, index);
+            if (byte >= 0x80) return self.initMappedFace(path, index);
         }
     }
 
