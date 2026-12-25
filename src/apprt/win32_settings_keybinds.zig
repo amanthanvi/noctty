@@ -56,10 +56,9 @@ pub const Row = struct {
 /// A binding as the config's binding set tells bindings apart: its table, its
 /// flags, its keys, each with its whole modifier value (`Trigger.foldedEqual`),
 /// and its actions in order (`Action.equal`, floats aside: `actionEql`). Its
-/// text does not do: it prints only Super, Ctrl, Alt and Shift
-/// (`Trigger.format`), so `caps_lock+ctrl+f12` and `ctrl+f12`, two bindings,
-/// are written the same. Copied into the model's arena, so a rebuild can
-/// compare its bindings with the last one's.
+/// text does not do: `ctrl+a` and `ctrl+A` are one binding, written two ways.
+/// Copied into the model's arena, so a rebuild can compare its bindings with
+/// the last one's.
 pub const Identity = struct {
     table: []const u8 = "",
     flags: Binding.Flags = .{},
@@ -379,62 +378,12 @@ test "keybinds every action has documentation the list shows as plain text" {
     }
 }
 
-test "keybinds a binding with a lock modifier is a binding of its own, though its text is another's" {
-    const alloc = std.testing.allocator;
-    var config = try Config.default(alloc);
-    defer config.deinit();
-    const arena = config._arena.?.allocator();
-    try config.keybind.parseCLI(arena, "clear");
-    try config.keybind.parseCLI(arena, "ctrl+f12=new_tab");
-    try config.keybind.parseCLI(arena, "caps_lock+ctrl+f12=new_tab");
-    // The defaults to compare with have the plain one only.
-    var defaults = try Config.default(alloc);
-    defer defaults.deinit();
-    try defaults.keybind.parseCLI(defaults._arena.?.allocator(), "clear");
-    try defaults.keybind.parseCLI(defaults._arena.?.allocator(), "ctrl+f12=new_tab");
-    var model: Model = .{};
-    defer model.deinit();
-    try model.build(alloc, &config.keybind, &defaults.keybind);
-    // Two bindings, which the config file writes the same way (the lock
-    // modifier is not printed), with two ids.
-    try std.testing.expectEqual(@as(usize, 2), model.rows.len);
-    for (model.rows) |row| try std.testing.expectEqualStrings("keybind = ctrl+f12=new_tab", row.entry);
-    try std.testing.expect(model.rows[0].id != model.rows[1].id);
-    try std.testing.expect(!model.rows[0].identity.eql(model.rows[1].identity));
-    // The defaults have one of them, and lack the other.
-    for (model.rows) |row| try std.testing.expectEqual(row.identity.keys[0].mods.caps_lock, row.differs);
-
-    // With no other modifier, too: `f12=reset` and `caps_lock+f12=reset`.
-    var bare = try Config.default(alloc);
-    defer bare.deinit();
-    try bare.keybind.parseCLI(bare._arena.?.allocator(), "clear");
-    try bare.keybind.parseCLI(bare._arena.?.allocator(), "f12=reset");
-    try bare.keybind.parseCLI(bare._arena.?.allocator(), "caps_lock+f12=reset");
-    var bare_model: Model = .{};
-    defer bare_model.deinit();
-    try bare_model.build(alloc, &bare.keybind, null);
-    try std.testing.expectEqual(@as(usize, 2), bare_model.rows.len);
-    for (bare_model.rows) |row| try std.testing.expectEqualStrings("keybind = f12=reset", row.entry);
-    try std.testing.expect(!bare_model.rows[0].identity.eql(bare_model.rows[1].identity));
-    try std.testing.expect(bare_model.rows[0].identity.keys[0].mods.caps_lock != bare_model.rows[1].identity.keys[0].mods.caps_lock);
-    // Two ids, and a rebuild gives each binding its own again: a first build
-    // hands out ids in turn, so only the rebuild tells them apart by what
-    // they are.
-    const first = [2]u64{ bare_model.rows[0].id, bare_model.rows[1].id };
-    const locked_first = bare_model.rows[0].identity.keys[0].mods.caps_lock;
-    try std.testing.expect(first[0] != first[1]);
-    try bare_model.build(alloc, &bare.keybind, null);
-    for (bare_model.rows) |row| {
-        try std.testing.expectEqual(if (row.identity.keys[0].mods.caps_lock == locked_first) first[0] else first[1], row.id);
-    }
-}
-
 test "keybinds a rebuild keeps a binding's id, and gives it to no other binding" {
     const alloc = std.testing.allocator;
     const Ids = struct {
-        /// The id of the row whose key has `caps_lock` as asked, if any.
-        fn of(model: *const Model, caps_lock: bool) ?u64 {
-            for (model.rows) |row| if (row.identity.keys[0].mods.caps_lock == caps_lock) return row.id;
+        /// The id of the row whose key has Shift as asked, if any.
+        fn of(model: *const Model, shift: bool) ?u64 {
+            for (model.rows) |row| if (row.identity.keys[0].mods.shift == shift) return row.id;
             return null;
         }
     };
@@ -444,32 +393,31 @@ test "keybinds a rebuild keeps a binding's id, and gives it to no other binding"
     defer both.deinit();
     try both.keybind.parseCLI(both._arena.?.allocator(), "clear");
     try both.keybind.parseCLI(both._arena.?.allocator(), "ctrl+f12=new_tab");
-    try both.keybind.parseCLI(both._arena.?.allocator(), "caps_lock+ctrl+f12=new_tab");
+    try both.keybind.parseCLI(both._arena.?.allocator(), "ctrl+shift+f12=new_tab");
     try model.build(alloc, &both.keybind, null);
     const plain = Ids.of(&model, false).?;
-    const locked = Ids.of(&model, true).?;
-    try std.testing.expect(plain != 0 and locked != 0 and plain != locked);
+    const shifted = Ids.of(&model, true).?;
+    try std.testing.expect(plain != 0 and shifted != 0 and plain != shifted);
     // The same bindings: the same ids.
     try model.build(alloc, &both.keybind, null);
     try std.testing.expectEqual(plain, Ids.of(&model, false).?);
-    try std.testing.expectEqual(locked, Ids.of(&model, true).?);
-    // The locked one alone keeps its id.
-    var only_locked = try Config.default(alloc);
-    defer only_locked.deinit();
-    try only_locked.keybind.parseCLI(only_locked._arena.?.allocator(), "clear");
-    try only_locked.keybind.parseCLI(only_locked._arena.?.allocator(), "caps_lock+ctrl+f12=new_tab");
-    try model.build(alloc, &only_locked.keybind, null);
+    try std.testing.expectEqual(shifted, Ids.of(&model, true).?);
+    // The shifted one alone keeps its id.
+    var only_shifted = try Config.default(alloc);
+    defer only_shifted.deinit();
+    try only_shifted.keybind.parseCLI(only_shifted._arena.?.allocator(), "clear");
+    try only_shifted.keybind.parseCLI(only_shifted._arena.?.allocator(), "ctrl+shift+f12=new_tab");
+    try model.build(alloc, &only_shifted.keybind, null);
     try std.testing.expectEqual(@as(usize, 1), model.rows.len);
-    try std.testing.expectEqual(locked, model.rows[0].id);
-    // Replaced by the plain one, written the same: a new id, neither of
-    // the others.
+    try std.testing.expectEqual(shifted, model.rows[0].id);
+    // Replaced by the plain one: a new id, neither of the others.
     var only_plain = try Config.default(alloc);
     defer only_plain.deinit();
     try only_plain.keybind.parseCLI(only_plain._arena.?.allocator(), "clear");
     try only_plain.keybind.parseCLI(only_plain._arena.?.allocator(), "ctrl+f12=new_tab");
     try model.build(alloc, &only_plain.keybind, null);
     try std.testing.expectEqual(@as(usize, 1), model.rows.len);
-    try std.testing.expect(model.rows[0].id != locked and model.rows[0].id != plain);
+    try std.testing.expect(model.rows[0].id != shifted and model.rows[0].id != plain);
     // Nor does going without the model start the ids again.
     const last = model.rows[0].id;
     model.deinit();
