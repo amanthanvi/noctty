@@ -1157,6 +1157,10 @@ pub const App = struct {
     /// `launch-layout` as a request already honored, and on a dark system
     /// `init`'s own color-scheme sync is one.
     startup_launch_layout: StartupLaunchLayout = .none,
+    /// While a session is restored, the one profile list all of its panes'
+    /// saved keys are looked up in, made for the first pane that needs it
+    /// (`LaunchContext.discover`): making it waits for a WSL that hangs.
+    restore_profiles: ?*?windows_shell.ProfileDiscovery = null,
     /// Ephemeral recovery launch: default config, no saved workspace restore.
     safe_mode: bool = false,
     /// COM SCM activation for the Windows default-terminal handoff server.
@@ -6406,7 +6410,7 @@ pub const App = struct {
         shell_host: windows_shell.ReferenceHost = .{},
 
         pub fn windowed(self: LaunchContext) bool {
-            return self.host != null;
+            return self.host != null and self.app.restore_profiles == null;
         }
 
         pub fn listed(self: LaunchContext, key: []const u8) !?*const windows_shell.Profile {
@@ -6419,6 +6423,13 @@ pub const App = struct {
         }
 
         pub fn discover(self: LaunchContext, alloc: Allocator) !windows_shell.ProfileDiscovery {
+            const shared = self.app.restore_profiles orelse return try self.discoverNow(alloc);
+            if (shared.* == null) shared.* = try self.discoverNow(self.app.core_app.alloc);
+            const found = shared.*.?;
+            return .{ .profiles = try windows_shell.cloneProfiles(alloc, found.profiles), .complete = found.complete };
+        }
+
+        fn discoverNow(self: LaunchContext, alloc: Allocator) !windows_shell.ProfileDiscovery {
             var user = try windows_shell.UserProfiles.init(alloc, &self.app.config);
             defer user.deinit();
             return try windows_shell.discoverProfiles(alloc, false, &user);

@@ -26608,6 +26608,19 @@ test "win32 hidden profiles stay out of the picker and the quick slots and still
     const restored = try configpkg.pane_launch.prepare(&clone, .{ .restored = "git-bash" }, app.launchContext(&host));
     try std.testing.expectEqualStrings("git-bash", restored.key orelse "");
     try std.testing.expectEqual(@as(?usize, 3), profile_pick.byKey(host.profiles.?, "git-bash"));
+
+    // A session restore has one list for the first pane of each window and
+    // the panes after it, and makes no other.
+    var restore_list: ?windows_shell.ProfileDiscovery = .{ .profiles = try testProfileList(alloc, &.{"restore-only"}), .complete = true };
+    defer windows_shell.deinitProfiles(alloc, restore_list.?.profiles);
+    app.restore_profiles = &restore_list;
+    defer app.restore_profiles = null;
+    for ([_]?*Host{ null, &host }) |window| {
+        var pane = app.config.shallowClone(alloc);
+        defer pane.deinit();
+        const found = try configpkg.pane_launch.prepare(&pane, .{ .restored = "restore-only" }, app.launchContext(window));
+        try std.testing.expectEqualStrings("restore-only", found.key orelse "");
+    }
 }
 
 test "win32 a reload that changes any profile key drops the profile lists" {

@@ -104,13 +104,13 @@ pub const Stamp = struct {
 /// - `first`: whether it is the process's first pane, which runs
 ///   `initial-command` (`-e`) and no profile;
 /// - `windowed()`: whether the pane opens in a window, whose list `listed`
-///   reads;
+///   reads (a session restore looks every pane up through `discover`);
 /// - `listComplete()`: whether that list is complete. A key that an
 ///   incomplete one lacks is looked up by itself, through `shell_host`;
 /// - `listed(key)`: that window's profile for `key`, or null;
-/// - `discover(alloc)`: every profile, listed for a pane with no window
-///   (discovery starts WSL probes, and leaves out the SSH hosts, which a
-///   restore never opens); `prepare` frees the list;
+/// - `discover(alloc)`: every profile, listed for a pane with no window or
+///   once for a session restore (discovery starts WSL probes, and leaves out
+///   the SSH hosts, which a restore never opens); `prepare` frees the list;
 /// - `automatic(alloc)`: the automatic default command.
 ///
 /// A key `default-profile` resolved to is answered from the config, with no
@@ -250,9 +250,13 @@ fn unlistedProfile(alloc: Allocator, key: []const u8, complete: bool, context: a
     return try windows_shell.resolveProfileReference(alloc, key, &.{}, context.shell_host);
 }
 
+/// The Stamp has no key: `profile`'s may go with its list, and the pane keeps
+/// the saved one (`startRestored`).
 fn startSaved(pane: *Config, profile: *const windows_shell.Profile) !?Stamp {
     if (profile.kind == .ssh) return null;
-    return try startChosen(pane, profile);
+    var stamp = try startChosen(pane, profile);
+    stamp.key = null;
+    return stamp;
 }
 
 /// Whether a pane nothing chose a launch for runs `default-profile`'s

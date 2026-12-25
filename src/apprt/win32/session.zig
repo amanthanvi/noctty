@@ -424,6 +424,13 @@ pub fn restoreSessionState(self: *App) !bool {
         std.process.exit(3);
     }
 
+    var profiles: ?configpkg.windows_shell.ProfileDiscovery = null;
+    self.restore_profiles = &profiles;
+    defer {
+        self.restore_profiles = null;
+        if (profiles) |found| configpkg.windows_shell.deinitProfiles(self.core_app.alloc, found.profiles);
+    }
+
     var restored = false;
     for (parsed.value.windows) |window| {
         if (self.restoreSessionWindow(window)) |surface| {
