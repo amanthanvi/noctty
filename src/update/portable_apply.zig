@@ -780,16 +780,14 @@ pub fn rollback(
     defer alloc.free(backup_share);
 
     const displaced_share_kind = pathKind(displaced_share) catch null;
-    if (displaced_share_kind != .directory) {
+    // A link in place of share\ goes, though the files behind it match.
+    if (displaced_share_kind != .directory and !pathIsWindowsReparsePoint(install_share)) {
         // A swap that failed before it displaced share\ left the old one in
         // place. Deleting it to copy the same files back loses them when the
         // copy fails, and cannot finish while a process holds one open.
-        if (verifyBackupManifest(alloc, backup_root, install_root, true)) |_| {
-            return;
-        } else |err| switch (err) {
-            error.FileNotFound, error.IncompletePortableUpdateRollback => {},
-            else => return err,
-        }
+        // Whatever this check fails on, the backup is complete, so share\ is
+        // restored from it.
+        if (verifyBackupManifest(alloc, backup_root, install_root, true)) |_| return else |_| {}
     }
     removePathIfExists(install_share) catch |err| switch (err) {
         error.FileNotFound => {},
@@ -1307,6 +1305,7 @@ test "portable rollback removes new-only managed files without deleting user dat
     try tmp.dir.createDirPath(std.testing.io, "install/share");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/noctty.com", .data = "old" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/share/resource theme.txt", .data = "old-resource" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/share/bin", .data = "old-bin" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/user-data.txt", .data = "keep" });
 
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
@@ -1321,6 +1320,10 @@ test "portable rollback removes new-only managed files without deleting user dat
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/noctty.com", .data = "new" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/share/resource theme.txt", .data = "new-resource" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/share/new-only.ps1", .data = "new-only share" });
+    // The new version has a folder where the old one has a file, and the
+    // check comes to it before the changed file.
+    try tmp.dir.deleteFile(std.testing.io, "install/share/bin");
+    try tmp.dir.createDirPath(std.testing.io, "install/share/bin/x64");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/LICENSE", .data = "new-only" });
     // The user renamed the executable, so the swap added this one.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/noctty.exe", .data = "new-only" });
@@ -1332,6 +1335,9 @@ test "portable rollback removes new-only managed files without deleting user dat
     const restored_resource = try tmp.dir.readFileAlloc(std.testing.io, "install/share/resource theme.txt", alloc, .limited(32));
     defer alloc.free(restored_resource);
     try std.testing.expectEqualStrings("old-resource", restored_resource);
+    const restored_bin = try tmp.dir.readFileAlloc(std.testing.io, "install/share/bin", alloc, .limited(32));
+    defer alloc.free(restored_bin);
+    try std.testing.expectEqualStrings("old-bin", restored_bin);
     const sentinel = try tmp.dir.readFileAlloc(std.testing.io, "install/user-data.txt", alloc, .limited(16));
     defer alloc.free(sentinel);
     try std.testing.expectEqualStrings("keep", sentinel);
