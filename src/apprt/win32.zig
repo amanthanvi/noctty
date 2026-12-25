@@ -2514,18 +2514,19 @@ fn retainRecoveryPersistDiagnosis(
     pending_path: []const u8,
     attempts: []const win32_recovery.StartupAttempt,
 ) void {
+    // Drop the now-dead `.tmp-` source first: no startup deletes one, so a
+    // failure below must not leave it behind.
+    win32_session_persistence.deleteFileIfPresent(temporary_path) catch |err| {
+        log.warn("win32 recovery: dead replacement source cleanup failed err={}", .{err});
+    };
     const diagnosed = win32_recovery.encodeAlloc(alloc, .{ .attempts = attempts }) catch return;
     defer alloc.free(diagnosed);
     // Publish under `.pending-`, not the replacement source. The write has
     // already failed, so this record is inert: no process will ever hand it
     // to ReplaceFileW, which makes it safe for a concurrent startup to fold
-    // and delete. Then drop the now-dead `.tmp-` source so it does not leak.
+    // and delete.
     win32_session_persistence.writeFileInPlace(pending_path, diagnosed) catch |err| {
         log.warn("win32 recovery: retained diagnosis persist failed err={}", .{err});
-        return;
-    };
-    win32_session_persistence.deleteFileIfPresent(temporary_path) catch |err| {
-        log.warn("win32 recovery: dead replacement source cleanup failed err={}", .{err});
     };
 }
 
@@ -27361,6 +27362,13 @@ test "win32 recovery fallback failure is consumed by next startup" {
     try std.testing.expectEqual(@as(?u64, 150), startup.attempts[0].ready_at_unix_ms);
     try std.testing.expectEqual(win32_recovery.StartupPhase.ready_persist_failed, startup.attempts[0].phase);
     try std.testing.expect(startup.attempts[0].last_win32_error != null);
+
+    // The writer drops its replacement source even when the `.pending-` record
+    // cannot be written: here its path is a directory.
+    const temporary = try std.mem.concat(std.testing.allocator, u8, &.{ target, ".tmp-dead-beef" });
+    defer std.testing.allocator.free(temporary);
+    try win32_session_persistence.writeFileInPlace(temporary, disk_json);
+    retainRecoveryPersistDiagnosis(std.testing.allocator, temporary, root, &ready_attempts);
 
     // The dead replacement source is dropped by the writer, and the folded
     // `.pending-` diagnosis is dropped by the next startup: no leftovers.
