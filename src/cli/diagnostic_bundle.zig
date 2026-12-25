@@ -241,7 +241,7 @@ fn create(alloc: Allocator, opts: Options, stdout: *std.Io.Writer) !u8 {
     defer environ_map.deinit();
     var reports: usize = 0;
     reports += try collectCrashDir(alloc, output_absolute, try crash.defaultDir(io, alloc, &environ_map), opts.@"include-crash-dumps");
-    reports += try collectCrashDir(alloc, output_absolute, try crash.legacyGhosttyDir(io, alloc, &environ_map), opts.@"include-crash-dumps");
+    reports += try collectCrashDir(alloc, output_absolute, try crash.legacyForkDir(io, alloc, &environ_map), opts.@"include-crash-dumps");
 
     const manifest_path = try std.fs.path.join(alloc, &.{ output_absolute, "manifest.json" });
     defer alloc.free(manifest_path);

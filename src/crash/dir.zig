@@ -11,8 +11,10 @@ pub fn defaultDir(io: std.Io, alloc: Allocator, environ_map: *const std.process.
     return .{ .path = crash_dir };
 }
 
-pub fn legacyGhosttyDir(io: std.Io, alloc: Allocator, environ_map: *const std.process.Environ.Map) !Dir {
-    const crash_dir = try internal_os.xdg.state(io, alloc, environ_map, .{ .subdir = build_config.legacy_data_dir_name ++ "/crash" });
+/// The directory the fork's releases wrote dumps to before the Noctty rename.
+/// The Dir.path field must be freed with the given allocator.
+pub fn legacyForkDir(io: std.Io, alloc: Allocator, environ_map: *const std.process.Environ.Map) !Dir {
+    const crash_dir = try internal_os.xdg.state(io, alloc, environ_map, .{ .subdir = "winghostty/crash" });
     errdefer alloc.free(crash_dir);
     return .{ .path = crash_dir };
 }

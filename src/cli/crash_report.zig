@@ -59,7 +59,7 @@ fn runInner(
     errdefer reports.deinit(alloc);
 
     try appendReports(io, alloc, &reports, try crash.defaultDir(io, alloc, environ_map));
-    try appendReports(io, alloc, &reports, try crash.legacyGhosttyDir(io, alloc, environ_map));
+    try appendReports(io, alloc, &reports, try crash.legacyForkDir(io, alloc, environ_map));
 
     // If we have no reports, then we're done. If we have a tty then we
     // print a message, otherwise we do nothing.
