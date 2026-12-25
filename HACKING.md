@@ -174,13 +174,16 @@ the repo root:
 powershell -ExecutionPolicy Bypass -File scripts/fetch-zig-deps.ps1
 ```
 
-The repo also ships `scripts/dev-windows.ps1` and
-`scripts/dev-windows.cmd` to open a Windows-native shell with the
-expected Visual Studio and Zig cache environment already configured.
-They find Visual Studio 2026 or 2022 with the C++ tools through `vswhere`,
-or failing that at the default install paths (where a folder counts only
-if its MSVC toolset has libraries for the requested architecture), and fail
-with exit code 1 when they find none.
+`scripts/dev-windows.cmd` opens a Command Prompt with the Visual Studio and
+Zig environment set up, or runs the command you give it in one.
+`scripts/dev-windows.ps1` only checks that setup and exits: the PowerShell
+you run it from does not get `cl` or that Zig on its `PATH`, and is left with
+a `ZIG_LOCAL_CACHE_DIR` that points into this checkout.
+Both use the Zig in `ZIG_HOME` when it is set. They find Visual Studio 2026
+or 2022 with the C++ tools through `vswhere`, or failing that at the default
+install paths (where a folder counts only if its MSVC toolset has libraries
+for the requested architecture), and fail with exit code 1 when they find
+none.
 `.github/workflows/dev-shell.yml` runs both on hosted images.
 
 ## Manual validation

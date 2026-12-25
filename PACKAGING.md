@@ -125,14 +125,12 @@ policy.
 
 ## Local packaging
 
-Build the app first:
+`scripts/package-windows.ps1` makes its own release build, so there is nothing
+to build first.
 
-```powershell
-zig build -Demit-exe=true
-```
-
-x64 packaging also requires LLVM's `llvm-objdump` on `PATH` or in the
-standard LLVM installation directory. The packaging gate disassembles every
+x64 packaging requires LLVM's `llvm-objdump` on `PATH` or in the
+standard LLVM installation directory. Install it first: the script looks for
+it only after the build. The packaging gate disassembles every
 noctty-built runtime PE and rejects AMD-only SSE4a instructions so published x64 builds
 retain the documented baseline CPU compatibility. Executable PE sections are
 treated as code; intentional constants must remain in non-executable sections.
@@ -142,20 +140,18 @@ environment, seed the Windows build dependency cache first:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/fetch-zig-deps.ps1
-zig build -Demit-exe=true
 ```
 
-Then stage release assets:
+Then build and stage the release assets:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -Version 1.3.100
 ```
 
-The packager builds with `-Dstrip=false`. To package an existing build with
-`-SkipBuild`, build it the same way
-(`zig build -Demit-exe=true -Doptimize=ReleaseFast -Dstrip=false ...`),
-or the symbols ZIP is skipped with a warning (`-RequireSymbols` makes that
-fatal).
+`-SkipBuild` packages what an earlier run for the same version and
+architecture left in `zig-out`. It refuses the output of a `zig build` you ran
+yourself: only the packaging scripts write the
+`noctty-build-capabilities.json` it checks.
 
 The packaging script caches the verified NuGet package outside the source tree
 under `%LOCALAPPDATA%\noctty\cache\conpty\<version>`. A valid cached package is
