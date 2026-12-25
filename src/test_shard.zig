@@ -3,6 +3,8 @@
 //! `index + i * count`, so the shards of one count partition the tests and
 //! neighbouring tests, often one file's slow ones, land in different shards.
 //!
+//! `anyNamed` is here for the runner's `--filtered`.
+//!
 //! Its own file because the runner's module is not the tested module: a test
 //! block in src/test_runner.zig is never compiled into the executable (a
 //! `-Dtest-filter=test_runner` run counted the 72 tests of a filter that matches
@@ -34,6 +36,34 @@ pub const Shard = struct {
         return s.index + i * s.count;
     }
 };
+
+/// Whether any of `tests`, a filtered executable's whole table, has a name.
+/// `-Dtest-filter` drops a `test "name"` it does not match and never an unnamed
+/// `test {}`, which the compiler calls `<file>.test_<number>`, so a filter that
+/// matches nothing still leaves about 90 tests to pass.
+pub fn anyNamed(tests: []const std.builtin.TestFn) bool {
+    for (tests) |t| {
+        if (std.mem.indexOf(u8, t.name, ".test.") != null or
+            std.mem.indexOf(u8, t.name, ".decltest.") != null) return true;
+    }
+    return false;
+}
+
+test "an unnamed test block is not a named test" {
+    const T = struct {
+        fn run() anyerror!void {}
+        fn named(name: []const u8) bool {
+            return anyNamed(&.{
+                .{ .name = "main.test_0", .func = run },
+                .{ .name = name, .func = run },
+            });
+        }
+    };
+    try std.testing.expect(!T.named("apprt.win32.test_12"));
+    try std.testing.expect(T.named("apprt.win32.test.a name"));
+    try std.testing.expect(T.named("names.test.test_0"));
+    try std.testing.expect(T.named("benchmark.ApcParser.decltest.ApcParser"));
+}
 
 test "a shard argument is K/N with 1 <= K <= N" {
     try std.testing.expectEqual(Shard{ .index = 0, .count = 1 }, Shard.parse("1/1").?);

@@ -1,13 +1,15 @@
 //! The test runner of the Zig test executables (`build.zig`: `test_runner`).
 //!
 //! A copy of Zig 0.17.1's `lib/compiler/test_runner.zig` (MIT, Copyright (c)
-//! Zig contributors) with two additions: `--shard=K/N` runs only every Nth test
+//! Zig contributors) with three additions: `--shard=K/N` runs only every Nth test
 //! from the Kth (src/test_shard.zig), so `-Dtest-shards=N` can run one test
 //! executable as N processes side by side and the shards together run each
-//! test exactly once; and `--results=<path>` makes terminal mode also write
-//! what it ran to a new file (`Results`), which scripts/capture-test-ran-list.ps1
-//! reads instead of the printed lines a test's own output can imitate. Without
-//! either it behaves exactly like the stock runner. The stock runner runs one
+//! test exactly once; `--filtered` fails a run whose `-Dtest-filter` matched no
+//! named test; and `--results=<path>` makes terminal mode also write what it ran
+//! to a new file (`Results`), which scripts/capture-test-ran-list.ps1 reads
+//! instead of the printed lines a test's own output can imitate. Server mode
+//! also prints a failing test's error name and logs only errors. Otherwise it
+//! behaves exactly like the stock runner. The stock runner runs one
 //! test at a time, so on a four-core CI runner one process left three cores
 //! idle.
 //!
@@ -34,7 +36,8 @@ comptime {
 }
 
 /// noctty: which tests this process runs (`--shard=K/N`).
-const Shard = @import("test_shard.zig").Shard;
+const test_shard = @import("test_shard.zig");
+const Shard = test_shard.Shard;
 var shard: Shard = .{};
 
 /// noctty: the results file of `--results=<path>`, null without it.
@@ -167,6 +170,12 @@ pub fn main(init: std.process.Init.Minimal) void {
             // noctty: a malformed shard must not quietly run all tests, or none.
             shard = Shard.parse(arg["--shard=".len..]) orelse
                 @panic("--shard must be K/N with 1 <= K <= N");
+        } else if (std.mem.eql(u8, arg, "--filtered")) {
+            // noctty: the whole table, so a shard with no match still passes.
+            if (!test_shard.anyNamed(builtin.test_functions)) fatal(
+                "-Dtest-filter matched no named test: only unnamed `test {{}}` blocks are left, which no filter drops",
+                .{},
+            );
         } else if (std.mem.startsWith(u8, arg, "--results=")) {
             // noctty: see `Results`.
             if (results_path != null) @panic("--results given twice");

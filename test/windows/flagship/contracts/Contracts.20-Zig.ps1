@@ -943,11 +943,14 @@ function Get-TestShardProblems {
         $BuildText -notmatch '(?m)^        run\.addArg\(b\.fmt\("--shard=\{d\}/\{d\}", \.\{ k, shards \}\)\);\r?$') {
         $problems.Add('build.zig addTestRuns must add one --shard=K/N run for each K in 1..N')
     }
-    # Each shard's run, and the one run without shards, must be a dependency of
-    # the step, or the step passes on the tests it still has (test-shard's 3).
-    if ($BuildText -notmatch '(?m)^        step\.dependOn\(&run\.step\);\r?$' -or
-        $BuildText -notmatch '(?m)^        step\.dependOn\(&b\.addRunArtifact\(test_exe\)\.step\);\r?$') {
+    # Each shard's run must be a dependency of the step, or the step passes on
+    # the tests it still has (test-shard's).
+    if ($BuildText -notmatch '(?m)^        step\.dependOn\(&run\.step\);\r?$') {
         $problems.Add('build.zig addTestRuns must make the step depend on every run it adds')
+    }
+    # Without it a filter that matches nothing passes on the unnamed tests.
+    if ($BuildText -notmatch '(?m)^        if \(test_exe\.filters\.len > 0\) run\.addArg\("--filtered"\);\r?$') {
+        $problems.Add('build.zig addTestRuns must pass --filtered to a filtered run')
     }
     if ($BuildText -notmatch '(?m)^        addTestRuns\(b, test_step, test_exe, test_shards\);\r?$') {
         $problems.Add('build.zig must run the main test executable through addTestRuns')
@@ -975,7 +978,7 @@ $testShardMutations = @(
     @{ Runner = $testRunnerText; Build = $buildZigText.Replace('run.addArg(b.fmt("--shard={d}/{d}", .{ k, shards }));', '// run.addArg(b.fmt("--shard={d}/{d}", .{ k, shards }));') }
     @{ Runner = $testRunnerText; Build = ([regex]'(?m)^            \.test_runner = test_runner,\r?\n').Replace($buildZigText, '', 1) }
     @{ Runner = $testRunnerText; Build = ([regex]'(?m)^        step\.dependOn\(&run\.step\);\r?\n').Replace($buildZigText, '', 1) }
-    @{ Runner = $testRunnerText; Build = $buildZigText.Replace('        step.dependOn(&b.addRunArtifact(test_exe).step);', '        _ = b.addRunArtifact(test_exe);') }
+    @{ Runner = $testRunnerText; Build = $buildZigText.Replace('        if (test_exe.filters.len > 0) run.addArg("--filtered");', '') }
     @{ Runner = $testRunnerText; Build = $buildZigText.Replace('        addTestRuns(b, test_step, test_exe, test_shards);', '        test_step.dependOn(&b.addRunArtifact(test_exe).step);') }
     @{ Runner = $testRunnerText.Replace('            shard = Shard.parse(arg["--shard=".len..]) orelse', '            _ = Shard.parse(arg["--shard=".len..]) orelse'); Build = $buildZigText }
     @{ Runner = $testRunnerText.Replace('builtin.test_functions[i.*]', 'builtin.test_functions[shard.testIndex(i.*)]'); Build = $buildZigText }

@@ -42,12 +42,11 @@ succeeded` counts build steps, not tests.
 
 `-Dtest-filter=<name>` runs the tests whose fully qualified name (file path,
 `.test.`, test name) contains `<name>`; it is a local convenience, not
-evidence. Repeat the flag to match several names. The `N/M tests passed` line
-counts the matching tests plus about 70 unnamed `test { ... }` blocks that no
-filter excludes, so a name that matches nothing still reports about 70
-passes. Subtract that baseline before you trust the number, and expect a
-filtered build to compile the whole tree (about a minute). Then run the full
-suite and `zig build` before you finish.
+evidence. Repeat the flag to match several names. A run that matches no named
+test fails. The `N/M tests passed` line also counts about 90 unnamed
+`test { ... }` blocks that no filter excludes, and a filtered build compiles
+the whole tree (about a minute). Then run the full suite and `zig build`
+before you finish.
 
 A `run test ghostty-test cached` line has no count. Zig prints it when it
 reuses an earlier test run instead of running the tests again: under

@@ -31,11 +31,13 @@ in [log/](log/README.md).
   - `-Dtest-filter=<token>` (one token: quote it or use a no-space
     substring, or `zig build` reads the rest as step names) runs the tests
     whose fully qualified name (file path, `.test.`, test name) contains the
-    token, for quick iteration; it is not evidence on its own. Read the
-    count: the `N/M tests passed` line counts the matching tests plus about
-    90 unnamed `test { ... }` blocks that no filter excludes (87 at 1B.6),
-    so a token that matches nothing still reports about 90 passes, not
-    zero. Use `ConPTY` to
+    token, for quick iteration; it is not evidence on its own. A run whose
+    filters match no named test fails and says so (`src/test_runner.zig`,
+    `--filtered`), but with several filters one match is enough, and the
+    `N/M tests passed` line also counts about 90 unnamed `test { ... }`
+    blocks that no filter excludes. A filter that matches only
+    `src/test_shard.zig`'s tests fails too, because `ghostty-test` has none
+    of them. Use `ConPTY` to
     reach the probe tests in `src/pty_transport_probe.zig`. A filtered build
     compiles the whole tree, about a minute.
     `Build Summary: 41/41 steps succeeded` counts build steps, not tests.
