@@ -977,9 +977,9 @@ test "isolated: the compare names the acquiring function of every site shape (ac
     // RQ16: this test checks nothing but names, so it is skipped where
     // `symbolise.names_checked` says no names are checked. The demand
     // forwarder's shape is acceptance test 2's (src/renderer/State.zig), a
-    // site in a function that was an inline fn is the Debug suite's required
-    // pair (surfaceMessageWriter, reader), and Surface.confirmQuitAnswer's
-    // two instantiations are checked in src/Surface.zig.
+    // site in an inline fn is symbolise.zig's `inlineSite` shape, and
+    // Surface.confirmQuitAnswer's two instantiations are checked in
+    // src/Surface.zig.
     if (!symbolise.names_checked) return error.SkipZigTest;
     // Each shape's site is its function's only acquisition, so its pair can
     // name nothing else; each body differs from the others' (its own store).
