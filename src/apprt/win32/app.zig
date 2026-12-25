@@ -6484,15 +6484,14 @@ pub const App = struct {
         // Launch command selection is app-runtime state and must be
         // inherited from the source snapshot rather than re-resolved from
         // mutable global/profile configuration. It comes before the
-        // explicit target's directory, which reads the command for its WSL
-        // fallback.
+        // source's directory, which reads the command for its WSL fallback.
         const inherited: ?*Surface = if (inherit_launch_config) source else null;
         var launch: pane_launch.Stamp = if (inherited) |surface|
             try pane_launch.prepare(&config, .{ .inherit = launchSource(surface) }, self.launchContext(surface.host))
         else
             .{};
         if (source) |surface| {
-            if (explicit_window_target and shouldInheritSplitWorkingDirectory(surface.launched_ssh)) {
+            if ((explicit_window_target or inherit_launch_config) and shouldInheritSplitWorkingDirectory(surface.launched_ssh)) {
                 const split_inherit = config.@"split-inherit-working-directory";
                 {
                     defer config.@"split-inherit-working-directory" = split_inherit;
@@ -6574,7 +6573,7 @@ pub const App = struct {
         var app: App = undefined;
         var host: Host = undefined;
         var source: Surface = undefined;
-        var created: [5]Surface = undefined;
+        var created: [6]Surface = undefined;
         var surfaces: [1 + created.len]TestSession.SurfaceOptions = undefined;
         surfaces[0] = .{ .storage = &source, .host = &host, .register = true };
         for (&created, 1..) |*storage, index| surfaces[index] = .{
@@ -6601,8 +6600,8 @@ pub const App = struct {
         try app.config.@"profile-command".parseCLI(arena, "tool: new.exe");
         try app.config.@"profile-env".parseCLI(arena, "tool: MODE=new");
         app.config.@"tab-inherit-working-directory" = true;
-        // Unset, `finalize` makes it home, which the last split below is to
-        // get from its source pane.
+        // Unset, `finalize` makes it home, which the last panes below are to
+        // get from their source pane.
         app.config.@"working-directory" = .{ .path = "C:\\configured" };
         try app.config.finalize();
 
@@ -6726,10 +6725,13 @@ pub const App = struct {
         _ = try app.createNewTab(&source, null, true, true);
         try std.testing.expectEqualStrings("wsl.exe", Hook.seen.program);
         try std.testing.expectEqualStrings("C:\\cached", Hook.seen.dir);
-        // With none saved either, a split starts in home, where the pane did:
-        // the directory step reads the inherited command.
+        // With none saved either, a split or a tab beside the focused one
+        // starts in home, where the pane did: the directory step reads the
+        // inherited command.
         try appendOwnedString(alloc, &source.pwd, null);
         _ = try app.createNewSplit(&source, .right, null, true);
+        try std.testing.expectEqualStrings("~", Hook.seen.dir);
+        _ = try app.createNewTab(&source, null, false, true);
         try std.testing.expectEqualStrings("~", Hook.seen.dir);
         try std.testing.expectEqual(created.len, Hook.next);
     }
