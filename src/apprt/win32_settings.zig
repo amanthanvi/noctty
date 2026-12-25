@@ -23269,7 +23269,7 @@ fn referenceUiaRowHelp(ctx: *anyopaque, index: usize, buf: []u8) []const u8 {
     var location_buf: [1024]u8 = undefined;
     var location: std.Io.Writer = .fixed(&location_buf);
     list.writeOpenText(id, &writer, &location) catch {};
-    if (location.end != 0) writer.print("\n\n{s}", .{location.buffered()}) catch {};
+    if (location.end != 0) writer.print("\n\n{s}", .{utf8Prefix(location.buffered())}) catch {};
     if (list.editField(id)) |field| writer.print("\n\nF2 edits it on {s}.", .{list.ownerConst().settingDestination(field).section.headerText()}) catch {};
     return utf8Prefix(writer.buffered());
 }
@@ -26483,6 +26483,17 @@ test "settings F2 on the All settings page edits a key on its own page, and a ke
             var window = try selectReferenceKey(settings, .@"font-size");
             try std.testing.expect(list.ensureMetrics().?.edit_width > 0);
             try std.testing.expect(std.mem.endsWith(u8, referenceUiaRowHelp(list, list.selectedPosition().?, &text), "F2 edits it on Appearance."));
+            {
+                // A location too long for its buffer is cut between two
+                // characters: UIA gets no text at all from invalid UTF-8.
+                const file = settings.reference_model.file;
+                defer settings.reference_model.file = file;
+                settings.reference_model.file = "C:\\" ++ comptime win32_repeat.repeat("\u{4F60}", 400);
+                const help = referenceUiaRowHelp(list, list.selectedPosition().?, &text);
+                try std.testing.expect(std.mem.indexOf(u8, help, "\u{4F60}") != null);
+                try std.testing.expect(std.mem.endsWith(u8, help, "F2 edits it on Appearance."));
+                try std.testing.expect(std.unicode.utf8ValidateSlice(help));
+            }
             _ = fixture.pumpKey(@intCast(VK_F2));
             try std.testing.expectEqual(Section.appearance, settings.active_section);
             try std.testing.expectEqual(settings.fields.edit_font_size.?, sys.GetFocus().?);
