@@ -1465,7 +1465,10 @@ pub const JumpList = struct {
             log.warn("jump list event ordering failed err={}", .{err});
             return false;
         };
-        self.clampFutureEvents(&merged, eventTimestamp());
+        self.clampFutureEvents(&merged, eventTimestamp()) catch |err| {
+            log.warn("jump list event ordering failed err={}", .{err});
+            return false;
+        };
         self.applyPendingState(&merged) catch |err| {
             log.warn("jump list state merge failed err={}", .{err});
             return false;
@@ -1598,16 +1601,25 @@ pub const JumpList = struct {
     /// A saved event later than `now_ns` was stamped while the clock was set
     /// ahead, and would outrank every new event until the clock caught up.
     /// Move it back to the oldest pending event, which wins the tie by its
-    /// sequence.
-    fn clampFutureEvents(self: *const JumpList, merged: *LoadedState, now_ns: i64) void {
+    /// sequence. One that is newer than a pending event for the same item
+    /// stamped by that clock too stays newer; a later persist moves it back.
+    fn clampFutureEvents(self: *const JumpList, merged: *LoadedState, now_ns: i64) !void {
         var limit_ns = now_ns;
         for (self.pending_recent_events.items.items) |event| limit_ns = @min(limit_ns, event.changed_ns);
         for (self.pending_profile_events.items.items) |event| limit_ns = @min(limit_ns, event.changed_ns);
         for (merged.recent_events.items.items) |*event| {
-            if (event.changed_ns > now_ns) event.changed_ns = limit_ns;
+            if (event.changed_ns <= now_ns) continue;
+            if (try self.pending_recent_events.latest(self.alloc, event.path)) |pending| {
+                if (pending.changed_ns > now_ns and event.changed_ns > pending.changed_ns) continue;
+            }
+            event.changed_ns = limit_ns;
         }
         for (merged.profile_events.items.items) |*event| {
-            if (event.changed_ns > now_ns) event.changed_ns = limit_ns;
+            if (event.changed_ns <= now_ns) continue;
+            if (self.pending_profile_events.latest(event.key)) |pending| {
+                if (pending.changed_ns > now_ns and event.changed_ns > pending.changed_ns) continue;
+            }
+            event.changed_ns = limit_ns;
         }
     }
 
@@ -2700,10 +2712,19 @@ test "jump_list later cross-process use outranks an observed removal" {
     try std.testing.expectEqual(ProfileEventKind.used, latest_profile.kind);
     try std.testing.expectEqual(@as(i64, 400), latest_profile.changed_ns);
 
-    // At 150 those uses can only come from a clock that was set ahead, so
-    // the removals win.
+    // At 50 the clock has gone back since all of these, and the later uses
+    // still win.
     try jump.assignPendingEventSequences(&merged);
-    jump.clampFutureEvents(&merged, 150);
+    try jump.clampFutureEvents(&merged, 50);
+    try jump.applyPendingState(&merged);
+    try std.testing.expect(try merged.recents.contains(alloc, "C:\\reused"));
+    try std.testing.expect(!merged.hidden_profiles.contains("wsl:Ubuntu"));
+
+    // At 350 the profile's use, and at 150 the folder's, is the only one of
+    // its pair ahead of the clock, which was set ahead for it, so the removals
+    // win.
+    try jump.clampFutureEvents(&merged, 350);
+    try jump.clampFutureEvents(&merged, 150);
     try jump.applyPendingState(&merged);
     try std.testing.expect(!try merged.recents.contains(alloc, "C:\\reused"));
     try std.testing.expect(try merged.removed_recents.contains(alloc, "C:\\reused"));
