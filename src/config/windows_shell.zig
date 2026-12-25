@@ -5151,7 +5151,7 @@ fn wslOutputUtf16(raw: []const u8) bool {
 fn parseWslDistros(alloc: Allocator, text: []const u8) Allocator.Error![][]u8 {
     var result: std.ArrayList([]u8) = .empty;
     errdefer {
-        deinitOwnedStringList(alloc, result.items);
+        for (result.items) |name| alloc.free(name);
         result.deinit(alloc);
     }
     var it = std.mem.splitAny(u8, text, "\r\n");
@@ -5159,7 +5159,9 @@ fn parseWslDistros(alloc: Allocator, text: []const u8) Allocator.Error![][]u8 {
         const line = std.mem.trim(u8, line_raw, " \t\r\n\x00");
         if (line.len == 0) continue;
         if (isWslServiceDistro(line)) continue;
-        try result.append(alloc, try alloc.dupe(u8, line));
+        const name = try alloc.dupe(u8, line);
+        errdefer alloc.free(name);
+        try result.append(alloc, name);
     }
     return try result.toOwnedSlice(alloc);
 }
@@ -6260,6 +6262,15 @@ test "wsl -l -q is read as distributions, as WSL absent (complete), or as a fail
         const outcome = try classifyWslList(alloc, .{ .exit_code = case.exit_code, .output = output, .errors = errors });
         try testing.expectEqual(WslListOutcome{ .absent = want.why }, outcome);
     }
+}
+
+test "the distributions read are freed when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: Allocator) !void {
+            const names = try parseWslDistros(alloc, "Ubuntu\r\nDebian\r\n");
+            deinitOwnedStringList(alloc, names);
+        }
+    }.run, .{});
 }
 
 test "wsl -l -q answering none is not complete while Windows has a distribution registered" {
