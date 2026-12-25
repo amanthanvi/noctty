@@ -81,7 +81,9 @@ gate function named in the source is missing from this page.
 | `shouldUseIntegratedTitlebar` (`win32.zig`), `App.use_integrated_titlebar` | Build 22000 (`OS_BUILD_WIN11_21H2`) and `window-show-tab-bar` not `never`                                                                                    | W10-03, W10-04, W10-05   |
 | `tabsFlushWithTop` (`win32/host.zig`)                                      | Build 22000, ordinary host and visible strip: maximized app-owned top edge or fullscreen tabs extend upward; Windows 10 and quick terminals retain the inset | W10-03, W10-06 to W10-10 |
 | `undecoratedKeepsFrame` (`win32/window_state.zig`)                         | Build 22000 and not the quick terminal: `window-decoration = none` keeps the frame                                                                           | W10-06 to W10-10         |
-| `supportsDwmSystemBackdropAttribute` (`win32.zig`)                         | Build 22621 (`OS_BUILD_WIN11_22H2`) for `DWMWA_SYSTEMBACKDROP_TYPE`                                                                                          | W10-12                   |
+| `backdrop` (`win32/window_start.zig`)                                      | Build 22621 (`OS_BUILD_WIN11_22H2`) for `DWMWA_SYSTEMBACKDROP_TYPE`                                                                                          | W10-12                   |
+| `logBackgroundBlurUnsupported` (`win32.zig`)                               | Below build 22621, turning `background-blur` on logs a warning                                                                                               | W10-12                   |
+| `availableOn` (`win32_settings_fields.zig`)                                | Below build 22621 Settings disables Background blur                                                                                                          | W10-12                   |
 | `OS_BUILD_WIN10_22H2` (`win32/consts.zig`)                                 | 19045, used only by tests that stand in for this machine                                                                                                     | W10-01                   |
 | DWM attributes 20 and 19, 34 to 36 (`win32_theme.zig`)                     | Dark caption tries 20, then 19; border, caption and text colour need build 22000                                                                             | W10-11, W10-12           |
 | Titlebar icon font chain (`createTitlebarIconFont`, `win32/host.zig`)      | Segoe Fluent Icons, then Segoe MDL2 Assets, by glyph table; else `win32_icons`                                                                               | W10-16                   |
@@ -205,14 +207,15 @@ record which of the two worked. Then `window-theme = light` and `system`: the
 caption follows the setting live. Also check the settings window's caption.
 
 **W10-12 Caption colours, border and backdrop are ignored.** Gate:
-`supportsDwmSystemBackdropAttribute` and the Windows 11 attributes
+`backdrop`, `logBackgroundBlurUnsupported`, `availableOn` and the Windows 11 attributes
 `DWMWA_CAPTION_COLOR`, `DWMWA_TEXT_COLOR` and `DWMWA_BORDER_COLOR`, which Microsoft
 lists from build 22000 (backdrop type from 22621). Set `window-theme = ghostty` and
 `window-titlebar-background = #204060`. Expected: the stock caption does not take
 the colour, nothing is logged as an error, and the separate tab row keeps the
 theme's own colours. `background-opacity = 0.8` makes the terminal background
 translucent and leaves the tab row and text solid (blur-behind, independent of the
-build); `background-blur = true` changes nothing, as on Windows 11.
+build); `background-blur = true` logs one warning and changes nothing, and
+Settings shows **Background blur (Windows 11 22H2 or later)** disabled.
 
 **W10-13 Active tab (Core).** Open three tabs. Expected: the active tab takes
 the terminal's background and runs on into the terminal below it, with no border,

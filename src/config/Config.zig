@@ -1084,14 +1084,14 @@ palette: Palette = .{},
 /// 0.999 up counts as opaque). With the default OpenGL renderer only the
 /// terminal background is translucent: text, the tab strip, the title bar
 /// and the other window chrome stay solid, and what is behind the window
-/// shows through unblurred. A window with a pane on the Direct3D 11 beta
-/// (`renderer = d3d11`), which presents with its alpha ignored, fades as a
-/// whole instead, text and chrome included, as a layered window; once every
-/// pane of it runs OpenGL (a D3D11 pane can fall back), only its background
-/// is translucent. At 0 the window chrome's own background between and
-/// around the panes keeps 1/255 of its color: effectively, not exactly,
-/// transparent. High Contrast shows every window opaque, and
-/// Acrylic blur is available on Windows 11 build 22621 and later (see below).
+/// shows through, blurred only with `background-blur`. A window with a pane
+/// on the Direct3D 11 beta (`renderer = d3d11`), which presents with its
+/// alpha ignored, fades as a whole instead, text and chrome included, as a
+/// layered window; once every pane of it runs OpenGL (a D3D11 pane can fall
+/// back), only its background is translucent. At 0 the window chrome's own
+/// background between and around the panes keeps 1/255 of its color:
+/// effectively, not exactly, transparent. High Contrast shows every window
+/// opaque.
 @"background-opacity": f64 = 1.0,
 
 /// Applies background opacity to cells with an explicit background color
@@ -1125,11 +1125,13 @@ palette: Palette = .{},
 ///     reasonable for a good looking blur. Higher blur intensities may
 ///     cause strange rendering and performance issues.
 ///
-/// On Windows 11 build 22621 and later, enables Desktop Acrylic behind
-/// the translucent background. Use the OpenGL renderer to keep text opaque.
-/// Acrylic includes system tinting; Windows chooses the blur intensity,
-/// so every positive intensity selects the same material. Older Windows
-/// builds ignore the setting and log a warning.
+/// On Windows this needs Windows 11 22H2 (build 22621) or later and the
+/// OpenGL renderer; an older Windows logs a warning, and a window with a
+/// Direct3D 11 pane fades without blur. Windows draws the blur, its Desktop
+/// Acrylic material: it picks the intensity, so every positive value means
+/// `true`, adds a tint of its own to what shows through, and shows a
+/// solid color instead while the window is not focused, while Transparency
+/// effects are off and in battery saver.
 @"background-blur": BackgroundBlur = .false,
 
 /// The opacity level (opposite of transparency) of an unfocused split.

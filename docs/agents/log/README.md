@@ -230,7 +230,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `setFontSize`, `exceedsZoomLimit`, `recomputeInitialSize`;
   `src/apprt/action.zig`: `InitialSize.resize_window`; `window_state.setInitialSize`),
   `background-opacity` and DWM backdrop (how
-  a window shows it: `TopLevel.shows` in `win32/window_start.zig`; blur-behind,
+  a window shows it: `TopLevel.shows` and `Shows.backdrop` in
+  `win32/window_start.zig`; blur-behind,
   the layered fade, the solid child controls and the panes' renderer opacity:
   `applyBackgroundOpacity`, `refreshBackgroundOpacity`,
   `retryBackgroundOpacity`, `releaseBackgroundOpacity`, `childCreated` and
