@@ -1124,7 +1124,9 @@ pub const StreamHandler = struct {
     /// which the pty does not see. It runs on the UI thread with the renderer
     /// state mutex held, which the reader also holds while it runs this
     /// handler. The UI thread also drains the surface's messages, so this
-    /// sends none: the caller does itself what `fullReset`'s ask for.
+    /// sends none: the caller does itself what `fullReset`'s ask for. A
+    /// program status report the reader had already queued is applied after
+    /// that, so its badge outlives the reset.
     pub fn resetFromBinding(self: *StreamHandler) void {
         // ConPTY asks for Win32 input mode once per session and again only
         // after a RIS it parsed itself (adaptDispatch.cpp `HardReset`,
