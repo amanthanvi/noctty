@@ -23,13 +23,15 @@ export module ghostty {
     if (has_feature "ssh-terminfo") {
       let ghostty = ($env.GHOSTTY_BIN_DIR? | default "") | path join "noctty"
 
+      # The fallback is built whether or not it is used, and Windows sets
+      # USERNAME instead of USER.
       let ssh_cfg = ^ssh -G ...$args
         | lines
         | parse "{key} {value}"
         | where key in ["user" "hostname" "port"]
         | select key value
         | transpose -rd
-        | default {user: $env.USER hostname: "localhost" port: "22"}
+        | default {user: ($env.USER? | default $env.USERNAME? | default "") hostname: "localhost" port: "22"}
       # Each port can be a different machine, so the cache keeps one that is
       # not 22 as a suffix.
       let ssh_dest = if $ssh_cfg.port == "22" {
