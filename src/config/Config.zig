@@ -3832,9 +3832,10 @@ keybind: Keybinds = .{},
 /// `[Console]::OutputEncoding` only when their live code pages differ. It
 /// therefore requires automatic shell-integration injection to have happened.
 /// With `shell-integration = none`, or with a PowerShell command line that
-/// injection declines (`-Command`, `-File`, `-EncodedCommand`,
-/// `-NonInteractive`), `utf8-console` has no effect on PowerShell at all. The
-/// `cmd.exe` half does not depend on shell integration.
+/// injection declines (`-Command` other than a Developer PowerShell
+/// profile's, `-File`, `-EncodedCommand`, `-NonInteractive`), `utf8-console`
+/// has no effect on PowerShell at all. The `cmd.exe` half does not depend on
+/// shell integration.
 @"utf8-console": Utf8Console = .auto,
 
 /// Retained compatibility settings from the removed GTK runtime.
