@@ -123,6 +123,33 @@ $stepTail = "& '$(Join-Path $repoRoot 'scripts\ci-changed-paths.ps1')' -EventNam
 & pwsh -NoProfile -Command $stepTail
 Assert-True ($LASTEXITCODE -eq 0) "A handled git failure must not fail the changes step (exit code $LASTEXITCODE)."
 
+# --- A draft pull request ---------------------------------------------------
+$outputFile = Join-Path ([System.IO.Path]::GetTempPath()) ("noctty-ci-draft-$([guid]::NewGuid().ToString('N')).txt")
+try {
+    $env:GITHUB_OUTPUT = $outputFile
+    $unreadable = @{ EventName = 'pull_request'; BaseSha = 'not-a-sha'; HeadSha = 'not-a-sha' }
+    foreach ($case in @(
+            @{ Name = 'a draft'; Arguments = $unreadable; Draft = 'true'; Expect = 'tests' }
+            @{ Name = 'a ready pull request'; Arguments = $unreadable; Draft = 'false'; Expect = $allFlags }
+            @{ Name = 'no draft value'; Arguments = $unreadable; Draft = ''; Expect = $allFlags }
+            @{ Name = 'a docs-only draft'; Arguments = @{ EventName = 'pull_request'; Paths = @('docs/status.md') }; Draft = 'true'; Expect = '' }
+            @{ Name = 'a push with a stray draft value'; Arguments = @{ EventName = 'push' }; Draft = 'true'; Expect = $allFlags }
+        )) {
+        $env:PR_DRAFT = $case.Draft
+        $arguments = $case.Arguments
+        & (Join-Path $repoRoot 'scripts\ci-changed-paths.ps1') @arguments 3>$null 6>$null | Out-Null
+        $lines = @(Get-Content -LiteralPath $outputFile)
+        $on = (@($lines | Where-Object { $_ -clike '*=true' } | ForEach-Object { ($_ -split '=')[0] }) | Sort-Object) -join ','
+        Assert-True ($lines.Count -eq 10 -and $on -ceq $case.Expect) "Draft case '$($case.Name)': expected [$($case.Expect)], found [$on]."
+        Remove-Item -LiteralPath $outputFile
+    }
+}
+finally {
+    $env:GITHUB_OUTPUT = $null
+    $env:PR_DRAFT = $null
+    Remove-Item -LiteralPath $outputFile -ErrorAction Ignore
+}
+
 # --- The table itself -------------------------------------------------------
 # A rule that matches no tracked file is clutter that hides a rename: the file
 # it was written for now takes the default rule and nobody notices.

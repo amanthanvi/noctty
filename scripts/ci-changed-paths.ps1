@@ -16,6 +16,10 @@ file it does not name runs everything, so a new directory costs minutes until
 someone classifies it and never costs a missed test. Push, schedule and manual
 runs always run everything. Any failure to read the diff does the same.
 
+A draft pull request keeps the x64 test job alone, when its files need it. The
+gate then reports under another name, so the required check waits for the full
+run that marking the pull request ready starts.
+
 What the compiled jobs read (verified against the sources; the guards in
 test/windows/ci-scripts.ps1 re-check it on every change):
 - Zig tests, bench, exe builds and lib-vt: src/, pkg/, include/, vendor/,
@@ -34,6 +38,8 @@ param(
     [string] $EventName = $env:GITHUB_EVENT_NAME,
     [string] $BaseSha,
     [string] $HeadSha,
+    # 'true' on a draft pull request.
+    [string] $Draft = $env:PR_DRAFT,
     # The files to classify, instead of asking git (used by the tests).
     [string[]] $Paths,
     # Dot-source for the functions only.
@@ -154,6 +160,15 @@ function Get-CiJobFlags {
     }
 }
 
+# A draft's flags: the x64 tests if its files need them, and nothing else.
+function Select-CiDraftFlags {
+    param([Parameter(Mandatory)] [System.Collections.IDictionary] $Flags)
+    foreach ($name in @($Flags.Keys)) {
+        if ($name -cne 'tests') { $Flags[$name] = $false }
+    }
+    return $Flags
+}
+
 function Get-CiChangedPaths {
     param([string] $Base, [string] $Head)
     # Three dots: the pull request's own changes, whatever main did since the
@@ -217,6 +232,11 @@ catch {
 
 Write-Host "Job selection ($reason)"
 $flags = Get-CiJobFlags -Selection $selection
+if ($EventName -ceq 'pull_request' -and $Draft -ceq 'true') {
+    Write-Host 'Draft: only the x64 tests stay on. Marking the pull request ready runs the rest.'
+    $flags = Select-CiDraftFlags -Flags $flags
+    if ($env:GITHUB_STEP_SUMMARY) { Add-CiFileLine -Path $env:GITHUB_STEP_SUMMARY -Line @('', 'Draft: of the compiled jobs, only the x64 tests can run. Marking the pull request ready runs the rest.', '') }
+}
 foreach ($name in $flags.Keys) { Write-CiOutput -Name $name -Value $flags[$name].ToString().ToLowerInvariant() }
 # A failed `git diff` was handled above (everything runs), but Actions ends a pwsh
 # step with `exit $LASTEXITCODE`, which would still fail the step.

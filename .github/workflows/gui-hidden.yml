@@ -11,11 +11,16 @@ name: GUI Hidden Desktop
 # or a job ran or was skipped against its flag (scripts/ci-gate.ps1). A job skipped by an `if:`
 # reports success, so no workflow-level `paths:` filter is used: a skipped workflow would leave a
 # required check pending (build-release-ci.md 2026-10-17 PKG-65). Push, schedule and manual runs
-# run the suite.
+# run the suite; a draft pull request does not, until it is marked ready.
 on:
   push:
     branches: [main]
-  pull_request: {}
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
   schedule:
     - cron: "41 7 * * *"
   workflow_dispatch:
@@ -58,6 +63,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: ./scripts/ci-gui-selection.ps1 -EventName $env:EVENT_NAME -BaseSha $env:BASE_SHA -HeadSha $env:HEAD_SHA
 
       - name: GUI selection tests (walker, selection)

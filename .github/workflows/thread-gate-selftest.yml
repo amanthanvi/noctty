@@ -9,6 +9,11 @@ on:
       - "ci/**"
       - ".github/workflows/test.yml"
       - ".github/workflows/thread-gate-selftest.yml"
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
 
 permissions:
   contents: read
@@ -20,6 +25,7 @@ concurrency:
 jobs:
   selftest-full:
     name: Thread gate self-test (full)
+    if: github.event.pull_request.draft != true
     runs-on: windows-2022
     timeout-minutes: 295
     steps:
@@ -122,6 +128,7 @@ jobs:
 
   selftest-appending:
     name: Thread gate self-test (appending)
+    if: github.event.pull_request.draft != true
     runs-on: windows-2022
     timeout-minutes: 185
     steps:
