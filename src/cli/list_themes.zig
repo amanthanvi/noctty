@@ -78,13 +78,17 @@ const ThemeListElement = struct {
 /// command, a plain list of theme names will be printed to the screen. A plain
 /// list can be forced using the `--plain` CLI flag.
 ///
-/// Two different directories will be searched for themes.
+/// Three different directories will be searched for themes.
 ///
 /// The first directory is the `themes` subdirectory of your noctty
-/// configuration directory. This is `$XDG_CONFIG_HOME/noctty/themes` or
-/// `~/.config/noctty/themes`.
+/// configuration directory. This is `%XDG_CONFIG_HOME%\noctty\themes` if that
+/// variable is set and `%LOCALAPPDATA%\noctty\themes` otherwise. A portable
+/// copy uses the `themes` folder beside its `noctty.exe`.
 ///
-/// The second directory is the `themes` subdirectory of the resources
+/// The second directory is Ghostty's: `ghostty\themes` in place of
+/// `noctty\themes`.
+///
+/// The third directory is the `themes` subdirectory of the resources
 /// directory. noctty ships with a multitude of themes that will be installed
 /// into this directory. In this Windows fork, the resources directory is the
 /// `share/ghostty/themes` tree next to the built application. If you're
