@@ -2519,9 +2519,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (frame.custom_shader_state) |*state| {
                 // Sync our uniforms.
                 state.uniforms.sync(&.{self.custom_shader_uniforms}) catch |err| {
-                    if (comptime @hasDecl(@TypeOf(frame_ctx), "markUnhealthy")) {
-                        frame_ctx.markUnhealthy("post_uniforms", err);
-                    }
+                    frame_ctx.markUnhealthy("post_uniforms", err);
                     return err;
                 };
 
@@ -2560,9 +2558,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // shaders drew, as upstream's overlay covers the whole view.
             if (split_dim) |dim| {
                 frame.split_dim_uniforms.sync(&.{dim}) catch |err| {
-                    if (comptime @hasDecl(@TypeOf(frame_ctx), "markUnhealthy")) {
-                        frame_ctx.markUnhealthy("split_dim_uniforms", err);
-                    }
+                    frame_ctx.markUnhealthy("split_dim_uniforms", err);
                     return err;
                 };
                 var pass = frame_ctx.renderPass(&.{.{ .target = .{ .target = frame.target } }});
