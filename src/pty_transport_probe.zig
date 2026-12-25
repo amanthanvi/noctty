@@ -733,7 +733,7 @@ pub fn runParentIfRequested() !void {
         run_env_name,
     ) catch return error.SkipZigTest;
     defer std.testing.allocator.free(enabled);
-    if (!std.mem.eql(u8, enabled, "1")) return;
+    if (!std.mem.eql(u8, enabled, "1")) return error.SkipZigTest;
 
     std.debug.print("ConPTY transport execution=started expected_round_trips={d}\n", .{
         case_count,
