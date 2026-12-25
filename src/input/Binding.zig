@@ -634,9 +634,8 @@ pub const Action = union(enum) {
 
     /// Toggle the tab overview.
     ///
-    /// This is only supported on Linux and when the system's libadwaita
-    /// version is 1.4 or newer. The current libadwaita version can be
-    /// found by running `noctty +version`.
+    /// Implemented on Win32 in this fork as an overlay that goes to the tab
+    /// whose number you type.
     toggle_tab_overview,
 
     /// Change the title of the current focused surface via a pop-up prompt.
