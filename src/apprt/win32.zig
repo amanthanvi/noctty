@@ -5760,6 +5760,7 @@ pub fn quickSelectInvokeRowThunk(ctx: *anyopaque, index: usize) bool {
     const surface: *Surface = @ptrCast(@alignCast(ctx));
     surface.fireQuickSelect(index, false, false) catch |err| {
         log.warn("quick select UIA action failed err={}", .{err});
+        return false;
     };
     return true;
 }

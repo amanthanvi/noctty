@@ -3499,9 +3499,8 @@ pub const Surface = struct {
         // Checking here, at the moment of use, is the only point where "what
         // the user sees" and "what we act on" can be compared.
         if (!self.quickSelectTargetUnchanged(session, index)) {
-            log.warn("quick select target changed under the overlay; ignoring", .{});
             self.closeQuickSelect(true);
-            return;
+            return error.QuickSelectTargetChanged;
         }
 
         // Outside WSL, `/c/x` opens as `C:\x`, as a Ctrl+click on it does.
