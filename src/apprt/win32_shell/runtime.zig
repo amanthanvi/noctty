@@ -85,16 +85,16 @@ pub const Runtime = struct {
 
     /// Emergency close reconciliation after native teardown. The close
     /// reducers reserve every fallible allocation before mutating state, so a
-    /// failure leaves authority unchanged. The caller applies the returned
-    /// effects and frees them with the state's allocator.
+    /// failure leaves authority unchanged; for that to hold, nothing after
+    /// the reduction may fail, not even `validate`, which allocates. The
+    /// caller applies the returned effects and frees them with the state's
+    /// allocator.
     pub fn forceClose(self: *Runtime, intent: intent_mod.Intent) !reducer.Reduction {
         switch (intent) {
             .close_window, .close_tab, .close_pane => {},
             else => return error.InvalidForceIntent,
         }
-        var reduction = try reducer.apply(&self.state, intent);
-        errdefer reduction.deinit(self.state.allocator);
-        try self.state.validate();
+        const reduction = try reducer.apply(&self.state, intent);
         self.bumpRevision();
         return reduction;
     }
@@ -573,6 +573,42 @@ test "a committed transaction hands its effects to the platform" {
     try current.commit(&runtime);
     try done.commitRetryingInterleavedFocus(&runtime);
     try std.testing.expectEqual(@as(usize, 0), done.effects().len);
+}
+
+test "a forced close that runs out of memory at any step changes nothing" {
+    const allocator = std.testing.allocator;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var runtime = Runtime.init(allocator);
+        defer runtime.deinit();
+        var window = try runtime.prepare(.create_window);
+        defer window.deinit();
+        try window.commit(&runtime);
+        const first = window.created.pane.?;
+        var split = try runtime.prepare(.{ .split_pane = .{ .pane = first, .direction = .right } });
+        defer split.deinit();
+        try split.commit(&runtime);
+        const second = split.created.pane.?;
+
+        const revision = runtime.revision;
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        runtime.state.allocator = failing.allocator();
+        const attempt = runtime.forceClose(.{ .close_pane = second });
+        runtime.state.allocator = allocator;
+        var reduction = attempt catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(runtime.state.pane(second) != null);
+            try std.testing.expectEqual(revision, runtime.revision);
+            continue;
+        };
+        defer reduction.deinit(allocator);
+        try std.testing.expect(reduction.effects.items[0].focus_surface.eql(first));
+        try std.testing.expect(runtime.state.pane(second) == null);
+        try std.testing.expectEqual(revision + 1, runtime.revision);
+        try runtime.state.validate();
+        break;
+    }
+    try std.testing.expect(fail_index > 0);
 }
 
 test "close retry treats an already removed entity as complete" {
