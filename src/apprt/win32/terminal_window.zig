@@ -4827,14 +4827,21 @@ pub const Surface = struct {
         if (!self.mouse_captured) return;
         self.mouse_captured = false;
         if (!self.core_initialized) return;
-        // The press was cut short, so its release is no click: it opens no link.
-        const over_link = self.core_surface.mouse.over_link;
-        self.core_surface.mouse.over_link = false;
-        defer self.core_surface.mouse.over_link = over_link;
-        for (0..self.core_surface.mouse.click_state.len) |i| {
+        // The press was cut short, so its release is no click: it opens no link
+        // and leaves the cursor of a prompt where it is.
+        const mouse = &self.core_surface.mouse;
+        const over_link = mouse.over_link;
+        const left_click_count = mouse.left_click_count;
+        mouse.over_link = false;
+        mouse.left_click_count = 0;
+        defer {
+            mouse.over_link = over_link;
+            mouse.left_click_count = left_click_count;
+        }
+        for (0..mouse.click_state.len) |i| {
             const button: input.MouseButton = @fromBackingInt(@intCast(i));
             if (!self.coreHoldsButton(button)) continue;
-            _ = self.core_surface.mouseButtonCallback(.release, button, self.core_surface.mouse.mods) catch |err| {
+            _ = self.core_surface.mouseButtonCallback(.release, button, mouse.mods) catch |err| {
                 log.err("win32 mouse release on capture loss failed err={} button={}", .{ err, button });
             };
         }
