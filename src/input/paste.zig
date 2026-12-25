@@ -363,7 +363,8 @@ fn fuzzPasteEncoding(_: void, input: []const u8) !void {
 /// a `std.testing.Smith` rather than the input bytes.
 fn fuzzPasteEncodingSmith(_: void, smith: *std.testing.Smith) anyerror!void {
     var buf: [4096]u8 = undefined;
-    try fuzzPasteEncoding({}, buf[0..smith.slice(&buf)]);
+    const bounded_fuzz = @import("../testing/bounded_fuzz.zig");
+    try fuzzPasteEncoding({}, bounded_fuzz.smithBytes(smith, &buf));
 }
 
 test "fuzz paste sanitizer" {
