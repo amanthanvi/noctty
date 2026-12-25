@@ -56,6 +56,7 @@ pub fn describeConPtyFallback(reason: ConPtyFallback) []const u8 {
         error.NotFound => "conpty.dll is not next to noctty.exe",
         error.LoadFailed => "bundled ConPTY failed to load",
         error.OpenConsoleMissing => "bundled ConPTY is missing OpenConsole.exe",
+        error.OpenConsoleUnreadable => "bundled OpenConsole.exe could not be read",
         error.OpenConsoleWrongArch => "bundled OpenConsole.exe has the wrong architecture",
         error.CreateSymbolMissing => "bundled ConPTY is missing CreatePseudoConsole",
         error.ResizeSymbolMissing => "bundled ConPTY is missing ResizePseudoConsole",
@@ -444,6 +445,7 @@ const WindowsConPty = struct {
         NotFound,
         LoadFailed,
         OpenConsoleMissing,
+        OpenConsoleUnreadable,
         OpenConsoleWrongArch,
         CreateSymbolMissing,
         ResizeSymbolMissing,
@@ -685,7 +687,10 @@ const WindowsConPty = struct {
             if (!matches) return error.OpenConsoleWrongArch;
         } else |err| switch (err) {
             error.FileNotFound => return error.OpenConsoleMissing,
-            else => return error.OpenConsoleMissing,
+            else => {
+                log.warn("bundled OpenConsole.exe could not be read err={}", .{err});
+                return error.OpenConsoleUnreadable;
+            },
         }
 
         const create: windows_ext.CreatePseudoConsoleFn = @ptrCast(@alignCast(
@@ -1904,6 +1909,13 @@ test "Windows ConPTY bundled loader rejects a DLL without create symbol" {
     const known_bad = try std.fs.path.join(testing.allocator, &.{ system_root, "System32", "version.dll" });
     defer testing.allocator.free(known_bad);
     try std.Io.Dir.copyFileAbsolute(known_bad, conpty_path, testing.io, .{});
+
+    // A companion that is there but cannot be read is not "missing".
+    try testing.expectError(error.OpenConsoleMissing, WindowsConPty.loadBundledFrom(dir));
+    try tmp.dir.createDirPath(testing.io, "OpenConsole.exe");
+    try testing.expectError(error.OpenConsoleUnreadable, WindowsConPty.loadBundledFrom(dir));
+    try tmp.dir.deleteDir(testing.io, "OpenConsole.exe");
+
     try std.Io.Dir.copyFileAbsolute(known_bad, open_console_path, testing.io, .{});
 
     try testing.expectError(error.CreateSymbolMissing, WindowsConPty.loadBundledFrom(dir));
