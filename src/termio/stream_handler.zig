@@ -343,8 +343,25 @@ pub const StreamHandler = struct {
             .tab_clear_all => self.terminal.tabClear(.all),
             .tab_set => self.terminal.tabSet(),
             .tab_reset => self.terminal.tabReset(),
-            .index => try self.index(),
-            .next_line => try self.nextLine(),
+            .index => {
+                const captured = self.capturesSemanticOutput();
+                self.index() catch |err| {
+                    if (captured) self.semantic_output.omitRemainder();
+                    return err;
+                };
+                if (captured) self.semantic_output.recordLinefeed();
+            },
+            .next_line => {
+                const captured = self.capturesSemanticOutput();
+                self.nextLine() catch |err| {
+                    if (captured) self.semantic_output.omitRemainder();
+                    return err;
+                };
+                if (captured) {
+                    self.semantic_output.recordCarriageReturn();
+                    self.semantic_output.recordLinefeed();
+                }
+            },
             .reverse_index => try self.reverseIndex(),
             .full_reset => {
                 self.fullReset() catch |err| {
@@ -2366,6 +2383,12 @@ test "semantic output capture follows real stream handler parser" {
     stream.nextSlice("X\r\n\tY");
     const controls = stream.handler.semantic_output.finish();
     try std.testing.expectEqualStrings("X\r\n\tY", controls.slice());
+
+    // NEL and IND move to another line as well.
+    stream.handler.semantic_output.begin(true);
+    stream.nextSlice("one\x1bEtwo\x1bDthree");
+    const line_moves = stream.handler.semantic_output.finish();
+    try std.testing.expectEqualStrings("one\r\ntwo\nthree", line_moves.slice());
 
     stream.handler.semantic_output.begin(true);
     stream.nextSlice(
