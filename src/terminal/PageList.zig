@@ -6277,25 +6277,7 @@ pub fn highlightSemanticContent(
     // forward-pass. Semantic content operations aren't usually fast path
     // but if someone wants to optimize them someday that's great.
 
-    const end: Pin = end: {
-        // Safety assertion, our starting point should be a prompt row.
-        // so the first returned prompt should be ourselves.
-        var it = at.promptIterator(.right_down, null);
-        assert(it.next().?.y == at.y);
-
-        // Our end is the end of the line just before the next prompt
-        // line, which should exist since we verified we have at least
-        // two prompts here.
-        if (it.next()) |next| next: {
-            var prev = next.up(1) orelse break :next;
-            prev.x = prev.node.cols() - 1;
-            break :end prev;
-        }
-
-        // Didn't find any further prompt so the end of our zone is
-        // the end of the screen.
-        break :end self.getBottomRight(.screen).?;
-    };
+    const end = self.promptZoneEnd(at);
 
     switch (content) {
         // For the prompt, we select all the way up to command output.
@@ -6332,6 +6314,10 @@ pub fn highlightSemanticContent(
                 switch (cell.semantic_content) {
                     .prompt => {},
                     .input => {
+                        // A typed line starts where the prompt ends. After a
+                        // gap it is a right prompt, beside an empty line.
+                        if (p.x > 0 and
+                            p.left(1).rowAndCell().cell.semantic_content == .output) return null;
                         result.start = p;
                         result.end = p;
                         break;
@@ -6353,8 +6339,16 @@ pub fn highlightSemanticContent(
                     // Prompts can be nested in our input for continuation
                     .prompt => {},
 
-                    // Output means we're done
-                    .output => if (cell.hasText()) break,
+                    .output => {
+                        // Output means we're done
+                        if (cell.hasText()) break;
+
+                        // A typed line has no gaps, so what follows one on
+                        // its row is a right prompt. More input can only be
+                        // below.
+                        if (p.node == result.end.node and p.y == result.end.y and
+                            p.x + 1 < p.node.cols()) it.cell = it.row_it.next();
+                    },
 
                     .input => result.end = p,
                 }
@@ -6403,6 +6397,26 @@ pub fn highlightSemanticContent(
             return result;
         },
     }
+}
+
+/// The last cell before the prompt after the one at the given pin, or of the
+/// screen if there is no other. The pin row MUST be the first row of a prompt.
+pub fn promptZoneEnd(self: *const PageList, at: Pin) Pin {
+    // Safety assertion, our starting point should be a prompt row.
+    // so the first returned prompt should be ourselves.
+    var it = at.promptIterator(.right_down, null);
+    assert(it.next().?.y == at.y);
+
+    // Our end is the end of the line just before the next prompt line.
+    if (it.next()) |next| next: {
+        var prev = next.up(1) orelse break :next;
+        prev.x = prev.node.cols() - 1;
+        return prev;
+    }
+
+    // Didn't find any further prompt so the end of our zone is
+    // the end of the screen.
+    return self.getBottomRight(.screen).?;
 }
 
 /// Direction that iterators can move.

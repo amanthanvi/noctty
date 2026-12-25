@@ -341,7 +341,9 @@ pub fn invalidateMarginShift(
     self.dropUnreadable(pages);
     const command = self.completed orelse return;
     const span_start = command.prompt.*;
-    const span_end = completedEnd(pages, command);
+    // Without output, input that lands anywhere before the next prompt would
+    // read as more of the command.
+    const span_end = if (command.output_end) |pin| pin.* else pages.promptZoneEnd(span_start);
 
     // A command above the region, often far up the scrollback, is found so
     // once and not again for every row.

@@ -13671,6 +13671,50 @@ test "Terminal: a margin line move over a command with scrollback drops the comm
     }
 }
 
+test "Terminal: a margin line move of input to after a command without output drops the command" {
+    const alloc = testing.allocator;
+
+    // "one" is complete on row 0 and row 1 is blank. The next prompt is on
+    // row 2, with a second line of input on row 3.
+    const Case = struct { top: usize, left: usize, count: usize };
+    for ([_]Case{
+        // The end of row 2 to right after "one".
+        .{ .top = 1, .left = 8, .count = 2 },
+        // Row 3 to the blank row.
+        .{ .top = 2, .left = 1, .count = 2 },
+    }) |case| {
+        var t = try init(std.testing.io, alloc, .{ .cols = 30, .rows = 4, .max_scrollback_bytes = 0 });
+        defer t.deinit(alloc);
+        const s = t.screens.active;
+        s.cursorSetSemanticContent(.{ .prompt = .initial });
+        try s.testWriteString("PS> ");
+        s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+        try s.semanticPromptStartInput();
+        try s.testWriteString("one");
+        s.cursorSetSemanticContent(.output);
+        try s.semanticPromptStartOutput();
+        try s.semanticPromptEndCommand();
+        s.cursorAbsolute(0, 2);
+        s.cursorSetSemanticContent(.{ .prompt = .initial });
+        try s.testWriteString("PS> ");
+        s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+        try s.semanticPromptStartInput();
+        try s.testWriteString("two three\nfour");
+        {
+            const command = (try s.lastCommandString(alloc)) orelse
+                return error.TestExpectedCommand;
+            defer alloc.free(command);
+            try testing.expectEqualStrings("one", command);
+        }
+
+        t.modes.set(.enable_left_and_right_margin, true);
+        t.setTopAndBottomMargin(case.top, 4);
+        t.setLeftAndRightMargin(case.left, 20);
+        try t.scrollUp(case.count);
+        try testing.expect(s.semantic_command.completed == null);
+    }
+}
+
 /// "PS> one" completed with no output on active row `y` of a 480x135 screen
 /// without scrollback, whose first page ends before its last row (the row
 /// count of that page is returned). DECLRMM margins at columns 8-21 and

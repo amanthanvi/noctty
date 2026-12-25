@@ -13904,6 +13904,35 @@ test "Screen: last-command reads every line of a multi-line command" {
     try testing.expectEqualStrings("first \\\nsecond", command);
 }
 
+test "Screen: last-command leaves out a right prompt" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // A shell prints its right prompt after the input mark, so its cells are
+    // input as well. Beside an empty line they are the only ones.
+    for ([_][]const u8{ "one", "" }) |typed| {
+        var s = try init(std.testing.io, alloc, .{ .cols = 30, .rows = 4, .max_scrollback_bytes = 0 });
+        defer s.deinit();
+
+        s.cursorSetSemanticContent(.{ .prompt = .initial });
+        try s.testWriteString("PS> ");
+        s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+        try s.semanticPromptStartInput();
+        s.cursorAbsolute(24, 0);
+        try s.testWriteString("12:00");
+        s.cursorAbsolute(4, 0);
+        try s.testWriteString(typed);
+        s.cursorSetSemanticContent(.output);
+        try s.semanticPromptStartOutput();
+        try s.testWriteString("\noutput");
+        try s.semanticPromptEndCommand();
+
+        const command = try s.lastCommandString(alloc);
+        defer if (command) |text| alloc.free(text);
+        try testing.expectEqualStrings(typed, command orelse "");
+    }
+}
+
 test "Screen: last-command survives a prompt on the top row after reset" {
     const testing = std.testing;
     const alloc = testing.allocator;
