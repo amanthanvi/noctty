@@ -4333,7 +4333,8 @@ fn prepareWslDirect(
 ) !Command {
     const resolved_exe = try resolveExecutableForArgv0(alloc, argv, lookup);
     defer if (resolved_exe) |path| alloc.free(path);
-    const target_home = if (target_cwd) |cwd| std.mem.eql(u8, cwd, "~") else false;
+    // With no directory to give, the command's own stands.
+    const replaces_cwd = target_cwd != null;
 
     if (argv.len == 0) {
         if (resolved_exe) |path| return try directCommand(alloc, &.{path});
@@ -4341,16 +4342,16 @@ fn prepareWslDirect(
     }
 
     var count: usize = 1;
-    if (target_cwd != null) count += 2;
+    if (replaces_cwd) count += 2;
 
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
-        if (isCdFlag(argv[i])) {
+        if (replaces_cwd and isCdFlag(argv[i])) {
             if (std.mem.eql(u8, argv[i], "--cd") and i + 1 < argv.len) i += 1;
             continue;
         }
 
-        if (std.mem.eql(u8, argv[i], "~")) {
+        if (replaces_cwd and std.mem.eql(u8, argv[i], "~")) {
             // Treat a bare "~" as our legacy home sentinel for WSL launches.
             // Modern WSL expects "--cd ~" instead of a positional "~".
             continue;
@@ -4369,7 +4370,6 @@ fn prepareWslDirect(
     j += 1;
 
     if (target_cwd) |cwd| {
-        _ = target_home;
         args[j] = try alloc.dupeSentinel(u8, "--cd", 0);
         j += 1;
         args[j] = try alloc.dupeSentinel(u8, cwd, 0);
@@ -4378,12 +4378,12 @@ fn prepareWslDirect(
 
     i = 1;
     while (i < argv.len) : (i += 1) {
-        if (isCdFlag(argv[i])) {
+        if (replaces_cwd and isCdFlag(argv[i])) {
             if (std.mem.eql(u8, argv[i], "--cd") and i + 1 < argv.len) i += 1;
             continue;
         }
 
-        if (std.mem.eql(u8, argv[i], "~")) {
+        if (replaces_cwd and std.mem.eql(u8, argv[i], "~")) {
             continue;
         }
 
@@ -7032,6 +7032,33 @@ test "prepareCommand replaces existing wsl --cd" {
     try testing.expectEqualStrings("/home/aman/src", prepared.direct[2]);
     try testing.expectEqualStrings("--", prepared.direct[3]);
     try testing.expectEqualStrings("bash", prepared.direct[4]);
+}
+
+test "prepareCommand keeps a wsl command's own directory when it has none to give" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // `working-directory = inherit` gives none, and a share has no WSL path.
+    for ([_]?[]const u8{ null, "\\\\server\\share" }) |cwd| {
+        for ([_][]const []const u8{
+            &.{ "wsl.exe", "--cd", "/srv", "--", "bash" },
+            &.{ "wsl.exe", "~" },
+        }) |argv| {
+            const command = try directCommand(alloc, argv);
+            defer command.deinit(alloc);
+            const prepared = try prepareCommandWithLookup(alloc, command, cwd, false, false, struct {
+                fn lookup(a: Allocator, exe: []const u8) !?[]u8 {
+                    if (std.mem.eql(u8, exe, "wsl.exe")) return try a.dupe(u8, "C:\\Windows\\System32\\wsl.exe");
+                    return null;
+                }
+            }.lookup);
+            defer prepared.deinit(alloc);
+
+            try testing.expectEqual(argv.len, prepared.direct.len);
+            try testing.expectEqualStrings("C:\\Windows\\System32\\wsl.exe", prepared.direct[0]);
+            for (argv[1..], prepared.direct[1..]) |want, got| try testing.expectEqualStrings(want, got);
+        }
+    }
 }
 
 test "spawnCwd uses home for wsl-style cwd" {
