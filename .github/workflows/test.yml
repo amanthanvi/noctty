@@ -648,8 +648,8 @@ jobs:
     runs-on: windows-2025
     # Measured on windows-2025 with Zig 0.17.1: the test step alone took 26 min
     # (633281171) and ran past 29.5 (c263997e1, cancelled); the same build and
-    # run take 12.5 min on a fast workstation. Then the configure sentinel and
-    # the ReleaseFast oracle build. 60 leaves about half as margin.
+    # run take 12.5 min on a fast workstation. The configure sentinel runs in
+    # the same job. 60 leaves about half as margin.
     timeout-minutes: 60
     steps:
       - name: Checkout code
@@ -685,9 +685,6 @@ jobs:
       - name: Run libghostty-vt and C API tests
         # 240 s, as the full suite's step says why (the same PageList and Terminal tests run here).
         run: zig build test-lib-vt -Demit-lib-vt=true --summary all --test-timeout 240s
-
-      - name: Build app-profile differential oracle (no capture)
-        run: zig build oracle -Dvt-api=v140 -Dsimd=true -Doptimize=ReleaseFast -Dcpu=baseline -Dcustom-shaders=true --summary all
 
   windows-examples:
     name: Windows libghostty-vt Examples

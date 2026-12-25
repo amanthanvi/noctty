@@ -7,7 +7,7 @@
 # but the reviewed ones, in the code of a build file fails here. The build files are `build.zig`, every
 # `pkg/` build file, every file their local `@import` graph reaches (council F1: a helper the build
 # script imports, however it names std), and every other Zig file under `src/` or `pkg/` that names
-# `std.Build` (`src/build/`, `src/differential_oracle_build.zig`, `pkg/apple-sdk/native_link.zig`).
+# `std.Build` (`src/build/`, `pkg/apple-sdk/native_link.zig`).
 # Allowed, and nothing else (council F10): the graph's own map (`b.graph.environ_map`), an options
 # field in a struct literal (`.{ .environ_map = &env }`, a host tool's `std.process.run`), the name in
 # `@hasField(..., "environ_map")`, and a host tool's own process environment (`init.environ_map` in a

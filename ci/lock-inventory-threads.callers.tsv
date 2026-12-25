@@ -58,7 +58,7 @@ src/termio/Termio.zig	focusGained	fork	f84f28b20e@renderer-state.lock:1	src/term
 src/termio/Termio.zig	jumpToPrompt	fork	f84f28b20e@renderer-state.lock:1	src/termio/Thread.zig:drainMailbox
 src/termio/Termio.zig	ptyClear	fork	071ad4090d@renderer-state.lock:1	src/termio/Termio.zig:clearScreen|src/termio/Thread.zig:drainMailbox
 src/termio/Termio.zig	resetSynchronizedOutput	fork	a16ac118bc@renderer-state.lock:1	src/termio/Thread.zig:syncResetCallback
-src/termio/Termio.zig	resize	fork	e37187fcd0@renderer-state.lock:1	src/differential_oracle.zig:run|src/terminal/Terminal.zig:resize|src/terminal/Terminal.zig:testZoomResize|src/terminal/c/terminal.zig:resize|src/termio/Thread.zig:coalesceCallback
+src/termio/Termio.zig	resize	fork	1ff951e5ae@renderer-state.lock:1	src/terminal/Terminal.zig:resize|src/terminal/Terminal.zig:testZoomResize|src/terminal/c/terminal.zig:resize|src/termio/Thread.zig:coalesceCallback
 src/termio/Termio.zig	scrollViewport	fork	f84f28b20e@renderer-state.lock:1	src/termio/Thread.zig:drainMailbox
 src/termio/Termio.zig	sizeReport	fork	f84f28b20e@renderer-state.lock:1	src/termio/Thread.zig:drainMailbox
 src/termio/Termio.zig	processOutput	fork	bbc8f4c0af@renderer-state.lock:1	src/termio/Exec.zig:output|src/termio/Exec.zig:threadMainPosix
