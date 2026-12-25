@@ -1467,16 +1467,24 @@ test "win32 decodeNewWindowPayload rejects aggregate argument bytes before alloc
     });
     defer file.close(std.testing.io);
 
-    var buf: [12]u8 = undefined;
-    std.mem.writeInt(u32, buf[0..4], 2, .little);
-    std.mem.writeInt(u32, buf[4..8], max_new_window_args_bytes, .little);
-    std.mem.writeInt(u32, buf[8..12], 1, .little);
-    try file.writeStreamingAll(std.testing.io, &buf);
+    // Every argument is within its own limit; one byte more than the total
+    // allows is refused at its length, before its (missing) bytes are read.
+    const alloc = std.testing.allocator;
+    const full_args = max_new_window_args_bytes / max_new_window_arg_len;
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(alloc);
+    try appendU32(&request, alloc, full_args + 1);
+    for (0..full_args) |_| {
+        try appendU32(&request, alloc, max_new_window_arg_len);
+        try request.appendNTimes(alloc, 'x', max_new_window_arg_len);
+    }
+    try appendU32(&request, alloc, 1);
+    try file.writeStreamingAll(std.testing.io, request.items);
     try seekTestFile(file, 0);
 
     try std.testing.expectError(
         error.InvalidIpcRequest,
-        decodeNewWindowPayload(std.testing.allocator, .{ .handle = file.handle }),
+        decodeNewWindowPayload(alloc, .{ .handle = file.handle }),
     );
 }
 
@@ -1516,6 +1524,17 @@ test "win32 encodeNewWindowRequest rejects oversized forwarded arguments" {
     try std.testing.expectError(
         error.InvalidIpcRequest,
         encodeNewWindowRequest(std.testing.allocator, &.{oversized}),
+    );
+
+    // Arguments within their own limit are still refused over the total.
+    const full_args = max_new_window_args_bytes / max_new_window_arg_len;
+    const largest = oversized[1..];
+    try std.testing.expectError(
+        error.InvalidIpcRequest,
+        encodeNewWindowRequest(
+            std.testing.allocator,
+            &@as([full_args + 1][:0]const u8, @splat(largest)),
+        ),
     );
 }
 

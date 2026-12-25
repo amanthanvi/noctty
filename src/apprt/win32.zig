@@ -25815,31 +25815,6 @@ test "win32 win32_ipc.decodeNewWindowPayload rejects oversized argument length b
     );
 }
 
-test "win32 win32_ipc.decodeNewWindowPayload rejects aggregate argument bytes before allocation" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var file = try tmp.dir.createFile(std.testing.io, "ipc-request-args-too-large.bin", .{
-        .read = true,
-        .truncate = true,
-    });
-    defer file.close(std.testing.io);
-
-    var buf: [12]u8 = undefined;
-    std.mem.writeInt(u32, buf[0..4], 2, .little);
-    std.mem.writeInt(u32, buf[4..8], win32_ipc.max_new_window_args_bytes, .little);
-    std.mem.writeInt(u32, buf[8..12], 1, .little);
-    try file.writeStreamingAll(std.testing.io, &buf);
-    try testSeekFile(file, 0);
-
-    try std.testing.expectError(
-        error.InvalidIpcRequest,
-        win32_ipc.decodeNewWindowPayload(std.testing.allocator, .{ .handle = file.handle }),
-    );
-}
-
 test "win32 win32_ipc.decodeNewWindowPayload cleans up initialized args on partial EOF" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
