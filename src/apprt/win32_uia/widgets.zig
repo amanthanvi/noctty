@@ -4168,9 +4168,9 @@ pub const TerminalProvider = struct {
         if (self.state.role == .edit) {
             // Only the control knows its margins, font and scrolling. The
             // reply's low word is the character's UTF-16 index.
-            const x: usize = @intCast(std.math.clamp(client_point.x, 0, @max(0, client_rect.right - 1)));
-            const y: usize = @intCast(std.math.clamp(client_point.y, 0, @max(0, client_rect.bottom - 1)));
-            const reply = SendMessageW(self.hwnd, win32_consts.EM_CHARFROMPOS, 0, @bitCast(x | y << 16));
+            const client_x: usize = @intCast(std.math.clamp(client_point.x, 0, @max(0, client_rect.right - 1)));
+            const client_y: usize = @intCast(std.math.clamp(client_point.y, 0, @max(0, client_rect.bottom - 1)));
+            const reply = SendMessageW(self.hwnd, win32_consts.EM_CHARFROMPOS, 0, @bitCast(client_x | client_y << 16));
             const index = @as(usize, @bitCast(reply)) & 0xFFFF;
             const before = utf8PrefixForUtf16Limit(snapshot.document_text, index) catch return 0;
             return before.len;
