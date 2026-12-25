@@ -405,6 +405,30 @@ try {
         [IO.File]::WriteAllText($input, "stdin must not become argv or terminal input`n")
         Assert-Version (Invoke-Cli '+version' 'pipes' $input)
     }
+    Test-Case 'cmd redirection to a file keeps what the file already holds' {
+        # cmd hands the action the file itself, for append or part-written.
+        # PowerShell's >> goes through a pipe and would hide a positional writer.
+        $cmd = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+        $quotedCom = [ComCliNative]::Quote($com)
+        function Invoke-CmdRedirection([string] $Name, [string] $Command) {
+            $report = Join-Path $OutputDir "cmd-$Name.txt"
+            [IO.File]::WriteAllText($report, "existing first line`r`n")
+            $line = $Command.Replace('{com}', $quotedCom).Replace('{file}', [ComCliNative]::Quote($report))
+            $child = [ComCliNative]::Launch($cmd, "/D /S /C `"$line`"", $BinDir, $desktopPath, 'files', $null,
+                (Join-Path $OutputDir "cmd-$Name.stdout.txt"), (Join-Path $OutputDir "cmd-$Name.stderr.txt"), 0x08000000)
+            try {
+                Assert-Condition ($child.Wait($TimeoutSeconds * 1000)) "cmd redirection '$Name' timed out."
+                Assert-JobEmpty $child "cmd redirection '$Name'"
+            } finally { $child.Dispose() }
+            return [IO.File]::ReadAllText($report)
+        }
+        $text = Invoke-CmdRedirection 'append' '{com} +version >> {file}'
+        Assert-Condition ($text.StartsWith('existing first line', [StringComparison]::Ordinal) -and $text.Contains('Build Config')) '`+version >> file` lost text the file already held.'
+        $text = Invoke-CmdRedirection 'append-stderr' '{com} +pkg74-invalid-action >> {file} 2>&1'
+        Assert-Condition ($text.StartsWith('existing first line', [StringComparison]::Ordinal) -and $text.Contains('unknown CLI action')) '`>> file 2>&1` lost text the file already held.'
+        $text = Invoke-CmdRedirection 'group' '({com} +version & {com} +list-actions) > {file}'
+        Assert-Condition ($text.Contains('Build Config') -and $text.Contains('new_window')) 'Two commands redirected to one file overwrote each other.'
+    }
     Test-Case 'Unicode and spaced config-file argument' {
         $config = Join-Path $OutputDir 'config 空間 😀.ghostty'
         [IO.File]::WriteAllText($config, "pkg74-invalid-field = true`n", [Text.UTF8Encoding]::new($false))
