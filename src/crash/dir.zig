@@ -56,17 +56,20 @@ pub const ReportIterator = struct {
         const dir = self.dir orelse return null;
 
         // Get the next file entry, if any.
-        const entry = entry: while (true) {
+        while (true) {
             const entry = try self.it.next(io) orelse return null;
             if (entry.kind != .file) continue;
-            break :entry entry;
-        };
 
-        const stat = try dir.statFile(io, entry.name, .{});
-        return .{
-            .name = entry.name,
-            .mtime = stat.mtime.toNanoseconds(),
-        };
+            const stat = dir.statFile(io, entry.name, .{}) catch |err| switch (err) {
+                // Deleted since the directory was read.
+                error.FileNotFound => continue,
+                else => |e| return e,
+            };
+            return .{
+                .name = entry.name,
+                .mtime = stat.mtime.toNanoseconds(),
+            };
+        }
     }
 };
 

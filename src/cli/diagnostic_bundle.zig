@@ -240,8 +240,8 @@ fn create(alloc: Allocator, opts: Options, stdout: *std.Io.Writer) !u8 {
     var environ_map = try global.environMap();
     defer environ_map.deinit();
     var reports: usize = 0;
-    reports += try collectCrashDir(alloc, output_absolute, try crash.defaultDir(io, alloc, &environ_map), opts.@"include-crash-dumps");
-    reports += try collectCrashDir(alloc, output_absolute, try crash.legacyForkDir(io, alloc, &environ_map), opts.@"include-crash-dumps");
+    reports += try collectCrashDir(alloc, output_absolute, try crash.defaultDir(io, alloc, &environ_map), opts.@"include-crash-dumps", stdout);
+    reports += try collectCrashDir(alloc, output_absolute, try crash.legacyForkDir(io, alloc, &environ_map), opts.@"include-crash-dumps", stdout);
 
     const manifest_path = try std.fs.path.join(alloc, &.{ output_absolute, "manifest.json" });
     defer alloc.free(manifest_path);
@@ -275,6 +275,7 @@ fn collectCrashDir(
     output: []const u8,
     crash_dir: crash.Dir,
     include_dumps: bool,
+    stdout: *std.Io.Writer,
 ) !usize {
     defer alloc.free(crash_dir.path);
     const io = global.io();
@@ -294,7 +295,10 @@ fn collectCrashDir(
         defer alloc.free(source);
         const destination = try std.fs.path.join(alloc, &.{ destination_dir, report.name });
         defer alloc.free(destination);
-        try std.Io.Dir.copyFileAbsolute(source, destination, io, .{});
+        // One dump that cannot be copied does not cost the rest of the bundle.
+        std.Io.Dir.copyFileAbsolute(source, destination, io, .{}) catch |err| {
+            try stdout.print("Skipped crash dump {s}: {t}\n", .{ report.name, err });
+        };
     }
     return count;
 }
@@ -463,14 +467,16 @@ test "diagnostic manifest defaults exclude sensitive data" {
     ) != null);
 }
 
-test "diagnostic crash dump copy uses canonical output path" {
+test "diagnostic crash dump copy uses canonical output path and skips a dump it cannot copy" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     try tmp.dir.createDirPath(std.testing.io, "crash");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "crash/report.dmp", .data = "test dump" });
-    try tmp.dir.createDirPath(std.testing.io, "bundle");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "crash/blocked.dmp", .data = "blocked dump" });
+    // A directory with something in it cannot be replaced by the copy.
+    try tmp.dir.createDirPath(std.testing.io, "bundle/crash-dumps/blocked.dmp/child");
 
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
@@ -478,12 +484,16 @@ test "diagnostic crash dump copy uses canonical output path" {
     const output_path = try std.fs.path.join(alloc, &.{ root, "bundle" });
     defer alloc.free(output_path);
 
-    try std.testing.expectEqual(@as(usize, 1), try collectCrashDir(
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try std.testing.expectEqual(@as(usize, 2), try collectCrashDir(
         alloc,
         output_path,
         .{ .path = crash_path },
         true,
+        &writer,
     ));
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "Skipped crash dump blocked.dmp: "));
 
     const copied = try tmp.dir.readFileAlloc(std.testing.io, "bundle/crash-dumps/report.dmp", alloc, .limited(1024));
     defer alloc.free(copied);
