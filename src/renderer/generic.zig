@@ -1863,10 +1863,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Cached search pins target row geometry. If the grid
                 // changed, drop them so highlights are recomputed
-                // against the fresh viewport before repaint.
-                const dims_changed =
-                    self.terminal_state.rows != pre_update_rows or
-                    self.terminal_state.cols != pre_update_cols;
+                // against the fresh viewport before repaint. A state that
+                // was empty (the periodic reset above) is not a resize, and
+                // the search thread would not send its matches again.
+                const dims_changed = pre_update_rows != 0 and
+                    (self.terminal_state.rows != pre_update_rows or
+                        self.terminal_state.cols != pre_update_cols);
                 if (dims_changed) {
                     if (self.search_matches) |*m| m.deinit();
                     self.search_matches = null;
