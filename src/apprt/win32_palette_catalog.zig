@@ -322,15 +322,18 @@ pub const Catalog = struct {
 };
 
 /// Whether the Win32 palette lists a command whose action text is `action`
-/// (`Command.C.action`). Upstream 1.4 lists `open_config:new_window` ("Open
+/// (`Command.C.action`). Win32 windows have no title of their own to set, so
+/// `prompt_window_title` ("Change Window Title…") does nothing here and is
+/// left out. Upstream 1.4 also lists `open_config:new_window` ("Open
 /// Config in New Terminal Window", the config in $EDITOR or $VISUAL in a new
 /// terminal window), a GTK-only behaviour: Win32's `.open_config` handler
 /// ignores the parameter and opens Settings, so that row would only repeat
-/// the `open_config` row. The palette leaves it out, a recent action of it
-/// too; a keybind to `open_config:new_window` still parses and opens what
-/// `open_config` opens.
+/// the `open_config` row. The palette leaves both out, a recent action of
+/// them too; a keybind to `open_config:new_window` still parses and opens
+/// what `open_config` opens.
 pub fn listsAction(action: []const u8) bool {
-    return !std.mem.eql(u8, action, "open_config:new_window");
+    return !std.mem.eql(u8, action, "open_config:new_window") and
+        !std.mem.eql(u8, action, "prompt_window_title");
 }
 
 pub fn actionStableId(title: []const u8, action: []const u8) universal.StableId {
@@ -673,6 +676,8 @@ test "the palette leaves out open_config:new_window, as a row and as a recent ac
 
     // Every other action is listed.
     try std.testing.expect(!listsAction("open_config:new_window"));
+    try std.testing.expect(!listsAction("prompt_window_title"));
+    try std.testing.expect(listsAction("prompt_tab_title"));
     try std.testing.expect(listsAction("open_config:os_open"));
     try std.testing.expect(listsAction("open_config"));
     try std.testing.expect(listsAction("new_window"));
