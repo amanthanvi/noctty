@@ -771,7 +771,8 @@ test "Windows ConPTY transport probe reports APC and DCS survival" {
         /// around `sequence`.
         fn classify(observed: []const u8, slot: []const u8, sequence: []const u8) Survival {
             if (std.mem.eql(u8, slot, sequence)) return .byte_exact;
-            if (std.mem.indexOf(u8, observed, sequence) != null) return .moved;
+            if (std.mem.indexOf(u8, slot, sequence) == null and
+                std.mem.indexOf(u8, observed, sequence) != null) return .moved;
             if (slot.len == 0) return .dropped;
             return .altered;
         }
