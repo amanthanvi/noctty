@@ -4412,7 +4412,7 @@ test "win32 toggling decorations keeps a maximized or minimized window's state" 
             var fixture: WindowStartTestApp = .{};
             try fixture.init();
             defer fixture.deinit();
-            // Windows 11 keeps the frame and never had the fault.
+            // Only Windows 10 changes the frame.
             fixture.app.os_build = 19045;
             try fixture.app.createWindow(default_title);
             const pane = fixture.newest();

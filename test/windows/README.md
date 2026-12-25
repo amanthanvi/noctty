@@ -1551,8 +1551,7 @@ through its end:
   workload never scrolls. The walk counts only when the document holds the
   last block's last line and the walk counted the whole document: the history
   rows and the viewport, 328 lines at 140 x 43 (`Get-ExpectedUiaLines`); a
-  285-line document, the history rows alone, fails. Builds before the
-  blank-line range fix (2026-12-25) counted 329. Its `after`
+  285-line document, the history rows alone, fails. Its `after`
   stage is sampled with the UIA client still connected: about 20 more handles
   than `start` in every Phase 0a run (595-599 against 575-579).
 - `session-capture`: `scrollback-default`'s output with

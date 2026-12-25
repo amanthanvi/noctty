@@ -680,8 +680,7 @@ function Read-SharedText([string] $Path) {
 # The payload the product gives a full checkpoint and a full walk on the expected grid (Sol, round 2): a session
 # snapshot pre-limited by its budget to (budget - overhead) / (columns + 1) lines, at most the line cap (3,717 at 140
 # columns; the formatter's retry halves it, which must not count), and a UIA document of the history rows plus the
-# viewport, which a walk by line counts once each (328 at 140 x 43). Builds before the blank-line range fix count
-# 329: their walk collapsed at the blank line above the prompt and then took one step more at the end.
+# viewport, which a walk by line counts once each (328 at 140 x 43).
 function Get-ExpectedSessionLines {
     return [int][Math]::Min($script:SessionLineCap, [Math]::Floor(($script:SessionBudgetBytes - $script:SessionOverheadBytes) / ($script:Cols + 1)))
 }
