@@ -4,7 +4,8 @@
 - **Tree checked:** `main` at `1f9dd7642`. Every "open" and "closed" below was read in that tree; nothing was built
   or run for this report.
 - **Sources:** the 1A and 1B ledgers and the 2026-08, 2026-09 and 2026-10 drift reports. The files under `plans/` that
-  a row names and the tree no longer has are at tag `v1.4.102`: `git show v1.4.102:<path>`.
+  a row names and the tree no longer has are at tag `v1.4.102`: `git show v1.4.102:<path>`. So is the October report's
+  deferred table, which the shorter copy here leaves out.
 
 ## Identity
 
@@ -138,8 +139,8 @@ The gate evidence for the landing is in #766 and is not repeated here.
 ## Open: the fork's own leftovers
 
 - **Nix.** #797 settled the text: it regenerated `build.zig.zon.nix` and locked a zig-overlay that has Zig 0.17.1. No
-  one has evaluated the flake since, because neither the Windows machines nor CI has Nix. Run the flake's build on a
-  machine with Nix. From: the 2026-12-13 NIX-ZON-017 entry of `docs/agents/log/build-release-ci.md`, and the rows of
+  evaluation of the flake is recorded, because neither the Windows machines nor CI has Nix. Build the flake on a machine
+  that has it. From: the 2026-12-13 NIX-ZON-017 entry of `docs/agents/log/build-release-ci.md`, and the rows of
   `flake.nix`, `flake.lock` and `nix/libghostty-vt.nix` marked "unverified" in both 1B ledgers.
 - **Two small cleanups** of the three in `plans/1b/dropped-line-cause.md`, section 4. `src/build/SharedDeps.zig` asks
   for the `zig_js` dependency, which the fork's manifest does not declare. `src/renderer/generic.zig` still holds
