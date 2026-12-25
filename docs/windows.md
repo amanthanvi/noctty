@@ -1591,7 +1591,8 @@ and Codex report by themselves: see [agent-status.md](agent-status.md).
   something else, or until it ends: a new shell prompt (OSC 133 A, which
   noctty's shell integration emits) or the shell exiting. Done and failed
   stay until you look at the tab, meaning the tab is active and its window is
-  in the foreground. A full reset (`ESC c`) clears everything.
+  in the foreground. A full reset (`ESC c`, or the `reset` action) clears
+  everything.
 - **Taskbar.** The active pane's root status drives the taskbar button like
   OSC 9;4 does: working is normal or indeterminate progress, blocked is the
   paused (yellow) bar and failed the error (red) bar. Once a program has
