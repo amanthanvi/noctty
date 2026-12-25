@@ -1108,28 +1108,12 @@ fn applySplitWorkingDirectoryPath(
     return true;
 }
 
-fn shouldTreatWslSplitPwdAsStartupFallback(
-    alloc: Allocator,
-    command: ?configpkg.Command,
-    candidate: []const u8,
-    startup_cwd: ?[]const u8,
-) !bool {
-    const cmd = command orelse return false;
-    if (!windows_shell.isWslCommand(cmd)) return false;
-    const startup = startup_cwd orelse return false;
-    if (candidate.len == 0 or startup.len == 0) return false;
-
-    if (std.ascii.eqlIgnoreCase(candidate, startup)) return true;
-    const startup_wsl = (try windows_shell.pathToWsl(alloc, startup)) orelse return false;
-    defer alloc.free(startup_wsl);
-    return std.mem.eql(u8, candidate, startup_wsl);
-}
-
+/// Start a pane where `source` is. Call it once the pane's launch is on
+/// `config`: which home a pane starts in depends on its command.
 pub fn applySplitWorkingDirectoryFromSource(
     app: *App,
     config: *configpkg.Config,
     source: *Surface,
-    startup_cwd: ?[]const u8,
 ) !bool {
     if (!config.@"split-inherit-working-directory") return false;
 
@@ -1142,22 +1126,15 @@ pub fn applySplitWorkingDirectoryFromSource(
         break :blk null;
     };
 
-    if (live_pwd) |pwd| {
-        if (try shouldTreatWslSplitPwdAsStartupFallback(
-            alloc,
-            config.command,
-            pwd,
-            startup_cwd,
-        )) {
-            if (source.pwd) |cached| {
-                if (cached.len > 0) return try applySplitWorkingDirectoryPath(config, cached);
-            }
-            config.@"working-directory" = .home;
-            return true;
+    const candidate = splitWorkingDirectoryCandidate(live_pwd, source.pwd) orelse {
+        // A WSL shell that reports no directory started in the Linux home or
+        // the directory its `wsl.exe` line names. Home gives both again.
+        for ([_]?configpkg.Command{ source.launch_command, config.command }) |command| {
+            if (!windows_shell.isWslCommand(command orelse return false)) return false;
         }
-    }
-
-    const candidate = splitWorkingDirectoryCandidate(live_pwd, source.pwd) orelse return false;
+        config.@"working-directory" = .home;
+        return true;
+    };
     if (live_pwd) |pwd| {
         if (candidate.ptr == pwd.ptr and candidate.len == pwd.len) {
             config.@"working-directory" = .{ .path = pwd };
@@ -26762,34 +26739,6 @@ test "win32 applySplitWorkingDirectoryPath respects disabled inheritance" {
 
     try std.testing.expect(!try applySplitWorkingDirectoryPath(&clone, "/home/user/project"));
     try std.testing.expectEqualStrings("C:\\explicit", clone.@"working-directory".?.path);
-}
-
-test "win32 WSL split cwd treats startup cwd as stale fallback" {
-    const command: configpkg.Command = .{ .direct = &.{"wsl.exe"} };
-
-    try std.testing.expect(try shouldTreatWslSplitPwdAsStartupFallback(
-        std.testing.allocator,
-        command,
-        "/mnt/c/Users/example/src/noctty",
-        "C:\\Users\\example\\src\\noctty",
-    ));
-    try std.testing.expect(!try shouldTreatWslSplitPwdAsStartupFallback(
-        std.testing.allocator,
-        command,
-        "/home/user",
-        "C:\\Users\\example\\src\\noctty",
-    ));
-}
-
-test "win32 non-WSL split cwd keeps startup cwd candidate" {
-    const command: configpkg.Command = .{ .direct = &.{"cmd.exe"} };
-
-    try std.testing.expect(!try shouldTreatWslSplitPwdAsStartupFallback(
-        std.testing.allocator,
-        command,
-        "C:\\Users\\example\\src\\noctty",
-        "C:\\Users\\example\\src\\noctty",
-    ));
 }
 
 test "win32 splitDirectionFromAction preserves requested split direction" {

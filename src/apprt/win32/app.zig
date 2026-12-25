@@ -6478,7 +6478,7 @@ pub const App = struct {
                 {
                     defer config.@"split-inherit-working-directory" = split_inherit;
                     config.@"split-inherit-working-directory" = config.@"tab-inherit-working-directory";
-                    _ = try applySplitWorkingDirectoryFromSource(self, &config, surface, self.startup_cwd);
+                    _ = try applySplitWorkingDirectoryFromSource(self, &config, surface);
                 }
             }
         }
@@ -6518,7 +6518,7 @@ pub const App = struct {
         // An SSH launch keeps its hardened directory, an SSH default's too:
         // a local pane's directory means nothing to ssh.exe.
         if (shouldInheritSplitWorkingDirectory(source.launched_ssh or launch.ssh)) {
-            _ = try applySplitWorkingDirectoryFromSource(self, &config, source, self.startup_cwd);
+            _ = try applySplitWorkingDirectoryFromSource(self, &config, source);
         }
         if (working_directory) |cwd| try applyAutomationWorkingDirectory(&config, cwd);
         const surface = try self.createWindowSurface(&config, default_title, .{
@@ -6555,7 +6555,7 @@ pub const App = struct {
         var app: App = undefined;
         var host: Host = undefined;
         var source: Surface = undefined;
-        var created: [4]Surface = undefined;
+        var created: [5]Surface = undefined;
         var surfaces: [1 + created.len]TestSession.SurfaceOptions = undefined;
         surfaces[0] = .{ .storage = &source, .host = &host, .register = true };
         for (&created, 1..) |*storage, index| surfaces[index] = .{
@@ -6583,10 +6583,6 @@ pub const App = struct {
         try app.config.@"profile-env".parseCLI(arena, "tool: MODE=new");
         app.config.@"tab-inherit-working-directory" = true;
         try app.config.finalize();
-        // A live directory that is noctty's own start directory.
-        var startup = "C:\\startup".*;
-        app.startup_cwd = &startup;
-        defer app.startup_cwd = null;
 
         const Seen = struct {
             program: []const u8,
@@ -6601,9 +6597,10 @@ pub const App = struct {
             var seen: Seen = undefined;
             var storage: []Surface = undefined;
             var next: usize = 0;
+            var live: ?[]const u8 = null;
 
             fn pwd(a: Allocator, _: *Surface) anyerror!?[]const u8 {
-                return try a.dupe(u8, "C:\\startup");
+                return try a.dupe(u8, live orelse return null);
             }
 
             fn createSurface(hook_app: *App, config: *const configpkg.Config, _: LPCWSTR, opts: SurfaceInitOptions) anyerror!*Surface {
@@ -6649,6 +6646,7 @@ pub const App = struct {
         defer Hook.seen_arena.deinit();
         Hook.storage = &created;
         Hook.next = 0;
+        Hook.live = "C:\\live";
         app.test_create_window_surface = &Hook.createSurface;
         app.test_automation_pwd = &Hook.pwd;
 
@@ -6678,7 +6676,7 @@ pub const App = struct {
         _ = try app.createNewTab(&source, null, true, true);
         try Expect.snapshot(&created[0]);
         // The window's tab takes the pane's live directory.
-        try std.testing.expectEqualStrings("C:\\startup", Hook.seen.dir);
+        try std.testing.expectEqualStrings("C:\\live", Hook.seen.dir);
         _ = try app.createNewSplit(&source, .right, null, true);
         try Expect.snapshot(&created[1]);
 
@@ -6694,9 +6692,9 @@ pub const App = struct {
         try std.testing.expectEqualStrings("ssh:prod", created[2].launch_profile_key orelse "");
         try std.testing.expect(created[2].launched_ssh);
 
-        // A WSL pane whose live directory is noctty's start directory: the
-        // explicit target's directory step reads the inherited command, so
-        // the tab falls back to the pane's last reported folder.
+        // A WSL pane with no live directory: the tab falls back to the pane's
+        // last reported folder.
+        Hook.live = null;
         const wsl = [_][:0]const u8{ "wsl.exe", "-d", "Ubuntu" };
         source.launch_command = .{ .direct = &wsl };
         source.launch_profile_key = "wsl:Ubuntu";
@@ -6706,6 +6704,11 @@ pub const App = struct {
         _ = try app.createNewTab(&source, null, true, true);
         try std.testing.expectEqualStrings("wsl.exe", Hook.seen.program);
         try std.testing.expectEqualStrings("C:\\cached", Hook.seen.dir);
+        // With none saved either, a split starts in home, where the pane did:
+        // the directory step reads the inherited command.
+        try appendOwnedString(alloc, &source.pwd, null);
+        _ = try app.createNewSplit(&source, .right, null, true);
+        try std.testing.expectEqualStrings("~", Hook.seen.dir);
         try std.testing.expectEqual(created.len, Hook.next);
     }
 
