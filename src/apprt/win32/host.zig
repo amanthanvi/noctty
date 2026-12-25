@@ -9227,8 +9227,12 @@ pub const Host = struct {
         return true;
     }
 
+    /// Show the [▾] menu. `self` may be gone when it returns: a window can
+    /// close while its menu is open.
     pub fn showOverflowMenu(self: *Host) void {
-        const alloc = self.app.core_app.alloc;
+        const app = self.app;
+        const host_id = self.id;
+        const alloc = app.core_app.alloc;
         const hwnd = self.hwnd orelse return;
         const button = self.overflow_hwnd orelse return;
 
@@ -9271,8 +9275,9 @@ pub const Host = struct {
         const cmd = sys.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_LEFTALIGN | c.TPM_TOPALIGN, rect.left, rect.bottom, 0, hwnd, null);
         _ = sys.PostMessageW(hwnd, c.WM_NULL, 0, 0);
 
-        // Guard: host may have been destroyed during the modal menu loop
-        if (self.hwnd == null) return;
+        // A modal menu pumps window messages. A close can free the Host,
+        // so resolve its identity through the still-live App before reading it.
+        const live = app.registry.findHostById(host_id) orelse return;
         // The BUTTON class takes focus on the click that opened the menu,
         // and nothing gives it back when the menu closes without a
         // command: the next keystroke went to the chevron, not the shell.
@@ -9281,10 +9286,10 @@ pub const Host = struct {
         // when the pointer opened the menu. A keyboard user who reached
         // the chevron with Ctrl+F6 and opened it with Space expects Escape to
         // put them back on the chevron, as every menu does.
-        if (cmd <= 0 and self.focus_input_mode == .pointer and sys.GetFocus() == button) {
-            refocusHostAfterActivation(self);
+        if (cmd <= 0 and live.focus_input_mode == .pointer and sys.GetFocus() == button) {
+            refocusHostAfterActivation(live);
         }
-        self.handleOverflowMenuCommand(cmd);
+        live.handleOverflowMenuCommand(cmd);
     }
 
     fn handleOverflowMenuCommand(self: *Host, cmd: BOOL) void {
