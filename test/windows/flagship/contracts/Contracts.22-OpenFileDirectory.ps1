@@ -32,15 +32,22 @@ function Remove-OpenFileNonCode([string] $Text, [switch] $KeepStrings) {
         })
 }
 
-# The spans of `test` blocks in `$Code`, as start and end offsets.
+# The spans of `test` blocks in `$Code`, as start and end offsets. Braces are paired in one search of the whole text:
+# PowerShell 7 spends about 27 ms on each .NET call that takes a text as long as Terminal.zig, so a search per test
+# block took most of this fragment's time (PWSH-STRING-ARGUMENT-01 in docs/agents/log/tooling.md).
 function Get-OpenFileTestSpans([string] $Code) {
-    foreach ($head in [regex]::Matches($Code, '(?m)^[ \t]*test\b[^{\n]*\{')) {
-        $depth = 1
-        $start = $head.Index + $head.Length
-        foreach ($brace in [regex]::new('[{}]').Matches($Code, $start)) {
-            if ($brace.Value -eq '{') { $depth++ } else { $depth-- }
-            if ($depth -eq 0) { , @($head.Index, $brace.Index); break }
-        }
+    $heads = [regex]::Matches($Code, '(?m)^[ \t]*test\b[^{\n]*\{')
+    if ($heads.Count -eq 0) { return }
+    $closeOf = @{}
+    $open = [Collections.Generic.Stack[int]]::new()
+    foreach ($brace in [regex]::Matches($Code, '[{}]')) {
+        if ($brace.Value -eq '{') { $open.Push($brace.Index) }
+        elseif ($open.Count -gt 0) { $closeOf[$open.Pop()] = $brace.Index }
+    }
+    foreach ($head in $heads) {
+        # The match ends at the block's opening brace. A block that never closes has no span.
+        $close = $closeOf[$head.Index + $head.Length - 1]
+        if ($null -ne $close) { , @($head.Index, $close) }
     }
 }
 
