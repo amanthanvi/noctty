@@ -2455,7 +2455,7 @@ fn selectionScrollTick(self: *Surface) !void {
         if (comptime std.debug.runtime_safety) unreachable;
         return;
     };
-    try self.dragLeftClickSingle(pin, pos.x);
+    try self.dragLeftClick(pin, pos.x);
 
     // We modified our viewport and selection so we need to queue
     // a render.
@@ -7338,6 +7338,15 @@ test "Surface: triple-click drag extends selection through blank line" {
         .x = 39,
         .y = 1,
     } }).?, selection.end());
+
+    // Below the pane, the autoscroll tick keeps selecting whole lines.
+    fixture.rt_surface.cursor_pos = .{ .x = 25, .y = 125 };
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqualDeep(screen.pages.pin(.{ .viewport = .{} }).?, screen.selection.?.start());
+    try testing.expectEqualDeep(screen.pages.pin(.{ .viewport = .{
+        .x = 39,
+        .y = 5,
+    } }).?, screen.selection.?.end());
 }
 
 test "Surface: a selection drag held at a pane edge scrolls toward it" {
@@ -7943,16 +7952,23 @@ pub fn cursorPosCallback(
             return;
         };
 
-        // Handle dragging depending on click count
-        switch (self.mouse.left_click_count) {
-            1 => try self.dragLeftClickSingle(pin, pos.x),
-            2 => try self.dragLeftClickDouble(pin),
-            3 => try self.dragLeftClickTriple(pin),
-            0 => unreachable, // handled above
-            else => unreachable,
-        }
+        try self.dragLeftClick(pin, pos.x);
 
         return;
+    }
+}
+
+/// Handle dragging depending on click count, which must not be zero.
+fn dragLeftClick(
+    self: *Surface,
+    drag_pin: terminal.Pin,
+    drag_x: f64,
+) !void {
+    switch (self.mouse.left_click_count) {
+        1 => try self.dragLeftClickSingle(drag_pin, drag_x),
+        2 => try self.dragLeftClickDouble(drag_pin),
+        3 => try self.dragLeftClickTriple(drag_pin),
+        else => unreachable,
     }
 }
 
