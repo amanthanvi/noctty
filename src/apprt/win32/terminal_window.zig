@@ -5476,10 +5476,9 @@ pub const Surface = struct {
     /// without HTML support) read the fallback.
     ///
     /// If `plain` is provided (core passes both `text/html` and
-    /// `text/plain` when the action is, say, `copy_on_select`), we
-    /// use it verbatim. Otherwise (e.g. explicit
-    /// `copy_to_clipboard:html` which only provides `text/html`),
-    /// we synthesize a plain fallback by stripping HTML tags so
+    /// `text/plain` for a copy of the selection), we use it verbatim.
+    /// Otherwise (a program that wrote `text/html` alone), we
+    /// synthesize a plain fallback by stripping HTML tags so
     /// Notepad etc. get readable text instead of raw markup.
     pub fn writeClipboardHtml(self: *const Surface, html: []const u8, plain: ?[]const u8) !void {
         if (comptime builtin.is_test) return self.writeTestClipboard(html, plain);
