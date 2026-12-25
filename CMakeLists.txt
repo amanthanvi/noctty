@@ -9,7 +9,7 @@
 # Building within the noctty repo
 # ---------------------------------
 #
-#   cmake -B build
+#   cmake -B build -DCMAKE_BUILD_TYPE=Release
 #   cmake --build build
 #   cmake --install build --prefix /usr/local
 #
@@ -71,19 +71,20 @@ project(ghostty-vt VERSION 0.1.0 LANGUAGES C)
 
 set(GHOSTTY_ZIG_BUILD_FLAGS "" CACHE STRING "Additional flags to pass to zig build")
 
-# Map CMake build types to Zig optimization levels. The result is stored in
-# _GHOSTTY_ZIG_OPT_FLAG so both the native build and ghostty_vt_add_target()
-# can reuse it without duplicating the mapping logic.
-set(_GHOSTTY_ZIG_OPT_FLAG "")
-if(CMAKE_BUILD_TYPE)
-    string(TOUPPER "${CMAKE_BUILD_TYPE}" _bt)
-    if(_bt STREQUAL "RELEASE" OR _bt STREQUAL "MINSIZEREL" OR _bt STREQUAL "RELWITHDEBINFO")
-        set(_GHOSTTY_ZIG_OPT_FLAG "-Doptimize=ReleaseFast")
-    endif()
-    unset(_bt)
+# Build an optimised library unless CMAKE_BUILD_TYPE asks for a Debug one. The
+# result is stored in _GHOSTTY_ZIG_OPT_FLAG so both the native build and
+# ghostty_vt_add_target() can reuse it. It must not follow --config (Visual
+# Studio, which leaves CMAKE_BUILD_TYPE empty): every configuration shares
+# zig-out/, so a Debug build would leave its library there for Release.
+set(_GHOSTTY_ZIG_OPT_FLAG "-Doptimize=ReleaseFast")
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _bt)
+if(_bt STREQUAL "DEBUG")
+    set(_GHOSTTY_ZIG_OPT_FLAG "")
 endif()
+unset(_bt)
 
-if(_GHOSTTY_ZIG_OPT_FLAG)
+# A mode given in GHOSTTY_ZIG_BUILD_FLAGS wins; Zig refuses two.
+if(_GHOSTTY_ZIG_OPT_FLAG AND NOT GHOSTTY_ZIG_BUILD_FLAGS MATCHES "(^|;)(-Doptimize=|--release(=|;|$))")
     list(APPEND GHOSTTY_ZIG_BUILD_FLAGS "${_GHOSTTY_ZIG_OPT_FLAG}")
 endif()
 
