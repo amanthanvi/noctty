@@ -19,7 +19,6 @@ const build_config = @import("../build_config.zig");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
-const allocpkg = @import("../lib/allocator.zig");
 const global = @import("../global.zig");
 const deepEqual = @import("../datastruct/comparison.zig").deepEqual;
 const FontCodepointMap = @import("../font/CodepointMap.zig");
@@ -1578,9 +1577,11 @@ scrollbar: Scrollbar = .system,
 /// A default link that matches a URL and opens it in the system opener always
 /// exists. This can be disabled using `link-url`.
 ///
-/// Each configured value is a regular expression. Bare values are used as-is.
-/// Quoted values are parsed using Zig string literal syntax, so backslashes,
-/// quotes, and commas must be escaped the same way they are in Zig source.
+/// Each configured value is a regular expression, used as it is written: a
+/// backslash is not doubled. As for every config value, one pair of quotes
+/// around the whole value is removed, so a regular expression that starts or
+/// ends with a space, or that itself starts and ends with a quote, needs such
+/// a pair around it.
 /// When it matches terminal text, the matched text opens with the system
 /// opener using the same hover modifier behavior as `link-url`.
 ///
@@ -1588,17 +1589,15 @@ scrollbar: Scrollbar = .system,
 link: RepeatableLink = .{},
 
 /// Regular expressions used by quick select to find targets in the visible
-/// terminal viewport. Specify this multiple times to add patterns. Bare values
-/// are used as-is; quoted values use Zig string literal syntax. An empty value
-/// clears the configured list. When the list is empty, built-in URL, path, git
-/// SHA, IP address, and UUID patterns apply.
+/// terminal viewport, written as `link` ones are. Specify this multiple times
+/// to add patterns. An empty value clears the configured list. When the list
+/// is empty, built-in URL, path, git SHA, IP address, and UUID patterns apply.
 @"quick-select-patterns": QuickSelectPatterns = .{},
 
 /// ASCII characters used to generate quick-select labels. The value must have
 /// at least two characters, and letters must also be unique after ASCII case
-/// folding. Quote the value with Zig string literal syntax to preserve leading
-/// or trailing spaces. Labels are prefix-free, so a single character could
-/// only ever label one target.
+/// folding. Quote the value to preserve leading or trailing spaces. Labels are
+/// prefix-free, so a single character could only ever label one target.
 @"quick-select-alphabet": QuickSelectAlphabet = .{},
 
 /// Enable URL matching. URLs are matched on hover with control (Linux) or
@@ -6141,6 +6140,40 @@ fn testFormatChanged(alloc: Allocator, cfg: *const Config) ![]u8 {
     const FileFormatter = @import("formatter_file.zig").FileFormatter;
     try buf.writer.print("{f}", .{FileFormatter{ .alloc = alloc, .config = cfg, .changed = true }});
     return try buf.toOwnedSlice();
+}
+
+test "link and quick-select values load from a config file as written, and read back as they are formatted" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var cfg = try testLoadProfileText(alloc,
+        \\link = ^foo\d+$
+        \\link = "^bar\d+ "
+        \\link = "".*""
+        \\quick-select-patterns = "C:\\\w+"
+        \\quick-select-alphabet = "ab "
+        \\
+    );
+    defer cfg.deinit();
+
+    var formatted: std.Io.Writer.Allocating = .init(alloc);
+    defer formatted.deinit();
+    inline for (.{ "link", "quick-select-patterns", "quick-select-alphabet" }) |name| {
+        try formatterpkg.formatEntry(@FieldType(Config, name), name, @field(cfg, name), &formatted.writer);
+    }
+    var again = try testLoadProfileText(alloc, formatted.written());
+    defer again.deinit();
+
+    for ([_]*const Config{ &cfg, &again }) |loaded| {
+        const links = loaded.link.links.items;
+        try testing.expectEqual(@as(usize, 3), links.len);
+        try testing.expectEqualStrings("^foo\\d+$", links[0].regex);
+        try testing.expectEqualStrings("^bar\\d+ ", links[1].regex);
+        try testing.expectEqualStrings("\".*\"", links[2].regex);
+        const patterns = loaded.@"quick-select-patterns".list.items;
+        try testing.expectEqual(@as(usize, 1), patterns.len);
+        try testing.expectEqualStrings("C:\\\\\\w+", patterns[0]);
+        try testing.expectEqualStrings("ab ", loaded.@"quick-select-alphabet".value);
+    }
 }
 
 test "windows-opengl-driver defaults to system and accepts only explicit provider names" {
@@ -11489,31 +11522,10 @@ pub const RepeatableLink = struct {
             return;
         }
 
-        const alloc = allocpkg.default(null);
+        // The config reader takes this pair of quotes off again.
         for (self.links.items) |item| {
-            const value = try std.fmt.allocPrint(
-                alloc,
-                "\"{f}\"",
-                .{std.zig.fmtString(item.regex)},
-            );
-            defer alloc.free(value);
-
-            try formatter.formatEntry([]const u8, value);
+            try formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, item.regex });
         }
-    }
-
-    pub fn parseRegexValue(alloc: Allocator, input: []const u8) ![]const u8 {
-        if (input.len >= 2 and input[0] == '"' and input[input.len - 1] == '"') {
-            var buf: std.Io.Writer.Allocating = .init(alloc);
-            defer buf.deinit();
-
-            const parsed = try std.zig.string_literal.parseWrite(&buf.writer, input);
-            if (parsed == .failure) return error.InvalidValue;
-
-            return try buf.toOwnedSlice();
-        }
-
-        return try alloc.dupe(u8, input);
     }
 
     test "RepeatableLink parseCLI bare regex uses system opener defaults" {
@@ -11533,9 +11545,6 @@ pub const RepeatableLink = struct {
             links.links.items[0].highlight,
         );
 
-        try links.parseCLI(alloc, "\"\"");
-        try testing.expectEqual(@as(usize, 0), links.links.items.len);
-
         try links.parseCLI(alloc, "");
         try testing.expectEqual(@as(usize, 0), links.links.items.len);
     }
@@ -11547,34 +11556,6 @@ pub const RepeatableLink = struct {
 
         var links: Self = .{};
         try testing.expectError(error.ValueRequired, links.parseCLI(arena.allocator(), null));
-    }
-
-    test "RepeatableLink parseCLI treats partially quoted regex values as bare input" {
-        const testing = std.testing;
-        var arena = ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const alloc = arena.allocator();
-
-        var links: Self = .{};
-        try links.parseCLI(alloc, "\"^foo");
-        try links.parseCLI(alloc, "^foo\"");
-
-        try testing.expectEqual(@as(usize, 2), links.links.items.len);
-        try testing.expectEqualStrings("\"^foo", links.links.items[0].regex);
-        try testing.expectEqualStrings("^foo\"", links.links.items[1].regex);
-    }
-
-    test "RepeatableLink parseCLI quoted regex uses Zig string literal escaping" {
-        const testing = std.testing;
-        var arena = ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const alloc = arena.allocator();
-
-        var links: Self = .{};
-        try links.parseCLI(alloc, "\"^foo,\\\\d+$\"");
-
-        try testing.expectEqual(@as(usize, 1), links.links.items.len);
-        try testing.expectEqualStrings("^foo,\\d+$", links.links.items[0].regex);
     }
 
     test "RepeatableLink formatEntry quotes regex values" {
@@ -11613,20 +11594,12 @@ pub const RepeatableLink = struct {
     }
 };
 
-/// Parse a bare or quoted regex list entry. A null result clears the caller's
-/// list, including explicitly empty quoted values.
+/// Copy a regex list entry as it is written. A null result clears the caller's
+/// list.
 fn parseOptionalRegexEntry(alloc: Allocator, input_: ?[]const u8) !?[]const u8 {
-    const input = std.mem.trim(
-        u8,
-        input_ orelse return error.ValueRequired,
-        &std.ascii.whitespace,
-    );
+    const input = input_ orelse return error.ValueRequired;
     if (input.len == 0) return null;
-
-    const regex = try RepeatableLink.parseRegexValue(alloc, input);
-    if (regex.len != 0) return regex;
-    alloc.free(regex);
-    return null;
+    return try alloc.dupe(u8, input);
 }
 
 /// See `quick-select-patterns` for documentation.
@@ -11666,15 +11639,13 @@ pub const QuickSelectPatterns = struct {
             try formatter.formatEntry(void, {});
             return;
         }
-        const alloc = allocpkg.default(null);
+        // The config reader takes this pair of quotes off again.
         for (self.list.items) |item| {
-            const value = try std.fmt.allocPrint(alloc, "\"{f}\"", .{std.zig.fmtString(item)});
-            defer alloc.free(value);
-            try formatter.formatEntry([]const u8, value);
+            try formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, item });
         }
     }
 
-    test "hints: quick select patterns parse bare quoted and clear values" {
+    test "hints: quick select patterns add and clear values" {
         const testing = std.testing;
         var arena = ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -11682,10 +11653,10 @@ pub const QuickSelectPatterns = struct {
         var patterns: Self = .{};
 
         try patterns.parseCLI(alloc, "^foo://bar$");
-        try patterns.parseCLI(alloc, "\"^C:\\\\work$\"");
+        try patterns.parseCLI(alloc, "^C:\\\\work$");
         try testing.expectEqual(@as(usize, 2), patterns.list.items.len);
         try testing.expectEqualStrings("^foo://bar$", patterns.list.items[0]);
-        try testing.expectEqualStrings("^C:\\work$", patterns.list.items[1]);
+        try testing.expectEqualStrings("^C:\\\\work$", patterns.list.items[1]);
 
         try patterns.parseCLI(alloc, "");
         try testing.expectEqual(@as(usize, 0), patterns.list.items.len);
@@ -11736,13 +11707,7 @@ pub const QuickSelectAlphabet = struct {
     value: [:0]const u8 = Self.default,
 
     pub fn parseCLI(self: *Self, alloc: Allocator, input_: ?[]const u8) !void {
-        const input = std.mem.trim(
-            u8,
-            input_ orelse return error.ValueRequired,
-            &std.ascii.whitespace,
-        );
-        const alphabet = try RepeatableLink.parseRegexValue(alloc, input);
-        defer alloc.free(alphabet);
+        const alphabet = input_ orelse return error.ValueRequired;
         validate(alphabet) catch return error.InvalidValue;
         self.value = try alloc.dupeSentinel(u8, alphabet, 0);
     }
@@ -11756,10 +11721,8 @@ pub const QuickSelectAlphabet = struct {
     }
 
     pub fn formatEntry(self: Self, formatter: formatterpkg.EntryFormatter) !void {
-        const alloc = allocpkg.default(null);
-        const value = try std.fmt.allocPrint(alloc, "\"{f}\"", .{std.zig.fmtString(self.value)});
-        defer alloc.free(value);
-        try formatter.formatEntry([]const u8, value);
+        // The config reader takes this pair of quotes off again.
+        try formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, self.value });
     }
 
     test "hints: quick select alphabet validates non-empty unique ASCII" {
@@ -11778,7 +11741,7 @@ pub const QuickSelectAlphabet = struct {
         try testing.expectError(error.InvalidValue, alphabet.parseCLI(arena.allocator(), "aA"));
         try testing.expectError(error.CaseCollidingCharacter, validate("aA"));
         try testing.expectError(error.InvalidValue, alphabet.parseCLI(arena.allocator(), "a\xC3\xA9"));
-        try alphabet.parseCLI(arena.allocator(), "\"ab \"");
+        try alphabet.parseCLI(arena.allocator(), "ab ");
         try testing.expectEqualStrings("ab ", alphabet.value);
     }
 };

@@ -2752,13 +2752,14 @@ Targets are re-checked against the live screen when you act. If the running
 program rewrote a labeled region while the overlay was up, that target is
 ignored, so you only act on what was on screen.
 
-`quick-select-patterns` is repeatable and accepts bare regex values or
-quoted Zig string literals. An empty value clears configured patterns; when
-the configured list is empty, the built-in patterns apply.
+`quick-select-patterns` is repeatable and takes each regex as it is written,
+so a backslash is not doubled. Quotes around the whole value are removed, as
+for every setting. An empty value clears configured patterns; when the
+configured list is empty, the built-in patterns apply.
 `quick-select-alphabet` sets the unique printable ASCII characters used for
 labels. It requires at least two characters and treats ASCII letters that
-differ only by case as duplicates. Use Zig string literal syntax to preserve
-leading or trailing spaces.
+differ only by case as duplicates. Quote the value to preserve leading or
+trailing spaces.
 
 `Ctrl+Shift+X` runs `toggle_copy_mode`. Copy mode starts a selection at the
 terminal cursor when it is visible, or at the bottom edge of a scrolled
