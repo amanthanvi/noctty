@@ -459,6 +459,8 @@ pub const Surface = struct {
     size: apprt.SurfaceSize = .{ .width = 800, .height = 600 },
     cursor_pos: apprt.CursorPos = .{ .x = -1, .y = -1 },
     right_press_consumed: bool = false,
+    /// A press took the mouse capture and no release has given it back.
+    mouse_captured: bool = false,
     title: ?[:0]const u8 = null,
     title_override: ?[:0]const u8 = null,
     tab_title_override: ?[:0]const u8 = null,
@@ -3499,9 +3501,8 @@ pub const Surface = struct {
         // Checking here, at the moment of use, is the only point where "what
         // the user sees" and "what we act on" can be compared.
         if (!self.quickSelectTargetUnchanged(session, index)) {
-            log.warn("quick select target changed under the overlay; ignoring", .{});
             self.closeQuickSelect(true);
-            return;
+            return error.QuickSelectTargetChanged;
         }
 
         // Outside WSL, `/c/x` opens as `C:\x`, as a Ctrl+click on it does.
@@ -4730,6 +4731,10 @@ pub const Surface = struct {
         const button = mouseButtonFromMessage(msg) orelse return true;
         const state = mouseButtonStateFromMessage(msg) orelse return true;
         const mods = mouseModsFromWParam(wParam);
+        if (state == .release) {
+            self.releaseMouseCapture(wParam);
+            if (!self.coreHoldsButton(button)) return true;
+        }
 
         self.cursor_pos = cursorPosFromLParam(lParam);
         if (state == .press) {
@@ -4740,9 +4745,8 @@ pub const Surface = struct {
             if (self.hwnd) |hwnd| {
                 _ = sys.SetFocus(hwnd);
                 _ = sys.SetCapture(hwnd);
+                self.mouse_captured = true;
             }
-        } else {
-            _ = sys.ReleaseCapture();
         }
 
         self.core_surface.cursorPosCallback(self.cursor_pos, mods) catch |err| {
@@ -4768,6 +4772,10 @@ pub const Surface = struct {
             else => return,
         };
         const mods = mouseModsFromWParam(wParam);
+        if (state == .release) {
+            self.releaseMouseCapture(wParam);
+            if (!self.coreHoldsButton(button)) return;
+        }
 
         self.cursor_pos = cursorPosFromLParam(lParam);
         if (state == .press) {
@@ -4775,9 +4783,8 @@ pub const Surface = struct {
             if (self.hwnd) |h| {
                 _ = sys.SetFocus(h);
                 _ = sys.SetCapture(h);
+                self.mouse_captured = true;
             }
-        } else {
-            _ = sys.ReleaseCapture();
         }
 
         self.core_surface.cursorPosCallback(self.cursor_pos, mods) catch |err| {
@@ -4786,6 +4793,42 @@ pub const Surface = struct {
         _ = self.core_surface.mouseButtonCallback(state, button, mods) catch |err| {
             log.err("win32 xbutton callback failed err={} button={} state={}", .{ err, button, state });
         };
+    }
+
+    /// Give back the capture a press took, unless `wParam` says that another
+    /// button is still down: its drag goes on, and its release needs it.
+    fn releaseMouseCapture(self: *Surface, wParam: WPARAM) void {
+        const buttons = c.MK_LBUTTON | c.MK_RBUTTON | c.MK_MBUTTON | c.MK_XBUTTON1 | c.MK_XBUTTON2;
+        if ((wParam & buttons) != 0) return;
+        self.mouse_captured = false;
+        _ = sys.ReleaseCapture();
+    }
+
+    /// Whether the core has a press of `button` and no release. The release of
+    /// a button it does not hold has reached it already (`mouseCaptureLost`).
+    fn coreHoldsButton(self: *const Surface, button: input.MouseButton) bool {
+        return self.core_surface.mouse.click_state[@intCast(@backingInt(button))] == .press;
+    }
+
+    /// Something else took the mouse capture while a button was down: quick
+    /// select's overlay, another application, or the scrollbar when a drag ends
+    /// over it. The release can go there too, so the core gets it now, or it
+    /// would go on dragging with no button down.
+    pub fn mouseCaptureLost(self: *Surface) void {
+        if (!self.mouse_captured) return;
+        self.mouse_captured = false;
+        if (!self.core_initialized) return;
+        // The press was cut short, so its release is no click: it opens no link.
+        const over_link = self.core_surface.mouse.over_link;
+        self.core_surface.mouse.over_link = false;
+        defer self.core_surface.mouse.over_link = over_link;
+        for (0..self.core_surface.mouse.click_state.len) |i| {
+            const button: input.MouseButton = @fromBackingInt(@intCast(i));
+            if (!self.coreHoldsButton(button)) continue;
+            _ = self.core_surface.mouseButtonCallback(.release, button, self.core_surface.mouse.mods) catch |err| {
+                log.err("win32 mouse release on capture loss failed err={} button={}", .{ err, button });
+            };
+        }
     }
 
     pub fn wheelNormalizationContext(self: *const Surface) WheelNormalizationContext {
@@ -5477,10 +5520,9 @@ pub const Surface = struct {
     /// without HTML support) read the fallback.
     ///
     /// If `plain` is provided (core passes both `text/html` and
-    /// `text/plain` when the action is, say, `copy_on_select`), we
-    /// use it verbatim. Otherwise (e.g. explicit
-    /// `copy_to_clipboard:html` which only provides `text/html`),
-    /// we synthesize a plain fallback by stripping HTML tags so
+    /// `text/plain` for a copy of the selection), we use it verbatim.
+    /// Otherwise (a program that wrote `text/html` alone), we
+    /// synthesize a plain fallback by stripping HTML tags so
     /// Notepad etc. get readable text instead of raw markup.
     pub fn writeClipboardHtml(self: *const Surface, html: []const u8, plain: ?[]const u8) !void {
         if (comptime builtin.is_test) return self.writeTestClipboard(html, plain);
@@ -5746,6 +5788,49 @@ test "win32 scrollbar UIA range clamps value and exposes viewport bounds" {
     try std.testing.expectEqual(@as(f64, 80), range.maximum);
     try std.testing.expectEqual(@as(f64, 20), range.large_change);
     try std.testing.expectEqual(@as(f64, 1), range.small_change);
+}
+
+test "win32 a pane that loses the mouse capture gives its core the release" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            try fixture.app.createWindow(default_title);
+            const surface = fixture.newest();
+
+            // What a release reads of the core, which this window's never
+            // started: its teardown must not stop it.
+            const core = &surface.core_surface;
+            var mutex: rendererpkg.StateMutex = .{};
+            core.io.terminal = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{ .cols = 10, .rows = 10 });
+            defer core.io.terminal.deinit(std.testing.allocator);
+            core.renderer_state = .{ .mutex = &mutex, .terminal = &core.io.terminal };
+            core.mouse = .{};
+            core.inspector = null;
+            core.selection_scroll_active = false;
+            core.config.copy_on_select = .none;
+            core.config.mouse_reporting = false;
+            core.config.mouse_shift_capture = .never;
+            surface.core_initialized = true;
+            defer surface.core_initialized = false;
+
+            // A drag, which another button's release leaves its capture.
+            const left: usize = @intCast(@backingInt(input.MouseButton.left));
+            core.mouse.click_state[left] = .press;
+            _ = sys.SetCapture(surface.hwnd.?);
+            defer _ = sys.ReleaseCapture();
+            surface.mouse_captured = true;
+            _ = surface.handleMouseButton(c.WM_RBUTTONUP, c.MK_LBUTTON, 0);
+            try std.testing.expectEqual(surface.hwnd, sys.GetCapture());
+
+            // Then the capture goes to another window, as when quick select
+            // opens.
+            _ = sys.SetCapture(surface.host.?.hwnd.?);
+            try std.testing.expectEqual(input.MouseButtonState.release, core.mouse.click_state[left]);
+        }
+    }.body);
 }
 
 test "win32 a committed Restart Manager close keeps every window through WM_CLOSE and quits them from the message loop" {

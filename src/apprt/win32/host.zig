@@ -4591,10 +4591,9 @@ pub const Host = struct {
         if (index >= self.tabs.items.len) return false;
         const tab = &self.tabs.items[index];
         const surface = tab.focusedSurface() orelse return false;
-        // Delete on a focused background tab destroys the focused button;
-        // the keyboard stays in the tab strip rather than jumping away.
-        const button_focused = index != self.active_tab and
-            tab.button_hwnd != null and sys.GetFocus() == tab.button_hwnd;
+        // Delete on a focused tab destroys the focused button; the keyboard
+        // stays in the tab strip rather than jumping away.
+        const button_focused = tab.button_hwnd != null and sys.GetFocus() == tab.button_hwnd;
         const tab_count = self.tabs.items.len;
         const closed = self.app.closeTab(.{ .surface = surface.core() }, .this) catch |err| {
             log.warn("tab close failed err={}", .{err});
@@ -13815,6 +13814,55 @@ test "win32 moveTab immediately lays out focused tabs and updates numbered label
                     }
                 }
             }
+        }
+    }.body);
+}
+
+test "win32 the tab strip's own keys keep the keyboard on the strip" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.use_integrated_titlebar = true;
+            try app.createWindow(default_title);
+            const first = fixture.newest();
+            const host = first.host.?;
+            for (0..2) |_| app.activateSurface(try app.createWindowSurface(&app.config, default_title, .{ .host_id = first.host_id }));
+            try std.testing.expect(host.activateTabIndex(0));
+            const button = host.tabs.items[0].button_hwnd.?;
+
+            var keys = @as([256]u8, @splat(0));
+            keys[c.VK_CONTROL] = 0x80;
+            const keyboard = win32_input.TestingKeyboard.pin(&keys);
+            defer keyboard.release();
+            // The second Home finds the tab at the edge and moves nothing.
+            _ = sys.SetFocus(button);
+            for ([_]WPARAM{ c.VK_RIGHT, c.VK_END, c.VK_LEFT, c.VK_HOME, c.VK_HOME }, [_]usize{ 1, 2, 1, 0, 0 }) |key, index| {
+                _ = sys.SendMessageW(button, c.WM_KEYDOWN, key, 0);
+                try std.testing.expectEqual(@as(?HWND, button), host.tabs.items[index].button_hwnd);
+                try std.testing.expectEqual(@as(?HWND, button), sys.GetFocus());
+            }
+
+            // Ctrl+Space on another tab does not activate it.
+            const other = host.tabs.items[1].button_hwnd.?;
+            _ = sys.SetFocus(other);
+            _ = sys.SendMessageW(other, c.WM_KEYDOWN, c.VK_SPACE, 0);
+            _ = sys.SendMessageW(other, c.WM_KEYUP, c.VK_SPACE, 0);
+            try std.testing.expectEqual(@as(usize, 0), host.active_tab);
+
+            // Delete closes the active tab, and its repeat closes no other.
+            keyboard.set(&(@as([256]u8, @splat(0))));
+            _ = sys.SetFocus(button);
+            fixture.core_app.deleteSurface(first);
+            _ = sys.SendMessageW(button, c.WM_KEYDOWN, c.VK_DELETE, 0);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+            const next = host.tabs.items[host.active_tab].button_hwnd.?;
+            try std.testing.expectEqual(@as(?HWND, next), sys.GetFocus());
+            _ = sys.SendMessageW(next, c.WM_KEYDOWN, c.VK_DELETE, c.KF_REPEAT);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
         }
     }.body);
 }

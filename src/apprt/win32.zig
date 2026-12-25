@@ -1456,10 +1456,10 @@ pub const RecoveryLedgerLock = struct {
         const file = try sys.dirCreateFileOnce(std.Io.Dir.cwd(), lock_path, .{ .truncate = false, .read = true });
         errdefer file.close(io);
 
-        const deadline = std.Io.Timestamp.now(io, .real).toMilliseconds() + wait_ms;
+        const deadline = std.Io.Timestamp.now(io, .awake).toMilliseconds() + wait_ms;
         while (true) {
             if (try tryLockExclusive(file)) return .{ .file = file };
-            if (std.Io.Timestamp.now(io, .real).toMilliseconds() >= deadline) {
+            if (std.Io.Timestamp.now(io, .awake).toMilliseconds() >= deadline) {
                 file.close(io);
                 return null;
             }
@@ -1678,7 +1678,7 @@ pub fn persistMergedRecoveryReadyAtPath(
     var persisted_attempts: [win32_recovery.max_attempts]win32_recovery.StartupAttempt = undefined;
     @memcpy(persisted_attempts[0..merged.attempts.len], merged.attempts);
     const persisted = persisted_attempts[0..merged.attempts.len];
-    try persistRecoveryRecordAtPath(alloc, path, persisted);
+    try persistRecoveryRecordAtPath(alloc, path, persisted, startup.attempts[startup.count - 1].started_at_unix_ms);
     @memcpy(startup.attempts[0..persisted.len], persisted);
     startup.count = persisted.len;
 }
@@ -1726,7 +1726,7 @@ pub fn markRecoveryAttemptAtPath(
         log.warn("win32 recovery: {s} marker merge failed err={}", .{ @tagName(mark), err });
         return;
     };
-    persistRecoveryRecordAtPath(alloc, path, merged_attempts[0..merged.attempts.len]) catch |err| {
+    persistRecoveryRecordAtPath(alloc, path, merged_attempts[0..merged.attempts.len], target_started_at) catch |err| {
         log.warn("win32 recovery: {s} marker persist failed err={}", .{ @tagName(mark), err });
         return;
     };
@@ -2099,6 +2099,18 @@ test "win32 bounded UTF-8 prefix never splits a codepoint" {
     try std.testing.expectEqual(value.len, utf8PrefixLen(value, value.len + 10));
 }
 
+test "win32 a title too long for the terminal's accessible name is shortened" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var title: [300:0]u8 = undefined;
+    @memset(&title, 'a');
+    title[title.len] = 0;
+    var surface: Surface = .{ .app = undefined, .title = &title };
+    var buf: [256]u8 = undefined;
+    const name = terminalAccessibilityName(&surface, &buf);
+    try std.testing.expectEqual(buf.len, name.len);
+    try std.testing.expect(std.mem.startsWith(u8, name, "Terminal: aaa"));
+}
+
 test "win32 settings save rejects files above the read cap" {
     const alloc = std.testing.allocator;
     var scratch = try save_target.Scratch.init();
@@ -2405,7 +2417,7 @@ fn beginRecoveryStartupAtPath(
     // Attempts are told apart by their start; two launches in one
     // millisecond must not share one.
     const started_at = if (record.attempts.len > 0)
-        @max(now, record.attempts[record.attempts.len - 1].started_at_unix_ms + 1)
+        @max(now, record.attempts[record.attempts.len - 1].started_at_unix_ms +| 1)
     else
         now;
     const appended = win32_recovery.appendBounded(
@@ -2417,7 +2429,7 @@ fn beginRecoveryStartupAtPath(
         return result;
     };
     result.count = appended.attempts.len;
-    persistRecoveryRecordAtPath(alloc, path, result.attempts[0..result.count]) catch |err| {
+    persistRecoveryRecordAtPath(alloc, path, result.attempts[0..result.count], started_at) catch |err| {
         log.warn("win32 recovery: startup marker persist failed err={}", .{err});
         return result;
     };
@@ -2429,10 +2441,14 @@ fn beginRecoveryStartupAtPath(
     return result;
 }
 
+/// `own_started_at_unix_ms` names this launch's attempt in `attempts`, where
+/// another instance's later start can follow it: a failed write is recorded
+/// on that one.
 fn persistRecoveryRecordAtPath(
     alloc: Allocator,
     path: []const u8,
     attempts: []win32_recovery.StartupAttempt,
+    own_started_at_unix_ms: u64,
 ) !void {
     try makeParentDirAbsolute(path);
     const encoded = try win32_recovery.encodeAlloc(alloc, .{ .attempts = attempts });
@@ -2462,7 +2478,7 @@ fn persistRecoveryRecordAtPath(
         &atomic_failure,
     ) catch |err| {
         if (atomic_failure) |failure| {
-            recordRecoveryPersistFailure(attempts, failure.move_error);
+            recordRecoveryPersistFailure(attempts, own_started_at_unix_ms, failure.move_error);
             retainRecoveryPersistDiagnosis(
                 alloc,
                 temporary_path,
@@ -2475,7 +2491,7 @@ fn persistRecoveryRecordAtPath(
     switch (disposition) {
         .atomic => {},
         .in_place => |failure| {
-            recordRecoveryPersistFailure(attempts, failure.move_error);
+            recordRecoveryPersistFailure(attempts, own_started_at_unix_ms, failure.move_error);
             const diagnosed = try win32_recovery.encodeAlloc(alloc, .{ .attempts = attempts });
             defer alloc.free(diagnosed);
             win32_session_persistence.writeFileInPlace(path, diagnosed) catch |err| {
@@ -2493,12 +2509,15 @@ fn persistRecoveryRecordAtPath(
 
 fn recordRecoveryPersistFailure(
     attempts: []win32_recovery.StartupAttempt,
+    own_started_at_unix_ms: u64,
     raw_win32_error: u32,
 ) void {
-    if (attempts.len == 0) return;
-    const latest = &attempts[attempts.len - 1];
-    if (latest.ready_at_unix_ms != null) latest.phase = .ready_persist_failed;
-    latest.last_win32_error = raw_win32_error;
+    for (attempts) |*attempt| {
+        if (attempt.started_at_unix_ms != own_started_at_unix_ms) continue;
+        if (attempt.ready_at_unix_ms != null) attempt.phase = .ready_persist_failed;
+        attempt.last_win32_error = raw_win32_error;
+        return;
+    }
 }
 
 fn retainRecoveryPersistDiagnosis(
@@ -2507,18 +2526,19 @@ fn retainRecoveryPersistDiagnosis(
     pending_path: []const u8,
     attempts: []const win32_recovery.StartupAttempt,
 ) void {
+    // Drop the now-dead `.tmp-` source first: no startup deletes one, so a
+    // failure below must not leave it behind.
+    win32_session_persistence.deleteFileIfPresent(temporary_path) catch |err| {
+        log.warn("win32 recovery: dead replacement source cleanup failed err={}", .{err});
+    };
     const diagnosed = win32_recovery.encodeAlloc(alloc, .{ .attempts = attempts }) catch return;
     defer alloc.free(diagnosed);
     // Publish under `.pending-`, not the replacement source. The write has
     // already failed, so this record is inert: no process will ever hand it
     // to ReplaceFileW, which makes it safe for a concurrent startup to fold
-    // and delete. Then drop the now-dead `.tmp-` source so it does not leak.
+    // and delete.
     win32_session_persistence.writeFileInPlace(pending_path, diagnosed) catch |err| {
         log.warn("win32 recovery: retained diagnosis persist failed err={}", .{err});
-        return;
-    };
-    win32_session_persistence.deleteFileIfPresent(temporary_path) catch |err| {
-        log.warn("win32 recovery: dead replacement source cleanup failed err={}", .{err});
     };
 }
 
@@ -3476,11 +3496,11 @@ fn updateStageFailureMessage(alloc: Allocator, err: anyerror) ![]u8 {
         => "the signed portable payload manifest does not cover exactly the extracted files",
         error.PortablePayloadManifestMismatch => "a portable payload file did not match the signed manifest",
         error.PortableUpdateTransactionActive => "another portable apply or rollback transaction is active",
-        error.InstallerChecksumMissing => "SHA256SUMS.txt does not include the selected Windows asset",
-        error.InvalidChecksum => "SHA256SUMS.txt contains an invalid checksum",
+        error.InstallerChecksumMissing => "the checksum file does not include the selected Windows asset",
+        error.InvalidChecksum => "the checksum file contains an invalid checksum",
         error.InstallerVersionInfoUnavailable => "the installer VersionInfo block was missing or unreadable",
         error.InstallerVersionMismatch => "the signed binary version differs from the release feed",
-        error.InstallerChecksumMismatch => "the downloaded Windows asset did not match SHA256SUMS.txt",
+        error.InstallerChecksumMismatch => "the downloaded Windows asset did not match the checksum file",
         error.InvalidAuthenticodeSignature => "an executable Authenticode signature could not be trusted",
         error.UntrustedConPtyRedistributable => "a bundled ConPTY file did not match its pinned SHA-256",
         error.UnsafePortableArchiveEntry => "the portable ZIP contains an unsafe path",
@@ -5056,7 +5076,7 @@ fn nextTitleUnit(title: []const u8, i: usize) TitleUnit {
     const len = std.unicode.utf8ByteSequenceLength(title[i]) catch {
         return .{ .keep = "", .next = i + 1 };
     };
-    if (i + len > title.len) return .{ .keep = "", .next = title.len };
+    if (i + len > title.len) return .{ .keep = "", .next = i + 1 };
 
     const seq = title[i .. i + len];
     const cp = std.unicode.utf8Decode(seq) catch {
@@ -5752,6 +5772,7 @@ pub fn quickSelectInvokeRowThunk(ctx: *anyopaque, index: usize) bool {
     const surface: *Surface = @ptrCast(@alignCast(ctx));
     surface.fireQuickSelect(index, false, false) catch |err| {
         log.warn("quick select UIA action failed err={}", .{err});
+        return false;
     };
     return true;
 }
@@ -12610,9 +12631,10 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                             // Activating a tab moves focus into its
                             // terminal, which is what Enter on a tab
                             // should do. Arrow/Home/End navigation must
-                            // not: it activates as it moves, so focus is
-                            // pulled back to the strip afterwards or the
-                            // next arrow press would go to the PTY.
+                            // not, nor moving the tab with Ctrl: it
+                            // activates as it moves, so focus is pulled
+                            // back to the strip afterwards or the next
+                            // arrow press would go to the PTY.
                             .activate => {
                                 _ = v.activateTabIndex(index);
                                 return 0;
@@ -12641,6 +12663,7 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                 if (v.activateTabIndex(index)) {
                                     if (v.activeSurface()) |surface| {
                                         runUiActionOrLog("tab key move previous failed", v.app.moveTab(.{ .surface = surface.core() }, .{ .amount = -1 }));
+                                        v.restoreTabStripFocus();
                                         return 0;
                                     }
                                 }
@@ -12649,6 +12672,7 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                 if (v.activateTabIndex(index)) {
                                     if (v.activeSurface()) |surface| {
                                         runUiActionOrLog("tab key move next failed", v.app.moveTab(.{ .surface = surface.core() }, .{ .amount = 1 }));
+                                        v.restoreTabStripFocus();
                                         return 0;
                                     }
                                 }
@@ -12660,6 +12684,7 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                         if (amount != 0) {
                                             runUiActionOrLog("tab key move first failed", v.app.moveTab(.{ .surface = surface.core() }, .{ .amount = amount }));
                                         }
+                                        v.restoreTabStripFocus();
                                         return 0;
                                     }
                                 }
@@ -12671,6 +12696,7 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                         if (amount != 0) {
                                             runUiActionOrLog("tab key move last failed", v.app.moveTab(.{ .surface = surface.core() }, .{ .amount = amount }));
                                         }
+                                        v.restoreTabStripFocus();
                                         return 0;
                                     }
                                 }
@@ -12683,10 +12709,17 @@ pub fn tabButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) call
                                     }
                                 }
                             },
+                            // One tab a press: the focus moves on to the
+                            // next tab, and a held Delete repeats there.
                             .close => {
-                                if (v.closeTabFromStrip(index)) return 0;
+                                if ((lParamBits(lParam) & c.KF_REPEAT) != 0 or
+                                    v.closeTabFromStrip(index)) return 0;
                             },
                         }
+                    } else if (wParam == c.VK_SPACE) {
+                        // The BUTTON class clicks on Space whatever is held
+                        // with it, and a click activates the tab.
+                        return 0;
                     }
                 },
                 // Shift+F10 is a system key, so it arrives here and not as a
@@ -14044,7 +14077,7 @@ pub fn writeImeWindowFormsTrace(
 
     const io = global.io();
     const file = std.Io.Dir.createFileAbsolute(io, trace_path, .{ .truncate = true }) catch |err| {
-        log.warn("win32 IME form trace create failed path={s} err={}", .{ trace_path, err });
+        log.warn("win32 IME form trace create failed path={f} err={}", .{ internal_os.redact.bytes(trace_path), err });
         return;
     };
     defer file.close(io);
@@ -14091,11 +14124,11 @@ pub fn writeImeWindowFormsTrace(
             },
         },
     }, .{})}) catch |err| {
-        log.warn("win32 IME form trace write failed path={s} err={}", .{ trace_path, err });
+        log.warn("win32 IME form trace write failed path={f} err={}", .{ internal_os.redact.bytes(trace_path), err });
         return;
     };
     stream.flush() catch |err| {
-        log.warn("win32 IME form trace flush failed path={s} err={}", .{ trace_path, err });
+        log.warn("win32 IME form trace flush failed path={f} err={}", .{ internal_os.redact.bytes(trace_path), err });
         return;
     };
 }
@@ -14385,7 +14418,9 @@ pub fn windowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callcon
             if (surface) |v| {
                 v.deferred_char.clear();
                 v.ime_composing = false;
-                v.core_surface.preeditCallback(null) catch {};
+                // A closing pane can lose the focus, and with it the
+                // composition, once its core is gone.
+                if (v.core_initialized) v.core_surface.preeditCallback(null) catch {};
             }
             return 0;
         },
@@ -14566,7 +14601,11 @@ pub fn windowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callcon
         },
 
         c.WM_CAPTURECHANGED => {
-            if (surface) |v| v.handleScrollbarCaptureChanged();
+            if (surface) |v| {
+                v.handleScrollbarCaptureChanged();
+                // A second button's press takes the capture again.
+                if (lParamBits(lParam) != @intFromPtr(hwnd)) v.mouseCaptureLost();
+            }
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
 
@@ -14745,7 +14784,9 @@ pub fn terminalAccessibilityHwnd(ctx: *anyopaque) ?HWND {
 pub fn terminalAccessibilityName(ctx: *anyopaque, buf: []u8) []const u8 {
     const surface: *Surface = @ptrCast(@alignCast(ctx));
     const title = surface.effectiveTitle() orelse "Terminal";
-    return std.fmt.bufPrint(buf, "Terminal: {s}", .{title}) catch "Terminal";
+    // A title too long for `buf` keeps its start.
+    const shown = title[0..utf8PrefixLen(title, buf.len -| "Terminal: ".len)];
+    return std.fmt.bufPrint(buf, "Terminal: {s}", .{shown}) catch "Terminal";
 }
 
 pub fn terminalAccessibilityFocused(ctx: *anyopaque) bool {
@@ -25373,6 +25414,12 @@ test "win32 title sanitizing strips control bytes from IPC and OSC titles" {
         defer alloc.free(out);
         try std.testing.expectEqualStrings("ab", out);
     }
+    // A lead byte that claims more than is left takes no valid text with it.
+    {
+        const out = (try sanitizeTitleAlloc(alloc, "R\xe9o")).?;
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("Ro", out);
+    }
 
     // A dropped unit never stalls the scan.
     {
@@ -26934,6 +26981,13 @@ test "win32 recovery startup keeps a newer build's history and counts one with a
     try std.testing.expectEqual(win32_recovery.Decision.safe_mode, counted.decision);
     try std.testing.expectEqual(@as(usize, 4), counted.count);
 
+    // A damaged history can hold the largest start there is.
+    try win32_session_persistence.writeFileInPlace(target,
+        \\{"schema_version":1,"attempts":[{"started_at_unix_ms":18446744073709551615}]}
+    );
+    const saturated = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 400, recovery_ledger_lock_wait_ms);
+    try std.testing.expectEqual(@as(usize, 2), saturated.count);
+
     // A newer schema is read as empty and left byte for byte as it was.
     const newer =
         \\{"schema_version":2,"attempts":[{"started_at_unix_ms":100,"phase":"init","where":"x"}],"hist":{}}
@@ -27328,8 +27382,10 @@ test "win32 recovery fallback failure is consumed by next startup" {
             .ready_at_unix_ms = 150,
             .phase = .ready,
         },
+        // Another instance started before this one was ready.
+        .{ .started_at_unix_ms = 120 },
     };
-    if (persistRecoveryRecordAtPath(std.testing.allocator, target, &ready_attempts)) {
+    if (persistRecoveryRecordAtPath(std.testing.allocator, target, &ready_attempts, 100)) {
         _ = windows.CloseHandle(held);
         return error.TestExpectedError;
     } else |_| {
@@ -27337,13 +27393,21 @@ test "win32 recovery fallback failure is consumed by next startup" {
     }
     try std.testing.expectEqual(win32_recovery.StartupPhase.ready_persist_failed, ready_attempts[0].phase);
     try std.testing.expect(ready_attempts[0].last_win32_error != null);
+    try std.testing.expectEqual(@as(?u32, null), ready_attempts[1].last_win32_error);
 
     const startup = beginRecoveryStartupAtPath(std.testing.allocator, target, null, 200, recovery_ledger_lock_wait_ms);
     try std.testing.expectEqual(win32_recovery.Decision.normal, startup.decision);
-    try std.testing.expectEqual(@as(usize, 2), startup.count);
+    try std.testing.expectEqual(@as(usize, 3), startup.count);
     try std.testing.expectEqual(@as(?u64, 150), startup.attempts[0].ready_at_unix_ms);
     try std.testing.expectEqual(win32_recovery.StartupPhase.ready_persist_failed, startup.attempts[0].phase);
     try std.testing.expect(startup.attempts[0].last_win32_error != null);
+
+    // The writer drops its replacement source even when the `.pending-` record
+    // cannot be written: here its path is a directory.
+    const temporary = try std.mem.concat(std.testing.allocator, u8, &.{ target, ".tmp-dead-beef" });
+    defer std.testing.allocator.free(temporary);
+    try win32_session_persistence.writeFileInPlace(temporary, disk_json);
+    retainRecoveryPersistDiagnosis(std.testing.allocator, temporary, root, &ready_attempts);
 
     // The dead replacement source is dropped by the writer, and the folded
     // `.pending-` diagnosis is dropped by the next startup: no leftovers.
@@ -27428,7 +27492,7 @@ test "win32 recovery ready-write failure before atomic replace leaves nothing fo
     // spend a retry rather than treat the launch as resolved. The identity of
     // the error is not the contract — which one Windows reports for a path
     // under a regular file is its business — only that it is not swallowed.
-    if (persistRecoveryRecordAtPath(std.testing.allocator, target, &ready)) {
+    if (persistRecoveryRecordAtPath(std.testing.allocator, target, &ready, 100)) {
         return error.TestExpectedError;
     } else |_| {}
 

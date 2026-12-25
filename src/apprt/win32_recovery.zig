@@ -347,11 +347,14 @@ fn findAttempt(attempts: []StartupAttempt, started_at_unix_ms: u64) error{Target
 }
 
 /// The unresolved attempts that count toward safe mode, newest first. The walk
-/// stops at the first ready attempt, future timestamp, or attempt older than
-/// the policy window, which keeps old isolated crashes from accumulating
-/// forever. An attempt that gave up because OpenGL could not start is passed
-/// over: it is no evidence for safe mode, and it does not end a streak of
-/// failures that are.
+/// stops at the first ready attempt or attempt older than the policy window,
+/// which keeps old isolated crashes from accumulating forever. A start ahead
+/// of the clock counts as recent: every launch after the clock was set back
+/// starts past the one before it (win32.zig `beginRecoveryStartupAtPath`), so
+/// ending the walk there would hide a crash loop until the clock catches up.
+/// An attempt that gave up because OpenGL could not start is passed over: it
+/// is no evidence for safe mode, and it does not end a streak of failures
+/// that are.
 const RecentFailures = struct {
     attempts: []const StartupAttempt,
     now_unix_ms: u64,
@@ -365,8 +368,7 @@ const RecentFailures = struct {
         while (self.attempts.len > 0) {
             const attempt = self.attempts[self.attempts.len - 1];
             if (attempt.ready_at_unix_ms != null) break;
-            if (attempt.started_at_unix_ms > self.now_unix_ms) break;
-            if (self.now_unix_ms - attempt.started_at_unix_ms > self.max_age_ms) break;
+            if (self.now_unix_ms -| attempt.started_at_unix_ms > self.max_age_ms) break;
             self.attempts.len -= 1;
             if (attempt.opengl_unavailable_at_unix_ms == null) return attempt;
         }
@@ -705,11 +707,12 @@ test "win32 recovery never counts a start that failed for want of OpenGL" {
     var ready_behind = crashes_around;
     ready_behind[1].ready_at_unix_ms = 220;
     try std.testing.expectEqual(@as(usize, 2), recentFailureCount(.{ .attempts = &ready_behind }, 600, 1_000));
-    // An attempt exactly at the window's edge still counts; one past it, or
-    // one ahead of the clock, ends the walk even behind a skipped attempt.
+    // An attempt exactly at the window's edge still counts; one past it ends
+    // the walk even behind a skipped attempt.
     try std.testing.expectEqual(@as(usize, 3), recentFailureCount(.{ .attempts = &crashes_around }, 1_100, 1_000));
     try std.testing.expectEqual(@as(usize, 2), recentFailureCount(.{ .attempts = &crashes_around }, 1_101, 1_000));
-    try std.testing.expectEqual(@as(usize, 0), recentFailureCount(.{ .attempts = &crashes_around }, 450, 1_000));
+    // With the clock set back behind them, all three still count.
+    try std.testing.expectEqual(@as(usize, 3), recentFailureCount(.{ .attempts = &crashes_around }, 50, 1_000));
     try std.testing.expectEqual(Decision.normal, decide(.{ .attempts = &crashes_around }, 600, .{ .failure_threshold = 0 }));
 }
 
