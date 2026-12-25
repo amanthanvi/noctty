@@ -1793,7 +1793,23 @@ pub fn preflightPortableUpdateStartup(
         setPortableFailureEnvironment(alloc, error.StagedKindMismatch) catch {};
         return false;
     }
-    var layout = try portableStageLayout(alloc, state_path, &state);
+    // The recorded paths are absolute, so they stop matching when the portable
+    // folder moves or its drive gets another letter.
+    var layout = portableStageLayout(alloc, state_path, &state) catch |err| switch (phase) {
+        .pending => {
+            _ = abandonPendingPortableApply(alloc, state_path, portable_root) catch false;
+            setPortableFailureEnvironment(alloc, err) catch {};
+            return false;
+        },
+        // The update is complete; only its cleanup was left.
+        .confirmed => {
+            finalizePortableConfirmation(alloc, state_path) catch |cleanup_err| {
+                log.warn("portable update confirmation cleanup deferred err={}", .{cleanup_err});
+            };
+            return false;
+        },
+        .swapped, .rollback => return err,
+    };
     defer layout.deinit(alloc);
 
     const env_token = update_util.processEnviron().getAlloc(alloc, portable_confirmation_env) catch null;
@@ -1896,7 +1912,7 @@ pub fn takePortableUpdateFailure(alloc: Allocator) !?[]u8 {
 fn setPortableFailureEnvironment(alloc: Allocator, err: anyerror) !void {
     const value = try alloc.dupeSentinel(u8, @errorName(err), 0);
     defer alloc.free(value);
-    if (internal_os.setenv(portable_failure_env, value) < 0) return error.EnvironmentUpdateFailed;
+    if (internal_os.setenv(portable_failure_env, value) != 0) return error.EnvironmentUpdateFailed;
 }
 
 pub fn confirmPortableUpdateStartup(
@@ -2207,7 +2223,7 @@ fn abandonPendingPortableApply(
     defer state_lock.close(updateIo());
     var state = try loadState(alloc, state_path);
     defer state.deinit(alloc);
-    if (state.staged_kind != .portable or state.portable_apply_phase != .pending) return false;
+    if (state.portable_apply_phase != .pending) return false;
     state.portable_apply_phase = null;
     state.apply_requested_at = 0;
     clearOptionalOwned(alloc, &state.portable_confirmation_token);
@@ -2389,26 +2405,33 @@ fn finalizePortableConfirmation(alloc: Allocator, state_path: []const u8) !void 
         var state = try loadState(alloc, state_path);
         defer state.deinit(alloc);
         if (state.portable_apply_phase != .confirmed) return;
-        var layout = try portableStageLayout(alloc, state_path, &state);
-        defer layout.deinit(alloc);
-        try validatePortableStageDirectory(alloc, layout.stage_dir);
-        const backup = try alloc.dupe(u8, layout.backup_path);
-        errdefer alloc.free(backup);
-        const displaced = try alloc.dupe(u8, layout.displaced_path);
-        cleanup_paths = .{ .backup = backup, .displaced = displaced };
+        if (portableStageLayout(alloc, state_path, &state)) |found| {
+            var layout = found;
+            defer layout.deinit(alloc);
+            try validatePortableStageDirectory(alloc, layout.stage_dir);
+            const backup = try alloc.dupe(u8, layout.backup_path);
+            errdefer alloc.free(backup);
+            const displaced = try alloc.dupe(u8, layout.displaced_path);
+            cleanup_paths = .{ .backup = backup, .displaced = displaced };
+        } else |err| switch (err) {
+            // The portable folder moved after the update. The next download
+            // deletes what the update left (`pruneObsoleteStageDirectories`).
+            error.InvalidPortableUpdatePath => {},
+            else => return err,
+        }
         clearStagedPortableState(alloc, &state);
         try saveState(state_path, &state);
     }
-    const paths = cleanup_paths.?;
+    const paths = cleanup_paths orelse return;
     cleanupPortableRecoveryPaths(paths.backup, paths.displaced);
 }
 
 fn cleanupPortableRecoveryPaths(backup_path: []const u8, displaced_path: []const u8) void {
     portable_apply.cleanupBackup(backup_path) catch |err| {
-        log.warn("portable update backup cleanup failed path={s} err={}", .{ backup_path, err });
+        log.warn("portable update backup cleanup failed err={}", .{err});
     };
     portable_apply.cleanupUpdatePath(displaced_path) catch |err| {
-        log.warn("portable update displaced cleanup failed path={s} err={}", .{ displaced_path, err });
+        log.warn("portable update displaced cleanup failed err={}", .{err});
     };
 }
 
@@ -5674,22 +5697,25 @@ test "portable pre-swap failure clears pending intent" {
     defer alloc.free(install_root);
     const state_path = try std.fs.path.join(alloc, &.{ install_root, "update-state.json" });
     defer alloc.free(state_path);
-    var state: State = .{
-        .staged_version = try alloc.dupe(u8, "1.3.200"),
-        .staged_kind = .portable,
-        .portable_apply_phase = .pending,
-        .portable_confirmation_token = try alloc.dupe(u8, "token"),
-        .apply_requested_at = 123,
-    };
-    defer state.deinit(alloc);
-    try saveState(state_path, &state);
+    // A damaged state file can name another kind, or none, beside the phase.
+    for ([_]?portable_apply.StagedKind{ .portable, .installer, null }) |kind| {
+        var state: State = .{
+            .staged_version = try alloc.dupe(u8, "1.3.200"),
+            .staged_kind = kind,
+            .portable_apply_phase = .pending,
+            .portable_confirmation_token = try alloc.dupe(u8, "token"),
+            .apply_requested_at = 123,
+        };
+        defer state.deinit(alloc);
+        try saveState(state_path, &state);
 
-    try std.testing.expect(try abandonPendingPortableApply(alloc, state_path, install_root));
-    var loaded = try loadState(alloc, state_path);
-    defer loaded.deinit(alloc);
-    try std.testing.expect(loaded.portable_apply_phase == null);
-    try std.testing.expect(loaded.portable_confirmation_token == null);
-    try std.testing.expectEqual(@as(i64, 0), loaded.apply_requested_at);
+        try std.testing.expect(try abandonPendingPortableApply(alloc, state_path, install_root));
+        var loaded = try loadState(alloc, state_path);
+        defer loaded.deinit(alloc);
+        try std.testing.expect(loaded.portable_apply_phase == null);
+        try std.testing.expect(loaded.portable_confirmation_token == null);
+        try std.testing.expectEqual(@as(i64, 0), loaded.apply_requested_at);
+    }
 }
 
 test "portable recovery abandons stranded swapped transaction" {
@@ -5899,6 +5925,34 @@ test "confirmed portable cleanup failure cannot rearm startup gating" {
     try std.testing.expect(loaded.staged_kind == null);
     try std.Io.Dir.accessAbsolute(std.testing.io, held_path, .{});
     try std.Io.Dir.accessAbsolute(std.testing.io, displaced_held_path, .{});
+}
+
+test "a portable copy moved after its update forgets the finished update" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const state_path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
+    defer alloc.free(state_path);
+    var state: State = .{
+        .staged_version = try alloc.dupe(u8, "1.3.200"),
+        .staged_kind = .portable,
+        .staged_portable_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\noctty.zip"),
+        .staged_payload_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\payload\\noctty"),
+        .portable_apply_phase = .confirmed,
+        .portable_backup_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\backup"),
+    };
+    defer state.deinit(alloc);
+    try saveState(state_path, &state);
+
+    try finalizePortableConfirmation(alloc, state_path);
+
+    var loaded = try loadState(alloc, state_path);
+    defer loaded.deinit(alloc);
+    try std.testing.expect(loaded.portable_apply_phase == null);
+    try std.testing.expect(loaded.staged_version == null);
 }
 
 test "portable relaunch replays original argv" {
@@ -6364,7 +6418,7 @@ test "stage children are created only where they were named" {
     const link_target = try std.fs.path.join(alloc, &.{ outside_root, "victim.bin" });
     defer alloc.free(link_target);
     std.Io.Dir.symLinkAbsolute(std.testing.io, link_target, link_path, .{}) catch |err| switch (err) {
-        error.AccessDenied, error.PermissionDenied => return,
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
         else => return err,
     };
     try std.testing.expectError(
@@ -6386,7 +6440,7 @@ test "download refuses a stage directory that is not the directory it named" {
     const stage_link = try std.fs.path.join(alloc, &.{ root, "stage" });
     defer alloc.free(stage_link);
     std.Io.Dir.symLinkAbsolute(std.testing.io, outside_root, stage_link, .{ .is_directory = true }) catch |err| switch (err) {
-        error.AccessDenied, error.PermissionDenied => return,
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
         else => return err,
     };
     const dest = try std.fs.path.join(alloc, &.{ stage_link, "setup.exe" });

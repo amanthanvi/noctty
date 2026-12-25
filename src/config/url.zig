@@ -187,18 +187,21 @@ const win_drive_root =
     \\(?<![\w\\/])(?<!\w@)[A-Za-z]:[\\/]
 ;
 
-// `\\.\pipe` and `\\?\C:` are device paths, not shares.
+// `\\.\pipe` and `\\?\C:` are device paths, not shares. The `$` is for
+// `\\wsl$`, one of the two names WSL shares a distribution's files under.
 const win_unc_root =
-    \\(?<![\w\\/])\\\\(?![.?]\\)[A-Za-z0-9._-]+\\
+    \\(?<![\w\\/])\\\\(?![.?]\\)[A-Za-z0-9._-]+\$?\\
 ;
 
-// The quotes tell where a path with spaces ends, whatever follows them.
+// The quotes tell where a path with spaces ends, whatever follows them. An
+// apostrophe with a word character after it belongs to a name (`O'Brien`) and
+// does not close a single-quoted path.
 const win_quoted_root =
     "(?:" ++ win_drive_root ++ "|" ++ win_unc_root ++ "|\\.\\.?\\\\)";
 
 const windows_quoted_path =
     "(?<=\")" ++ win_quoted_root ++ "[^\"\\x00-\\x1f<>|?*]+(?=\")" ++
-    "|(?<=')" ++ win_quoted_root ++ "[^'\\x00-\\x1f<>|?*]+(?=')";
+    "|(?<=')" ++ win_quoted_root ++ "[^'\\x00-\\x1f<>|?*]+(?:'(?=\\w)[^'\\x00-\\x1f<>|?*]+)*(?=')";
 
 const windows_drive_path =
     win_drive_root ++ win_path_tail;
@@ -706,7 +709,10 @@ fn allMatches(
     while (offset < input.len) {
         var reg: oni.Region = .{};
         defer reg.deinit();
-        _ = re.searchAdvanced(input, offset, input.len, &reg, .{}) catch break;
+        _ = re.searchAdvanced(input, offset, input.len, &reg, .{}) catch |err| switch (err) {
+            error.Mismatch => break,
+            else => return err,
+        };
         const start: usize = @intCast(reg.starts()[0]);
         const end: usize = @intCast(reg.ends()[0]);
         if (end <= start) break;
@@ -791,6 +797,11 @@ test "url regex Windows paths" {
             .input = "'C:\\Program Files\\x\\y.exe' is not recognized as an internal or external command",
             .expect = &.{"C:\\Program Files\\x\\y.exe"},
         },
+        .{
+            .input = "'C:\\Users\\O'Brien\\my tool.exe' is not recognized as an internal or external command",
+            .expect = &.{"C:\\Users\\O'Brien\\my tool.exe"},
+        },
+        .{ .input = "['C:\\a b.txt', 'C:\\c d.txt']", .expect = &.{ "C:\\a b.txt", "C:\\c d.txt" } },
         .{ .input = "open \"C:\\my docs\\a b.txt\" now", .expect = &.{"C:\\my docs\\a b.txt"} },
         .{ .input = "'.\\folder' is here", .expect = &.{".\\folder"} },
         .{ .input = "open \".\\my docs\\a b.txt\" now", .expect = &.{".\\my docs\\a b.txt"} },
@@ -806,6 +817,7 @@ test "url regex Windows paths" {
         .{ .input = "error in src\\config\\url.zig here", .expect = &.{"src\\config\\url.zig"} },
         // Network shares.
         .{ .input = "\\\\server\\share\\dir\\f.txt end", .expect = &.{"\\\\server\\share\\dir\\f.txt"} },
+        .{ .input = "\\\\wsl$\\Ubuntu\\home\\me\\a.txt end", .expect = &.{"\\\\wsl$\\Ubuntu\\home\\me\\a.txt"} },
         // A drive path is never read as the rooted path after its colon.
         .{ .input = "C:/x", .expect = &.{"C:/x"} },
     };

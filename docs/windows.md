@@ -837,7 +837,8 @@ by itself. To make one of them what new tabs open, write
   folder also hold for a split of the profile, though a split still takes its
   source pane's folder when `split-inherit-working-directory` is on. For a
   profile that runs `wsl.exe`, home is the Linux home folder (`--cd ~`), as
-  for a detected WSL profile. `inherit` follows the current tab's folder where
+  for a detected WSL profile. A `--cd` in the profile's own line wins over
+  home, but not over a folder. `inherit` follows the current tab's folder where
   the `*-inherit-working-directory` settings allow it. With no tab to follow,
   the `working-directory` setting decides (by default, the folder noctty was
   started from).
@@ -1079,12 +1080,12 @@ What a new terminal runs, highest first:
 Safe mode reads none of your config, so it never runs a default profile.
 `default-profile`, `profile-order` and `profile-hidden` are not accepted from
 a second `noctty` that hands its arguments to a running one (single-instance
-forwarding). On the command line, `default-profile`, `command` and
-`initial-command` win over those lines in a file included with
-`config-file`, which is otherwise read after the command line. A command-line
-`command` or `initial-command` that is refused (`--command=direct:`) is
-reported and ignored, so the last value the command line gave that is
-accepted is the one that wins. `-e` wins over those lines too, with or
+forwarding). On the command line, `default-profile`, `command`,
+`initial-command` and `single-instance` win over those lines in a file
+included with `config-file`, which is otherwise read after the command line. A
+command-line `command` or `initial-command` that is refused
+(`--command=direct:`) is reported and ignored, so the last value the command
+line gave that is accepted is the one that wins. `-e` wins over those lines too, with or
 without a theme: its command and the settings it implies are applied again
 once every config file has been read. An `-e` with nothing after it is
 refused and changes nothing. A launch that names a
@@ -2756,13 +2757,14 @@ Targets are re-checked against the live screen when you act. If the running
 program rewrote a labeled region while the overlay was up, that target is
 ignored, so you only act on what was on screen.
 
-`quick-select-patterns` is repeatable and accepts bare regex values or
-quoted Zig string literals. An empty value clears configured patterns; when
-the configured list is empty, the built-in patterns apply.
+`quick-select-patterns` is repeatable and takes each regex as it is written,
+so a backslash is not doubled. Quotes around the whole value are removed, as
+for every setting. An empty value clears configured patterns; when the
+configured list is empty, the built-in patterns apply.
 `quick-select-alphabet` sets the unique printable ASCII characters used for
 labels. It requires at least two characters and treats ASCII letters that
-differ only by case as duplicates. Use Zig string literal syntax to preserve
-leading or trailing spaces.
+differ only by case as duplicates. Quote the value to preserve leading or
+trailing spaces.
 
 `Ctrl+Shift+X` runs `toggle_copy_mode`. Copy mode starts a selection at the
 terminal cursor when it is visible, or at the bottom edge of a scrolled
@@ -3066,7 +3068,9 @@ refused by default.
 `--working-directory` accepts `home`, `inherit`, `~/...`, or a drive-letter
 absolute path. UNC paths are refused so the running instance never
 authenticates to a remote SMB host; this is a syntax check, so a mapped
-drive or junction can still resolve off-box.
+drive or junction can still resolve off-box. `noctty +new-window` run in a
+network folder leaves that folder out and says so, and the window opens where
+a new window normally does.
 
 A normal launch while an instance is running drops any argument the instance
 would refuse, logs a warning, and forwards the rest so you still get a

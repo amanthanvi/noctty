@@ -23,14 +23,25 @@ export module ghostty {
     if (has_feature "ssh-terminfo") {
       let ghostty = ($env.GHOSTTY_BIN_DIR? | default "") | path join "noctty"
 
+      # The fallback is built whether or not it is used, and Windows sets
+      # USERNAME instead of USER.
       let ssh_cfg = ^ssh -G ...$args
         | lines
         | parse "{key} {value}"
-        | where key in ["user" "hostname"]
+        | where key in ["user" "hostname" "port"]
         | select key value
         | transpose -rd
-        | default {user: $env.USER hostname: "localhost"}
-      let ssh_id = $"($ssh_cfg.user)@($ssh_cfg.hostname)"
+        | default {user: ($env.USER? | default $env.USERNAME? | default "") hostname: "localhost" port: "22"}
+      # Each port can be a different machine, so the cache keeps one that is
+      # not 22 as a suffix.
+      let ssh_dest = if $ssh_cfg.port == "22" {
+        $ssh_cfg.hostname
+      } else if ":" in $ssh_cfg.hostname {
+        $"[($ssh_cfg.hostname)]:($ssh_cfg.port)"
+      } else {
+        $"($ssh_cfg.hostname):($ssh_cfg.port)"
+      }
+      let ssh_id = $"($ssh_cfg.user)@($ssh_dest)"
 
       if (^$ghostty "+ssh-cache" $ssh_id | complete | $in.exit_code == 0) {
         $ssh_env.TERM = "xterm-ghostty"
@@ -69,6 +80,7 @@ export module ghostty {
             $ssh_opts = ($ssh_opts ++ ["-o" $"ControlPath=($ctrl_path)"])
           } else {
             print -e "terminfo install failed, using xterm-256color"
+            try { rm -rfp ($ctrl_path | path dirname) }
           }
         }
       }

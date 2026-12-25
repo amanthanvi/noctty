@@ -70,12 +70,12 @@ pub fn run(alloc_gpa: Allocator) !u8 {
 
     var stdout_buffer: [1024]u8 = undefined;
     var stdout_file: std.Io.File = .stdout();
-    var stdout_writer = stdout_file.writer(global.io(), &stdout_buffer);
+    var stdout_writer = stdout_file.writerStreaming(global.io(), &stdout_buffer);
     const stdout = &stdout_writer.interface;
 
     var stderr_buffer: [1024]u8 = undefined;
     var stderr_file: std.Io.File = .stderr();
-    var stderr_writer = stderr_file.writer(global.io(), &stderr_buffer);
+    var stderr_writer = stderr_file.writerStreaming(global.io(), &stderr_buffer);
     const stderr = &stderr_writer.interface;
 
     const query = query: {
@@ -751,8 +751,8 @@ test "+ssh-cache answers the shell wrappers' call forms" {
     // `noctty +ssh-cache <target>` and take exit 0 as cached, and after an
     // install `noctty +ssh-cache --add=<target>`; PowerShell runs the first
     // and reads $LASTEXITCODE. A target is `user@hostname` from `ssh -G`, or
-    // the bare hostname when it names no user (bash, PowerShell), and never
-    // carries a port.
+    // the bare hostname when it names no user (bash, PowerShell), with the
+    // port as a suffix when it is not 22.
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;

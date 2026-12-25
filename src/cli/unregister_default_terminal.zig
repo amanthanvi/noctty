@@ -25,7 +25,7 @@ pub fn run(alloc: std.mem.Allocator) !u8 {
     try args.parse(Options, alloc, &opts, &iter);
 
     var buffer: [1024]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(global.io(), &buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(global.io(), &buffer);
     const stderr = &stderr_writer.interface;
     // The exit code carries the result. The uninstaller runs this from a
     // process with no console, where every write fails, and a failed write
@@ -47,11 +47,11 @@ pub fn run(alloc: std.mem.Allocator) !u8 {
     };
 
     var stdout_buffer: [512]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(global.io(), &stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(global.io(), &stdout_buffer);
     const stdout = &stdout_writer.interface;
     if (result.selection_restored) {
         stdout.writeAll("Restored the default-terminal selection saved before noctty was registered.\n") catch {};
-    } else if (result.newer_selection_preserved) {
+    } else if (result.newer_selection_preserved and result.class_removed) {
         stdout.writeAll("A different default terminal is selected; preserved it and removed noctty's COM registration.\n") catch {};
     } else if (result.class_removed) {
         stdout.writeAll("Removed noctty's COM registration; no terminal selection needed restoration.\n") catch {};

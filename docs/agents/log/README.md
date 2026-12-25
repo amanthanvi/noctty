@@ -412,7 +412,9 @@ Each item names an area file and the paths and symbols its entries cover.
   terminal starts and with what environment: a new pane's launch
   (`src/config/pane_launch.zig` `prepare`, its `Origin` and `Stamp`,
   `defaultApplies`; where `App.createNewTab` and `App.createNewSplit`
-  call it against `applySplitWorkingDirectoryFromSource`), the default
+  call it against `applySplitWorkingDirectoryFromSource`), the directory a
+  pane has before its shell reports one (`Subprocess.initial_pwd` in
+  `src/termio/Exec.zig`), the default
   `command` (what a config load decides of
   the launch, in the same file: `finalize`, `default-profile` resolution and
   its problems, the automatic default, the `Ledger` a load keeps in

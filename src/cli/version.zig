@@ -63,7 +63,7 @@ pub fn run(alloc: Allocator) !u8 {
     _ = alloc;
     var buffer: [1024]u8 = undefined;
     const stdout_file: std.Io.File = .stdout();
-    var stdout_writer = stdout_file.writer(global.io(), &buffer);
+    var stdout_writer = stdout_file.writerStreaming(global.io(), &buffer);
 
     const stdout = &stdout_writer.interface;
     const tty = try stdout_file.isTty(global.io());

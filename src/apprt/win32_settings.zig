@@ -3121,6 +3121,7 @@ pub const SettingsWindow = struct {
     fn trackEdit(self: *SettingsWindow, field: SettingField, live_preview: bool) void {
         const pending = self.pending orelse return;
         const transaction = &(self.transaction orelse return);
+        const conflicted = self.hasConflict(field);
         var effects: [1]SettingsTransaction.Effect = undefined;
         const emitted = transaction.dispatch(.{ .edit = .{
             .field = field,
@@ -3139,6 +3140,9 @@ pub const SettingsWindow = struct {
         // Whether the edit shows in the open windows now or only after a save
         // is told by what its preview refreshes.
         self.status_note = if (previewEffect(field) != .none) .previews_live else .applies_on_save;
+        // An edit to the disk value ends a conflict, and one away from it
+        // brings it back: its buttons and the status line follow.
+        if (self.hasConflict(field) != conflicted) self.surfaceNextValidation(false);
         self.updateSaveEnabled();
     }
 
@@ -3925,6 +3929,9 @@ pub const SettingsWindow = struct {
             setSettingValue(pending, resetSettingValue(self.fileConfig(), defaults, field));
             @field(field_adapters, row.native.binding).display(self);
             self.trackFieldEdit(field);
+            // An edit to the file's own value had ended the conflict, and
+            // the default brings it back.
+            if (self.hasConflict(field)) self.resolveConflict(field, .keep_mine);
         } else {
             const owned = comptime ownedFieldFor(row.descriptor.key);
             const original = if (self.original) |*config| config else return;
@@ -4293,7 +4300,9 @@ pub const SettingsWindow = struct {
         for (transaction.entries) |entry| {
             if (!entry.dirty) continue;
             const line_start = writer.end;
-            writeSettingDiffLine(&writer, entry.field, entry.baseline, entry.draft) catch {
+            // In a conflict the draft can be the old baseline: what a save
+            // would change is the disk value.
+            writeSettingDiffLine(&writer, entry.field, if (entry.conflict) entry.current else entry.baseline, entry.draft) catch {
                 // A cut-off line may end inside a character, which would blank the page.
                 writer.end = line_start;
                 truncated = true;
@@ -4357,6 +4366,11 @@ pub const SettingsWindow = struct {
         if (self.original) |*original| setSettingValue(original, entry.current);
         if (resolution == .use_disk) {
             if (self.pending) |*pending| setSettingValue(pending, entry.current);
+            // A half-typed number goes with its error: the field shows the
+            // disk value.
+            for (std.enums.values(RawScalarField)) |raw| {
+                if (raw.setting() == field and self.raw_scalar_dirty[@backingInt(raw)]) self.finishRawScalarEdit(raw);
+            }
             self.refreshAllControls();
         }
         self.updateSaveEnabled();
@@ -6266,10 +6280,7 @@ pub const SettingsWindow = struct {
         const p = self.pending orelse return;
         var buf: [edit_text_max_utf8]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buf);
-        for (p.@"font-family".list.items, 0..) |family, i| {
-            if (i != 0) writer.writeAll(", ") catch break;
-            writer.writeAll(family) catch break;
-        }
+        field_model.writeFontFamiliesForEdit(&writer, p.@"font-family") catch {};
         setEditText(edit, writer.buffered(), &self.suppress_edit_events);
     }
 
@@ -6279,7 +6290,8 @@ pub const SettingsWindow = struct {
         const arena = p.*._arena.?.allocator();
         const edit = self.fields.edit_theme orelse return;
         var text_buf: [edit_text_max_utf8]u8 = undefined;
-        const text = readEditUtf8(edit, &text_buf) orelse return;
+        const text = readEditUtf8(edit, &text_buf) orelse
+            return self.setValidationError(edit, "Terminal theme text could not be read.");
         const trimmed = std.mem.trim(u8, text, " \t");
         if (trimmed.len == 0) {
             p.*.theme = null;
@@ -6312,7 +6324,8 @@ pub const SettingsWindow = struct {
         const arena = p.*._arena.?.allocator();
         const edit = self.fields.edit_command orelse return;
         var text_buf: [edit_text_max_utf8]u8 = undefined;
-        const text = readEditUtf8(edit, &text_buf) orelse return;
+        const text = readEditUtf8(edit, &text_buf) orelse
+            return self.setValidationError(edit, "Default command text could not be read.");
         const trimmed = std.mem.trim(u8, text, " \t");
         if (trimmed.len == 0) {
             p.*.command = null;
@@ -7167,8 +7180,11 @@ pub const SettingsWindow = struct {
     }
 
     fn adoptCurrentConfig(self: *SettingsWindow) !void {
-        try self.adoptConfig(self.handle.currentConfig(self.handle.ctx));
+        const copies = try self.copiesOf(self.handle.currentConfig(self.handle.ctx));
+        // Before the draft: the page is brought up to date as one that takes
+        // edits again (`syncProfileButtons`).
         self.paidRefresh();
+        self.adoptCopies(copies);
     }
 
     /// The draft started over from the running settings: nothing is owed
@@ -7251,9 +7267,7 @@ pub const SettingsWindow = struct {
     /// Whatever it still cannot take keeps the timer going.
     fn retryRefresh(self: *SettingsWindow) void {
         if (self.owes_draft) {
-            const copies = self.copiesOf(self.handle.currentConfig(self.handle.ctx)) catch return;
-            self.adoptCopies(copies);
-            self.paidRefresh();
+            self.adoptCurrentConfig() catch return;
             self.refreshAllControls();
             self.updateSaveEnabled();
             return;
@@ -10086,6 +10100,9 @@ const settings_search_max_width: i32 = 280;
 const settings_action_bar_height: i32 = 64;
 const settings_action_padding: i32 = settings_metrics.space_6;
 const settings_action_gap: i32 = settings_metrics.space_4;
+/// The least room the prompt's question gets beside its buttons, enough for
+/// any one of its words: with less it goes above them.
+const settings_prompt_min_width: i32 = 96;
 const settings_field_label_height: i32 = settings_metrics.space_6;
 const settings_label_control_gap: i32 = settings_metrics.space_2;
 const settings_field_label_offset: i32 = settings_metrics.space_7;
@@ -11720,6 +11737,26 @@ test "settings an invalid value in a field that is not a number marks its sectio
     }.body);
 }
 
+test "settings text that is not valid UTF-16 in the theme or the command stops the save" {
+    try dialog_test.onHiddenDesktop(struct {
+        fn body() !void {
+            for ([_]OwnedSettingField{ .theme, .command }) |field| {
+                const fixture = try dialog_test.Fixture.start();
+                defer fixture.finish();
+                const settings = &fixture.settings;
+                dialog_test.makeAllSections(settings);
+                const edit = settings.ownedEdit(field).?;
+                // A lone surrogate, which a paste can bring.
+                _ = sys.SetWindowTextW(edit, &[_:0]u16{ 'a', 0xD800 });
+                settings.save();
+                try std.testing.expectEqual(@as(u32, 0), fixture.saved);
+                try std.testing.expectEqual(@as(?HWND, edit), settings.validation_control);
+                try std.testing.expect(settings.hasPendingChanges());
+            }
+        }
+    }.body);
+}
+
 fn titleOf(hwnd: HWND) ![]const u8 {
     const Storage = struct {
         var utf8: [128]u8 = undefined;
@@ -12561,6 +12598,20 @@ test "settings Discard changes gives way to the conflict choices and to the clos
             try std.testing.expect(settings.active_conflict_field != null);
             try std.testing.expect(sys.IsWindowVisible(settings.btn_conflict_keep.?) != 0);
             try std.testing.expect(sys.IsWindowVisible(discard) == 0);
+
+            // Choosing the disk's value here ends the conflict and gives the
+            // row back; the value from before the edit is not the disk's, so
+            // it is a conflict again.
+            settings.pending.?.@"cursor-style" = reloaded.@"cursor-style";
+            settings.trackFieldEdit(.cursor_style);
+            try std.testing.expect(settings.active_conflict_field == null);
+            try std.testing.expect(sys.IsWindowVisible(settings.btn_conflict_keep.?) == 0);
+            try std.testing.expect(sys.IsWindowVisible(discard) != 0);
+            settings.pending.?.@"cursor-style" = settings.original.?.@"cursor-style";
+            settings.trackFieldEdit(.cursor_style);
+            try std.testing.expect(settings.hasPendingChanges());
+            try std.testing.expect(settings.active_conflict_field != null);
+            try std.testing.expect(sys.IsWindowVisible(settings.btn_conflict_keep.?) != 0);
         }
     }.body);
 }
@@ -12758,6 +12809,9 @@ test "settings action bar pins normal conflict prompt and stacked actions" {
         .{ .w = 2560, .h = 1440, .dpi = 144 },
         .{ .w = 1366, .h = 768, .dpi = 192 },
         .{ .w = 1920, .h = 1080, .dpi = 288 },
+        // The client that work area leaves less the taskbar, the caption and
+        // the frame.
+        .{ .w = 1872, .h = 820, .dpi = 288 },
         .{ .w = 1366, .h = 768, .dpi = 288 },
         .{ .w = 1280, .h = 720, .dpi = 288 },
         .{ .w = 1024, .h = 640, .dpi = 288 },
@@ -12780,23 +12834,29 @@ test "settings action bar pins normal conflict prompt and stacked actions" {
             viewport_bottom - viewport_top >= capped.px(settings_control_height),
         );
 
+        const pane_width = paneBounds(&capped, client).width;
         const bar = closePromptLayoutGeometry(
             &capped,
-            paneBounds(&capped, client).width,
+            pane_width,
             actionBarAvailableHeight(&capped, client),
         );
         try std.testing.expect(bar.bar_height > 0);
         try std.testing.expect(bar.actions_top + bar.actions.button_height <= bar.bar_height);
+        // The question has room for its words beside the buttons, or the
+        // whole pane above them. Where the buttons fit in one row (376
+        // logical px), a line of it always shows.
+        try std.testing.expect(bar.prompt_width == pane_width or bar.prompt_width >= capped.px(settings_prompt_min_width));
+        if (pane_width >= capped.px(376)) try std.testing.expect(bar.prompt_height >= capped.px(20));
         try std.testing.expectEqual(client.bottom - bar.bar_height - capped.px(settings_pane_padding), viewport_bottom);
     }
 
     // Degenerate probe: a client smaller than anything `cappedMinimum` can
-    // produce must still not invert the viewport.
+    // produce must still leave the form a control row.
     var minimum: SettingsWindow = .{ .handle = undefined, .dpi = 288, .close_prompt_visible = true };
     const client: RECT = .{ .left = 0, .top = 0, .right = 720, .bottom = 520 };
     const pane = paneBounds(&minimum, client);
     try std.testing.expect(closePromptLayoutGeometry(&minimum, pane.width, client.bottom).actions.stacked);
-    try std.testing.expect(settingsContentViewportTop(&minimum, client) <= settingsContentViewportBottom(&minimum, client));
+    try std.testing.expect(settingsContentViewportBottom(&minimum, client) - settingsContentViewportTop(&minimum, client) >= minimum.px(settings_control_height));
 }
 
 test "settings checkbox and label classification agrees with form model" {
@@ -13021,6 +13081,9 @@ fn closePromptMeasuredHeight(self: *SettingsWindow, pane_width: i32) i32 {
 const ClosePromptLayoutGeometry = struct {
     actions: ActionRowGeometry,
     normal_actions: NormalActionRowGeometry,
+    /// The close prompt's question: beside its buttons, or, when they stack or
+    /// leave it too little room, above them, across the whole pane.
+    prompt_width: i32 = 0,
     prompt_height: i32,
     bar_height: i32,
     prompt_top: i32,
@@ -13149,12 +13212,11 @@ fn closePromptLayoutGeometry(self: *SettingsWindow, pane_width: i32, client_heig
         actions.third_y + actions.button_height
     else
         actions.button_height;
-    const prompt_width = if (actions.stacked)
-        pane_width
-    else
-        @max(1, actions.first_x - self.px(settings_action_gap));
+    const beside_width = actions.first_x - self.px(settings_action_gap);
+    const prompt_above = actions.stacked or beside_width < self.px(settings_prompt_min_width);
+    const prompt_width = if (prompt_above) pane_width else beside_width;
     const measured_prompt_height = closePromptMeasuredHeight(self, prompt_width);
-    if (actions.stacked) {
+    if (prompt_above) {
         const remaining = @max(0, available_height - 2 * padding - action_span);
         const prompt_height = @min(measured_prompt_height, @max(0, remaining - self.px(settings_action_gap)));
         const prompt_gap = if (prompt_height > 0) @min(self.px(settings_action_gap), remaining - prompt_height) else 0;
@@ -13162,6 +13224,7 @@ fn closePromptLayoutGeometry(self: *SettingsWindow, pane_width: i32, client_heig
         return .{
             .actions = actions,
             .normal_actions = normalActionRowGeometry(pane_width, 0, false, self.dpi),
+            .prompt_width = prompt_width,
             .prompt_height = prompt_height,
             .bar_height = actions_top + action_span + padding,
             .prompt_top = padding,
@@ -13173,6 +13236,7 @@ fn closePromptLayoutGeometry(self: *SettingsWindow, pane_width: i32, client_heig
     return .{
         .actions = actions,
         .normal_actions = normalActionRowGeometry(pane_width, 0, false, self.dpi),
+        .prompt_width = prompt_width,
         .prompt_height = prompt_height,
         .bar_height = @min(available_height, 2 * padding + row_height),
         .prompt_top = padding + @divTrunc(row_height - prompt_height, 2),
@@ -13546,7 +13610,6 @@ fn layoutChildren(self: *SettingsWindow) void {
     if (keybind_rect) |placed| form.add(self.keybind_list.hwnd.?, gutter + placed.left, placed.top - scroll_y, placed.right - placed.left, placed.bottom - placed.top);
 
     const row_top = action_bar_top + action_bar.actions_top;
-    const action_gap = self.px(settings_action_gap);
     const normal_actions = action_bar.normal_actions;
     if (!self.close_prompt_visible) frame.add(self.btn_save, pane_left + normal_actions.save_x, row_top + normal_actions.save_y, normal_actions.save_width, normal_actions.button_height);
     frame.add(self.btn_conflict_keep, pane_left + normal_actions.keep_mine_x, row_top + normal_actions.keep_mine_y, normal_actions.keep_mine_width, normal_actions.button_height);
@@ -13555,8 +13618,7 @@ fn layoutChildren(self: *SettingsWindow) void {
     const close_top = action_bar_top + action_bar.actions_top;
     if (self.close_prompt_visible) {
         // The prompt's question, in the status line's window.
-        const prompt_width = if (close_actions.stacked) column_width else @max(0, close_actions.first_x - action_gap);
-        frame.addText(self.text_status, pane_left, action_bar_top + action_bar.prompt_top, prompt_width, action_bar.prompt_height);
+        frame.addText(self.text_status, pane_left, action_bar_top + action_bar.prompt_top, action_bar.prompt_width, action_bar.prompt_height);
         frame.add(self.btn_discard_changes, pane_left + close_actions.second_x, close_top + close_actions.second_y, close_actions.second_width, close_actions.button_height);
     } else {
         if (action_bar.status_separate) {
@@ -14186,7 +14248,7 @@ const dialog_test = struct {
         const role_scope = thread_role.enter(.ui);
         defer role_scope.exit();
         if (SetThreadDesktop(desktop) == 0) {
-            result.* = error.SkipZigTest;
+            result.* = windows.unexpectedError(windows.GetLastError());
             return;
         }
         // The apartment the App's UI thread has (`App.initComApartment`), on
@@ -14705,11 +14767,9 @@ const dialog_test = struct {
                 .complete = self.profiles_complete,
                 .saved_not_found = self.profiles_complete and selected == null and self.resolved_label == null,
             };
+            // The items' errdefer above frees them on failure.
             if (reference != null and selected == null) if (self.resolved_label) |label| {
-                result.saved_label = alloc.dupe(u8, label) catch |err| {
-                    result.deinit(alloc);
-                    return err;
-                };
+                result.saved_label = try alloc.dupe(u8, label);
             };
             return result;
         }
@@ -16455,6 +16515,9 @@ test "settings the search count is said once typing pauses, as a polite live reg
 test "settings the search field is a named text field in the header, first in the Tab order" {
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
+            // Cue banners are comctl32 6's.
+            const controls = try dialog_test.CommonControls6.activate();
+            defer controls.deactivate();
             const fixture = try dialog_test.Fixture.startWith(true);
             defer fixture.finish();
             const settings = &fixture.settings;
@@ -16471,15 +16534,10 @@ test "settings the search field is a named text field in the header, first in th
             const ex_style: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(search, -20)))); // GWL_EXSTYLE
             try std.testing.expect(ex_style & 0x200 == 0); // WS_EX_CLIENTEDGE
             // Its cue says what it does and how to reach it.
-            // Cue banners are comctl32 6's, which the app's manifest asks for
-            // and the test binary does not: there, the font field's own cue
-            // is not kept either.
             var cue: [64:0]u16 = @splat(0);
             const em_getcuebanner: UINT = 0x1502;
-            if (sys.SendMessageW(settings.fields.edit_font_family.?, em_getcuebanner, @intFromPtr(&cue), cue.len) != 0) {
-                try std.testing.expect(sys.SendMessageW(search, em_getcuebanner, @intFromPtr(&cue), cue.len) != 0);
-                try std.testing.expectEqualSlices(u16, search_field_cue, std.mem.sliceTo(&cue, 0));
-            }
+            try std.testing.expect(sys.SendMessageW(search, em_getcuebanner, @intFromPtr(&cue), cue.len) != 0);
+            try std.testing.expectEqualSlices(u16, search_field_cue, std.mem.sliceTo(&cue, 0));
             // Its UIA provider names it and says how it works.
             const provider = settings.control_uia_providers[settings.controlIndex(search).?].?;
             try std.testing.expectEqual(win32_uia.SettingsControlProvider.Role.edit, provider.role);
@@ -18050,6 +18108,30 @@ test "settings Updates Use disk clears a rejected feed edit and keeps a scalar e
     }.body);
 }
 
+test "settings Use disk replaces a number that does not parse" {
+    try dialog_test.onHiddenDesktop(struct {
+        fn body() !void {
+            const fixture = try dialog_test.Fixture.start();
+            defer fixture.finish();
+            const settings = &fixture.settings;
+            const size = settings.fields.edit_font_size.?;
+            typeInto(size, "16");
+            fixture.config.@"font-size" = 18;
+            settings.externalConfigChanged(&fixture.config, 2);
+            try std.testing.expect(settings.hasConflict(.font_size));
+            typeInto(size, "1x");
+            settings.showRawScalarErrors(null);
+            try std.testing.expectEqual(@as(?HWND, size), settings.validation_control);
+
+            _ = sys.SendMessageW(settings.btn_conflict_use_disk.?, BM_CLICK, 0, 0);
+            var text: [16]u8 = undefined;
+            try std.testing.expectEqualStrings("18", readEditUtf8(size, &text).?);
+            try std.testing.expect(settings.validation_control == null);
+            try std.testing.expect(!settings.hasPendingChanges());
+        }
+    }.body);
+}
+
 test "settings Updates reload retains rejected text when the staged feed converges" {
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
@@ -19213,6 +19295,17 @@ test "settings a reset after the file changed under an edit is the default, to s
             settings.resetRow(settings.controlIndex(size).?);
             try std.testing.expectEqual(@as(f32, 12), settings.pending.?.@"font-size");
             try std.testing.expectEqual(@as(f32, 18), settings.original.?.@"font-size");
+            try std.testing.expect(!settings.hasConflict(.font_size));
+            try std.testing.expect(settings.transaction.?.entryConst(.font_size).?.dirty);
+            try std.testing.expect(std.mem.endsWith(u8, try statusTextOf(settings, &buf), "back to its default (12 pt). Save to keep it."));
+
+            // And after the file's own value was typed, which ends the conflict.
+            typeInto(size, "16");
+            fixture.config.@"font-size" = 20;
+            settings.externalConfigChanged(&fixture.config, 4);
+            typeInto(size, "20");
+            try std.testing.expect(!settings.hasConflict(.font_size));
+            settings.resetRow(settings.controlIndex(size).?);
             try std.testing.expect(!settings.hasConflict(.font_size));
             try std.testing.expect(settings.transaction.?.entryConst(.font_size).?.dirty);
             try std.testing.expect(std.mem.endsWith(u8, try statusTextOf(settings, &buf), "back to its default (12 pt). Save to keep it."));
@@ -23195,7 +23288,7 @@ fn referenceUiaRowHelp(ctx: *anyopaque, index: usize, buf: []u8) []const u8 {
     var location_buf: [1024]u8 = undefined;
     var location: std.Io.Writer = .fixed(&location_buf);
     list.writeOpenText(id, &writer, &location) catch {};
-    if (location.end != 0) writer.print("\n\n{s}", .{location.buffered()}) catch {};
+    if (location.end != 0) writer.print("\n\n{s}", .{utf8Prefix(location.buffered())}) catch {};
     if (list.editField(id)) |field| writer.print("\n\nF2 edits it on {s}.", .{list.ownerConst().settingDestination(field).section.headerText()}) catch {};
     return utf8Prefix(writer.buffered());
 }
@@ -25181,11 +25274,10 @@ test "settings a page held for an owed draft moves and hides no profile, by key,
             giveProfilePage(fixture, &listed, true);
             for (settings.profile_buttons) |maybe| try std.testing.expect(sys.IsWindowEnabled(maybe.?) == 0);
 
-            // The draft comes: the buttons are as the page has them, and a
-            // move is taken again.
+            // The draft comes: the open row's buttons are as the page has
+            // them, and a move is taken again.
             _ = sys.SendMessageW(window, WM_ACTIVATE, 1, 0);
             try std.testing.expect(!settings.owes_draft);
-            try selectProfileRow(list, settings.profile_model.findField(.profile, "py", null) orelse return error.TestExpectedRow);
             try std.testing.expect(sys.IsWindowEnabled(settings.profile_buttons[0].?) != 0);
             try std.testing.expect(sys.IsWindowEnabled(settings.profile_buttons[2].?) != 0);
             _ = sys.SendMessageW(hwnd, WM_SYSKEYDOWN, focus_cue.vk_up, 1 << 29);
@@ -26410,6 +26502,17 @@ test "settings F2 on the All settings page edits a key on its own page, and a ke
             var window = try selectReferenceKey(settings, .@"font-size");
             try std.testing.expect(list.ensureMetrics().?.edit_width > 0);
             try std.testing.expect(std.mem.endsWith(u8, referenceUiaRowHelp(list, list.selectedPosition().?, &text), "F2 edits it on Appearance."));
+            {
+                // A location too long for its buffer is cut between two
+                // characters: UIA gets no text at all from invalid UTF-8.
+                const file = settings.reference_model.file;
+                defer settings.reference_model.file = file;
+                settings.reference_model.file = "C:\\" ++ comptime win32_repeat.repeat("\u{4F60}", 400);
+                const help = referenceUiaRowHelp(list, list.selectedPosition().?, &text);
+                try std.testing.expect(std.mem.indexOf(u8, help, "\u{4F60}") != null);
+                try std.testing.expect(std.mem.endsWith(u8, help, "F2 edits it on Appearance."));
+                try std.testing.expect(std.unicode.utf8ValidateSlice(help));
+            }
             _ = fixture.pumpKey(@intCast(VK_F2));
             try std.testing.expectEqual(Section.appearance, settings.active_section);
             try std.testing.expectEqual(settings.fields.edit_font_size.?, sys.GetFocus().?);
@@ -28306,6 +28409,21 @@ test "win32_settings: font-family edit text builds repeatable list" {
     try testing.expectEqualStrings("JetBrains Mono", parsed.list.items[0]);
     try testing.expectEqualStrings("Cascadia Code", parsed.list.items[1]);
     try testing.expectEqualStrings("Symbols Nerd Font", parsed.list.items[2]);
+
+    // A name with a comma of its own is shown in quotes, and stays one name
+    // when another is added after it.
+    var source: Config.RepeatableString = .{};
+    try source.parseCLI(arena.allocator(), "Alpha, Beta");
+    var buf: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try field_model.writeFontFamiliesForEdit(&writer, source);
+    try writer.writeAll(", Cascadia Code");
+    try testing.expectEqualStrings("\"Alpha, Beta\", Cascadia Code", writer.buffered());
+    const edited = try parseFontFamilyEditText(arena.allocator(), writer.buffered());
+    try testing.expectEqual(@as(usize, 2), edited.list.items.len);
+    try testing.expectEqualStrings("Alpha, Beta", edited.list.items[0]);
+    try testing.expectEqualStrings("Cascadia Code", edited.list.items[1]);
+    try testing.expectError(error.InvalidValue, parseFontFamilyEditText(arena.allocator(), "\"Alpha, Beta"));
 }
 
 test "win32_settings: direct command edit text quotes argv boundaries" {

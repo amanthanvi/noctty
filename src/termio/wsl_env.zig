@@ -269,7 +269,8 @@ pub fn explicitDistribution(argv: []const [:0]const u8) ?[]const u8 {
     if (argv.len < 2) return null;
 
     var distro: ?[]const u8 = null;
-    var i: usize = 1;
+    // Options follow a `~` right after wsl.exe, which is `--cd ~`.
+    var i: usize = if (std.mem.eql(u8, argv[1], "~")) 2 else 1;
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
         // The Linux command starts at `--`, at `-e`/`--exec`, or at the first
@@ -1802,6 +1803,7 @@ test "wsl-drop-paste: explicitDistribution parses -d and --distribution before L
         .{ .argv = &.{ "wsl.exe", "-d", "Ubuntu" }, .expected = "Ubuntu" },
         .{ .argv = &.{ "C:\\Windows\\System32\\wsl.exe", "--distribution", "Debian" }, .expected = "Debian" },
         .{ .argv = &.{ "wsl.exe", "--cd", "~", "-d", "Ubuntu" }, .expected = "Ubuntu" },
+        .{ .argv = &.{ "wsl.exe", "~", "-d", "Ubuntu" }, .expected = "Ubuntu" },
         .{ .argv = &.{ "wsl.exe", "--cd=/tmp", "--user", "root", "--distribution", "My Distro", "--", "bash", "-d", "Other" }, .expected = "My Distro" },
         .{ .argv = &.{ "wsl.exe", "-d", "Ubuntu", "-e", "ls", "-d", "/etc" }, .expected = "Ubuntu" },
         .{ .argv = &.{ "wsl.exe", "-d", "Ubuntu", "--exec", "echo", "-d", "Other" }, .expected = "Ubuntu" },

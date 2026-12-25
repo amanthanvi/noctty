@@ -1108,28 +1108,12 @@ fn applySplitWorkingDirectoryPath(
     return true;
 }
 
-fn shouldTreatWslSplitPwdAsStartupFallback(
-    alloc: Allocator,
-    command: ?configpkg.Command,
-    candidate: []const u8,
-    startup_cwd: ?[]const u8,
-) !bool {
-    const cmd = command orelse return false;
-    if (!windows_shell.isWslCommand(cmd)) return false;
-    const startup = startup_cwd orelse return false;
-    if (candidate.len == 0 or startup.len == 0) return false;
-
-    if (std.ascii.eqlIgnoreCase(candidate, startup)) return true;
-    const startup_wsl = (try windows_shell.pathToWsl(alloc, startup)) orelse return false;
-    defer alloc.free(startup_wsl);
-    return std.mem.eql(u8, candidate, startup_wsl);
-}
-
+/// Start a pane where `source` is. Call it once the pane's launch is on
+/// `config`: which home a pane starts in depends on its command.
 pub fn applySplitWorkingDirectoryFromSource(
     app: *App,
     config: *configpkg.Config,
     source: *Surface,
-    startup_cwd: ?[]const u8,
 ) !bool {
     if (!config.@"split-inherit-working-directory") return false;
 
@@ -1142,22 +1126,15 @@ pub fn applySplitWorkingDirectoryFromSource(
         break :blk null;
     };
 
-    if (live_pwd) |pwd| {
-        if (try shouldTreatWslSplitPwdAsStartupFallback(
-            alloc,
-            config.command,
-            pwd,
-            startup_cwd,
-        )) {
-            if (source.pwd) |cached| {
-                if (cached.len > 0) return try applySplitWorkingDirectoryPath(config, cached);
-            }
-            config.@"working-directory" = .home;
-            return true;
+    const candidate = splitWorkingDirectoryCandidate(live_pwd, source.pwd) orelse {
+        // A WSL shell that reports no directory started in the Linux home or
+        // the directory its `wsl.exe` line names. Home gives both again.
+        for ([_]?configpkg.Command{ source.launch_command, config.command }) |command| {
+            if (!windows_shell.isWslCommand(command orelse return false)) return false;
         }
-    }
-
-    const candidate = splitWorkingDirectoryCandidate(live_pwd, source.pwd) orelse return false;
+        config.@"working-directory" = .home;
+        return true;
+    };
     if (live_pwd) |pwd| {
         if (candidate.ptr == pwd.ptr and candidate.len == pwd.len) {
             config.@"working-directory" = .{ .path = pwd };
@@ -1182,10 +1159,27 @@ pub fn shouldResetNewTabWorkingDirectory(
 pub fn detectExplicitStartupWorkingDirectory(alloc: Allocator) bool {
     var iter = cli_args.argsIterator(alloc, global.args()) catch return false;
     defer iter.deinit();
+    return namesWorkingDirectory(&iter);
+}
+
+fn namesWorkingDirectory(iter: anytype) bool {
     while (iter.next()) |arg| {
+        // The arguments after `-e` are its command's words.
+        if (std.mem.eql(u8, arg, "-e")) return false;
         if (std.mem.startsWith(u8, arg, "--working-directory=")) return true;
     }
     return false;
+}
+
+test "only a --working-directory before -e is noctty's own" {
+    for ([_]struct { argv: []const []const u8, want: bool }{
+        .{ .argv = &.{ "--title=x", "--working-directory=C:\\src", "-e", "tool" }, .want = true },
+        .{ .argv = &.{ "-e", "tool", "--working-directory=C:\\src" }, .want = false },
+        .{ .argv = &.{"--title=x"}, .want = false },
+    }) |case| {
+        var iter = cli_args.sliceIterator(case.argv);
+        try std.testing.expectEqual(case.want, namesWorkingDirectory(&iter));
+    }
 }
 
 pub fn getProcAddress(name: [*:0]const u8) callconv(.c) ?*const anyopaque {
@@ -1915,8 +1909,8 @@ pub fn settingsFileOpenable(
     _ = try settingsFileProbe(alloc, detail, what, path);
 }
 
-/// `settingsFileOpenable`, saying whether something is there: false for a
-/// missing file, true for one that opens and for a directory.
+/// `settingsFileOpenable`, saying whether a file is there: false for a missing
+/// one and for a directory.
 fn settingsFileProbe(
     alloc: Allocator,
     detail: ?*win32_settings.FailureDetail,
@@ -1929,8 +1923,7 @@ fn settingsFileProbe(
     // 0.17 would wait about four seconds per file first. Busy and a refusing
     // ACL stop the save alike, and the user saves again (re-check item 34).
     const file = sys.dirOpenFileOnce(std.Io.Dir.cwd(), path, .{ .allow_directory = false }) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        error.IsDir => return true,
+        error.FileNotFound, error.IsDir => return false,
         else => {
             log.warn("settings save: could not open {s} to check it for edits path={s} err={}", .{ what, path, err });
             try setSettingsFailureDetail(alloc, detail, "{s} {s}", .{ what, path });
@@ -2003,8 +1996,9 @@ fn settingsThemeOpenable(
     }
 }
 
-/// The loader uses the first directory that has `name` and never looks at the
-/// rest, so a later copy that is locked does not matter.
+/// The loader uses the first directory that has a file `name`, going on past a
+/// folder of that name, and never looks at the rest, so a later copy that is
+/// locked does not matter.
 fn settingsThemeNameOpenable(
     alloc: Allocator,
     detail: ?*win32_settings.FailureDetail,
@@ -8315,6 +8309,7 @@ test "win32 settings disk check looks only at the theme copy the loader would us
     try tmp.dir.createDir(std.testing.io, "user", .default_dir);
     try tmp.dir.createDir(std.testing.io, "bundled", .default_dir);
     try tmp.dir.createDir(std.testing.io, "empty", .default_dir);
+    try tmp.dir.createDirPath(std.testing.io, "cloned/Mine");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "user/Mine", .data = "cursor-style = bar\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bundled/Mine", .data = "cursor-style = block\n" });
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
@@ -8325,6 +8320,8 @@ test "win32 settings disk check looks only at the theme copy the loader would us
     defer alloc.free(bundled);
     const empty = try std.fs.path.join(alloc, &.{ root, "empty" });
     defer alloc.free(empty);
+    const cloned = try std.fs.path.join(alloc, &.{ root, "cloned" });
+    defer alloc.free(cloned);
     const user_copy = try std.fs.path.join(alloc, &.{ user, "Mine" });
     defer alloc.free(user_copy);
     const bundled_copy = try std.fs.path.join(alloc, &.{ bundled, "Mine" });
@@ -8340,10 +8337,11 @@ test "win32 settings disk check looks only at the theme copy the loader would us
     defer std.os.windows.CloseHandle(held);
     try settingsThemeNameOpenable(alloc, null, "Mine", &.{ user, bundled });
     // Where the locked copy is the first one that exists, it is the one the
-    // load needs; a directory without the name is passed over.
+    // load needs; a directory without the name is passed over, and so is one
+    // where the name is a folder.
     var detail: win32_settings.FailureDetail = .{};
     defer detail.clear(alloc);
-    try std.testing.expectError(error.FileUnopenable, settingsThemeNameOpenable(alloc, &detail, "Mine", &.{ empty, bundled, user }));
+    try std.testing.expectError(error.FileUnopenable, settingsThemeNameOpenable(alloc, &detail, "Mine", &.{ empty, cloned, bundled, user }));
     const expected = try std.fmt.allocPrint(alloc, "the theme file {s}", .{bundled_copy});
     defer alloc.free(expected);
     try std.testing.expectEqualStrings(expected, detail.text.?);
@@ -10644,10 +10642,9 @@ fn envEntriesEqual(a: anytype, b: anytype) bool {
     return true;
 }
 
-/// The profile list where no Host has one: a restore before the first window,
-/// an elevated window from no surface. `list` is `windows_shell.listProfiles`
-/// (tests pass a fake), given the SSH setting and a snapshot of the app
-/// config's user profiles.
+/// The profile list where no Host has one: an elevated window from no
+/// surface. `list` is `windows_shell.listProfiles` (tests pass a fake), given
+/// the SSH setting and a snapshot of the app config's user profiles.
 pub fn listProfilesForConfig(
     alloc: Allocator,
     config: *const configpkg.Config,
@@ -25948,9 +25945,9 @@ test "win32 a profile list built from the app config gets its user profiles and 
     try config.@"profile-env".parseCLI(arena, "vs18-cmd: SEEN=%noctty_test_team_dir%\\bin");
     try config.finalize();
 
-    // With no window (a restore before the first one, an elevated window
-    // from no surface), the list is built from the app config: its user
-    // profiles reach the lister, after the local shells, before SSH.
+    // With no window (an elevated window from no surface), the list is built
+    // from the app config: its user profiles reach the lister, after the
+    // local shells, before SSH.
     const user_lister = struct {
         fn list(a: Allocator, _: bool, user: *const windows_shell.UserProfiles) ![]windows_shell.Profile {
             const shell = try a.alloc(windows_shell.Profile, 1);
@@ -25994,7 +25991,7 @@ test "win32 default-profile runs where nothing chose a launch, and only there" {
     var app: App = undefined;
     var host: Host = undefined;
     var source: Surface = undefined;
-    var created: [10]Surface = undefined;
+    var created: [11]Surface = undefined;
     var session: TestSession = .{};
     var surfaces: [1 + created.len]TestSession.SurfaceOptions = undefined;
     surfaces[0] = .{ .storage = &source, .host = &host, .register = true, .free_launch_profile_key_on_deinit = true };
@@ -26176,6 +26173,14 @@ test "win32 default-profile runs where nothing chose a launch, and only there" {
     app.config.@"working-directory" = .{ .path = "C:\\cli" };
     try app.createWindow(default_title);
     try Expect.profile(&created[9], "C:\\cli");
+
+    // With the directory from a config file instead, one `-e`'s command
+    // names wins over it.
+    app.explicit_startup_working_directory = false;
+    const wsl_argv = [_][:0]const u8{ "wsl.exe", "--cd", "/srv" };
+    app.config.@"initial-command" = .{ .direct = &wsl_argv };
+    try app.createWindow(default_title);
+    try std.testing.expect(Hook.seen.dir == null);
     try std.testing.expectEqual(created.len, Hook.next);
 }
 
@@ -26748,34 +26753,6 @@ test "win32 applySplitWorkingDirectoryPath respects disabled inheritance" {
 
     try std.testing.expect(!try applySplitWorkingDirectoryPath(&clone, "/home/user/project"));
     try std.testing.expectEqualStrings("C:\\explicit", clone.@"working-directory".?.path);
-}
-
-test "win32 WSL split cwd treats startup cwd as stale fallback" {
-    const command: configpkg.Command = .{ .direct = &.{"wsl.exe"} };
-
-    try std.testing.expect(try shouldTreatWslSplitPwdAsStartupFallback(
-        std.testing.allocator,
-        command,
-        "/mnt/c/Users/example/src/noctty",
-        "C:\\Users\\example\\src\\noctty",
-    ));
-    try std.testing.expect(!try shouldTreatWslSplitPwdAsStartupFallback(
-        std.testing.allocator,
-        command,
-        "/home/user",
-        "C:\\Users\\example\\src\\noctty",
-    ));
-}
-
-test "win32 non-WSL split cwd keeps startup cwd candidate" {
-    const command: configpkg.Command = .{ .direct = &.{"cmd.exe"} };
-
-    try std.testing.expect(!try shouldTreatWslSplitPwdAsStartupFallback(
-        std.testing.allocator,
-        command,
-        "C:\\Users\\example\\src\\noctty",
-        "C:\\Users\\example\\src\\noctty",
-    ));
 }
 
 test "win32 splitDirectionFromAction preserves requested split direction" {

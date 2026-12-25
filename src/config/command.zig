@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const formatterpkg = @import("formatter.zig");
+const LineIterator = @import("../cli/args.zig").LineIterator;
 const redact = @import("../os/redact.zig");
 
 /// A command to execute (argv0 and args).
@@ -208,7 +209,12 @@ pub const Command = union(enum) {
 
     pub fn formatEntry(self: Self, formatter: formatterpkg.EntryFormatter) !void {
         switch (self) {
-            .shell => |v| try formatter.formatEntry([]const u8, v),
+            // The config reader takes one pair of quotes off a value that
+            // starts and ends with one, so such a command gets another.
+            .shell => |v| if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"')
+                try formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, v })
+            else
+                try formatter.formatEntry([]const u8, v),
 
             .direct => |v| {
                 var buf: [4096]u8 = undefined;
@@ -432,6 +438,15 @@ pub const Command = union(enum) {
         try v.parseCLI(alloc, "echo hello");
         try v.formatEntry(formatterpkg.entryFormatter("a", &buf.writer));
         try std.testing.expectEqualSlices(u8, "a = echo hello\n", buf.written());
+
+        // A line that starts and ends with a quote reads back whole.
+        const quoted = "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoExit -File \"C:\\my scripts\\init.ps1\"";
+        try v.parseCLI(alloc, quoted);
+        buf.clearRetainingCapacity();
+        try v.formatEntry(formatterpkg.entryFormatter("a", &buf.writer));
+        var reader: std.Io.Reader = .fixed(buf.written());
+        var lines: LineIterator = .init(&reader);
+        try testing.expectEqualStrings("--a=" ++ quoted, lines.next().?);
     }
 
     test "Command: formatConfig direct" {

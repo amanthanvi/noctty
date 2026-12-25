@@ -19,7 +19,6 @@ const build_config = @import("../build_config.zig");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
-const allocpkg = @import("../lib/allocator.zig");
 const global = @import("../global.zig");
 const deepEqual = @import("../datastruct/comparison.zig").deepEqual;
 const FontCodepointMap = @import("../font/CodepointMap.zig");
@@ -185,7 +184,8 @@ pub const compatibility = std.StaticStringMap(
 /// Warning: This setting cannot be reloaded at runtime. To change the language
 /// you must fully restart noctty.
 ///
-/// Supported in the Windows-only fork.
+/// This has no effect in the Windows-only fork, whose interface is only in
+/// English.
 /// Available since 1.3.0.
 language: ?[:0]const u8 = null,
 
@@ -638,8 +638,9 @@ renderer: RendererBackend = .opengl,
 /// include path separators unless it is an absolute pathname.
 ///
 /// The first directory is the `themes` subdirectory of your noctty
-/// configuration directory. This is `$XDG_CONFIG_HOME/noctty/themes` or
-/// `~/.config/noctty/themes`.
+/// configuration directory. This is `%LOCALAPPDATA%\noctty\themes`, or
+/// `$XDG_CONFIG_HOME/noctty/themes` if `XDG_CONFIG_HOME` is set. In portable
+/// mode it is the `themes` folder beside `noctty.exe`.
 ///
 /// The second directory is the `themes` subdirectory of the noctty resources
 /// directory. noctty ships with a multitude of themes that will be installed
@@ -1245,6 +1246,10 @@ palette: Palette = .{},
 /// arguments are provided, the command will be executed using `/bin/sh -c`
 /// to offload shell argument expansion.
 ///
+/// In a config file, a command that both starts and ends with a double quote
+/// loses that outer pair when it is read, as every config value does, so it
+/// needs one more pair around it, which Settings writes.
+///
 /// To avoid shell expansion altogether, prefix the command with `direct:`, e.g.
 /// `direct:nvim foo`. This will avoid the roundtrip to `/bin/sh` but will also
 /// not support any shell parsing such as arguments with spaces, filepaths with
@@ -1576,9 +1581,11 @@ scrollbar: Scrollbar = .system,
 /// A default link that matches a URL and opens it in the system opener always
 /// exists. This can be disabled using `link-url`.
 ///
-/// Each configured value is a regular expression. Bare values are used as-is.
-/// Quoted values are parsed using Zig string literal syntax, so backslashes,
-/// quotes, and commas must be escaped the same way they are in Zig source.
+/// Each configured value is a regular expression, used as it is written: a
+/// backslash is not doubled. As for every config value, one pair of quotes
+/// around the whole value is removed, so a regular expression that starts or
+/// ends with a space, or that itself starts and ends with a quote, needs such
+/// a pair around it.
 /// When it matches terminal text, the matched text opens with the system
 /// opener using the same hover modifier behavior as `link-url`.
 ///
@@ -1586,17 +1593,15 @@ scrollbar: Scrollbar = .system,
 link: RepeatableLink = .{},
 
 /// Regular expressions used by quick select to find targets in the visible
-/// terminal viewport. Specify this multiple times to add patterns. Bare values
-/// are used as-is; quoted values use Zig string literal syntax. An empty value
-/// clears the configured list. When the list is empty, built-in URL, path, git
-/// SHA, IP address, and UUID patterns apply.
+/// terminal viewport, written as `link` ones are. Specify this multiple times
+/// to add patterns. An empty value clears the configured list. When the list
+/// is empty, built-in URL, path, git SHA, IP address, and UUID patterns apply.
 @"quick-select-patterns": QuickSelectPatterns = .{},
 
 /// ASCII characters used to generate quick-select labels. The value must have
 /// at least two characters, and letters must also be unique after ASCII case
-/// folding. Quote the value with Zig string literal syntax to preserve leading
-/// or trailing spaces. Labels are prefix-free, so a single character could
-/// only ever label one target.
+/// folding. Quote the value to preserve leading or trailing spaces. Labels are
+/// prefix-free, so a single character could only ever label one target.
 @"quick-select-alphabet": QuickSelectAlphabet = .{},
 
 /// Enable URL matching. URLs are matched on hover with control (Linux) or
@@ -1629,6 +1634,9 @@ link: RepeatableLink = .{},
 /// previews are never shown. When set to "osc8", link previews are only shown
 /// for hyperlinks created with the OSC 8 sequence (in this case, the link text
 /// can differ from the link destination).
+///
+/// This has no effect in the Windows-only fork: links open, but no preview
+/// is shown.
 ///
 /// Available since: 1.2.0
 @"link-previews": LinkPreviews = .true,
@@ -1744,7 +1752,9 @@ class: ?[:0]const u8 = null,
 /// invocation clearly carries custom configuration that should not be inherited
 /// by an already-running process.
 ///
-/// The default value is `detect`.
+/// The default value is `detect`. On the command line this wins over a
+/// `single-instance` line in a file included with `config-file`, though that
+/// file is read after the command line.
 @"single-instance": GtkSingleInstance = GtkSingleInstance.default,
 
 /// Deprecated compatibility setting retained for configuration parsing.
@@ -1896,8 +1906,11 @@ class: ?[:0]const u8 = null,
 /// variables are not on its command line. For a profile defined only by a
 /// `--profile-command` option on noctty's command line, or given a variable
 /// by a `--profile-env` option there, or when that command line has an
-/// `--env` option, they are, and a command line is not private (process
-/// tools and process-creation auditing can show it).
+/// `--env` option, they are, and so they are for every profile when UAC runs
+/// the elevated window as another account (a standard user entering an
+/// administrator's credentials), which reads its own config files. A command
+/// line is not private (process tools and process-creation auditing can show
+/// it), so do not keep a secret in such a profile's variables.
 @"profile-env": ProfileMap.Env = .{},
 
 /// The profile a terminal runs when nothing else chose one, in place of the
@@ -2463,6 +2476,9 @@ keybind: Keybinds = .{},
 /// focused window. If no window was previously focused, the default font size
 /// will be used. If this is false, the default font size specified in the
 /// configuration `font-size` will be used.
+///
+/// This has no effect in the Windows-only fork: a new window or tab starts
+/// with the configured `font-size`.
 @"window-inherit-font-size": bool = true,
 
 /// Configure a preference for window decorations. This setting specifies
@@ -2540,10 +2556,8 @@ keybind: Keybinds = .{},
 
 /// The theme to use for the windows. Valid values:
 ///
-///   * `auto` - Determine the theme based on the configured terminal
-///      background color. This has no effect if the "theme" configuration
-///      has separate light and dark themes. In that case, the behavior
-///      of "auto" is equivalent to "system".
+///   * `auto` - The same as `system` in the Windows-only fork. Upstream
+///     Ghostty picks the theme from the configured terminal background color.
 ///   * `system` - Use the system theme.
 ///   * `light` - Use the light theme regardless of system theme.
 ///   * `dark` - Use the dark theme regardless of system theme.
@@ -2573,7 +2587,7 @@ keybind: Keybinds = .{},
 ///   * `srgb` - Interpret colors in the sRGB color space. This is the default.
 ///   * `display-p3` - Interpret colors in the Display P3 color space.
 ///
-/// Supported in the Windows-only fork.
+/// This has no effect in the Windows-only fork: colors are always sRGB.
 @"window-colorspace": WindowColorspace = .srgb,
 
 /// The initial window size. This size is in terminal grid cells by default.
@@ -2759,6 +2773,8 @@ keybind: Keybinds = .{},
 ///                     subsequently resized.
 ///
 /// The default is `after-first`.
+///
+/// This has no effect in the Windows-only fork.
 @"resize-overlay": ResizeOverlay = .@"after-first",
 
 /// If resize overlays are enabled, this controls the position of the overlay.
@@ -2773,6 +2789,8 @@ keybind: Keybinds = .{},
 ///   * `bottom-right`
 ///
 /// The default is `center`.
+///
+/// This has no effect in the Windows-only fork.
 @"resize-overlay-position": ResizeOverlayPosition = .center,
 
 /// If resize overlays are enabled, this controls how long the overlay is
@@ -2806,6 +2824,8 @@ keybind: Keybinds = .{},
 /// The maximum value is `584y 49w 23h 34m 33s 709ms 551µs 615ns`. Any
 /// value larger than this will be clamped to the maximum value.
 ///
+/// This has no effect in the Windows-only fork.
+///
 /// Available since 1.0.0
 @"resize-overlay-duration": Duration = .{ .duration = 750 * std.time.ns_per_ms },
 
@@ -2815,6 +2835,8 @@ keybind: Keybinds = .{},
 /// and bring the window to front.
 ///
 /// Default is false.
+///
+/// This has no effect in the Windows-only fork.
 @"focus-follows-mouse": bool = false,
 
 /// Whether to allow programs running in the terminal to read/write to the
@@ -2996,8 +3018,9 @@ keybind: Keybinds = .{},
 @"config-file": RepeatablePath = .{},
 
 /// When this is true, the default configuration file paths will be loaded.
-/// The default configuration file paths are currently only the XDG
-/// config path ($XDG_CONFIG_HOME/noctty/config.ghostty).
+/// The default configuration file is `%LOCALAPPDATA%\noctty\config.ghostty`,
+/// or `$XDG_CONFIG_HOME/noctty/config.ghostty` if `XDG_CONFIG_HOME` is set. In
+/// portable mode it is the `config.ghostty` beside `noctty.exe`.
 ///
 /// If this is false, the default configuration paths will not be loaded.
 /// This is targeted directly at using Ghostty from the CLI in a way
@@ -3814,9 +3837,10 @@ keybind: Keybinds = .{},
 /// `[Console]::OutputEncoding` only when their live code pages differ. It
 /// therefore requires automatic shell-integration injection to have happened.
 /// With `shell-integration = none`, or with a PowerShell command line that
-/// injection declines (`-Command`, `-File`, `-EncodedCommand`,
-/// `-NonInteractive`), `utf8-console` has no effect on PowerShell at all. The
-/// `cmd.exe` half does not depend on shell integration.
+/// injection declines (`-Command` other than a Developer PowerShell
+/// profile's, `-File`, `-EncodedCommand`, `-NonInteractive`), `utf8-console`
+/// has no effect on PowerShell at all. The `cmd.exe` half does not depend on
+/// shell integration.
 @"utf8-console": Utf8Console = .auto,
 
 /// Retained compatibility settings from the removed GTK runtime.
@@ -4839,8 +4863,16 @@ fn noteUnopenableDefaultFile(self: *Config, path: []const u8, err: anyerror) All
 
 fn writeConfigTemplate(path: []const u8) !void {
     log.info("creating template config file: path={s}", .{path});
+    // `createDirPath` refuses a link to a directory, so an existing directory
+    // is opened first and created only when it is missing (as `edit.openPath`
+    // does).
     if (std.fs.path.dirname(path)) |dir_path| {
-        try std.Io.Dir.cwd().createDirPath(global.io(), dir_path);
+        if (std.Io.Dir.cwd().openDir(global.io(), dir_path, .{ .follow_symlinks = true })) |dir| {
+            dir.close(global.io());
+        } else |err| switch (err) {
+            error.FileNotFound => try std.Io.Dir.cwd().createDirPath(global.io(), dir_path),
+            else => return err,
+        }
     }
     // Recheck on the opened file so a config created since the template
     // decision is preserved. Never truncate an existing file with content.
@@ -5224,6 +5256,8 @@ test "default config files: an edit to the edit-target takes effect on reload" {
         name: []const u8,
         /// The per-user config files that exist at startup.
         files: []const File,
+        /// The empty folder `noctty` is a link to, if it is one.
+        linked: ?[]const u8 = null,
         /// The file an edit has to land in, relative to the config home.
         target: []const u8,
     };
@@ -5292,6 +5326,12 @@ test "default config files: an edit to the edit-target takes effect on reload" {
             .target = "noctty/config.ghostty",
         },
         .{
+            .name = "no config at all in a noctty folder that is a link",
+            .files = &.{},
+            .linked = "moved",
+            .target = "noctty/config.ghostty",
+        },
+        .{
             .name = "a zero-byte default config gets the template",
             .files = &.{.{ .path = "noctty/config.ghostty", .content = "" }},
             .target = "noctty/config.ghostty",
@@ -5319,6 +5359,14 @@ test "default config files: an edit to the edit-target takes effect on reload" {
         for (case.files) |file| {
             if (std.fs.path.dirname(file.path)) |parent| try home_dir.createDirPath(std.testing.io, parent);
             try home_dir.writeFile(std.testing.io, .{ .sub_path = file.path, .data = file.content });
+        }
+        if (case.linked) |folder| {
+            try home_dir.createDirPath(std.testing.io, folder);
+            home_dir.symLink(std.testing.io, folder, "noctty", .{ .is_directory = true }) catch |err| switch (err) {
+                // No symlink privilege.
+                error.AccessDenied, error.PermissionDenied => continue,
+                else => return err,
+            };
         }
 
         // What a launch does first, including writing the template when
@@ -6109,6 +6157,40 @@ fn testFormatChanged(alloc: Allocator, cfg: *const Config) ![]u8 {
     const FileFormatter = @import("formatter_file.zig").FileFormatter;
     try buf.writer.print("{f}", .{FileFormatter{ .alloc = alloc, .config = cfg, .changed = true }});
     return try buf.toOwnedSlice();
+}
+
+test "link and quick-select values load from a config file as written, and read back as they are formatted" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var cfg = try testLoadProfileText(alloc,
+        \\link = ^foo\d+$
+        \\link = "^bar\d+ "
+        \\link = "".*""
+        \\quick-select-patterns = "C:\\\w+"
+        \\quick-select-alphabet = "ab "
+        \\
+    );
+    defer cfg.deinit();
+
+    var formatted: std.Io.Writer.Allocating = .init(alloc);
+    defer formatted.deinit();
+    try formatterpkg.formatEntry(RepeatableLink, "link", cfg.link, &formatted.writer);
+    try formatterpkg.formatEntry(QuickSelectPatterns, "quick-select-patterns", cfg.@"quick-select-patterns", &formatted.writer);
+    try formatterpkg.formatEntry(QuickSelectAlphabet, "quick-select-alphabet", cfg.@"quick-select-alphabet", &formatted.writer);
+    var again = try testLoadProfileText(alloc, formatted.written());
+    defer again.deinit();
+
+    for ([_]*const Config{ &cfg, &again }) |loaded| {
+        const links = loaded.link.links.items;
+        try testing.expectEqual(@as(usize, 3), links.len);
+        try testing.expectEqualStrings("^foo\\d+$", links[0].regex);
+        try testing.expectEqualStrings("^bar\\d+ ", links[1].regex);
+        try testing.expectEqualStrings("\".*\"", links[2].regex);
+        const patterns = loaded.@"quick-select-patterns".list.items;
+        try testing.expectEqual(@as(usize, 1), patterns.len);
+        try testing.expectEqualStrings("C:\\\\\\w+", patterns[0]);
+        try testing.expectEqualStrings("ab ", loaded.@"quick-select-alphabet".value);
+    }
 }
 
 test "windows-opengl-driver defaults to system and accepts only explicit provider names" {
@@ -7017,9 +7099,11 @@ pub fn parseManuallyHook(
             return false;
         }
 
-        // `-e` comes after any `--initial-command=` and wins over it, when it
-        // has a command: a refused `-e` changes nothing.
+        // `-e` comes after any `--initial-command=` and `--single-instance=`
+        // and wins over them, when it has a command: a refused `-e` changes
+        // nothing.
         self._launch.initial_command_cli = null;
+        self._launch.single_instance_cli = null;
 
         // See "initial-command" docs for the implied configurations and why.
         self._e_command = command.items;
@@ -11457,31 +11541,10 @@ pub const RepeatableLink = struct {
             return;
         }
 
-        const alloc = allocpkg.default(null);
+        // The config reader takes this pair of quotes off again.
         for (self.links.items) |item| {
-            const value = try std.fmt.allocPrint(
-                alloc,
-                "\"{f}\"",
-                .{std.zig.fmtString(item.regex)},
-            );
-            defer alloc.free(value);
-
-            try formatter.formatEntry([]const u8, value);
+            try formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, item.regex });
         }
-    }
-
-    pub fn parseRegexValue(alloc: Allocator, input: []const u8) ![]const u8 {
-        if (input.len >= 2 and input[0] == '"' and input[input.len - 1] == '"') {
-            var buf: std.Io.Writer.Allocating = .init(alloc);
-            defer buf.deinit();
-
-            const parsed = try std.zig.string_literal.parseWrite(&buf.writer, input);
-            if (parsed == .failure) return error.InvalidValue;
-
-            return try buf.toOwnedSlice();
-        }
-
-        return try alloc.dupe(u8, input);
     }
 
     test "RepeatableLink parseCLI bare regex uses system opener defaults" {
@@ -11501,9 +11564,6 @@ pub const RepeatableLink = struct {
             links.links.items[0].highlight,
         );
 
-        try links.parseCLI(alloc, "\"\"");
-        try testing.expectEqual(@as(usize, 0), links.links.items.len);
-
         try links.parseCLI(alloc, "");
         try testing.expectEqual(@as(usize, 0), links.links.items.len);
     }
@@ -11515,34 +11575,6 @@ pub const RepeatableLink = struct {
 
         var links: Self = .{};
         try testing.expectError(error.ValueRequired, links.parseCLI(arena.allocator(), null));
-    }
-
-    test "RepeatableLink parseCLI treats partially quoted regex values as bare input" {
-        const testing = std.testing;
-        var arena = ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const alloc = arena.allocator();
-
-        var links: Self = .{};
-        try links.parseCLI(alloc, "\"^foo");
-        try links.parseCLI(alloc, "^foo\"");
-
-        try testing.expectEqual(@as(usize, 2), links.links.items.len);
-        try testing.expectEqualStrings("\"^foo", links.links.items[0].regex);
-        try testing.expectEqualStrings("^foo\"", links.links.items[1].regex);
-    }
-
-    test "RepeatableLink parseCLI quoted regex uses Zig string literal escaping" {
-        const testing = std.testing;
-        var arena = ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const alloc = arena.allocator();
-
-        var links: Self = .{};
-        try links.parseCLI(alloc, "\"^foo,\\\\d+$\"");
-
-        try testing.expectEqual(@as(usize, 1), links.links.items.len);
-        try testing.expectEqualStrings("^foo,\\d+$", links.links.items[0].regex);
     }
 
     test "RepeatableLink formatEntry quotes regex values" {
@@ -11581,20 +11613,12 @@ pub const RepeatableLink = struct {
     }
 };
 
-/// Parse a bare or quoted regex list entry. A null result clears the caller's
-/// list, including explicitly empty quoted values.
+/// Copy a regex list entry as it is written. A null result clears the caller's
+/// list.
 fn parseOptionalRegexEntry(alloc: Allocator, input_: ?[]const u8) !?[]const u8 {
-    const input = std.mem.trim(
-        u8,
-        input_ orelse return error.ValueRequired,
-        &std.ascii.whitespace,
-    );
+    const input = input_ orelse return error.ValueRequired;
     if (input.len == 0) return null;
-
-    const regex = try RepeatableLink.parseRegexValue(alloc, input);
-    if (regex.len != 0) return regex;
-    alloc.free(regex);
-    return null;
+    return try alloc.dupe(u8, input);
 }
 
 /// See `quick-select-patterns` for documentation.
@@ -11634,15 +11658,13 @@ pub const QuickSelectPatterns = struct {
             try formatter.formatEntry(void, {});
             return;
         }
-        const alloc = allocpkg.default(null);
+        // The config reader takes this pair of quotes off again.
         for (self.list.items) |item| {
-            const value = try std.fmt.allocPrint(alloc, "\"{f}\"", .{std.zig.fmtString(item)});
-            defer alloc.free(value);
-            try formatter.formatEntry([]const u8, value);
+            try formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, item });
         }
     }
 
-    test "hints: quick select patterns parse bare quoted and clear values" {
+    test "hints: quick select patterns add and clear values" {
         const testing = std.testing;
         var arena = ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -11650,10 +11672,10 @@ pub const QuickSelectPatterns = struct {
         var patterns: Self = .{};
 
         try patterns.parseCLI(alloc, "^foo://bar$");
-        try patterns.parseCLI(alloc, "\"^C:\\\\work$\"");
+        try patterns.parseCLI(alloc, "^C:\\\\work$");
         try testing.expectEqual(@as(usize, 2), patterns.list.items.len);
         try testing.expectEqualStrings("^foo://bar$", patterns.list.items[0]);
-        try testing.expectEqualStrings("^C:\\work$", patterns.list.items[1]);
+        try testing.expectEqualStrings("^C:\\\\work$", patterns.list.items[1]);
 
         try patterns.parseCLI(alloc, "");
         try testing.expectEqual(@as(usize, 0), patterns.list.items.len);
@@ -11704,13 +11726,7 @@ pub const QuickSelectAlphabet = struct {
     value: [:0]const u8 = Self.default,
 
     pub fn parseCLI(self: *Self, alloc: Allocator, input_: ?[]const u8) !void {
-        const input = std.mem.trim(
-            u8,
-            input_ orelse return error.ValueRequired,
-            &std.ascii.whitespace,
-        );
-        const alphabet = try RepeatableLink.parseRegexValue(alloc, input);
-        defer alloc.free(alphabet);
+        const alphabet = input_ orelse return error.ValueRequired;
         validate(alphabet) catch return error.InvalidValue;
         self.value = try alloc.dupeSentinel(u8, alphabet, 0);
     }
@@ -11724,10 +11740,8 @@ pub const QuickSelectAlphabet = struct {
     }
 
     pub fn formatEntry(self: Self, formatter: formatterpkg.EntryFormatter) !void {
-        const alloc = allocpkg.default(null);
-        const value = try std.fmt.allocPrint(alloc, "\"{f}\"", .{std.zig.fmtString(self.value)});
-        defer alloc.free(value);
-        try formatter.formatEntry([]const u8, value);
+        // The config reader takes this pair of quotes off again.
+        try formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, self.value });
     }
 
     test "hints: quick select alphabet validates non-empty unique ASCII" {
@@ -11746,7 +11760,7 @@ pub const QuickSelectAlphabet = struct {
         try testing.expectError(error.InvalidValue, alphabet.parseCLI(arena.allocator(), "aA"));
         try testing.expectError(error.CaseCollidingCharacter, validate("aA"));
         try testing.expectError(error.InvalidValue, alphabet.parseCLI(arena.allocator(), "a\xC3\xA9"));
-        try alphabet.parseCLI(arena.allocator(), "\"ab \"");
+        try alphabet.parseCLI(arena.allocator(), "ab ");
         try testing.expectEqualStrings("ab ", alphabet.value);
     }
 };
