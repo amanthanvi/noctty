@@ -1740,10 +1740,13 @@ not outrank the same family's static Bold. Regular and fallback queries
 retain their existing ordering.
 
 `noctty +list-fonts --family="Cascadia Code" --bold` lists matching installed
-faces. Discovery does not enumerate variable fonts' named instances or add
-localized family-name aliases. Scan cancellation is checked between files;
-one blocked font-file open, including an unreachable network path in an
-HKCU or HKLM registration, can still delay shutdown.
+faces. `font-family` and `--family` also accept a font's family name in
+another language, such as the Japanese name the Fonts page shows on a Japanese
+Windows. Write that name in full. The list shows the English name when the font
+has one. Discovery does not enumerate variable fonts' named instances. Scan
+cancellation is checked between files; one blocked font-file open, including an
+unreachable network path in an HKCU or HKLM registration, can still delay
+shutdown.
 
 ## Font stroke weight
 

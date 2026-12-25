@@ -84,7 +84,7 @@ fn initD3D(alloc: std.mem.Allocator, options: renderer.Options) !*D3D {
 
 /// After a failed `initGL`: whether OpenGL itself could not start (a WGL
 /// pixel format or context, the functions, the 4.3 floor), rather than the
-/// renderer built on it (an image that does not decode, OutOfMemory). Only
+/// renderer built on it (a pipeline that does not build, OutOfMemory). Only
 /// the first is a reason to stop trying OpenGL in this process. Read it
 /// before `releaseGL`, which clears the flag.
 fn openGLCouldNotStart(surface: *const apprt.Surface) bool {
@@ -302,7 +302,7 @@ fn fallBack(self: *Windows) !void {
 
 fn tryFallback(self: *Windows) bool {
     const old = self.active.d3d11;
-    const now = std.Io.Timestamp.now(global.io(), .real).toMilliseconds();
+    const now = std.Io.Timestamp.now(global.io(), .awake).toMilliseconds();
     if (now < self.fallback_retry_ms) return false;
     if (comptime build_config.renderer_test_tools) self.fallback_attempts +|= 1;
     self.fallBack() catch |err| {

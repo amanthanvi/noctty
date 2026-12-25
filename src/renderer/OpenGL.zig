@@ -678,7 +678,7 @@ pub fn present(self: *OpenGL, target: Target) !void {
             return;
         };
 
-        gl.glad.context.BlitFramebuffer.?(
+        try gl.blitFramebuffer(
             0,
             0,
             @intCast(target.width),
@@ -687,8 +687,8 @@ pub fn present(self: *OpenGL, target: Target) !void {
             0,
             dst_width,
             dst_height,
-            gl.c.GL_COLOR_BUFFER_BIT,
-            gl.c.GL_NEAREST,
+            .{ .color_buffer_bit = true },
+            .nearest,
         );
     }
 

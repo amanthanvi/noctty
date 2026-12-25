@@ -459,6 +459,28 @@ fn testFaintReverse(comptime API: type) !void {
     }
 }
 
+test "a background image that fails to upload is dropped" {
+    // Only the fields `uploadBackgroundImage` reads are set: a renderer
+    // needs a GPU to build. The conversion before the upload fails here.
+    const Gl = Renderer(@import("OpenGL.zig"));
+    const r = try std.testing.allocator.create(Gl);
+    defer std.testing.allocator.destroy(r);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    r.alloc = failing.allocator();
+    const data = try r.alloc.alloc(u8, 3);
+    @memset(data, 0);
+    r.bg_image = .{ .pending = .{
+        .width = 1,
+        .height = 1,
+        .pixel_format = .rgb,
+        .data = data.ptr,
+    } };
+
+    r.uploadBackgroundImage();
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(r.bg_image == null);
+}
+
 test "an unfocused split is dimmed after the conversion of a composed frame, and in any other frame" {
     // Only the fields `splitDimPass` reads are set: a renderer needs a GPU
     // to build, and nothing else is read.
@@ -1259,7 +1281,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             result.updateFontGridUniforms();
             result.updateScreenSizeUniforms();
             result.updateBgImageBuffer();
-            try result.prepBackgroundImage();
+            result.prepBackgroundImage();
 
             return result;
         }
@@ -1841,10 +1863,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Cached search pins target row geometry. If the grid
                 // changed, drop them so highlights are recomputed
-                // against the fresh viewport before repaint.
-                const dims_changed =
-                    self.terminal_state.rows != pre_update_rows or
-                    self.terminal_state.cols != pre_update_cols;
+                // against the fresh viewport before repaint. A state that
+                // was empty (the periodic reset above) is not a resize, and
+                // the search thread would not send its matches again.
+                const dims_changed = pre_update_rows != 0 and
+                    (self.terminal_state.rows != pre_update_rows or
+                        self.terminal_state.cols != pre_update_cols);
                 if (dims_changed) {
                     if (self.search_matches) |*m| m.deinit();
                     self.search_matches = null;
@@ -2186,9 +2210,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // If we need to reinitialize our shaders, do so.
             if (self.reinitialize_shaders) {
-                self.reinitialize_shaders = false;
                 self.shaders.deinit(self.alloc);
                 try self.initShaders();
+                self.reinitialize_shaders = false;
                 if (apprt.runtime == apprt.win32) log.debug("drawFrame shaders reinitialized", .{});
             }
 
@@ -2265,7 +2289,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (comptime supportsImages()) _ = self.images.upload(self.alloc, &self.api);
 
             // Upload the background image to the GPU as necessary.
-            try self.uploadBackgroundImage();
+            self.uploadBackgroundImage();
             if (apprt.runtime == apprt.win32) log.debug("drawFrame background image ready", .{});
 
             // Update per-frame custom shader uniforms.
@@ -2494,7 +2518,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // If we have custom shaders, then we render them.
             if (frame.custom_shader_state) |*state| {
                 // Sync our uniforms.
-                try state.uniforms.sync(&.{self.custom_shader_uniforms});
+                state.uniforms.sync(&.{self.custom_shader_uniforms}) catch |err| {
+                    if (comptime @hasDecl(@TypeOf(frame_ctx), "markUnhealthy")) {
+                        frame_ctx.markUnhealthy("post_uniforms", err);
+                    }
+                    return err;
+                };
 
                 for (self.shaders.post_pipelines, 0..) |pipeline, i| {
                     defer state.swap();
@@ -2530,7 +2559,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // An unfocused split is dimmed last, over whatever the custom
             // shaders drew, as upstream's overlay covers the whole view.
             if (split_dim) |dim| {
-                try frame.split_dim_uniforms.sync(&.{dim});
+                frame.split_dim_uniforms.sync(&.{dim}) catch |err| {
+                    if (comptime @hasDecl(@TypeOf(frame_ctx), "markUnhealthy")) {
+                        frame_ctx.markUnhealthy("split_dim_uniforms", err);
+                    }
+                    return err;
+                };
                 var pass = frame_ctx.renderPass(&.{.{ .target = .{ .target = frame.target } }});
                 defer pass.complete();
                 pass.step(.{
@@ -2570,7 +2604,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Call this any time the background image path changes.
         ///
         /// Caller must hold the draw mutex.
-        fn prepBackgroundImage(self: *Self) !void {
+        fn prepBackgroundImage(self: *Self) void {
             if (comptime !supportsImages()) return;
             // Then we try to load the background image if we have a path.
             if (self.config.bg_image) |p| load_background: {
@@ -2616,8 +2650,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Decode it if we know how.
                 const image_data = switch (file_type) {
-                    .png => try wuffs.png.decode(self.alloc, contents),
-                    .jpeg => try wuffs.jpeg.decode(self.alloc, contents),
+                    .png => wuffs.png.decode(self.alloc, contents),
+                    .jpeg => wuffs.jpeg.decode(self.alloc, contents),
                     .unknown => {
                         log.warn(
                             "Cannot determine file type for background image file \"{s}\"!",
@@ -2632,6 +2666,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         );
                         break :load_background;
                     },
+                } catch |err| {
+                    log.warn(
+                        "error decoding background image file \"{s}\": {}",
+                        .{ path, err },
+                    );
+                    break :load_background;
                 };
 
                 const image: imagepkg.Image = .{
@@ -2657,7 +2697,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
-        fn uploadBackgroundImage(self: *Self) !void {
+        fn uploadBackgroundImage(self: *Self) void {
             // Make sure our bg image is uploaded if it needs to be.
             if (self.bg_image) |*bg| {
                 if (bg.isUnloading()) {
@@ -2665,7 +2705,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.bg_image = null;
                     return;
                 }
-                if (bg.isPending()) try bg.upload(self.alloc, &self.api);
+                if (bg.isPending()) bg.upload(self.alloc, &self.api) catch |err| {
+                    // An image the GPU cannot take, such as one larger than
+                    // its texture limit, fails on every frame. Draw without it.
+                    log.warn("error uploading background image err={}", .{err});
+                    bg.deinit(self.alloc);
+                    self.bg_image = null;
+                };
             }
         }
 
@@ -2717,7 +2763,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.config = config.*;
 
             // If our background image path changed, prepare the new bg image.
-            if (bg_image_changed) try self.prepBackgroundImage();
+            if (bg_image_changed) self.prepBackgroundImage();
 
             // If our background image config changed, update the vertex buffer.
             if (bg_image_config_changed) self.updateBgImageBuffer();

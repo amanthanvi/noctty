@@ -44,7 +44,6 @@ void main() {
     uvec2 grid_size = unpack2u16(grid_size_packed_2u16);
     uvec2 cursor_pos = unpack2u16(cursor_pos_packed_2u16);
     bool cursor_wide = (bools & CURSOR_WIDE) != 0;
-    bool use_linear_blending = (bools & USE_LINEAR_BLENDING) != 0;
 
     // Convert the grid x, y into world space x, y by accounting for cell size
     vec2 cell_pos = cell_size * vec2(grid_pos);
@@ -141,6 +140,6 @@ void main() {
     // If this cell is the cursor cell, but we're not processing
     // the cursor glyph itself, then we need to change the color.
     if ((glyph_bools & IS_CURSOR_GLYPH) == 0 && is_cursor_pos) {
-        out_data.color = load_color(unpack4u8(cursor_color_packed_4u8), use_linear_blending);
+        out_data.color = load_color(unpack4u8(cursor_color_packed_4u8), true);
     }
 }
