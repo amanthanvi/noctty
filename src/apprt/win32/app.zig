@@ -18329,7 +18329,7 @@ test "win32 an only tab's window move that cannot start swallows the release it 
 
 const TestShellStepFailure = struct {
     var failing: std.testing.FailingAllocator = undefined;
-    var kept: std.mem.Allocator = undefined;
+    var kept: ?std.mem.Allocator = null;
     var step_wanted: App.TabMoveShellStep = .commit;
     var refocus: ?win32_shell.model.PaneId = null;
 
@@ -18339,13 +18339,16 @@ const TestShellStepFailure = struct {
     fn hook(app: *App, step: App.TabMoveShellStep) void {
         if (step != step_wanted) return;
         if (refocus) |pane| _ = app.shell_runtime.focusPane(pane) catch {};
-        kept = app.shell_runtime.state.allocator;
-        failing = std.testing.FailingAllocator.init(kept, .{ .fail_index = 0 });
+        const alloc = app.shell_runtime.state.allocator;
+        kept = alloc;
+        failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
         app.shell_runtime.state.allocator = failing.allocator();
     }
 
+    /// Undoes `hook`, if the move got as far as calling it.
     fn restore(app: *App) void {
-        app.shell_runtime.state.allocator = kept;
+        app.shell_runtime.state.allocator = kept orelse return;
+        kept = null;
     }
 };
 
