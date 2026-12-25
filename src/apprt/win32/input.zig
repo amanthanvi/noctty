@@ -890,9 +890,9 @@ const UnicodeHotkey = struct { vk: UINT, shift: bool };
 
 /// The key that types `cp` on `layout`, and whether it takes Shift. Digits
 /// stay on the digit keys, which AZERTY types them on with Shift. A character
-/// the layout cannot type is taken from the US position, and so is a letter
-/// that needs AltGr. Null for anything else that needs AltGr, which
-/// `RegisterHotKey` cannot tell from Ctrl+Alt.
+/// the layout cannot type, or types only with AltGr, which `RegisterHotKey`
+/// cannot tell from Ctrl+Alt, is taken from its US position; null when it has
+/// none.
 fn hotkeyUnicodeVirtualKey(cp: u21, layout: usize) ?UnicodeHotkey {
     const us = hotkeyUsVirtualKey(cp);
     if (cp >= '0' and cp <= '9') return us;
@@ -901,7 +901,7 @@ fn hotkeyUnicodeVirtualKey(cp: u21, layout: usize) ?UnicodeHotkey {
     if (scan == 0xFFFF) return us;
     // The high byte is the shift state: 1 is Shift, 2 Ctrl, 4 Alt.
     const shift_state = scan >> 8;
-    if (shift_state > 1) return if (cp >= 'a' and cp <= 'z') us else null;
+    if (shift_state > 1) return us;
     return .{ .vk = scan & 0xFF, .shift = shift_state == 1 };
 }
 
@@ -3553,8 +3553,10 @@ test "win32 a global hotkey on a character uses the key that types it" {
         .{ '\u{F6}', .{ .vk = c.VK_OEM_3, .shift = false } },
         .{ 'z', .{ .vk = c.VK_Z, .shift = false } },
         .{ '7', .{ .vk = c.VK_0 + 7, .shift = false } },
-        // AltGr+Q.
-        .{ '@', null },
+        // AltGr+Q and AltGr+8 stay on their US keys. AltGr+E has none.
+        .{ '@', .{ .vk = c.VK_0 + 2, .shift = true } },
+        .{ '[', .{ .vk = c.VK_OEM_4, .shift = false } },
+        .{ '\u{20AC}', null },
     }) |case| {
         try std.testing.expectEqual(case[1], hotkeyUnicodeVirtualKey(case[0], german.hkl));
     }

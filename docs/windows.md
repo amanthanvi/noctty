@@ -2945,8 +2945,8 @@ Windows or other applications may reserve hotkeys first; check logs when a
 global binding does not register. A `global:` trigger on a character uses the
 key that types it on the keyboard layout in use when the config loads, with
 Shift added if the character takes it. A digit is always the digit key,
-with no Shift added, and a character other than `a` to `z` that needs AltGr is
-skipped with a warning in the log.
+with no Shift added, and a character that needs AltGr is the key it has on a
+US keyboard.
 
 `quick-terminal-keyboard-interactivity = exclusive` maps to focused input on
 Windows. Global keyboard capture is intentionally not implemented.
