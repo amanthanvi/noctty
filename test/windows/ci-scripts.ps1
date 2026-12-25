@@ -153,9 +153,13 @@ foreach ($rule in $script:CiPathRules) {
 $zigLabelOnly = @{
     'src/cli/vt_probe.zig' = @('test/windows/interactive-win11-command-finish.ps1', 'test/windows/interactive-win11-progress.ps1')
 }
-# The class 'tests' skips the build, bench and libghostty-vt jobs, so each file with it lists the sources that may read
-# it: from a unit test, never @embedFile, and never a source that libghostty-vt's own tests compile too.
-$testsReaders = @{ 'docs/windows.md' = @('src/config/Config.zig') }
+# The class 'tests' skips the build, bench and libghostty-vt jobs, so each file with it lists the reviewed lines that
+# name it. A new line, or a changed one, is refused until someone checks that only the unit tests run it, and that
+# libghostty-vt's own tests do not compile its source.
+$testsReaders = @{ 'docs/windows.md' = @(
+        'src/config/Config.zig: const raw = std.Io.Dir.cwd().readFileAlloc(std.testing.io, "docs/windows.md", alloc, .limited(4 << 20)) catch |err| {'
+        'src/config/Config.zig: std.debug.print("cannot read docs/windows.md from the current directory: {}\n", .{err});'
+    ) }
 # Windows opens a file by any case, so a path in a source is looked up that way.
 $trackedByName = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($file in $tracked) { $trackedByName[$file] = $file }
@@ -171,7 +175,7 @@ foreach ($zigFile in $zigFiles) {
             $text = $literal.Value.Replace('\\', '/')
             # A path in a literal starts the literal or follows ./ or ../; one that
             # follows another separator (C:/site/index.html) is some other tree.
-            foreach ($candidate in [regex]::Matches($text, '(?<![\w:/.-])(?:\.{1,2}/)*((?:scripts|docs|site|plans|images|example|dist|include|vendor|test|\.github)/[\w./-]+)')) {
+            foreach ($candidate in [regex]::Matches($text, '(?<![\w:/.-])(?:\.{1,2}/)*((?:scripts|docs|site|plans|images|example|dist|include|vendor|test|ci|nix|\.github)/[\w./-]+)')) {
                 $name = $null
                 if (-not $trackedByName.TryGetValue($candidate.Groups[1].Value, [ref] $name)) { continue }
                 if ($zigLabelOnly.ContainsKey($zigFile) -and $name -in $zigLabelOnly[$zigFile]) { continue }
@@ -185,7 +189,8 @@ Assert-True ($zigNamedFiles -gt 0) 'The Zig literal scan found nothing; the patt
 
 # That scan needs the whole path in one literal. src/sync/isolated.zig joins "ci", a separator and a file name at
 # comptime, so this one searches for the bare name of every file the table keeps from the Zig jobs, anywhere in the
-# code of what those jobs compile. A name that a file with the default class shares is no evidence, and is skipped.
+# code of what those jobs compile. A name that a file with the default class shares (README.md, build.zig.zon) is no
+# evidence, and is skipped: only the whole-path scan above covers it.
 $needsByName = @{}
 foreach ($file in $tracked) {
     $leaf = $file.Substring($file.LastIndexOf('/') + 1)
@@ -215,7 +220,8 @@ foreach ($file in $testsFiles) {
     $readers = @(Find-CompiledNames @($file.Substring($file.LastIndexOf('/') + 1)))
     Assert-True ($readers.Count -gt 0) "The file-name search found no reader of $file; it is broken, or the file no longer needs the class 'tests'."
     foreach ($line in $readers) {
-        Assert-True ((($line -split ':', 2)[0]) -cin $testsReaders[$file] -and $line -notmatch '@embedFile') "Only a unit test in $($testsReaders[$file] -join ', ') may read $file, which the path filter gives the class 'tests'; give it the class 'zig' or review the reader: $line"
+        $source, $null, $text = $line -split ':', 3
+        Assert-True ("${source}: $($text.Trim())" -cin $testsReaders[$file]) "The path filter gives $file the class 'tests', which only the unit tests may read. Review this line and add it to `$testsReaders, or give the file the class 'zig': $line"
     }
 }
 
@@ -239,7 +245,8 @@ function Get-ScriptReferences {
         $relative = $name.Replace('\', '/')
         if ($relative.StartsWith('./')) { $relative = $relative.Substring(2) }
         foreach ($candidate in @("$dir$relative", $relative)) {
-            if ($trackedSet.Contains($candidate)) { [void] $found.Add($candidate); break }
+            $file = $null
+            if ($trackedByName.TryGetValue($candidate, [ref] $file)) { [void] $found.Add($file); break }
         }
     }
     return @($found)
@@ -297,6 +304,12 @@ foreach ($job in $compiledJobs) {
     }
 }
 Assert-True ($closureFiles -gt 10) 'The script closure found almost nothing; the extraction is broken.'
+# The build runs this script itself (build.zig), so no job names it.
+$stageFiles = @(Get-ScriptClosure -Roots @('scripts/stage-conpty-redist.ps1'))
+Assert-True ($stageFiles.Count -gt 1) 'The script closure found nothing that scripts/stage-conpty-redist.ps1 loads; the extraction is broken.'
+foreach ($file in $stageFiles) {
+    Assert-True ((Get-CiPathNeeds $file) -ceq 'zig') "Every app build runs or reads '$file' through scripts/stage-conpty-redist.ps1, but the path filter classifies it as '$(Get-CiPathNeeds $file)'."
+}
 
 # --- The gate ---------------------------------------------------------------
 function New-Needs {
