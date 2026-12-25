@@ -162,15 +162,20 @@ test "default actions populate universal catalog with unique stable IDs" {
     var payload_storage: [command.defaults.len]catalog.Payload = undefined;
     var universal_catalog = try catalog.Catalog.init(&item_storage, &payload_storage);
     try universal_catalog.appendActionSnapshot(Snapshot.fromDefaults());
-    // Every default but upstream's GTK-only `open_config:new_window`
-    // (`catalog.listsAction`), which the defaults still hold.
+    // Every default but upstream's GTK-only `open_config:new_window` and
+    // `prompt_window_title` (`catalog.listsAction`), which the defaults
+    // still hold.
     var left_out: usize = 0;
     for (command.defaultsC) |cval| {
         if (!catalog.listsAction(std.mem.span(cval.action))) left_out += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), left_out);
-    try std.testing.expectEqual(command.defaults.len - 1, universal_catalog.items().len);
+    try std.testing.expectEqual(@as(usize, 2), left_out);
+    try std.testing.expectEqual(command.defaults.len - 2, universal_catalog.items().len);
     try std.testing.expect(universal_catalog.items().len > 0);
+    // Every command that closes something says so.
+    for (universal_catalog.items()) |item| {
+        if (std.mem.startsWith(u8, item.keywords, "close_")) try std.testing.expect(item.destructive);
+    }
 }
 
 test "the Win32 palette lists Open Config once, the Settings row, not Open Config in New Terminal Window" {

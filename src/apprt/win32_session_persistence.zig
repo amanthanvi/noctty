@@ -602,7 +602,7 @@ test "win32 session persistence named layout load owns pane strings after the re
     defer tmp.cleanup();
 
     // Deliberately escape-free values: `std.json` borrows those directly from
-    // the read buffer that `loadAlloc` frees before it returns.
+    // the read buffer that `loadLayoutAlloc` frees before it returns.
     const raw =
         \\{"schema_version":1,"windows":[{"selected_tab":0,"tabs":[{"selected_leaf":0,"layout":{"root":0,"nodes":[{"pane":{"cwd":"C:/src/noctty","profile":"pwsh.exe","title_override":"Build","tab_title_override":"Project"}}]}}]}]}
     ;
@@ -614,7 +614,7 @@ test "win32 session persistence named layout load owns pane strings after the re
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "layout.json", std.testing.allocator);
     defer std.testing.allocator.free(path);
 
-    var result = loadAlloc(std.testing.allocator, path, default_max_state_bytes);
+    var result = loadLayoutAlloc(std.testing.allocator, path, max_layout_state_bytes);
     defer result.deinit();
     const parsed = switch (result) {
         .loaded => |value| value.value,

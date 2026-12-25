@@ -13492,7 +13492,7 @@ const PaletteCapacityTest = struct {
         host.profiles_complete = true;
 
         // A full recent-action list, of distinct commands the palette lists
-        // (`catalog.listsAction`: not `open_config:new_window`).
+        // (`catalog.listsAction`).
         const snap = host.paletteSnapshot();
         defer app.palette_mru = @splat(null);
         var recent: usize = 0;

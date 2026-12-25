@@ -398,16 +398,7 @@ fn paletteListProc(
                     lParam,
                     provider,
                 )) |lr| return lr;
-                return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
             }
-            const state = host.paletteListUiaState();
-            if (win32_uia.handlePaletteListGetObject(
-                std.heap.page_allocator,
-                hwnd,
-                wParam,
-                lParam,
-                state,
-            )) |lr| return lr;
             return sys.DefWindowProcW(hwnd, msg, wParam, lParam);
         },
         else => return sys.DefWindowProcW(hwnd, msg, wParam, lParam),
@@ -1499,7 +1490,7 @@ pub const HostControls = struct {
                 _ = self.activateTabIndex(index);
             },
             .pane => |surface_id| {
-                const surface = self.app.registry.findSurfaceById(surface_id) orelse {
+                const surface = self.app.registry.findLiveSurfaceById(surface_id) orelse {
                     self.abortPaletteAction("Pane is no longer available; reopen the palette.");
                     return;
                 };

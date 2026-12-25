@@ -603,9 +603,10 @@ $problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
     . ([scriptblock]::Create($problemsText))
     . ([scriptblock]::Create((Get-WorkingSetFunction 'Get-ExpectedSessionLines')))
     . ([scriptblock]::Create((Get-WorkingSetFunction 'Get-ExpectedUiaLines')))
-    # The formulas give what every run measured: 3,717 session lines at 140 columns and a 329-line walk at 140 x 43.
+    # The formulas give the 3,717 session lines every run measured at 140 columns and the 285 + 43 rows of the UIA
+    # document at 140 x 43.
     if ((Get-ExpectedSessionLines) -ne 3717) { throw "Get-ExpectedSessionLines gives $(Get-ExpectedSessionLines), not the 3,717 measured." }
-    if ((Get-ExpectedUiaLines) -ne 329) { throw "Get-ExpectedUiaLines gives $(Get-ExpectedUiaLines), not the 329 measured." }
+    if ((Get-ExpectedUiaLines) -ne 328) { throw "Get-ExpectedUiaLines gives $(Get-ExpectedUiaLines), not the document's 328 rows." }
     function New-WorkingSetRecord([string] $Name) {
         $limit = if ($Name -eq 'scrollback-max') { 1073741824 } else { 10000000 }
         $blocks = Get-WorkloadBlocks $Name $limit
@@ -616,7 +617,7 @@ $problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
             ScrollbackLimitBytes = $limit; Blocks = $blocks; BlocksPlanned = $blocks; Cycles = $cycles; CyclesMissed = 0
             SessionSaves = $(if ($Name -eq 'session-capture') { 10 } else { 0 })
             SessionSnapshots = @(if ($Name -eq 'session-capture') { foreach ($k in 1..10) { [pscustomobject]@{ close_at_unix_ms = [uint64](1000 * $k); snapshot_at_unix_ms = [uint64](1000 * $k + 900); lines = 3717; fixture_lines = 3715 } } })
-            Uia = $(if ($Name -eq 'uia-walk') { [pscustomobject]@{ walk_complete = $true; walk_ended = $true; holds_last_line = $true; walked_lines = 329 } } else { $null })
+            Uia = $(if ($Name -eq 'uia-walk') { [pscustomobject]@{ walk_complete = $true; walk_ended = $true; holds_last_line = $true; walked_lines = 328 } } else { $null })
             LaunchConfigDefaultFiles = $false; LaunchConfigFile = 'C:\run\copy\config.ghostty'
             Transport = 'bundled'; ConptyDllSHA256 = 'aa'; PrefixConptyDllSHA256 = 'aa'; OpenConsoleSHA256 = 'bb'; PrefixOpenConsoleSHA256 = 'bb'
             Stages = $stages

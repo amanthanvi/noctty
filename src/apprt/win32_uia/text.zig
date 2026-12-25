@@ -253,8 +253,18 @@ fn snapshotDocumentWindow(
     // of bytes; the reads below take one pin per byte.
     const pin_map = try alloc.alloc(terminal.Pin, text.len);
     defer alloc.free(pin_map);
+    var line = document_top;
     for (pin_map, 0..) |*pin, index| {
         pin.* = pin_points.get(index) orelse return error.PinMapLengthMismatch;
+        // Every row writes one newline, which ends that row. Before a page's
+        // first text the formatter counts them from the page's own first row,
+        // though they end rows of the page before or start at a later row.
+        if (text[index] != '\n') continue;
+        if (pin.node != line.node or pin.y != line.y) {
+            line.x = if (index > 0 and text[index - 1] != '\n') pin_map[index - 1].x else 0;
+            pin.* = line;
+        }
+        if (line.down(1)) |next| line = next;
     }
 
     const cell_for_byte = try alloc.alloc(TerminalCellPosition, text.len);
@@ -1127,8 +1137,7 @@ test "accessible snapshot rows match the page list across many pages" {
     // The last line printed is the screen's second to last row (the cursor is
     // on the blank one below it), which places every other line; its row is
     // that relative to the viewport's top, however many pages the window spans.
-    // The newline between two pages is skipped: the formatter gives it the
-    // next page's pin, which is not what is under test.
+    // A newline is on the row it ends, also the last one of a page.
     const pages = &t.screens.active.pages;
     const viewport_y: i64 = @intCast(pages.pointFromPin(.screen, pages.getTopLeft(.viewport)).?.screen.y);
     const last_y: i64 = @as(i64, @intCast(pages.total_rows)) - 2;
@@ -1141,7 +1150,7 @@ test "accessible snapshot rows match the page list across many pages" {
         const number = try std.fmt.parseInt(usize, snapshot.text[offset + 4 .. offset + 9], 10);
         const screen_y = last_y - (@as(i64, numbered_rows - 1) - @as(i64, @intCast(number)));
         const expected: i32 = @intCast(screen_y - viewport_y);
-        for (offset..end) |index| {
+        for (offset..@min(end + 1, snapshot.text.len)) |index| {
             try std.testing.expectEqual(expected, snapshot.cell_for_byte[index].row);
         }
         const pin = pages.pin(.{ .screen = .{ .x = 0, .y = @intCast(screen_y) } }).?;
@@ -1152,6 +1161,59 @@ test "accessible snapshot rows match the page list across many pages" {
     }
     try std.testing.expect(lines > 400);
     try std.testing.expect(page_changes > 1);
+}
+
+test "accessible snapshot keeps a page's first row apart from the row above it" {
+    const alloc = std.testing.allocator;
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 10_000_000,
+    });
+    defer t.deinit(alloc);
+    const pages = &t.screens.active.pages;
+    while (true) {
+        try t.printString("row\n");
+        const top = pages.getTopLeft(.viewport);
+        if (top.y == 0 and top.node != pages.pages.first.?) break;
+    }
+
+    // The viewport and the caret are on the first row of the second page. The
+    // newline before it ends the last row of the first page.
+    t.setCursorPos(1, 2);
+    var snapshot = try snapshotTerminalAccessiblePlainText(alloc, &t);
+    defer snapshot.deinit();
+    const start = snapshot.visible_range.start;
+    try std.testing.expect(std.mem.startsWith(u8, snapshot.text[start..], "row\n"));
+    try std.testing.expectEqual(@as(i32, -1), snapshot.cell_for_byte[start - 1].row);
+    try std.testing.expectEqual(start + 1, snapshot.caret_offset);
+}
+
+test "accessible snapshot places blank rows of a document that starts inside a page" {
+    const alloc = std.testing.allocator;
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 10_000_000,
+    });
+    defer t.deinit(alloc);
+    const pages = &t.screens.active.pages;
+    // Three blank rows, then text until the first of them is the document's
+    // first row.
+    const blank_top = 10;
+    for (0..blank_top) |_| try t.printString("above\n");
+    try t.printString("\n\n\n");
+    const history = accessibleHistoryRows(pages.cols, true);
+    while (pages.total_rows - pages.rows < blank_top + history) try t.printString("row\n");
+
+    var snapshot = try snapshotTerminalAccessiblePlainText(alloc, &t);
+    defer snapshot.deinit();
+    try std.testing.expectEqual(@as(u32, blank_top), snapshot.document_window.top);
+    try std.testing.expect(std.mem.startsWith(u8, snapshot.text, "\n\n\nrow\n"));
+    const top: i32 = @as(i32, blank_top) - @as(i32, @intCast(snapshot.viewport_y));
+    for (0..4) |index| {
+        try std.testing.expectEqual(top + @as(i32, @intCast(index)), snapshot.cell_for_byte[index].row);
+    }
 }
 
 test "rectangular selection finds its active row past the first page" {

@@ -45,7 +45,6 @@ pub const ChromeRangeValue = widgets.ChromeRangeValue;
 pub const TerminalProvider = widgets.TerminalProvider;
 pub const TerminalState = widgets.TerminalState;
 pub const TerminalSnapshot = widgets.TerminalSnapshot;
-pub const handlePaletteListGetObject = widgets.handlePaletteListGetObject;
 pub const returnSettingsSectionProvider = widgets.returnSettingsSectionProvider;
 pub const returnSettingsSectionGroupProvider = widgets.returnSettingsSectionGroupProvider;
 pub const returnSettingsControlProvider = widgets.returnSettingsControlProvider;

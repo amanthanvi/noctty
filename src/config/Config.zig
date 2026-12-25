@@ -12509,7 +12509,7 @@ pub const QuickTerminalSize = struct {
                     input[0 .. input.len - "%".len],
                 ) catch return error.InvalidValue;
 
-                if (percentage < 0) return error.InvalidValue;
+                if (std.math.isNan(percentage) or percentage < 0) return error.InvalidValue;
                 return .{ .percentage = percentage };
             }
 
@@ -12675,6 +12675,7 @@ pub const QuickTerminalSize = struct {
         try testing.expectError(error.MissingUnit, v.parseCLI("bobr"));
         try testing.expectError(error.InvalidValue, v.parseCLI("bobr%"));
         try testing.expectError(error.InvalidValue, v.parseCLI("-32%"));
+        try testing.expectError(error.InvalidValue, v.parseCLI("nan%"));
         try testing.expectError(error.InvalidValue, v.parseCLI("-69px"));
     }
     test "calculate QuickTerminalSize" {

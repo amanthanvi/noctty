@@ -812,7 +812,7 @@ pub fn buttonColorsFromTheme(
         }
     }
     if (pressed) {
-        colors.bg = if (overlay) adjustColor(theme.overlay_bg, -4, -4, -4) else adjustColor(theme.chrome_bg, -8, -8, -8);
+        colors.bg = if (overlay) adjustColor(theme.button_overlay_bg, -14, -14, -14) else adjustColor(theme.chrome_bg, -8, -8, -8);
         if (active) colors.bg = adjustColor(theme.button_active_bg, -18, -20, -20);
         if (accept) colors.bg = adjustColor(theme.button_accept_bg, -14, -20, -32);
     }
@@ -824,7 +824,10 @@ pub fn buttonColorsFromTheme(
         };
     }
 
-    if (high_contrast and hovered and !pressed and !disabled) {
+    // A pressed plain button takes the highlight too: the darker shade of its
+    // system color can be that color again (black cannot get darker).
+    const highlighted = if (pressed) !active and !accept else hovered;
+    if (high_contrast and highlighted and !disabled) {
         colors = .{ .bg = theme.button_active_bg, .border = theme.button_active_border, .fg = theme.button_active_fg };
     }
     return colors;
@@ -838,7 +841,7 @@ test "CHROME57 light button hover darkens without becoming pressed" {
         const pressed = buttonColorsFromTheme(&theme, false, overlay, true, true, false, false, false);
         try std.testing.expect((hover.bg & 0xff) + 6 <= (idle.bg & 0xff));
         try std.testing.expect((hover.border & 0xff) < (idle.border & 0xff));
-        try std.testing.expect(hover.bg != pressed.bg);
+        try std.testing.expect((pressed.bg & 0xff) < (hover.bg & 0xff));
     }
 }
 
@@ -860,6 +863,8 @@ test "CHROME57 High Contrast hover uses readable system highlight colours" {
             const fg: RGB = .{ .r = @truncate(hover.fg), .g = @truncate(hover.fg >> 8), .b = @truncate(hover.fg >> 16) };
             try std.testing.expect(bg.contrast(fg) >= 4.5);
             try std.testing.expect(hover.bg != theme.button_bg);
+            // Pressed from the keyboard, with no pointer over it.
+            try std.testing.expectEqualDeep(hover, buttonColorsFromTheme(&theme, false, overlay, false, true, false, false, true));
         }
     }
 }
@@ -1010,16 +1015,31 @@ pub fn profileChromeAccent(kind: ProfileKind, is_dark: bool) ProfileChromeAccent
             .focus = rgb(255, 224, 178),
         },
         .cmd, .user, .vs_dev_cmd => .{
-            .idle_bg = rgb(31, 41, 35),
-            .idle_border = rgb(104, 186, 126),
-            .hover_bg = rgb(38, 50, 42),
-            .hover_border = rgb(128, 210, 150),
-            .pressed_bg = rgb(25, 34, 29),
-            .active_bg = rgb(42, 64, 50),
-            .active_border = rgb(150, 228, 170),
-            .focus = rgb(194, 244, 202),
+            .idle_bg = rgb(42, 42, 42),
+            .idle_border = rgb(140, 140, 140),
+            .hover_bg = rgb(50, 50, 50),
+            .hover_border = rgb(166, 166, 166),
+            .pressed_bg = rgb(34, 34, 34),
+            .active_bg = rgb(66, 66, 66),
+            .active_border = rgb(190, 190, 190),
+            .focus = rgb(224, 224, 224),
         },
     };
+}
+
+test "Command Prompt and user profiles take a neutral accent in both themes" {
+    for ([_]ProfileKind{ .cmd, .user, .vs_dev_cmd }) |kind| {
+        for ([_]bool{ false, true }) |is_dark| {
+            const accent = profileChromeAccent(kind, is_dark);
+            for ([_]u32{
+                accent.idle_bg,    accent.idle_border, accent.hover_bg,      accent.hover_border,
+                accent.pressed_bg, accent.active_bg,   accent.active_border, accent.focus,
+            }) |color| {
+                const level = color & 0xff;
+                try std.testing.expectEqual(level | level << 8 | level << 16, color);
+            }
+        }
+    }
 }
 
 pub fn applyProfileChromeAccent(
