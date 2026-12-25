@@ -6761,8 +6761,12 @@ pub const App = struct {
 
     pub fn createWindow(self: *App, title: LPCWSTR) !void {
         // The first window runs the app config itself, and a clone only when
-        // a default profile's variables, line and directory go on it.
-        if (!pane_launch.defaultApplies(&self.config, self.core_app.first)) {
+        // a default profile's variables, line and directory go on it, or
+        // `-e`'s command names its own directory.
+        const first = self.core_app.first;
+        if (!pane_launch.defaultApplies(&self.config, first) and
+            !pane_launch.initialCommandNamesDirectory(&self.config, first))
+        {
             _ = try self.createWindowSurface(&self.config, title, .{});
             return;
         }

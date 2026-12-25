@@ -25997,7 +25997,7 @@ test "win32 default-profile runs where nothing chose a launch, and only there" {
     var app: App = undefined;
     var host: Host = undefined;
     var source: Surface = undefined;
-    var created: [10]Surface = undefined;
+    var created: [11]Surface = undefined;
     var session: TestSession = .{};
     var surfaces: [1 + created.len]TestSession.SurfaceOptions = undefined;
     surfaces[0] = .{ .storage = &source, .host = &host, .register = true, .free_launch_profile_key_on_deinit = true };
@@ -26179,6 +26179,14 @@ test "win32 default-profile runs where nothing chose a launch, and only there" {
     app.config.@"working-directory" = .{ .path = "C:\\cli" };
     try app.createWindow(default_title);
     try Expect.profile(&created[9], "C:\\cli");
+
+    // With the directory from a config file instead, one `-e`'s command
+    // names wins over it.
+    app.explicit_startup_working_directory = false;
+    const wsl_argv = [_][:0]const u8{ "wsl.exe", "--cd", "/srv" };
+    app.config.@"initial-command" = .{ .direct = &wsl_argv };
+    try app.createWindow(default_title);
+    try std.testing.expect(Hook.seen.dir == null);
     try std.testing.expectEqual(created.len, Hook.next);
 }
 

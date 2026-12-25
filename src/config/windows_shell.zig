@@ -2845,7 +2845,9 @@ fn prepareCommandWithHost(
 
     const target_cwd: ?[]const u8 = cwd_: {
         if (cwd) |v| break :cwd_ try pathToWsl(alloc, v);
-        if (working_directory_home) break :cwd_ try alloc.dupe(u8, "~");
+        // Home is also where a pane starts when nobody chose a directory,
+        // so the one the command line itself names wins over it.
+        if (working_directory_home and !wslNamesDirectory(command)) break :cwd_ try alloc.dupe(u8, "~");
         break :cwd_ null;
     };
     defer if (target_cwd) |v| alloc.free(v);
@@ -4360,10 +4362,14 @@ fn prepareWslDirect(
     if (target_cwd) |cwd| try args.appendSlice(alloc, &.{ "--cd", cwd });
 
     // Only the options are wsl.exe's: a `~` or `--cd` after them belongs to
-    // the Linux command.
+    // the Linux command. The pane's directory replaces theirs; with none,
+    // theirs stays, and a bare `~` becomes the `--cd ~` modern WSL expects.
     var rest = argv[1..];
     while (wslOptionLen(rest)) |len| {
-        if (!isWslDirectoryOption(rest[0])) try args.appendSlice(alloc, rest[0..len]);
+        if (target_cwd == null or !isWslDirectoryOption(rest[0])) {
+            if (std.mem.eql(u8, rest[0], "~")) try args.append(alloc, "--cd");
+            try args.appendSlice(alloc, rest[0..len]);
+        }
         rest = rest[len..];
     }
     try args.appendSlice(alloc, rest);
@@ -4384,6 +4390,18 @@ fn wslOptionLen(args: []const [:0]const u8) ?usize {
         if (std.mem.eql(u8, arg, option)) return @min(2, args.len);
     }
     return 1;
+}
+
+/// Whether `command` runs `wsl.exe` with an option that picks the directory
+/// WSL starts in.
+pub fn wslNamesDirectory(command: Command) bool {
+    if (!isWslCommand(command)) return false;
+    var rest = command.direct[1..];
+    while (wslOptionLen(rest)) |len| {
+        if (isWslDirectoryOption(rest[0])) return true;
+        rest = rest[len..];
+    }
+    return false;
 }
 
 fn resolveExecutableForArgv0(
@@ -7003,7 +7021,7 @@ test "prepareCommand rewrites wsl home sentinel to explicit --cd" {
     try testing.expectEqualStrings("~", prepared.direct[2]);
 }
 
-test "prepareCommand replaces the directory in wsl.exe's options, and nothing in the Linux command" {
+test "prepareCommand replaces the directory in wsl.exe's options only with one the pane has" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
@@ -7029,6 +7047,20 @@ test "prepareCommand replaces the directory in wsl.exe's options, and nothing in
             .argv = &.{ "wsl.exe", "-u", "root", "~", "tool", "--cd", "/x", "~" },
             .cwd = "D:\\work",
             .want = &.{ exe, "--cd", "/mnt/d/work", "-u", "root", "tool", "--cd", "/x", "~" },
+        },
+        // The line's own directory wins over home, and stays with none.
+        .{
+            .argv = &.{ "wsl.exe", "-d", "Ubuntu", "--cd", "/srv/app" },
+            .home = true,
+            .want = &.{ exe, "-d", "Ubuntu", "--cd", "/srv/app" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "--cd", "~", "-d", "Ubuntu" },
+            .want = &.{ exe, "--cd", "~", "-d", "Ubuntu" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "-d", "Ubuntu", "~" },
+            .want = &.{ exe, "-d", "Ubuntu", "--cd", "~" },
         },
     }) |row| {
         const command = try directCommand(alloc, row.argv);

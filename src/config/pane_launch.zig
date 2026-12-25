@@ -217,13 +217,25 @@ pub fn defaultApplies(config: *const Config, first: bool) bool {
     return !(config.@"initial-command" != null and first);
 }
 
+/// Whether the process's first pane runs an `initial-command` (`-e`) that
+/// names its own directory (`wsl.exe --cd <dir>`). It wins over the
+/// `working-directory` setting, whose home is a Windows folder unless
+/// `command` runs WSL too.
+pub fn initialCommandNamesDirectory(config: *const Config, first: bool) bool {
+    const command = config.@"initial-command" orelse return false;
+    return first and windows_shell.wslNamesDirectory(command);
+}
+
 /// `default-profile`'s launch, for a pane nothing chose one for. The load
 /// made the profile's command the default `command`; this gives the pane the
 /// rest of it, as a pick from the picker gets it, except that with no
 /// `profile-working-directory` the directory the ordinary rules gave stays,
 /// as for `command`.
 fn startDefault(pane: *Config, named_directory: bool, first: bool) !Stamp {
-    if (!defaultApplies(pane, first)) return .{};
+    if (!defaultApplies(pane, first)) {
+        if (!named_directory and initialCommandNamesDirectory(pane, first)) pane.@"working-directory" = .inherit;
+        return .{};
+    }
     const profile = defaultProfile(pane).?;
     const directory = pane.@"working-directory";
     var stamp = try startProfile(pane, profile);
@@ -2224,6 +2236,11 @@ test "prepare: a fresh pane runs default-profile's profile, except the first pan
         // pane of it runs the profile.
         .{ .default = "py", .argv = &.{ "-e", "vim.exe" }, .first = true },
         .{ .default = "py", .argv = &.{ "-e", "vim.exe" }, .key = "user:py", .line = true, .directory = "D:\\pinned" },
+        // A directory that command names wins over the setting's, not over
+        // one the launch named.
+        .{ .argv = &.{ "-e", "wsl.exe", "--cd", "/srv" }, .first = true, .directory = "" },
+        .{ .argv = &.{ "-e", "wsl.exe", "--cd", "/srv" }, .first = true, .named_directory = true },
+        .{ .argv = &.{ "-e", "wsl.exe", "--cd", "/srv" } },
         // A directory the launch named wins over the pinned one.
         .{ .default = "py", .named_directory = true, .key = "user:py", .line = true },
         // A wsl.exe profile in home keeps `.home`, which gives `--cd ~`.

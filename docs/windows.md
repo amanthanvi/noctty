@@ -837,7 +837,8 @@ by itself. To make one of them what new tabs open, write
   folder also hold for a split of the profile, though a split still takes its
   source pane's folder when `split-inherit-working-directory` is on. For a
   profile that runs `wsl.exe`, home is the Linux home folder (`--cd ~`), as
-  for a detected WSL profile. `inherit` follows the current tab's folder where
+  for a detected WSL profile. A `--cd` in the profile's own line wins over
+  home, but not over a folder. `inherit` follows the current tab's folder where
   the `*-inherit-working-directory` settings allow it. With no tab to follow,
   the `working-directory` setting decides (by default, the folder noctty was
   started from).
