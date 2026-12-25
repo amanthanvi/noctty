@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
@@ -171,12 +170,9 @@ pub const Path = union(enum) {
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
         // Check if the path starts with a tilde and expand it to the
-        // home directory on Linux/macOS. We explicitly look for "~/"
-        // because we don't support alternate users such as "~alice/"
-        if (std.mem.startsWith(u8, path, "~/")) expand: {
-            // Windows isn't supported yet
-            if (comptime builtin.target.os.tag == .windows) break :expand;
-
+        // home directory. We explicitly look for "~/" because we don't
+        // support alternate users such as "~alice/"
+        if (std.mem.startsWith(u8, path, "~/")) {
             var environ_map = try global.environMap();
             defer environ_map.deinit();
 
@@ -303,6 +299,28 @@ pub const Path = union(enum) {
             try testing.expectEqual(Tag.optional, @as(Tag, item));
             try testing.expectEqualStrings("", item.optional);
         }
+    }
+
+    test "expand reads ~/ as the home directory" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        var environ_map = try testing.environ.createMap(testing.allocator);
+        defer environ_map.deinit();
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const expected = internal_os.expandHome(
+            testing.io,
+            &environ_map,
+            "~/noctty/a.conf",
+            &buf,
+        ) catch return error.SkipZigTest;
+
+        var path: Path = .{ .required = "~/noctty/a.conf" };
+        var diags: cli_diags.DiagnosticList = .{};
+        try path.expand(alloc, std.fs.path.dirname(expected).?, &diags);
+        try testing.expectEqualStrings(expected, path.required);
     }
 
     test "parseCLI" {
