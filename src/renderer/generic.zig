@@ -2494,7 +2494,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // If we have custom shaders, then we render them.
             if (frame.custom_shader_state) |*state| {
                 // Sync our uniforms.
-                try state.uniforms.sync(&.{self.custom_shader_uniforms});
+                state.uniforms.sync(&.{self.custom_shader_uniforms}) catch |err| {
+                    if (comptime @hasDecl(@TypeOf(frame_ctx), "markUnhealthy")) {
+                        frame_ctx.markUnhealthy("post_uniforms", err);
+                    }
+                    return err;
+                };
 
                 for (self.shaders.post_pipelines, 0..) |pipeline, i| {
                     defer state.swap();
@@ -2530,7 +2535,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // An unfocused split is dimmed last, over whatever the custom
             // shaders drew, as upstream's overlay covers the whole view.
             if (split_dim) |dim| {
-                try frame.split_dim_uniforms.sync(&.{dim});
+                frame.split_dim_uniforms.sync(&.{dim}) catch |err| {
+                    if (comptime @hasDecl(@TypeOf(frame_ctx), "markUnhealthy")) {
+                        frame_ctx.markUnhealthy("split_dim_uniforms", err);
+                    }
+                    return err;
+                };
                 var pass = frame_ctx.renderPass(&.{.{ .target = .{ .target = frame.target } }});
                 defer pass.complete();
                 pass.step(.{
