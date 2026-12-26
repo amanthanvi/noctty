@@ -1629,9 +1629,8 @@ pub const App = struct {
             false
         else
             ipc_server.tryForwardStartupToExistingInstance(self) catch |err| failed: {
-                // A busy, rejecting, frozen or exiting primary must not turn
-                // this launch into an error dialog and false crash-loop
-                // evidence. Continue as a local instance.
+                // Only unsent or explicitly declined requests reach here.
+                // A missing reply after delivery counts as forwarded.
                 log.warn("win32 startup forwarding failed; continuing locally err={}", .{err});
                 forward_failed = true;
                 break :failed false;

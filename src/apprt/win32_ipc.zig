@@ -58,7 +58,12 @@ pub const RequestKind = enum(u8) {
     send_text_timed = 14,
     launch_layout_timed = 15,
     toggle_quick_terminal_timed = 16,
+    // No payload. Only a positive reply permits a second frame on this pipe.
+    startup_probe = 17,
 };
+
+pub const startup_probe = std.mem.toBytes(std.mem.nativeToLittle(u32, wire_version)) ++
+    [_]u8{@backingInt(RequestKind.startup_probe)};
 
 pub const PerformActionPayload = struct {
     deadline_ms: u64,
@@ -608,33 +613,20 @@ pub fn writeAck(pipe: Pipe, success: bool) !void {
 
 pub fn writeAckStatus(pipe: Pipe, status: u8) !void {
     var response: [5]u8 = undefined;
-    response[0..4].* = ack_version;
+    std.mem.writeInt(u32, response[0..4], wire_version, .little);
     response[4] = status;
     try writeAll(pipe, &response);
 }
-
-/// What every ack starts with; the status byte follows.
-pub const ack_version: [4]u8 = std.mem.toBytes(std.mem.nativeToLittle(u32, wire_version));
 
 pub fn readAck(pipe: windows.HANDLE) !bool {
     return readAckWithTimeout(pipe, io_timeout_ms);
 }
 
-/// Read the reply to a request. The server can send its version ahead of its
-/// status, once it has claimed the request: `error.IpcRequestInProgress` says
-/// that the time ran out between the two, `error.IpcTimeout` that nothing came.
 pub fn readAckWithTimeout(pipe: windows.HANDLE, timeout_ms: u64) !bool {
-    const client: Pipe = .{ .handle = pipe };
-    const deadline_ms = sys.GetTickCount64() +| timeout_ms;
-    var version: [4]u8 = undefined;
-    try readExactUntil(client, &version, deadline_ms);
-    if (readU32(&version) != wire_version) return error.InvalidIpcResponse;
-    var status: [1]u8 = undefined;
-    readExactUntil(client, &status, deadline_ms) catch |err| switch (err) {
-        error.IpcTimeout => return error.IpcRequestInProgress,
-        else => return err,
-    };
-    return switch (status[0]) {
+    var response: [5]u8 = undefined;
+    try readExactWithTimeout(pipe, &response, timeout_ms);
+    if (readU32(response[0..4]) != wire_version) return error.InvalidIpcResponse;
+    return switch (response[4]) {
         ack_success => true,
         ack_failure => error.IPCFailed,
         ack_invalid_automation_action => error.InvalidAutomationAction,
@@ -1234,11 +1226,6 @@ test "win32 IPC silent client read is bounded" {
     };
     reader.join();
     try std.testing.expectEqualSlices(u8, payload, received);
-
-    // An ack's version without its status: the request is claimed, not done.
-    try writeAll(.{ .handle = server }, &ack_version);
-    try std.testing.expectError(error.IpcRequestInProgress, readAckWithTimeout(client, 0));
-    try std.testing.expectError(error.IpcTimeout, readAckWithTimeout(client, 0));
 
     const DelayedWriter = struct {
         fn run(pipe: windows.HANDLE) void {

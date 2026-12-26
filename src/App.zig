@@ -491,10 +491,12 @@ fn drainMailbox(self: *App, rt_app: *apprt.App, mode: MailboxTickMode) !void {
             },
             .automation_window_list => |request| {
                 if (request.lifecycle.claim()) {
-                    request.result = rt_app.buildAutomationWindowListJson(request.alloc) catch |err| blk: {
-                        request.err = err;
-                        break :blk null;
-                    };
+                    if (!request.probe_only) {
+                        request.result = rt_app.buildAutomationWindowListJson(request.alloc) catch |err| blk: {
+                            request.err = err;
+                            break :blk null;
+                        };
+                    }
                     request.lifecycle.complete();
                 }
                 request.release();
@@ -1782,6 +1784,8 @@ pub const Message = union(enum) {
         alloc: Allocator,
         refs: std.atomic.Value(u32) = .init(1),
         lifecycle: AutomationRequestLifecycle,
+        // Startup only needs a round trip through the same queue.
+        probe_only: bool = false,
         result: ?[]u8 = null,
         err: ?anyerror = null,
 

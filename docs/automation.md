@@ -35,14 +35,18 @@ later. Equality permits the documented zero-timeout one-attempt poll. Once
 work is claimed by the deadline, the server waits for and reports its actual
 outcome instead of returning an ambiguous timeout. After sending a deadline-
 capable request, the client leaves the pipe open for that server-authoritative
-decision rather than independently timing out the response read. For an action
-or a layout, the server sends the version of its reply as soon as the app thread
-claims the request, and the status byte when the work is done. A plain
-`noctty --launch-layout=<name>` stops waiting after 20 seconds, and this tells
-it whether the running instance is still opening the layout. The original
+decision rather than independently timing out the response read. The original
 wire-v1 kinds 2 through 8 remain accepted for older clients under the server's fixed
 10-second bound; new clients use the deadline-capable kinds, which older
 servers reject generically rather than misparsing a changed v1 payload.
+
+A plain startup (including `--launch-layout`) first sends a non-mutating
+probe (kind 17). Only after a round trip through the app thread does it send
+the window or layout request on that same connection. A missing probe reply
+or a server too old to recognize the probe leaves the launch local. Each
+reply has a 10-second wait. After delivery, only an explicit refusal or
+cancellation permits local startup. If the reply is lost, the launch stays
+with the running instance, even if it exits before opening the window.
 
 | Verb              | Target and arguments                                                                                                                                                  | Exit codes       |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
