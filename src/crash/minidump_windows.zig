@@ -123,6 +123,9 @@ test "minidump init creates missing parent directories" {
     try std.testing.expect(installed);
     try std.testing.expectEqualStrings(path, crash_dir);
     try initIn(std.testing.io, path);
+    deinit();
+    try std.testing.expect(!installed);
+    try std.testing.expectEqualStrings("", crash_dir);
 }
 
 pub fn deinit() void {
@@ -130,6 +133,7 @@ pub fn deinit() void {
     _ = SetUnhandledExceptionFilter(previous_filter);
     installed = false;
     previous_filter = null;
+    crash_dir = "";
 }
 
 fn unhandledExceptionFilter(info: *windows.EXCEPTION_POINTERS) callconv(.winapi) c_long {
