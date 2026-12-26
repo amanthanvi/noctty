@@ -410,7 +410,7 @@ Each item names an area file and the paths and symbols its entries cover.
 - [launch-and-paths.md](launch-and-paths.md): which process a
   terminal starts and with what environment: a new pane's launch
   (`src/config/pane_launch.zig` `prepare`, its `Origin` and `Stamp`,
-  `defaultApplies`; where `App.createNewTab` and `App.createNewSplit`
+  `defaultApplies`, `startSavedKey`; where `App.createNewTab` and `App.createNewSplit`
   call it against `applySplitWorkingDirectoryFromSource`), the default
   `command` (what a config load decides of
   the launch, in the same file: `finalize`, `default-profile` resolution and
@@ -424,7 +424,7 @@ Each item names an area file and the paths and symbols its entries cover.
   `environ`, `environMap` and `syncEnviron`, `os/env.zig` `setenv`), profile
   discovery and user-defined profiles (`src/config/windows_shell.zig`: the
   `profile-*` keys, `default-profile`, `profile-order`, `profile-hidden`,
-  `verbatimCommandLine`, `arrangeProfiles`, profile key equality
+  `verbatimCommandLine`, `arrangeProfiles`, `resolveProfileReference`, profile key equality
   `profileKeyEquals`, `storedProfileKeyEquals`, `sshProfileAlias`, and
   which profile the app picks by it, `src/apprt/win32/profile_pick.zig`:
   `byKey`, `pinByKey`, `byTyped`, `preferred`, `quickSlot`; Visual Studio

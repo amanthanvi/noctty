@@ -6395,6 +6395,7 @@ pub const App = struct {
         host: ?*Host,
         /// The process's first pane, which runs `initial-command` (`-e`).
         first: bool,
+        shell_host: windows_shell.ReferenceHost = .{},
 
         pub fn windowed(self: LaunchContext) bool {
             return self.host != null;
