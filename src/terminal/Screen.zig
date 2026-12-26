@@ -3286,12 +3286,26 @@ fn markCursorGaps(self: *Screen, role: Cell.SemanticContent) void {
     if (x == 0) return;
     if (role == .input) {
         const cells = row.cells(.all);
-        if (cells[x - 1].semantic_content != .input) return;
         // Some editors print the padding before a right prompt instead
-        // of jumping over it, then return to the input end for C. Keep
-        // the padding on screen but end the span before it.
+        // of jumping over it, then return to the input end for C. On
+        // empty input a single prompt cell would just extend the left
+        // prompt and the iterator would still pick up the timestamp.
         if (x < cells.len and cells[x].semantic_content == .input and
-            cells[x].codepoint() == ' ') cells[x].semantic_content = .prompt;
+            cells[x].codepoint() == ' ' and cells[x - 1].semantic_content != .output)
+        {
+            var suffix = row;
+            var start = x;
+            trim: while (true) {
+                for (suffix.cells(.all)[start..]) |*cell| {
+                    if (cell.semantic_content != .input) break :trim;
+                    cell.semantic_content = .prompt;
+                }
+                if (!suffix.rowAndCell().row.wrap) break;
+                suffix = suffix.down(1) orelse break;
+                start = 0;
+            }
+        }
+        if (cells[x - 1].semantic_content != .input) return;
     }
     while (true) {
         const cells = row.cells(.all);
@@ -14074,28 +14088,37 @@ test "Screen: last-command excludes a distant right prompt drawn immediately bef
 test "Screen: last-command ends at C before a space-padded right prompt" {
     const testing = std.testing;
     const alloc = testing.allocator;
-    var s = try init(testing.io, alloc, .{ .cols = 30, .rows = 8, .max_scrollback_bytes = 0 });
-    defer s.deinit();
-    s.cursorSetSemanticContent(.{ .prompt = .initial });
-    try s.testWriteString("PS> ");
-    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
-    try s.semanticPromptStartInput();
-    try s.testWriteString("one                 12:00");
-    s.cursorAbsolute(7, 0);
-    s.cursorSetSemanticContent(.output);
-    try s.semanticPromptStartOutput();
-    try s.testWriteString("\nresult");
-    try s.semanticPromptEndCommand();
-    try s.resize(.{ .cols = 13, .rows = 8, .reflow = true });
-    const screen_text = try s.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
-    defer alloc.free(screen_text);
-    try testing.expect(std.mem.indexOf(u8, screen_text, "12:00") != null);
-    const command = try s.lastCommandString(alloc) orelse return error.TestCommandDropped;
-    defer alloc.free(command);
-    try testing.expectEqualStrings("one", command);
-    const output = try s.lastCommandOutputString(alloc) orelse return error.TestOutputDropped;
-    defer alloc.free(output);
-    try testing.expectEqualStrings("result", output);
+    for ([_][]const u8{ "", "one" }) |typed| {
+        for ([_]size.CellCountInt{ 30, 13 }) |cols| {
+            var s = try init(testing.io, alloc, .{ .cols = 30, .rows = 8, .max_scrollback_bytes = 0 });
+            defer s.deinit();
+            s.cursorSetSemanticContent(.{ .prompt = .initial });
+            try s.testWriteString("PS> ");
+            s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+            try s.semanticPromptStartInput();
+            try s.testWriteString(typed);
+            try s.testWriteString("                 12:00");
+            s.cursorAbsolute(@intCast(4 + typed.len), 0);
+            s.cursorSetSemanticContent(.output);
+            try s.semanticPromptStartOutput();
+            try s.testWriteString("\nresult");
+            try s.semanticPromptEndCommand();
+            if (cols != 30) try s.resize(.{ .cols = cols, .rows = 8, .reflow = true });
+            const screen_text = try s.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+            defer alloc.free(screen_text);
+            try testing.expect(std.mem.indexOf(u8, screen_text, "12:00") != null);
+            const command = try s.lastCommandString(alloc);
+            defer if (command) |text| alloc.free(text);
+            if (typed.len == 0) {
+                try testing.expect(command == null);
+            } else {
+                try testing.expectEqualStrings(typed, command orelse return error.TestCommandDropped);
+            }
+            const output = try s.lastCommandOutputString(alloc) orelse return error.TestOutputDropped;
+            defer alloc.free(output);
+            try testing.expectEqualStrings("result", output);
+        }
+    }
 }
 
 test "Screen: last-command unwraps typed text and omits continuation prompts" {
