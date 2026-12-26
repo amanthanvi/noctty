@@ -1571,8 +1571,8 @@ pub const App = struct {
     }
 
     pub fn openForwardedStartupLayout(self: *App, name: []const u8) !void {
-        // The first registered host can be empty while it retains undo.
-        const host = if (self.registry.primarySurface()) |surface| surface.host else self.registry.newWindowSource(.app);
+        // A hidden quick terminal or an empty undo host cannot show the error.
+        const host = self.registry.newWindowSource(.app);
         if (!self.launchNamedLayout(name, host) and host == null) try self.openFailedLayoutWindow();
     }
 
@@ -2531,10 +2531,7 @@ pub const App = struct {
     pub const loadSessionStateAt = session_module.loadSessionStateAt;
 
     pub fn launchNamedLayout(self: *App, name: []const u8, preferred_banner_host: ?*Host) bool {
-        const banner_host = preferred_banner_host orelse if (self.registry.primarySurface()) |surface|
-            surface.host
-        else
-            null;
+        const banner_host = preferred_banner_host orelse self.registry.newWindowSource(.app);
         win32_layouts.validateName(name) catch |err| {
             log.warn("named layout launch rejected invalid name name={f} err={}", .{ internal_os.redact.bytes(name), err });
             if (banner_host) |host| host.setBanner(.err, "Invalid layout name.") catch {};

@@ -23954,10 +23954,19 @@ pub fn testExpectNoLaunchLayout(config: *const configpkg.Config) !void {
 }
 
 test "win32 forwarded layout failure reports past an empty host kept for undo" {
+    try testForwardedLayoutFailure(false);
+}
+
+test "win32 forwarded layout failure reports past a hidden quick terminal" {
+    try testForwardedLayoutFailure(true);
+}
+
+fn testForwardedLayoutFailure(quick: bool) !void {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     var core_app: CoreApp = undefined;
     var app: App = undefined;
     var retained: Host = undefined;
+    var hidden: Surface = undefined;
     var fallback: Host = undefined;
     var surface: Surface = undefined;
     var session: TestSession = .{};
@@ -23968,10 +23977,17 @@ test "win32 forwarded layout failure reports past an empty host kept for undo" {
             .{ .storage = &retained, .register = true },
             .{ .storage = &fallback, .id = 2 },
         },
-        .surfaces = &.{.{ .storage = &surface, .host = &fallback }},
-        .tabs = &.{.{ .host = &fallback, .surface = &surface, .id = 1 }},
+        .surfaces = &.{
+            .{ .storage = &surface, .host = &fallback },
+            .{ .storage = &hidden, .host = &retained, .register = quick, .window_visible = false },
+        },
+        .tabs = if (quick) &.{
+            .{ .host = &fallback, .surface = &surface, .id = 1 },
+            .{ .host = &retained, .surface = &hidden, .id = 2 },
+        } else &.{.{ .host = &fallback, .surface = &surface, .id = 1 }},
     });
     defer session.deinit();
+    retained.quick_terminal = quick;
 
     const Hook = struct {
         var created: *Surface = undefined;
@@ -23986,7 +24002,7 @@ test "win32 forwarded layout failure reports past an empty host kept for undo" {
     app.test_create_window_surface = &Hook.create;
 
     try core_app.newWindow(&app, .{ .startup_layout = "CON" });
-    try std.testing.expect(app.registry.primarySurface() == null);
+    try std.testing.expectEqual(if (quick) @as(?*Surface, &hidden) else null, app.registry.primarySurface());
     try std.testing.expectEqualStrings("Layout could not be opened.", fallback.banner_text orelse "");
     try core_app.newWindow(&app, .{ .startup_layout = "CON" });
     try std.testing.expectEqualStrings("Invalid layout name.", fallback.banner_text orelse "");
