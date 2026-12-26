@@ -36,7 +36,7 @@ if ($Architecture -eq (Get-DefaultWindowsPackageArchitecture)) {
     if ($LASTEXITCODE -ne 0) {
         throw "noctty.com +version failed with exit code $LASTEXITCODE."
     }
-    if ($versionText -notmatch "ConPTY\s*: bundled \(") {
+    if ($versionText -notmatch '(?m)ConPTY\s*: bundled\r?$') {
         throw "The source build did not select the bundled ConPTY:`n$versionText"
     }
 }

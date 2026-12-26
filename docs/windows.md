@@ -3270,8 +3270,8 @@ clipboard response from the terminal`, and nothing is typed.
 
 Releases since 1.3.125 ship Microsoft's ConPTY pair, `conpty.dll` and
 `OpenConsole.exe`, beside `noctty.exe`, and `zig build` stages the same pinned
-pair in `zig-out\bin`. `noctty +version` reports `ConPTY : bundled (<DLL path>)`,
-or `ConPTY : inbox` with the reason, for example
+pair in `zig-out\bin`. `noctty +version` reports `ConPTY : bundled`, or
+`ConPTY : inbox` with the reason, for example
 `inbox (conpty.dll is not next to noctty.exe)`. `+diagnostic-bundle` records
 the same selection and reason (`"fallback": "NotFound"`). Set
 `NOCTTY_CONPTY=inbox` before launch to force the in-box conhost for diagnosis.
