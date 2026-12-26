@@ -1130,7 +1130,7 @@ pub fn applySplitWorkingDirectoryFromSource(
         // A WSL shell that reports no directory started in the Linux home or
         // the directory its `wsl.exe` line names. Home gives both again.
         for ([_]?configpkg.Command{ source.launch_command, config.command }) |command| {
-            if (!windows_shell.isWslCommand(command orelse return false)) return false;
+            if (!windows_shell.isWslLaunch(command orelse return false)) return false;
         }
         config.@"working-directory" = .home;
         return true;

@@ -6006,7 +6006,7 @@ pub fn finalize(self: *Config) !void {
 
             switch (builtin.target.os.tag) {
                 .windows => {
-                    if (wd == .home and !windows_shell.isWslCommand(self.command.?)) {
+                    if (wd == .home and !windows_shell.isWslLaunch(self.command.?)) {
                         var environ_map = try global.environMap();
                         defer environ_map.deinit();
                         var buf: [std.fs.max_path_bytes]u8 = undefined;

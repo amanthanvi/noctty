@@ -2295,19 +2295,23 @@ pub fn profileShellIntegrationDiagnostic(alloc: Allocator, profile: *const Profi
 pub fn executableCommand(alloc: Allocator, command: Command) !Command {
     if (builtin.os.tag != .windows or command == .direct) return command;
     const path = stripOuterQuotes(std.mem.trim(u8, command.shell, " \t"));
-    // A relative executable is resolved against the pane's cwd by cmd, not
-    // the app's cwd used by this probe and lpApplicationName. Keep that
-    // existing contract, including drive-relative and root-relative values.
-    if (!isDriveAbsolutePath(path)) return command;
-    if (!isExeOrCom(std.fs.path.extension(path))) return command;
-    // Screen these before querying attributes. A command value must not
-    // introduce a network timeout on the terminal's startup path.
-    if (!isOnLocalDrive(path)) return command;
-    if (!windowsNonDirectoryPathExists(path)) return command;
+    if (!isWholeExecutablePath(path)) return command;
     const argv = try alloc.alloc([:0]const u8, 1);
     errdefer alloc.free(argv);
     argv[0] = try alloc.dupeSentinel(u8, path, 0);
     return .{ .direct = argv };
+}
+
+fn isWholeExecutablePath(path: []const u8) bool {
+    // A relative executable is resolved against the pane's cwd by cmd, not
+    // the app's cwd used by this probe and lpApplicationName. Keep that
+    // existing contract, including drive-relative and root-relative values.
+    if (!isDriveAbsolutePath(path)) return false;
+    if (!isExeOrCom(std.fs.path.extension(path))) return false;
+    // Screen these before querying attributes. A command value must not
+    // introduce a network timeout on the terminal's startup path.
+    if (!isOnLocalDrive(path)) return false;
+    return windowsNonDirectoryPathExists(path);
 }
 
 /// Resolve a bare integration executable using the child's search environment.
@@ -2650,6 +2654,12 @@ test "PKG08 whole executable path with spaces launches directly" {
     try std.testing.expect(result == .direct);
     try std.testing.expectEqual(@as(usize, 1), result.direct.len);
     try std.testing.expectEqualStrings(path, result.direct[0]);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "PowerShell 7/wsl.exe", .data = "" });
+    const wsl = try tmp.dir.realPathFileAlloc(std.testing.io, "PowerShell 7/wsl.exe", alloc);
+    try std.testing.expect(isWslLaunch(.{ .shell = try alloc.dupeSentinel(u8, wsl, 0) }));
+    try std.testing.expect(!isWslLaunch(.{ .shell = "wsl.exe -d Ubuntu" }));
+    try std.testing.expect(!isWslLaunch(.{ .shell = "relative\\wsl.exe" }));
+
     const current = try std.process.currentPathAlloc(std.testing.io, alloc);
     const relative = try std.fs.path.relativeAlloc(alloc, current, null, current, path);
     const relative_input: Command = .{ .shell = try alloc.dupeSentinel(u8, relative, 0) };
@@ -3005,6 +3015,15 @@ fn classifyCmdArg(arg: []const u8) CmdArg {
     }
 
     return .option;
+}
+
+/// Before executableCommand runs, a command may still be a single path
+/// in shell form. Do not treat a cmd line with arguments as direct WSL.
+pub fn isWslLaunch(command: Command) bool {
+    if (command == .direct) return isWslCommand(command);
+    if (builtin.os.tag != .windows) return false;
+    const path = stripOuterQuotes(std.mem.trim(u8, command.shell, " \t"));
+    return isExecutableName(path, "wsl.exe") and isWholeExecutablePath(path);
 }
 
 pub fn isWslCommand(command: Command) bool {

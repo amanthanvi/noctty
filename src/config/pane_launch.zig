@@ -339,7 +339,7 @@ fn useUserLaunch(pane: *Config, user: ?windows_shell.UserLaunch) !?windows_shell
 /// a profile that runs `wsl.exe` keeps `.home`, which gives it `--cd ~` (the
 /// Linux home) where a Windows path would give `--cd /mnt/c/Users/<name>`.
 fn homeDirectory(pane: *Config, profile: *const windows_shell.Profile) !Config.WorkingDirectory {
-    if (windows_shell.isWslCommand(profile.command)) return .home;
+    if (windows_shell.isWslLaunch(profile.command)) return .home;
     var environ_map = try global.environMap();
     defer environ_map.deinit();
     var buf: [std.fs.max_path_bytes]u8 = undefined;

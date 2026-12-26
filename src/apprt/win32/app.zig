@@ -4980,7 +4980,7 @@ pub const App = struct {
                         // A WSL pane that knows no directory started in home
                         // or where its own line says, and home gives both.
                         if (surface.launch_command) |command| {
-                            if (windows_shell.isWslCommand(command)) break :cwd try alloc.dupe(u8, "home");
+                            if (windows_shell.isWslLaunch(command)) break :cwd try alloc.dupe(u8, "home");
                         }
                     }
                     if (self.startup_cwd) |startup_cwd| {
@@ -5055,7 +5055,12 @@ pub const App = struct {
                     argv,
                     self.config.class,
                     cwd,
-                    self.startup_cwd orelse cwd,
+                    // "home" is a working-directory setting, never a
+                    // directory to resolve a relative config file against.
+                    self.startup_cwd orelse if (std.mem.eql(u8, cwd, "home"))
+                        try currentDirAlloc(args_arena.allocator())
+                    else
+                        cwd,
                     relaunch,
                 );
                 errdefer alloc.free(parameters);
