@@ -464,26 +464,18 @@ fn sendStartupRequest(
     return forwardStartupOnPipe(pipe, request, timeout_ms);
 }
 
-fn forwardStartupOnPipe(pipe: windows.HANDLE, request: []u8, timeout_ms: u64) !bool {
+fn forwardStartupOnPipe(pipe: windows.HANDLE, request: []const u8, timeout_ms: u64) !bool {
     try win32_ipc.writeAll(.{ .handle = pipe }, &win32_ipc.startup_probe);
     _ = try win32_ipc.readAckWithTimeout(pipe, timeout_ms);
-    var reply_timeout_ms = timeout_ms;
-    if (request[4] == @backingInt(win32_ipc.RequestKind.launch_layout_timed)) {
-        try win32_ipc.setAutomationRequestDeadline(request, automationRequestDeadline(timeout_ms));
-        // The server cancels only *after* the claim deadline. Give it an
-        // I/O interval to deliver that refusal if the UI stalled again
-        // after the probe. Silence is still ambiguous at either deadline.
-        if (timeout_ms != 0) reply_timeout_ms +|= win32_ipc.io_timeout_ms;
-    }
     // A partial frame cannot be decoded. Once the whole frame is sent,
     // however, the primary owns it until it explicitly declines the work.
     try win32_ipc.writeAll(.{ .handle = pipe }, request);
-    return startupRequestOwned(pipe, reply_timeout_ms);
+    return startupRequestOwned(pipe, timeout_ms);
 }
 
 fn startupRequestOwned(pipe: windows.HANDLE, timeout_ms: u64) !bool {
     return win32_ipc.readAckWithTimeout(pipe, timeout_ms) catch |err| switch (err) {
-        error.IPCFailed => return error.IPCFailed, // Explicit refusal or cancellation.
+        error.IPCFailed => return error.IPCFailed, // Explicit refusal before enqueue.
         else => owned: {
             log.warn("win32 startup request delivered but reply unavailable err={}", .{err});
             break :owned true;
@@ -1000,7 +992,7 @@ fn trySendStartupLaunchLayoutIpc(
         .name => |name| name,
     };
     win32_ipc.validateLaunchLayoutName(layout_name) catch return false;
-    const encoded = try win32_ipc.encodeLaunchLayoutRequest(alloc, layout_name, 0);
+    const encoded = try win32_ipc.encodeLaunchLayoutRequest(alloc, layout_name, std.math.maxInt(u64));
     defer alloc.free(encoded);
     return try sendStartupRequest(alloc, pipe_name, elevated, encoded, win32_ipc.automation_response_timeout_ms, null);
 }
@@ -1621,10 +1613,11 @@ fn handleStartupIpcClient(app: *App, pipe: win32_ipc.Pipe) !void {
 fn acceptStartupLayout(app: *App, pipe: win32_ipc.Pipe) !void {
     const alloc = app.core_app.alloc;
     const payload = try win32_ipc.decodeLaunchLayoutPayload(alloc, pipe, true);
-    defer alloc.free(payload.name);
-    const action = try std.fmt.allocPrint(alloc, "launch_layout:{s}", .{payload.name});
-    defer alloc.free(action);
-    try requestAutomationAction(app, .focused, action, payload.deadline_ms, .ownership);
+    errdefer alloc.free(payload.name);
+    // After a successful probe, a layout is a window launch. Once queued
+    // it must survive a delayed UI tick, even after the sender has exited.
+    if (!pushIpcMailboxMessage(app, .{ .new_window = .{ .startup_layout = payload.name } }))
+        return error.IPCFailed;
 }
 
 /// Only a failure before ownership transfers warrants a negative reply.
@@ -1696,7 +1689,7 @@ fn ackAutomationAction(
     action_text: []const u8,
     deadline_ms: u64,
 ) !void {
-    requestAutomationAction(app, target, action_text, deadline_ms, .outcome) catch |err| {
+    requestAutomationAction(app, target, action_text, deadline_ms) catch |err| {
         const status: u8 = switch (err) {
             error.InvalidAutomationAction => win32_ipc.ack_invalid_automation_action,
             error.UnsafeAutomationAction => win32_ipc.ack_unsafe_automation_action,
@@ -1859,7 +1852,6 @@ fn requestAutomationAction(
     target: apprt.ipc.AutomationActionTarget,
     action_text: []const u8,
     client_deadline_ms: u64,
-    reply: enum { ownership, outcome },
 ) !void {
     if (action_text.len == 0 or action_text.len > win32_ipc.max_action_text_len) {
         return error.InvalidAutomationAction;
@@ -1880,12 +1872,7 @@ fn requestAutomationAction(
     }
 
     try waitForAutomationCompletion(app, &request.lifecycle);
-    // Only cancellation or failure to queue releases a startup request.
-    // An execution error after claim is the primary's to report. Automation
-    // verbs still receive their actual result, including failures.
-    if (reply == .outcome) {
-        if (request.err) |err| return err;
-    }
+    if (request.err) |err| return err;
 }
 
 fn requestAutomationCommand(
@@ -3273,11 +3260,14 @@ test "win32 a new-window request whose client left before the ack keeps its argu
         try win32_ipc.writeAll(.{ .handle = client }, request);
     }
 
+    var attempts: usize = 0;
     try std.testing.expectError(error.EndOfStream, handleIpcClient(&server.app, .{
         .handle = pipe,
         .event = io_event,
         .stop_event = stop_event,
+        .test_ack_attempts = &attempts,
     }));
+    try std.testing.expectEqual(@as(usize, 1), attempts);
 
     const message = server.core_app.mailbox.pop(std.testing.io).?;
     defer message.deinit(alloc);
@@ -3333,9 +3323,32 @@ test "win32 startup never offers a launch to an older server or replays a delive
     try std.testing.expectEqualStrings("--title=Inbox", message.new_window.arguments.?[0]);
     try std.testing.expect(server.core_app.mailbox.pop(std.testing.io) == null);
     try acknowledgeWindowRequest(pipe, {});
-    try std.testing.expect(try startupRequestOwned(client, 0));
+    try std.testing.expect(try win32_ipc.readAck(client));
     try win32_ipc.writeAck(pipe, false);
     try std.testing.expectError(error.IPCFailed, startupRequestOwned(client, 0));
+
+    // Stop the server until the production sender has already timed out.
+    // The frame's zero deadline cannot expire a delivered startup layout.
+    try win32_ipc.writeAck(pipe, true);
+    try std.testing.expect(try forwardStartupOnPipe(client, layout, 0));
+    try std.testing.expectEqual(win32_ipc.RequestKind.startup_probe, try win32_ipc.decodeRequestKind(pipe));
+    try std.testing.expectEqual(win32_ipc.RequestKind.launch_layout_timed, try win32_ipc.decodeRequestKind(pipe));
+    try acknowledgeWindowRequest(pipe, acceptStartupLayout(&server.app, pipe));
+    try std.testing.expect(try win32_ipc.readAck(client));
+    const queued = server.core_app.mailbox.pop(std.testing.io) orelse return error.TestUnexpectedResult;
+    defer queued.deinit(alloc);
+    try std.testing.expectEqualStrings("work", queued.new_window.startup_layout.?);
+    try std.testing.expect(server.core_app.mailbox.pop(std.testing.io) == null);
+
+    // A negative reply to the second frame permits local fallback.
+    try win32_ipc.writeAck(pipe, true);
+    try win32_ipc.writeAck(pipe, false);
+    try std.testing.expectError(error.IPCFailed, forwardStartupOnPipe(client, layout, 0));
+    try std.testing.expectEqual(win32_ipc.RequestKind.startup_probe, try win32_ipc.decodeRequestKind(pipe));
+    try std.testing.expectEqual(win32_ipc.RequestKind.launch_layout_timed, try win32_ipc.decodeRequestKind(pipe));
+    const declined = try win32_ipc.decodeLaunchLayoutPayload(alloc, pipe, true);
+    defer alloc.free(declined.name);
+    try std.testing.expectEqualStrings("work", declined.name);
     // A partial ack cannot establish a refusal either.
     try win32_ipc.writeAll(pipe, win32_ipc.startup_probe[0..4]);
     try std.testing.expect(try startupRequestOwned(client, 0));
@@ -3349,7 +3362,7 @@ fn testNextIpcMessage(server: *TestIpcServer) !CoreApp.Message {
     return error.TestUnexpectedResult;
 }
 
-test "win32 startup layout waits for UI readiness and only cancellation releases ownership" {
+test "win32 startup layout waits for UI readiness then acknowledges the queue, not execution" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var server: TestIpcServer = .{};
@@ -3358,11 +3371,11 @@ test "win32 startup layout waits for UI readiness and only cancellation releases
     try server.start();
     defer server.stop();
 
-    for ([_]enum { frozen, cancelled, claimed, legacy }{ .frozen, .cancelled, .claimed, .legacy }) |mode| {
+    for ([_]enum { frozen, queued, legacy, expired }{ .frozen, .queued, .legacy, .expired }) |mode| {
         const client = try server.connect();
         defer _ = windows.CloseHandle(client);
         const pipe: win32_ipc.Pipe = .{ .handle = client };
-        if (mode != .legacy) {
+        if (mode == .frozen or mode == .queued) {
             try win32_ipc.writeAll(pipe, &win32_ipc.startup_probe);
             const probe = (try testNextIpcMessage(&server)).automation_window_list;
             defer probe.release();
@@ -3383,32 +3396,35 @@ test "win32 startup layout waits for UI readiness and only cancellation releases
         const request = try win32_ipc.encodeLaunchLayoutRequest(
             alloc,
             "work",
-            automationRequestDeadline(win32_ipc.automation_response_timeout_ms),
+            if (mode == .legacy) automationRequestDeadline(win32_ipc.automation_response_timeout_ms) else 0,
         );
         defer alloc.free(request);
         try win32_ipc.writeAll(pipe, request);
+        if (mode == .queued) {
+            // Read a real positive ack while the UI is still stopped.
+            try std.testing.expect(try win32_ipc.readAck(client));
+            const msg = try testNextIpcMessage(&server);
+            defer msg.deinit(alloc);
+            try std.testing.expectEqualStrings("work", msg.new_window.startup_layout.?);
+            try std.testing.expect(server.core_app.mailbox.pop(std.testing.io) == null);
+            continue;
+        }
+        // Without the probe, the same wire shape is ordinary automation.
         const action = (try testNextIpcMessage(&server)).automation_action;
         defer action.release();
         try std.testing.expectEqualStrings("launch_layout:work", action.action_text);
-        if (mode == .cancelled) {
-            try std.testing.expect(action.lifecycle.cancel());
-            try std.testing.expectError(error.IPCFailed, startupRequestOwned(client, 5_000));
+        if (mode == .expired) {
+            try std.testing.expectError(error.IPCFailed, win32_ipc.readAck(client));
             try std.testing.expect(!action.lifecycle.claim());
             continue;
         }
 
-        // No bytes yet, as with an old completion-only responder or a
-        // paused worker after UI claim. Always release the worker first.
         try std.testing.expect(action.lifecycle.claim());
-        const owned = startupRequestOwned(client, 0);
+        const waiting = win32_ipc.readAckWithTimeout(client, 0);
         action.err = error.LayoutActionFailed;
         action.lifecycle.complete();
-        try std.testing.expect(try owned);
-        if (mode == .legacy) {
-            try std.testing.expectError(error.IPCFailed, win32_ipc.readAck(client));
-        } else {
-            try std.testing.expect(try startupRequestOwned(client, 5_000));
-        }
+        try std.testing.expectError(error.IpcTimeout, waiting);
+        try std.testing.expectError(error.IPCFailed, win32_ipc.readAck(client));
     }
 }
 

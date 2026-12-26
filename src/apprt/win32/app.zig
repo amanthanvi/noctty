@@ -1566,15 +1566,22 @@ pub const App = struct {
             .lost => false,
         };
         self.releaseStartupLaunchLayout();
-        if (!launched) {
-            // Handled, as for a skipped restore window.
-            gl_startup.clearOpenGLStartupFailure();
-            try self.createWindow(default_title);
-            if (self.registry.primarySurface()) |surface| if (surface.host) |host| {
-                host.setBanner(.err, "Layout could not be opened.") catch {};
-            };
-        }
+        if (!launched) try self.openFailedLayoutWindow();
         return true;
+    }
+
+    pub fn openForwardedStartupLayout(self: *App, name: []const u8) !void {
+        const host = if (self.registry.primarySurface()) |surface| surface.host else null;
+        if (!self.launchNamedLayout(name, host) and host == null) try self.openFailedLayoutWindow();
+    }
+
+    fn openFailedLayoutWindow(self: *App) !void {
+        // Handled, as for a skipped restore window.
+        gl_startup.clearOpenGLStartupFailure();
+        try self.createWindow(default_title);
+        if (self.registry.primarySurface()) |surface| if (surface.host) |host| {
+            host.setBanner(.err, "Layout could not be opened.") catch {};
+        };
     }
 
     /// Drop a command-line `launch-layout` from `config`, which is about to

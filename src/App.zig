@@ -876,6 +876,7 @@ pub fn focusSurface(self: *App, surface: *Surface) void {
 
 /// Create a new window
 pub fn newWindow(self: *App, rt_app: *apprt.App, msg: Message.NewWindow) !void {
+    if (msg.startup_layout) |name| return rt_app.openForwardedStartupLayout(name);
     const target: apprt.Target = target: {
         const parent = msg.parent orelse break :target .app;
         if (self.hasSurface(parent)) break :target .{ .surface = parent };
@@ -1919,7 +1920,11 @@ pub const Message = union(enum) {
         /// Optional CLI-style arguments forwarded from a platform IPC path.
         arguments: ?[]const [:0]const u8 = null,
 
+        /// An owned, validated name from the startup probe's second frame.
+        startup_layout: ?[]const u8 = null,
+
         pub fn deinit(self: NewWindow, alloc: Allocator) void {
+            if (self.startup_layout) |name| alloc.free(name);
             if (self.arguments) |arguments| {
                 for (arguments) |arg| alloc.free(arg);
                 alloc.free(arguments);

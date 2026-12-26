@@ -23966,6 +23966,17 @@ test "win32 a startup launch-layout whose name could not be kept still opens as 
             // freed (the testing allocator reports a leak otherwise).
             app.startup_launch_layout = .{ .name = try alloc.dupe(u8, "CON") };
             try expectFailedLayoutWindow(&fixture);
+
+            // A resident app without a host also owes the sender a window.
+            // Once that window exists, a later failure uses its banner.
+            try fixture.core_app.newWindow(app, .{ .startup_layout = "CON" });
+            try std.testing.expectEqual(@as(usize, 1), app.registry.windows.items.len);
+            const host = app.registry.primarySurface().?.host.?;
+            try std.testing.expectEqualStrings("Layout could not be opened.", host.banner_text.?);
+            try fixture.core_app.newWindow(app, .{ .startup_layout = "CON" });
+            try std.testing.expectEqual(@as(usize, 1), app.registry.windows.items.len);
+            try std.testing.expectEqualStrings("Invalid layout name.", host.banner_text.?);
+            fixture.closeWindows();
         }
 
         /// `run`'s first window for a layout it could not open: one ordinary

@@ -117,6 +117,7 @@ pub const Pipe = struct {
     handle: windows.HANDLE,
     event: ?windows.HANDLE = null,
     stop_event: ?windows.HANDLE = null,
+    test_ack_attempts: if (builtin.is_test) ?*usize else void = if (builtin.is_test) null else {},
 };
 
 /// Did the first-instance claim lose to a process that already owns the
@@ -612,6 +613,9 @@ pub fn writeAck(pipe: Pipe, success: bool) !void {
 }
 
 pub fn writeAckStatus(pipe: Pipe, status: u8) !void {
+    if (builtin.is_test) {
+        if (pipe.test_ack_attempts) |attempts| attempts.* += 1;
+    }
     var response: [5]u8 = undefined;
     std.mem.writeInt(u32, response[0..4], wire_version, .little);
     response[4] = status;
