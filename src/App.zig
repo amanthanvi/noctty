@@ -522,7 +522,7 @@ fn drainMailbox(self: *App, rt_app: *apprt.App, mode: MailboxTickMode) !void {
                 request.release();
             },
             .close => |surface| self.closeSurface(surface),
-            .surface_message => |msg| self.surfaceMessage(msg.surface_id, msg.message),
+            .surface_message => |msg| self.surfaceMessage(msg),
             .redraw_surface => |surface| self.redrawSurface(rt_app, surface),
 
             // If we're quitting, then we set the quit flag and stop
@@ -1614,15 +1614,19 @@ fn redrawSurface(
 }
 
 /// Handle a surface message
-fn surfaceMessage(self: *App, surface_id: u64, msg: apprt.surface.Message) !void {
+fn surfaceMessage(self: *App, envelope: apprt.surface.Envelope) !void {
     // The surface may have closed before we handled the message, and a new
     // surface may have been allocated at its address since: find it by id.
-    const surface = self.findSurfaceByID(surface_id) orelse {
+    const surface = self.findSurfaceByID(envelope.surface_id) orelse {
         // Not a problem, but the queued payload may own memory.
-        var dropped = msg;
+        var dropped = envelope.message;
         dropped.deinit();
         return;
     };
+    // Only the UI thread advances this counter, under the renderer mutex
+    // so the reader snapshots it with the state that produced the message.
+    const reset = surface.io.terminal_stream.handler.surface_mailbox.binding_reset;
+    const msg = envelope.take(reset) orelse return;
     try surface.handleMessage(msg);
 }
 
@@ -1689,10 +1693,7 @@ pub const Message = union(enum) {
 
     /// A message for a specific surface. The surface may be freed, and its
     /// address reused, before the message is handled.
-    surface_message: struct {
-        surface_id: u64,
-        message: apprt.surface.Message,
-    },
+    surface_message: apprt.surface.Envelope,
 
     /// Redraw a surface. This only has an effect for runtimes that
     /// use single-threaded draws. To redraw a surface for all runtimes,

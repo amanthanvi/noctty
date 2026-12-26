@@ -188,10 +188,13 @@ pub const StreamHandler = struct {
         if (!self.stopping.load(.acquire)) {
             // See messageWriter which has similar logic and explains why
             // we may have to do this.
-            if (self.surface_mailbox.push(msg, .{ .instant = {} }) > 0) return;
+            // Keep the original reset generation even if a full queue lets
+            // the binding run while the reader has released the mutex.
+            const mailbox = self.surface_mailbox;
+            if (mailbox.push(msg, .{ .instant = {} }) > 0) return;
             self.renderer_state.mutex.unlock();
             defer self.renderer_state.mutex.lockUncancelable();
-            if (self.surface_mailbox.push(msg, .{ .forever_unless = self.stopping }) > 0) return;
+            if (mailbox.push(msg, .{ .forever_unless = self.stopping }) > 0) return;
         }
         var dropped = msg;
         dropped.deinit();
@@ -1124,9 +1127,8 @@ pub const StreamHandler = struct {
     /// which the pty does not see. It runs on the UI thread with the renderer
     /// state mutex held, which the reader also holds while it runs this
     /// handler. The UI thread also drains the surface's messages, so this
-    /// sends none: the caller does itself what `fullReset`'s ask for. A
-    /// program status report the reader had already queued is applied after
-    /// that, so its badge outlives the reset.
+    /// sends none. The caller clears the UI after unlocking. Invalidate the
+    /// matching reader messages already queued or waiting for space.
     pub fn resetFromBinding(self: *StreamHandler) void {
         // ConPTY asks for Win32 input mode once per session and again only
         // after a RIS it parsed itself (adaptDispatch.cpp `HardReset`,
@@ -1136,6 +1138,7 @@ pub const StreamHandler = struct {
         self.terminal.fullReset();
         self.terminal.modes.set(.win32_input, win32_input);
 
+        self.surface_mailbox.binding_reset +%= 1;
         self.terminal.mouse_shape = .text;
         self.kitty_clipboard_grants.deinit(self.alloc);
         self.kitty_clipboard_grants = .{};
@@ -4432,6 +4435,50 @@ test "KITTYANIM: the reset binding ends a chunked a=f load, and a static a=T loa
     try std.testing.expect(h.term.screens.active.kitty_images.imageById(1) == null);
 
     try expectKittyStaticLoad(&h);
+}
+
+test "binding reset discards old UI reports even when the reader retries after reset" {
+    const testing = std.testing;
+    var h: TestStream = undefined;
+    try h.init(testing.allocator, .{});
+    defer h.deinit(testing.allocator);
+
+    // Leave all four messages queued. Only the title survives the reset.
+    const long_msg = &@as(["QUFB".len * 80]u8, std.simd.repeat("QUFB".len * 80, "QUFB".*));
+    h.stream.nextSlice("\x1b]22;pointer\x07\x1b]9;4;1;20\x07" ++
+        "\x1b]7501;state=working:msg=" ++ long_msg ++ "\x07\x1b]2;title\x07");
+    const blocked = h.stream.handler.surface_mailbox;
+    h.stream.handler.resetFromBinding();
+    const current = h.stream.handler.surface_mailbox.binding_reset;
+    try testing.expect(blocked.push(.{ .set_mouse_shape = .pointer }, .instant) != 0);
+    h.stream.nextSlice("\x1b]22;pointer\x07\x1b]9;4;1;60\x07\x1b]7501;state=working\x07\x1b]133;A\x07");
+
+    const Tag = std.meta.Tag(apprt.surface.Message);
+    const expected = [_]?Tag{
+        null,
+        null,
+        null,
+        .set_title,
+        null,
+        .set_mouse_shape,
+        .progress_report,
+        .program_status,
+        .program_status,
+    };
+    for (expected, 0..) |tag, i| {
+        const queued = h.app_queue.pop(testing.io) orelse return error.MissingMessage;
+        var delivered = queued.surface_message.take(current);
+        defer if (delivered) |*message| message.deinit();
+        try testing.expectEqual(tag, if (delivered) |msg| std.meta.activeTag(msg) else null);
+        switch (i) {
+            5 => try testing.expectEqual(.pointer, delivered.?.set_mouse_shape),
+            6 => try testing.expectEqual(@as(?u8, 60), delivered.?.progress_report.progress),
+            7 => try testing.expect(delivered.?.program_status == .report),
+            8 => try testing.expect(delivered.?.program_status == .prompt),
+            else => {},
+        }
+    }
+    try testing.expect(h.app_queue.pop(testing.io) == null);
 }
 
 test "the reset binding forgets the pointer shape, clipboard grants and program status" {
