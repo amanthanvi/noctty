@@ -410,8 +410,10 @@ Each item names an area file and the paths and symbols its entries cover.
 - [launch-and-paths.md](launch-and-paths.md): which process a
   terminal starts and with what environment: a new pane's launch
   (`src/config/pane_launch.zig` `prepare`, its `Origin` and `Stamp`,
-  `defaultApplies`; where `App.createNewTab` and `App.createNewSplit`
-  call it against `applySplitWorkingDirectoryFromSource`), the directory a
+  `defaultApplies`, `startSource`, `startRestored`, `startSavedKey`,
+  `unlistedProfile` and `localFallback`, where `App.createNewTab` and
+  `App.createNewSplit` call `prepare` in relation to
+  `applySplitWorkingDirectoryFromSource`), the directory a
   pane has before its shell reports one (`Subprocess.initial_pwd` in
   `src/termio/Exec.zig`), the default
   `command` (what a config load decides of
@@ -426,12 +428,15 @@ Each item names an area file and the paths and symbols its entries cover.
   `environ`, `environMap` and `syncEnviron`, `os/env.zig` `setenv`), profile
   discovery and user-defined profiles (`src/config/windows_shell.zig`: the
   `profile-*` keys, `default-profile`, `profile-order`, `profile-hidden`,
+  `prepareWslDirect`, `ProfileDiscovery.isWslKey`, `ProfileDiscovery.completeForKey`,
   `verbatimCommandLine`, `arrangeProfiles`, profile key equality
   `profileKeyEquals`, `storedProfileKeyEquals`, `sshProfileAlias`, and
   which profile the app picks by it, `src/apprt/win32/profile_pick.zig`:
   `byKey`, `pinByKey`, `byTyped`, `preferred`, `quickSlot`; Visual Studio
-  developer shells in `src/config/windows_visual_studio.zig`; how often
-  WSL is probed, `probeWslExecutableCached` and `App.restore_profiles`;
+  developer shells in `src/config/windows_visual_studio.zig`, WSL probe
+  caching in `src/config/windows_shell.zig` (`probeWslExecutableCached`),
+  shared profile discovery in `src/apprt/win32/app.zig`
+  (`LaunchContext.discover` and `App.restore_profiles`),
   `win32_elevation.RelaunchProfile`), safe mode's
   `cmd.exe /D`, the `utf8-console` cmd preamble and how it names `chcp`
   (`prepareCmdUtf8`, `cmdUtf8Preamble`, `isPlainCmdPath` in
@@ -489,7 +494,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `showConfirmOverlay` and `invokeConfirmCancel` in `win32/overlay_session.zig`,
   and `Host.commitConfirmBanners` in `win32/host.zig`).
 - [settings.md](settings.md): the Settings window
-  (`win32_settings.zig`, `win32_settings_fields.zig`): its controls and when
+  (`win32_settings.zig`, `win32_settings_fields.zig`), font lists
+  (`parseFontFamilyEditText` and `writeFontFamiliesForEdit`) and scalar edits
+  (`trackEdit` and `externalConfigChanged`), its controls and when
   they are made (`SettingsWindow.open`, `materializeSection`), dialog
   manager, viewport, live preview (`App.settings_preview`, `App.shownConfig`,
   `App.shownBackgroundOpacity`, and its rollback at a close or Discard:
