@@ -327,7 +327,7 @@ fn effectiveWidth(layout: Layout) f32 {
 /// match emits a marker at the bin's midpoint.
 pub fn downsampleMarkers(
     alloc: Allocator,
-    matches: []const usize,
+    matches: []const u32,
     total_rows: usize,
     max_markers: usize,
 ) Allocator.Error![]f32 {
@@ -388,19 +388,20 @@ pub fn downsampleMarkers(
 // ===========================================================================
 
 test "downsampleMarkers keeps a row past the end at the track's end on both paths" {
-    // The fast path, as the bucket path: no position past 1.0.
-    const few = [_]usize{ 10, 100, 250 };
-    const fast = try downsampleMarkers(std.testing.allocator, &few, 100, 10);
+    const total_rows = 1 << 31;
+    const last_row = std.math.maxInt(u32);
+    const few = [_]u32{ total_rows / 4, total_rows, last_row };
+    const fast = try downsampleMarkers(std.testing.allocator, &few, total_rows, 10);
     defer std.testing.allocator.free(fast);
-    try std.testing.expectEqual(@as(usize, 3), fast.len);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.1), fast[0], 1e-6);
-    try std.testing.expectEqual(@as(f32, 1.0), fast[1]);
-    try std.testing.expectEqual(@as(f32, 1.0), fast[2]);
-    const many = [_]usize{ 0, 50, 99, 250 };
-    const binned = try downsampleMarkers(std.testing.allocator, &many, 100, 2);
+    try std.testing.expectEqualSlices(f32, &.{ 0.25, 1.0, 1.0 }, fast);
+
+    // Only the row past the end occupies the last bin.
+    const many = [_]u32{ 0, total_rows / 4, total_rows / 2 - 1, last_row };
+    const binned = try downsampleMarkers(std.testing.allocator, &many, total_rows, 2);
     defer std.testing.allocator.free(binned);
-    for (binned) |pos| try std.testing.expect(pos >= 0 and pos <= 1.0);
+    try std.testing.expectEqualSlices(f32, &.{ 0.25, 0.75 }, binned);
 }
+
 test "init is hidden" {
     const s = ScrollbarState.init();
     try std.testing.expectEqual(Visibility.hidden, s.visibility);
@@ -625,7 +626,7 @@ test "pointOverThumb narrower than pointOverTrack" {
 }
 
 test "N <= max returns all matches normalized" {
-    const matches = [_]usize{ 10, 50, 90 };
+    const matches = [_]u32{ 10, 50, 90 };
     const out = try downsampleMarkers(std.testing.allocator, &matches, 100, 10);
     defer std.testing.allocator.free(out);
 
@@ -636,7 +637,7 @@ test "N <= max returns all matches normalized" {
 }
 
 test "N > max buckets" {
-    const matches = [_]usize{ 10, 20, 30, 40, 50 };
+    const matches = [_]u32{ 10, 20, 30, 40, 50 };
     const out = try downsampleMarkers(std.testing.allocator, &matches, 100, 2);
     defer std.testing.allocator.free(out);
 
@@ -646,7 +647,7 @@ test "N > max buckets" {
 }
 
 test "empty matches returns empty" {
-    const matches = [_]usize{};
+    const matches = [_]u32{};
     const out = try downsampleMarkers(std.testing.allocator, &matches, 100, 10);
     defer std.testing.allocator.free(out);
 
@@ -654,7 +655,7 @@ test "empty matches returns empty" {
 }
 
 test "total_rows=0 safe" {
-    const matches = [_]usize{};
+    const matches = [_]u32{ 0, 1 };
     const out = try downsampleMarkers(std.testing.allocator, &matches, 0, 10);
     defer std.testing.allocator.free(out);
 
@@ -662,7 +663,7 @@ test "total_rows=0 safe" {
 }
 
 test "single bucket with multiple matches" {
-    const matches = [_]usize{ 5, 15, 25 };
+    const matches = [_]u32{ 5, 15, 25 };
     const out = try downsampleMarkers(std.testing.allocator, &matches, 30, 1);
     defer std.testing.allocator.free(out);
 
