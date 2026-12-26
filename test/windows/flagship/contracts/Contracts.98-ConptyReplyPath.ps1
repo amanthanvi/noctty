@@ -87,6 +87,19 @@ function Get-ReplyPathProblems {
         $steps[$before+2] -cne '$guardsRead=$true' -or $run.Body.Statements[$before+2].Extent.StartOffset -gt $driver.Extent.StartOffset) {
         $problems.Add('the real history and clipboard guards must be active before the driver launch')
     }
+    # An additional write can turn off both the cleanup samples and their verdict.
+    $guardWrites = $ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Find({
+            param($target)
+            $target -is [Management.Automation.Language.VariableExpressionAst] -and
+                $target.VariablePath.IsVariable -and ($target.VariablePath.UserPath -split ':')[-1] -eq 'guardsRead'
+        }, $true)
+    }, $true)
+    if ($guardWrites.Count -ne 2 -or $guardWrites[0].Extent.Text -cne '$guardsRead=$false' -or
+        $guardWrites[1].Extent.Text -cne '$guardsRead=$true') {
+        $problems.Add('the isolation guard may only be initialized and armed once')
+    }
     $guards = @($run.Finally.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '$guardsRead' })
     if ($guards.Count -ne 1 -or $guards[0].Clauses[0].Item2.Statements.Extent.Text -cnotcontains '$clipboardAfter=[ReplyPath]::GetClipboardSequenceNumber()') {
         $problems.Add('the active guard must take a second clipboard sample during cleanup')
@@ -145,6 +158,8 @@ $replyPathProblems = @(Get-ReplyPathProblems -Harness $replyPathHarnessText)
 if ($replyPathProblems.Count -gt 0) { throw "The ConPTY reply-path harness breaks its contract: $($replyPathProblems -join '; ')" }
 foreach ($control in @(
     @('$guardsRead=$true', '$null'),
+    @('[void][ReplyPath]::GetExitCodeProcess($pi.process,[ref]$code)', '[void][ReplyPath]::GetExitCodeProcess($pi.process,[ref]$code); $guardsRead=$false'),
+    @('[void][ReplyPath]::GetExitCodeProcess($pi.process,[ref]$code)', '[void][ReplyPath]::GetExitCodeProcess($pi.process,[ref]$code); [bool]$script:GuardsRead=$false'),
     @('Start-WindowsHarnessHistoryGuard -Harness ''hidden-win11-conpty-reply-path.ps1''', 'Start-WindowsHarnessHistoryGuard -Harness ''hidden-win11-conpty-reply-path.ps1'' -Paths nul'),
     @('$clipboardAfter=[ReplyPath]::GetClipboardSequenceNumber()', '$clipboardAfter=$clipboardBefore')
 )) {

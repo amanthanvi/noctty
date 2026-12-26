@@ -51,7 +51,18 @@ function Get-DirectUpdateProblems([string] $Text) {
     # or a guard with -Paths pointing at the scratch profile proves nothing here.
     $controller=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '-not $Driver' })
     if($controller.Count -ne 1){throw 'Missing direct-update controller'}
-    $hosted=$ast.FindAll({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$ephemeral'},$true)
+    # Inspect the variable inside a typed or scoped assignment, too.
+    function Get-GuardWrites($Root, $Name) {
+        $Root.FindAll({
+            param($n)
+            $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Find({
+                param($v)
+                $v -is [Management.Automation.Language.VariableExpressionAst] -and
+                    $v.VariablePath.IsVariable -and ($v.VariablePath.UserPath -split ':')[-1] -eq $Name
+            }, $true)
+        }, $true)
+    }
+    $hosted=@(Get-GuardWrites $ast 'ephemeral')
     if($hosted.Count -ne 1 -or $hosted[0].Parent -ne $ast.EndBlock -or $hosted[0].Extent.StartOffset -gt $controller[0].Extent.StartOffset -or
         $hosted[0].Extent.Text -cne '$ephemeral=$env:GITHUB_ACTIONS -ceq ''true'' -and $env:RUNNER_ENVIRONMENT -ceq ''github-hosted'''){$problems.Add('HostedOnly')}
     $driver=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
@@ -62,8 +73,8 @@ function Get-DirectUpdateProblems([string] $Text) {
     $before=@($body | Where-Object { $_.Extent.StartOffset -lt $runTry[0].Extent.StartOffset } | ForEach-Object { $_.Extent.Text })
     if($before -cnotcontains '$historyGuard=Start-WindowsHarnessHistoryGuard -Harness ''direct-update-acceptance'''){$problems.Add('HistoryStart')}
     if($before -cnotcontains '$clipboardBefore=[HiddenWin]::GetClipboardSequenceNumber()'){$problems.Add('ClipboardBefore')}
-    foreach($sample in @('$historyGuard','$clipboardBefore','$clipboardAfter')){
-        $writes=$controller[0].FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq $sample },$true)
+    foreach($sample in @('historyGuard','clipboardBefore','clipboardAfter')){
+        $writes=@(Get-GuardWrites $controller[0] $sample)
         if($writes.Count -ne 1){$problems.Add('IsolationRewrite')}
     }
     $run=$runTry[0].Body.Statements
@@ -172,6 +183,8 @@ foreach($control in @(
     @('DefaultPositiveVerdict', 'if(-not $detected -or -not $refused){throw ''Default oracle positive control failed''}', '$null'),
     @('DriverProfile', 'Assert-DriverProfile $env:LOCALAPPDATA $env:APPDATA $Run', '$true'),
     @('HostedOnly', '$env:RUNNER_ENVIRONMENT -ceq ''github-hosted''', '$true'),
+    @('HostedOnly', '$env:RUNNER_ENVIRONMENT -ceq ''github-hosted''', '$env:RUNNER_ENVIRONMENT -ceq ''github-hosted''; [bool]$ephemeral=$true'),
+    @('HostedOnly', '$env:RUNNER_ENVIRONMENT -ceq ''github-hosted''', '$env:RUNNER_ENVIRONMENT -ceq ''github-hosted''; $script:Ephemeral=$true'),
     @('PrivateClipboardCall', 'Invoke-ClipboardPositive $pwsh $job $DesktopName', '$null'),
     @('HostedSamples', '$parentAfter=[HiddenWin]::GetClipboardSequenceNumber()', '$parentAfter=$parentBefore'),
     @('HostedSamples', 'Assert-HostedClipboardControl $fact $parentBefore $parentAfter', '$null'),
@@ -181,6 +194,7 @@ foreach($control in @(
     @('IsolationVerdict', 'if($localStateFailure){throw $localStateFailure}', '$null'),
     @('HistoryCheck', 'Assert-WindowsHarnessHistoryGuard -Guard $historyGuard', 'Assert-WindowsHarnessHistoryGuard -Guard $other'),
     @('IsolationRewrite', 'Write-IsolationReceipt $historyGuard $isolation', '$clipboardAfter=$clipboardBefore; Write-IsolationReceipt $historyGuard $isolation'),
+    @('IsolationRewrite', 'Write-IsolationReceipt $historyGuard $isolation', '[uint32]$local:clipboardAfter=$clipboardBefore; Write-IsolationReceipt $historyGuard $isolation'),
     @('ClipboardBefore', '$clipboardBefore=[HiddenWin]::GetClipboardSequenceNumber()', '$clipboardBefore=0'),
     @('IsolationChecks', '$clipboardAfter=[HiddenWin]::GetClipboardSequenceNumber()', '$clipboardAfter=$clipboardBefore'),
     @('IsolationChecks', 'Write-IsolationReceipt $historyGuard $isolation', 'Write-IsolationReceipt $null $isolation'),
