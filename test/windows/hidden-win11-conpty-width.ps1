@@ -17,8 +17,9 @@ is read from the table it compiles in, src/unicode/generated_props.zig. The
 in-box conhost is measured too, for information only (noctty uses it only
 when the bundled pair cannot load, and it changes with Windows).
 
-The code points are the rows of the probe's table,
-src/unicode/testdata/conpty_width.tsv: controls (widths every table agrees on,
+The code points are those of the probe's table,
+src/unicode/testdata/conpty_width.tsv, where a row is one code point or a
+first-last range: controls (widths every table agrees on,
 among them already-wide neighbours of the new ranges in the same planes,
 which show the probe reads 2 there) and the 990 that Unicode 18 moved from
 Neutral to Wide. The test "unicode: widths match the bundled ConPTY's measured
@@ -99,11 +100,18 @@ $rows = [Collections.Generic.List[object]]::new()
 foreach ($line in [IO.File]::ReadAllLines($Table)) {
     if ($line.Length -eq 0 -or $line.StartsWith('#')) { continue }
     $cols = $line.Split("`t")
-    if ($cols.Count -ne 3 -or $cols[2] -notin @('control', 'unicode18')) { Stop-Setup "a table row is not <hex><TAB><width><TAB>control|unicode18: '$line'." }
-    $rows.Add([pscustomobject]@{ Cp = [Convert]::ToInt32($cols[0], 16); Hex = $cols[0]; Table = [int]$cols[1]; Kind = $cols[2] })
+    if ($cols.Count -ne 3 -or $cols[0] -notmatch '^[0-9A-F]+(-[0-9A-F]+)?$' -or $cols[2] -notin @('control', 'unicode18')) { Stop-Setup "a table row is not <hex>[-<hex>]<TAB><width><TAB>control|unicode18: '$line'." }
+    $ends = $cols[0].Split('-')
+    $first = [Convert]::ToInt32($ends[0], 16)
+    $last = [Convert]::ToInt32($ends[-1], 16)
+    if ($last -lt $first) { Stop-Setup "a table range runs backwards: '$line'." }
+    # One row per code point from here on.
+    for ($cp = $first; $cp -le $last; $cp++) {
+        $rows.Add([pscustomobject]@{ Cp = $cp; Hex = '{0:X4}' -f $cp; Table = [int]$cols[1]; Kind = $cols[2] })
+    }
 }
 $unicode18Rows = @($rows | Where-Object Kind -eq 'unicode18')
-if ($unicode18Rows.Count -ne 990) { Stop-Setup "the table has $($unicode18Rows.Count) unicode18 rows, not PLAN.md 7.7's 990." }
+if ($unicode18Rows.Count -ne 990) { Stop-Setup "the table has $($unicode18Rows.Count) unicode18 code points, not PLAN.md 7.7's 990." }
 
 # --- noctty's widths, from the table it compiles in --------------------------
 function Read-NocttyWidth([string] $Path) {
@@ -244,11 +252,18 @@ if ($WriteTable -and $inconsistent.Count -eq 0) {
         "# conpty.dll and OpenConsole.exe $($pin.version) ($Architecture); glyph width flags 0x0 and"
         "# 0x10, VT processing on and off, all four the same. The test `"unicode: widths match the"
         "# bundled ConPTY's measured widths`" (src/unicode/main.zig) asserts noctty's width for"
-        "# every row. Columns: code point (hex), the bundled ConPTY's width, kind (control: a"
-        "# width every table agrees on; unicode18: Neutral while unassigned in Unicode 17, Wide"
-        "# in Unicode 18)."
+        "# every row. Columns: code point or first-last range (hex), the bundled ConPTY's"
+        "# width, kind (control: a width every table agrees on; unicode18: Neutral while"
+        "# unassigned in Unicode 17, Wide in Unicode 18)."
     )
-    $body = @($results | ForEach-Object { "$($_.Hex)`t$($_.Conpty)`t$($_.Kind)" })
+    # Consecutive code points of one width and kind make one row.
+    $body = @(for ($i = 0; $i -lt $results.Count; $i = $next) {
+        $next = $i + 1
+        while ($next -lt $results.Count -and $results[$next].Cp -eq $results[$next - 1].Cp + 1 -and
+            $results[$next].Conpty -eq $results[$i].Conpty -and $results[$next].Kind -ceq $results[$i].Kind) { $next++ }
+        $span = if ($next -eq $i + 1) { $results[$i].Hex } else { "$($results[$i].Hex)-$($results[$next - 1].Hex)" }
+        "$span`t$($results[$i].Conpty)`t$($results[$i].Kind)"
+    })
     [IO.File]::WriteAllText($Table, ((@($header) + $body) -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
     Write-Host "Wrote the measured widths to the table ($($body.Count) rows)."
     $changed = @()

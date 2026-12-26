@@ -1,9 +1,8 @@
-// Console-API observer for hidden-win11-console-key-records.ps1 and
-// hidden-win11-herdr-mouse.ps1. No terminal protocols are enabled or emitted:
-// this records the INPUT_RECORDs a console client receives from ConPTY (or
-// from a real console window, as the reference). Every KEY_EVENT is written,
-// key up included, plus MOUSE_EVENT and FOCUS_EVENT rows, so the harness
-// decides what matters per case.
+// Console-API observer for hidden-win11-console-key-records.ps1. No terminal
+// protocols are enabled or emitted: this records the INPUT_RECORDs a console
+// client receives from ConPTY (or from a real console window, as the
+// reference). Every KEY_EVENT is written, key up included, plus MOUSE_EVENT and
+// FOCUS_EVENT rows, so the harness decides what matters per case.
 //
 //   observer <records.csv> <ready.txt> <stop.txt> [input mode, hex] [vt-mouse]
 //

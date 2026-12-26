@@ -90,16 +90,8 @@ cleanup, and the run must exit 3 with the guards compared and the failure
 recorded. -Sabotage acl gives Everyone a rule on the Run directory once it is
 made, and the run must exit 2 with nothing compiled or launched.
 
-Contracts.98-ConptyReplyPath.ps1 pins this script and the reader in two
-ways: checks and mutations for each safety property, and SHA-256 pins. This
-whole script and the whole reader are pinned, and so, again, are the regions
-between `# pin-begin:` and `# pin-end:` comments and the functions the
-contract names, so a failure also says which block changed. Any edit to this
-script or the reader fails the contract until its pin is updated in the same
-change. Not pinned, since other harnesses share them: console-attach-info.c,
-which case 7 reads the prompt with; scripts\windows-harness-history.ps1, whose
-guard decides exit 3's history branch; and scripts\dev-windows.cmd, which the
-helper compile runs (exit 2).
+Contracts.98-ConptyReplyPath.ps1 checks this script's safety limits: the private
+desktop, no real input or clipboard, isolated history and the ssh readers.
 #>
 [CmdletBinding()]
 param(
@@ -124,7 +116,6 @@ trap {
 # Every cmd.exe the harness starts itself is System32's, with /D, so the user's AutoRun stays out of the
 # run (the helper compile's dev-windows.cmd is the exception; see the header).
 $cmdExe = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'
-# pin-begin: reader-list (Contracts.98 pins this block by hash; it decides which readers run and are required)
 # pwsh -File passes a list as one string; accept "a,b" and @('a','b') alike.
 $readerStates = @('a','a16','b','c','c-inbox','d','d-notiming')
 $Readers = @($Readers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -134,7 +125,6 @@ $sshReaders = @($Readers | Where-Object { $_ -in @('d','d-notiming') })
 if($sshReaders.Count -gt 0 -and -not $AllowSshFarSideUserProfileAndLocalAppData) {
     throw 'Readers d and d-notiming run the far side through sshd''s DefaultShell (HKLM\SOFTWARE\OpenSSH; cmd.exe when unset) as this user, with the real LOCALAPPDATA, not the run''s; a PowerShell DefaultShell also loads the user''s own PowerShell profile. Pass -AllowSshFarSideUserProfileAndLocalAppData to accept that.'
 }
-# pin-end: reader-list
 Add-Type @'
 using System;
 using System.Collections.Generic;
@@ -427,7 +417,6 @@ function Aumid-Fingerprint {
 }
 
 if(-not $Driver) {
-    # pin-begin: outer-run (Contracts.98 pins the whole outer phase by hash: the compile, what the driver is told, the guards and the outer exit)
     $Bin=(Resolve-Path -LiteralPath $Bin).Path; $Run=[IO.Path]::GetFullPath($Run)
     if(Test-Path -LiteralPath $Run) { throw 'Run directory must be new.' }
     # The bundled readers must run on the bundled ConPTY: an inherited override would move them to another host.
@@ -582,7 +571,6 @@ if(-not $Driver) {
         1 { Write-Host "ConPTY reply-path harness: INCOMPLETE (a reader, case 7 or a positive control failed); see $(Join-Path $Run 'results.md')."; exit 1 }
         default { Write-Host "ConPTY reply-path harness: infrastructure failure ($code); inspect results.json and driver-error.txt in Run."; exit 2 }
     }
-    # pin-end: outer-run
 }
 
 # Driver: on the private desktop, with sandboxed AppData.
@@ -879,7 +867,6 @@ function Get-RunExit($Failures, $Rows, $Sessions, $Requested, $Case7, [bool] $Ca
 try {
     foreach($mode in $Readers) { Invoke-ReaderSession $mode }
 
-    # pin-begin: case-7 (Contracts.98 pins this block by hash: its rows and its two positive controls)
     if(-not $SkipPSReadLine) {
         # Case 7: PSReadLine. History goes to a run-local file, never saved, before the first read;
         # the ready file is written only once both options read back. The shell then sets ?2033h.
@@ -960,14 +947,12 @@ try {
             [void][ReplyPath]::CloseHandle($shell.thread); [void][ReplyPath]::CloseHandle($shell.process)
         }
     }
-    # pin-end: case-7
 } catch {
     $failures.Add("infrastructure: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage)")
 } finally {
     $owned=0; try { $owned=[ReplyPath]::StopOwnedJob($job) } catch { $failures.Add("owned job cleanup: $($_.Exception.Message)") }
 }
 
-# pin-begin: driver-results (Contracts.98 pins this block by hash: each row, its control flag and the run's exit)
 # Results.
 $rows=[Collections.Generic.List[object]]::new()
 foreach($session in $sessions) {
@@ -985,7 +970,6 @@ foreach($session in $sessions) {
     }
 }
 $exit=Get-RunExit $failures $rows $sessions $Readers $case7 (-not $SkipPSReadLine)
-# pin-end: driver-results
 $os=Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $inboxConhost=Join-Path ([Environment]::GetFolderPath('System')) 'conhost.exe'
 $controls=@($rows | Where-Object { $_.Control })

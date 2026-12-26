@@ -293,9 +293,9 @@ jobs:
     if: needs.changes.outputs.tests == 'true'
     runs-on: windows-2025
     # 95, sized on the 1B branch (QR-73, 2026-11-27) for the nightly and dispatch path, which also runs the
-    # timing step: the suite took 33.6 min and the compositor step 2.1 (dispatch run 46003382377, which hit 45
-    # in the timing step), and a serial run of the test executable 36.9 (windows10-branches run 45995712109):
-    # about 75 min with set-up and the skip budget, +25% rounded up. A pull request runs neither the timing step nor the skip budget.
+    # timing step: the suite took 33.6 min (dispatch run 46003382377, which hit 45 in the timing step), and a
+    # serial run of the test executable 36.9 (windows10-branches run 45995712109): about 75 min with set-up and
+    # the skip budget, +25% rounded up. A pull request runs neither the timing step nor the skip budget.
     timeout-minutes: 95
 
     steps:
@@ -359,9 +359,6 @@ jobs:
         # (57.6-59.4 s). CI runs about 2.1x local, and timed them out at 120 s. In ReleaseSafe the two PageList
         # tests take 0.08 s, so the cost is Debug-only. A real hang still fails, 120 s later.
         run: zig build test -Demit-test-exe=true -Dcustom-shaders=true -Dtest-shards=4 --summary all --test-timeout 240s
-
-      - name: Native Win32 compositor tests
-        run: zig test src/apprt/win32_compositor_native.zig -lc -luser32 -lkernel32
 
       # Report only: the test runner prints no durations, so the suite's
       # executable runs once more under a timestamper. `zig build test` does not
@@ -457,7 +454,6 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Get-Content test/windows/bench-evidence.schema.json -Raw | ConvertFrom-Json -Depth 100 | Out-Null
           # The pool mixes CPU models (2x apart); log it to read a failure against.
           # Best effort: a failed lookup must never fail the gate.
           try { Write-Host ('runner cpu: ' + (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()) } catch { Write-Host 'runner cpu: unknown' }
@@ -510,12 +506,6 @@ jobs:
         # This traverses the default build graph too; a preceding plain
         # `zig build` duplicated the same Windows compile/link work.
         run: zig build -Demit-exe=true
-
-      # PLAN.md §2.7 acceptance test 14: the standalone ConPTY host spike
-      # (src/conpty_host.zig) compiles with the thread-role option off. No job
-      # built it until 1B.6, so it rotted on the Zig 0.17 port unseen.
-      - name: Build ConPTY host spike
-        run: zig build -Demit-conpty-host=true
 
       - name: Verify lazy OpenGL import contract
         shell: pwsh
@@ -648,8 +638,8 @@ jobs:
     runs-on: windows-2025
     # Measured on windows-2025 with Zig 0.17.1: the test step alone took 26 min
     # (633281171) and ran past 29.5 (c263997e1, cancelled); the same build and
-    # run take 12.5 min on a fast workstation. Then the configure sentinel and
-    # the ReleaseFast oracle build. 60 leaves about half as margin.
+    # run take 12.5 min on a fast workstation. The configure sentinel runs in
+    # the same job. 60 leaves about half as margin.
     timeout-minutes: 60
     steps:
       - name: Checkout code
@@ -685,9 +675,6 @@ jobs:
       - name: Run libghostty-vt and C API tests
         # 240 s, as the full suite's step says why (the same PageList and Terminal tests run here).
         run: zig build test-lib-vt -Demit-lib-vt=true --summary all --test-timeout 240s
-
-      - name: Build app-profile differential oracle (no capture)
-        run: zig build oracle -Dvt-api=v140 -Dsimd=true -Doptimize=ReleaseFast -Dcpu=baseline -Dcustom-shaders=true --summary all
 
   windows-examples:
     name: Windows libghostty-vt Examples

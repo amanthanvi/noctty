@@ -180,9 +180,7 @@ pub fn init(alloc: std.mem.Allocator, options: renderer.Options) !Windows {
 /// before the rest of the candidate, which can still fail after it. The
 /// hidden-desktop GUI suite reads this line (gui-hidden-runner.ps1,
 /// Get-GuiHiddenRendererStartups), and its contract pins the text. It has a
-/// scope of its own: `renderer_windows` holds only notices and warnings, and
-/// #738's hosted probe counts that scope's lines (gui-hosted-probe.ps1,
-/// Test-WarpOnlyLog takes exactly one, the WARP notice).
+/// scope of its own: `renderer_windows` holds only notices and warnings.
 const start_log = std.log.scoped(.renderer_start);
 
 fn logStarted(backend: []const u8) void {

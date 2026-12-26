@@ -183,8 +183,7 @@ Each item names an area file and the paths and symbols its entries cover.
   `build.zig.zon`), repaint during live resize
   (`win32/surface_presentation.zig`), the line a surface logs once its
   renderer has started, which the hidden-desktop suite reads (`logStarted`
-  and its scope `renderer_start` in `src/renderer/Windows.zig`; a new line in
-  the `renderer_windows` scope changes the count #738's hosted probe takes),
+  and its scope `renderer_start` in `src/renderer/Windows.zig`),
   which DLLs a CLI action or the D3D11
   backend loads (the OpenGL32 static import), `win32/wgl.zig` and
   `win32/gl_startup.zig` (the `windows-opengl-driver` selection and
@@ -587,9 +586,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `src/extra/pkg-config.zig`, and the two checks that no build file copies
   the environment into a step, `Contracts.21-BuildEnvironment.ps1` and
   `scripts/check-configure-environment.ps1`; which files `test-lib-vt` parses and
-  compiles; the opt-in ConPTY host spike `src/conpty_host.zig`, which
-  test.yml's `Build ConPTY host spike` step builds, and the global state its
-  `serve` lacks), the ARM64 build's aarch64-only compile fixes (the handoff
+  compiles; the global state a tool outside the app needs), the ARM64
+  build's aarch64-only compile fixes (the handoff
   proxy's `sanitize_c` in `src/build/TerminalHandoffProxy.zig`, the
   `std_options` of highway's library root `pkg/highway/src/detect.zig`,
   the early `<stdint.h>` in `pkg/dcimgui/ext.cpp`), the
@@ -695,7 +693,13 @@ Each item names an area file and the paths and symbols its entries cover.
   claims about behaviour.
 - [test-harnesses.md](test-harnesses.md): writing or running
   `test/windows/` harnesses (hidden desktops, the foreground, sandboxes, the
-  interactive composite, the flagship contracts, the renderer parity harness
+  interactive composite, the flagship contracts, the hosted desktop control
+  (`hidden-win11-desktop-control.ps1`, its entry `Assert-HiddenRunner` and
+  `Test-DesktopControlStructure` in `Contracts.96-HiddenHarnesses.ps1`),
+  isolation checks in
+  `direct-update-contract.ps1` and
+  `flagship/contracts/Contracts.98-ConptyReplyPath.ps1` using
+  `Get-HarnessGuardWrites` in `harness-guard-writes.ps1`, the renderer parity harness
   `test/windows/renderer/Invoke-RendererParity.ps1`, `bench-windows.ps1`'s
   `ForceForeground` and render-trace snapshots, its per-copy frame-pacing
   harness (`-Metric frame-pacing`, `test/windows/bench-frame-pacing.ps1`,
@@ -716,13 +720,8 @@ Each item names an area file and the paths and symbols its entries cover.
   run-time checks of each saving launch's command line and sandbox,
   `Assert-AccessibilitySaveLaunchQuiet`, `Get-AccessibilitySaveLaunchVerdict`,
   `Get-AccessibilityNotificationSettings` and
-  `Assert-AccessibilitySaveSandboxQuiet`, the probe's close prompt button,
-  `Get-AccessibilitySettingsCloseActionInvoke`, the leaf's `# pin-begin:`
-  regions and their SHA-256 pins, `$saveLeafPins`, the cmdlets they call,
-  `$saveRegionCmdlets`, the flow statements its finally blocks may hold,
-  `$saveFinallyFlows`, and the toast-source inventory, who may
-  name the command-finish leaf and the quiet-save grammar in
-  `Contracts.90-Workflows.ps1`), the soak
+  `Assert-AccessibilitySaveSandboxQuiet`, and the probe's close prompt button,
+  `Get-AccessibilitySettingsCloseActionInvoke`), the soak
   (`test/windows/interactive-win11-soak.ps1`, its judge `ci/soak_judge.py`
   with `ci/test_soak_judge.py`, and the slope thresholds
   `ci/soak-thresholds.tsv`), the PKG-23 Ctrl+click harness
@@ -732,8 +731,7 @@ Each item names an area file and the paths and symbols its entries cover.
   `src/apprt/win32.zig`, `dispatchOpenTarget` in `src/apprt/win32/app.zig`),
   the working-set harness (`test/windows/hidden-win11-working-set.ps1`), the
   build mode the soak, working-set, PKG-23 and frame-pacing harnesses read
-  from a copy's own `+version` (`Get-VersionBuildMode`, its contract
-  `Contracts.98-HarnessBuildMode.ps1`),
+  from a copy's own `+version` (`Get-VersionBuildMode`),
   the hidden-desktop GUI suite
   (`test/windows/gui-hidden-runner.ps1` and its process audit: `JobWatch`
   and its stop, `NoteStop` and `StopRunJob`; `OpenJoiner`, `GoneBeforeStop`,
@@ -741,9 +739,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `CommandLineReadEnded`; `Get-GuiHiddenProcessVerdict` and the receipt's
   `*Exited` counts; its plan
   `test/windows/gui-hidden-plan.json`, `.github/workflows/gui-hidden.yml`
-  and its selection `scripts/ci-gui-selection.ps1` with the script walker
-  `scripts/ci-script-closure.ps1` and the fixtures
-  `test/windows/gui-hidden-scripts.ps1`, the interactive library's hosted
+  and the paths that start it, `$script:CiGuiPattern` in
+  `scripts/ci-changed-paths.ps1`, the interactive library's hosted
   mode (`InteractiveWin11HostedDesktop`,
   `Start-InteractiveWin11HostedProcess`,
   `Write-InteractiveWin11HostedConfig`, the argument rule
@@ -755,12 +752,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `test/windows/gui-hidden-publish-error.ps1`, and the log prefixes the
   runner reads, `logPrefix` and its test in `src/process_shared.zig`), the
   real-input module
-  `scripts/interactive-win11-realinput.ps1` (`InteractiveWin11RealInput`),
-  the measurement record
-  `test/windows/flagship/measurements/gui-measurements.json` and the
-  contracts `Contracts.99-GuiHidden*.ps1`), CI test steps (the raw
-  `zig test src/apprt/win32_compositor_native.zig` step, which confines
-  `win32/sys.zig`'s imports to `src/apprt`), the Zig test runner and its
+  `scripts/interactive-win11-realinput.ps1` (`InteractiveWin11RealInput`)
+  and the contracts `Contracts.99-GuiHidden*.ps1`), the Zig test runner and its
   shards (`src/test_runner.zig`, `src/test_shard.zig`, `-Dtest-shards`,
   `addTestRuns` in `build.zig`, and the names tests share across processes), the
   test runner's probe children and thread tests (`src/pty_transport_probe.zig`,
@@ -829,10 +822,8 @@ Each item names an area file and the paths and symbols its entries cover.
   contract that holds it, `Contracts.22-OpenFileDirectory.ps1`),
   adding a name to `src/apprt/win32.zig` or to one of its `*_runtime` bags
   (the budget in `win32/facade_budget.zig`, and the facade importer list in
-  `Contracts.20-Zig.ps1`), `union(enum)` tests, PowerShell language traps
-  (and the GUI script walk's models of command lookup: `Get-CiScriptPathLookup`,
-  `Find-CiScriptLookupFiles` and `Test-CiScriptShippedCmdlet` in
-  `scripts/ci-script-closure.ps1`), and `gh`, git and codex commands.
+  `Contracts.20-Zig.ps1`), `union(enum)` tests, PowerShell language traps,
+  and `gh`, git and codex commands.
 
 ## How to add a log entry
 

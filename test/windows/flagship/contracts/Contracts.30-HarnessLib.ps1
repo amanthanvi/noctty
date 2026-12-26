@@ -45,9 +45,16 @@ if ($windowNativeClassDefinitions.Count -ne 1) {
 # satisfy this.
 $realInputBannedEntryPoints = @('SendInput', 'keybd_event', 'mouse_event', 'SetForegroundWindow', 'BringWindowToTop', 'SetActiveWindow', 'SwitchToThisWindow', 'SetCursorPos')
 $realInputBannedMethods = @('ForceForeground', 'SubmitInputs')
+$realInputCSharpCode = {
+    param([string] $CSharp)
+    # Match string and character literals first so a URL or glob cannot
+    # consume the declaration that follows it as a comment.
+    $lex = '(?s)@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|/\*.*?\*/|//[^\r\n]*'
+    [regex]::Replace($CSharp, $lex, { param($m) if ($m.Value.StartsWith('/')) { ' ' } else { $m.Value } })
+}
 $realInputBannedDeclarations = {
     param([string] $CSharp)
-    $code = [regex]::Replace($CSharp, '(?s)/\*.*?\*/|//[^\r\n]*', '')
+    $code = & $realInputCSharpCode $CSharp
     foreach ($name in $realInputBannedEntryPoints) {
         if ($code -cmatch "\bextern\b[^;{]*\b$name\s*\(") { "extern $name" }
         if ($code -cmatch "EntryPoint\s*=\s*`"$name`"") { "EntryPoint $name" }

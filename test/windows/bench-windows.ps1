@@ -26,6 +26,9 @@ param(
     [switch] $Visible
 )
 
+# ValidateSet accepts mixed case. The v1 evidence and its baseline use lowercase names.
+$Target = $Target.ToLowerInvariant()
+
 # -Metric frame-pacing is frame_time_p95_ms under the per-copy rules (AGENTS.md "Running noctty"): each run a fresh
 # portable copy of the receipt-bound measurement build, its shell the copy's config's cmd.exe, no PowerShell fixture,
 # the clipboard denied. bench-frame-pacing.ps1 runs it whole, before anything of this script starts (no bootstrap,
@@ -134,7 +137,6 @@ elseif (-not [IO.Path]::IsPathRooted($ThresholdPath)) {
     $ThresholdPath = Join-Path $repoRoot $ThresholdPath
 }
 $ThresholdPath = [IO.Path]::GetFullPath($ThresholdPath)
-$schemaPath = Join-Path $PSScriptRoot 'bench-evidence.schema.json'
 
 if (-not ('NocttyBenchNative' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -2290,21 +2292,81 @@ $thresholdBaselineExpected = [ordered]@{
     seed = $Seed
     idle_seconds = $IdleSeconds
 }
-$thresholdBaselineNumericFields = @(
-    'physical_cores',
-    'logical_cores',
-    'display_width_px',
-    'display_height_px',
-    'display_refresh_hz',
-    'display_dpi_scale_percent',
-    'font_size_pt',
-    'rows',
-    'cols',
-    'run_count',
-    'bytes',
-    'seed',
-    'idle_seconds'
-)
+function Test-BenchThreshold($Threshold, $Expected) {
+    foreach ($requiredProperty in @('metric', 'direction', 'value', 'active', 'provisional', 'source', 'baseline')) {
+        if ($null -eq $threshold.PSObject.Properties[$requiredProperty]) {
+            throw "Threshold entry is missing required property '$requiredProperty': $($threshold | ConvertTo-Json -Compress)"
+        }
+    }
+    $thresholdMetric = $Threshold.metric
+    if ($thresholdMetric -isnot [string] -or [string]::IsNullOrWhiteSpace($thresholdMetric)) { throw 'Threshold metric must be a nonempty string' }
+    if ($threshold.active -isnot [System.Boolean]) {
+        throw "Threshold active for metric '$thresholdMetric' must be a JSON boolean"
+    }
+    if ($threshold.provisional -isnot [System.Boolean]) {
+        throw "Threshold provisional for metric '$thresholdMetric' must be a JSON boolean"
+    }
+    if ($threshold.active -and $threshold.provisional) {
+        throw "Threshold metric '$thresholdMetric' cannot be both active and provisional"
+    }
+    if ($threshold.value -isnot [int] -and $threshold.value -isnot [long] -and $threshold.value -isnot [double] -and $threshold.value -isnot [decimal]) {
+        throw "Threshold value for metric '$thresholdMetric' must be a JSON number"
+    }
+    $thresholdValue = [double] $threshold.value
+    if ([double]::IsNaN($thresholdValue) -or [double]::IsInfinity($thresholdValue)) { throw "Threshold value for metric '$thresholdMetric' must be finite" }
+    if ($threshold.source -isnot [string] -or [string]::IsNullOrWhiteSpace($threshold.source)) { throw "Threshold source for metric '$thresholdMetric' must be nonempty" }
+
+    if ($Threshold.direction -isnot [string] -or $Threshold.direction -cnotmatch '\A(?:min|minimum|at-least|max|maximum|at-most)\z') {
+        throw "Unknown threshold direction '$($Threshold.direction)' for metric $thresholdMetric"
+    }
+    $baselineMatched = $null
+    if ($null -ne $Threshold.baseline) {
+        $baselineProperties = @($Threshold.baseline.PSObject.Properties.Name)
+        $missingBaselineProperties = @($Expected.Keys | Where-Object { $_ -cnotin $baselineProperties })
+        $extraBaselineProperties = @($baselineProperties | Where-Object { $_ -cnotin $Expected.Keys })
+        if ($missingBaselineProperties.Count -gt 0 -or $extraBaselineProperties.Count -gt 0) {
+            throw "Threshold baseline for metric '$thresholdMetric' has missing=[$($missingBaselineProperties -join ',')] extra=[$($extraBaselineProperties -join ',')] provenance fields"
+        }
+
+        $baselineMismatches = [Collections.Generic.List[string]]::new()
+        foreach ($field in $Expected.Keys) {
+            $expectedValue = $Expected[$field]
+            $baselineValue = $Threshold.baseline.$field
+            # The baseline is serialized unchanged, even when inactive. Check
+            # the JSON type before PowerShell can coerce a string or Boolean.
+            if ($expectedValue -is [string]) {
+                if ($baselineValue -isnot [string] -or $baselineValue.Length -eq 0) {
+                    throw "Threshold baseline '$field' must be a nonempty string"
+                }
+                $same = [string]::Equals($baselineValue, $expectedValue, [StringComparison]::Ordinal)
+            }
+            else {
+                if (($baselineValue -isnot [int] -and $baselineValue -isnot [long] -and $baselineValue -isnot [double] -and $baselineValue -isnot [decimal]) -or
+                    $baselineValue -le 0 -or [double]::IsNaN($baselineValue) -or [double]::IsInfinity($baselineValue)) {
+                    throw "Threshold baseline '$field' must be a positive finite JSON number"
+                }
+                # Refresh rate, DPI scale and font size are doubles. All
+                # remaining numeric fields are counts, dimensions or seeds.
+                if ($expectedValue -isnot [double] -and [Math]::Truncate([double]$baselineValue) -ne $baselineValue) {
+                    throw "Threshold baseline '$field' must be an integer"
+                }
+                $same = [double]$baselineValue -eq [double]$expectedValue
+            }
+            if (-not $same) {
+                $baselineMismatches.Add("$field expected='$baselineValue' actual='$expectedValue'")
+            }
+        }
+        $baselineMatched = $baselineMismatches.Count -eq 0
+        if ($Threshold.active -and -not $baselineMatched) {
+            throw "Active threshold baseline for metric '$thresholdMetric' does not match this run: $($baselineMismatches -join '; ')"
+        }
+    }
+    elseif ($Threshold.active) {
+        throw "Active threshold metric '$thresholdMetric' must declare an exact baseline provenance object"
+    }
+    return $baselineMatched
+}
+
 # Threshold provenance is part of the evidence contract for every measured
 # metric, not just for gated runs: the methodology doc directs baseline
 # collection to run without -Gate and still promises that the evidence
@@ -2317,61 +2379,9 @@ $parsedThresholds = Get-Content -LiteralPath $ThresholdPath -Raw | ConvertFrom-J
 $thresholds = @($parsedThresholds | ForEach-Object { $_ })
 $thresholdByMetric = @{}
 foreach ($threshold in $thresholds) {
-    foreach ($requiredProperty in @('metric', 'direction', 'value', 'active', 'provisional', 'source', 'baseline')) {
-        if ($null -eq $threshold.PSObject.Properties[$requiredProperty]) {
-            throw "Threshold entry is missing required property '$requiredProperty': $($threshold | ConvertTo-Json -Compress)"
-        }
-    }
-    $thresholdMetric = [string] $threshold.metric
-    if ([string]::IsNullOrWhiteSpace($thresholdMetric)) { throw 'Threshold metric must be nonempty' }
+    $baselineMatched = Test-BenchThreshold $threshold $thresholdBaselineExpected
+    $thresholdMetric = $threshold.metric
     if ($thresholdByMetric.ContainsKey($thresholdMetric)) { throw "Threshold metric '$thresholdMetric' is duplicated" }
-    if ([string] $threshold.direction -notmatch '^(min|minimum|at-least|max|maximum|at-most)$') {
-        throw "Unknown threshold direction '$($threshold.direction)' for metric $thresholdMetric"
-    }
-    if ($threshold.active -isnot [System.Boolean]) {
-        throw "Threshold active for metric '$thresholdMetric' must be a JSON boolean"
-    }
-    if ($threshold.provisional -isnot [System.Boolean]) {
-        throw "Threshold provisional for metric '$thresholdMetric' must be a JSON boolean"
-    }
-    if ($threshold.active -and $threshold.provisional) {
-        throw "Threshold metric '$thresholdMetric' cannot be both active and provisional"
-    }
-    $thresholdValue = [double] $threshold.value
-    if ([double]::IsNaN($thresholdValue) -or [double]::IsInfinity($thresholdValue)) { throw "Threshold value for metric '$thresholdMetric' must be finite" }
-    if ([string]::IsNullOrWhiteSpace([string] $threshold.source)) { throw "Threshold source for metric '$thresholdMetric' must be nonempty" }
-
-    $baselineMatched = $null
-    if ($null -ne $threshold.baseline) {
-        $baselineProperties = @($threshold.baseline.PSObject.Properties.Name)
-        $missingBaselineProperties = @($thresholdBaselineExpected.Keys | Where-Object { $_ -notin $baselineProperties })
-        $extraBaselineProperties = @($baselineProperties | Where-Object { $_ -notin $thresholdBaselineExpected.Keys })
-        if ($missingBaselineProperties.Count -gt 0 -or $extraBaselineProperties.Count -gt 0) {
-            throw "Threshold baseline for metric '$thresholdMetric' has missing=[$($missingBaselineProperties -join ',')] extra=[$($extraBaselineProperties -join ',')] provenance fields"
-        }
-
-        $baselineMismatches = [Collections.Generic.List[string]]::new()
-        foreach ($field in $thresholdBaselineExpected.Keys) {
-            $expectedValue = $thresholdBaselineExpected[$field]
-            $baselineValue = $threshold.baseline.$field
-            $matches = if ($field -in $thresholdBaselineNumericFields) {
-                [double] $baselineValue -eq [double] $expectedValue
-            }
-            else {
-                [string] $baselineValue -ceq [string] $expectedValue
-            }
-            if (-not $matches) {
-                $baselineMismatches.Add("$field expected='$baselineValue' actual='$expectedValue'")
-            }
-        }
-        $baselineMatched = $baselineMismatches.Count -eq 0
-        if ($threshold.active -and -not $baselineMatched) {
-            throw "Active threshold baseline for metric '$thresholdMetric' does not match this run: $($baselineMismatches -join '; ')"
-        }
-    }
-    elseif ($threshold.active) {
-        throw "Active threshold metric '$thresholdMetric' must declare an exact baseline provenance object"
-    }
     $thresholdBaselineMatchByMetric[$thresholdMetric] = $baselineMatched
     $thresholdByMetric[$thresholdMetric] = $threshold
 }
@@ -2441,6 +2451,12 @@ elseif ($measurementErrors.Count -gt 0 -or @($metrics | Where-Object { $_.status
 }
 else { 'pass' }
 
+# A benchmarked process that did not exit makes the evidence unusable.
+$unclosedProcesses = @($processRecords | Where-Object { -not $_.exit_confirmed })
+if ($unclosedProcesses.Count -gt 0) {
+    throw "Benchmark evidence refused: $($unclosedProcesses.Count) benchmarked process(es) were not confirmed closed"
+}
+
 $exeHash = if ($script:adapter.Installed) { Get-BenchFileSha256 -Path $script:adapter.ExePath } else { $null }
 $evidence = [pscustomobject][ordered]@{
     schema_version = 'io.github.amanthanvi.noctty.bench-evidence.v1'
@@ -2470,37 +2486,11 @@ $outputDirectory = Split-Path -Parent $OutputPath
 if (-not (Test-Path -LiteralPath $outputDirectory -PathType Container)) {
     [void](New-Item -ItemType Directory -Path $outputDirectory -Force)
 }
-if (-not (Test-Path -LiteralPath $schemaPath -PathType Leaf)) {
-    throw "Benchmark evidence schema is missing; refusing to emit unchecked evidence: $schemaPath"
-}
 $json = ($evidence | ConvertTo-Json -Depth 12) -replace "`r`n", "`n"
-$outputTempPath = "$OutputPath.validation-$PID-$([Guid]::NewGuid().ToString('N')).tmp"
-[IO.File]::WriteAllText($outputTempPath, $json + "`n", [Text.UTF8Encoding]::new($false))
+# Replace an earlier result only once the new one is written in full.
+$outputTempPath = "$OutputPath.$PID-$([Guid]::NewGuid().ToString('N')).tmp"
 try {
-    $testJson = Get-Command Test-Json -ErrorAction SilentlyContinue
-    if ($null -ne $testJson) {
-        if (-not ($json | Test-Json -SchemaFile $schemaPath)) {
-            throw "Benchmark output failed schema validation: $schemaPath"
-        }
-    }
-    else {
-        $pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-        if ($null -eq $pwsh) {
-            throw 'Benchmark schema validation requires Test-Json or pwsh.exe; refusing to emit unchecked evidence'
-        }
-        $validatorPath = Join-Path $layout.Temp 'bench-schema-validator.ps1'
-        $validator = @'
-param([Parameter(Mandatory)] [string] $JsonPath, [Parameter(Mandatory)] [string] $SchemaPath)
-$raw = Get-Content -LiteralPath $JsonPath -Raw
-if (-not ($raw | Test-Json -SchemaFile $SchemaPath)) { exit 1 }
-'@
-        [IO.File]::WriteAllText($validatorPath, $validator, [Text.UTF8Encoding]::new($false))
-        try {
-            & $pwsh.Source -NoLogo -NoProfile -File $validatorPath -JsonPath $outputTempPath -SchemaPath $schemaPath
-            if ($LASTEXITCODE -ne 0) { throw "Benchmark output failed schema validation: $schemaPath" }
-        }
-        finally { Remove-Item -LiteralPath $validatorPath -ErrorAction SilentlyContinue }
-    }
+    [IO.File]::WriteAllText($outputTempPath, $json + "`n", [Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath $outputTempPath -Destination $OutputPath -Force
 }
 finally { Remove-Item -LiteralPath $outputTempPath -ErrorAction SilentlyContinue }

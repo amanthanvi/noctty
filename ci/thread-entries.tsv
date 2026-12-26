@@ -17,9 +17,6 @@ src/bench/search_stream.zig	streamLocked	Thread.spawn	SearchThread.threadMain	se
 src/config/windows_shell.zig	listWslDistrosIn	Thread.spawn	WslOutputDrain.run	worker:wsl-drain	draining wsl.exe output while listing distributions
 src/config/windows_shell.zig	testJoinWithin	Thread.spawn	Joiner.run	test_support	a test join helper; a test helper thread that takes no renderer lock (any acquisition from it fails the compare)
 src/config/windows_ssh_hosts.zig	readSshConfigFileBounded	Thread.spawn	AsyncSshConfigRead.run	worker:ssh-config	the bounded ssh config read
-src/conpty_host.zig	attach	Thread.spawn	attachInput	worker:conpty-host	the bundled ConPTY host helper
-src/conpty_host.zig	serve	Thread.spawn	drainConpty	worker:conpty-host	the bundled ConPTY host helper
-src/conpty_host.zig	serve	Thread.spawn	reportRingStats	worker:conpty-host	the bundled ConPTY host helper
 src/crash/sentry.zig	init	Thread.spawn	initThread	worker:sentry	crash reporter start-up
 src/font/SharedGridSet.zig	startDiscoveryPrefetch	Thread.spawn	discoveryPrefetchMain	worker:font-prefetch	font discovery prefetch
 src/os/flatpak.zig	spawn	Thread.spawn	threadMain	worker:flatpak	flatpak host commands; Linux only; not built for Windows (outside acceptance test 9's count)

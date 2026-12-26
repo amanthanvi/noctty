@@ -268,7 +268,8 @@ Mouse input for console-API children goes the other way: a child that sets
 `ENABLE_MOUSE_INPUT` makes the bundled ConPTY ask noctty for SGR mouse
 reporting (`CSI ?1003;1006h`, `VtIo::Writer::WriteSGR1006`) and decode
 noctty's reports into `MOUSE_EVENT` records, which a `ReadConsoleInputW`
-reader receives (measured, `test/windows/hidden-win11-herdr-mouse.ps1`). herdr
+reader receives (measured: the 2026-10-11 Win32 input mode entry in
+`docs/agents/log/input.md`). herdr
 0.8.2 in its default client/server mode reads those and its pane focus follows
 clicks under noctty (`pane current`: `w1:p1`, `w1:p2`, `w1:p1`) and under
 WezTerm (`w1:p1`, `w1:p2`, `w1:p3`, with the split's pane reported as `w1:p3`
@@ -307,12 +308,7 @@ it — see the [screen-reader matrix](accessibility-matrix.md).
 
 With the default OpenGL renderer, terminal presentation is owned by WGL
 `SwapBuffers`; the opt-in D3D11 beta presents through its own flip-model swap
-chain. A separate
-D3D11/DirectComposition shell pipeline (recoverable top-level targets,
-transparent DPI-sized D2D surfaces, DirectWrite host banner text) exists in
-the source but is not started: `App.init` gives its backend no driver, so
-chrome text is drawn with GDI. That pipeline
-does not replace or call the terminal renderer. The default terminal renderer
+chain. Window chrome is drawn with GDI. The default terminal renderer
 has an OpenGL 4.3-via-WGL floor; below it, noctty falls back to the
 `renderer = d3d11` beta (feature level 11.0, with Microsoft's WARP software
 renderer as its own fallback) with a banner, and shows a startup diagnostic

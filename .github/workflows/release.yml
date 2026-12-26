@@ -237,10 +237,6 @@ jobs:
         # four-shard run. A real hang still fails, 120 s later.
         run: zig build test -Demit-test-exe=true -Dcustom-shaders=true --summary all --test-timeout 240s
 
-      - name: Run native Win32 compositor tests
-        shell: pwsh
-        run: zig test src/apprt/win32_compositor_native.zig -lc -luser32 -lkernel32
-
       - name: Build and package x64 release artifacts
         shell: pwsh
         timeout-minutes: 35

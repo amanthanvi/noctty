@@ -2,10 +2,8 @@
 //!
 //! This module owns pure chrome decisions: dirty text zones, repaint masks,
 //! child repaint policy, reduced-motion/DPI helpers, profile/inspector
-//! visibility, overlay cache dirtiness, and shell-chrome fallback decisions.
-//! Native HWND/GDI painting remains in `win32/chrome_scene.zig` and
-//! `win32/host.zig`; the DirectComposition shell chrome is driven from
-//! `win32/app.zig`.
+//! visibility, and overlay cache dirtiness. Native HWND/GDI painting remains
+//! in `win32/chrome_scene.zig` and `win32/host.zig`.
 
 const std = @import("std");
 const win32_theme = @import("win32_theme.zig");
@@ -136,20 +134,6 @@ pub const HighContrastDpiState = struct {
     }
 };
 
-pub const ShellChromeFallbackAction = enum {
-    recover_and_retry,
-    use_gdi_fallback,
-    ignore,
-};
-
-pub fn shellChromeFallbackAction(err: anyerror) ShellChromeFallbackAction {
-    return switch (err) {
-        error.DeviceLost => .recover_and_retry,
-        error.FallbackOnly, error.InvalidState => .ignore,
-        else => .use_gdi_fallback,
-    };
-}
-
 test "chrome text dirty invalidates overlay and inspector caches" {
     const testing = std.testing;
 
@@ -257,11 +241,4 @@ test "chrome high contrast and dpi state collapse motion and scale metrics" {
     };
     try std.testing.expectEqual(@as(u16, 0), high_contrast.effectiveAnimationDuration(120));
     try std.testing.expect(high_contrast.nativeTitlebarOwnsHighContrast());
-}
-
-test "chrome shell fallback policy retries only device loss" {
-    try std.testing.expectEqual(ShellChromeFallbackAction.recover_and_retry, shellChromeFallbackAction(error.DeviceLost));
-    try std.testing.expectEqual(ShellChromeFallbackAction.ignore, shellChromeFallbackAction(error.FallbackOnly));
-    try std.testing.expectEqual(ShellChromeFallbackAction.ignore, shellChromeFallbackAction(error.InvalidState));
-    try std.testing.expectEqual(ShellChromeFallbackAction.use_gdi_fallback, shellChromeFallbackAction(error.DriverFailure));
 }

@@ -398,7 +398,7 @@ public static class SoakNative {
         return n;
     }
     // The mirrored structs' sizes and the offsets of every field read or written (AGENTS.md "Win32 FFI"), to
-    // compare with the SDK's x64 layout: the driver refuses another, and Contracts.98 pins the same string.
+    // compare with the SDK's x64 layout: the driver refuses another.
     public static string Layout() {
         return string.Join(" ", new string[] {
             "MemoryCounters=" + Marshal.SizeOf<MemoryCounters>(), "workingSet@" + Marshal.OffsetOf<MemoryCounters>("workingSet"),

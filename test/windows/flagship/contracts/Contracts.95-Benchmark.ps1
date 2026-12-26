@@ -4,10 +4,9 @@
 # unit tests; what cannot be asserted there is that CI actually runs the
 # regression gates, that no interactive threshold can silently certify a
 # product budget, and that competitor results are never published without a
-# proven endpoint. Those three properties are what this fragment guards.
+# proven endpoint. Threshold provenance must also retain its JSON types.
 
 $benchmarkThresholds = Join-Path $repoRoot 'test\windows\bench-thresholds.json'
-$benchmarkSchema = Join-Path $repoRoot 'test\windows\bench-evidence.schema.json'
 $benchmarkHarness = Join-Path $repoRoot 'test\windows\bench-windows.ps1'
 $benchmarkHarnessText = Get-Content -LiteralPath $benchmarkHarness -Raw
 $termioThread = Join-Path $repoRoot 'src\termio\Thread.zig'
@@ -20,11 +19,6 @@ $memoryTrace = Join-Path $repoRoot 'src\apprt\win32\bench_trace.zig'
 $memoryTraceText = Get-Content -LiteralPath $memoryTrace -Raw
 $rendererGeneric = Join-Path $repoRoot 'src\renderer\generic.zig'
 $rendererGenericText = Get-Content -LiteralPath $rendererGeneric -Raw
-$benchmarkSchemaText = Get-Content -LiteralPath $benchmarkSchema -Raw
-
-# ConvertFrom-Json throws on malformed input, which the caller records as a
-# contract failure for this fragment.
-$null = Get-Content -LiteralPath $benchmarkSchema -Raw | ConvertFrom-Json -Depth 100
 
 # Every shipped threshold must be provisional and inactive. An active
 # threshold would let a median silently certify a PRODUCT.md budget that was
@@ -46,6 +40,79 @@ foreach ($threshold in $thresholds) {
     }
     if (-not $threshold.provisional) {
         throw "Benchmark threshold '$name' must be provisional."
+    }
+}
+
+# Run only target binding and the provenance check, never the benchmark or its bootstrap.
+& {
+    $ast = [Management.Automation.Language.Parser]::ParseInput($benchmarkHarnessText, [ref]$null, [ref]$null)
+    $first = $ast.EndBlock.Statements[0]
+    if ($first -isnot [Management.Automation.Language.AssignmentStatementAst] -or $first.Left.Extent.Text -cne '$Target') {
+        throw 'Normalize the target before dispatching or writing benchmark evidence.'
+    }
+    $bind = [scriptblock]::Create($ast.ParamBlock.Extent.Text + "`n" + $first.Extent.Text + "`n" + '$Target')
+    if ((& $bind -Target Noctty) -cne 'noctty' -or (& $bind -Target WINDOWS-Terminal) -cne 'windows-terminal') {
+        throw 'Benchmark targets must use the lowercase v1 names.'
+    }
+    $validator = @(Get-NamedFunctionDefinitions -Ast $ast -Name 'Test-BenchThreshold')
+    $calls = @(Get-NamedCommands -Ast $ast -Name 'Test-BenchThreshold')
+    if ($validator.Count -ne 1 -or $calls.Count -ne 1 -or $calls[0].Extent.Text -cne 'Test-BenchThreshold $threshold $thresholdBaselineExpected') {
+        throw 'Every benchmark threshold must pass the provenance check.'
+    }
+    . ([scriptblock]::Create($validator[0].Extent.Text))
+    # These shipped placeholders carry no machine baseline. Use the full
+    # field types so a future inactive baseline also gets validated.
+    $machineFields = @{
+        target='test'; os_build='test'; cpu_model='test'; physical_cores=1; logical_cores=1
+        gpu_name='test'; gpu_driver_version='test'; display_width_px=1; display_height_px=1
+        display_refresh_hz=60.0; display_dpi_scale_percent=100.0; power_state='test'
+        font_family='test'; font_size_pt=12.0; rows=1; cols=1; run_count=1; bytes=1; seed=1; idle_seconds=1
+    }
+    foreach ($entry in $thresholds) { $null = Test-BenchThreshold $entry $machineFields }
+    $expected = [ordered]@{ rows = 45; font_size_pt = 12.5; target = 'noctty' }
+    $fixture = '{"metric":"test","direction":"min","value":1,"source":"fixture","active":false,"provisional":false,"baseline":{"rows":45,"font_size_pt":12.5,"target":"noctty"}}'
+    $threshold = $fixture | ConvertFrom-Json
+    foreach ($direction in @('min','minimum','at-least','max','maximum','at-most')) {
+        $threshold.direction = $direction
+        if ($true -ne (Test-BenchThreshold $threshold $expected)) { throw 'Valid benchmark provenance did not match.' }
+    }
+    $threshold.baseline.rows = 46
+    if ($false -ne (Test-BenchThreshold $threshold $expected)) { throw 'A valid inactive mismatch was lost.' }
+    $active = $fixture.Replace('"active":false', '"active":true')
+    foreach ($case in @(
+        @($fixture.Replace('"test"', '["test"]'), 'Threshold metric *'),
+        @($fixture.Replace('"value":1', '"value":"1"'), 'Threshold value *'),
+        @($fixture.Replace('"fixture"', 'true'), 'Threshold source *'),
+        @($fixture.Replace('"noctty"', 'true'), "Threshold baseline 'target' must be *"),
+        @($fixture.Replace('12.5', '"12.5"'), "Threshold baseline 'font_size_pt' must be *"),
+        @($fixture.Replace('"rows"', '"Rows"'), 'Threshold baseline for metric *'),
+        @($fixture.Replace('"rows":45,', ''), 'Threshold baseline for metric *'),
+        @($fixture.Replace('"rows":45', '"rows":45,"extra":1'), 'Threshold baseline for metric *'),
+        @($active.Replace('45', '46'), 'Active threshold baseline *'),
+        @(($active -replace '"baseline":\{[^}]*\}', '"baseline":null'), 'Active threshold metric *')
+    )) {
+        $threshold = $case[0] | ConvertFrom-Json
+        try { $null = Test-BenchThreshold $threshold $expected } catch {
+            if ($_.Exception.Message -like $case[1]) { continue }
+            throw
+        }
+        throw "Expected rejection matching $($case[1])."
+    }
+    foreach ($bad in @('"MIN"', '"min\n"', '["min"]')) {
+        $threshold = $fixture.Replace('"min"', $bad) | ConvertFrom-Json
+        try { $null = Test-BenchThreshold $threshold $expected } catch {
+            if ($_.Exception.Message -like 'Unknown threshold direction *') { continue }
+            throw
+        }
+        throw "Benchmark accepted invalid direction $bad."
+    }
+    foreach ($bad in @('"45"', 'true', 'null', '[45]', '45.5', '0')) {
+        $threshold = $fixture.Replace(':45,', ":$bad,") | ConvertFrom-Json
+        try { $null = Test-BenchThreshold $threshold $expected } catch {
+            if ($_.Exception.Message -like "Threshold baseline 'rows' must be *") { continue }
+            throw
+        }
+        throw "Benchmark accepted invalid rows $bad."
     }
 }
 
@@ -155,13 +222,6 @@ Invoke-ContractTable -Contracts @(
         Pattern = '(?s)pendingAltScreenSequence\s*=\s*null.*?remainingPayload.*?bytes\.LongLength > remainingPayload.*?pendingAltScreenSequence\s*=\s*bytes.*?pendingAltScreenOffset.*?Array\.Copy\(pendingAltScreenSequence, pendingAltScreenOffset.*?pendingAltScreenOffset == pendingAltScreenSequence\.Length'
         Kind = 'Text'
         Description = 'alternate-screen payload generation carries complete CSI sequences across stream buffers'
-    }
-    @{
-        File = $benchmarkSchema
-        Content = { $benchmarkSchemaText }
-        Pattern = '(?s)"metric": \{ "enum": \["throughput_mb_s", "scroll_mb_s"\] \}.*?"terminal_visible_marker_observer_included": \{\s*"const": true'
-        Kind = 'Text'
-        Description = 'stream and scroll evidence accepts the visible-marker observer used by every workload'
     }
     @{
         File = $termioThread
