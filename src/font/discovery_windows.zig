@@ -90,6 +90,7 @@ pub const Windows = struct {
     pub const TestScanHook = struct {
         ctx: *anyopaque,
         call: *const fn (ctx: *anyopaque, disco: *Windows, path: [:0]const u8) void,
+        fail_face: ?i32 = null,
     };
 
     const TestRegistry = struct {
@@ -547,7 +548,7 @@ pub const Windows = struct {
     /// Scan all font sources and return the records. Individual files and
     /// faces that fail to load are skipped; only allocation failure and
     /// `stopScan` abort the scan.
-    fn scanAll(self: *Windows) error{ OutOfMemory, ScanStopped }![]Record {
+    fn scanAll(self: *Windows) (freetype.Error || error{ScanStopped})![]Record {
         const alloc = self.alloc;
 
         var paths: std.ArrayListUnmanaged([:0]const u8) = .empty;
@@ -572,8 +573,7 @@ pub const Windows = struct {
             try collectRegistryFontPaths(alloc, root, self.system_dir, &paths, &seen);
         }
 
-        // FT_Init_FreeType fails only when it cannot allocate.
-        var lib = freetype.Library.init() catch return error.OutOfMemory;
+        var lib = try freetype.Library.init();
         defer lib.deinit();
 
         var records: std.ArrayListUnmanaged(Record) = .empty;
@@ -608,7 +608,7 @@ pub const Windows = struct {
             };
 
             if (comptime builtin.is_test) if (self.test_scan_hook) |hook| hook.call(hook.ctx, self, path);
-            const complete = try scanPath(alloc, lib, path, &records);
+            const complete = try self.scanPath(lib, path, &records);
             if (probe) |p| if (complete) cache.note(p.key, first, records.items[first..]);
         }
 
@@ -760,29 +760,42 @@ pub const Windows = struct {
         try paths.append(alloc, owned);
     }
 
+    fn openScanFace(
+        self: *Windows,
+        lib: freetype.Library,
+        path: [:0]const u8,
+        index: i32,
+    ) error{OutOfMemory}!?freetype.Face {
+        const opened: freetype.Error!freetype.Face = if (builtin.is_test and
+            self.test_scan_hook != null and self.test_scan_hook.?.fail_face == index)
+            error.OutOfMemory
+        else
+            lib.initFace(path, index);
+        return opened catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            log.debug("windows font discovery face skipped index={} err={}", .{ index, err });
+            return null;
+        };
+    }
+
     /// Inspect every face of a font file. Per-file and per-face failures
     /// are logged and skipped. A partial collection is usable for this
     /// scan, but must be retried next time, never cached as complete.
     fn scanPath(
-        alloc: Allocator,
+        self: *Windows,
         lib: freetype.Library,
         path: [:0]const u8,
         records: *std.ArrayListUnmanaged(Record),
     ) error{OutOfMemory}!bool {
-        var face0 = lib.initFace(path, 0) catch |err| {
-            log.debug("windows font discovery skipped file err={}", .{err});
-            return false;
-        };
+        const alloc = self.alloc;
+        var face0 = try self.openScanFace(lib, path, 0) orelse return false;
         defer face0.deinit();
 
         const num_faces: usize = @intCast(@max(face0.handle.*.num_faces, 1));
         const first = records.items.len;
         for (0..num_faces) |i| {
             const face_index: i32 = @intCast(i);
-            const face = if (i == 0) face0 else lib.initFace(path, face_index) catch |err| {
-                log.debug("windows font discovery face skipped index={} err={}", .{ face_index, err });
-                continue;
-            };
+            const face = if (i == 0) face0 else try self.openScanFace(lib, path, face_index) orelse continue;
             defer if (i != 0) face.deinit();
 
             var record = try inspectFace(alloc, lib, path, face, face_index);
@@ -2265,7 +2278,7 @@ fn fixtureDiscovery(dir: std.Io.Dir, fixtures: []const Fixture) !Windows {
         defer testing.allocator.free(path);
         const path_z = try testing.allocator.dupeSentinel(u8, path, 0);
         defer testing.allocator.free(path_z);
-        _ = try Windows.scanPath(disco.alloc, lib, path_z, &records);
+        _ = try disco.scanPath(lib, path_z, &records);
     }
 
     disco.alloc.free(disco.records);
@@ -2454,6 +2467,41 @@ test "windows font cache reuses inspections across launches and listing reads no
     try testing.expectEqual(3, replaced.records.len);
     try testing.expect(bestRecord(replaced.records, .{ .family = "Geist Mono" }) != null);
     try testing.expect(bestRecord(replaced.records, .{ .family = "JetBrainsMono Nerd Font", .bold = true }) == null);
+}
+
+test "windows font refresh retries a failed face allocation without publishing partial records" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "one.ttf", "twö.ttf" }) |name|
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = @import("embedded.zig").regular });
+    const one = try tmp.dir.realPathFileAlloc(testing.io, "one.ttf", alloc);
+    defer alloc.free(one);
+    const two = try tmp.dir.realPathFileAlloc(testing.io, "twö.ttf", alloc);
+    defer alloc.free(two);
+    var fixture: CacheFixture = .{ .dir = tmp.dir, .user = one };
+    var disco = try fixture.fresh(null);
+    defer disco.deinit();
+    disco.refresh();
+    try testing.expectEqual(1, disco.records.len);
+    const generation = disco.generation;
+    const state = disco.state.?;
+
+    fixture.machine = two;
+    fixture.stamp += 1;
+    disco.test_scan_hook.?.fail_face = 0;
+    disco.refresh();
+    try testing.expectEqual(generation, disco.generation);
+    try testing.expect(state.eql(disco.state.?));
+    try testing.expectEqual(1, disco.records.len);
+    try testing.expectEqualStrings(one, disco.records[0].path);
+
+    // No further source change. A successful retry publishes both faces.
+    disco.test_scan_hook.?.fail_face = null;
+    disco.refresh();
+    try testing.expectEqual(generation + 1, disco.generation);
+    try testing.expectEqual(2, disco.records.len);
+    try testing.expectEqualStrings(two, disco.records[1].path);
 }
 
 test "windows font cache follows live registry paths and order, repairs corrupt data" {

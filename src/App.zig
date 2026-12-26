@@ -750,12 +750,19 @@ test "frame health reaches the UI even with a full app mailbox" {
     const alloc = testing.allocator;
     var app = testAutomationApp();
     defer app.surfaces.deinit(alloc);
+    defer app.modal_mailbox.deinit(alloc);
     const rt_app = try alloc.create(apprt.App);
     defer alloc.destroy(rt_app);
     rt_app.ui_thread_id = 0;
+    rt_app.registry = .{};
+    defer rt_app.registry.deinit(alloc);
     const pane = try alloc.create(apprt.Surface);
     defer alloc.destroy(pane);
     pane.core_initialized = true;
+    pane.app = rt_app;
+    pane.hwnd = null;
+    pane.size = .{ .width = 80, .height = 24 };
+    try rt_app.registry.addWindow(alloc, pane);
     try app.surfaces.append(alloc, pane);
     const surface = pane.core();
     surface.id = 1;
@@ -766,8 +773,8 @@ test "frame health reaches the UI even with a full app mailbox" {
 
     // Check the actual completion path with room first. A regression to a
     // blocking queue write fails here before the saturation case can hang.
-    const Gl = @import("renderer/generic.zig").test_gl_teardown.Gl;
-    const gl = try alloc.create(Gl);
+    const fixture = @import("renderer/generic.zig").test_gl_teardown;
+    const gl = try alloc.create(fixture.Gl);
     defer alloc.destroy(gl);
     gl.surface_mailbox = .{ .surface = surface, .app = .{ .rt_app = rt_app, .mailbox = &app.mailbox } };
     gl.health = .init(.healthy);
@@ -780,13 +787,42 @@ test "frame health reaches the UI even with a full app mailbox" {
     for (0..64) |_| try testing.expect(app.mailbox.push(testing.io, .quit, .instant) != 0);
     try testing.expect(app.mailbox.push(testing.io, .quit, .instant) == 0);
     gl.frameCompleted(.healthy);
-    gl.frameCompleted(.unhealthy);
-    try testing.expectEqual(.unhealthy, (app.takeRendererHealth() orelse return error.MissingHealth).renderer_health);
-    try testing.expect(app.takeRendererHealth() == null);
-    gl.frameCompleted(.healthy);
+    try testing.expectEqual(@as(usize, 2), gl.swap_chain.frame_sema.permits);
     try testing.expectEqual(.healthy, (app.takeRendererHealth() orelse return error.MissingHealth).renderer_health);
+
+    // Fail in the actual rebuild, before a frame context can release
+    // the slot or report its health. No real window or driver is used.
+    const dispatch = fixture.Dispatch.failShaderAllocation();
+    defer dispatch.restore();
+    gl.alloc = alloc;
+    gl.draw_mutex = .init;
+    gl.scrollbar_dirty = false;
+    gl.api.rt_surface = pane;
+    gl.api.alloc = alloc;
+    gl.size.screen = .{ .width = 1, .height = 1 };
+    gl.config.custom_shaders = .{};
+    gl.shaders = .uninit;
+    gl.reinitialize_shaders = true;
+    gl.swap_chain.frame_sema.permits = 1;
+    try testing.expectError(error.OutOfMemory, gl.drawFrame(true));
+    try testing.expectEqual(@as(usize, 1), gl.swap_chain.frame_sema.permits);
+    try testing.expect(gl.reinitialize_shaders);
+    try testing.expectEqual(.unhealthy, (app.takeRendererHealth() orelse return error.MissingHealth).renderer_health);
+    try testing.expectError(error.OutOfMemory, gl.drawFrame(true));
+    try testing.expectEqual(@as(usize, 1), gl.swap_chain.frame_sema.permits);
     try testing.expect(app.takeRendererHealth() == null);
+
+    // A healthy completion clears both Win32 recovery flags through
+    // the real modal tick. Quit messages stay deferred in this mode.
+    pane.renderer_repaint_requested = .init(true);
+    pane.renderer_repaint_retry_pending = .init(true);
+    gl.frameCompleted(.healthy);
     try testing.expectEqual(@as(Mailbox.Queue.Size, 64), app.mailbox.len);
+    try app.tickModal(rt_app);
+    try testing.expect(!pane.renderer_repaint_requested.load(.acquire));
+    try testing.expect(!pane.renderer_repaint_retry_pending.load(.acquire));
+    try testing.expectEqual(64, app.modal_mailbox.deferred.items.len);
+    try testing.expect(app.takeRendererHealth() == null);
 
     const other = try alloc.create(apprt.Surface);
     defer alloc.destroy(other);

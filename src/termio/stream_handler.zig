@@ -39,6 +39,8 @@ pub const StreamHandler = struct {
 
     /// Mailbox for the surface.
     surface_mailbox: apprt.surface.Mailbox,
+    test_surface_retry: if (builtin.is_test) ?*const fn (*StreamHandler) void else void =
+        if (builtin.is_test) null else {},
 
     /// The shared render state
     renderer_state: *renderer.State,
@@ -194,6 +196,7 @@ pub const StreamHandler = struct {
             if (mailbox.push(msg, .{ .instant = {} }) > 0) return;
             self.renderer_state.mutex.unlock();
             defer self.renderer_state.mutex.lockUncancelable();
+            if (comptime builtin.is_test) if (self.test_surface_retry) |retry| retry(self);
             if (mailbox.push(msg, .{ .forever_unless = self.stopping }) > 0) return;
         }
         var dropped = msg;
@@ -4443,14 +4446,32 @@ test "binding reset discards old UI reports even when the reader retries after r
     try h.init(testing.allocator, .{});
     defer h.deinit(testing.allocator);
 
-    // Leave all four messages queued. Only the title survives the reset.
+    // Fill the last four slots with reports. Only the title survives.
+    for (0..60) |_| try testing.expect(h.app_queue.push(testing.io, .quit, .instant) != 0);
     const long_msg = &@as(["QUFB".len * 80]u8, std.simd.repeat("QUFB".len * 80, "QUFB".*));
     h.stream.nextSlice("\x1b]22;pointer\x07\x1b]9;4;1;20\x07" ++
         "\x1b]7501;state=working:msg=" ++ long_msg ++ "\x07\x1b]2;title\x07");
-    const blocked = h.stream.handler.surface_mailbox;
-    h.stream.handler.resetFromBinding();
+    try testing.expectEqual(64, h.app_queue.len);
+    // Run the binding exactly between unlock and retry. The real writer
+    // must still enqueue the pre-reset generation after space opens.
+    const Interleave = struct {
+        fn reset(handler: *StreamHandler) void {
+            handler.renderer_state.mutex.lockUncancelable();
+            defer handler.renderer_state.mutex.unlock();
+            handler.resetFromBinding();
+            const queue = handler.surface_mailbox.app.mailbox;
+            for (0..60) |_| std.debug.assert(queue.pop(std.testing.io).? == .quit);
+        }
+    };
+    h.stream.handler.test_surface_retry = Interleave.reset;
+    {
+        h.renderer_mutex.lockUncancelable();
+        defer h.renderer_mutex.unlock();
+        h.stream.handler.surfaceMessageWriter(.{ .set_mouse_shape = .pointer });
+    }
+    h.stream.handler.test_surface_retry = null;
     const current = h.stream.handler.surface_mailbox.binding_reset;
-    try testing.expect(blocked.push(.{ .set_mouse_shape = .pointer }, .instant) != 0);
+    try testing.expectEqual(1, current);
     h.stream.nextSlice("\x1b]22;pointer\x07\x1b]9;4;1;60\x07\x1b]7501;state=working\x07\x1b]133;A\x07");
 
     const Tag = std.meta.Tag(apprt.surface.Message);
@@ -4499,7 +4520,7 @@ test "the reset binding forgets the pointer shape, clipboard grants and program 
     // The binding runs on the thread that drains the surface's messages, so
     // it sends none.
     h.stream.handler.resetFromBinding();
-    try std.testing.expect(h.nextSurfaceMessage() == null);
+    try std.testing.expect(h.app_queue.pop(std.testing.io) == null);
     try std.testing.expectEqual(.text, h.term.mouse_shape);
     try std.testing.expectEqual(@as(usize, 0), h.stream.handler.kitty_clipboard_grants.entries.items.len);
 

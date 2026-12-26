@@ -743,7 +743,7 @@ fn selectionScrollCallback(
     r: xev.Timer.RunError!void,
 ) xev.CallbackAction {
     _ = r catch |err| switch (err) {
-        error.Canceled => {},
+        error.Canceled => return .disarm,
         else => {
             log.warn("error during selection scroll callback err={}", .{err});
             return .disarm;
@@ -753,13 +753,7 @@ fn selectionScrollCallback(
     const cb = cb_ orelse return .disarm;
     const self = cb.self;
 
-    // Send the tick to the main surface
-    _ = cb.io.surface_mailbox.push(
-        .{ .selection_scroll_tick = self.scroll_active },
-        .{ .instant = {} },
-    );
-
-    if (self.scroll_active) self.scroll.run(
+    if (postSelectionScrollTick(cb.io.surface_mailbox, self.scroll_active)) self.scroll.run(
         &self.loop,
         &self.scroll_c,
         selection_scroll_ms,
@@ -769,4 +763,38 @@ fn selectionScrollCallback(
     );
 
     return .disarm;
+}
+
+/// The last tick releases the UI's active flag. Retry it at the normal
+/// interval if the queue was full, or a later drag may never restart.
+fn postSelectionScrollTick(mailbox: @import("../Surface.zig").Mailbox, active: bool) bool {
+    const queued = mailbox.push(.{ .selection_scroll_tick = active }, .instant);
+    return active or queued == 0;
+}
+
+test "selection scroll retries a full mailbox on stop and can restart" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const rt_app = try alloc.create(@import("../apprt.zig").App);
+    defer alloc.destroy(rt_app);
+    rt_app.ui_thread_id = 0;
+    const surface = try alloc.create(@import("../Surface.zig"));
+    defer alloc.destroy(surface);
+    surface.id = 1;
+    const queue = try @import("../App.zig").Mailbox.Queue.create(alloc);
+    defer queue.destroy(alloc);
+    const mailbox: @import("../Surface.zig").Mailbox = .{
+        .surface = surface,
+        .app = .{ .rt_app = rt_app, .mailbox = queue },
+    };
+    while (queue.push(testing.io, .quit, .instant) != 0) {}
+    try testing.expect(postSelectionScrollTick(mailbox, false));
+    while (queue.pop(testing.io)) |msg| try testing.expect(msg == .quit);
+    try testing.expect(!postSelectionScrollTick(mailbox, false));
+    try testing.expect(postSelectionScrollTick(mailbox, true));
+    for ([_]bool{ false, true }) |active| {
+        const msg = queue.pop(testing.io) orelse return error.MissingScrollTick;
+        try testing.expectEqual(active, msg.surface_message.message.selection_scroll_tick);
+    }
+    try testing.expect(queue.pop(testing.io) == null);
 }

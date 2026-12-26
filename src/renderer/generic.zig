@@ -2205,7 +2205,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // path, so this errdefer must not release it a second time.
             const frame = try self.swap_chain.nextFrame();
             var frame_owned_by_ctx = false;
-            errdefer if (!frame_owned_by_ctx) self.swap_chain.releaseFrame();
+            // A failed rebuild has no context to publish frame health.
+            // Use the same deferred recovery as a failed render pass,
+            // coalescing repeated failures until the next healthy frame.
+            errdefer if (!frame_owned_by_ctx) self.frameCompleted(.unhealthy);
             // log.debug("drawing frame index={}", .{self.swap_chain.frame_index});
 
             // If we need to reinitialize our shaders, do so.
@@ -4359,6 +4362,21 @@ pub const test_gl_teardown = struct {
 
         pub fn restore(self: Dispatch) void {
             gl.glad.context = self.saved;
+        }
+
+        fn failCreateShader(_: gl.c.GLenum) callconv(Conv("CreateShader")) gl.c.GLuint {
+            return 0;
+        }
+
+        fn outOfMemory() callconv(Conv("GetError")) gl.c.GLenum {
+            return gl.c.GL_OUT_OF_MEMORY;
+        }
+
+        pub fn failShaderAllocation() Dispatch {
+            const saved = install();
+            gl.glad.context.CreateShader = &failCreateShader;
+            gl.glad.context.GetError = &outOfMemory;
+            return saved;
         }
 
         /// The nonzero names the deletes since `install` were given, in the

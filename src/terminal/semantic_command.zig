@@ -330,7 +330,18 @@ pub fn invalidateLineShift(
     const kept = bottom - top + 1 - @abs(shift);
     const removed_first = if (shift > 0) first else first.down(kept).?;
     const removed_last = if (shift > 0) last.up(kept).? else last;
-    if (boundary.isBetween(removed_first, removed_last)) self.clearCompleted(pages);
+    if (boundary.isBetween(removed_first, removed_last)) {
+        self.clearCompleted(pages);
+        return;
+    }
+    // DL can remove just the separator. A standalone continuation
+    // then joins the marked row above the move.
+    if (shift > 0 and kept > 0 and sameRow(boundary, first.down(@abs(shift)).?) and
+        boundary.rowAndCell().row.semantic_prompt == .prompt_continuation)
+    {
+        const prev = first.up(1) orelse return;
+        if (prev.rowAndCell().row.semantic_prompt != .none) self.clearCompleted(pages);
+    }
 }
 
 /// Active-area cells a move inside left and right margins rewrites,
@@ -441,6 +452,18 @@ pub fn invalidateMarginShift(
         const combined = if (src) |p| mark.combine(p.rowAndCell().row.semantic_prompt) else mark;
         const boundary = combined == .prompt or
             (combined == .prompt_continuation and !previous_marked);
+        // Even a move of blank cells can mark the final separator and
+        // absorb a previously independent continuation into this prompt.
+        if (command.output_end == null and sameRow(row, span_end) and
+            mark == .none and combined == .prompt_continuation and previous_marked)
+        {
+            if (row.down(1)) |next| {
+                if (next.rowAndCell().row.semantic_prompt == .prompt_continuation) {
+                    self.clearCompleted(pages);
+                    return;
+                }
+            }
+        }
         previous_marked = combined != .none;
         if (span_start.before(row_start) and combined != mark and boundary) {
             if (pages.highlightSemanticContent(span_start, .input)) |input| {
@@ -521,6 +544,24 @@ fn cellIsRead(cell: pagepkg.Cell) bool {
 
 fn pinRangesOverlap(a_top: Pin, a_bottom: Pin, b_top: Pin, b_bottom: Pin) bool {
     return !a_bottom.before(b_top) and !b_bottom.before(a_top);
+}
+
+/// IND in a full-width region below the first row rotates pins with
+/// surviving content. Drop anchors and spans crossing the erased row.
+pub fn invalidateScrollRegionTop(self: *SemanticCommand, pages: *PageList, y: usize) void {
+    if (self.pending == null and self.active == null and self.completed == null) return;
+    const point_at_top: point.Point = .{ .active = .{ .y = @intCast(y) } };
+    self.invalidateRange(pages, point_at_top, point_at_top);
+    const command = self.completed orelse return;
+    if (command.output_end != null) return;
+    const top = pages.pin(point_at_top) orelse return;
+    if (!command.prompt.*.before(top)) return;
+    const boundary = pages.promptZoneEnd(command.prompt.*).down(1) orelse return;
+    if (sameRow(top, boundary) or
+        (boundary.rowAndCell().row.semantic_prompt == .prompt_continuation and
+            sameRow(top.down(1) orelse return, boundary) and
+            top.up(1).?.rowAndCell().row.semantic_prompt != .none))
+        self.clearCompleted(pages);
 }
 
 /// With scrollback disabled, PageList shifts active rows in place rather than
