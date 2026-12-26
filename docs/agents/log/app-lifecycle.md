@@ -12,6 +12,7 @@ Corrected in other files:
 - 2026-10-16 "The IPC server (PKG-67) now waits on overlapped `PIPE_WAIT` instances", trap (3): warming every mode first is needed but not enough for a handle count a test takes in a shard process, which every earlier test in its shard and the threads those tests left share; the IPC handle test now counts in an isolated child of the test exe: the 2026-11-25 SHARD-HANDLE-COUNT-01 entry in test-harnesses.md.
 
 See also:
+- Windows crash directory lifetime during shutdown is covered in config.md, 2026-12-26 (#866).
 - The hidden-desktop suite's copies: portable, without `noctty.ico`, in measurement mode, and each single-instance class ending in the leaf's run token, so no hosted leaf's startup forwards to another noctty over the class-named pipe: the 2026-11-20 GUI-HIDDEN-DEFAULT-01 entry in test-harnesses.md.
 - A session capture's scrollback is bounded by the 512 KiB snapshot budget before the line cap: `captureTerminalScrollbackSnapshotAlloc` pre-limits a pane to (budget - 96 bytes of snapshot overhead) / (columns + 1) lines, 3,717 at 140 columns (counted), so `window-save-state-scrollback = 10000` is reached only at 51 columns or fewer: trap (4) of the 2026-11-20 WORKING-SET-01 entry in test-harnesses.md.
 - A harness that runs a portable copy can keep it from publishing the product AUMID's registration by leaving `noctty.ico` out of the copy, and compare that key before and after: the 2026-11-18 REPLY-PATH-01 entry in conpty.md, which applies the 2026-10-16 "A portable copy" rule below.
