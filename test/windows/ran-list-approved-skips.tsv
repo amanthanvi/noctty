@@ -141,6 +141,7 @@ ghostty-vt-test	terminal.osc.parsers.iterm2.test.OSC: 1337: test Copy with non-e
 ghostty-vt-test	terminal.osc.test.ghostty.h Command.ProgressReport.State	-	The lib-vt build skips it (`build_options.artifact == .lib`), and the fork removed the ghostty.h ABI it checks
 ghostty-vt-test	terminal.search.pattern.test.a run-time failure latches and finds nothing	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-test	terminal.search.pattern.test.forQuery reports InvalidPattern	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
+ghostty-vt-test	terminal.search.pattern.test.last literal preserves overlaps, word edges and UTF-8 byte offsets	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-test	terminal.search.pattern.test.regex edge sensitivity detects anchors and character classes	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-test	terminal.search.pattern.test.regex edge sensitivity ignores literal anchor bytes	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-test	terminal.search.pattern.test.whole-word regex edge sensitivity preserves embedded anchors	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
@@ -156,6 +157,7 @@ ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow regex no match
 ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow regex no match keeps bounded suffix	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow regex no match preserves window state	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow reverse pattern haystack preserves offset across circular split	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
+ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow reverse regex refreshes the haystack on append and after a miss	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow reverse regex searches UTF-8 haystack in forward order	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow reverse search works with non-default query options	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow single append case sensitive	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
@@ -207,6 +209,7 @@ ghostty-vt-c-test	terminal.osc.parsers.iterm2.test.OSC: 1337: test Copy with non
 ghostty-vt-c-test	terminal.osc.test.ghostty.h Command.ProgressReport.State	-	The lib-vt build skips it (`build_options.artifact == .lib`), and the fork removed the ghostty.h ABI it checks
 ghostty-vt-c-test	terminal.search.pattern.test.a run-time failure latches and finds nothing	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-c-test	terminal.search.pattern.test.forQuery reports InvalidPattern	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
+ghostty-vt-c-test	terminal.search.pattern.test.last literal preserves overlaps, word edges and UTF-8 byte offsets	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-c-test	terminal.search.pattern.test.regex edge sensitivity detects anchors and character classes	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-c-test	terminal.search.pattern.test.regex edge sensitivity ignores literal anchor bytes	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-c-test	terminal.search.pattern.test.whole-word regex edge sensitivity preserves embedded anchors	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
@@ -222,6 +225,7 @@ ghostty-vt-c-test	terminal.search.sliding_window.test.SlidingWindow regex no mat
 ghostty-vt-c-test	terminal.search.sliding_window.test.SlidingWindow regex no match keeps bounded suffix	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-c-test	terminal.search.sliding_window.test.SlidingWindow regex no match preserves window state	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-c-test	terminal.search.sliding_window.test.SlidingWindow reverse pattern haystack preserves offset across circular split	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
+ghostty-vt-c-test	terminal.search.sliding_window.test.SlidingWindow reverse regex refreshes the haystack on append and after a miss	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-c-test	terminal.search.sliding_window.test.SlidingWindow reverse regex searches UTF-8 haystack in forward order	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-c-test	terminal.search.sliding_window.test.SlidingWindow reverse search works with non-default query options	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-c-test	terminal.search.sliding_window.test.SlidingWindow single append case sensitive	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
