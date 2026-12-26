@@ -3,7 +3,8 @@
 # each lib-vt suite at main 263eacfa0 (the gate's options, CI's -Dcustom-shaders=true list, and
 # `test-lib-vt -Demit-lib-vt=true`), each reason read from the test's own skip condition.
 # Added after the 1B merge: its new skips (14 in ghostty-test, 46 in the lib-vt suites), each reason read from its
-# test's own skip condition.
+# test's own skip condition. The lib-vt suite is ghostty-vt-c-test: build.zig no longer runs ghostty-vt-test,
+# whose tests are all in it.
 # Columns: suite<TAB>qualified name<TAB>requires<TAB>reason. requires is `-` for a skip the build decides
 # (target, backend, build option, or a body upstream disabled), or the environment facts the capture records
 # (capture-test-ran-list.ps1 `# env:` lines) or build keys (`build:<key>=<value>`) under which the skip is approved. An unnamed block's entry approves
@@ -77,9 +78,9 @@ ghostty-test	os.xdg.test.fallback when xdg env empty and subdir	-	POSIX-only; sk
 ghostty-test	pty_transport_probe.test.Windows ConPTY input transport probe reports key encoding survival	env:NOCTTY_CONPTY_KEY_INPUT_PROBE=unset	Opt-in ConPTY key-input probe: runs only with NOCTTY_CONPTY_KEY_INPUT_PROBE=1
 ghostty-test	pty_transport_probe.test.Windows ConPTY transport probe reports APC and DCS survival	env:NOCTTY_CONPTY_TRANSPORT_PROBE=unset	Opt-in ConPTY graphics probe: runs only with NOCTTY_CONPTY_TRANSPORT_PROBE=1
 ghostty-test	renderer.Health.test.ghostty.h Health	-	The fork removed the ghostty.h embedding ABI; `lib.checkGhosttyHEnum` (src/lib/enum.zig) always skips
-ghostty-test	terminal.Terminal.test.Terminal: glyph APC stores session glossary entries	-	Glyph protocol off in the app build: `Config.terminalOptions(.ghostty)` gives `.glyph_protocol = false` (src/build/Config.zig), so the test's `if (comptime !build_options.glyph_protocol) return error.SkipZigTest;` skips in ghostty-test; both lib-vt suites keep upstream's `true` and run it
-ghostty-test	terminal.apc.test.feedSlice valid glyph command	-	Glyph protocol off in the app build: `Config.terminalOptions(.ghostty)` gives `.glyph_protocol = false` (src/build/Config.zig), so the test's `if (comptime !build_options.glyph_protocol) return error.SkipZigTest;` skips in ghostty-test; both lib-vt suites keep upstream's `true` and run it
-ghostty-test	terminal.apc.test.valid glyph command	-	Glyph protocol off in the app build: `Config.terminalOptions(.ghostty)` gives `.glyph_protocol = false` (src/build/Config.zig), so the test's `if (comptime !build_options.glyph_protocol) return error.SkipZigTest;` skips in ghostty-test; both lib-vt suites keep upstream's `true` and run it
+ghostty-test	terminal.Terminal.test.Terminal: glyph APC stores session glossary entries	-	Glyph protocol off in the app build: `Config.terminalOptions(.ghostty)` gives `.glyph_protocol = false` (src/build/Config.zig), so the test's `if (comptime !build_options.glyph_protocol) return error.SkipZigTest;` skips in ghostty-test; the lib-vt suite keeps upstream's `true` and runs it
+ghostty-test	terminal.apc.test.feedSlice valid glyph command	-	Glyph protocol off in the app build: `Config.terminalOptions(.ghostty)` gives `.glyph_protocol = false` (src/build/Config.zig), so the test's `if (comptime !build_options.glyph_protocol) return error.SkipZigTest;` skips in ghostty-test; the lib-vt suite keeps upstream's `true` and runs it
+ghostty-test	terminal.apc.test.valid glyph command	-	Glyph protocol off in the app build: `Config.terminalOptions(.ghostty)` gives `.glyph_protocol = false` (src/build/Config.zig), so the test's `if (comptime !build_options.glyph_protocol) return error.SkipZigTest;` skips in ghostty-test; the lib-vt suite keeps upstream's `true` and runs it
 ghostty-test	terminal.kitty.graphics_image.test.image load accepts shared memory names without a leading slash	-	POSIX shm_open names: skips on Android, Windows and without libc (src/terminal/kitty/graphics_image.zig:1081-1086, upstream 1cd6d0b74; FreeBSD too, :1090, 445e23496); on Windows readSharedMemory returns UnsupportedMedium before it reads the name (src/terminal/kitty/graphics_image.zig:220-222), so no Windows path takes a shared memory name
 ghostty-test	terminal.kitty.graphics_image.test.image load rejects shared memory names containing NUL	-	POSIX shm_open names: skips on Android, Windows and without libc (src/terminal/kitty/graphics_image.zig:1048-1053, upstream 090fca451, in this form 1cd6d0b74); on Windows readSharedMemory returns UnsupportedMedium before it reads the name (src/terminal/kitty/graphics_image.zig:220-222), so no Windows path takes a shared memory name
 ghostty-test	terminal.kitty.graphics_image.test.image load: blocklist applies to opened file after symlink swap	-	POSIX blocklist: skips on Windows (src/terminal/kitty/graphics_image.zig:1788, upstream ec04900ab); it checks the /proc/, /sys/ and /dev/ blocklist (a symlink to /dev/null) that validatedFilePath applies only off Windows; there it takes kitty_windows.checkCanonicalPath on the opened handle's path (:515-518), which terminal.kitty.graphics_image.test.image load: windows canonical path check rejects a file reached through a UNC share tests and runs
@@ -90,7 +91,7 @@ ghostty-test	terminal.mouse.Shape.test.ghostty.h MouseShape	-	The fork removed t
 ghostty-test	terminal.osc.parsers.iterm2.test.OSC: 1337: test Copy with non-empty value that is invalid base64	-	Upstream skips it: OSC 1337 Copy does not validate base64, for speed
 ghostty-test	terminal.osc.test.ghostty.h Command.ProgressReport.State	-	The fork removed the ghostty.h embedding ABI; `lib.checkGhosttyHEnum` (src/lib/enum.zig) always skips
 ghostty-test	terminal.search.pattern.test.forQuery rejects non-default options without oniguruma	-	Only for a build without oniguruma (`build_options.oniguruma`); this build has it
-ghostty-test	terminal.stream_terminal.test.glyph protocol APC with write_pty callback	-	Glyph protocol off in the app build: `Config.terminalOptions(.ghostty)` gives `.glyph_protocol = false` (src/build/Config.zig), so the test's `if (comptime !build_options.glyph_protocol) return error.SkipZigTest;` skips in ghostty-test; both lib-vt suites keep upstream's `true` and run it
+ghostty-test	terminal.stream_terminal.test.glyph protocol APC with write_pty callback	-	Glyph protocol off in the app build: `Config.terminalOptions(.ghostty)` gives `.glyph_protocol = false` (src/build/Config.zig), so the test's `if (comptime !build_options.glyph_protocol) return error.SkipZigTest;` skips in ghostty-test; the lib-vt suite keeps upstream's `true` and runs it
 ghostty-test	termio.Exec.test.execCommand darwin: direct command	-	Darwin-only; skips elsewhere
 ghostty-test	termio.Exec.test.execCommand darwin: shell command	-	Darwin-only; skips elsewhere
 ghostty-test	termio.Exec.test.execCommand: direct command, config freed	-	POSIX-only; skips on Windows (`builtin.os.tag == .windows`) (passwd and direct exec)
@@ -99,72 +100,6 @@ ghostty-test	termio.Exec.test.execCommand: shell command, empty passwd	-	POSIX-o
 ghostty-test	termio.Exec.test.execCommand: shell command, error passwd	-	POSIX-only; skips on Windows (`builtin.os.tag == .windows`) (passwd and direct exec)
 ghostty-test	termio.shell_integration.test.xdg: empty XDG_DATA_DIRS	-	POSIX-only; skips on Windows (`builtin.os.tag == .windows`) (XDG_DATA_DIRS injection)
 ghostty-test	termio.shell_integration.test.xdg: existing XDG_DATA_DIRS	-	POSIX-only; skips on Windows (`builtin.os.tag == .windows`) (XDG_DATA_DIRS injection)
-ghostty-vt-test	datastruct.wasm_page_pool.decltest.WasmPagePool	-	wasm only (`builtin.target.cpu.arch.isWasm()`); skips on Windows
-ghostty-vt-test	font.opentype.glyf.test.glyf	-	lib-vt build (`terminal_options.artifact == .lib`): "lib-vt source archives intentionally exclude full Ghostty font fixtures", so the test skips there by design
-ghostty-vt-test	font.opentype.glyf.test.glyf: reject endpoints out of order	-	lib-vt build (`terminal_options.artifact == .lib`): "lib-vt source archives intentionally exclude full Ghostty font fixtures", so the test skips there by design
-ghostty-vt-test	font.opentype.glyf.test.glyf: reject glyphs with instructions and composite glyphs	-	lib-vt build (`terminal_options.artifact == .lib`): "lib-vt source archives intentionally exclude full Ghostty font fixtures", so the test skips there by design
-ghostty-vt-test	font.opentype.glyf.test.glyf: reject too many points	-	lib-vt build (`terminal_options.artifact == .lib`): "lib-vt source archives intentionally exclude full Ghostty font fixtures", so the test skips there by design
-ghostty-vt-test	font.opentype.glyf.test.glyf: reject truncated	-	lib-vt build (`terminal_options.artifact == .lib`): "lib-vt source archives intentionally exclude full Ghostty font fixtures", so the test skips there by design
-ghostty-vt-test	font.opentype.sfnt.test.get table	-	lib-vt build (`terminal_options.artifact == .lib`): "lib-vt source archives intentionally exclude full Ghostty font fixtures", so the test skips there by design
-ghostty-vt-test	font.opentype.sfnt.test.parse font	-	lib-vt build (`terminal_options.artifact == .lib`): "lib-vt source archives intentionally exclude full Ghostty font fixtures", so the test skips there by design
-ghostty-vt-test	input.function_keys.test.keys	-	The lib-vt build skips it (`terminal_options.artifact == .lib`) to keep termio out of libghostty-vt
-ghostty-vt-test	input.key_encode.test.kitty: report associated with alt text on macOS with alt	-	macOS-only; skips elsewhere (`builtin.os.tag` is not macOS or Darwin)
-ghostty-vt-test	input.key_encode.test.kitty: report associated with alt text on macOS with option	-	macOS-only; skips elsewhere (`builtin.os.tag` is not macOS or Darwin)
-ghostty-vt-test	input.key_encode.test.legacy: alt+digit with modify other state 2 and macos-option-as-alt = false	-	macOS-only; skips elsewhere (`builtin.os.tag` is not macOS or Darwin)
-ghostty-vt-test	input.key_encode.test.legacy: alt+x macos	-	macOS-only; skips elsewhere (`builtin.os.tag` is not macOS or Darwin)
-ghostty-vt-test	input.key_encode.test.legacy: shift+alt+. macos	-	macOS-only; skips elsewhere (`builtin.os.tag` is not macOS or Darwin)
-ghostty-vt-test	input.key_encode.test.legacy: super and other mods on macOS with text	-	macOS-only; skips elsewhere (`builtin.os.tag` is not macOS or Darwin)
-ghostty-vt-test	input.key_encode.test.legacy: super-only on macOS with text	-	macOS-only; skips elsewhere (`builtin.os.tag` is not macOS or Darwin)
-ghostty-vt-test	input.key_mods.Mods.test.translation macos-option-as-alt	-	macOS-only; skips elsewhere (`builtin.os.tag` is not macOS or Darwin)
-ghostty-vt-test	lib.tinyio.test.test.openFile symlink handling	-	runs only on macOS, iOS, Linux and FreeBSD, where symlink creation and O_NOFOLLOW are known to behave (the test's `builtin.target.os.tag` switch); skips on Windows
-ghostty-vt-test	os.local_path.test.link target: no text in the full sweep aborts or leaks	env:NOCTTY_RUN_LOCAL_PATH_SWEEP=unset	Opt-in exhaustive sweep: runs only with NOCTTY_RUN_LOCAL_PATH_SWEEP=1
-ghostty-vt-test	sync.dump.test.isolated: a full disk that stops both a pair and the in-place mark panics with the layer's text	-	lib-vt build: the thread-role layer is off (`thread_role.layer`, from `build_options.thread_roles`), and the test needs it; it skips before its isolated child is analysed
-ghostty-vt-test	sync.state_mutex.test.a holder's tryLock keeps the mutex, and its own unlock lets a waiting thread's lock in (acceptance test 11)	-	lib-vt build: the thread-role layer is off (`thread_role.layer`, from `build_options.thread_roles`), and the test needs it; it skips before its isolated child is analysed
-ghostty-vt-test	sync.state_mutex.test.isolated: an unlock by a thread that does not hold the mutex panics with PN2	-	lib-vt build: the thread-role layer is off (`thread_role.layer`, from `build_options.thread_roles`), and the test needs it; it skips before its isolated child is analysed
-ghostty-vt-test	terminal.StringMap.test.StringMap searchIterator	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.StringMap.test.StringMap searchIterator URL detection	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.StringMap.test.StringMap searchIterator URL with click position	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.StringMap.test.StringMap searchIterator Windows path with click position	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.compress.lz4_differential.test.lz4 differential exhaustive	-	runs only with GHOSTTY_LZ4_SLOW set (upstream 9a4bd2120); skips by design
-ghostty-vt-test	terminal.dcs.test.tmux enter and implicit exit	-	The lib-vt build has no tmux control mode (`build_options.tmux_control_mode`)
-ghostty-vt-test	terminal.kitty.graphics_image.test.image load accepts shared memory names without a leading slash	-	POSIX shared memory: skips on Windows, on Android and without libc (`builtin.target.os.tag == .windows`)
-ghostty-vt-test	terminal.kitty.graphics_image.test.image load rejects shared memory names containing NUL	-	POSIX shared memory: skips on Windows, on Android and without libc (`builtin.target.os.tag == .windows`)
-ghostty-vt-test	terminal.kitty.graphics_image.test.image load: blocklist applies to opened file after symlink swap	-	skips on Windows (`builtin.target.os.tag == .windows`), where the kitty file open goes through `local_path.open`, which refuses a link before it opens anything
-ghostty-vt-test	terminal.kitty.graphics_image.test.image load: png rejects oversized Wuffs image before allocation	-	lib-vt build: libghostty-vt installs no PNG decoder (`sys.decode_png` is null when `artifact == .lib`), so a PNG load test skips
-ghostty-vt-test	terminal.kitty.graphics_image.test.image load: png, not compressed, regular file	-	lib-vt build: libghostty-vt installs no PNG decoder (`sys.decode_png` is null when `artifact == .lib`), so a PNG load test skips
-ghostty-vt-test	terminal.kitty.graphics_image.test.image load: png, zlib compressed, direct	-	lib-vt build: libghostty-vt installs no PNG decoder (`sys.decode_png` is null when `artifact == .lib`), so a PNG load test skips
-ghostty-vt-test	terminal.kitty.graphics_image.test.image load: rgb, not compressed, relative regular file	-	skips on Windows, where a path that is not drive-absolute is refused (`local_path.open`; "image load: windows file path that is not drive-absolute is refused")
-ghostty-vt-test	terminal.kitty.graphics_image.test.image load: temporary file in /tmp on macOS	-	macOS only (`builtin.target.os.tag != .macos`)
-ghostty-vt-test	terminal.mem.test.FreeBSD decommit releases pages and reads back zeros	-	FreeBSD only (`builtin.target.os.tag != .freebsd`)
-ghostty-vt-test	terminal.mouse.Shape.test.ghostty.h MouseShape	-	The lib-vt build skips it (`build_options.artifact == .lib`), and the fork removed the ghostty.h ABI it checks
-ghostty-vt-test	terminal.osc.parsers.iterm2.test.OSC: 1337: test Copy with non-empty value that is invalid base64	-	Upstream skips it: OSC 1337 Copy does not validate base64, for speed
-ghostty-vt-test	terminal.osc.test.ghostty.h Command.ProgressReport.State	-	The lib-vt build skips it (`build_options.artifact == .lib`), and the fork removed the ghostty.h ABI it checks
-ghostty-vt-test	terminal.search.pattern.test.a run-time failure latches and finds nothing	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.pattern.test.forQuery reports InvalidPattern	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.pattern.test.regex edge sensitivity detects anchors and character classes	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.pattern.test.regex edge sensitivity ignores literal anchor bytes	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.pattern.test.whole-word regex edge sensitivity preserves embedded anchors	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.query_search.test.a pattern that fails at run time ends the query with one clear	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.query_search.test.a pattern that fails while the report is built ends the query with one clear	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.query_search.test.a query that matches nothing is not reported as invalid	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.query_search.test.a replacing query whose first feed fails ends with one clear	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.query_search.test.an invalid query clears the previous search in one report	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow edge decision uses the page state captured at append	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow non-regex regex engine prunes no-match pages	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow regex match can span more than literal overlap	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow regex no match defers pruning	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow regex no match keeps bounded suffix	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow regex no match preserves window state	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow reverse pattern haystack preserves offset across circular split	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow reverse regex searches UTF-8 haystack in forward order	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow reverse search works with non-default query options	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow single append case sensitive	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow single append regex	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow single append whole word	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow whole word does not match synthetic page edge	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow whole word matches true page edge	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.sliding_window.test.SlidingWindow whole-word literal retains full synthetic edge match	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
-ghostty-vt-test	terminal.search.terminal.test.initPattern lends one Pattern to the viewport and every screen	-	The lib-vt build has no oniguruma (`build_options.oniguruma`)
 ghostty-vt-c-test	datastruct.wasm_page_pool.decltest.WasmPagePool	-	wasm only (`builtin.target.cpu.arch.isWasm()`); skips on Windows
 ghostty-vt-c-test	font.opentype.glyf.test.glyf	-	lib-vt build (`terminal_options.artifact == .lib`): "lib-vt source archives intentionally exclude full Ghostty font fixtures", so the test skips there by design
 ghostty-vt-c-test	font.opentype.glyf.test.glyf: reject endpoints out of order	-	lib-vt build (`terminal_options.artifact == .lib`): "lib-vt source archives intentionally exclude full Ghostty font fixtures", so the test skips there by design

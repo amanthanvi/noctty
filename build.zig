@@ -291,7 +291,10 @@ pub fn build(b: *std.Build) !void {
             .filters = test_filters,
             .test_runner = test_runner,
         });
-        addTestRuns(b, test_lib_vt_step, mod_vt_test, test_shards);
+        // Compiled, not run: the C API executable below runs every test in it.
+        // Nothing takes its binary, so the compiler stops after analysis, and
+        // an error only the Zig root reaches still fails the step.
+        test_lib_vt_step.dependOn(&mod_vt_test.step);
 
         const mod_vt_c_test = b.addTest(.{
             .name = "ghostty-vt-c-test",
@@ -300,13 +303,13 @@ pub fn build(b: *std.Build) !void {
             .test_runner = test_runner,
         });
         addTestRuns(b, test_lib_vt_step, mod_vt_c_test, test_shards);
+        // One compile at a time: together they can run a CI runner out of memory.
+        mod_vt_test.step.dependOn(&mod_vt_c_test.step);
 
         if (config.emit_test_exe) {
             // With -Demit-test-exe, test-lib-vt-build builds only the C API
             // test binary and installs it to zig-out/bin, so it can run on
-            // another machine. The C API binary already runs every test in
-            // the Zig one, and compiling both at once can run a CI runner out
-            // of memory.
+            // another machine.
             const install = b.addInstallArtifact(mod_vt_c_test, .{});
             test_lib_vt_build_step.dependOn(&install.step);
         } else {
