@@ -155,6 +155,11 @@ font_size_adjusted: bool,
 /// The renderer for this surface.
 renderer: Renderer,
 
+/// Both Win32 backends complete frames synchronously in the UI paint.
+/// Keep the latest result here across backend switches and mailbox stalls.
+renderer_health: rendererpkg.Health = .healthy,
+renderer_health_pending: bool = false,
+
 /// The render state
 renderer_state: rendererpkg.State,
 
@@ -3033,6 +3038,17 @@ fn mouseRefreshLinks(
         try self.queueRender();
         return;
     }
+}
+
+/// The paint may hold renderer locks. Defer recovery to an app tick without
+/// waiting for space in the queue that this same thread has to drain.
+pub fn queueRendererHealth(self: *Surface, health: rendererpkg.Health) void {
+    comptime assert(apprt.App.must_draw_from_app_thread);
+    if (self.renderer_health == health) return;
+    self.renderer_health = health;
+    self.renderer_health_pending = true;
+    self.app.renderer_health_pending = true;
+    self.rt_app.wakeup();
 }
 
 /// Called when our renderer health state changes.

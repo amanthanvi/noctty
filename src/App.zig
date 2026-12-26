@@ -50,6 +50,11 @@ focused_surface: ?*Surface = null,
 /// this is a blocking queue so if it is full you will get errors (or block).
 mailbox: Mailbox.Queue,
 
+/// UI-owned, like the per-surface renderer health slots. A closed surface
+/// automatically drops its pending notification when it leaves the list.
+renderer_health_pending: bool = false,
+renderer_health_next: usize = 0,
+
 /// Messages that cannot run while a native modal loop has runtime frames
 /// on the stack. These retain ownership until the next ordinary tick.
 modal_mailbox: ModalMailbox = .{},
@@ -469,8 +474,42 @@ fn logsMailboxMessage(message: Message) bool {
     };
 }
 
+/// Take one pending result before dispatching any action that could reenter
+/// the native pump. Keep no iterator or surface pointer across that action.
+fn takeRendererHealth(self: *App) ?*Surface {
+    if (!self.renderer_health_pending) return null;
+    self.renderer_health_pending = false;
+    var next: ?*Surface = null;
+    // Start after the last delivery so a repeatedly failing pane can't
+    // starve another one. The list may have shrunk since the last tick.
+    const panes = self.surfaces.items;
+    const start = self.renderer_health_next;
+    for (0..panes.len) |offset| {
+        const index = (start + offset) % panes.len;
+        const rt_surface = panes[index];
+        // The runtime registers a pane before initializing its core.
+        if (!rt_surface.core_initialized) continue;
+        const surface = rt_surface.core();
+        if (!surface.renderer_health_pending) continue;
+        if (next != null) {
+            self.renderer_health_pending = true;
+            break;
+        }
+        surface.renderer_health_pending = false;
+        self.renderer_health_next = index + 1;
+        next = surface;
+    }
+    return next;
+}
+
 /// Drain the mailbox.
 fn drainMailbox(self: *App, rt_app: *apprt.App, mode: MailboxTickMode) !void {
+    // Health is safe in both tick modes. Bound synchronous recovery work
+    // even when requesting a repaint completes another frame immediately.
+    if (self.takeRendererHealth()) |surface| {
+        if (self.renderer_health_pending) rt_app.wakeup();
+        try surface.handleMessage(.{ .renderer_health = surface.renderer_health });
+    }
     while (try self.modal_mailbox.next(self.alloc, &self.mailbox, mode)) |message| {
         if (comptime std.log.logEnabled(.debug, .app)) {
             if (logsMailboxMessage(message)) log.debug("mailbox message={t}", .{message});
@@ -704,6 +743,60 @@ test "modal mailbox drains past unsafe messages in a full producer queue" {
     }
     try std.testing.expect((try pending.next(std.testing.allocator, &queue, .outer)).? == .quit);
     try std.testing.expect(try pending.next(std.testing.allocator, &queue, .outer) == null);
+}
+
+test "frame health reaches the UI even with a full app mailbox" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var app = testAutomationApp();
+    defer app.surfaces.deinit(alloc);
+    const rt_app = try alloc.create(apprt.App);
+    defer alloc.destroy(rt_app);
+    rt_app.ui_thread_id = 0;
+    const pane = try alloc.create(apprt.Surface);
+    defer alloc.destroy(pane);
+    pane.core_initialized = true;
+    try app.surfaces.append(alloc, pane);
+    const surface = pane.core();
+    surface.id = 1;
+    surface.app = &app;
+    surface.rt_app = rt_app;
+    surface.renderer_health = .healthy;
+    surface.renderer_health_pending = false;
+
+    // Check the actual completion path with room first. A regression to a
+    // blocking queue write fails here before the saturation case can hang.
+    const Gl = @import("renderer/generic.zig").test_gl_teardown.Gl;
+    const gl = try alloc.create(Gl);
+    defer alloc.destroy(gl);
+    gl.surface_mailbox = .{ .surface = surface, .app = .{ .rt_app = rt_app, .mailbox = &app.mailbox } };
+    gl.health = .init(.healthy);
+    gl.swap_chain = .{ .frames = undefined, .frame_sema = .{ .permits = 0 } };
+    gl.frameCompleted(.unhealthy);
+    try testing.expectEqual(@as(Mailbox.Queue.Size, 0), app.mailbox.len);
+    try testing.expectEqual(@as(usize, 1), gl.swap_chain.frame_sema.permits);
+    try testing.expectEqual(.unhealthy, (app.takeRendererHealth() orelse return error.MissingHealth).renderer_health);
+
+    for (0..64) |_| try testing.expect(app.mailbox.push(testing.io, .quit, .instant) != 0);
+    try testing.expect(app.mailbox.push(testing.io, .quit, .instant) == 0);
+    gl.frameCompleted(.healthy);
+    gl.frameCompleted(.unhealthy);
+    try testing.expectEqual(.unhealthy, (app.takeRendererHealth() orelse return error.MissingHealth).renderer_health);
+    try testing.expect(app.takeRendererHealth() == null);
+    gl.frameCompleted(.healthy);
+    try testing.expectEqual(.healthy, (app.takeRendererHealth() orelse return error.MissingHealth).renderer_health);
+    try testing.expect(app.takeRendererHealth() == null);
+    try testing.expectEqual(@as(Mailbox.Queue.Size, 64), app.mailbox.len);
+
+    const other = try alloc.create(apprt.Surface);
+    defer alloc.destroy(other);
+    other.core_initialized = true;
+    try app.surfaces.append(alloc, other);
+    other.core().renderer_health_pending = true;
+    gl.frameCompleted(.unhealthy);
+    try testing.expectEqual(other.core(), app.takeRendererHealth().?);
+    try testing.expectEqual(surface, app.takeRendererHealth().?);
+    try testing.expect(app.takeRendererHealth() == null);
 }
 
 test "modal mailbox bounds continuously refilled safe messages and requests followup" {

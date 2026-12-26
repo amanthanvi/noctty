@@ -2581,17 +2581,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self: *Self,
             health: Health,
         ) void {
-            // If our health value hasn't changed, then we do nothing. We don't
-            // do a cmpxchg here because strict atomicity isn't important.
-            if (self.health.load(.seq_cst) != health) {
-                self.health.store(health, .seq_cst);
-
-                // Our health value changed, so we notify the surface so that it
-                // can do something about it.
-                _ = self.surface_mailbox.push(.{
-                    .renderer_health = health,
-                }, .{ .forever = {} });
-            }
+            // Keep the backend's own state for device recovery. The surface
+            // owns the notification, including the first frame after fallback.
+            self.health.store(health, .seq_cst);
+            self.surface_mailbox.surface.queueRendererHealth(health);
 
             // Always release our semaphore
             self.swap_chain.releaseFrame();
