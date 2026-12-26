@@ -4,9 +4,9 @@
 #       test.yml's concurrency, the three jobs and their conditions, the helper self-test before the suite step, the
 #       gate's verdict step and its arguments, the upload allowlist and its 90-day retention, and action pins
 #       identical to test.yml's;
-#   (b) no plan leaf and no interactive library declares a real-input or foreground call: those live in
+#   (b) no hosted script or helper declares or bypasses a real-input or foreground operation. Those live in
 #       scripts/interactive-win11-realinput.ps1, which a hosted run refuses to load (Contracts.30-HarnessLib.ps1);
-#   (c) no plan leaf calls Show-StatefulHost;
+#   (c) no hosted script or helper calls Show-StatefulHost;
 #   (d) the plan and the flagship scenario agree.
 # Which paths start the suite is test/windows/ci-scripts.ps1's.
 # Nothing here starts noctty or touches a desktop.
@@ -201,26 +201,53 @@ $guiHiddenProblems = & {
         if ($controlProblems.Count -eq 0) { $problems.Add("The gui-hidden.yml shape check accepted $($control.Name).") }
     }
 
-    # ---- (b) no real input in a leaf or a library ------------------------------------------------------------------
-    # The declaration scan is Contracts.30-HarnessLib.ps1's; PowerShell comments are dropped first.
-    foreach ($path in $leafEntries + @('scripts/interactive-win11-lib.ps1', 'scripts/interactive-win11-window-lib.ps1', 'test/windows/interactive-win11-stateful-lib.ps1')) {
-        $code = Remove-PowerShellComments (Get-Content -LiteralPath (Join-Path $repoRoot $path) -Raw)
-        foreach ($declared in @(& $realInputBannedDeclarations $code)) { $problems.Add("$path declares $declared; real input and the foreground go only through scripts/interactive-win11-realinput.ps1.") }
-        if (@(& $realInputBannedDeclarations "$code`n    [DllImport(`"user32.dll`")] static extern bool SetForegroundWindow(IntPtr hwnd);").Count -eq 0) { $problems.Add("The real-input scan missed a declaration added to $path.") }
+    # ---- (b, c) the runner, leaves and their literal dependencies -----------------------------------------------
+    . (Join-Path $repoRoot 'test\windows\ci-script-references.ps1')
+    $tracked = @(& git -C $repoRoot ls-files)
+    if ($LASTEXITCODE -ne 0 -or -not $tracked.Count) { throw 'Cannot enumerate GUI suite dependencies.' }
+    $trackedSet = [Collections.Generic.HashSet[string]]::new([string[]]$tracked, [StringComparer]::Ordinal)
+    $roots = @(Get-JobRoots -WorkflowPath '.github/workflows/gui-hidden.yml' -JobId 'suite')
+    $files = @(Get-ScriptClosure -Roots $roots -Hosted)
+    foreach ($required in $leafEntries + @('test/windows/gui-hidden-runner.ps1', 'test/windows/hidden-win11-local-lib.ps1', 'scripts/interactive-win11-realinput.ps1')) {
+        if ($files -cnotcontains $required) { $problems.Add("The hosted script scan missed $required.") }
     }
 
-    # ---- (c) no plan leaf calls Show-StatefulHost -----------------------------------------------------------------
-    function Get-GuiHiddenStatefulHostCalls([string] $Text) {
-        $tokens = $null; $errors = $null
-        $ast = [System.Management.Automation.Language.Parser]::ParseInput((Remove-PowerShellComments $Text), [ref]$tokens, [ref]$errors)
-        return @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ieq 'Show-StatefulHost' }, $true)).Count
+    # Contracts.30 checks the module's loader and hosted refusal. Its public
+    # methods are the only permitted receivers, whatever another class is named.
+    $banned = $realInputBannedEntryPoints + $realInputBannedMethods
+    function Get-GuiHiddenInputProblems([string] $Text, [switch] $CSharp) {
+        $code = if ($CSharp) { $Text } else { Remove-PowerShellComments $Text }
+        & $realInputBannedDeclarations $code
+        $native = [regex]::Replace($code, '(?s)/\*.*?\*/|//[^\r\n]*', '')
+        if ($native -match '\b(?:class|struct)\s+InteractiveWin11RealInput\b') { 'duplicate real-input class' }
+        if ($native -match ('(?<!::)\b(' + ($banned -join '|') + ')\s*\(')) { "native call $($Matches[1])" }
+        if ($CSharp) { return }
+        $ast = [Management.Automation.Language.Parser]::ParseInput($code, [ref]$null, [ref]$null)
+        foreach ($member in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.MemberExpressionAst] -and
+                $n.Member -is [Management.Automation.Language.StringConstantExpressionAst] -and $n.Member.Value -in $banned }, $true)) {
+            if (-not $member.Static -or $member.Expression -isnot [Management.Automation.Language.TypeExpressionAst] -or
+                $member.Expression.TypeName.FullName -ine 'InteractiveWin11RealInput') { "unapproved call to $($member.Member.Value)" }
+        }
+        if (@(Get-NamedCommands -Ast $ast -Name 'Show-StatefulHost').Count) { 'Show-StatefulHost takes the foreground' }
     }
-    foreach ($leaf in $leafEntries) {
-        $text = Get-Content -LiteralPath (Join-Path $repoRoot $leaf) -Raw
-        if ((Get-GuiHiddenStatefulHostCalls $text) -ne 0) { $problems.Add("$leaf calls Show-StatefulHost, which takes the foreground; no hosted leaf may call it.") }
+    foreach ($path in $files) {
+        if ($path -ceq 'scripts/interactive-win11-realinput.ps1' -or $path -notmatch '\.(?:ps1|psm1|cs)$') { continue }
+        $code = Get-Content -LiteralPath (Join-Path $repoRoot $path) -Raw
+        foreach ($issue in (Get-GuiHiddenInputProblems $code -CSharp:($path -like '*.cs'))) { $problems.Add("$path violates hosted isolation: $issue.") }
     }
-    if ((Get-GuiHiddenStatefulHostCalls "Show-StatefulHost `$hostHwnd`n# Show-StatefulHost in a comment") -ne 1 -or (Get-GuiHiddenStatefulHostCalls '# Show-StatefulHost $h') -ne 0) {
-        $problems.Add('The Show-StatefulHost check must count a call and ignore a comment.')
+    foreach ($control in @(
+        '[OtherNative]::SetForegroundWindow($h)'
+        '[void][Unrelated]::SendInput(1, $inputs, $size)'
+        '$type::ForceForeground($h, $true, $true)'
+        'Show-StatefulHost $h'
+        'Add-Type ''class Other { [DllImport("user32.dll", EntryPoint="SendInput")] static extern void Inject(); }'''
+    )) {
+        if (@(Get-GuiHiddenInputProblems $control).Count -eq 0) { $problems.Add("The hosted input scan missed $control.") }
+    }
+    if (@(Get-GuiHiddenInputProblems 'class Other { static extern bool SetForegroundWindow(IntPtr hwnd); }' -CSharp).Count -eq 0 -or
+        @(Get-GuiHiddenInputProblems 'class Other { void Run() { Native.SendInput(); } }' -CSharp).Count -eq 0 -or
+        @(Get-GuiHiddenInputProblems '[InteractiveWin11RealInput]::SetForegroundWindow($h) # Show-StatefulHost $h').Count -ne 0) {
+        $problems.Add('The hosted input scan must reject native helpers and allow the guarded receiver and comments.')
     }
 
     # ---- (d) the plan and the scenario ----------------------------------------------------------------------------

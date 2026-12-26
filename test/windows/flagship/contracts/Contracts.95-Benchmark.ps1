@@ -4,7 +4,7 @@
 # unit tests; what cannot be asserted there is that CI actually runs the
 # regression gates, that no interactive threshold can silently certify a
 # product budget, and that competitor results are never published without a
-# proven endpoint. Those three properties are what this fragment guards.
+# proven endpoint. Threshold provenance must also retain its JSON types.
 
 $benchmarkThresholds = Join-Path $repoRoot 'test\windows\bench-thresholds.json'
 $benchmarkHarness = Join-Path $repoRoot 'test\windows\bench-windows.ps1'
@@ -40,6 +40,31 @@ foreach ($threshold in $thresholds) {
     }
     if (-not $threshold.provisional) {
         throw "Benchmark threshold '$name' must be provisional."
+    }
+}
+
+# Run just the provenance check, never the benchmark or its bootstrap.
+& {
+    $ast = [Management.Automation.Language.Parser]::ParseInput($benchmarkHarnessText, [ref]$null, [ref]$null)
+    $validator = @(Get-NamedFunctionDefinitions -Ast $ast -Name 'Test-BenchThresholdBaseline')
+    $calls = @(Get-NamedCommands -Ast $ast -Name 'Test-BenchThresholdBaseline')
+    if ($validator.Count -ne 1 -or $calls.Count -ne 1 -or $calls[0].Extent.Text -cne 'Test-BenchThresholdBaseline $threshold $thresholdBaselineExpected') {
+        throw 'Every benchmark threshold must pass the provenance check.'
+    }
+    . ([scriptblock]::Create($validator[0].Extent.Text))
+    $expected = [ordered]@{ rows = 45; font_size_pt = 12.5; target = 'noctty' }
+    $fixture = '{"metric":"test","active":false,"baseline":{"rows":45,"font_size_pt":12.5,"target":"noctty"}}'
+    $threshold = $fixture | ConvertFrom-Json
+    if ($true -ne (Test-BenchThresholdBaseline $threshold $expected)) { throw 'Valid benchmark provenance did not match.' }
+    $threshold.baseline.rows = 46
+    if ($false -ne (Test-BenchThresholdBaseline $threshold $expected)) { throw 'A valid inactive mismatch was lost.' }
+    foreach ($bad in @('"45"', 'true', 'null', '[45]', '45.5', '0')) {
+        $threshold = $fixture.Replace(':45,', ":$bad,") | ConvertFrom-Json
+        try { $null = Test-BenchThresholdBaseline $threshold $expected } catch {
+            if ($_.Exception.Message -like "Threshold baseline 'rows' must be *") { continue }
+            throw
+        }
+        throw "Benchmark accepted invalid rows $bad."
     }
 }
 

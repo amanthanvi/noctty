@@ -78,6 +78,11 @@ $soakRules = @(
         Mutation = @('return owner == pid && PostMessageW', 'return PostMessageW')
     }
     @{
+        Description = 'the soak starts the real history guard before launch and checks the same guard after the run'
+        Pattern = '(?ms)^\s*\$historyGuard = Start-WindowsHarnessHistoryGuard -Harness ''interactive-win11-soak\.ps1''\r?$.*?\[HiddenLocal\]::Launch\(.*?\$historyFailure = \$null\s+try \{ Assert-WindowsHarnessHistoryGuard -Guard \$historyGuard \} catch \{ \$historyFailure = \$_\.Exception\.Message \}.*?HistoryUnchanged = \$null -eq \$historyFailure.*?if \(\$historyFailure\) \{ \$failed \+= \$historyFailure \}'
+        Mutation = @('Assert-WindowsHarnessHistoryGuard -Guard $historyGuard', '$null')
+    }
+    @{
         Description = 'the real startup ledger, jump list and PowerShell history are checked after the run, and a change fails it'
         Pattern = '(?s)StartupUnchanged = \$before\.Startup -ceq \$after\.Startup.*?JumpListUnchanged = .*?HistoryUnchanged = .*?if \(-not \$guards\.StartupUnchanged\).*?if \(-not \$guards\.JumpListUnchanged\).*?if \(\$historyFailure\).*?throw \(''soak harness: '''
         Mutation = @('if (-not $guards.StartupUnchanged) {', 'if ($false -and -not $guards.StartupUnchanged) {')

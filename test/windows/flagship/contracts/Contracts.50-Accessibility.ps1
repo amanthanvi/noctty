@@ -70,13 +70,45 @@ if ($outputMarkerFunctions.Count -ne 1) {
 }
 $outputMarkerFunction = $outputMarkerFunctions[0]
 Assert-NoUnreachableStatements -Ast $outputMarkerFunction.Body -Context 'Send-AccessibilityOutputMarker'
-$outputMarkerOwnerAssertions = @(
-    Get-NamedCommands `
-        -Ast $outputMarkerFunction.Body `
-        -Name 'Assert-AccessibilityInputOwner'
-)
-if ($outputMarkerOwnerAssertions.Count -ne 2) {
-    throw 'Accessibility output-marker input ownership must be checked exactly twice around command entry and Enter dispatch.'
+function Test-OutputMarkerOwnership($Body) {
+    $owners = @(Get-NamedCommands -Ast $Body -Name 'Assert-AccessibilityInputOwner')
+    $sends = @(Get-NamedMemberExpressions -Ast $Body -Name 'SendUnicodeText' -InvocationOnly)
+    $enter = @(Get-NamedCommands -Ast $Body -Name 'Send-AccessibilityChord')
+    if ($owners.Count -ne 2 -or $sends.Count -ne 1 -or $enter.Count -ne 1) { return $false }
+    foreach ($owner in $owners) {
+        if ((Get-CommandParameterArgument $owner 'Process').Extent.Text -cne '$Process' -or
+            (Get-CommandParameterArgument $owner 'ExpectedFocusedHwnd').Extent.Text -cne '$ExpectedFocusedHwnd') { return $false }
+    }
+    # The first assertion must run unconditionally in the same block as
+    # the send. A second assertion after sending cannot guard the text.
+    $statements = $owners[0].Parent.Parent.Statements
+    $at = $statements.IndexOf($owners[0].Parent)
+    return $at -ge 0 -and $statements[$at + 1] -is [Management.Automation.Language.IfStatementAst] -and
+        $statements[$at + 1].Clauses[0].Item1.Extent.Text -ceq '-not [NocttyAccessibilityNative]::SendUnicodeText($command)' -and
+        $sends[0].Extent.EndOffset -lt $owners[1].Extent.StartOffset -and
+        $owners[1].Extent.EndOffset -lt $enter[0].Extent.StartOffset
+}
+if (-not (Test-OutputMarkerOwnership $outputMarkerFunction.Body)) { throw 'Check the output marker process and focused pane before sending text and again before Enter.' }
+$markerText = $outputMarkerFunction.Extent.Text
+$markerGuard = @(Get-NamedCommands -Ast $outputMarkerFunction.Body -Name 'Assert-AccessibilityInputOwner')[0].Extent.Text
+foreach ($mutation in @(
+    $markerText.Replace($markerGuard, '').Replace('$sendInputRequested =', $markerGuard + [Environment]::NewLine + '        $sendInputRequested =')
+    $markerText.Replace($markerGuard, $markerGuard.Replace('-Process $Process', '-Process $other'))
+    $markerText.Replace($markerGuard, $markerGuard.Replace('-ExpectedFocusedHwnd $ExpectedFocusedHwnd', '-ExpectedFocusedHwnd 0'))
+)) {
+    if (Test-OutputMarkerOwnership ([scriptblock]::Create($mutation).Ast)) { throw 'The output marker accepted a late or misdirected ownership check.' }
+}
+
+# Both success paths (retry loop and final read) must check both PIDs and
+# the requested focus. An early return cannot bypass either comparison.
+$inputOwner = @(Get-NamedFunctionDefinitions -Ast $accessibilityHarnessAst -Name 'Assert-AccessibilityInputOwner')
+$ownershipCondition = '$foregroundHwnd -eq $Process.MainWindowHandle -and $foregroundOwner -eq [uint32]$Process.Id -and $focusedHwnd -ne [IntPtr]::Zero -and $focusedOwner -eq [uint32]$Process.Id -and ($ExpectedFocusedHwnd -eq [IntPtr]::Zero -or $focusedHwnd -eq $ExpectedFocusedHwnd)'
+if ($inputOwner.Count -ne 1) { throw 'Missing the unique input ownership check.' }
+$ownerReturns = @($inputOwner[0].Body.FindAll({ param($n) $n -is [Management.Automation.Language.ReturnStatementAst] }, $true))
+if ($ownerReturns.Count -ne 2 -or $inputOwner[0].Body.EndBlock.Statements[-1] -isnot [Management.Automation.Language.ThrowStatementAst]) { throw 'Input ownership must fail closed.' }
+foreach ($success in $ownerReturns) {
+    $condition = $success.Parent.Parent.Clauses[0]
+    if ($success.Parent -ne $condition.Item2 -or ($condition.Item1.Extent.Text -replace '\s+', ' ') -cne $ownershipCondition) { throw 'Input ownership must prove foreground and focused PIDs and the focused window.' }
 }
 
 Invoke-ContractTable -Contracts @(

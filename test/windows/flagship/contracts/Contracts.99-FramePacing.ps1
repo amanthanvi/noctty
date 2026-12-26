@@ -545,6 +545,15 @@ $framePacingRules += @(
     }
 )
 
+foreach ($key in @(@('the command key', '0x74'), @('the start key', '0x75'))) {
+    $quietGate = "Assert-Quiet '$($key[0])'"
+    $framePacingRules += @{
+        Description = "the visible input gate is the last statement before posting $($key[0])"
+        Pattern = '(?m)^[ \t]*' + [regex]::Escape($quietGate) + '\s+\[FramePacingNative\]::PostKey\(\$pane, \$nocttyPid, ' + $key[1] + '\)'
+        Mutation = @($quietGate, '')
+    }
+}
+
 $framePacingFirstLine = Get-Content -LiteralPath $framePacingScript -TotalCount 1
 if (-not (Test-FramePacingOrdinal $framePacingFirstLine '#requires -Version 7.2')) { throw "The frame-pacing harness must require PowerShell 7.2, not '$framePacingFirstLine'." }
 $framePacingMutations = 0

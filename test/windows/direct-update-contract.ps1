@@ -6,7 +6,7 @@ param()
 $ErrorActionPreference='Stop'
 function Get-DirectUpdateProblems([string] $Text) {
     $tokens=$null; $errors=$null
-    $null=[Management.Automation.Language.Parser]::ParseInput($Text,[ref]$tokens,[ref]$errors)
+    $ast=[Management.Automation.Language.Parser]::ParseInput($Text,[ref]$tokens,[ref]$errors)
     if($errors.Count){throw 'The acceptance harness does not parse'}
     $active=[Text.StringBuilder]::new($Text)
     foreach($token in @($tokens | Where-Object { $_.Kind -in @('Comment','HereStringLiteral','HereStringExpandable') } | Sort-Object { $_.Extent.StartOffset } -Descending)){
@@ -46,6 +46,30 @@ function Get-DirectUpdateProblems([string] $Text) {
     }
     $problems=[Collections.Generic.List[string]]::new()
     foreach($entry in $requirements.GetEnumerator()){if($code -cnotmatch $entry.Value){$problems.Add($entry.Key)}}
+    # Only direct statements count. A helper's positive control, a dead branch
+    # or a guard with -Paths pointing at the scratch profile proves nothing here.
+    $controller=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '-not $Driver' })
+    if($controller.Count -ne 1){throw 'Missing direct-update controller'}
+    $body=$controller[0].Clauses[0].Item2.Statements
+    $runTry=@($body | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
+    if($runTry.Count -ne 1){throw 'Missing direct-update run and cleanup'}
+    $before=@($body | Where-Object { $_.Extent.StartOffset -lt $runTry[0].Extent.StartOffset } | ForEach-Object { $_.Extent.Text })
+    if($before -cnotcontains '$historyGuard=Start-WindowsHarnessHistoryGuard -Harness ''direct-update-acceptance'''){$problems.Add('HistoryStart')}
+    if($before -cnotcontains '$clipboardBefore=[HiddenWin]::GetClipboardSequenceNumber()'){$problems.Add('ClipboardBefore')}
+    foreach($sample in @('$historyGuard','$clipboardBefore','$clipboardAfter')){
+        $writes=$controller[0].FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq $sample },$true)
+        if($writes.Count -ne 1){$problems.Add('IsolationRewrite')}
+    }
+    $poll=@($runTry[0].Body.Statements | Where-Object { $_ -is [Management.Automation.Language.DoWhileStatementAst] })
+    if($poll.Count -ne 1 -or $poll[0].Body.Statements[0].Extent.Text -cne 'Assert-NoDefaultWindows $job'){$problems.Add('DefaultCall')}
+    $cleanup=@($runTry[0].Finally.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
+    if($cleanup.Count -ne 1){throw 'Missing owned job cleanup'}
+    $after=@($cleanup[0].Finally.Statements | ForEach-Object { $_.Extent.Text })
+    $read=[array]::IndexOf($after,'$clipboardAfter=[HiddenWin]::GetClipboardSequenceNumber()')
+    $receipt=[array]::IndexOf($after,'Write-IsolationReceipt $historyGuard $isolation')
+    if($read -lt 0 -or $receipt -le $read -or $after[$receipt+1] -cne 'Assert-ClipboardSequence $clipboardBefore $clipboardAfter'){$problems.Add('IsolationChecks')}
+    if($code -cnotmatch 'function Write-IsolationReceipt\(\$historyGuard,\$isolation\) \{\s+\$historyFailure=\$null\s+try \{ Assert-WindowsHarnessHistoryGuard -Guard \$historyGuard \} catch \{ \$historyFailure=\$_ \}\s+\$isolation\.HistoryUnchanged=\$null -eq \$historyFailure\s+Save-Receipt ''isolation\.json'' \$isolation\s+if\(\$historyFailure\)\{throw \$historyFailure\}'){$problems.Add('HistoryCheck')}
+    if($code -cnotmatch 'function Assert-ClipboardSequence\(\$clipboardBefore,\$clipboardAfter\) \{\s+if\(\$clipboardBefore -ne \$clipboardAfter\)\{throw'){$problems.Add('ClipboardCheck')}
     # Fixture here-strings are later written as scripts: scan ALL original text.
     if($Text -match '(?i)\b(?:Start-Process|Invoke-Item|Invoke-Expression|iex|Set-Clipboard|Get-Clipboard|Import-Certificate|Set-AuthenticodeSignature)\b|--clobber|gh\s+release\s+(?:create|edit|upload)|Remove-Item|\[System\.Windows\.Forms\.Clipboard\]'){ $problems.Add('ForbiddenOperation') }
     return @($problems.ToArray())
@@ -108,6 +132,22 @@ function Get-ClipboardHelperProblems([string] $Text,[switch] $Hosted) {
 $source=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'direct-update-acceptance.ps1') -Raw
 $issues=@(Get-DirectUpdateProblems $source)
 if($issues.Count){throw "Direct update admission failed: $($issues -join ', ')"}
+foreach($control in @(
+    @('HistoryStart', 'Start-WindowsHarnessHistoryGuard -Harness ''direct-update-acceptance''', 'Start-WindowsHarnessHistoryGuard -Harness ''direct-update-acceptance'' -Paths $Run'),
+    @('HistoryCheck', 'Assert-WindowsHarnessHistoryGuard -Guard $historyGuard', '$null'),
+    @('HistoryCheck', 'throw $historyFailure', '$null'),
+    @('DefaultCall', 'Assert-NoDefaultWindows $job', '$null'),
+    @('HistoryCheck', 'Assert-WindowsHarnessHistoryGuard -Guard $historyGuard', 'Assert-WindowsHarnessHistoryGuard -Guard $other'),
+    @('IsolationRewrite', 'Write-IsolationReceipt $historyGuard $isolation', '$clipboardAfter=$clipboardBefore; Write-IsolationReceipt $historyGuard $isolation'),
+    @('ClipboardBefore', '$clipboardBefore=[HiddenWin]::GetClipboardSequenceNumber()', '$clipboardBefore=0'),
+    @('IsolationChecks', '$clipboardAfter=[HiddenWin]::GetClipboardSequenceNumber()', '$clipboardAfter=$clipboardBefore'),
+    @('IsolationChecks', 'Write-IsolationReceipt $historyGuard $isolation', 'Write-IsolationReceipt $null $isolation'),
+    @('IsolationChecks', 'Assert-ClipboardSequence $clipboardBefore $clipboardAfter', 'Assert-ClipboardSequence $clipboardBefore $clipboardBefore'),
+    @('ClipboardCheck', 'if($clipboardBefore -ne $clipboardAfter)', 'if($false)')
+)){
+    $mutated=$source.Replace($control[1],$control[2])
+    if(@(Get-DirectUpdateProblems $mutated) -cnotcontains $control[0]){throw "Direct update admission missed $($control[0]) mutation"}
+}
 $privateSource=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'direct-update-clipboard-control.cs') -Raw
 $hostedSource=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'direct-update-hosted-clipboard-control.cs') -Raw
 $privateIssues=@(Get-ClipboardHelperProblems $privateSource)

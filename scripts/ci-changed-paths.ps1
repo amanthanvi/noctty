@@ -82,7 +82,7 @@ $script:CiPathRules = @(
     # Test harnesses the checks job runs, or that only a person or the manual
     # interactive job runs.
     @{ Needs = 'none'; Pattern = '^test/README\.md$' }
-    @{ Needs = 'none'; Pattern = '^test/windows/(README\.md|\.gitignore|PSScriptAnalyzerSettings\.psd1|accessibility-evidence\.schema\.json|bench-thresholds\.json|bench-windows\.ps1|Test-InteractiveWin11HintsContracts\.ps1|assert-interactive-runner\.ps1|bash-shell-integration\.ps1|powershell-shell-integration\.ps1|cmd-clink\.(lua|ps1)|console-[a-z-]+\.c|test_dll_init\.c|link-opener-pathext-probe\.ps1|package-chocolatey\.ps1|package-scoop\.ps1|vt-probe-win32-conformance\.ps1|ci-scripts\.ps1|fixtures/.*)$' }
+    @{ Needs = 'none'; Pattern = '^test/windows/(README\.md|\.gitignore|PSScriptAnalyzerSettings\.psd1|accessibility-evidence\.schema\.json|bench-thresholds\.json|bench-windows\.ps1|Test-InteractiveWin11HintsContracts\.ps1|assert-interactive-runner\.ps1|bash-shell-integration\.ps1|powershell-shell-integration\.ps1|cmd-clink\.(lua|ps1)|console-[a-z-]+\.c|test_dll_init\.c|link-opener-pathext-probe\.ps1|package-chocolatey\.ps1|package-scoop\.ps1|vt-probe-win32-conformance\.ps1|ci-(scripts|script-references)\.ps1|fixtures/.*)$' }
     @{ Needs = 'none'; Pattern = '^test/windows/(interactive-win11[a-z0-9-]*|hidden-win11-[a-z0-9-]+)\.ps1$' }
     @{ Needs = 'none'; Pattern = '^test/windows/flagship/(?!Invoke-PortableSmoke\.ps1$|scenarios/portable-x64\.json$|result\.schema\.json$)' }
     # What package-portable-cli.ps1 and Invoke-PortableSmoke.ps1 run.
@@ -96,7 +96,7 @@ $script:CiPathRules = @(
 # above does not class as zig. A zig path runs the suite as well. The check in
 # test/windows/ci-scripts.ps1 follows what the suite runs and fails when it
 # reaches a file this pattern misses.
-$script:CiGuiPattern = '^(test/windows/[^/]+\.ps1|test/windows/flagship/(result\.schema|scenarios/gui-hidden)\.json|scripts/(dev-windows|interactive-win11[a-z0-9-]*)\.(ps1|cmd)|\.gitignore)$'
+$script:CiGuiPattern = '^(test/windows/[^/]+\.ps1|test/windows/fixtures/.+\.cs|test/windows/flagship/(result\.schema|scenarios/gui-hidden)\.json|scripts/(dev-windows|interactive-win11[a-z0-9-]*)\.(ps1|cmd)|\.gitignore)$'
 
 function New-CiSelection {
     param([bool] $Value)

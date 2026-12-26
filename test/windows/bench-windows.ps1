@@ -2289,21 +2289,56 @@ $thresholdBaselineExpected = [ordered]@{
     seed = $Seed
     idle_seconds = $IdleSeconds
 }
-$thresholdBaselineNumericFields = @(
-    'physical_cores',
-    'logical_cores',
-    'display_width_px',
-    'display_height_px',
-    'display_refresh_hz',
-    'display_dpi_scale_percent',
-    'font_size_pt',
-    'rows',
-    'cols',
-    'run_count',
-    'bytes',
-    'seed',
-    'idle_seconds'
-)
+function Test-BenchThresholdBaseline($Threshold, $Expected) {
+    $thresholdMetric = $Threshold.metric
+    $baselineMatched = $null
+    if ($null -ne $Threshold.baseline) {
+        $baselineProperties = @($Threshold.baseline.PSObject.Properties.Name)
+        $missingBaselineProperties = @($Expected.Keys | Where-Object { $_ -cnotin $baselineProperties })
+        $extraBaselineProperties = @($baselineProperties | Where-Object { $_ -cnotin $Expected.Keys })
+        if ($missingBaselineProperties.Count -gt 0 -or $extraBaselineProperties.Count -gt 0) {
+            throw "Threshold baseline for metric '$thresholdMetric' has missing=[$($missingBaselineProperties -join ',')] extra=[$($extraBaselineProperties -join ',')] provenance fields"
+        }
+
+        $baselineMismatches = [Collections.Generic.List[string]]::new()
+        foreach ($field in $Expected.Keys) {
+            $expectedValue = $Expected[$field]
+            $baselineValue = $Threshold.baseline.$field
+            # The baseline is serialized unchanged, even when inactive. Check
+            # the JSON type before PowerShell can coerce a string or Boolean.
+            if ($expectedValue -is [string]) {
+                if ($baselineValue -isnot [string] -or $baselineValue.Length -eq 0) {
+                    throw "Threshold baseline '$field' must be a nonempty string"
+                }
+                $same = [string]::Equals($baselineValue, $expectedValue, [StringComparison]::Ordinal)
+            }
+            else {
+                if (($baselineValue -isnot [int] -and $baselineValue -isnot [long] -and $baselineValue -isnot [double] -and $baselineValue -isnot [decimal]) -or
+                    $baselineValue -le 0 -or [double]::IsNaN($baselineValue) -or [double]::IsInfinity($baselineValue)) {
+                    throw "Threshold baseline '$field' must be a positive finite JSON number"
+                }
+                # Refresh rate, DPI scale and font size are doubles. All
+                # remaining numeric fields are counts, dimensions or seeds.
+                if ($expectedValue -isnot [double] -and [Math]::Truncate([double]$baselineValue) -ne $baselineValue) {
+                    throw "Threshold baseline '$field' must be an integer"
+                }
+                $same = [double]$baselineValue -eq [double]$expectedValue
+            }
+            if (-not $same) {
+                $baselineMismatches.Add("$field expected='$baselineValue' actual='$expectedValue'")
+            }
+        }
+        $baselineMatched = $baselineMismatches.Count -eq 0
+        if ($Threshold.active -and -not $baselineMatched) {
+            throw "Active threshold baseline for metric '$thresholdMetric' does not match this run: $($baselineMismatches -join '; ')"
+        }
+    }
+    elseif ($Threshold.active) {
+        throw "Active threshold metric '$thresholdMetric' must declare an exact baseline provenance object"
+    }
+    return $baselineMatched
+}
+
 # Threshold provenance is part of the evidence contract for every measured
 # metric, not just for gated runs: the methodology doc directs baseline
 # collection to run without -Gate and still promises that the evidence
@@ -2336,41 +2371,14 @@ foreach ($threshold in $thresholds) {
     if ($threshold.active -and $threshold.provisional) {
         throw "Threshold metric '$thresholdMetric' cannot be both active and provisional"
     }
+    if ($threshold.value -isnot [int] -and $threshold.value -isnot [long] -and $threshold.value -isnot [double] -and $threshold.value -isnot [decimal]) {
+        throw "Threshold value for metric '$thresholdMetric' must be a JSON number"
+    }
     $thresholdValue = [double] $threshold.value
     if ([double]::IsNaN($thresholdValue) -or [double]::IsInfinity($thresholdValue)) { throw "Threshold value for metric '$thresholdMetric' must be finite" }
-    if ([string]::IsNullOrWhiteSpace([string] $threshold.source)) { throw "Threshold source for metric '$thresholdMetric' must be nonempty" }
+    if ($threshold.source -isnot [string] -or [string]::IsNullOrWhiteSpace($threshold.source)) { throw "Threshold source for metric '$thresholdMetric' must be nonempty" }
 
-    $baselineMatched = $null
-    if ($null -ne $threshold.baseline) {
-        $baselineProperties = @($threshold.baseline.PSObject.Properties.Name)
-        $missingBaselineProperties = @($thresholdBaselineExpected.Keys | Where-Object { $_ -notin $baselineProperties })
-        $extraBaselineProperties = @($baselineProperties | Where-Object { $_ -notin $thresholdBaselineExpected.Keys })
-        if ($missingBaselineProperties.Count -gt 0 -or $extraBaselineProperties.Count -gt 0) {
-            throw "Threshold baseline for metric '$thresholdMetric' has missing=[$($missingBaselineProperties -join ',')] extra=[$($extraBaselineProperties -join ',')] provenance fields"
-        }
-
-        $baselineMismatches = [Collections.Generic.List[string]]::new()
-        foreach ($field in $thresholdBaselineExpected.Keys) {
-            $expectedValue = $thresholdBaselineExpected[$field]
-            $baselineValue = $threshold.baseline.$field
-            $matches = if ($field -in $thresholdBaselineNumericFields) {
-                [double] $baselineValue -eq [double] $expectedValue
-            }
-            else {
-                [string] $baselineValue -ceq [string] $expectedValue
-            }
-            if (-not $matches) {
-                $baselineMismatches.Add("$field expected='$baselineValue' actual='$expectedValue'")
-            }
-        }
-        $baselineMatched = $baselineMismatches.Count -eq 0
-        if ($threshold.active -and -not $baselineMatched) {
-            throw "Active threshold baseline for metric '$thresholdMetric' does not match this run: $($baselineMismatches -join '; ')"
-        }
-    }
-    elseif ($threshold.active) {
-        throw "Active threshold metric '$thresholdMetric' must declare an exact baseline provenance object"
-    }
+    $baselineMatched = Test-BenchThresholdBaseline $threshold $thresholdBaselineExpected
     $thresholdBaselineMatchByMetric[$thresholdMetric] = $baselineMatched
     $thresholdByMetric[$thresholdMetric] = $threshold
 }

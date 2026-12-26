@@ -148,6 +148,59 @@ Write-Host "Native no-launch desktop checks: $($nativeRows.Count) own-process th
 
 $embeddingText = Remove-PowerShellComments (Get-Content -LiteralPath $hiddenScripts[1] -Raw)
 
+# Exercise the actual poll with one simulated tick. The ordinary-window
+# control must still check confinement, but only -Embedding forbids windows.
+$embeddingAst = [Management.Automation.Language.Parser]::ParseInput($embeddingText, [ref]$null, [ref]$null)
+$embeddingPoll = $embeddingAst.Find({
+    param($n)
+    $n -is [Management.Automation.Language.TryStatementAst] -and
+        $n.Body.Statements[0] -is [Management.Automation.Language.WhileStatementAst] -and
+        $n.Extent.Text.Contains('FatalDesktopObservation')
+}, $true).Extent.Text
+if (-not $embeddingPoll) { throw 'Missing embedding desktop observation loop.' }
+$embeddingPoll = $embeddingPoll.Replace('[HiddenWin]::VisibleTopLevelClasses($started.Pid)', '@()').Replace('[HiddenWin]', '[NoNativeCallsInEmbeddingPoll]')
+# Run only the window classification tail with synthetic enumeration rows.
+$windowCheck = Get-HiddenFunction $hiddenLibText 'Assert-HiddenDesktop'
+$windowCheck = [regex]::Match($windowCheck, '(?ms)^    \$toleratedHidden = .*?(?=^\})').Value
+if (-not $windowCheck) { throw 'Missing private-window classification.' }
+function Test-EmbeddingPoll([string] $Code) {
+    foreach ($case in @('empty', 'window', 'query failed', 'ordinary control')) {
+        $Run = $repoRoot; $desktopName = 'fixture'; $job = [IntPtr]7
+        $NegativeControl = $case -eq 'ordinary control'
+        $started = @{ Process = [pscustomobject]@{ Ticks = 0 }; Pid = 42 }
+        $started.Process | Add-Member ScriptProperty HasExited { $this.Ticks++ -gt 0 }
+        $sw = @{ Elapsed = @{ TotalSeconds = 0 } }; $closed = $false
+        $calls = [Collections.Generic.List[string]]::new()
+        $checks = @(); $classes = @()
+        function Assert-HiddenDesktop($Job, $DesktopName, $ReceiptPath, [switch] $NoWindows) {
+            if ($Job -ne [IntPtr]7 -or $DesktopName -cne 'fixture') { throw 'Wrong job or desktop' }
+            $calls.Add($(if ($NoWindows) { 'empty' } else { 'confined' }))
+            if ($case -eq 'query failed') { throw 'Observation failed' }
+            $rows = @(@{ ClassName = 'noctty.win32.lifecycle'; Visible = $false })
+            if ($case -ne 'empty') { $rows += @{ ClassName = 'noctty.win32.host'; Visible = $true } }
+            . ([scriptblock]::Create($windowCheck))
+        }
+        function Check($Name, $Passed) { if (-not $Passed) { $calls.Add('failed') } }
+        function Set-Content { param([Parameter(ValueFromPipeline)] $Value, $LiteralPath)
+            process { if (($Value | ConvertFrom-Json).FatalDesktopObservation) { $calls.Add('receipt') } }
+        }
+        function Start-Sleep($Milliseconds) { $calls.Add('wait') }
+        try { & ([scriptblock]::Create($Code)) } catch {
+            if ($_.Exception.Message -cne 'Observation failed' -and $_.Exception.Message -notlike 'Hidden desktop unexpected private job window*') { throw }
+            $calls.Add('rethrow')
+        }
+        $expected = switch ($case) {
+            'empty' { 'confined,empty,wait' }
+            'window' { 'confined,empty,failed,receipt,rethrow' }
+            'query failed' { 'confined,failed,receipt,rethrow' }
+            'ordinary control' { 'confined,wait' }
+        }
+        if (($calls -join ',') -cne $expected) { throw "Embedding poll did not enforce confinement for $case." }
+    }
+}
+Assert-HiddenMutation 'embedding window check dropped' $embeddingPoll ($embeddingPoll.Replace(' -NoWindows', '')) ${function:Test-EmbeddingPoll}
+Assert-HiddenMutation 'embedding observation failure swallowed' $embeddingPoll ($embeddingPoll -replace '(?m)^    throw\r?$', '') ${function:Test-EmbeddingPoll}
+
 # The -Embedding delegation guard has one copy, which both hidden libraries dot-source.
 $embeddingGuardText = Remove-PowerShellComments (Get-Content -LiteralPath (Join-Path $repoRoot 'test\windows\hidden-win11-embedding-guard.ps1') -Raw)
 $delegationGuard = Get-HiddenFunction $embeddingGuardText 'Assert-EmbeddingDelegationSafe'

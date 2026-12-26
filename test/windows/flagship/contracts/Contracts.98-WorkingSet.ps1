@@ -154,6 +154,26 @@ foreach ($rule in $workingSetRules) {
 # assignment that overwrites the value with null right before CreateProcessW.
 $nativeSourceText = [regex]::Match($workingSetText, "(?s)@'\r?\n(using System;.*?public static class WorkingSetNative.*?)\r?\n'@").Groups[1].Value
 if (-not $nativeSourceText) { throw 'The working-set harness must hold one WorkingSetNative source.' }
+# InJob() could refer to an inherited job. Check the native driver's
+# suspended launch, assignment to this run's job and first resume together.
+function Test-WorkingSetDriverJob([string] $Source) {
+    $code = [regex]::Replace($Source, '(?s)/\*.*?\*/|//[^\r\n]*', '')
+    $job = [regex]::Match($code, '(?ms)public static IntPtr CreateRunJob\(\) \{.*?^    \}').Value
+    $driver = [regex]::Match($code, '(?ms)public static ProcessInfo LaunchDriver\(.*?^    \}').Value
+    return $job -cmatch 'var job = CreateJobObjectW\(IntPtr\.Zero, null\);' -and
+        $job -cmatch 'limits\.basic\.flags = 0x2000 \| 0x400;\s+if \(!SetInformationJobObject\(job, 9, ref limits, \(uint\)Marshal\.SizeOf<JobLimits>\(\)\)\) \{\s+CloseHandle\(job\); throw [^\r\n]+\s+\}\s+return job;' -and
+        [regex]::Matches($driver, '\bResumeThread\(').Count -eq 1 -and
+        $driver -cmatch 'if \(!CreateProcessW\(app, new StringBuilder\(command\), IntPtr\.Zero, IntPtr\.Zero, false, 0x08000004, IntPtr\.Zero, cwd, ref si, out pi\)\)\s+throw [^\r\n]+\s+if \(!AssignProcessToJobObject\(job, pi\.process\) \|\| ResumeThread\(pi\.thread\) == 0xFFFFFFFF\) \{\s+TerminateProcess\(pi\.process, 1\);'
+}
+if (-not (Test-WorkingSetDriverJob $nativeSourceText)) { throw 'LaunchDriver must assign the suspended driver to the owned kill-on-close job before resuming it.' }
+foreach ($control in @(
+    @('0x2000 | 0x400', '0x400'),
+    @('0x08000004', '0x08000000'),
+    @('!AssignProcessToJobObject(job, pi.process) || ', ''),
+    @('!AssignProcessToJobObject(job, pi.process) || ResumeThread(pi.thread) == 0xFFFFFFFF', 'ResumeThread(pi.thread) == 0xFFFFFFFF || !AssignProcessToJobObject(job, pi.process)')
+)) {
+    if (Test-WorkingSetDriverJob ($nativeSourceText.Replace($control[0], $control[1]))) { throw "Working-set job check accepted a change to $($control[0])." }
+}
 function Test-WorkingSetDesktopAssignments([string] $Source) {
     $assignments = @([regex]::Matches($Source, '(?<![\w])(?:si\.info\.)?desktop\s*=(?!=)\s*[^,;}\r\n]+') | ForEach-Object { $_.Value -replace '\s+', ' ' })
     $guards = [regex]::Matches($Source, 'if \(string\.IsNullOrEmpty\(desktop\)\) throw new Exception\("A launch must name its desktop"\);').Count

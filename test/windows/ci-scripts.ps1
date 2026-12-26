@@ -45,6 +45,7 @@ $cases = @(
     @{ Name = 'a harness only'; Paths = @('test/windows/interactive-win11-undo.ps1', 'test/windows/flagship/contracts/Contracts.90-Workflows.ps1'); Expect = 'gui' }
     @{ Name = 'a flagship contract only'; Paths = @('test/windows/flagship/contracts/Contracts.90-Workflows.ps1'); Expect = '' }
     @{ Name = 'the shell integration test only'; Paths = @('test/windows/powershell-shell-integration.ps1'); Expect = 'gui' }
+    @{ Name = 'a native GUI fixture'; Paths = @('test/windows/fixtures/hidden-input.cs'); Expect = 'gui' }
     @{ Name = 'the GUI suite scenario'; Paths = @('test/windows/flagship/scenarios/gui-hidden.json'); Expect = 'gui' }
     @{ Name = 'the interactive window library'; Paths = @('scripts/interactive-win11-window-lib.ps1'); Expect = 'gui' }
     @{ Name = 'the ignore rules the GUI build checks'; Paths = @('.gitignore'); Expect = 'gui' }
@@ -174,56 +175,7 @@ Assert-True ($zigNamedFiles -gt 0) 'The Zig literal scan found nothing; the patt
 # --- Guard: files the compiled jobs run ------------------------------------
 # Follows every repository file a compiled job's scripts name, through
 # dot-sourcing and Join-Path, and requires each to keep the jobs that run it.
-function Get-ScriptReferences {
-    param([string] $RelativePath)
-
-    $full = Join-Path $repoRoot $RelativePath
-    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return @() }
-    $text = [System.IO.File]::ReadAllText($full)
-    $dir = ''
-    $slash = $RelativePath.LastIndexOf('/')
-    if ($slash -ge 0) { $dir = $RelativePath.Substring(0, $slash + 1) }
-    $found = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    $names = [System.Collections.Generic.List[string]]::new()
-    foreach ($m in [regex]::Matches($text, '[''"]([\w.\\/-]+\.(?:ps1|cmd|c|json|psd1|glsl))[''"]')) { $names.Add($m.Groups[1].Value) }
-    foreach ($m in [regex]::Matches($text, '(?<![\w.-])((?:scripts|test|dist|src)[/\\][\w./\\-]+\.(?:ps1|cmd|c|json|zig))')) { $names.Add($m.Groups[1].Value) }
-    foreach ($name in $names) {
-        $relative = $name.Replace('\', '/')
-        if ($relative.StartsWith('./')) { $relative = $relative.Substring(2) }
-        foreach ($candidate in @("$dir$relative", $relative)) {
-            if ($trackedSet.Contains($candidate)) { [void] $found.Add($candidate); break }
-        }
-    }
-    return @($found)
-}
-
-function Get-ScriptClosure {
-    param([string[]] $Roots)
-
-    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    $queue = [System.Collections.Generic.Queue[string]]::new()
-    foreach ($root in $Roots) { if ($trackedSet.Contains($root) -and $seen.Add($root)) { $queue.Enqueue($root) } }
-    while ($queue.Count -gt 0) {
-        $current = $queue.Dequeue()
-        if ($current -like '*.zig') { continue }   # the Zig side is the literal scan above
-        foreach ($next in (Get-ScriptReferences $current)) {
-            if ($seen.Add($next)) { $queue.Enqueue($next) }
-        }
-    }
-    return @($seen)
-}
-
-function Get-JobRoots {
-    param([string] $WorkflowPath, [string] $JobId)
-
-    $text = [System.IO.File]::ReadAllText((Join-Path $repoRoot $WorkflowPath))
-    $match = [regex]::Match($text, '(?ms)^  ' + [regex]::Escape($JobId) + ':\s*(?:#.*)?\r?\n.*?(?=^  \S[^\r\n]*:\s*(?:#.*)?$|\z)')
-    if (-not $match.Success) { throw "Workflow job not found: $JobId in $WorkflowPath" }
-    # A comment naming a script does not run it.
-    $code = ($match.Value -split '\r?\n' | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
-    $roots = foreach ($m in [regex]::Matches($code, '(?<![\w.-])(?:\./)?((?:scripts|test)/[\w./-]+\.(?:ps1|cmd))')) { $m.Groups[1].Value }
-    return @($roots | Select-Object -Unique)
-}
+. (Join-Path $repoRoot 'test\windows\ci-script-references.ps1')
 
 # job -> the classes that may run it (a class that needs less would skip it).
 $compiledJobs = @(
@@ -254,6 +206,13 @@ function Get-GuiSelectionGaps {
     param([string[]] $Roots)
     return @(Get-ScriptClosure -Roots $Roots | Where-Object { -not (Get-CiJobSelection -ChangedPaths @($_)).gui })
 }
+# A literal C# helper must be visible to the scan as well as selected.
+$csFixture = 'test/windows/fixtures/hidden-input.cs'
+$addedFixture = $trackedSet.Add($csFixture)
+try {
+    $references = @(Get-ScriptReferences 'test/windows/gui-hidden-runner.ps1' 'Add-Type -Path (Join-Path $PSScriptRoot ''fixtures\hidden-input.cs'')')
+    Assert-True ($references -ccontains $csFixture) 'The GUI reachability check missed a literal C# helper.'
+} finally { if ($addedFixture) { [void]$trackedSet.Remove($csFixture) } }
 $guiRoots = @(Get-JobRoots -WorkflowPath '.github/workflows/gui-hidden.yml' -JobId 'suite')
 $guiFiles = @(Get-ScriptClosure -Roots $guiRoots)
 $guiPlan = Get-Content -LiteralPath (Join-Path $repoRoot 'test\windows\gui-hidden-plan.json') -Raw | ConvertFrom-Json
