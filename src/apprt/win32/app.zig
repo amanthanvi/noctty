@@ -1571,17 +1571,18 @@ pub const App = struct {
     }
 
     pub fn openForwardedStartupLayout(self: *App, name: []const u8) !void {
-        const host = if (self.registry.primarySurface()) |surface| surface.host else null;
+        // The first registered host can be empty while it retains undo.
+        const host = if (self.registry.primarySurface()) |surface| surface.host else self.registry.newWindowSource(.app);
         if (!self.launchNamedLayout(name, host) and host == null) try self.openFailedLayoutWindow();
     }
 
     fn openFailedLayoutWindow(self: *App) !void {
         // Handled, as for a skipped restore window.
         gl_startup.clearOpenGLStartupFailure();
-        try self.createWindow(default_title);
-        if (self.registry.primarySurface()) |surface| if (surface.host) |host| {
+        const surface = try self.createInitialWindowSurface(default_title);
+        if (surface.host) |host| {
             host.setBanner(.err, "Layout could not be opened.") catch {};
-        };
+        }
     }
 
     /// Drop a command-line `launch-layout` from `config`, which is about to
@@ -6762,11 +6763,14 @@ pub const App = struct {
     }
 
     pub fn createWindow(self: *App, title: LPCWSTR) !void {
+        _ = try self.createInitialWindowSurface(title);
+    }
+
+    fn createInitialWindowSurface(self: *App, title: LPCWSTR) !*Surface {
         // The first window runs the app config itself, and a clone only when
         // a default profile's variables, line and directory go on it.
         if (!pane_launch.defaultApplies(&self.config, self.core_app.first)) {
-            _ = try self.createWindowSurface(&self.config, title, .{});
-            return;
+            return self.createWindowSurface(&self.config, title, .{});
         }
         var config = try apprt.surface.newConfig(self.core_app, &self.config, .window);
         defer config.deinit();
@@ -6775,7 +6779,7 @@ pub const App = struct {
         const launch = try pane_launch.prepare(&config, .{ .fresh = .{
             .named_directory = self.explicit_startup_working_directory,
         } }, self.launchContext(null));
-        _ = try self.createWindowSurface(&config, title, .{ .launch = launch });
+        return self.createWindowSurface(&config, title, .{ .launch = launch });
     }
 
     fn createAdoptedWindow(

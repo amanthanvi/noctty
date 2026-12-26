@@ -552,10 +552,14 @@ Each item names an area file and the paths and symbols its entries cover.
   the config file, adding config keys.
 - [app-lifecycle.md](app-lifecycle.md): `App.init` and
   startup stalls, a cold `--launch-layout` (`App.startup_launch_layout`,
-  `forgetLaunchLayout`), startup attempts and safe mode, session state
+  `forgetLaunchLayout`), a forwarded layout (`openForwardedStartupLayout`,
+  `openFailedLayoutWindow` and `createInitialWindowSurface` in
+  `src/apprt/win32/app.zig`, `primarySurface` in `src/apprt/win32/registry.zig`),
+  startup attempts and safe mode, session state
   (capture, restore, owner lock and quarantine: `win32/session.zig`) and
   state-file schemas, IPC and single instance (`win32/ipc_server.zig`), AUMID
-  and portable identity, the jump list, toasts and desktop notifications
+  and portable identity, the jump list (`src/apprt/win32_jump_list.zig`,
+  `applyPendingState` and `oldestEventIndex`), toasts and desktop notifications
   (`win32/notifications.zig`: their tab attribution, tags and history
   removal, `Notifications.show`, `seen`, `panesChanged` and `flush`, what a
   click presents, `Notifications.click`, the App's `notificationPanes`

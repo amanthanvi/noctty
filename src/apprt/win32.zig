@@ -23953,6 +23953,46 @@ pub fn testExpectNoLaunchLayout(config: *const configpkg.Config) !void {
     try std.testing.expect(replayed.@"launch-layout" == null);
 }
 
+test "win32 forwarded layout failure reports past an empty host kept for undo" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var retained: Host = undefined;
+    var fallback: Host = undefined;
+    var surface: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{
+            .{ .storage = &retained, .register = true },
+            .{ .storage = &fallback, .id = 2 },
+        },
+        .surfaces = &.{.{ .storage = &surface, .host = &fallback }},
+        .tabs = &.{.{ .host = &fallback, .surface = &surface, .id = 1 }},
+    });
+    defer session.deinit();
+
+    const Hook = struct {
+        var created: *Surface = undefined;
+        fn create(a: *App, _: *const configpkg.Config, _: LPCWSTR, _: SurfaceInitOptions) !*Surface {
+            try std.testing.expectEqual(@as(usize, 1), a.registry.hosts.items.len);
+            try a.registry.addHost(a.core_app.alloc, created.host.?);
+            try a.registry.addWindow(a.core_app.alloc, created);
+            return created;
+        }
+    };
+    Hook.created = &surface;
+    app.test_create_window_surface = &Hook.create;
+
+    try core_app.newWindow(&app, .{ .startup_layout = "CON" });
+    try std.testing.expect(app.registry.primarySurface() == null);
+    try std.testing.expectEqualStrings("Layout could not be opened.", fallback.banner_text orelse "");
+    try core_app.newWindow(&app, .{ .startup_layout = "CON" });
+    try std.testing.expectEqualStrings("Invalid layout name.", fallback.banner_text orelse "");
+    try std.testing.expect(retained.banner_text == null);
+}
+
 test "win32 a startup launch-layout whose name could not be kept still opens as a failed layout" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try runOnHiddenDesktop(struct {

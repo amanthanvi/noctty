@@ -627,7 +627,7 @@ const RecentEventList = struct {
         kind: RecentEventKind,
         changed_ns: i64,
         order_seq: u64,
-        mode: enum { decode, replace },
+        mode: EventWrite,
     ) !void {
         if (!isRecentLocalPath(path)) return;
         const normalized = try normalizeRecentPathAlloc(alloc, path);
@@ -648,16 +648,12 @@ const RecentEventList = struct {
             .order_seq = order_seq,
         });
         normalized_owned = false;
-        if (self.items.items.len > max_recents * 2) {
-            var oldest: usize = 0;
-            for (self.items.items[1..], 1..) |item, index| {
-                const current = self.items.items[oldest];
-                if (eventOrderAfter(current.changed_ns, current.order_seq, item.changed_ns, item.order_seq)) {
-                    oldest = index;
-                }
-            }
-            alloc.free(self.items.orderedRemove(oldest).path);
-        }
+        if (mode != .merge) self.trim(alloc, mode);
+    }
+
+    fn trim(self: *RecentEventList, alloc: Allocator, mode: EventWrite) void {
+        while (self.items.items.len > max_recents * 2)
+            alloc.free(self.items.orderedRemove(oldestEventIndex(self.items.items, mode)).path);
     }
 };
 
@@ -695,7 +691,7 @@ const ProfileEventList = struct {
         kind: ProfileEventKind,
         changed_ns: i64,
         order_seq: u64,
-        mode: enum { decode, replace },
+        mode: EventWrite,
     ) !void {
         for (self.items.items, 0..) |item, index| {
             if (!std.mem.eql(u8, item.key, key)) continue;
@@ -713,18 +709,28 @@ const ProfileEventList = struct {
             .changed_ns = changed_ns,
             .order_seq = order_seq,
         });
-        if (self.items.items.len > max_profile_events) {
-            var oldest: usize = 0;
-            for (self.items.items[1..], 1..) |item, index| {
-                const current = self.items.items[oldest];
-                if (eventOrderAfter(current.changed_ns, current.order_seq, item.changed_ns, item.order_seq)) {
-                    oldest = index;
-                }
-            }
-            alloc.free(self.items.orderedRemove(oldest).key);
-        }
+        if (mode != .merge) self.trim(alloc, mode);
+    }
+
+    fn trim(self: *ProfileEventList, alloc: Allocator, mode: EventWrite) void {
+        while (self.items.items.len > max_profile_events)
+            alloc.free(self.items.orderedRemove(oldestEventIndex(self.items.items, mode)).key);
     }
 };
+
+const EventWrite = enum { decode, replace, merge };
+
+fn oldestEventIndex(events: anytype, mode: EventWrite) usize {
+    // This process appends pending actions in order even if UTC goes back.
+    if (mode == .replace) return 0;
+    var oldest: usize = 0;
+    for (events[1..], 1..) |item, index| {
+        const current = events[oldest];
+        if (eventOrderAfter(current.changed_ns, current.order_seq, item.changed_ns, item.order_seq))
+            oldest = index;
+    }
+    return oldest;
+}
 
 const ProfileTombstones = struct {
     items: std.ArrayListUnmanaged([]u8) = .empty,
@@ -1565,6 +1571,7 @@ pub const JumpList = struct {
     }
 
     fn applyPendingState(self: *const JumpList, merged: *LoadedState, now_ns: i64) !void {
+        var recent_limit = now_ns;
         for (self.pending_recent_events.items.items) |event| {
             if (try merged.recent_events.latest(self.alloc, event.path)) |latest| {
                 const known = try self.recent_events.latest(self.alloc, event.path);
@@ -1585,9 +1592,12 @@ pub const JumpList = struct {
                 event.kind,
                 event.changed_ns,
                 event.order_seq,
-                .replace,
+                .merge,
             );
+            const utc = eventUtc(event.changed_ns, event.order_seq);
+            if (utc <= now_ns) recent_limit = @min(recent_limit, utc -| 2);
         }
+        var profile_limit = now_ns;
         for (self.pending_profile_events.items.items) |event| {
             if (merged.profile_events.latest(event.key)) |latest| {
                 const known = self.profile_events.latest(event.key);
@@ -1603,15 +1613,21 @@ pub const JumpList = struct {
                 event.kind,
                 event.changed_ns,
                 event.order_seq,
-                .replace,
+                .merge,
             );
+            const utc = eventUtc(event.changed_ns, event.order_seq);
+            if (utc <= now_ns) profile_limit = @min(profile_limit, utc -| 2);
         }
-        // A bad wall clock must not pin an item at the front indefinitely.
-        inline for (.{ merged.recent_events.items.items, merged.profile_events.items.items }) |events| {
-            for (events) |*event| {
-                if (event.changed_ns <= now_ns) continue;
-                event.changed_ns = eventStamp(now_ns, hasActionCounter(event.*));
+        // Compare each key with the original saved data first. Before either
+        // list evicts an event, put pre-rollback timestamps before the first
+        // accepted use or removal, even if the flush was delayed. Two ns
+        // leaves room for the action marker and avoids prior-boot ties.
+        inline for (.{ &merged.recent_events, &merged.profile_events }, .{ recent_limit, profile_limit }) |list, limit| {
+            for (list.items.items) |*event| {
+                if (eventUtc(event.changed_ns, event.order_seq) <= now_ns) continue;
+                event.changed_ns = eventStamp(limit, hasActionCounter(event.*));
             }
+            list.trim(self.alloc, .merge);
         }
         try self.rebuildMergedRecents(merged);
     }
@@ -2748,6 +2764,58 @@ test "jump_list later cross-process use outranks an observed removal" {
     try jump.applyPendingState(&merged, 350);
     try std.testing.expect(try merged.recents.contains(alloc, "C:\\reused"));
     try std.testing.expect(!merged.hidden_profiles.contains("wsl:Ubuntu"));
+}
+
+test "jump_list a full event history keeps new actions after a clock rollback" {
+    const alloc = std.testing.allocator;
+    const path = "D:\\new";
+    const key = "wsl:New";
+    var jump = try testJumpListWithExe(alloc);
+    defer jump.deinit();
+    var disk: LoadedState = .{};
+    defer disk.deinit(alloc);
+    // The previous boot can have larger counters than the current one.
+    const old = counter_tag | (counter_tag - 1024);
+    var buf: [32]u8 = undefined;
+    for (0..max_recents * 2) |i| {
+        const name = try std.fmt.bufPrint(&buf, "C:\\old-{d}", .{i});
+        try disk.recent_events.upsertOrdered(alloc, name, .used, 201, old, .decode);
+        try disk.recents.appendLoaded(alloc, name);
+    }
+    for (0..max_profile_events) |i| {
+        const name = try std.fmt.bufPrint(&buf, "wsl:Old-{d}", .{i});
+        try disk.profile_events.upsertOrdered(alloc, name, .used, 201, old, .decode);
+    }
+    try jump.pending_recent_events.upsert(alloc, path, .used, 50);
+    try jump.pending_profile_events.upsert(alloc, key, .hidden, 50);
+    try jump.assignPendingEventSequences(&disk);
+    // The flush runs later than the new actions but before the old UTC.
+    try jump.applyPendingState(&disk, 60);
+    const encoded = try encodeRecentStateBoundedAlloc(alloc, &disk);
+    defer alloc.free(encoded.bytes);
+    var restored = try decodeStateAlloc(alloc, encoded.bytes);
+    defer restored.deinit(alloc);
+    try std.testing.expectEqual(max_recents * 2, restored.recent_events.items.items.len);
+    try std.testing.expectEqual(max_profile_events, restored.profile_events.items.items.len);
+    try std.testing.expectEqualStrings(path, restored.recents.items.items[0]);
+    try std.testing.expect(try restored.recent_events.latest(alloc, path) != null);
+    try std.testing.expect(restored.profile_events.latest(key) != null);
+    try std.testing.expect(restored.hidden_profiles.contains(key));
+}
+
+test "jump_list pending recent actions evict in local order across a clock rollback" {
+    const alloc = std.testing.allocator;
+    var pending: RecentEventList = .{};
+    defer pending.deinit(alloc);
+    var buf: [32]u8 = undefined;
+    for (0..max_recents * 2) |i| {
+        const path = try std.fmt.bufPrint(&buf, "C:\\old-{d}", .{i});
+        try pending.upsert(alloc, path, .used, 200);
+    }
+    try pending.upsert(alloc, "D:\\new", .removed, 50);
+    try std.testing.expectEqual(max_recents * 2, pending.items.items.len);
+    try std.testing.expect(try pending.latest(alloc, "C:\\old-0") == null);
+    try std.testing.expectEqual(RecentEventKind.removed, (try pending.latest(alloc, "D:\\new")).?.kind);
 }
 
 test "jump_list rollback preserves both event orders through an unrelated writer's JSON" {
