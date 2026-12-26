@@ -733,7 +733,7 @@ function Test-FramePacingPublication([string] $Writer) {
     }
     . ([scriptblock]::Create($Writer))
     function Get-FramePacingSeries {
-        return @{ Pooled=@(17); P95=17; MixedBuild=@(); MixedEnvironment=@(); Workloads=@('fixture'); Modes=@(); Groups=@() }
+        return @{ Pooled=@(17); P95=17; Median=13; MixedBuild=@(); MixedEnvironment=@(); Workloads=@('fixture'); Modes=@(); Groups=@() }
     }
     function Set-Content {
         param([string] $LiteralPath, $Encoding, [Parameter(ValueFromPipeline)] $Value)
@@ -755,12 +755,26 @@ function Test-FramePacingPublication([string] $Writer) {
             return $false
         }
     }
+    # Exercise the measurement writer without a desktop or an input watch.
+    $Visible = $true
+    foreach ($inputCount in 0,1) {
+        $files = @{}
+        $exitCode = Write-FramePacingSummary $repoRoot $build @($good,$good) $inputCount 0 $false $false 'same' 6>$null
+        $public = $files['pacing.json']
+        if ($inputCount -eq 0) {
+            if ($exitCode -ne 0 -or $public.frame_time_p95_ms -ne 17 -or $public.frame_time_median_ms -ne 13) { return $false }
+        } elseif ($exitCode -ne 2 -or $public.PSObject.Properties.Name -match 'p95|median|intervals|runs|groups' -or
+            $public.Verdict -cne 'voided' -or $public.ExitCode -ne 2 -or $public.Reasons -notcontains 'hook-count') {
+            return $false
+        }
+    }
     return $true
 }
 $summaryWriter = Get-FramePacingFunctionText $framePacingAst 'Write-FramePacingSummary' 'bench-frame-pacing.ps1'
 if (-not (Test-FramePacingPublication $summaryWriter) -or
+    (Test-FramePacingPublication $summaryWriter.Replace('$inputSeen = $Visible -and', '$inputSeen = $false -and')) -or
     (Test-FramePacingPublication $summaryWriter.Replace('$withheld = $voided -or $exitCode -ne 0','$withheld = $voided'))) {
-    throw 'The frame pacing verdict did not distinguish a failed series from a completed one.'
+    throw 'The frame pacing verdict must distinguish completed, failed and input-voided series.'
 }
 
 # A C# member's text from its signature through its closing brace (braces balanced, as these members' are).

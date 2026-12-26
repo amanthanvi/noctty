@@ -62,14 +62,18 @@ if ($win32RuntimeText -notmatch '\bwin32_theme\.WindowThemeAdapter\.applyHost\s*
     $win32SettingsText -notmatch '\bwin32_theme\.WindowThemeAdapter\.applyNativeControl\s*\(') {
     throw 'Win32 host and Settings callers must use the shared WindowThemeAdapter interface.'
 }
-function Test-AccessibilitySendOwnership($Send) {
-    $expected = switch ($Send.Arguments[0].Extent.Text) {
-        '$command' { '$ExpectedFocusedHwnd' }
-        '$inactiveCommand' { '$inactiveTabHwnd' }
-        '$paletteUnavailableQuery' { '$paletteQueryHwnd' }
-        '$stressCommand' { '$leftPane.Hwnd' }
-        '$Keys' { '$ExpectedFocusedHwnd' }
-        default { return $false }
+function Test-AccessibilitySendOwnership($Send, $Direct = $null) {
+    if ($Direct) {
+        $expected = $Direct['Focus']
+    } else {
+        $expected = switch ($Send.Arguments[0].Extent.Text) {
+            '$command' { '$ExpectedFocusedHwnd' }
+            '$inactiveCommand' { '$inactiveTabHwnd' }
+            '$paletteUnavailableQuery' { '$paletteQueryHwnd' }
+            '$stressCommand' { '$leftPane.Hwnd' }
+            '$Keys' { '$ExpectedFocusedHwnd' }
+            default { return $false }
+        }
     }
     $statement = $Send
     while ($statement.Parent -isnot [Management.Automation.Language.StatementBlockAst] -and
@@ -79,15 +83,27 @@ function Test-AccessibilitySendOwnership($Send) {
     }
     $block = $statement.Parent
     $index = $block.Statements.IndexOf($statement)
-    if ($index -lt 1 -or $statement -isnot [Management.Automation.Language.IfStatementAst] -or
-        $statement.Clauses[0].Item1.Extent.Text -cne ('-not ' + $Send.Extent.Text)) { return $false }
-    $prior = $block.Statements[$index - 1]
+    if ($index -lt 0 -or $statement -isnot [Management.Automation.Language.IfStatementAst]) { return $false }
+    $condition = $statement.Clauses[0].Item1.Extent.Text
+    if ($Direct -and $Direct['Confirm']) {
+        return ($condition -replace '\s','') -ceq ('-not[InteractiveWin11RealInput]::ForceForeground($ownerProbeHost,$true,$true)-or-not' + ($Send.Extent.Text -replace '\s',''))
+    }
+    if ($condition -cne ('-not ' + $Send.Extent.Text)) { return $false }
+    if ($Direct -and $Direct['Recovery']) {
+        return $index -eq 0 -and $block.Parent -is [Management.Automation.Language.IfStatementAst] -and
+            $block.Parent.Clauses[0].Item2 -eq $block -and
+            ($block.Parent.Clauses[0].Item1.Extent.Text -replace '\s','') -ceq '[NocttyAccessibilityNative]::GetForegroundWindow()-eq$Process.MainWindowHandle-and[NocttyAccessibilityNative]::FocusedWindowFor($Process.MainWindowHandle)-eq$terminalHwnd'
+    }
+    $distance = if ($Direct) { $Direct.Distance } else { 1 }
+    $processName = if ($Direct) { $Direct.Owner } else { '$Process' }
+    if ($index -lt $distance) { return $false }
+    $prior = $block.Statements[$index - $distance]
     if ($prior -isnot [Management.Automation.Language.PipelineAst] -or $prior.PipelineElements.Count -ne 1) { return $false }
     $owner = $prior.PipelineElements[0]
     return $owner -is [Management.Automation.Language.CommandAst] -and
         $owner.GetCommandName() -eq 'Assert-AccessibilityInputOwner' -and
-        (Get-CommandParameterArgument $owner 'Process')?.Extent.Text -eq '$Process' -and
-        (Get-CommandParameterArgument $owner 'ExpectedFocusedHwnd')?.Extent.Text -eq $expected
+        (Get-CommandParameterArgument $owner 'Process')?.Extent?.Text -eq $processName -and
+        (Get-CommandParameterArgument $owner 'ExpectedFocusedHwnd')?.Extent?.Text -eq $expected
 }
 $textSends = @(Get-NamedMemberExpressions -Ast $accessibilityHarnessAst -Name SendUnicodeText -InvocationOnly)
 $chordHelper = @(Get-NamedFunctionDefinitions -Ast $accessibilityHarnessAst -Name Send-AccessibilityChord)
@@ -96,9 +112,11 @@ $chordSends = @(Get-NamedMemberExpressions -Ast $chordHelper[0].Body -Name SendC
 if ($textSends.Count -ne 5 -or $chordSends.Count -ne 1) { throw 'Unexpected accessibility input ownership sites.' }
 foreach ($send in $textSends + $chordSends) {
     if (-not (Test-AccessibilitySendOwnership $send)) { throw "Missing input ownership check at line $($send.Extent.StartLineNumber)." }
-    $unguarded = [scriptblock]::Create('if ($true) { if (-not ' + $send.Extent.Text + ') { throw } }').Ast
-    $call = @(Get-NamedMemberExpressions -Ast $unguarded -Name $send.Member.Value -InvocationOnly)
-    if (Test-AccessibilitySendOwnership $call[0]) { throw 'An unguarded send passed the ownership check.' }
+    foreach ($guard in '', 'Assert-AccessibilityInputOwner -Process $Process -ExpectedFocusedHwnd 0;', 'Assert-AccessibilityInputOwner -Process $Process;') {
+        $unguarded = [scriptblock]::Create('if ($true) { ' + $guard + ' if (-not ' + $send.Extent.Text + ') { throw } }').Ast
+        $call = @(Get-NamedMemberExpressions -Ast $unguarded -Name $send.Member.Value -InvocationOnly)
+        if (Test-AccessibilitySendOwnership $call[0]) { throw 'A send without its required focus passed the ownership check.' }
+    }
 }
 function Test-OutputMarkerOwnership($Body) {
     $owners = @(Get-NamedCommands -Ast $Body -Name 'Assert-AccessibilityInputOwner')
@@ -538,7 +556,23 @@ $hotkeyDirectSends = @($accessibilityHarnessAst.FindAll({
     while ($null -ne $owner -and $owner -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $owner = $owner.Parent }
     $null -eq $owner -or $owner.Name -ne 'Send-AccessibilityChord'
 })
-if ($hotkeyDirectSends.Count -lt 1) { throw 'Accessibility direct-send check must find the leaf''s direct SendChord calls.' }
+# In source order. Lifecycle and idle-soak check terminal handles between
+# the owner assertion and Ctrl+Comma. Recovery and close guard the send inline.
+$directOwners = @(
+    @{ Recovery=$true }
+    @{ Owner='$process'; Distance=1; Focus='$themeDiagnosticTerminalHwnd' }
+    @{ Owner='$process'; Distance=4 }
+    @{ Owner='$ownerProbeProcess'; Distance=1 }
+    @{ Confirm=$true }
+    @{ Owner='$process'; Distance=3 }
+    @{ Owner='$process'; Distance=1 }
+)
+if ($hotkeyDirectSends.Count -ne $directOwners.Count) { throw 'Unexpected accessibility direct chord sites.' }
+for ($i = 0; $i -lt $directOwners.Count; $i++) {
+    if (-not (Test-AccessibilitySendOwnership $hotkeyDirectSends[$i] $directOwners[$i])) {
+        throw "Missing direct chord ownership check at line $($hotkeyDirectSends[$i].Extent.StartLineNumber)."
+    }
+}
 foreach ($hotkeyDirect in $hotkeyDirectSends) {
     $hotkeyDirectText = if ($hotkeyDirect.Arguments.Count -eq 1) { $hotkeyDirect.Arguments[0].Extent.Text } else { '' }
     $hotkeyDirectKeys = @([regex]::Matches($hotkeyDirectText, '0x[0-9A-Fa-f]+') | ForEach-Object { [Convert]::ToInt32($_.Value.Substring(2), 16) })
