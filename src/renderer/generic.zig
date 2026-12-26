@@ -476,9 +476,51 @@ test "a background image that fails to upload is dropped" {
         .data = data.ptr,
     } };
 
-    r.uploadBackgroundImage();
+    r.uploadBackgroundImage(@typeInfo(@FieldType(Gl, "bg_image")).optional.child.upload);
     try std.testing.expect(failing.has_induced_failure);
     try std.testing.expect(r.bg_image == null);
+}
+
+test "a background image retries one transient GPU allocation failure" {
+    const alloc = std.testing.allocator;
+    const Api = @import("OpenGL.zig");
+    const Gl = Renderer(Api);
+    const Image = @typeInfo(@FieldType(Gl, "bg_image")).optional.child;
+    const Upload = struct {
+        fn fail(_: *Image, _: Allocator, _: *const Api) error{UploadFailed}!void {
+            return error.UploadFailed;
+        }
+        fn succeed(img: *Image, a: Allocator, _: *const Api) error{UploadFailed}!void {
+            img.deinit(a);
+            img.* = .{ .ready = undefined };
+        }
+    };
+    const r = try alloc.create(Gl);
+    defer alloc.destroy(r);
+    r.alloc = alloc;
+    for ([_]bool{ true, false }) |recovers| {
+        r.bg_image = .{ .pending = .{
+            .width = 1,
+            .height = 1,
+            .pixel_format = .rgba,
+            .data = (try alloc.alloc(u8, 4)).ptr,
+        } };
+        defer if (r.bg_image) |img| img.deinitAbandoningTexture(alloc);
+        r.bg_upload_retried = false;
+        r.images_rebuilt = false;
+        r.uploadBackgroundImage(Upload.fail);
+        try std.testing.expect(r.images_rebuilt);
+        try std.testing.expect(r.bg_image != null and r.bg_image.?.isPending());
+        r.images_rebuilt = false;
+        if (recovers) {
+            r.uploadBackgroundImage(Upload.succeed);
+            try std.testing.expect(r.bg_image != null and r.bg_image.? == .ready);
+        } else {
+            r.uploadBackgroundImage(Upload.fail);
+            try std.testing.expect(r.bg_image == null);
+        }
+        try std.testing.expect(!r.images_rebuilt);
+    }
 }
 
 test "an unfocused split is dimmed after the conversion of a composed frame, and in any other frame" {
@@ -769,13 +811,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Background image, if we have one.
         bg_image: ?imagepkg.Image = null,
-        /// Set whenever the background image changes, signalling
-        /// that the new background image needs to be uploaded to
-        /// the GPU.
-        ///
-        /// This is initialized as true so that we load the image
-        /// on renderer initialization, not just on config change.
-        bg_image_changed: bool = true,
+        /// A pending upload gets one more frame after a texture failure.
+        bg_upload_retried: bool = false,
         /// Background image vertex buffer.
         bg_image_buffer: shaderpkg.BgImage,
         /// This value is used to force-update the swap chain copy
@@ -2292,7 +2329,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (comptime supportsImages()) _ = self.images.upload(self.alloc, &self.api);
 
             // Upload the background image to the GPU as necessary.
-            self.uploadBackgroundImage();
+            self.uploadBackgroundImage(imagepkg.Image.upload);
             if (apprt.runtime == apprt.win32) log.debug("drawFrame background image ready", .{});
 
             // Update per-frame custom shader uniforms.
@@ -2394,8 +2431,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 //       would require us to do color space conversion on the
                 //       CPU-side. In the future when we have utilities for
                 //       that we should remove this step and use clear_color.
-                if (self.bg_image) |img| switch (img) {
-                    .ready => |texture| pass.step(.{
+                const background: ?Texture = if (self.bg_image) |img| switch (img) {
+                    .ready => |texture| texture,
+                    else => null,
+                } else null;
+                if (background) |texture| {
+                    pass.step(.{
                         .pipeline = self.shaders.pipelines.bg_image,
                         .uniforms = frame.uniforms.buffer,
                         .buffers = &.{frame.bg_image_buffer.buffer},
@@ -2406,8 +2447,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                             frame_ctx.markUnhealthy("background_image", err);
                         }
                         return err;
-                    },
-                    else => {},
+                    };
                 } else {
                     pass.step(.{
                         .pipeline = self.shaders.pipelines.bg_color,
@@ -2675,6 +2715,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     },
                 };
 
+                self.bg_upload_retried = false;
                 // If we have an existing background image, replace it.
                 // Otherwise, set this as our background image directly.
                 if (self.bg_image) |*img| {
@@ -2689,7 +2730,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
-        fn uploadBackgroundImage(self: *Self) void {
+        fn uploadBackgroundImage(self: *Self, comptime upload: anytype) void {
             // Make sure our bg image is uploaded if it needs to be.
             if (self.bg_image) |*bg| {
                 if (bg.isUnloading()) {
@@ -2697,9 +2738,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.bg_image = null;
                     return;
                 }
-                if (bg.isPending()) bg.upload(self.alloc, &self.api) catch |err| {
-                    // An image the GPU cannot take, such as one larger than
-                    // its texture limit, fails on every frame. Draw without it.
+                if (bg.isPending()) upload(bg, self.alloc, &self.api) catch |err| {
+                    // Draw the solid color until the next frame. Permanent
+                    // failures such as an oversize texture must stay bounded.
+                    if (err == error.UploadFailed and !self.bg_upload_retried) {
+                        self.bg_upload_retried = true;
+                        self.images_rebuilt = true;
+                        return;
+                    }
                     log.warn("error uploading background image err={}", .{err});
                     bg.deinit(self.alloc);
                     self.bg_image = null;
@@ -2825,7 +2871,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // These fields own API-specific resources, shared ownership, or
             // fresh-renderer synchronization state. A backport must classify
             // every new field explicitly instead of silently dropping state.
-            const recreated = .{ "alloc", "draw_mutex", "config", "surface_mailbox", "custom_shader_focused_changed", "cells_rebuilt", "images_rebuilt", "font_grid", "images", "bg_image", "bg_image_changed", "bg_image_buffer", "bg_image_buffer_modified", "api", "display_link", "health", "swap_chain", "target_config_modified", "reinitialize_shaders", "has_custom_shaders", "shaders" };
+            const recreated = .{ "alloc", "draw_mutex", "config", "surface_mailbox", "custom_shader_focused_changed", "cells_rebuilt", "images_rebuilt", "font_grid", "images", "bg_image", "bg_upload_retried", "bg_image_buffer", "bg_image_buffer_modified", "api", "display_link", "health", "swap_chain", "target_config_modified", "reinitialize_shaders", "has_custom_shaders", "shaders" };
             comptime {
                 @setEvalBranchQuota(100_000);
                 for (@typeInfo(Self).@"struct".field_names) |field_name| {
