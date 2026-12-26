@@ -13869,9 +13869,17 @@ test "Terminal: DL joining a standalone continuation drops the completed command
         s.cursorAbsolute(if (partial) 15 else 0, 1);
         t.deleteLines(1);
         try testing.expect(s.semanticPromptInputPending());
+        const pending = s.semantic_command.pending.?;
+        try testing.expect(pending.eql(s.pages.pin(.{ .active = .{ .y = if (partial) 2 else 1 } }).?));
         const after = try s.lastCommandString(alloc);
         defer if (after) |text| alloc.free(text);
         try testing.expect(after == null);
+        if (!partial) {
+            // With the completed record gone, IL still has to follow the input.
+            t.insertLines(1);
+            try testing.expect(s.semanticPromptInputPending());
+            try testing.expect(pending.eql(s.pages.pin(.{ .active = .{ .y = 2 } }).?));
+        }
     }
 }
 

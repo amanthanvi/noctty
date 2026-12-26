@@ -301,8 +301,8 @@ pub fn invalidateRange(
     }
 }
 
-/// A full-width IL/DL shifts whole rows under stationary pins. Do not
-/// clear a pending prompt when a shell edits its line. For a command with
+/// A full-width IL/DL shifts whole rows under stationary pins. Follow a
+/// pending prompt when its row moves. For a command with
 /// no output, also protect the boundary that keeps the next prompt's
 /// unsubmitted continuation out of the completed input.
 pub fn invalidateLineShift(
@@ -312,12 +312,20 @@ pub fn invalidateLineShift(
     bottom: usize,
     shift: isize,
 ) void {
-    if (shift == 0) return;
+    if (shift == 0 or (self.completed == null and self.pending == null)) return;
     self.dropUnreadable(pages);
-    const command = self.completed orelse return;
     const first = pages.pin(.{ .active = .{ .y = @intCast(top) } }) orelse return;
     var last = first.down(bottom - top) orelse return;
     last.x = pages.cols - 1;
+    if (self.pending) |pin| {
+        if (pinIsValid(pin) and pin.isBetween(first, last)) {
+            const moved = if (shift > 0) pin.up(@abs(shift)) else pin.down(@abs(shift));
+            if (moved) |dest| {
+                if (dest.isBetween(first, last)) pin.* = dest;
+            }
+        }
+    }
+    const command = self.completed orelse return;
     if (pinRangesOverlap(command.prompt.*, completedEnd(pages, command), first, last)) {
         self.clearCompleted(pages);
         return;
@@ -641,9 +649,8 @@ fn lastCompleted(self: *const SemanticCommand) ?Completed {
 ///
 /// The invalidation hooks above cover the paths that erase rows, but they are
 /// not the only ways a row moves. `PageList.eraseRowBounded` (the scrolling
-/// fast path), `Terminal.insertLines` and `Terminal.deleteLines` all rotate
-/// row contents and then *shift tracked pins by hand* without marking them
-/// garbage — so a retained record can be carried onto the row holding
+/// fast path) and line moves can change which row a tracked pin names
+/// without marking it garbage. A retained record can end up on the row holding
 /// unsubmitted input, and `pinIsValid` still passes because that row is a
 /// real prompt row. Rather than hooking every one of those hot paths (and
 /// paying for it on every scroll, and silently regressing the next time one
