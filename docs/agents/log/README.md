@@ -553,8 +553,8 @@ Each item names an area file and the paths and symbols its entries cover.
 - [app-lifecycle.md](app-lifecycle.md): `App.init` and
   startup stalls, a cold `--launch-layout` (`App.startup_launch_layout`,
   `forgetLaunchLayout`), a forwarded layout (`openForwardedStartupLayout`,
-  `openFailedLayoutWindow` and `createInitialWindowSurface` in
-  `src/apprt/win32/app.zig`, `primarySurface` in `src/apprt/win32/registry.zig`),
+  `openFailedLayoutWindow` in `src/apprt/win32/app.zig`, `primarySurface` and
+  `newWindowSource` in `src/apprt/win32/registry.zig`),
   startup attempts and safe mode, session state
   (capture, restore, owner lock and quarantine: `win32/session.zig`) and
   state-file schemas, IPC and single instance (`win32/ipc_server.zig`), AUMID

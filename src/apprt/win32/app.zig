@@ -1579,8 +1579,9 @@ pub const App = struct {
     fn openFailedLayoutWindow(self: *App) !void {
         // Handled, as for a skipped restore window.
         gl_startup.clearOpenGLStartupFailure();
-        const surface = try self.createInitialWindowSurface(default_title);
-        if (surface.host) |host| {
+        try self.createWindow(default_title);
+        // Both callers had no ordinary window with a pane before this one.
+        if (self.registry.newWindowSource(.app)) |host| {
             host.setBanner(.err, "Layout could not be opened.") catch {};
         }
     }
@@ -6763,14 +6764,11 @@ pub const App = struct {
     }
 
     pub fn createWindow(self: *App, title: LPCWSTR) !void {
-        _ = try self.createInitialWindowSurface(title);
-    }
-
-    fn createInitialWindowSurface(self: *App, title: LPCWSTR) !*Surface {
         // The first window runs the app config itself, and a clone only when
         // a default profile's variables, line and directory go on it.
         if (!pane_launch.defaultApplies(&self.config, self.core_app.first)) {
-            return self.createWindowSurface(&self.config, title, .{});
+            _ = try self.createWindowSurface(&self.config, title, .{});
+            return;
         }
         var config = try apprt.surface.newConfig(self.core_app, &self.config, .window);
         defer config.deinit();
@@ -6779,7 +6777,7 @@ pub const App = struct {
         const launch = try pane_launch.prepare(&config, .{ .fresh = .{
             .named_directory = self.explicit_startup_working_directory,
         } }, self.launchContext(null));
-        return self.createWindowSurface(&config, title, .{ .launch = launch });
+        _ = try self.createWindowSurface(&config, title, .{ .launch = launch });
     }
 
     fn createAdoptedWindow(
