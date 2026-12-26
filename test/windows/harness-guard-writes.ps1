@@ -22,7 +22,8 @@ function Get-HarnessGuardWrites($Root, [string[]] $Names) {
         if ($n -is [CommandAst]) {
             $command = $n.GetCommandName()
             if (-not $command) { return $n.CommandElements[0].Extent.Text -notin $targets }
-            return $command -match '(?:^|\\)(?:(?:Set|New|Remove|Clear)-Variable|sv|nv|rv|clv|Invoke-Expression|iex|Set-Item|si)$'
+            # Get-Variable returns a writable PSVariable, even with a bare name.
+            return $command -match '(?:^|\\)(?:(?:Get|Set|New|Remove|Clear)-Variable|gv|set|sv|nv|rv|clv|Invoke-Expression|iex|Set-Item|si)$'
         }
         if ($n -is [VariableExpressionAst]) {
             return $n.Splatted -or $n.VariablePath.UserPath -match '^(?:(?:global:|local:|script:)?ExecutionContext$|variable:)'

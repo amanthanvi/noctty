@@ -722,6 +722,47 @@ function Get-FramePacingFunctionText($Ast, [string] $Name, [string] $Source) {
     if ($found.Count -ne 1) { throw "$Source must define $Name once (found $($found.Count))." }
     return $found[0].Extent.Text
 }
+# Capture the real summary writer's two JSON outputs in memory. A failure
+# after a completed run must withhold that run's timings from pacing.json.
+function Test-FramePacingPublication([string] $Writer) {
+    Set-StrictMode -Version Latest
+    $Visible = $false
+    $Runs = 2
+    foreach ($name in 'Get-FramePacingExitCode','Get-FramePacingVoidReasons','Test-FramePacingHarnessChanged') {
+        . ([scriptblock]::Create((Get-FramePacingFunctionText $framePacingAst $name 'bench-frame-pacing.ps1')))
+    }
+    . ([scriptblock]::Create($Writer))
+    function Get-FramePacingSeries {
+        return @{ Pooled=@(17); P95=17; MixedBuild=@(); MixedEnvironment=@(); Workloads=@('fixture'); Modes=@(); Groups=@() }
+    }
+    function Set-Content {
+        param([string] $LiteralPath, $Encoding, [Parameter(ValueFromPipeline)] $Value)
+        process { $files[(Split-Path -Leaf $LiteralPath)] = $Value | ConvertFrom-Json }
+    }
+    $build = @{ Head='fixture'; ExeSha256='exe' }
+    $good = @{ Run='one'; Status='complete'; Failures=@(); Record=[pscustomobject]@{ HarnessSha256='same'; DisplayMode='dry'; IntervalCount=1; P95Ms=17 } }
+    foreach ($status in 'complete','failed') {
+        $files = @{}
+        $last = @{ Run='two'; Status=$status; Failures=@(); Record=$(if ($status -eq 'complete') { $good.Record }) }
+        $exitCode = Write-FramePacingSummary $repoRoot $build @($good,$last) $null $null $false $false 'same' 6>$null
+        $public = $files['pacing.json']
+        if ($status -eq 'complete') {
+            if ($exitCode -ne 0 -or $public.dry_run_p95_ms -ne 17 -or $files.Count -ne 1) { throw 'Clean dry run lost its timing.' }
+        } elseif ($exitCode -ne 1 -or $public.PSObject.Properties.Name -contains 'dry_run_p95_ms' -or
+            $public.Verdict -cne 'failed' -or $public.ExitCode -ne 1 -or $public.Reasons -notcontains 'run-failed' -or
+            $public.PSObject.Properties.Name -match 'p95|median|intervals|runs|groups' -or
+            $files['diagnostics.json'].Runs[0].p95_ms -ne 17 -or $null -ne $files['diagnostics.json'].dry_run_p95_ms) {
+            return $false
+        }
+    }
+    return $true
+}
+$summaryWriter = Get-FramePacingFunctionText $framePacingAst 'Write-FramePacingSummary' 'bench-frame-pacing.ps1'
+if (-not (Test-FramePacingPublication $summaryWriter) -or
+    (Test-FramePacingPublication $summaryWriter.Replace('$withheld = $voided -or $exitCode -ne 0','$withheld = $voided'))) {
+    throw 'The frame pacing verdict did not distinguish a failed series from a completed one.'
+}
+
 # A C# member's text from its signature through its closing brace (braces balanced, as these members' are).
 function Get-FramePacingCsMember([string] $Text, [string] $Signature, [string] $Source) {
     $start = $Text.IndexOf($Signature, [StringComparison]::Ordinal)

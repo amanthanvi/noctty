@@ -164,6 +164,12 @@ $replyPathHarnessText = Get-Content -LiteralPath $replyPathScript -Raw
 $replyPathProblems = @(Get-ReplyPathProblems -Harness $replyPathHarnessText)
 if ($replyPathProblems.Count -gt 0) { throw "The ConPTY reply-path harness breaks its contract: $($replyPathProblems -join '; ')" }
 $comparison = '$clipboardUnchanged=$clipboardBefore -eq $clipboardAfter'
+foreach ($write in '(Get-Variable guardsRead).Value=$false','(gv guardsRead).Value=$false','set guardsRead $false') {
+    $mutated = $replyPathHarnessText.Replace($comparison, $write+'; '+$comparison)
+    if (@(Get-ReplyPathProblems $mutated) -cnotcontains 'indirect variable writes can replace isolation evidence') {
+        throw 'The reply-path contract missed an indirect write to its guard.'
+    }
+}
 foreach ($override in @('$before=$after','$aumidBefore=$aumidAfter','$clipboardBefore=$clipboardAfter',
     '$unchanged=$true','$aumidUnchanged=$true','$clipboardUnchanged=$true','$historyGuard=$null')) {
     $replacement = if ($override -match 'Unchanged=') { $comparison+'; '+$override } else { $override+'; '+$comparison }
@@ -174,6 +180,8 @@ foreach ($override in @('$before=$after','$aumidBefore=$aumidAfter','$clipboardB
     }
 }
 foreach ($control in @(
+    @('$guardsRead=$true', '$guardsRead=$true; foreach($guardsRead in $false) {}'),
+    @('$guardsRead=$true', '$guardsRead=$true; [void]([ref]$guardsRead)'),
     @('$guardsRead=$true', '$null'),
     @('[void][ReplyPath]::GetExitCodeProcess($pi.process,[ref]$code)', '[void][ReplyPath]::GetExitCodeProcess($pi.process,[ref]$code); $guardsRead=$false'),
     @('[void][ReplyPath]::GetExitCodeProcess($pi.process,[ref]$code)', '[void][ReplyPath]::GetExitCodeProcess($pi.process,[ref]$code); [bool]$script:GuardsRead=$false'),

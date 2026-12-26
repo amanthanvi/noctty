@@ -305,20 +305,23 @@ $problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
     if ($binding.Count -ne 1) { throw 'Missing the outer working-set request check.' }
     $checkRequest = [scriptblock]::Create($binding[0].Extent.Text)
     $copy = $repoRoot
-    foreach ($fault in 'none', 'workload', 'record limit', 'launch limit', 'blocks') {
-        $record = New-WorkingSetRecord 'scrollback-default'
+    $ScrollbackMaxBytes = 1073741824
+    foreach ($fault in 'none', 'workload', 'record limit', 'launch limit', 'blocks', 'config', 'max', 'max limit') {
+        $Workload = if ($fault -like 'max*') { 'scrollback-max' } else { 'scrollback-default' }
+        $record = New-WorkingSetRecord $Workload
         $record.LaunchConfigFile = Join-Path $copy 'config.ghostty'
         $record | Add-Member LaunchScrollbackLimit $record.ScrollbackLimitBytes
-        $Workload = 'scrollback-default'
         switch ($fault) {
             'workload' { $Workload = 'uia-walk' }
             'record limit' { $record.ScrollbackLimitBytes++ }
             'launch limit' { $record.LaunchScrollbackLimit++ }
             'blocks' { $record.BlocksPlanned++ }
+            'config' { $record.LaunchConfigFile = Join-Path $copy 'other.ghostty' }
+            'max limit' { $record.LaunchScrollbackLimit = 10000000 }
         }
         $failed = @()
         . $checkRequest
-        if ($failed.Count -ne [int]($fault -ne 'none')) { throw "Wrong working-set request verdict for $fault." }
+        if ($failed.Count -ne [int]($fault -notin 'none','max')) { throw "Wrong working-set request verdict for $fault." }
     }
     foreach ($control in $controls) {
         $record = New-WorkingSetRecord $control.Workload

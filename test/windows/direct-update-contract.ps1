@@ -52,7 +52,8 @@ function Get-DirectUpdateProblems([string] $Text) {
     # or a guard with -Paths pointing at the scratch profile proves nothing here.
     $controller=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '-not $Driver' })
     if($controller.Count -ne 1){throw 'Missing direct-update controller'}
-    $writes=Get-HarnessGuardWrites $ast @('ephemeral','historyGuard','clipboardBefore','clipboardAfter')
+    $samples=@('historyGuard','clipboardBefore','clipboardAfter','startupBefore','startupAfter','jumpsBefore','parentBefore','parentAfter')
+    $writes=Get-HarnessGuardWrites $ast ($samples + @('ephemeral','historyFailure','localStateFailure'))
     if($writes.Indirect){$problems.Add('IndirectWrite')}
     $hosted=$writes.ephemeral
     if($hosted.Count -ne 1 -or $hosted[0].Parent -ne $ast.EndBlock -or $hosted[0].Extent.StartOffset -gt $controller[0].Extent.StartOffset -or
@@ -65,8 +66,18 @@ function Get-DirectUpdateProblems([string] $Text) {
     $before=@($body | Where-Object { $_.Extent.StartOffset -lt $runTry[0].Extent.StartOffset } | ForEach-Object { $_.Extent.Text })
     if($before -cnotcontains '$historyGuard=Start-WindowsHarnessHistoryGuard -Harness ''direct-update-acceptance'''){$problems.Add('HistoryStart')}
     if($before -cnotcontains '$clipboardBefore=[HiddenWin]::GetClipboardSequenceNumber()'){$problems.Add('ClipboardBefore')}
-    foreach($sample in @('historyGuard','clipboardBefore','clipboardAfter')){
+    $localBefore=@($body | Where-Object { $_.Extent.StartOffset -lt $runTry[0].Extent.StartOffset -and
+        $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '-not $ephemeral' })
+    if($localBefore.Count -ne 1 -or
+        $localBefore[0].Clauses[0].Item2.Statements.Extent.Text -cnotcontains '$startupBefore=Startup-Fingerprint' -or
+        $localBefore[0].Clauses[0].Item2.Statements.Extent.Text -cnotcontains '$jumpsBefore=@(Get-NocttyJumpList @(Jump-List-Files))'){$problems.Add('LocalBefore')}
+    foreach($sample in $samples){
         if($writes[$sample].Count -ne 1){$problems.Add('IsolationRewrite')}
+    }
+    foreach($failure in 'historyFailure','localStateFailure'){
+        $assignments=$writes[$failure]
+        if($assignments.Count -ne 2 -or $assignments[0].Extent.Text -cne ('$'+$failure+'=$null') -or
+            $assignments[1].Extent.Text -cne ('$'+$failure+'=$_')){$problems.Add('IsolationRewrite')}
     }
     $run=$runTry[0].Body.Statements
     $positive=@($run | Where-Object { $_.Extent.Text -ceq 'Invoke-DefaultOraclePositive $pwsh' })
@@ -165,7 +176,38 @@ function Get-ClipboardHelperProblems([string] $Text,[switch] $Hosted) {
 $source=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'direct-update-acceptance.ps1') -Raw
 $issues=@(Get-DirectUpdateProblems $source)
 if($issues.Count){throw "Direct update admission failed: $($issues -join ', ')"}
+# Exercise only the two pure comparisons, with no real profile or Shell data.
+function Test-LocalStateVerdict($Text) {
+    $root=[scriptblock]::Create($Text).Ast
+    foreach($name in 'Get-NocttyJumpList','Assert-LocalState'){
+        $defs=@($root.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $name })
+        if($defs.Count -ne 1){throw "Missing unique $name"}
+        . ([scriptblock]::Create($defs[0].Extent.Text))
+    }
+    $before=@{Exists=$true;Hash='a';Modified='t'}
+    $jump=@{Path='c2214d6ebc43ff3f.customDestinations-ms';Written='a'}
+    if(-not (Assert-LocalState $before $before @($jump) @($jump,@{Path='other';Written='b'}))){return $false}
+    foreach($case in @(
+        @(@{Exists=$false;Hash='a';Modified='t'},@($jump)),
+        @(@{Exists=$true;Hash='b';Modified='t'},@($jump)),
+        @(@{Exists=$true;Hash='a';Modified='u'},@($jump)),
+        @($before,@()),
+        @($before,@(@{Path=$jump.Path;Written='b'}))
+    )){
+        try{$null=Assert-LocalState $before $case[0] @($jump) $case[1]; return $false}
+        catch {if($_.Exception.Message -notlike 'Real startup or jump-list state changed*'){throw}}
+    }
+    return $true
+}
+if(-not (Test-LocalStateVerdict $source) -or (Test-LocalStateVerdict $source.Replace('if(-not $unchanged -or $jumpChanges.Count)', 'if($false)'))){
+    throw 'Local state comparison did not distinguish a changed startup record or jump list.'
+}
 foreach($control in @(
+    @('LocalBefore', '$startupBefore=Startup-Fingerprint', '$startupBefore=$null'),
+    @('LocalBefore', '$jumpsBefore=@(Get-NocttyJumpList @(Jump-List-Files))', '$jumpsBefore=@()'),
+    @('IsolationRewrite', 'Write-IsolationReceipt $historyGuard $isolation', '$localStateFailure=$null;Write-IsolationReceipt $historyGuard $isolation'),
+    @('IsolationRewrite', 'if($historyFailure){throw $historyFailure}', '$historyFailure=$null;if($historyFailure){throw $historyFailure}'),
+    @('IsolationRewrite', 'Assert-HostedClipboardControl $fact $parentBefore $parentAfter', '$parentAfter=$fact.After;Assert-HostedClipboardControl $fact $parentBefore $parentAfter'),
     @('HistoryStart', 'Start-WindowsHarnessHistoryGuard -Harness ''direct-update-acceptance''', 'Start-WindowsHarnessHistoryGuard -Harness ''direct-update-acceptance'' -Paths $Run'),
     @('HistoryCheck', 'Assert-WindowsHarnessHistoryGuard -Guard $historyGuard', '$null'),
     @('HistoryCheck', 'throw $historyFailure', '$null'),
@@ -202,6 +244,9 @@ foreach($case in @(
     @('HostedOnly', '[void]([ref]$ephemeral)'),
     @('HostedOnly', '$script:ephemeral++'),
     @('IndirectWrite', 'Set-Variable ephemeral $true'),
+    @('IndirectWrite', '(Get-Variable ephemeral).Value=$true'),
+    @('IndirectWrite', '(gv ephemeral).Value=$true'),
+    @('IndirectWrite', 'set ephemeral $true'),
     @('IndirectWrite', 'New-Variable -Name ephemeral -Value $true -Force'),
     @('IndirectWrite', 'Write-Output $true -OutVariable ephemeral'),
     @('IndirectWrite', 'Write-Output $true -ov ephemeral'),

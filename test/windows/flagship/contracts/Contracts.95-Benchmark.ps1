@@ -52,6 +52,15 @@ foreach ($threshold in $thresholds) {
         throw 'Every benchmark threshold must pass the provenance check.'
     }
     . ([scriptblock]::Create($validator[0].Extent.Text))
+    # These shipped placeholders carry no machine baseline. Use the full
+    # field types so a future inactive baseline also gets validated.
+    $machineFields = @{
+        target='test'; os_build='test'; cpu_model='test'; physical_cores=1; logical_cores=1
+        gpu_name='test'; gpu_driver_version='test'; display_width_px=1; display_height_px=1
+        display_refresh_hz=60.0; display_dpi_scale_percent=100.0; power_state='test'
+        font_family='test'; font_size_pt=12.0; rows=1; cols=1; run_count=1; bytes=1; seed=1; idle_seconds=1
+    }
+    foreach ($entry in $thresholds) { $null = Test-BenchThreshold $entry $machineFields }
     $expected = [ordered]@{ rows = 45; font_size_pt = 12.5; target = 'noctty' }
     $fixture = '{"metric":"test","direction":"min","value":1,"source":"fixture","active":false,"provisional":false,"baseline":{"rows":45,"font_size_pt":12.5,"target":"noctty"}}'
     $threshold = $fixture | ConvertFrom-Json

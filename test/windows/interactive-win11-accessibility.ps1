@@ -5463,6 +5463,7 @@ try {
 
     [NocttyAccessibilityNative]::ResetNotificationCount()
     Send-AccessibilityChord -Keys @([uint16]0x11, [uint16]0x41) -Description 'select command palette query for unavailable outcome' -Process $process
+    Assert-AccessibilityInputOwner -Process $process -Description 'command palette unavailable query' -ExpectedFocusedHwnd $paletteQueryHwnd
     if (-not [NocttyAccessibilityNative]::SendUnicodeText($paletteUnavailableQuery)) {
         throw "SendInput failed for command palette unavailable query: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
     }

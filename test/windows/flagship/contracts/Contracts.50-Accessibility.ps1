@@ -62,6 +62,44 @@ if ($win32RuntimeText -notmatch '\bwin32_theme\.WindowThemeAdapter\.applyHost\s*
     $win32SettingsText -notmatch '\bwin32_theme\.WindowThemeAdapter\.applyNativeControl\s*\(') {
     throw 'Win32 host and Settings callers must use the shared WindowThemeAdapter interface.'
 }
+function Test-AccessibilitySendOwnership($Send) {
+    $expected = switch ($Send.Arguments[0].Extent.Text) {
+        '$command' { '$ExpectedFocusedHwnd' }
+        '$inactiveCommand' { '$inactiveTabHwnd' }
+        '$paletteUnavailableQuery' { '$paletteQueryHwnd' }
+        '$stressCommand' { '$leftPane.Hwnd' }
+        '$Keys' { '$ExpectedFocusedHwnd' }
+        default { return $false }
+    }
+    $statement = $Send
+    while ($statement.Parent -isnot [Management.Automation.Language.StatementBlockAst] -and
+           $statement.Parent -isnot [Management.Automation.Language.NamedBlockAst]) {
+        $statement = $statement.Parent
+        if ($null -eq $statement) { return $false }
+    }
+    $block = $statement.Parent
+    $index = $block.Statements.IndexOf($statement)
+    if ($index -lt 1 -or $statement -isnot [Management.Automation.Language.IfStatementAst] -or
+        $statement.Clauses[0].Item1.Extent.Text -cne ('-not ' + $Send.Extent.Text)) { return $false }
+    $prior = $block.Statements[$index - 1]
+    if ($prior -isnot [Management.Automation.Language.PipelineAst] -or $prior.PipelineElements.Count -ne 1) { return $false }
+    $owner = $prior.PipelineElements[0]
+    return $owner -is [Management.Automation.Language.CommandAst] -and
+        $owner.GetCommandName() -eq 'Assert-AccessibilityInputOwner' -and
+        (Get-CommandParameterArgument $owner 'Process')?.Extent.Text -eq '$Process' -and
+        (Get-CommandParameterArgument $owner 'ExpectedFocusedHwnd')?.Extent.Text -eq $expected
+}
+$textSends = @(Get-NamedMemberExpressions -Ast $accessibilityHarnessAst -Name SendUnicodeText -InvocationOnly)
+$chordHelper = @(Get-NamedFunctionDefinitions -Ast $accessibilityHarnessAst -Name Send-AccessibilityChord)
+if ($chordHelper.Count -ne 1) { throw 'Missing the chord input ownership helper.' }
+$chordSends = @(Get-NamedMemberExpressions -Ast $chordHelper[0].Body -Name SendChord -InvocationOnly)
+if ($textSends.Count -ne 5 -or $chordSends.Count -ne 1) { throw 'Unexpected accessibility input ownership sites.' }
+foreach ($send in $textSends + $chordSends) {
+    if (-not (Test-AccessibilitySendOwnership $send)) { throw "Missing input ownership check at line $($send.Extent.StartLineNumber)." }
+    $unguarded = [scriptblock]::Create('if ($true) { if (-not ' + $send.Extent.Text + ') { throw } }').Ast
+    $call = @(Get-NamedMemberExpressions -Ast $unguarded -Name $send.Member.Value -InvocationOnly)
+    if (Test-AccessibilitySendOwnership $call[0]) { throw 'An unguarded send passed the ownership check.' }
+}
 function Test-OutputMarkerOwnership($Body) {
     $owners = @(Get-NamedCommands -Ast $Body -Name 'Assert-AccessibilityInputOwner')
     $sends = @(Get-NamedMemberExpressions -Ast $Body -Name 'SendUnicodeText' -InvocationOnly)
@@ -120,9 +158,7 @@ Invoke-ContractTable -Contracts @(
         Description = 'settings dirty close never falls back to an inaccessible modal message box'
     }
 )
-if ($accessibilityHarnessText -notmatch 'ExpectedFocusedHwnd' -or
-    $accessibilityHarnessText -notmatch 'sustained output command'' -ExpectedFocusedHwnd \$leftPane\.Hwnd' -or
-    $accessibilityHarnessText -notmatch 'failed to remove terminal TextChanged handler') {
+if ($accessibilityHarnessText -notmatch 'failed to remove terminal TextChanged handler') {
     throw 'Accessibility input ownership and UIA cleanup must remain exact and fail closed.'
 }
 $settingsSourcePins = @(
