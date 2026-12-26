@@ -802,6 +802,12 @@ test "url regex Windows paths" {
             .input = "'C:\\Users\\O'Brien\\my tool.exe' is not recognized as an internal or external command",
             .expect = &.{"C:\\Users\\O'Brien\\my tool.exe"},
         },
+        // The apostrophe between word characters belongs to the name, so two
+        // single-quoted paths with no space between them read as one.
+        .{
+            .input = "'C:\\a b.txt'to'D:\\c d.txt'",
+            .expect = &.{"C:\\a b.txt'to'D:\\c d.txt"},
+        },
         .{ .input = "['C:\\a b.txt', 'C:\\c d.txt']", .expect = &.{ "C:\\a b.txt", "C:\\c d.txt" } },
         .{ .input = "open \"C:\\my docs\\a b.txt\" now", .expect = &.{"C:\\my docs\\a b.txt"} },
         .{ .input = "'.\\folder' is here", .expect = &.{".\\folder"} },
