@@ -2522,8 +2522,8 @@ test "semantic output capture asks the consumer to forget typed input on a scree
     try std.testing.expectEqualStrings("plain", other_modes.slice());
 }
 
-/// Send printable text as one run, as a release build's stream does. A Debug
-/// stream parses byte by byte, so `nextSlice` never sends a run in a test.
+/// Send exactly one run so these tests control the batch boundaries
+/// independently of how the stream splits its input.
 fn printRun(h: *TestStream, text: []const u8) !void {
     var cps: [256]u32 = undefined;
     var len: usize = 0;
@@ -2571,6 +2571,33 @@ test "semantic output capture prints in batches once it has omitted" {
     try std.testing.expect(batch.omitted_after);
 }
 
+test "semantic output capture records only what a run commits" {
+    var h: TestStream = undefined;
+    try h.init(std.testing.allocator, .{});
+    defer h.deinit(std.testing.allocator);
+
+    // Select G1 for GL, leaving G0 unchanged.
+    h.stream.nextSlice("\x1b)0\x0e");
+    h.stream.handler.semantic_output.begin(true);
+    try printRun(&h, "qx");
+    try std.testing.expectEqualStrings("─│", h.stream.handler.semantic_output.finish().slice());
+
+    // Select G0 again and map '#' through the British character set.
+    h.stream.nextSlice("\x0f\x1b(A");
+    h.stream.handler.semantic_output.begin(true);
+    try printRun(&h, "#");
+    try std.testing.expectEqualStrings("£", h.stream.handler.semantic_output.finish().slice());
+
+    // Even with wraparound a wide character cannot fit in one column.
+    h.term.fullReset();
+    try h.term.resize(std.testing.allocator, .{ .cols = 1, .rows = 4 });
+    h.stream.handler.semantic_output.begin(true);
+    try printRun(&h, "日a");
+    const batch = h.stream.handler.semantic_output.finish();
+    try std.testing.expectEqualStrings("a", batch.slice());
+    try std.testing.expect(!batch.omitted_after);
+}
+
 test "semantic output capture records a run as it records single prints" {
     const alloc = std.testing.allocator;
     const setups = [_][]const u8{
@@ -2597,6 +2624,8 @@ test "semantic output capture records a run as it records single prints" {
         batch: SemanticOutputCapture.Batch,
         screen: []const u8,
         x: usize,
+        y: usize,
+        pending_wrap: bool,
 
         fn init(setup: []const u8, text: []const u8, room: usize, as_run: bool) !@This() {
             var h: TestStream = undefined;
@@ -2615,6 +2644,8 @@ test "semantic output capture records a run as it records single prints" {
                 .batch = capture.finish(),
                 .screen = try h.term.plainString(std.testing.allocator),
                 .x = h.term.screens.active.cursor.x,
+                .y = h.term.screens.active.cursor.y,
+                .pending_wrap = h.term.screens.active.cursor.pending_wrap,
             };
         }
     };
@@ -2626,7 +2657,10 @@ test "semantic output capture records a run as it records single prints" {
         try std.testing.expectEqualStrings(single.batch.slice(), run.batch.slice());
         try std.testing.expectEqual(single.batch.omitted_after, run.batch.omitted_after);
         try std.testing.expectEqualStrings(single.screen, run.screen);
+        try std.testing.expectEqual(single.batch.reset_at, run.batch.reset_at);
         try std.testing.expectEqual(single.x, run.x);
+        try std.testing.expectEqual(single.y, run.y);
+        try std.testing.expectEqual(single.pending_wrap, run.pending_wrap);
     };
 }
 
