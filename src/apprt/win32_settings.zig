@@ -14016,14 +14016,23 @@ const dialog_test = struct {
         defer counts.deinit();
         var best: ?u32 = null;
         var best_count: u32 = 0;
+        const left: usize = @intCast(@max(0, rect.left));
+        const right = @min(capture.width, @as(usize, @intCast(@max(0, rect.right))));
+        if (left >= right) return null;
         var y = @max(0, rect.top);
         while (y < @min(rect.bottom, @as(i32, @intCast(capture.height)))) : (y += 1) {
-            var x = @max(0, rect.left);
-            while (x < @min(rect.right, @as(i32, @intCast(capture.width)))) : (x += 1) {
-                const pixel = capture.pixels[@as(usize, @intCast(y)) * capture.width + @as(usize, @intCast(x))] & 0xFFFFFF;
-                const entry = counts.getOrPut(pixel) catch return null;
-                if (!entry.found_existing) entry.value_ptr.* = 0;
-                entry.value_ptr.* += 1;
+            const start = @as(usize, @intCast(y)) * capture.width;
+            const row = capture.pixels[start + left .. start + right];
+            var x: usize = 0;
+            while (x < row.len) {
+                // Count a solid run at once. Visiting runs in raster order
+                // keeps the first colour to reach a tied count.
+                const pixel = row[x] & 0xFFFFFF;
+                const first = x;
+                x += 1;
+                while (x < row.len and row[x] & 0xFFFFFF == pixel) x += 1;
+                const entry = counts.getOrPutValue(pixel, 0) catch return null;
+                entry.value_ptr.* += @intCast(x - first);
                 if (entry.value_ptr.* > best_count) {
                     best_count = entry.value_ptr.*;
                     best = pixel;
@@ -28348,6 +28357,20 @@ test "win32_settings: keybinding help points to discoverability commands" {
     try std.testing.expect(std.mem.indexOf(u8, text, "+explain-config --keybind=<action>") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "keybind = ctrl+a>n=new_window") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "keybind = chain=goto_split:left") != null);
+}
+
+test "settings dominant colour counts clipped RGB runs and keeps the first to reach a tie" {
+    const expect = std.testing.expectEqual;
+    var pixels = [_]u32{ 1, 2, 0xff000002, 1 };
+    const capture: dialog_test.Capture = .{ .pixels = &pixels, .width = 4, .height = 1 };
+    const dominant = dialog_test.dominantColor;
+    // Colour 1 appears first, but colour 2 reaches two pixels first.
+    try expect(@as(?u32, 2), dominant(capture, .{ .left = -1, .top = -1, .right = 6, .bottom = 2 }));
+    try expect(@as(?u32, 1), dominant(capture, .{ .left = 0, .top = 0, .right = 2, .bottom = 1 }));
+    try expect(null, dominant(capture, .{ .left = 3, .top = 0, .right = 1, .bottom = 1 }));
+    try expect(null, dominant(capture, .{ .left = -3, .top = 0, .right = -1, .bottom = 1 }));
+    try expect(null, dominant(capture, .{ .left = 6, .top = 0, .right = 8, .bottom = 1 }));
+    try expect(null, dominant(capture, .{ .left = 0, .top = 0, .right = 4, .bottom = 0 }));
 }
 
 test "settings shows no light control in dark mode, and no dark one in light mode, at 100, 150, 200 and 300% DPI" {

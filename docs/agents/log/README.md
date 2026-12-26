@@ -94,7 +94,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `CSI >4;0m`, `CSI ?5522l`; cmd's PROMPT: `buildCmdPrompt`,
   `cmd_prompt_prefix`).
 - [terminal-core.md](terminal-core.md): `src/terminal/` (VT
-  parser limits, `PageList` and its page serials (`page_serial_epoch`,
+  parser limits, `Page.verifyIntegrity` and reference counts in `page.zig`,
+  `PageList` and its page serials (`page_serial_epoch`,
   `nodeIsValid`, the source renewal in `PageList.split`; the cursor page a
   resize holds, `resize_cursor_page`, and `discardResizeCursorPage`),
   `PageList.Node`'s
@@ -510,7 +511,8 @@ Each item names an area file and the paths and symbols its entries cover.
   (`win32/settings_patch.zig`, `FileEnd`, `patchProfileEdits`, `readLine`,
   `Line.skipped` and `setsKey`), the config line reader it shares
   with the loader (`cli/args.zig` `LineIterator.takes`, `read_failed`,
-  `Config.loadReader`), the keyboard pin in Settings dialog tests
+  `Config.loadReader`), colour checks in `dialog_test.dominantColor`,
+  the keyboard pin in Settings dialog tests
   (`TestingKeyboard.pinNone`), and the save path (`settingsSaveAndReload`,
   `patchOrAppendEdits` and its key matcher `settingsAssignmentKey`, save
   target, masked values, and the digest re-check

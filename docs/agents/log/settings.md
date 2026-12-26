@@ -30,6 +30,13 @@ See also:
 - In a test build the Settings save target without a `--config-file` (`App.settingsTargetPath`, through `edit.openPath`), the target it shows (`settingsTargetPathForDisplay`) and the All page's default file (`readConfigSource`) resolve only under the config home a test names (`file_load.test_config_root`), and fail without one, before `openPath` makes a folder; a Settings test that saves to the default target names that root, as the save fixture names its file with `cli_config_override_path`. A test build also has user theme directories only under that root, so a settings_patch.zig test that finds a theme by name names it (its theme test once pointed `XDG_CONFIG_HOME` there): the 2026-11-22 TEST-CONFIG-ROOT-01 entry in config.md.
 - A Settings save's checks and reads (`settingsFileProbe`, `save_target.read` and the hard-link rewrite in `writeOver`) open once, so a config another handle holds, or one left pending delete, fails the save at once: the 2026-11-27 ZIG017-SHARING-ONCE-01 entry in build-release-ci.md.
 
+- 2026-12-19: The Settings dark/light DPI test spent most of its CPU time in
+  `dialog_test.dominantColor` in `win32_settings.zig`. Counting solid RGB runs
+  cut the time inside the checker from 18–23 s to 1.6–2.6 s in two Windows
+  Debug trials over the same 2,054 rectangles. Keep visiting every pixel in
+  raster order and mask off alpha before comparing. The first colour to
+  **reach** the winning count wins a tie. For 1, 2, 2, 1 that is 2. Changing
+  the winner on equality failed the tie test and a randomized comparison.
 - 2026-12-13: Profiles list saves. This qualifies 2026-12-12 SETTINGS-KEY-MATCH-01 (#796), item (2), and 2026-11-01 PROFILE-EDITOR, item (5), both below. The loader's length check now covers list edits as well as the profile fields parsed by `readLine`.
   - The old `setsKey` already called `LineIterator.takes`, but the patcher had stripped the CR of a CRLF first. A 4,094-byte assignment followed by `\r\r\n` then looked like the accepted 4,095-byte case. The loader counted 4,096 bytes before the LF and skipped it. With the fix reverted, both `profile-list` tests failed the byte comparison. The save lost a skipped `profile-order` line before a readable one, and the patcher replaced a skipped `profile-hidden` clear where it should have appended a new block.
   - In `win32/settings_patch.zig`, `patchProfileEdits` records `Line.skipped` from `LineIterator.takes` on the original segment, every CR included. `setsKey` consults that decision before matching a list key. Only lines the loader reads can be removed or determine where the new block goes.
