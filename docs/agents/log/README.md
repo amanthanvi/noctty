@@ -693,7 +693,10 @@ Each item names an area file and the paths and symbols its entries cover.
   claims about behaviour.
 - [test-harnesses.md](test-harnesses.md): writing or running
   `test/windows/` harnesses (hidden desktops, the foreground, sandboxes, the
-  interactive composite, the flagship contracts, the renderer parity harness
+  interactive composite, the flagship contracts, isolation checks in
+  `direct-update-contract.ps1` and
+  `flagship/contracts/Contracts.98-ConptyReplyPath.ps1` using
+  `Get-HarnessGuardWrites` in `harness-guard-writes.ps1`, the renderer parity harness
   `test/windows/renderer/Invoke-RendererParity.ps1`, `bench-windows.ps1`'s
   `ForceForeground` and render-trace snapshots, its per-copy frame-pacing
   harness (`-Metric frame-pacing`, `test/windows/bench-frame-pacing.ps1`,
