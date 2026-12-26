@@ -361,6 +361,8 @@ const shell_audit_warn_interval_ms: u64 = 60 * std.time.ms_per_s;
 /// Longer than a discovery can take when it works (two 1.5 s wsl.exe
 /// timeouts and the SSH config read budget).
 const profile_discovery_abandon_ms: u64 = 10 * std.time.ms_per_s;
+const profile_retry_burst = 3;
+const profile_retry_interval_ms: u64 = 15 * std.time.ms_per_s;
 
 /// How long a cold `-ToastActivated` start waits for COM's `Activate`. COM
 /// calls it as soon as the class object is registered; the wait only bounds
@@ -494,6 +496,15 @@ test "a rate-limited warning logs once per interval and counts the rest" {
     try std.testing.expectEqual(@as(?u32, null), warning.take(60_999, 60_000));
     try std.testing.expectEqual(@as(?u32, 2), warning.take(61_000, 60_000));
     try std.testing.expectEqual(@as(?u32, null), warning.take(61_001, 60_000));
+}
+
+/// Whether `next` lists fewer profiles of some kind than `shown` does.
+fn profilesShrink(shown: ?[]const windows_shell.Profile, next: []const windows_shell.Profile) bool {
+    var more = std.EnumArray(windows_shell.ProfileKind, isize).initFill(0);
+    for (shown orelse return false) |profile| more.getPtr(profile.kind).* += 1;
+    for (next) |profile| more.getPtr(profile.kind).* -= 1;
+    for (more.values) |count| if (count > 0) return true;
+    return false;
 }
 
 fn nextTabInspectorVisible(active_tab_has_inspector: bool, mode: apprt.action.Inspector) bool {
@@ -847,6 +858,8 @@ pub const App = struct {
     /// Numbers each worker, so a late result from an abandoned one leaves the
     /// running state and watchdog of the attempt that replaced it alone.
     profile_discovery_attempt: u64 = 0,
+    /// The time up to which `profileRetryDue` has given retries out.
+    profile_retries_spent_until_ms: u64 = 0,
     /// The never-shown top-level window that answers end-session messages
     /// (`createLifecycleWindow`); null if it could not be made.
     lifecycle_hwnd: ?HWND = null,
@@ -1835,8 +1848,8 @@ pub const App = struct {
                             const host = self.registry.hosts.items[0];
                             if (host.profiles != null and host.profiles_complete) {
                                 jump_list.completeStartupProfileDiscovery();
-                            } else {
-                                self.startProfileDiscovery();
+                            } else if (host.profiles == null or self.profileRetryDue(sys.GetTickCount64())) {
+                                _ = self.startProfileDiscovery(true);
                             }
                         }
                         continue;
@@ -1875,7 +1888,7 @@ pub const App = struct {
                 if (threadTimerFired(&msg, self.profile_discovery_watchdog_id)) {
                     self.stopProfileDiscoveryWatchdog();
                     const pending = if (self.jump_list) |*jump_list| jump_list.startupProfileDiscoveryPending() else false;
-                    if ((pending or self.anyHostRequestedProfiles()) and self.registry.hosts.items.len > 0) self.startProfileDiscovery();
+                    if ((pending or self.anyHostRequestedProfiles()) and self.registry.hosts.items.len > 0) _ = self.startProfileDiscovery(true);
                     continue;
                 }
             }
@@ -3803,9 +3816,11 @@ pub const App = struct {
     /// waits for each (up to 1.5 s apiece), which held the UI thread about
     /// 90 ms half a second after start-up here. Like the update check, the
     /// worker is detached and borrows nothing from the App, so quitting never
-    /// waits for it; its result arrives as WM_WINHOSTTY_PROFILES.
-    pub fn startProfileDiscovery(self: *App) void {
-        const delivery = self.delivery orelse return self.discoverStartupProfilesNow();
+    /// waits for it; its result arrives as WM_WINHOSTTY_PROFILES. True when
+    /// a worker runs it. With none to run it, `or_here` runs it on this
+    /// thread; without `or_here` nothing runs.
+    pub fn startProfileDiscovery(self: *App, or_here: bool) bool {
+        const delivery = self.delivery orelse return self.discoverWithoutWorker(or_here);
         const now_ms = sys.GetTickCount64();
         if (delivery.profiles_running.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
             // Running, or its result is still queued. A worker can hang for
@@ -3813,15 +3828,15 @@ pub const App = struct {
             // end of `wsl.exe -l -q`'s stdout pipe, and its drain then never
             // ends. Give up on it then; the generation keeps a late result
             // from doing harm.
-            if (now_ms -| self.profile_discovery_started_ms < profile_discovery_abandon_ms) return;
+            if (now_ms -| self.profile_discovery_started_ms < profile_discovery_abandon_ms) return true;
             log.warn("profile discovery worker unfinished after {d} ms; starting another", .{profile_discovery_abandon_ms});
         }
         // The worker may outlive the App, so it gets its own copy of the
         // user profiles, from the allocator it frees them with.
         var user = windows_shell.UserProfiles.init(std.heap.page_allocator, &self.config) catch |err| {
             delivery.profiles_running.store(false, .release);
-            log.warn("profile discovery thread unavailable; discovering on the UI thread err={}", .{err});
-            return self.discoverStartupProfilesNow();
+            log.warn("profile discovery thread unavailable err={}", .{err});
+            return self.discoverWithoutWorker(or_here);
         };
         self.profile_discovery_started_ms = now_ms;
         self.profile_discovery_attempt +%= 1;
@@ -3836,13 +3851,33 @@ pub const App = struct {
             user.deinit();
             delivery.release();
             delivery.profiles_running.store(false, .release);
-            log.warn("profile discovery thread unavailable; discovering on the UI thread err={}", .{err});
-            return self.discoverStartupProfilesNow();
+            log.warn("profile discovery thread unavailable err={}", .{err});
+            return self.discoverWithoutWorker(or_here);
         };
         thread.detach();
         self.stopProfileDiscoveryWatchdog();
         const timer_id = sys.SetTimer(null, 0, @intCast(profile_discovery_abandon_ms + std.time.ms_per_s), null);
         if (timer_id != 0) self.profile_discovery_watchdog_id = timer_id;
+        return true;
+    }
+
+    /// Whether a discovery may start for a list that is incomplete: three at
+    /// once, which heals a list that was slow once, then one per interval.
+    /// The jump list's retries, a directory report and the menu or palette
+    /// opening all ask, so a slow file costs at most seven in any minute.
+    /// One that is running is joined, which starts nothing and costs none.
+    pub fn profileRetryDue(self: *App, now_ms: u64) bool {
+        if (self.delivery) |delivery| if (delivery.profiles_running.load(.acquire)) return true;
+        const spent_until = @max(self.profile_retries_spent_until_ms, now_ms);
+        if (spent_until - now_ms > (profile_retry_burst - 1) * profile_retry_interval_ms) return false;
+        self.profile_retries_spent_until_ms = spent_until + profile_retry_interval_ms;
+        return true;
+    }
+
+    /// No worker can run a discovery: `here` runs it on this thread.
+    fn discoverWithoutWorker(self: *App, here: bool) bool {
+        if (here) self.discoverStartupProfilesNow();
+        return false;
     }
 
     fn stopProfileDiscoveryWatchdog(self: *App) void {
@@ -3885,7 +3920,7 @@ pub const App = struct {
         if (completion.generation != self.profiles_generation) {
             // A list was applied or dropped since this one started. The
             // jump list re-arms its timer; a host that asked starts over.
-            if (self.anyHostRequestedProfiles()) self.startProfileDiscovery();
+            if (self.anyHostRequestedProfiles()) _ = self.startProfileDiscovery(true);
             return;
         }
         const discovery = completion.result catch |err| {
@@ -3902,8 +3937,13 @@ pub const App = struct {
             host.profiles_requested = false;
             const had_profiles = host.profiles != null;
             // An incomplete list (a probe timed out, the SSH config was
-            // busy) does not replace a complete one.
-            if (!discovery.complete and host.profiles_complete) {
+            // busy or slow) does not replace a complete one, nor one with
+            // more profiles of some kind: a busy retry reads no SSH host,
+            // and one whose WSL listing times out no distribution.
+            // shortcut: drops the whole list, with what it found new, and
+            // keeps a removed profile, until a complete list or one that
+            // shrinks no kind; merge by kind.
+            if (!discovery.complete and (host.profiles_complete or profilesShrink(host.profiles, discovery.profiles))) {
                 if (host != self.profiles_requesting_host) host.profilesArrived(had_profiles);
                 continue;
             }
@@ -3941,7 +3981,7 @@ pub const App = struct {
 
     /// `AppHandle.findAllProfiles`: the Profiles page needs the whole list to
     /// move or hide a profile, and no window has it (a discovery ended
-    /// without it: a probe timed out, the SSH config was busy). The first
+    /// without it: a probe or the SSH config read ran out of time). The first
     /// window asks the discovery worker again, unless it is waiting for one;
     /// the list reaches the page through `profilesChanged`. A window that
     /// has the whole list already is read at once.

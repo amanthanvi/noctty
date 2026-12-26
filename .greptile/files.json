@@ -279,6 +279,7 @@
       "scope": [
         "src/global.zig",
         "src/config/windows_shell.zig",
+        "src/config/windows_ssh_hosts.zig",
         "src/termio/Exec.zig",
         "src/termio/wsl_env.zig",
         "src/apprt/win32_terminfo.zig",
