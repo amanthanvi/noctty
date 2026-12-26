@@ -389,7 +389,6 @@ fn encodeRecentStateAlloc(
         .profile_events = profile_events,
     }, .{
         .whitespace = .minified,
-        .emit_null_optional_fields = false,
     }, &out.writer);
     if (out.written().len > max_state_bytes) return error.StateTooLarge;
     return try out.toOwnedSlice();
