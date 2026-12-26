@@ -1114,6 +1114,7 @@ pub fn applySplitWorkingDirectoryFromSource(
     app: *App,
     config: *configpkg.Config,
     source: *Surface,
+    directory_pinned: bool,
 ) !bool {
     if (!config.@"split-inherit-working-directory") return false;
 
@@ -1127,6 +1128,9 @@ pub fn applySplitWorkingDirectoryFromSource(
     };
 
     const candidate = splitWorkingDirectoryCandidate(live_pwd, source.pwd) orelse {
+        // A profile reloaded since the source launched can now name a
+        // directory. Only an actual report from the source overrides it.
+        if (directory_pinned) return false;
         // A WSL shell that reports no directory started in the Linux home or
         // the directory its `wsl.exe` line names. Home gives both again.
         for ([_]?configpkg.Command{ source.launch_command, config.command }) |command| {

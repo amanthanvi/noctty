@@ -1754,6 +1754,50 @@ test "win32 ssh split and session state drop remote cwd" {
     try std.testing.expect(layout.nodes[0].pane.cwd == null);
 }
 
+test "win32 session and layout keep a Visual Studio retry through a split with an SSH default" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const launch = configpkg.pane_launch;
+    const alloc = std.testing.allocator;
+    const key = "vs:6bb7cfd9:cmd";
+    var cfg = try launch.fixtures.loadWith(alloc, "default-profile = ssh:prod\n", .{ .ssh = true });
+    defer cfg.deinit();
+    try std.testing.expect(launch.defaultProfile(&cfg).?.kind == .ssh);
+    var missing: launch.fixtures.Context = .{ .window = &.{}, .complete = false, .shell_host = .{ .visual_studio_answers = false } };
+    var split = cfg.shallowClone(alloc);
+    defer split.deinit();
+    const stamp = try launch.prepare(&split, .{ .split = key }, &missing);
+    try std.testing.expect(!stamp.ssh);
+    try std.testing.expectEqualStrings(launch.fixtures.Context.automatic_argv[0], split.command.?.direct[0]);
+    const saved_key = try alloc.dupeSentinel(u8, stamp.key orelse return error.TestUnexpectedResult, 0);
+    defer alloc.free(saved_key);
+    var surface: Surface = undefined;
+    surface.launch_profile_key = saved_key;
+    surface.pwd = null;
+    surface.title_override = null;
+    surface.tab_title_override = null;
+    var tab = try Tab.init(alloc, 1, &surface);
+    defer tab.deinit();
+    for ([_]App.SnapshotScope{ .session, .layout }) |scope| {
+        var budget: usize = 0;
+        surface.launched_ssh = stamp.ssh;
+        const saved = try App.buildSessionLayout(alloc, &tab, scope, 0, &budget);
+        defer alloc.free(saved.nodes);
+        const profile = saved.nodes[0].pane.profile orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(key, profile);
+        var recovered: launch.fixtures.Context = .{ .window = &.{}, .complete = false };
+        var pane = cfg.shallowClone(alloc);
+        defer pane.deinit();
+        const restored = try launch.prepare(&pane, .{ .restored = profile }, &recovered);
+        try std.testing.expect(!restored.ssh and restored.user != null);
+        try std.testing.expectEqualStrings(key, restored.key orelse "");
+
+        surface.launched_ssh = true;
+        const remote = try App.buildSessionLayout(alloc, &tab, scope, 0, &budget);
+        defer alloc.free(remote.nodes);
+        try std.testing.expect(remote.nodes[0].pane.profile == null);
+    }
+}
+
 test "win32 session and layout snapshots drop network and device cwds" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 

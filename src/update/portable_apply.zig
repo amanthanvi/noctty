@@ -1571,6 +1571,16 @@ test "portable rollback succeeds when the swap failed on a file held without del
         try std.testing.expectError(error.PortableUpdateReplaceFailed, rollback(alloc, install_root, backup_root, displaced_root));
         try tmp.dir.access(std.testing.io, "install/share/untouched", .{});
     }
+    // A read failure is not a mismatch. This handle permits deletion, so
+    // the empty directory also catches a delete-and-copy recovery attempt.
+    {
+        const path = try std.fs.path.join(alloc, &.{ install_root, "share", "theme.txt" });
+        defer alloc.free(path);
+        const unreadable = try win32_sys.HeldFile.hold(path, .deny_read);
+        defer unreadable.release();
+        try std.testing.expectError(error.FileBusy, rollback(alloc, install_root, backup_root, displaced_root));
+        try tmp.dir.access(std.testing.io, "install/share/untouched", .{});
+    }
     const theme = try Hold.open(install_root, "share\\theme.txt");
     defer std.os.windows.CloseHandle(theme);
     // Rollback leaves the untouched, still held files alone and restores the

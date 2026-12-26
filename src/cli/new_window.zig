@@ -256,22 +256,10 @@ fn runArgsWithPerform(
     }
 
     if (!opts._working_directory_seen and !hasLaunchLayoutArgument(opts._arguments.items)) {
-        const alloc = opts._arena.?.allocator();
         const cwd: std.Io.Dir = .cwd();
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const wd = buf[0..try cwd.realPathFile(global.io(), ".", &buf)];
-        // The user did not ask for this directory, so one the running instance
-        // refuses is left out rather than costing them the window.
-        if (working_directory.allowed(wd)) {
-            // This should be inserted at the beginning of the list, just in case `-e` was used.
-            try opts._arguments.insert(alloc, 0, try alloc.printSentinel(
-                "--working-directory={s}",
-                .{wd},
-                0,
-            ));
-        } else {
-            try stderr.writeAll("Not passing the current directory: it is not on a local drive.\n");
-        }
+        try prependImplicitDirectory(&opts, wd, stderr);
     }
 
     var arena = ArenaAllocator.init(alloc_gpa);
@@ -297,6 +285,34 @@ fn runArgsWithPerform(
 
     try stderr.print("+new-window could not find or start a matching noctty instance.\n", .{});
     return 5;
+}
+
+/// Omit an implicit directory that would make the instance refuse the
+/// request. Insert an accepted one before any command introduced by -e.
+fn prependImplicitDirectory(opts: *Options, wd: []const u8, stderr: *std.Io.Writer) !void {
+    if (!working_directory.allowed(wd)) {
+        return stderr.writeAll("Not passing the current directory: it is not on a local drive.\n");
+    }
+    const alloc = opts._arena.?.allocator();
+    try opts._arguments.insert(alloc, 0, try alloc.printSentinel("--working-directory={s}", .{wd}, 0));
+}
+
+test "automation-new-window skips an implicit network directory and keeps the command" {
+    var opts: Options = .{ ._io = std.testing.io, ._arena = .init(std.testing.allocator) };
+    defer opts.deinit();
+    try opts._arguments.appendSlice(opts._arena.?.allocator(), &.{ "-e", "example.exe" });
+    var stderr: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stderr.deinit();
+    try prependImplicitDirectory(&opts, "\\\\server\\share", &stderr.writer);
+    try std.testing.expectEqualStrings("Not passing the current directory: it is not on a local drive.\n", stderr.written());
+    try std.testing.expectEqual(@as(usize, 2), opts._arguments.items.len);
+    stderr.clearRetainingCapacity();
+    try prependImplicitDirectory(&opts, "D:\\work", &stderr.writer);
+    try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
+    try std.testing.expectEqual(@as(usize, 3), opts._arguments.items.len);
+    try std.testing.expectEqualStrings("--working-directory=D:\\work", opts._arguments.items[0]);
+    try std.testing.expectEqualStrings("-e", opts._arguments.items[1]);
+    try std.testing.expectEqualStrings("example.exe", opts._arguments.items[2]);
 }
 
 fn performNewWindow(

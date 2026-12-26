@@ -173,9 +173,10 @@ if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
 
       if [[ -n "$ssh_hostname" ]]; then
         builtin local ssh_target="$ssh_hostname"
-        # Each port can be a different machine, so the cache keeps one that
-        # is not 22 as a suffix.
-        if [[ -n "$ssh_port" && "$ssh_port" != 22 ]]; then
+        # A bare host matches every port in +ssh-cache. Without a user,
+        # name even the default port so a different server cannot match.
+        ssh_port=${ssh_port:-22}
+        if [[ -z "$ssh_user" || "$ssh_port" != 22 ]]; then
           [[ "$ssh_target" == *:* ]] && ssh_target="[${ssh_target}]"
           ssh_target="${ssh_target}:${ssh_port}"
         fi

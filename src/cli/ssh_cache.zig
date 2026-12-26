@@ -751,8 +751,8 @@ test "+ssh-cache answers the shell wrappers' call forms" {
     // `noctty +ssh-cache <target>` and take exit 0 as cached, and after an
     // install `noctty +ssh-cache --add=<target>`; PowerShell runs the first
     // and reads $LASTEXITCODE. A target is `user@hostname` from `ssh -G`, or
-    // the bare hostname when it names no user (bash, PowerShell), with the
-    // port as a suffix when it is not 22.
+    // host:port when it names no user (bash, PowerShell). With a user,
+    // only a non-default port is included.
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;
@@ -770,7 +770,12 @@ test "+ssh-cache answers the shell wrappers' call forms" {
     var stderr: std.Io.Writer.Allocating = .init(alloc);
     defer stderr.deinit();
 
-    const targets = [_][]const u8{ "user@example.com", "example.org", "user@2001:db8::1" };
+    // Each query must miss before its add, including a userless default
+    // port query after another server on the same host was cached.
+    const targets = [_][]const u8{
+        "user@example.com", "alice@example.org:2222",  "example.org:22",
+        "user@2001:db8::1", "user@[2001:db8::2]:2222", "[2001:db8::2]:22",
+    };
     for (targets) |target| {
         const query = try alloc.print("+ssh-cache {s}", .{target});
         defer alloc.free(query);

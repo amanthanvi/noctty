@@ -4233,9 +4233,11 @@ pub const SettingsWindow = struct {
         replacement_owned = false;
 
         for (transaction.entries) |entry| {
-            if (entry.dirty or entry.conflict) continue;
+            // A reload can return to the transaction baseline after the
+            // user typed a converging value and then edited it again.
+            if (entry.conflict) continue;
             setSettingValue(original, entry.current);
-            setSettingValue(pending, entry.current);
+            if (!entry.dirty) setSettingValue(pending, entry.current);
         }
         // The reload replaced the live config, so the drafts are previewed
         // again, floored like the keystrokes that made them.
@@ -19651,9 +19653,57 @@ test "settings a long origin note is shortened, and the field's label keeps its 
     }.body);
 }
 
-test "settings Save leaves a converged field alone after the file changes back" {
+test "settings disk verdict follows a second reload after a converging edit" {
+    const app = @import("win32.zig");
+    const alloc = std.testing.allocator;
+    var disk = try Config.default(alloc);
+    defer disk.deinit();
+    disk.@"font-size" = 12;
+    var settings: SettingsWindow = .{
+        .handle = modelOnlyHandle(),
+        .current = try disk.clone(alloc),
+        .original = try disk.clone(alloc),
+        .pending = try disk.clone(alloc),
+    };
+    defer settings.clearPending();
+    settings.initTransaction();
+    const original = &settings.original.?;
+    const pending = &settings.pending.?;
+    pending.@"font-size" = 16;
+    settings.trackFieldEdit(.font_size);
+    disk.@"font-size" = 18;
+    settings.externalConfigChanged(&disk, 100);
+    try std.testing.expect(settings.hasConflict(.font_size));
+    pending.@"font-size" = 18;
+    settings.trackFieldEdit(.font_size);
+    try std.testing.expect(!settings.hasPendingChanges());
+    disk.@"font-size" = 12;
+    const clean = app.settingsUserEditedKeys(original, pending);
+    try std.testing.expect(!clean.isSet(@backingInt(Config.Key.@"font-size")));
+    try std.testing.expect(!try app.settingsDiskVerdict(alloc, null, original, pending, &disk, .{}, clean));
+
+    pending.@"font-size" = 16;
+    settings.trackFieldEdit(.font_size);
+    settings.externalConfigChanged(&disk, 101);
+    try std.testing.expect(!settings.hasConflict(.font_size));
+    try std.testing.expectEqual(@as(f32, 16), pending.@"font-size");
+    pending.@"font-size" = 18;
+    settings.trackFieldEdit(.font_size);
+    const edited = app.settingsUserEditedKeys(original, pending);
+    try std.testing.expect(edited.isSet(@backingInt(Config.Key.@"font-size")));
+    try std.testing.expect(!try app.settingsDiskVerdict(alloc, null, original, pending, &disk, .{}, edited));
+    disk.@"font-size" = 14;
+    try std.testing.expect(try app.settingsDiskVerdict(alloc, null, original, pending, &disk, .{}, edited));
+}
+
+test "settings Save compares a converged field with the last reload when the file changes back" {
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
+            try check(false);
+            try check(true);
+        }
+
+        fn check(reload: bool) !void {
             const alloc = std.testing.allocator;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -19677,15 +19727,27 @@ test "settings Save leaves a converged field alone after the file changes back" 
             typeInto(size, "18");
             try std.testing.expect(!settings.hasPendingChanges());
 
-            // Disk is back at 12 without a further reload. Only the cursor
-            // edit belongs in the patch, even though 12 was our first read.
+            // Without another reload only the cursor edit belongs in the
+            // patch. With one, typing 18 again is a new edit against 12.
+            if (reload) {
+                typeInto(size, "20");
+                fixture.config.@"font-size" = 12;
+                settings.externalConfigChanged(&fixture.config, 101);
+                try std.testing.expect(!settings.hasConflict(.font_size));
+                try std.testing.expectEqual(@as(f32, 20), settings.pending.?.@"font-size");
+                typeInto(size, "18");
+                try std.testing.expect(settings.hasPendingChanges());
+            }
             settings.pending.?.@"cursor-style" = .underline;
             settings.trackFieldEdit(.cursor_style);
             settings.save();
             try std.testing.expectEqual(@as(u32, 1), fixture.saved);
             const saved = try tmp.dir.readFileAlloc(std.testing.io, "noctty.conf", alloc, .limited(1024));
             defer alloc.free(saved);
-            try std.testing.expectEqualStrings("  font-size=12\ncursor-style = underline\n", saved);
+            try std.testing.expectEqualStrings(if (reload)
+                "  font-size = 18\ncursor-style = underline\n"
+            else
+                "  font-size=12\ncursor-style = underline\n", saved);
         }
     }.body);
 }
@@ -28472,15 +28534,18 @@ test "win32_settings: font-family edit text builds repeatable list" {
     // when another is added after it.
     var source: Config.RepeatableString = .{};
     try source.parseCLI(arena.allocator(), "Alpha, Beta");
+    try source.parseCLI(arena.allocator(), "Alpha\", Beta");
+    try source.parseCLI(arena.allocator(), " \"A\" ");
     var buf: [64]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buf);
     try field_model.writeFontFamiliesForEdit(&writer, source);
     try writer.writeAll(", Cascadia Code");
-    try testing.expectEqualStrings("\"Alpha, Beta\", Cascadia Code", writer.buffered());
+    try testing.expectEqualStrings("\"Alpha, Beta\", \"Alpha\"\", Beta\", \" \"\"A\"\" \", Cascadia Code", writer.buffered());
     const edited = try parseFontFamilyEditText(arena.allocator(), writer.buffered());
-    try testing.expectEqual(@as(usize, 2), edited.list.items.len);
-    try testing.expectEqualStrings("Alpha, Beta", edited.list.items[0]);
-    try testing.expectEqualStrings("Cascadia Code", edited.list.items[1]);
+    try testing.expectEqual(source.list.items.len + 1, edited.list.items.len);
+    for (source.list.items, 0..) |name, i| try testing.expectEqualStrings(name, edited.list.items[i]);
+    try testing.expectEqualStrings("Cascadia Code", edited.list.items[3]);
+    try testing.expectError(error.InvalidValue, parseFontFamilyEditText(arena.allocator(), "\"Alpha\"x, Beta"));
     try testing.expectError(error.InvalidValue, parseFontFamilyEditText(arena.allocator(), "\"Alpha, Beta"));
 }
 

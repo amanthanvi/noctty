@@ -1147,6 +1147,9 @@ pub const ProfileDiscovery = struct {
     /// A later Visual Studio or SSH failure cannot make a missing WSL
     /// distribution eligible for a direct launch.
     wsl_complete: bool = false,
+    /// Session discovery omits SSH, so only Visual Studio can make the
+    /// stages after WSL incomplete there.
+    later_complete: bool = false,
 
     pub fn completeForKey(complete: bool, wsl_complete: bool, key: []const u8) bool {
         return complete or (wsl_complete and std.ascii.startsWithIgnoreCase(std.mem.trim(u8, key, &std.ascii.whitespace), "wsl:"));
@@ -1218,9 +1221,9 @@ pub fn discoverProfiles(
         order_hint,
         &complete,
     );
-    const wsl_complete = complete;
-    const profiles = try appendLaterProfiles(alloc, shell_profiles, user, SystemStages{ .include_ssh_hosts = include_ssh_hosts }, &complete);
-    return .{ .profiles = profiles, .complete = complete, .wsl_complete = wsl_complete };
+    var later_complete = true;
+    const profiles = try appendLaterProfiles(alloc, shell_profiles, user, SystemStages{ .include_ssh_hosts = include_ssh_hosts }, &later_complete);
+    return .{ .profiles = profiles, .complete = complete and later_complete, .wsl_complete = complete, .later_complete = later_complete };
 }
 
 /// The stages after the detected local shells, in the picker's order: the
@@ -4377,13 +4380,15 @@ fn prepareWslDirect(
     // the Linux command. The pane's directory replaces theirs; with none,
     // theirs stays. wsl.exe takes a `~` only as its first word and refuses
     // `--cd=<dir>`, so both become `--cd <dir>`. The last `--cd` wins, so
-    // the one for `~` goes first and gives way to a directory the line names.
+    // a leading home shorthand gives way to a directory the line names.
     var rest = argv[1..];
+    if (rest.len != 0 and std.mem.eql(u8, rest[0], "~")) {
+        if (target_cwd == null) try args.appendSlice(alloc, &.{ "--cd", "~" });
+        rest = rest[1..];
+    }
     while (wslOptionLen(rest)) |len| {
         if (target_cwd == null or !isWslDirectoryOption(rest[0])) {
-            if (std.mem.eql(u8, rest[0], "~"))
-                try args.insertSlice(alloc, 1, &.{ "--cd", "~" })
-            else if (std.mem.startsWith(u8, rest[0], "--cd="))
+            if (std.mem.startsWith(u8, rest[0], "--cd="))
                 try args.appendSlice(alloc, &.{ "--cd", rest[0]["--cd=".len..] })
             else
                 try args.appendSlice(alloc, rest[0..len]);
@@ -4396,12 +4401,10 @@ fn prepareWslDirect(
 
 /// How many words the `wsl.exe` option that starts `args` takes, its value
 /// included. Null where the Linux command starts: at `--`, `-e` or `--exec`,
-/// or at the first word that is no option. A bare `~` counts as an option,
-/// the old way to write `--cd ~`.
+/// or at the first word that is no option. The caller handles a leading ~.
 fn wslOptionLen(args: []const [:0]const u8) ?usize {
     if (args.len == 0) return null;
     const arg = args[0];
-    if (std.mem.eql(u8, arg, "~")) return 1;
     if (arg.len == 0 or arg[0] != '-' or std.mem.eql(u8, arg, "--") or
         std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--exec")) return null;
     for ([_][]const u8{ "-d", "--distribution", "--distribution-id", "-u", "--user", "--cd", "--shell-type" }) |option| {
@@ -4415,6 +4418,7 @@ fn wslOptionLen(args: []const [:0]const u8) ?usize {
 pub fn wslNamesDirectory(command: Command) bool {
     if (!isWslCommand(command)) return false;
     var rest = command.direct[1..];
+    if (rest.len != 0 and std.mem.eql(u8, rest[0], "~")) return true;
     while (wslOptionLen(rest)) |len| {
         if (isWslDirectoryOption(rest[0])) return true;
         rest = rest[len..];
@@ -5228,7 +5232,7 @@ fn isExecutableName(path: []const u8, exe: []const u8) bool {
 
 /// Whether a `wsl.exe` option picks the directory WSL starts in.
 fn isWslDirectoryOption(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "~") or std.mem.eql(u8, arg, "--cd") or std.mem.startsWith(u8, arg, "--cd=");
+    return std.mem.eql(u8, arg, "--cd") or std.mem.startsWith(u8, arg, "--cd=");
 }
 
 const isWindowsUriPath = internal_os.path.isWindowsUriPath;
@@ -7075,7 +7079,7 @@ test "prepareCommand replaces the directory in wsl.exe's options only with one t
         .{
             .argv = &.{ "wsl.exe", "-u", "root", "~", "tool", "--cd", "/x", "~" },
             .cwd = "D:\\work",
-            .want = &.{ exe, "--cd", "/mnt/d/work", "-u", "root", "tool", "--cd", "/x", "~" },
+            .want = &.{ exe, "--cd", "/mnt/d/work", "-u", "root", "~", "tool", "--cd", "/x", "~" },
         },
         // The line's own directory wins over home, and stays with none.
         .{
@@ -7095,12 +7099,17 @@ test "prepareCommand replaces the directory in wsl.exe's options only with one t
         },
         .{
             .argv = &.{ "wsl.exe", "-d", "Ubuntu", "~" },
-            .want = &.{ exe, "--cd", "~", "-d", "Ubuntu" },
+            .want = &.{ exe, "-d", "Ubuntu", "~" },
         },
-        // wsl.exe obeys the last `--cd`, so /srv wins on both lines.
+        .{
+            .argv = &.{ "wsl.exe", "-d", "Ubuntu", "~", "--cd", "/x" },
+            .home = true,
+            .want = &.{ exe, "--cd", "~", "-d", "Ubuntu", "~", "--cd", "/x" },
+        },
+        // A nonleading ~ starts the child command. A leading one names home.
         .{
             .argv = &.{ "wsl.exe", "--cd", "/srv", "~", "-d", "Ubuntu" },
-            .want = &.{ exe, "--cd", "~", "--cd", "/srv", "-d", "Ubuntu" },
+            .want = &.{ exe, "--cd", "/srv", "~", "-d", "Ubuntu" },
         },
         .{
             .argv = &.{ "wsl.exe", "~", "--cd=/srv", "-d", "Ubuntu" },

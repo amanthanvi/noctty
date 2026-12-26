@@ -86,6 +86,7 @@ pub const Source = struct {
 pub const Stamp = struct {
     key: ?[]const u8 = null,
     ssh: bool = false,
+    directory_pinned: bool = false,
     title: ?[]const u8 = null,
     user: ?windows_shell.UserLaunch = null,
 };
@@ -150,12 +151,7 @@ fn startSource(pane: *Config, key: ?[]const u8, context: anytype) !Stamp {
         if (defaultProfileForKey(pane, source_key) orelse try context.listed(source_key)) |profile| return try startProfile(pane, profile);
         const alloc = pane._arena.?.child_allocator;
         const unlisted = unlistedProfile(alloc, source_key, context.listComplete(source_key), context) catch |err| switch (err) {
-            error.VisualStudioUnavailable => {
-                // Keep the retry key through a split just as restore does.
-                var fallback = try startDefault(pane, false, context.first);
-                fallback.key = source_key;
-                return fallback;
-            },
+            error.VisualStudioUnavailable => return try localFallback(pane, source_key, context),
             else => |e| return e,
         };
         if (unlisted) |found| {
@@ -199,10 +195,13 @@ fn startRestored(pane: *Config, saved: ?[]const u8, context: anytype) !Stamp {
         };
         if (started) |stamp| return .{ .key = key, .user = stamp.user };
     }
-    // Restore never connects over SSH by itself: with an SSH
-    // `default-profile` the pane gets the automatic shell, in place of the
-    // SSH command the load made the default (a session saves an SSH pane
-    // without its profile).
+    return try localFallback(pane, unavailable, context);
+}
+
+/// Restore never connects over SSH. A split retaining an unavailable
+/// Visual Studio key also needs a local fallback, since session capture
+/// drops the profile of every SSH pane.
+fn localFallback(pane: *Config, unavailable: ?[]const u8, context: anytype) !Stamp {
     if (defaultApplies(pane, context.first) and defaultProfile(pane).?.kind == .ssh) {
         setAutomaticCommand(pane, .automatic, try context.automatic(pane._arena.?.allocator()));
         return .{ .key = unavailable };
@@ -236,6 +235,12 @@ fn startSavedKey(pane: *Config, key: []const u8, context: anytype) !?Stamp {
         if (windows_shell.profileKeyEquals(profile.*, key)) return try startSaved(pane, profile);
     }
     const complete = windows_shell.ProfileDiscovery.completeForKey(profiles.complete, profiles.wsl_complete, key);
+    // Discovery already asked Setup Configuration for this restore. Keep
+    // the key for a later attempt instead of enumerating again per pane.
+    if (!complete and std.ascii.startsWithIgnoreCase(std.mem.trim(u8, key, &std.ascii.whitespace), "vs:")) {
+        if (profiles.later_complete) return null;
+        return error.VisualStudioUnavailable;
+    }
     return try startUnlisted(pane, key, complete, context);
 }
 
@@ -253,6 +258,9 @@ fn startUnlisted(pane: *Config, key: []const u8, complete: bool, context: anytyp
 /// fails that too.
 fn unlistedProfile(alloc: Allocator, key: []const u8, complete: bool, context: anytype) !?windows_shell.Profile {
     if (complete) return null;
+    // Incomplete discovery does not make a removed SSH alias launchable.
+    const ref = std.mem.trim(u8, key, &std.ascii.whitespace);
+    if (!std.ascii.startsWithIgnoreCase(ref, "wsl:") and !std.ascii.startsWithIgnoreCase(ref, "vs:")) return null;
     return try windows_shell.resolveProfileReference(alloc, key, &.{}, context.shell_host);
 }
 
@@ -318,7 +326,12 @@ fn startProfile(pane: *Config, profile: *const windows_shell.Profile) !Stamp {
         .inherit => {},
     };
     if (profile.kind == .ssh) try hardenSsh(pane);
-    return .{ .key = profile.key, .ssh = profile.kind == .ssh, .user = user };
+    return .{
+        .key = profile.key,
+        .ssh = profile.kind == .ssh,
+        .directory_pinned = if (profile.working_directory) |dir| dir != .inherit else false,
+        .user = user,
+    };
 }
 
 /// Give `pane` a user profile's variables and command line, and return its
@@ -1095,12 +1108,14 @@ pub const fixtures = struct {
         visual_studio: windows_shell.VisualStudioProfiles = .newest,
         /// False: Setup Configuration fails, and lists nothing.
         visual_studio_answers: bool = true,
+        visual_studio_calls: ?*usize = null,
         /// True: OpenSSH is installed, so an `ssh:` reference resolves.
         ssh: bool = false,
         /// The automatic default shell; none leaves `command` unset.
         default_shell: ?[:0]const u8 = null,
 
         pub fn visualStudio(self: Machine, alloc: Allocator, complete: *bool) ![]windows_shell.Profile {
+            if (self.visual_studio_calls) |calls| calls.* += 1;
             const vs = windows_shell.visual_studio;
             const Fixed = struct {
                 answers: bool,
@@ -1170,6 +1185,7 @@ pub const fixtures = struct {
         /// False: a probe timed out, so either list may lack profiles.
         complete: bool = true,
         wsl_complete: bool = false,
+        later_complete: bool = false,
         listed_count: usize = 0,
         discover_count: usize = 0,
 
@@ -1193,7 +1209,12 @@ pub const fixtures = struct {
 
         pub fn discover(self: *Context, alloc: Allocator) !windows_shell.ProfileDiscovery {
             self.discover_count += 1;
-            return .{ .profiles = try windows_shell.cloneProfiles(alloc, self.discovered), .complete = self.complete, .wsl_complete = self.wsl_complete };
+            return .{
+                .profiles = try windows_shell.cloneProfiles(alloc, self.discovered),
+                .complete = self.complete,
+                .wsl_complete = self.wsl_complete,
+                .later_complete = self.later_complete,
+            };
         }
 
         pub fn automatic(_: *const Context, _: Allocator) !Command {
@@ -2671,6 +2692,17 @@ test "prepare: a split starts the source's profile as it is defined now" {
         try testing.expectEqualStrings("Ubuntu", pane.command.?.direct[2]);
     }
 
+    // A missing alias stays missing even if a different provider timed out.
+    for ([_]bool{ true, false }) |complete| {
+        var pane = try testPane(alloc, &cfg);
+        defer pane.deinit();
+        var context: fixtures.Context = .{ .window = profiles, .complete = complete, .shell_host = .{ .ssh = true } };
+        const stamp = try prepare(&pane, .{ .split = "SsH:prod" }, &context);
+        try testing.expectEqualStrings("user:py", stamp.key orelse "");
+        try testing.expect(!stamp.ssh);
+        try testing.expectEqualStrings("cmd.exe /k py", stamp.user.?.command_line);
+    }
+
     // An SSH profile is hardened on this path too.
     {
         const argv = [_][:0]const u8{ "C:\\Windows\\System32\\OpenSSH\\ssh.exe", "production" };
@@ -2807,6 +2839,30 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         try testing.expectEqual(row.listed, context.listed_count);
         try testing.expectEqual(row.discovered_count, context.discover_count);
         if (row.key == null) try testing.expect(pane.command == null);
+    }
+    // Startup already enumerated VS. A failed answer preserves the key,
+    // while an unrelated WSL failure cannot revive a removed profile.
+    for ([_]bool{ false, true }) |answered| {
+        const key = "vs:6bb7cfd9:cmd";
+        var calls: usize = 0;
+        var context: fixtures.Context = .{
+            .complete = false,
+            .later_complete = answered,
+            .shell_host = .{ .visual_studio_calls = &calls },
+        };
+        for (0..2) |_| {
+            var pane = try testPane(alloc, &cfg);
+            defer pane.deinit();
+            const stamp = try prepare(&pane, .{ .restored = key }, &context);
+            try testing.expectEqualStrings(if (answered) "user:py" else key, stamp.key orelse "");
+        }
+        try testing.expectEqual(@as(usize, 0), calls);
+        context.window = &.{};
+        var split = try testPane(alloc, &cfg);
+        defer split.deinit();
+        const retried = try prepare(&split, .{ .split = key }, &context);
+        try testing.expectEqual(@as(usize, 1), calls);
+        try testing.expectEqualStrings(vs_cmd_line, retried.user.?.command_line);
     }
     // Restore, split before Setup Configuration recovers, then restore
     // the split from the key a session saves.

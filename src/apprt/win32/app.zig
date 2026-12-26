@@ -6442,8 +6442,9 @@ pub const App = struct {
         pub fn discover(self: LaunchContext, alloc: Allocator) !windows_shell.ProfileDiscovery {
             const shared = self.app.restore_profiles orelse return try self.discoverNow(alloc);
             if (shared.* == null) shared.* = try self.discoverNow(self.app.core_app.alloc);
-            const found = shared.*.?;
-            return .{ .profiles = try windows_shell.cloneProfiles(alloc, found.profiles), .complete = found.complete, .wsl_complete = found.wsl_complete };
+            var found = shared.*.?;
+            found.profiles = try windows_shell.cloneProfiles(alloc, found.profiles);
+            return found;
         }
 
         fn discoverNow(self: LaunchContext, alloc: Allocator) !windows_shell.ProfileDiscovery {
@@ -6514,7 +6515,7 @@ pub const App = struct {
                 {
                     defer config.@"split-inherit-working-directory" = split_inherit;
                     config.@"split-inherit-working-directory" = config.@"tab-inherit-working-directory";
-                    _ = try applySplitWorkingDirectoryFromSource(self, &config, surface);
+                    _ = try applySplitWorkingDirectoryFromSource(self, &config, surface, launch.directory_pinned);
                 }
             }
         }
@@ -6554,7 +6555,7 @@ pub const App = struct {
         // An SSH launch keeps its hardened directory, an SSH default's too:
         // a local pane's directory means nothing to ssh.exe.
         if (shouldInheritSplitWorkingDirectory(source.launched_ssh or launch.ssh)) {
-            _ = try applySplitWorkingDirectoryFromSource(self, &config, source);
+            _ = try applySplitWorkingDirectoryFromSource(self, &config, source, launch.directory_pinned);
         }
         if (working_directory) |cwd| try applyAutomationWorkingDirectory(&config, cwd);
         const surface = try self.createWindowSurface(&config, default_title, .{
@@ -6591,7 +6592,7 @@ pub const App = struct {
         var app: App = undefined;
         var host: Host = undefined;
         var source: Surface = undefined;
-        var created: [6]Surface = undefined;
+        var created: [8]Surface = undefined;
         var surfaces: [1 + created.len]TestSession.SurfaceOptions = undefined;
         surfaces[0] = .{ .storage = &source, .host = &host, .register = true };
         for (&created, 1..) |*storage, index| surfaces[index] = .{
@@ -6751,6 +6752,25 @@ pub const App = struct {
         try std.testing.expectEqualStrings("~", Hook.seen.dir);
         _ = try app.createNewTab(&source, null, false, true);
         try std.testing.expectEqualStrings("~", Hook.seen.dir);
+
+        // An ordinary split takes the current profile definition, including
+        // a new pin, unless the source reports a folder to inherit.
+        var reloaded = try pane_launch.fixtures.loadWith(alloc,
+            \\profile-command = ubuntu: wsl.exe -d Ubuntu
+            \\profile-working-directory = ubuntu: D:\project
+            \\default-profile = ubuntu
+            \\
+        , .{});
+        defer reloaded.deinit();
+        std.mem.swap(configpkg.Config, &app.config, &reloaded);
+        defer std.mem.swap(configpkg.Config, &app.config, &reloaded);
+        source.launch_profile_key = "user:ubuntu";
+        _ = try app.createNewSplit(&source, .right, null, false);
+        try std.testing.expectEqualStrings("user:ubuntu", created[6].launch_profile_key orelse "");
+        try std.testing.expectEqualStrings("D:\\project", Hook.seen.dir);
+        Hook.live = "/srv/live";
+        _ = try app.createNewSplit(&source, .right, null, false);
+        try std.testing.expectEqualStrings("/srv/live", Hook.seen.dir);
         try std.testing.expectEqual(created.len, Hook.next);
     }
 

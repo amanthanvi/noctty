@@ -323,9 +323,9 @@ function global:__ghostty_ssh_target_from_config {
     if ([string]::IsNullOrEmpty($ssh_hostname)) { return $null }
 
     $target = $ssh_hostname
-    # Each port can be a different machine, so the cache keeps one that is
-    # not 22 as a suffix.
-    if (-not [string]::IsNullOrEmpty($ssh_port) -and $ssh_port -ne '22') {
+    # A bare host matches every port in +ssh-cache.
+    if ([string]::IsNullOrEmpty($ssh_port)) { $ssh_port = '22' }
+    if ([string]::IsNullOrEmpty($ssh_user) -or $ssh_port -ne '22') {
         if ($target.Contains(':')) { $target = "[$target]" }
         $target = "${target}:$ssh_port"
     }

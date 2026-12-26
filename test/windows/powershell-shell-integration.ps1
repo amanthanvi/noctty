@@ -123,6 +123,18 @@ try {
         $sshTarget = (__ghostty_ssh_target_from_config @('user alice', "hostname $($case[0])", "port $($case[1])")).Target
         Assert-True ($sshTarget -eq $case[2]) "SSH cache target for $($case[0]) port $($case[1]) was $sshTarget"
     }
+    foreach ($case in @(
+        @('example.com', '', 'example.com:22'),
+        @('example.com', '22', 'example.com:22'),
+        @('example.com', '2222', 'example.com:2222'),
+        @('2001:db8::1', '', '[2001:db8::1]:22'),
+        @('2001:db8::1', '2222', '[2001:db8::1]:2222')
+    )) {
+        $lines = @("hostname $($case[0])")
+        if ($case[1]) { $lines += "port $($case[1])" }
+        $sshTarget = (__ghostty_ssh_target_from_config $lines).Target
+        Assert-True ($sshTarget -eq $case[2]) "Userless SSH cache target for $($case[0]) was $sshTarget"
+    }
 
     $env:GHOSTTY_SHELL_FEATURES = ''
     $plainInvocation = __ghostty_build_ssh_invocation `

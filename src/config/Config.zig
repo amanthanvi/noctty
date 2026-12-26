@@ -6206,6 +6206,11 @@ test "link and quick-select patterns fit the loader at the byte limit" {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try std.testing.expectError(error.InvalidRegexLine, writeRegexEntry(formatterpkg.entryFormatter("link", &out.writer), "[a\n]"));
+    // These fit only without quotes, where the reader would strip bytes.
+    const middle = &@as([max - "link=".len - 2]u8, @splat('x'));
+    for ([_][]const u8{ " " ++ middle ++ "x", "x" ++ middle ++ " ", "x" ++ middle ++ "\r", "\"" ++ middle ++ "\"" }) |pattern| {
+        try std.testing.expectError(error.InvalidRegexLine, writeRegexEntry(formatterpkg.entryFormatter("link", &out.writer), pattern));
+    }
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
 }
 
@@ -11622,7 +11627,7 @@ pub const RepeatableLink = struct {
         try testing.expectEqualSlices(u8, "link = \"^foo,bar$\"\n", buf.written());
     }
 
-    test "RepeatableLink formatEntry supports long regex values" {
+    test "RepeatableLink formatEntry respects the config line limit for long CLI regex values" {
         const testing = std.testing;
         var buf: std.Io.Writer.Allocating = .init(testing.allocator);
         defer buf.deinit();
@@ -11631,8 +11636,10 @@ pub const RepeatableLink = struct {
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        const regex = try alloc.alloc(u8, 5000);
-        @memset(regex, 'a');
+        const max = cli_args.LineIterator.max_line_len;
+        const input = try alloc.alloc(u8, 5000);
+        @memset(input, 'a');
+        const regex = input[0 .. max - "link = \"\"".len];
 
         var links: Self = .{};
         try links.parseCLI(alloc, regex);
@@ -11640,6 +11647,14 @@ pub const RepeatableLink = struct {
 
         const expected = try std.fmt.allocPrint(alloc, "link = \"{s}\"\n", .{regex});
         try testing.expectEqualStrings(expected, buf.written());
+
+        // Even with no padding or quotes, the next byte cannot be read back.
+        for ([_]usize{ max - "link=".len + 1, input.len }) |len| {
+            var too_long: Self = .{};
+            try too_long.parseCLI(alloc, input[0..len]);
+            try testing.expectError(error.InvalidRegexLine, too_long.formatEntry(formatterpkg.entryFormatter("link", &buf.writer)));
+            try testing.expectEqualStrings(expected, buf.written());
+        }
     }
 };
 
