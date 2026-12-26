@@ -2526,10 +2526,7 @@ pub fn writePersistentFileAlloc(alloc: Allocator, path: []const u8, data: []cons
     if (std.fs.path.dirname(path)) |dir| {
         // Recursive: `layouts\` sits one level below `%LOCALAPPDATA%\noctty`,
         // which itself may not exist yet on a first save.
-        std.Io.Dir.cwd().createDirPath(global.io(), dir) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return err,
-        };
+        try internal_os.makeDirPath(global.io(), dir);
     }
     const temporary_path = try std.fmt.allocPrint(
         alloc,
@@ -28185,6 +28182,23 @@ test "win32 session state file write replaces through temp file" {
     while (try entries.next(std.testing.io)) |entry| {
         try std.testing.expect(!std.mem.startsWith(u8, entry.name, "session-state.json.tmp-"));
     }
+
+    // A data folder that was moved and linked back.
+    try tmp.dir.createDir(std.testing.io, "moved", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "linked", .default_dir);
+    const root = std.fs.path.dirname(path).?;
+    const link = try std.fs.path.join(std.testing.allocator, &.{ root, "linked" });
+    defer std.testing.allocator.free(link);
+    const target = try std.fmt.allocPrint(std.testing.allocator, "\\??\\{s}\\moved", .{root});
+    defer std.testing.allocator.free(target);
+    try internal_os.local_path.test_links.junction(std.testing.allocator, link, target);
+    defer tmp.dir.deleteDir(std.testing.io, "linked") catch {};
+    const linked_path = try std.fs.path.join(std.testing.allocator, &.{ link, "session-state.json" });
+    defer std.testing.allocator.free(linked_path);
+    try writePersistentFileAlloc(std.testing.allocator, linked_path, "through the link");
+    const moved = try tmp.dir.readFileAlloc(std.testing.io, "moved/session-state.json", std.testing.allocator, .limited(1024));
+    defer std.testing.allocator.free(moved);
+    try std.testing.expectEqualStrings("through the link", moved);
 }
 
 test "win32 taskbar progress mapping preserves state and percent" {

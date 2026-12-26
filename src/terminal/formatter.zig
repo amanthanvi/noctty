@@ -2064,7 +2064,8 @@ pub const PageFormatter = struct {
     /// Append the point map entries for a run of `count` blank cells
     /// that are materialized as spaces just before the cell at (x, y).
     /// Blank cells can span multiple rows if they carry over from wrap
-    /// continuation, so this walks backwards from (x, y).
+    /// continuation, so this walks backwards from (x, y) and then puts the
+    /// points in the order of the spaces.
     fn appendBlankPoints(
         self: *const PageFormatter,
         map: *const PointMap,
@@ -2096,6 +2097,9 @@ pub const PageFormatter = struct {
 
             map.map.appendAssumeCapacity(.{ .x = blank_x, .y = blank_y });
         }
+
+        const items = map.map.items;
+        std.mem.reverse(Coordinate, items[items.len - count ..]);
     }
 
     fn writeCell(

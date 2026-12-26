@@ -1004,7 +1004,7 @@ fn appendHandoffTrace(alloc: Allocator, line: []const u8) void {
     defer alloc.free(local_app_data);
     const dir_path = std.fs.path.join(alloc, &.{ local_app_data, "noctty" }) catch return;
     defer alloc.free(dir_path);
-    std.Io.Dir.cwd().createDirPath(global.io(), dir_path) catch return;
+    @import("../os/main.zig").makeDirPath(global.io(), dir_path) catch return;
     const log_path = std.fs.path.join(alloc, &.{ dir_path, "handoff.log" }) catch return;
     defer alloc.free(log_path);
 

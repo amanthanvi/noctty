@@ -2770,10 +2770,7 @@ pub const App = struct {
 
     fn writePersistentFileNoReplaceAlloc(alloc: Allocator, path: []const u8, data: []const u8) !void {
         if (std.fs.path.dirname(path)) |dir| {
-            std.Io.Dir.cwd().createDirPath(global.io(), dir) catch |err| switch (err) {
-                error.PathAlreadyExists => {},
-                else => return err,
-            };
+            try internal_os.makeDirPath(global.io(), dir);
         }
         const temporary_path = try std.fmt.allocPrint(
             alloc,

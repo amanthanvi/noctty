@@ -55,6 +55,19 @@ pub fn restoreMaxFiles(lim: rlimit) void {
     posix.setrlimit(.NOFILE, lim) catch {};
 }
 
+/// Make directory `path` and its missing parents. A directory that is
+/// already there is left as it is, also when `path` is a link or junction
+/// to it: Zig 0.17's `createDirPath` doesn't follow a link at the last
+/// component and fails with `error.NotDir`. Where the link leads isn't
+/// checked.
+pub fn makeDirPath(io: std.Io, path: []const u8) !void {
+    const existing = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = true }) catch |err| switch (err) {
+        error.FileNotFound => return std.Io.Dir.cwd().createDirPath(io, path),
+        else => return err,
+    };
+    existing.close(io);
+}
+
 /// Return the recommended path for temporary files. Any trailing
 /// path separator is stripped so callers can safely join with their
 /// own separator (e.g. `"{tmp}/{name}"`).

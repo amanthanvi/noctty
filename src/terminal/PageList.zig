@@ -6255,6 +6255,71 @@ pub fn diagram(
     }
 }
 
+/// Iterate command input by logical line. A shell may draw a right prompt after
+/// the input mark, so its cells also say .input. Once an unwritten gap
+/// separates it from the prompt or command, exclude the rest of that
+/// logical line, including any further pieces created by reflow. HT gaps
+/// carry the semantic content of the tab and are part of the line.
+pub const InputLineIterator = struct {
+    rows: RowIterator,
+    first_x: usize,
+    number: usize = 0,
+    done: bool = false,
+
+    pub const Line = struct {
+        start: Pin,
+        end: Pin,
+        number: usize,
+    };
+
+    pub fn init(at: Pin, end: Pin) InputLineIterator {
+        return .{ .rows = at.rowIterator(.right_down, end), .first_x = at.x };
+    }
+
+    pub fn next(self: *InputLineIterator) ?Line {
+        if (self.done) return null;
+        var result: ?Line = null;
+        var gap = false;
+        while (self.rows.next()) |row| {
+            const cells = row.cells(.all);
+            for (cells[self.first_x..], self.first_x..) |cell, x| {
+                if (cell.wide == .spacer_head or cell.wide == .spacer_tail) continue;
+                switch (cell.semantic_content) {
+                    .output => {
+                        if (cell.hasText()) {
+                            self.done = true;
+                            return result;
+                        }
+                        gap = true;
+                    },
+                    // A prompt can itself contain gaps. A prompt drawn
+                    // after input has begun ends that line's input.
+                    .prompt => {
+                        gap = result != null;
+                    },
+                    .input => {
+                        if (gap) continue;
+                        // An HT-only continuation is still a hard line
+                        // break, even though trimming leaves no text.
+                        const pos = row.right(x);
+                        if (result) |*line| {
+                            line.end = pos;
+                        } else {
+                            result = .{ .start = pos, .end = pos, .number = self.number };
+                        }
+                    },
+                }
+            }
+            self.first_x = 0;
+            if (row.rowAndCell().row.wrap) continue;
+            self.number += 1;
+            if (result != null) return result;
+            gap = false;
+        }
+        return result;
+    }
+};
+
 /// Returns the boundaries of the given semantic content type for
 /// the prompt at the given pin. The pin row MUST be the first row
 /// of a prompt, otherwise the results may be nonsense.
@@ -6277,25 +6342,7 @@ pub fn highlightSemanticContent(
     // forward-pass. Semantic content operations aren't usually fast path
     // but if someone wants to optimize them someday that's great.
 
-    const end: Pin = end: {
-        // Safety assertion, our starting point should be a prompt row.
-        // so the first returned prompt should be ourselves.
-        var it = at.promptIterator(.right_down, null);
-        assert(it.next().?.y == at.y);
-
-        // Our end is the end of the line just before the next prompt
-        // line, which should exist since we verified we have at least
-        // two prompts here.
-        if (it.next()) |next| next: {
-            var prev = next.up(1) orelse break :next;
-            prev.x = prev.node.cols() - 1;
-            break :end prev;
-        }
-
-        // Didn't find any further prompt so the end of our zone is
-        // the end of the screen.
-        break :end self.getBottomRight(.screen).?;
-    };
+    const end = self.promptZoneEnd(at);
 
     switch (content) {
         // For the prompt, we select all the way up to command output.
@@ -6317,44 +6364,13 @@ pub fn highlightSemanticContent(
             return result;
         },
 
-        // For input, we include the start of the input to the end of
-        // the input, which may include all the prompts in the middle, too.
+        // Highlighting needs the outer bounds. Command extraction uses
+        // the individual spans so text excluded between them stays out.
         .input => {
-            var result: highlight.Untracked = .{
-                .start = undefined,
-                .end = undefined,
-            };
-
-            // Find the start
-            var it = at.cellIterator(.right_down, end);
-            while (it.next()) |p| {
-                switch (p.rowAndCell().cell.semantic_content) {
-                    .prompt => {},
-                    .input => {
-                        result.start = p;
-                        result.end = p;
-                        break;
-                    },
-                    .output => return null,
-                }
-            } else {
-                // No input found
-                return null;
-            }
-
-            // Find the end
-            while (it.next()) |p| {
-                switch (p.rowAndCell().cell.semantic_content) {
-                    // Prompts can be nested in our input for continuation
-                    .prompt => {},
-
-                    // Output means we're done
-                    .output => break,
-
-                    .input => result.end = p,
-                }
-            }
-
+            var lines = InputLineIterator.init(at, end);
+            const first = lines.next() orelse return null;
+            var result: highlight.Untracked = .{ .start = first.start, .end = first.end };
+            while (lines.next()) |line| result.end = line.end;
             return result;
         },
 
@@ -6398,6 +6414,26 @@ pub fn highlightSemanticContent(
             return result;
         },
     }
+}
+
+/// The last cell before the prompt after the one at the given pin, or of the
+/// screen if there is no other. The pin row MUST be the first row of a prompt.
+pub fn promptZoneEnd(self: *const PageList, at: Pin) Pin {
+    // Safety assertion, our starting point should be a prompt row.
+    // so the first returned prompt should be ourselves.
+    var it = at.promptIterator(.right_down, null);
+    assert(it.next().?.y == at.y);
+
+    // Our end is the end of the line just before the next prompt line.
+    if (it.next()) |next| next: {
+        var prev = next.up(1) orelse break :next;
+        prev.x = prev.node.cols() - 1;
+        return prev;
+    }
+
+    // Didn't find any further prompt so the end of our zone is
+    // the end of the screen.
+    return self.getBottomRight(.screen).?;
 }
 
 /// Direction that iterators can move.

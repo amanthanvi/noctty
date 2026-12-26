@@ -301,6 +301,74 @@ pub fn invalidateRange(
     }
 }
 
+/// A full-width IL/DL shifts whole rows under stationary pins. Follow
+/// pending and active prompts when their rows move. For a command with
+/// no output, also protect the boundary that keeps the next prompt's
+/// unsubmitted continuation out of the completed input.
+pub fn invalidateLineShift(
+    self: *SemanticCommand,
+    pages: *PageList,
+    top: usize,
+    bottom: usize,
+    shift: isize,
+) void {
+    if (shift == 0 or (self.completed == null and self.pending == null and self.active == null)) return;
+    self.dropUnreadable(pages);
+    const first = pages.pin(.{ .active = .{ .y = @intCast(top) } }) orelse return;
+    var last = first.down(bottom - top) orelse return;
+    last.x = pages.cols - 1;
+    const kept = bottom - top + 1 - @abs(shift);
+    if (self.pending) |pin| {
+        if (!movePrompt(pin, first, last, shift)) {
+            // DL can leave the rest of the same multi-line prompt at
+            // the top. A different prompt must never inherit its B mark.
+            const next = if (shift > 0 and kept > 0) first.down(@abs(shift)) else null;
+            if (next != null and pinIsValid(pin) and
+                next.?.rowAndCell().row.semantic_prompt == .prompt_continuation and
+                !pages.promptZoneEnd(pin.*).before(next.?))
+            {
+                pin.* = first;
+            } else self.clearPending(pages);
+        }
+    }
+    if (self.active) |pin| {
+        if (!movePrompt(pin, first, last, shift)) self.clearActive(pages);
+    }
+    const command = self.completed orelse return;
+    if (pinRangesOverlap(command.prompt.*, completedEnd(pages, command), first, last)) {
+        self.clearCompleted(pages);
+        return;
+    }
+    if (command.output_end != null) return;
+
+    // DL discards the top rows, IL the bottom rows. A boundary that
+    // merely moves over blank rows still separates the two commands.
+    const boundary = pages.promptZoneEnd(command.prompt.*).down(1) orelse return;
+    const removed_first = if (shift > 0) first else first.down(kept).?;
+    const removed_last = if (shift > 0) last.up(kept).? else last;
+    if (boundary.isBetween(removed_first, removed_last)) {
+        self.clearCompleted(pages);
+        return;
+    }
+    // DL can remove just the separator. A standalone continuation
+    // then joins the marked row above the move.
+    if (shift > 0 and kept > 0 and sameRow(boundary, first.down(@abs(shift)).?) and
+        boundary.rowAndCell().row.semantic_prompt == .prompt_continuation)
+    {
+        const prev = first.up(1) orelse return;
+        if (prev.rowAndCell().row.semantic_prompt != .none) self.clearCompleted(pages);
+    }
+}
+
+fn movePrompt(pin: *Pin, first: Pin, last: Pin, shift: isize) bool {
+    if (!pinIsValid(pin)) return false;
+    if (!pin.isBetween(first, last)) return true;
+    const dest = (if (shift > 0) pin.up(@abs(shift)) else pin.down(@abs(shift))) orelse return false;
+    if (!dest.isBetween(first, last)) return false;
+    pin.* = dest;
+    return true;
+}
+
 /// Active-area cells a move inside left and right margins rewrites,
 /// inclusive.
 pub const MarginRegion = struct {
@@ -311,18 +379,22 @@ pub const MarginRegion = struct {
 };
 
 /// Drop the completed command when a move inside left and right margins
-/// changes one of its cells. Such a move (Terminal.deleteLines in a region
-/// narrower than the screen) first normalises every row of `region` the way
-/// Terminal.rowWillBeShifted does: a wide character the left margin splits
-/// loses its head (one column outside the region) and its tail, one the
-/// right margin splits loses its head and its spill (one column outside),
-/// and a spacer head that ends the row becomes a plain cell when the region
-/// reaches the last column or the first two. It then rewrites each cell of
-/// `region` with the normalised cell `shift` rows below it, or a blank past
-/// the region's bottom, and keeps every tracked pin and, on one page, every
-/// row's metadata. So the pending and active prompts keep their rows, and a
-/// completed command keeps reading what it read unless one of those cells,
-/// as the move leaves it, falls in its recovered span.
+/// changes one of its cells or ends its text early. Such a move
+/// (Terminal.insertLines or deleteLines in a region narrower than the screen)
+/// first normalises every row of `region` the way Terminal.rowWillBeShifted
+/// does: a wide character the left margin splits loses its head (one column
+/// outside the region) and its tail, one the right margin splits loses its
+/// head and its spill (one column outside), and a spacer head that ends the
+/// row becomes a plain cell when the region reaches the last column or the
+/// first two. It then rewrites each cell of `region` with the normalised cell
+/// `shift` rows below it (above it when `shift` is negative), or a blank past
+/// the region's edge, and keeps every tracked pin. So the pending and active
+/// prompts keep their rows, and a completed command keeps reading what it
+/// read unless one of those cells, as the move leaves it, falls in its
+/// recovered span, or a row of its text takes a prompt mark. Each row takes
+/// the mark of the row its cells come from when that one is the stronger
+/// (Page.moveCells), blank cells or not. A continuation immediately below
+/// another prompt row still belongs to that prompt.
 ///
 /// Not for a move that copies a row across a page boundary: that copy takes
 /// the source row's metadata, prompt mark included (Page.clonePartialRowFrom),
@@ -332,13 +404,24 @@ pub fn invalidateMarginShift(
     self: *SemanticCommand,
     pages: *PageList,
     region: MarginRegion,
-    shift: usize,
+    shift: isize,
 ) void {
     self.dropUnreadable(pages);
     const command = self.completed orelse return;
     const span_start = command.prompt.*;
-    const span_end = completedEnd(pages, command);
+    // Without output, input that lands anywhere before the next prompt would
+    // read as more of the command.
+    const span_end = if (command.output_end) |pin| pin.* else pages.promptZoneEnd(span_start);
 
+    // A command above the region, often far up the scrollback, is found so
+    // once and not again for every row.
+    const region_top = pages.pin(.{ .active = .{ .y = @intCast(region.top) } }) orelse return;
+    if (span_end.before(region_top)) return;
+
+    var previous_marked = if (region_top.up(1)) |prev|
+        prev.rowAndCell().row.semantic_prompt != .none
+    else
+        false;
     var y = region.top;
     while (y <= region.bottom) : (y += 1) {
         const row = pages.pin(.{ .active = .{ .y = @intCast(y) } }) orelse continue;
@@ -380,17 +463,48 @@ pub fn invalidateMarginShift(
             return;
         }
 
+        // The row the move takes this row's cells from, if it has one.
+        const src: ?Pin = src: {
+            const from = @as(isize, @intCast(y)) + shift;
+            if (from < @as(isize, @intCast(region.top)) or
+                from > @as(isize, @intCast(region.bottom))) break :src null;
+            break :src pages.pin(.{ .active = .{ .y = @intCast(from) } });
+        };
+
+        // PromptIterator joins consecutive continuations. Compare against
+        // the preceding row as it will be after this same move.
+        const mark = row.rowAndCell().row.semantic_prompt;
+        const combined = if (src) |p| mark.combine(p.rowAndCell().row.semantic_prompt) else mark;
+        const boundary = combined == .prompt or
+            (combined == .prompt_continuation and !previous_marked);
+        // Even a move of blank cells can mark the final separator and
+        // absorb a previously independent continuation into this prompt.
+        if (command.output_end == null and sameRow(row, span_end) and
+            mark == .none and combined == .prompt_continuation and previous_marked)
+        {
+            if (row.down(1)) |next| {
+                if (next.rowAndCell().row.semantic_prompt == .prompt_continuation) {
+                    self.clearCompleted(pages);
+                    return;
+                }
+            }
+        }
+        previous_marked = combined != .none;
+        if (span_start.before(row_start) and combined != mark and boundary) {
+            if (pages.highlightSemanticContent(span_start, .input)) |input| {
+                if (!input.end.before(row_start)) {
+                    self.clearCompleted(pages);
+                    return;
+                }
+            }
+        }
+
         // The move: each cell between the margins is overwritten by the
-        // normalised cell `shift` rows below it.
+        // normalised cell `shift` rows away.
         const lo = @max(region.left, first);
         const hi = @min(region.right, last);
         if (lo > hi) continue;
-        const incoming: []const pagepkg.Cell = incoming: {
-            if (y + shift > region.bottom) break :incoming &.{};
-            const p = pages.pin(.{ .active = .{ .y = @intCast(y + shift) } }) orelse
-                break :incoming &.{};
-            break :incoming p.cells(.all);
-        };
+        const incoming: []const pagepkg.Cell = if (src) |p| p.cells(.all) else &.{};
         for (lo..hi + 1) |x| {
             if (cellIsRead(cells[x]) or
                 (x < incoming.len and incomingIsRead(incoming, x, region)))
@@ -429,10 +543,8 @@ pub fn dropCompleted(self: *SemanticCommand, pages: *PageList) void {
 /// Drop a completed command that can no longer be read: its prompt row lost
 /// its prompt mark (or its pin is garbage), so lastCompleted refuses it, and
 /// its span cannot be found either, since highlightSemanticContent asserts
-/// that it starts on a prompt row. A move this file does not model leaves
-/// such a record: a full-width insertLines or deleteLines shifts rows under
-/// a pin that stays put, and a margin move that copies a row across a page
-/// boundary puts another row's mark on the prompt row.
+/// that it starts on a prompt row. Never assume a tracked pin still has
+/// the same row metadata after a move.
 fn dropUnreadable(self: *SemanticCommand, pages: *PageList) void {
     const command = self.completed orelse return;
     if (!pinIsValid(command.prompt)) self.clearCompleted(pages);
@@ -459,6 +571,33 @@ fn pinRangesOverlap(a_top: Pin, a_bottom: Pin, b_top: Pin, b_bottom: Pin) bool {
     return !a_bottom.before(b_top) and !b_bottom.before(a_top);
 }
 
+/// In-place IND moves surviving rows with their pins. A command across
+/// the bottom edge would gain a blank row in the middle of its span.
+pub fn invalidateScrollRegion(self: *SemanticCommand, pages: *PageList, y: usize, bottom: usize) void {
+    if (self.pending == null and self.active == null and self.completed == null) return;
+    if (bottom + 1 < pages.rows) {
+        self.dropUnreadable(pages);
+        if (self.completed) |command| {
+            const below = pages.pin(.{ .active = .{ .y = @intCast(bottom + 1) } }).?;
+            if (command.prompt.*.before(below) and !completedEnd(pages, command).before(below))
+                self.clearCompleted(pages);
+        }
+    }
+    if (y == 0) return self.invalidateActiveTopRow(pages);
+    const point_at_top: point.Point = .{ .active = .{ .y = @intCast(y) } };
+    self.invalidateRange(pages, point_at_top, point_at_top);
+    const command = self.completed orelse return;
+    if (command.output_end != null) return;
+    const top = pages.pin(point_at_top) orelse return;
+    if (!command.prompt.*.before(top)) return;
+    const boundary = pages.promptZoneEnd(command.prompt.*).down(1) orelse return;
+    if (sameRow(top, boundary) or
+        (boundary.rowAndCell().row.semantic_prompt == .prompt_continuation and
+            sameRow(top.down(1) orelse return, boundary) and
+            top.up(1).?.rowAndCell().row.semantic_prompt != .none))
+        self.clearCompleted(pages);
+}
+
 /// With scrollback disabled, PageList shifts active rows in place rather than
 /// pruning a page, so tracked pins are not marked garbage.
 pub fn invalidateActiveTopRow(
@@ -478,17 +617,12 @@ pub fn invalidateActiveTopRow(
     }
 }
 
-pub fn inputRegion(
+pub fn inputLines(
     self: *const SemanticCommand,
     pages: *const PageList,
-) ?Region {
+) ?PageList.InputLineIterator {
     const command = self.lastCompleted() orelse return null;
-    const hl = pages.highlightSemanticContent(
-        command.prompt.*,
-        .input,
-    ) orelse return null;
-
-    return .{ .start = hl.start, .end = hl.end };
+    return .init(command.prompt.*, pages.promptZoneEnd(command.prompt.*));
 }
 
 pub fn outputRegion(
@@ -541,9 +675,8 @@ fn lastCompleted(self: *const SemanticCommand) ?Completed {
 ///
 /// The invalidation hooks above cover the paths that erase rows, but they are
 /// not the only ways a row moves. `PageList.eraseRowBounded` (the scrolling
-/// fast path), `Terminal.insertLines` and `Terminal.deleteLines` all rotate
-/// row contents and then *shift tracked pins by hand* without marking them
-/// garbage — so a retained record can be carried onto the row holding
+/// fast path) and line moves can change which row a tracked pin names
+/// without marking it garbage. A retained record can end up on the row holding
 /// unsubmitted input, and `pinIsValid` still passes because that row is a
 /// real prompt row. Rather than hooking every one of those hot paths (and
 /// paying for it on every scroll, and silently regressing the next time one

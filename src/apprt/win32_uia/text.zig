@@ -941,6 +941,27 @@ test "accessible selection endpoint excludes the formatter newline" {
     try std.testing.expectEqual(range.end, snapshot.selection_active_offset.?);
 }
 
+test "accessible caret and selection inside leading spaces" {
+    var t = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{
+        .cols = 16,
+        .rows = 3,
+        .max_scrollback_bytes = 10,
+    });
+    defer t.deinit(std.testing.allocator);
+    try t.printString("        foo");
+    t.cursorLeft(7);
+
+    const screen = t.screens.active;
+    const first = screen.pages.pin(.{ .screen = .{ .x = 0, .y = 0 } }).?;
+    const last = screen.pages.pin(.{ .screen = .{ .x = 2, .y = 0 } }).?;
+    try screen.select(terminal.Selection.init(first, last, false));
+    var snapshot = try snapshotTerminalAccessiblePlainText(std.testing.allocator, &t);
+    defer snapshot.deinit();
+
+    try std.testing.expectEqual(@as(usize, 4), snapshot.caret_offset);
+    try std.testing.expectEqual(OffsetRange{ .start = 0, .end = 3 }, snapshot.selection_range.?);
+}
+
 test "accessible selection clamps trimmed trailing-cell endpoints" {
     var t = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{
         .cols = 8,

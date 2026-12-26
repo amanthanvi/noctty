@@ -634,9 +634,8 @@ pub const Action = union(enum) {
 
     /// Toggle the tab overview.
     ///
-    /// This is only supported on Linux and when the system's libadwaita
-    /// version is 1.4 or newer. The current libadwaita version can be
-    /// found by running `noctty +version`.
+    /// Implemented on Win32 in this fork as an overlay that goes to the tab
+    /// whose number you type.
     toggle_tab_overview,
 
     /// Change the title of the current focused surface via a pop-up prompt.
@@ -768,6 +767,9 @@ pub const Action = union(enum) {
     show_on_screen_keyboard,
 
     /// Open the configuration file in an editor.
+    ///
+    /// Implemented on Win32 in this fork by opening the Settings window, for
+    /// either value below. Its Advanced page opens the file in an editor.
     ///
     /// * `os_open`: Use the OS's default editor to edit the configuration file.
     ///   This is the default action. (Available since 1.4.0)
@@ -1880,8 +1882,10 @@ pub const Trigger = struct {
             const part = rem[0..idx];
             rem = if (idx >= rem.len) "" else rem[idx + 1 ..];
 
-            // Check if its a modifier
-            const modsInfo = @typeInfo(key.Mods).@"struct";
+            // Check if its a modifier. The locks are not: a binding's
+            // modifiers never have them (`Mods.binding`), so `caps_lock` here
+            // is the key.
+            const modsInfo = @typeInfo(key.Mods.Keys).@"struct";
             inline for (modsInfo.field_names, modsInfo.field_types) |field, field_type| {
                 if (field_type == bool) {
                     if (std.mem.eql(u8, part, field)) {
@@ -3146,6 +3150,17 @@ test "parse: triggers" {
 
     // multiple character
     try testing.expectError(Error.InvalidFormat, parseSingle("a+b=ignore"));
+
+    // a lock is a key, not a modifier
+    try testing.expectError(Error.InvalidFormat, parseSingle("caps_lock+ctrl+a=ignore"));
+    try testing.expectError(Error.InvalidFormat, parseSingle("ctrl+a+num_lock=ignore"));
+    try testing.expectEqual(Binding{
+        .trigger = .{
+            .mods = .{ .ctrl = true },
+            .key = .{ .physical = .caps_lock },
+        },
+        .action = .{ .ignore = {} },
+    }, try parseSingle("ctrl+caps_lock=ignore"));
 }
 
 test "parse: w3c key names" {

@@ -2299,10 +2299,10 @@ pub const ReadThread = struct {
         switch (readUntilStopped(fd, &buf, &io.stopping, trace, output)) {
             .stopped => log.info("read thread got quit signal", .{}),
 
-            // Output EOF is authoritative for adopted sessions:
+            // The end of the output is authoritative for adopted sessions:
             // descendants may keep running after the root client.
-            .eof => if (adopted_client_process) |process| {
-                notifyAdoptedExit(io, process, process_start);
+            .eof, .failed => |end| if (adopted_client_process) |process| {
+                notifyAdoptedExit(io, process, process_start, end == .failed);
             },
         }
     }
@@ -2323,10 +2323,10 @@ pub const ReadThread = struct {
         }
     };
 
-    const ReadEnd = enum { stopped, eof };
+    const ReadEnd = enum { stopped, eof, failed };
 
     /// Read `fd` and hand each chunk to `sink.output(chunk, read_ns)` until
-    /// `stop` is set or the output ends.
+    /// `stop` is set, the output ends or a read fails.
     ///
     /// The read is a synchronous ReadFile that only output, EOF or a cancel
     /// ends. On a pseudo console noctty created, EOF does not come while we
@@ -2350,9 +2350,11 @@ pub const ReadThread = struct {
                     // `cancelReadUntilExit`; `stop` decides.
                     .OPERATION_ABORTED => continue,
                     .BROKEN_PIPE => return .eof,
+                    // A read can fail for other reasons, such as the kernel
+                    // running short of memory. That ends this pane's output.
                     else => |err| {
-                        log.err("io reader error err={}", .{err});
-                        unreachable;
+                        log.warn("io reader error err={}", .{err});
+                        return .failed;
                     },
                 }
             }
@@ -2393,10 +2395,14 @@ pub const ReadThread = struct {
         io: *termio.Termio,
         client_process: windows.HANDLE,
         process_start: std.Io.Timestamp,
+        read_failed: bool,
     ) void {
         var exit_code: windows.DWORD = 0;
         if (windows_ext.kernel32.GetExitCodeProcess(client_process, &exit_code) == windows.FALSE) {
             log.warn("adopted client exit-code query failed err={}", .{windows_ext.kernel32.GetLastError()});
+            exit_code = 1;
+        } else if (exit_code == windows_ext.STILL_ACTIVE and read_failed) {
+            log.warn("adopted client still active after its output could not be read; reporting failure", .{});
             exit_code = 1;
         } else if (exit_code == windows_ext.STILL_ACTIVE) {
             // EOF still ends the session. A root process that deliberately
@@ -2533,6 +2539,29 @@ test "Windows pty reader busy with output when stopped exits at its next read" {
     reader.join();
     try std.testing.expectEqual(ReadThread.ReadEnd.stopped, end);
     try std.testing.expectEqual(@as(u32, 1), sink.chunks.load(.acquire));
+}
+
+test "Windows pty reader ends at a read that fails" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var pipe = try TestPipe.init();
+    defer pipe.deinit();
+
+    const Sink = struct {
+        chunks: u32 = 0,
+
+        fn output(self: *@This(), _: []const u8, _: u64) void {
+            self.chunks += 1;
+        }
+    };
+
+    // The write end of a pipe cannot be read.
+    var sink: Sink = .{};
+    var buf: [16]u8 = undefined;
+    const stop: std.atomic.Value(bool) = .init(false);
+    const end = ReadThread.readUntilStopped(pipe.write.?, &buf, &stop, false, &sink);
+    try std.testing.expectEqual(ReadThread.ReadEnd.failed, end);
+    try std.testing.expectEqual(@as(u32, 0), sink.chunks);
 }
 
 test "Windows pty reader cancel is retried for a read that starts after the first cancel" {

@@ -459,6 +459,81 @@ fn testFaintReverse(comptime API: type) !void {
     }
 }
 
+test "a background image that fails to upload is dropped" {
+    // Only the fields `uploadBackgroundImage` reads are set: a renderer
+    // needs a GPU to build. The conversion before the upload fails here.
+    const Gl = Renderer(@import("OpenGL.zig"));
+    const r = try std.testing.allocator.create(Gl);
+    defer std.testing.allocator.destroy(r);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    r.alloc = failing.allocator();
+    const data = try r.alloc.alloc(u8, 3);
+    @memset(data, 0);
+    r.bg_image = .{ .pending = .{
+        .width = 1,
+        .height = 1,
+        .pixel_format = .rgb,
+        .data = data.ptr,
+    } };
+
+    r.uploadBackgroundImage(@import("image.zig").ForAPI(Gl.API).Image.upload);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(r.bg_image == null);
+}
+
+test "a background image retries one transient GPU allocation failure" {
+    const alloc = std.testing.allocator;
+    const Api = @import("OpenGL.zig");
+    const Gl = Renderer(Api);
+    const Image = @import("image.zig").ForAPI(Api).Image;
+    const Upload = struct {
+        fn fail(_: *Image, _: Allocator, _: *const Api) error{UploadFailed}!void {
+            return error.UploadFailed;
+        }
+        fn succeed(img: *Image, a: Allocator, _: *const Api) error{UploadFailed}!void {
+            img.deinit(a);
+            img.* = .{ .ready = undefined };
+        }
+    };
+    const r = try alloc.create(Gl);
+    defer alloc.destroy(r);
+    r.alloc = alloc;
+    const pane = try alloc.create(apprt.Surface);
+    defer alloc.destroy(pane);
+    pane.core_initialized = true;
+    const core = pane.core();
+    core.rt_surface = pane;
+    core.renderer_state.wake_sources = .init(0);
+    core.renderer_thread.wakeup = try @TypeOf(core.renderer_thread.wakeup).init();
+    defer core.renderer_thread.wakeup.deinit();
+    r.surface_mailbox.surface = core;
+    for ([_]bool{ true, false }) |recovers| {
+        r.bg_image = .{ .pending = .{
+            .width = 1,
+            .height = 1,
+            .pixel_format = .rgba,
+            .data = (try alloc.alloc(u8, 4)).ptr,
+        } };
+        defer if (r.bg_image) |img| img.deinitAbandoningTexture(alloc);
+        r.bg_upload_retried = false;
+        r.images_rebuilt = false;
+        r.uploadBackgroundImage(Upload.fail);
+        try std.testing.expectEqual(renderer.State.WakeSource.apprt_repaint_retry.bit(), core.renderer_state.takeWakeSources());
+        try std.testing.expect(r.images_rebuilt);
+        try std.testing.expect(r.bg_image != null and r.bg_image.?.isPending());
+        r.images_rebuilt = false;
+        if (recovers) {
+            r.uploadBackgroundImage(Upload.succeed);
+            try std.testing.expect(r.bg_image != null and r.bg_image.? == .ready);
+        } else {
+            r.uploadBackgroundImage(Upload.fail);
+            try std.testing.expect(r.bg_image == null);
+        }
+        try std.testing.expect(!r.images_rebuilt);
+        try std.testing.expectEqual(@as(u32, 0), core.renderer_state.takeWakeSources());
+    }
+}
+
 test "an unfocused split is dimmed after the conversion of a composed frame, and in any other frame" {
     // Only the fields `splitDimPass` reads are set: a renderer needs a GPU
     // to build, and nothing else is read.
@@ -747,13 +822,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Background image, if we have one.
         bg_image: ?imagepkg.Image = null,
-        /// Set whenever the background image changes, signalling
-        /// that the new background image needs to be uploaded to
-        /// the GPU.
-        ///
-        /// This is initialized as true so that we load the image
-        /// on renderer initialization, not just on config change.
-        bg_image_changed: bool = true,
+        /// A pending upload gets one more frame after a texture failure.
+        bg_upload_retried: bool = false,
         /// Background image vertex buffer.
         bg_image_buffer: shaderpkg.BgImage,
         /// This value is used to force-update the swap chain copy
@@ -1259,7 +1329,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             result.updateFontGridUniforms();
             result.updateScreenSizeUniforms();
             result.updateBgImageBuffer();
-            try result.prepBackgroundImage();
+            result.prepBackgroundImage();
 
             return result;
         }
@@ -1739,6 +1809,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // when rebuilding the frame fails due to memory pressure.
             defer self.font_shaper.endFrame();
 
+            // Snapshot the grid dimensions before the reset below and the
+            // update so we can detect a resize (overlay open/close, window
+            // resize, font-size change) and drop stale search matches.
+            const pre_update_rows = self.terminal_state.rows;
+            const pre_update_cols = self.terminal_state.cols;
+
             // We fully deinit and reset the terminal state every so often
             // so that a particularly large terminal state doesn't cause
             // the renderer to hold on to retained memory.
@@ -1815,13 +1891,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     state.terminal.scrollViewport(.bottom);
                 }
 
-                // Snapshot the grid dimensions before updating so we
-                // can detect a resize (overlay open/close, window
-                // resize, font-size change) and drop stale search
-                // matches below.
-                const pre_update_rows = self.terminal_state.rows;
-                const pre_update_cols = self.terminal_state.cols;
-
                 // Clone before advancing playback or beginning the snapshot.
                 // A failed clone must leave the frame pending and every
                 // successful beginUpdate must reach endUpdate.
@@ -1841,10 +1910,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Cached search pins target row geometry. If the grid
                 // changed, drop them so highlights are recomputed
-                // against the fresh viewport before repaint.
-                const dims_changed =
-                    self.terminal_state.rows != pre_update_rows or
-                    self.terminal_state.cols != pre_update_cols;
+                // against the fresh viewport before repaint. A state that
+                // was empty (the periodic reset above, if no update followed
+                // it) is not a resize, and the search thread would not send
+                // its matches again.
+                const dims_changed = pre_update_rows != 0 and
+                    (self.terminal_state.rows != pre_update_rows or
+                        self.terminal_state.cols != pre_update_cols);
                 if (dims_changed) {
                     if (self.search_matches) |*m| m.deinit();
                     self.search_matches = null;
@@ -2181,14 +2253,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // path, so this errdefer must not release it a second time.
             const frame = try self.swap_chain.nextFrame();
             var frame_owned_by_ctx = false;
-            errdefer if (!frame_owned_by_ctx) self.swap_chain.releaseFrame();
+            // A failed rebuild has no context to publish frame health.
+            // Use the same deferred recovery as a failed render pass,
+            // coalescing repeated failures until the next healthy frame.
+            errdefer if (!frame_owned_by_ctx) self.frameCompleted(.unhealthy);
             // log.debug("drawing frame index={}", .{self.swap_chain.frame_index});
 
             // If we need to reinitialize our shaders, do so.
             if (self.reinitialize_shaders) {
-                self.reinitialize_shaders = false;
                 self.shaders.deinit(self.alloc);
                 try self.initShaders();
+                self.reinitialize_shaders = false;
                 if (apprt.runtime == apprt.win32) log.debug("drawFrame shaders reinitialized", .{});
             }
 
@@ -2265,7 +2340,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (comptime supportsImages()) _ = self.images.upload(self.alloc, &self.api);
 
             // Upload the background image to the GPU as necessary.
-            try self.uploadBackgroundImage();
+            self.uploadBackgroundImage(imagepkg.Image.upload);
             if (apprt.runtime == apprt.win32) log.debug("drawFrame background image ready", .{});
 
             // Update per-frame custom shader uniforms.
@@ -2367,8 +2442,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 //       would require us to do color space conversion on the
                 //       CPU-side. In the future when we have utilities for
                 //       that we should remove this step and use clear_color.
-                if (self.bg_image) |img| switch (img) {
-                    .ready => |texture| pass.step(.{
+                const background: ?Texture = if (self.bg_image) |img| switch (img) {
+                    .ready => |texture| texture,
+                    else => null,
+                } else null;
+                if (background) |texture| {
+                    pass.step(.{
                         .pipeline = self.shaders.pipelines.bg_image,
                         .uniforms = frame.uniforms.buffer,
                         .buffers = &.{frame.bg_image_buffer.buffer},
@@ -2379,8 +2458,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                             frame_ctx.markUnhealthy("background_image", err);
                         }
                         return err;
-                    },
-                    else => {},
+                    };
                 } else {
                     pass.step(.{
                         .pipeline = self.shaders.pipelines.bg_color,
@@ -2494,7 +2572,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // If we have custom shaders, then we render them.
             if (frame.custom_shader_state) |*state| {
                 // Sync our uniforms.
-                try state.uniforms.sync(&.{self.custom_shader_uniforms});
+                state.uniforms.sync(&.{self.custom_shader_uniforms}) catch |err| {
+                    frame_ctx.markUnhealthy("post_uniforms", err);
+                    return err;
+                };
 
                 for (self.shaders.post_pipelines, 0..) |pipeline, i| {
                     defer state.swap();
@@ -2530,7 +2611,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // An unfocused split is dimmed last, over whatever the custom
             // shaders drew, as upstream's overlay covers the whole view.
             if (split_dim) |dim| {
-                try frame.split_dim_uniforms.sync(&.{dim});
+                frame.split_dim_uniforms.sync(&.{dim}) catch |err| {
+                    frame_ctx.markUnhealthy("split_dim_uniforms", err);
+                    return err;
+                };
                 var pass = frame_ctx.renderPass(&.{.{ .target = .{ .target = frame.target } }});
                 defer pass.complete();
                 pass.step(.{
@@ -2551,17 +2635,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self: *Self,
             health: Health,
         ) void {
-            // If our health value hasn't changed, then we do nothing. We don't
-            // do a cmpxchg here because strict atomicity isn't important.
-            if (self.health.load(.seq_cst) != health) {
-                self.health.store(health, .seq_cst);
-
-                // Our health value changed, so we notify the surface so that it
-                // can do something about it.
-                _ = self.surface_mailbox.push(.{
-                    .renderer_health = health,
-                }, .{ .forever = {} });
-            }
+            // Keep the backend's own state for device recovery. The surface
+            // owns the notification, including the first frame after fallback.
+            self.health.store(health, .seq_cst);
+            self.surface_mailbox.surface.queueRendererHealth(health);
 
             // Always release our semaphore
             self.swap_chain.releaseFrame();
@@ -2570,7 +2647,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Call this any time the background image path changes.
         ///
         /// Caller must hold the draw mutex.
-        fn prepBackgroundImage(self: *Self) !void {
+        fn prepBackgroundImage(self: *Self) void {
             if (comptime !supportsImages()) return;
             // Then we try to load the background image if we have a path.
             if (self.config.bg_image) |p| load_background: {
@@ -2616,8 +2693,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Decode it if we know how.
                 const image_data = switch (file_type) {
-                    .png => try wuffs.png.decode(self.alloc, contents),
-                    .jpeg => try wuffs.jpeg.decode(self.alloc, contents),
+                    .png => wuffs.png.decode(self.alloc, contents),
+                    .jpeg => wuffs.jpeg.decode(self.alloc, contents),
                     .unknown => {
                         log.warn(
                             "Cannot determine file type for background image file \"{s}\"!",
@@ -2632,6 +2709,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         );
                         break :load_background;
                     },
+                } catch |err| {
+                    log.warn(
+                        "error decoding background image file \"{s}\": {}",
+                        .{ path, err },
+                    );
+                    break :load_background;
                 };
 
                 const image: imagepkg.Image = .{
@@ -2643,6 +2726,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     },
                 };
 
+                self.bg_upload_retried = false;
                 // If we have an existing background image, replace it.
                 // Otherwise, set this as our background image directly.
                 if (self.bg_image) |*img| {
@@ -2657,7 +2741,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
-        fn uploadBackgroundImage(self: *Self) !void {
+        fn uploadBackgroundImage(self: *Self, comptime upload: anytype) void {
             // Make sure our bg image is uploaded if it needs to be.
             if (self.bg_image) |*bg| {
                 if (bg.isUnloading()) {
@@ -2665,7 +2749,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.bg_image = null;
                     return;
                 }
-                if (bg.isPending()) try bg.upload(self.alloc, &self.api);
+                if (bg.isPending()) upload(bg, self.alloc, &self.api) catch |err| {
+                    // Draw the solid color until the next frame. Permanent
+                    // failures such as an oversize texture must stay bounded.
+                    if (err == error.UploadFailed and !self.bg_upload_retried) {
+                        self.bg_upload_retried = true;
+                        self.images_rebuilt = true;
+                        // A steady cursor may never draw again. If this paint
+                        // still owns the frame, its completion retries the wake.
+                        if (apprt.runtime == apprt.win32)
+                            self.surface_mailbox.surface.rt_surface.requestRendererFrameNow(.apprt_repaint_retry);
+                        return;
+                    }
+                    log.warn("error uploading background image err={}", .{err});
+                    bg.deinit(self.alloc);
+                    self.bg_image = null;
+                };
             }
         }
 
@@ -2717,7 +2816,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.config = config.*;
 
             // If our background image path changed, prepare the new bg image.
-            if (bg_image_changed) try self.prepBackgroundImage();
+            if (bg_image_changed) self.prepBackgroundImage();
 
             // If our background image config changed, update the vertex buffer.
             if (bg_image_config_changed) self.updateBgImageBuffer();
@@ -2787,7 +2886,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // These fields own API-specific resources, shared ownership, or
             // fresh-renderer synchronization state. A backport must classify
             // every new field explicitly instead of silently dropping state.
-            const recreated = .{ "alloc", "draw_mutex", "config", "surface_mailbox", "custom_shader_focused_changed", "cells_rebuilt", "images_rebuilt", "font_grid", "images", "bg_image", "bg_image_changed", "bg_image_buffer", "bg_image_buffer_modified", "api", "display_link", "health", "swap_chain", "target_config_modified", "reinitialize_shaders", "has_custom_shaders", "shaders" };
+            const recreated = .{ "alloc", "draw_mutex", "config", "surface_mailbox", "custom_shader_focused_changed", "cells_rebuilt", "images_rebuilt", "font_grid", "images", "bg_image", "bg_upload_retried", "bg_image_buffer", "bg_image_buffer_modified", "api", "display_link", "health", "swap_chain", "target_config_modified", "reinitialize_shaders", "has_custom_shaders", "shaders" };
             comptime {
                 @setEvalBranchQuota(100_000);
                 for (@typeInfo(Self).@"struct".field_names) |field_name| {
@@ -4324,6 +4423,21 @@ pub const test_gl_teardown = struct {
 
         pub fn restore(self: Dispatch) void {
             gl.glad.context = self.saved;
+        }
+
+        fn failCreateShader(_: gl.c.GLenum) callconv(Conv("CreateShader")) gl.c.GLuint {
+            return 0;
+        }
+
+        fn outOfMemory() callconv(Conv("GetError")) gl.c.GLenum {
+            return gl.c.GL_OUT_OF_MEMORY;
+        }
+
+        pub fn failShaderAllocation() Dispatch {
+            const saved = install();
+            gl.glad.context.CreateShader = &failCreateShader;
+            gl.glad.context.GetError = &outOfMemory;
+            return saved;
         }
 
         /// The nonzero names the deletes since `install` were given, in the

@@ -90,6 +90,7 @@ pub const Windows = struct {
     pub const TestScanHook = struct {
         ctx: *anyopaque,
         call: *const fn (ctx: *anyopaque, disco: *Windows, path: [:0]const u8) void,
+        fail_face: ?i32 = null,
     };
 
     const TestRegistry = struct {
@@ -113,6 +114,10 @@ pub const Windows = struct {
         /// weight-split families the legacy subfamily flattens to
         /// "Regular" and this carries the real style ("Light", "SemiBold").
         typographic_style: ?[:0]const u8,
+        /// The family names (IDs 1 and 16) the font has in languages other
+        /// than English, which are the ones Windows shows on a system in
+        /// that language.
+        localized_families: []const [:0]const u8 = &.{},
         /// OS/2 usWeightClass (100-1000), or 0 when the face has no usable
         /// OS/2 table. Nerd Fonts and other weight-split families rely on
         /// this to distinguish faces that share a style name.
@@ -134,6 +139,7 @@ pub const Windows = struct {
             if (self.coverage) |coverage| alloc.free(coverage);
             if (self.typographic_family) |name| alloc.free(name);
             if (self.typographic_style) |name| alloc.free(name);
+            freeNames(alloc, self.localized_families);
             alloc.free(self.path);
             alloc.free(self.family_name);
             alloc.free(self.style_name);
@@ -462,9 +468,11 @@ pub const Windows = struct {
                 const variations = try faceVariations(self.alloc, record.*, self.bold, self.variations);
 
                 // Transfer the record's allocations into the face (same
-                // allocator, no second copy). The typographic subfamily has
-                // no destination field, so it is released here.
+                // allocator, no second copy). The typographic subfamily and
+                // the localized families have no destination field, so they
+                // are released here.
                 if (record.typographic_style) |name| self.alloc.free(name);
+                freeNames(self.alloc, record.localized_families);
                 const face: DeferredFace = .{
                     .win = .{
                         .alloc = self.alloc,
@@ -540,7 +548,7 @@ pub const Windows = struct {
     /// Scan all font sources and return the records. Individual files and
     /// faces that fail to load are skipped; only allocation failure and
     /// `stopScan` abort the scan.
-    fn scanAll(self: *Windows) error{ OutOfMemory, ScanStopped }![]Record {
+    fn scanAll(self: *Windows) (freetype.Error || error{ScanStopped})![]Record {
         const alloc = self.alloc;
 
         var paths: std.ArrayListUnmanaged([:0]const u8) = .empty;
@@ -565,10 +573,7 @@ pub const Windows = struct {
             try collectRegistryFontPaths(alloc, root, self.system_dir, &paths, &seen);
         }
 
-        var lib = freetype.Library.init() catch |err| {
-            log.warn("windows font discovery freetype init failed err={}", .{err});
-            return try alloc.alloc(Record, 0);
-        };
+        var lib = try freetype.Library.init();
         defer lib.deinit();
 
         var records: std.ArrayListUnmanaged(Record) = .empty;
@@ -603,7 +608,7 @@ pub const Windows = struct {
             };
 
             if (comptime builtin.is_test) if (self.test_scan_hook) |hook| hook.call(hook.ctx, self, path);
-            const complete = try scanPath(alloc, lib, path, &records);
+            const complete = try self.scanPath(lib, path, &records);
             if (probe) |p| if (complete) cache.note(p.key, first, records.items[first..]);
         }
 
@@ -755,29 +760,42 @@ pub const Windows = struct {
         try paths.append(alloc, owned);
     }
 
+    fn openScanFace(
+        self: *Windows,
+        lib: freetype.Library,
+        path: [:0]const u8,
+        index: i32,
+    ) error{OutOfMemory}!?freetype.Face {
+        const opened: freetype.Error!freetype.Face = if (builtin.is_test and
+            self.test_scan_hook != null and self.test_scan_hook.?.fail_face == index)
+            error.OutOfMemory
+        else
+            lib.initFace(path, index);
+        return opened catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            log.debug("windows font discovery face skipped index={} err={}", .{ index, err });
+            return null;
+        };
+    }
+
     /// Inspect every face of a font file. Per-file and per-face failures
     /// are logged and skipped. A partial collection is usable for this
     /// scan, but must be retried next time, never cached as complete.
     fn scanPath(
-        alloc: Allocator,
+        self: *Windows,
         lib: freetype.Library,
         path: [:0]const u8,
         records: *std.ArrayListUnmanaged(Record),
     ) error{OutOfMemory}!bool {
-        var face0 = lib.initFace(path, 0) catch |err| {
-            log.debug("windows font discovery skipped file err={}", .{err});
-            return false;
-        };
+        const alloc = self.alloc;
+        var face0 = try self.openScanFace(lib, path, 0) orelse return false;
         defer face0.deinit();
 
         const num_faces: usize = @intCast(@max(face0.handle.*.num_faces, 1));
         const first = records.items.len;
         for (0..num_faces) |i| {
             const face_index: i32 = @intCast(i);
-            const face = if (i == 0) face0 else lib.initFace(path, face_index) catch |err| {
-                log.debug("windows font discovery face skipped index={} err={}", .{ face_index, err });
-                continue;
-            };
+            const face = if (i == 0) face0 else try self.openScanFace(lib, path, face_index) orelse continue;
             defer if (i != 0) face.deinit();
 
             var record = try inspectFace(alloc, lib, path, face, face_index);
@@ -794,31 +812,47 @@ pub const Windows = struct {
         face: freetype.Face,
         face_index: i32,
     ) error{OutOfMemory}!Record {
-        const family_name = try dupFaceString(alloc, face.handle.*.family_name, "Unknown");
+        const family_name = try faceName(
+            alloc,
+            face,
+            face.handle.*.family_name,
+            "Unknown",
+            .{ name_id_typographic_family, name_id_family },
+        );
         errdefer alloc.free(family_name);
 
-        const style_name = try dupFaceString(alloc, face.handle.*.style_name, "Regular");
+        const style_name = try faceName(
+            alloc,
+            face,
+            face.handle.*.style_name,
+            "Regular",
+            .{ name_id_typographic_subfamily, name_id_subfamily },
+        );
         errdefer alloc.free(style_name);
 
         const full_name = try buildFullName(alloc, family_name, style_name);
         errdefer alloc.free(full_name);
 
-        const typographic_family = try typographicName(
+        const typographic_family = try sfntName(
             alloc,
             face,
             name_id_typographic_family,
         );
         errdefer if (typographic_family) |name| alloc.free(name);
 
-        const typographic_style = try typographicName(
+        const typographic_style = try sfntName(
             alloc,
             face,
             name_id_typographic_subfamily,
         );
         errdefer if (typographic_style) |name| alloc.free(name);
 
+        const localized_families = try localizedFamilies(alloc, face, family_name, typographic_family);
+        errdefer freeNames(alloc, localized_families);
+
         const style_flags = face.handle.*.style_flags;
         const face_flags = face.handle.*.face_flags;
+        const weight_axis = try weightAxis(lib, face);
 
         return .{
             .path = try alloc.dupeSentinel(u8, path, 0),
@@ -828,8 +862,9 @@ pub const Windows = struct {
             .full_name = full_name,
             .typographic_family = typographic_family,
             .typographic_style = typographic_style,
+            .localized_families = localized_families,
             .weight = weightClass(face),
-            .weight_axis = weightAxis(lib, face),
+            .weight_axis = weight_axis,
             .monospace = face_flags & freetype.c.FT_FACE_FLAG_FIXED_WIDTH != 0,
             .bold = style_flags & freetype.c.FT_STYLE_FLAG_BOLD != 0,
             .italic = style_flags & freetype.c.FT_STYLE_FLAG_ITALIC != 0 or
@@ -840,9 +875,18 @@ pub const Windows = struct {
         };
     }
 
-    fn weightAxis(lib: freetype.Library, face: freetype.Face) ?WeightRange {
+    threadlocal var test_fail_weight_axis: bool = false;
+
+    fn weightAxis(lib: freetype.Library, face: freetype.Face) error{OutOfMemory}!?WeightRange {
         if (!face.hasMultipleMasters()) return null;
-        const mm = face.getMMVar() catch return null;
+        const result: @TypeOf(face.getMMVar()) = if (builtin.is_test and test_fail_weight_axis)
+            error.OutOfMemory
+        else
+            face.getMMVar();
+        const mm = result catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
         defer lib.doneMMVar(mm);
         for (0..mm.num_axis) |i| {
             const axis = mm.axis[i];
@@ -856,7 +900,7 @@ pub const Windows = struct {
     }
 
     //-------------------------------------------------------------------
-    // Typographic names (OpenType name IDs 16/17) and weight
+    // Family names and styles from the name table, and weight
 
     /// A name-table entry, decoupled from FreeType so the selection logic
     /// is testable with injected data.
@@ -868,6 +912,8 @@ pub const Windows = struct {
     };
 
     // OpenType name-table constants.
+    const name_id_family = 1;
+    const name_id_subfamily = 2;
     const name_id_typographic_family = 16;
     const name_id_typographic_subfamily = 17;
     const platform_unicode = 0;
@@ -878,33 +924,106 @@ pub const Windows = struct {
     const mac_encoding_roman = 0;
     const ms_lang_en_us = 0x0409;
 
-    /// Read a typographic name (ID 16 or 17) from the face's name table,
-    /// if present.
-    fn typographicName(
+    /// The face name FreeType gives in `ptr`, or `fallback` if it gives none.
+    /// FreeType writes a question mark for every character outside ASCII, so
+    /// a name with one is read from the name table, from the first of `ids`
+    /// that is there.
+    fn faceName(
+        alloc: Allocator,
+        face: freetype.Face,
+        ptr: anytype,
+        fallback: []const u8,
+        ids: [2]u16,
+    ) error{OutOfMemory}![:0]const u8 {
+        const name = try dupFaceString(alloc, ptr, fallback);
+        errdefer alloc.free(name);
+        if (std.mem.indexOfScalar(u8, name, '?') == null) return name;
+        for (ids) |id| {
+            const decoded = try sfntName(alloc, face, id) orelse continue;
+            alloc.free(name);
+            return decoded;
+        }
+        return name;
+    }
+
+    /// Read a name from the face's name table, if it has one we can use.
+    fn sfntName(
         alloc: Allocator,
         face: freetype.Face,
         name_id: u16,
     ) error{OutOfMemory}!?[:0]const u8 {
-        const count = face.getSfntNameCount();
-        if (count == 0) return null;
-
-        var entries_buf: [16]SfntNameEntry = undefined;
-        var entries_len: usize = 0;
-        for (0..count) |i| {
-            if (entries_len >= entries_buf.len) break;
+        var entries: std.ArrayListUnmanaged(SfntNameEntry) = .empty;
+        defer entries.deinit(alloc);
+        for (0..face.getSfntNameCount()) |i| {
             const name = face.getSfntName(i) catch continue;
             if (name.name_id != name_id) continue;
             if (name.string == null) continue;
-            entries_buf[entries_len] = .{
+            try entries.append(alloc, .{
                 .platform_id = @intCast(name.platform_id),
                 .encoding_id = @intCast(name.encoding_id),
                 .language_id = @intCast(name.language_id),
                 .string = name.string[0..name.string_len],
-            };
-            entries_len += 1;
+            });
         }
 
-        return try pickSfntName(alloc, entries_buf[0..entries_len]);
+        return pickSfntName(alloc, entries.items);
+    }
+
+    /// Whether a name from the name table can go into a record. The cache
+    /// leaves a whole file out for one name it refuses.
+    fn usableName(name: []const u8) bool {
+        return name.len > 0 and Cache.validName(name);
+    }
+
+    /// The face's `Record.localized_families`, each once and without the
+    /// two names the record already has.
+    fn localizedFamilies(
+        alloc: Allocator,
+        face: freetype.Face,
+        family_name: []const u8,
+        typographic_family: ?[]const u8,
+    ) error{OutOfMemory}![]const [:0]const u8 {
+        var names: std.ArrayListUnmanaged([:0]const u8) = .empty;
+        errdefer {
+            for (names.items) |name| alloc.free(name);
+            names.deinit(alloc);
+        }
+        for (0..face.getSfntNameCount()) |i| {
+            const entry = face.getSfntName(i) catch continue;
+            if (entry.name_id != name_id_family and entry.name_id != name_id_typographic_family) continue;
+            if (entry.platform_id != platform_microsoft or entry.string == null) continue;
+            if (entry.encoding_id != ms_encoding_unicode_bmp and
+                entry.encoding_id != ms_encoding_unicode_full) continue;
+            if (entry.language_id & 0x3FF == 0x09) continue;
+
+            const name = utf16BeToUtf8Alloc(alloc, entry.string[0..entry.string_len]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidUtf16 => continue,
+            };
+            const wanted = usableName(name) and
+                !std.ascii.eqlIgnoreCase(name, family_name) and
+                !std.ascii.eqlIgnoreCase(name, typographic_family orelse "") and
+                !containsName(names.items, name);
+            if (!wanted) {
+                alloc.free(name);
+                continue;
+            }
+            errdefer alloc.free(name);
+            try names.append(alloc, name);
+        }
+        return try names.toOwnedSlice(alloc);
+    }
+
+    fn containsName(names: []const [:0]const u8, name: []const u8) bool {
+        for (names) |candidate| {
+            if (std.ascii.eqlIgnoreCase(candidate, name)) return true;
+        }
+        return false;
+    }
+
+    fn freeNames(alloc: Allocator, names: []const [:0]const u8) void {
+        for (names) |name| alloc.free(name);
+        alloc.free(names);
     }
 
     /// Pick and decode the best name-table candidate. Preference:
@@ -914,25 +1033,30 @@ pub const Windows = struct {
         alloc: Allocator,
         entries: []const SfntNameEntry,
     ) error{OutOfMemory}!?[:0]const u8 {
-        var best: ?SfntNameEntry = null;
+        var best: ?[:0]const u8 = null;
+        errdefer if (best) |name| alloc.free(name);
         var best_rank: u8 = 0;
         for (entries) |entry| {
             const rank = sfntNameRank(entry) orelse continue;
-            if (rank > best_rank) {
-                best_rank = rank;
-                best = entry;
-            }
-        }
-        const entry = best orelse return null;
+            if (rank <= best_rank) continue;
 
-        if (entry.platform_id == platform_macintosh) {
-            // Treated as ASCII; sfntNameRank already rejected high bytes.
-            return try alloc.dupeSentinel(u8, entry.string, 0);
+            // Only a usable record can displace a fallback or win a tie.
+            const name = if (entry.platform_id == platform_macintosh)
+                try alloc.dupeSentinel(u8, entry.string, 0)
+            else
+                utf16BeToUtf8Alloc(alloc, entry.string) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidUtf16 => continue,
+                };
+            if (!usableName(name)) {
+                alloc.free(name);
+                continue;
+            }
+            if (best) |previous| alloc.free(previous);
+            best = name;
+            best_rank = rank;
         }
-        return utf16BeToUtf8Alloc(alloc, entry.string) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidUtf16 => return null,
-        };
+        return best;
     }
 
     /// OS/2 usWeightClass for the face, or 0 when there is no usable OS/2
@@ -1151,6 +1275,17 @@ pub const Windows = struct {
             try alloc.dupeSentinel(u8, name, 0)
         else
             null;
+        errdefer if (typographic_style) |name| alloc.free(name);
+        const localized_families = try alloc.alloc([:0]const u8, record.localized_families.len);
+        var copied: usize = 0;
+        errdefer {
+            for (localized_families[0..copied]) |name| alloc.free(name);
+            alloc.free(localized_families);
+        }
+        for (localized_families, record.localized_families) |*name, original| {
+            name.* = try alloc.dupeSentinel(u8, original, 0);
+            copied += 1;
+        }
 
         var copy = record;
         copy.path = path;
@@ -1159,6 +1294,7 @@ pub const Windows = struct {
         copy.full_name = full_name;
         copy.typographic_family = typographic_family;
         copy.typographic_style = typographic_style;
+        copy.localized_families = localized_families;
         copy.coverage = null;
         return copy;
     }
@@ -1170,7 +1306,8 @@ pub const Windows = struct {
             } else if (!containsIgnoreCase(record.family_name, family) and
                 !containsIgnoreCase(record.full_name, family) and
                 !(record.typographic_family != null and
-                    containsIgnoreCase(record.typographic_family.?, family)))
+                    containsIgnoreCase(record.typographic_family.?, family)) and
+                !containsName(record.localized_families, family))
             {
                 return false;
             }
@@ -1228,6 +1365,7 @@ pub const Windows = struct {
 
         if (desc.family) |family| {
             if (std.ascii.eqlIgnoreCase(record.family_name, family)) result |= 1 << 19;
+            if (containsName(record.localized_families, family)) result |= 1 << 19;
             if (record.typographic_family) |typographic| {
                 if (std.ascii.eqlIgnoreCase(typographic, family)) result |= 1 << 19;
                 if (containsIgnoreCase(typographic, family)) result |= 1 << 17;
@@ -1840,6 +1978,52 @@ test "windowsInspectFaceNerdFontFixture" {
     }).?);
 }
 
+test "windowsLocalizedFamilyNames" {
+    // A vendored font with its family records, and in the second run its
+    // style records, rewritten as Japanese ones. Each then reads the stored
+    // UTF-16 text one byte late, which makes "JetB" four CJK characters.
+    const alloc = testing.allocator;
+    const name = "䨀攀琀䈀";
+    var lib = try freetype.Library.init();
+    defer lib.deinit();
+
+    // With its English names, and with no other names at all.
+    for ([_]bool{ true, false }) |keep_english| {
+        const data = try alloc.dupe(u8, @import("embedded.zig").test_nerd_font);
+        defer alloc.free(data);
+        const directory = std.mem.indexOf(u8, data, "name").?;
+        const table = std.mem.readInt(u32, data[directory + 8 ..][0..4], .big);
+        const count = std.mem.readInt(u16, data[table + 2 ..][0..2], .big);
+        for (0..count) |i| {
+            const entry = data[table + 6 + 12 * i ..][0..12];
+            const name_id = std.mem.readInt(u16, entry[6..8], .big);
+            if (name_id != 1 and name_id != 16 and (keep_english or name_id != 2)) continue;
+            // The font also has an English (UK) typographic family.
+            if (keep_english and std.mem.readInt(u16, entry[4..6], .big) != 0x0809) continue;
+            if (std.mem.readInt(u16, entry[0..2], .big) != 3) {
+                // Hide the Macintosh names under an ID nothing reads.
+                std.mem.writeInt(u16, entry[6..8], 255, .big);
+                continue;
+            }
+            std.mem.writeInt(u16, entry[4..6], 0x0411, .big);
+            std.mem.writeInt(u16, entry[8..10], 8, .big);
+            std.mem.writeInt(u16, entry[10..12], std.mem.readInt(u16, entry[10..12], .big) + 1, .big);
+        }
+
+        const face = try lib.initMemoryFace(data, 0);
+        defer face.deinit();
+        var record = try Windows.inspectFace(alloc, lib, "\\fixture\\localized.ttf", face, 0);
+        defer record.deinit(alloc);
+        if (!keep_english) {
+            try testing.expectEqualStrings(name, record.family_name);
+            try testing.expectEqualStrings("刀攀最甀", record.style_name);
+        }
+        try testing.expect(Windows.matchesDescriptor(record, .{ .family = name }));
+        try testing.expect(Windows.score(.{ .family = name }, record) & (1 << 19) != 0);
+        try testing.expect(Windows.matchesDescriptor(record, .{ .family = "JetBrainsMono" }) == keep_english);
+    }
+}
+
 test "windowsRegistryFontPathResolve" {
     const alloc = testing.allocator;
     const system_dir: []const u8 = "C:\\Windows\\Fonts";
@@ -1966,6 +2150,27 @@ test "windowsSfntNamePick" {
         try testing.expectEqualStrings("Best", got);
     }
 
+    // A damaged preferred record can precede or follow the fallback.
+    for ([_][]const u8{ "", "\x00", "\xd8\x00", "\x00\n", "\x00\x00" }) |invalid| {
+        const got = try Windows.pickSfntName(alloc, &.{
+            .{ .platform_id = 3, .encoding_id = 1, .language_id = 0x0409, .string = invalid },
+            .{ .platform_id = 3, .encoding_id = 1, .language_id = 0x0809, .string = be.best },
+            .{ .platform_id = 3, .encoding_id = 1, .language_id = 0x0409, .string = invalid },
+        }) orelse return error.MissingFallback;
+        defer alloc.free(got);
+        try testing.expectEqualStrings("Best", got);
+    }
+
+    // An unusable record does not block another record of the same rank.
+    {
+        const got = try Windows.pickSfntName(alloc, &.{
+            .{ .platform_id = 1, .encoding_id = 0, .language_id = 0, .string = "\t" },
+            .{ .platform_id = 1, .encoding_id = 0, .language_id = 0, .string = "MacName" },
+        }) orelse return error.MissingFallback;
+        defer alloc.free(got);
+        try testing.expectEqualStrings("MacName", got);
+    }
+
     // Mac Roman ASCII works as a last resort.
     {
         const got = (try Windows.pickSfntName(alloc, &.{
@@ -2083,7 +2288,7 @@ fn fixtureDiscovery(dir: std.Io.Dir, fixtures: []const Fixture) !Windows {
         defer testing.allocator.free(path);
         const path_z = try testing.allocator.dupeSentinel(u8, path, 0);
         defer testing.allocator.free(path_z);
-        _ = try Windows.scanPath(disco.alloc, lib, path_z, &records);
+        _ = try disco.scanPath(lib, path_z, &records);
     }
 
     disco.alloc.free(disco.records);
@@ -2224,7 +2429,9 @@ test "windows font cache reuses inspections across launches and listing reads no
     for ([_]Fixture{
         .{ .name = "variable.ttf", .data = embedded.variable },
         .{ .name = "regular.ttf", .data = embedded.test_nerd_font },
-        .{ .name = "bold.ttf", .data = embedded.test_nerd_font_bold },
+        // Not ASCII, which FreeType's own open would read in the ANSI code
+        // page.
+        .{ .name = "b\u{f6}ld.ttf", .data = embedded.test_nerd_font_bold },
     }) |fixture| try tmp.dir.writeFile(testing.io, .{ .sub_path = fixture.name, .data = fixture.data });
 
     var fixture: CacheFixture = .{ .dir = tmp.dir };
@@ -2262,7 +2469,7 @@ test "windows font cache reuses inspections across launches and listing reads no
     try testing.expectEqual(1, warm.coverage_reads);
 
     // Overwriting a file need not change the directory or registry stamps.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bold.ttf", .data = embedded.geist_mono });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b\u{f6}ld.ttf", .data = embedded.geist_mono });
     var replaced = try fixture.fresh(dir);
     defer replaced.deinit();
     replaced.refresh();
@@ -2270,6 +2477,64 @@ test "windows font cache reuses inspections across launches and listing reads no
     try testing.expectEqual(3, replaced.records.len);
     try testing.expect(bestRecord(replaced.records, .{ .family = "Geist Mono" }) != null);
     try testing.expect(bestRecord(replaced.records, .{ .family = "JetBrainsMono Nerd Font", .bold = true }) == null);
+}
+
+test "windows font refresh retries a failed face allocation without publishing partial records" {
+    try testScanAllocationFailure(.face);
+}
+
+test "windows font refresh retries a failed file mapping without publishing partial records" {
+    for ([_]std.os.windows.Win32Error{ .NOT_ENOUGH_MEMORY, .OUTOFMEMORY, .COMMITMENT_LIMIT }) |err| {
+        try testScanAllocationFailure(.{ .view = err });
+    }
+}
+
+test "windows font refresh retries a failed variable axis lookup without publishing partial records" {
+    try testScanAllocationFailure(.axis);
+}
+
+fn testScanAllocationFailure(failure: union(enum) { face, view: std.os.windows.Win32Error, axis }) !void {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "one.ttf", .data = @import("embedded.zig").regular });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "twö.ttf", .data = @import("embedded.zig").variable });
+    const one = try tmp.dir.realPathFileAlloc(testing.io, "one.ttf", alloc);
+    defer alloc.free(one);
+    const two = try tmp.dir.realPathFileAlloc(testing.io, "twö.ttf", alloc);
+    defer alloc.free(two);
+    var fixture: CacheFixture = .{ .dir = tmp.dir, .user = one };
+    var disco = try fixture.fresh(null);
+    defer disco.deinit();
+    disco.refresh();
+    try testing.expectEqual(1, disco.records.len);
+    const generation = disco.generation;
+    const state = disco.state.?;
+
+    fixture.machine = two;
+    fixture.stamp += 1;
+    {
+        switch (failure) {
+            .face => disco.test_scan_hook.?.fail_face = 0,
+            .view => |err| freetype.testing.map_view_error = err,
+            .axis => Windows.test_fail_weight_axis = true,
+        }
+        defer disco.test_scan_hook.?.fail_face = null;
+        defer freetype.testing.map_view_error = null;
+        defer Windows.test_fail_weight_axis = false;
+        disco.refresh();
+        try testing.expectEqual(generation, disco.generation);
+        try testing.expect(state.eql(disco.state.?));
+        try testing.expectEqual(1, disco.records.len);
+        try testing.expectEqualStrings(one, disco.records[0].path);
+    }
+
+    // No further source change. A successful retry publishes both faces.
+    disco.refresh();
+    try testing.expectEqual(generation + 1, disco.generation);
+    try testing.expectEqual(2, disco.records.len);
+    try testing.expectEqualStrings(two, disco.records[1].path);
+    try testing.expect(disco.records[1].weight_axis != null);
 }
 
 test "windows font cache follows live registry paths and order, repairs corrupt data" {

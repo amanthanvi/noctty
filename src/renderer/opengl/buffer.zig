@@ -103,6 +103,15 @@ pub fn Buffer(comptime T: type) type {
             self.buffer.destroy();
         }
 
+        /// Replace the data store with one that holds `len` elements. The
+        /// old store is gone even if this fails, so the buffer then holds
+        /// none and the next sync reallocates.
+        fn reallocate(self: *Self, binding: gl.Buffer.Binding, len: usize) !void {
+            self.len = 0;
+            try binding.setDataNullManual(len * @sizeOf(T), self.opts.usage);
+            self.len = len;
+        }
+
         /// Sync new contents to the buffer. The data is expected to be the
         /// complete contents of the buffer. If the amount of data is larger
         /// than the buffer length, the buffer will be reallocated.
@@ -116,11 +125,7 @@ pub fn Buffer(comptime T: type) type {
             // If we need more space than our buffer has, we need to reallocate.
             if (data.len > self.len) {
                 // Reallocate the buffer to hold double what we require.
-                self.len = data.len * 2;
-                try binding.setDataNullManual(
-                    self.len * @sizeOf(T),
-                    self.opts.usage,
-                );
+                try self.reallocate(binding, data.len * 2);
             }
 
             // We can fit within the buffer so we can just replace bytes.
@@ -169,11 +174,7 @@ pub fn Buffer(comptime T: type) type {
             // If we need more space than our buffer has, we need to reallocate.
             if (total_len > self.len) {
                 // Reallocate the buffer to hold double what we require.
-                self.len = total_len * 2;
-                try binding.setDataNullManual(
-                    self.len * @sizeOf(T),
-                    self.opts.usage,
-                );
+                try self.reallocate(binding, total_len * 2);
             }
 
             // We can fit within the buffer so we can just replace bytes.
@@ -210,11 +211,7 @@ pub fn Buffer(comptime T: type) type {
 
             const plan = planSync(self.len, total_len, prefix_len);
             if (plan.grow_to) |new_len| {
-                self.len = new_len;
-                try binding.setDataNullManual(
-                    self.len * @sizeOf(T),
-                    self.opts.usage,
-                );
+                try self.reallocate(binding, new_len);
 
                 // Reallocating discarded the prefix we were going to skip,
                 // so it has to be re-uploaded along with the suffix.
@@ -287,4 +284,69 @@ test "planSync promotes a growth to a full upload" {
         .grow_to = 2,
         .upload_from = 0,
     }, planSync(0, 1, 0));
+}
+
+test "a buffer that ran out of memory growing reallocates on the next sync" {
+    const testing = std.testing;
+    const Fake = struct {
+        /// Size of the data store in bytes.
+        var store: gl.c.GLsizeiptr = 0;
+        var out_of_memory = false;
+        var pending_error: gl.c.GLenum = gl.c.GL_NO_ERROR;
+
+        fn Conv(comptime field: []const u8) std.builtin.CallingConvention {
+            const Pfn = @typeInfo(@FieldType(gl.glad.Context, field)).optional.child;
+            return @typeInfo(@typeInfo(Pfn).pointer.child).@"fn".attrs.@"callconv";
+        }
+
+        fn bindBuffer(_: gl.c.GLenum, _: gl.c.GLuint) callconv(Conv("BindBuffer")) void {}
+
+        fn bufferData(
+            _: gl.c.GLenum,
+            size: gl.c.GLsizeiptr,
+            _: ?*const anyopaque,
+            _: gl.c.GLenum,
+        ) callconv(Conv("BufferData")) void {
+            store = if (out_of_memory) 0 else size;
+            if (out_of_memory) pending_error = gl.c.GL_OUT_OF_MEMORY;
+        }
+
+        fn bufferSubData(
+            _: gl.c.GLenum,
+            offset: gl.c.GLintptr,
+            size: gl.c.GLsizeiptr,
+            _: ?*const anyopaque,
+        ) callconv(Conv("BufferSubData")) void {
+            if (offset + size > store) pending_error = gl.c.GL_INVALID_VALUE;
+        }
+
+        fn getError() callconv(Conv("GetError")) gl.c.GLenum {
+            defer pending_error = gl.c.GL_NO_ERROR;
+            return pending_error;
+        }
+    };
+    const saved = gl.glad.context;
+    defer gl.glad.context = saved;
+    gl.glad.context = std.mem.zeroes(gl.glad.Context);
+    gl.glad.context.BindBuffer = &Fake.bindBuffer;
+    gl.glad.context.BufferData = &Fake.bufferData;
+    gl.glad.context.BufferSubData = &Fake.bufferSubData;
+    gl.glad.context.GetError = &Fake.getError;
+
+    const items = [_]u32{ 1, 2, 3, 4 };
+    var list: std.ArrayListUnmanaged(u32) = .empty;
+    defer list.deinit(testing.allocator);
+    try list.appendSlice(testing.allocator, &items);
+    const lists = [_]std.ArrayListUnmanaged(u32){list};
+
+    Fake.store = @sizeOf(u32);
+    var buffer: Buffer(u32) = .{ .buffer = .{ .id = 1 }, .opts = .{}, .len = 1 };
+    Fake.out_of_memory = true;
+    try testing.expectError(error.OutOfMemory, buffer.sync(&items));
+    try testing.expectError(error.OutOfMemory, buffer.syncFromArrayLists(&lists));
+    try testing.expectError(error.OutOfMemory, buffer.syncFromArrayListsStart(&lists, 0));
+
+    Fake.out_of_memory = false;
+    try testing.expectEqual(items.len, try buffer.syncFromArrayListsStart(&lists, 0));
+    try testing.expectEqual(items.len * 2, buffer.len);
 }

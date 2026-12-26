@@ -155,6 +155,11 @@ font_size_adjusted: bool,
 /// The renderer for this surface.
 renderer: Renderer,
 
+/// Both Win32 backends complete frames synchronously in the UI paint.
+/// Keep the latest result here across backend switches and mailbox stalls.
+renderer_health: rendererpkg.Health = .healthy,
+renderer_health_pending: bool = false,
+
 /// The render state
 renderer_state: rendererpkg.State,
 
@@ -2290,17 +2295,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             .reset => self.programStatus(.reset),
         },
 
-        .progress_report => |v| {
-            self.last_progress_report = v;
-            if (!self.config.progress_style) return;
-            _ = self.rt_app.performAction(
-                .{ .surface = self },
-                .progress_report,
-                v,
-            ) catch |err| {
-                log.warn("apprt failed to report progress err={}", .{err});
-            };
-        },
+        .progress_report => |v| self.progressReport(v),
 
         .selection_scroll_tick => |active| {
             self.selection_scroll_active = active;
@@ -2397,17 +2392,33 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
     }
 }
 
+/// The rows an autoscroll tick moves the viewport while a selection drag
+/// holds the pointer at `y`: up at the top edge, down at the bottom edge, or
+/// null in between, where there is no autoscroll. We allow for a 1 pixel
+/// buffer at the top and bottom to detect scroll even in full screen windows.
+fn selectionScrollDelta(self: *const Surface, y: f32) ?isize {
+    const max_y: f32 = @floatFromInt(self.size.screen.height);
+    if (y <= 1) return -1;
+    if (y >= max_y - 1) return 1;
+    return null;
+}
+
 fn selectionScrollTick(self: *Surface) !void {
-    // If we're no longer active then we don't do anything.
-    if (!self.selection_scroll_active) return;
-
-    // If we don't have a left mouse button down then we
-    // don't do anything.
-    if (self.mouse.left_click_count == 0) return;
-
     const pos = try self.rt_surface.getCursorPos();
     const pos_vp = self.posToViewport(pos.x, pos.y);
-    const delta: isize = if (pos.y < 0) -1 else 1;
+    const dragging = self.mouse.click_state[@backingInt(input.MouseButton.left)] == .press and
+        self.mouse.left_click_count > 0;
+    const delta_: ?isize = if (dragging) self.selectionScrollDelta(pos.y) else null;
+
+    // A drag that ended or came back inside before the first tick found the
+    // scroll not active yet and left the timer running, so stop it here.
+    const delta = delta_ orelse {
+        if (self.selection_scroll_active) self.queueIo(
+            .{ .selection_scroll = false },
+            .unlocked,
+        );
+        return;
+    };
 
     // We need our locked state for the remainder
     self.renderer_state.mutex.lockUncancelable();
@@ -2417,10 +2428,17 @@ fn selectionScrollTick(self: *Surface) !void {
     // If our left-click pin no longer belongs to the active screen, we stop
     // our selection scroll.
     if (self.mouse.activeLeftClickPin(&t.screens) == null) {
-        self.queueIo(
+        if (self.selection_scroll_active) self.queueIo(
             .{ .selection_scroll = false },
             .locked,
         );
+        return;
+    }
+
+    // This was the timer's last tick. The drag that stopped it came back to
+    // the edge too soon to start it again, so do that here.
+    if (!self.selection_scroll_active) {
+        self.queueIo(.{ .selection_scroll = true }, .locked);
         return;
     }
 
@@ -2437,7 +2455,7 @@ fn selectionScrollTick(self: *Surface) !void {
         if (comptime std.debug.runtime_safety) unreachable;
         return;
     };
-    try self.dragLeftClickSingle(pin, pos.x);
+    try self.dragLeftClick(pin, pos.x);
 
     // We modified our viewport and selection so we need to queue
     // a render.
@@ -2549,6 +2567,19 @@ fn programStatus(self: *Surface, event: apprt.action.ProgramStatus) void {
         event,
     ) catch |err| {
         log.warn("apprt failed to apply program status err={}", .{err});
+    };
+}
+
+/// Hand a progress report (OSC 9;4) to the apprt.
+fn progressReport(self: *Surface, report: terminal.osc.Command.ProgressReport) void {
+    self.last_progress_report = report;
+    if (!self.config.progress_style) return;
+    _ = self.rt_app.performAction(
+        .{ .surface = self },
+        .progress_report,
+        report,
+    ) catch |err| {
+        log.warn("apprt failed to report progress err={}", .{err});
     };
 }
 
@@ -3007,6 +3038,17 @@ fn mouseRefreshLinks(
         try self.queueRender();
         return;
     }
+}
+
+/// The paint may hold renderer locks. Defer recovery to an app tick without
+/// waiting for space in the queue that this same thread has to drain.
+pub fn queueRendererHealth(self: *Surface, health: rendererpkg.Health) void {
+    comptime assert(apprt.App.must_draw_from_app_thread);
+    if (self.renderer_health == health) return;
+    self.renderer_health = health;
+    self.renderer_health_pending = true;
+    self.app.renderer_health_pending = true;
+    self.rt_app.wakeup();
 }
 
 /// Called when our renderer health state changes.
@@ -3850,6 +3892,10 @@ fn clipboardWrite(self: *const Surface, data: []const u8, loc: apprt.Clipboard) 
     };
 }
 
+/// Returns whether a clipboard took the selection. The caller tells the user
+/// with `notifyCopied` once it has released the renderer mutex.
+///
+/// This must be called with the renderer mutex held.
 fn copySelectionToClipboards(
     self: *Surface,
     sel: terminal.Selection,
@@ -3958,6 +4004,8 @@ fn copySelectionToClipboards(
     assert(contents.items.len > 0);
     var copied = false;
     for (clipboards) |clipboard| {
+        // The runtime ignores a write to a clipboard it does not have.
+        if (!self.rt_surface.supportsClipboard(clipboard)) continue;
         self.rt_surface.setClipboard(
             clipboard,
             contents.items,
@@ -3971,16 +4019,21 @@ fn copySelectionToClipboards(
         };
         copied = true;
     }
-
-    if (copied and self.config.app_notifications.@"clipboard-copy") {
-        self.showAppNotification("noctty", "Copied selection to clipboard") catch |err| {
-            // Clipboard delivery is the requested action; a secondary desktop
-            // notification failure must not turn a successful copy into a
-            // failure or strand copy mode after the clipboard was updated.
-            log.warn("failed to show clipboard copy notification err={}", .{err});
-        };
-    }
     return copied;
+}
+
+/// Tell the user about a finished copy, unless they turned that off.
+///
+/// This must be called without the renderer mutex: showing a notification
+/// can pump messages, and a focus change among them takes the mutex.
+fn notifyCopied(self: *Surface, body: [:0]const u8) void {
+    if (!self.config.app_notifications.@"clipboard-copy") return;
+    self.showAppNotification("noctty", body) catch |err| {
+        // Clipboard delivery is the requested action; a secondary desktop
+        // notification failure must not turn a successful copy into a
+        // failure or strand copy mode after the clipboard was updated.
+        log.warn("failed to show clipboard copy notification err={}", .{err});
+    };
 }
 
 /// Set the active selection and notify the apprt on a genuine state
@@ -4015,17 +4068,18 @@ fn setSelection(self: *Surface, sel_: ?terminal.Selection) !void {
 
 /// Set a selection and, per `copy_on_select`, copy it to the clipboard.
 /// For committing selection gestures (mouse release, select-all binding).
+/// Returns whether it was copied, as `copySelectionToClipboards` does.
 ///
 /// This must be called with the renderer mutex held.
-fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
+fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !bool {
     try self.setSelection(sel);
 
     switch (self.config.copy_on_select) {
-        .none => {},
+        .none => return false,
 
         // The selection clipboard is set if supported, otherwise nothing is copied.
         .primary => {
-            _ = try self.copySelectionToClipboards(
+            return try self.copySelectionToClipboards(
                 sel,
                 &.{.selection},
                 .mixed,
@@ -4034,7 +4088,7 @@ fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
 
         // Only the standard clipboard is set.
         .clipboard => {
-            _ = try self.copySelectionToClipboards(
+            return try self.copySelectionToClipboards(
                 sel,
                 &.{.standard},
                 .mixed,
@@ -4043,7 +4097,7 @@ fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
 
         // Both standard and selection clipboards are set.
         .both => {
-            _ = try self.copySelectionToClipboards(
+            return try self.copySelectionToClipboards(
                 sel,
                 &.{ .standard, .selection },
                 .mixed,
@@ -6331,6 +6385,11 @@ pub fn mouseButtonCallback(
         defer self.queueRender() catch {};
     }
 
+    // The selection is copied with the renderer mutex held, which is
+    // released by the time this runs.
+    var selection_copied = false;
+    defer if (selection_copied) self.notifyCopied("Copied selection to clipboard");
+
     // Always record our latest mouse state
     self.mouse.click_state[@intCast(@backingInt(button))] = action;
 
@@ -6403,7 +6462,7 @@ pub fn mouseButtonCallback(
             if (self.config.copy_on_select != .none) {
                 const prev_ = self.io.terminal.screens.active.selection;
                 if (prev_) |prev| {
-                    try self.setSelectionAndCopy(terminal.Selection.init(
+                    selection_copied = try self.setSelectionAndCopy(terminal.Selection.init(
                         prev.start(),
                         prev.end(),
                         prev.rectangle,
@@ -6536,7 +6595,6 @@ pub fn mouseButtonCallback(
 
             break :pin try screen.pages.trackPin(pin);
         };
-        errdefer screen.pages.untrackPin(pin);
 
         // If we move our cursor too much between clicks then we reset
         // the multi-click state.
@@ -6713,13 +6771,13 @@ pub fn mouseButtonCallback(
                 // If there is a link at this position, we want to
                 // select the link. Otherwise, select the word.
                 if (try self.linkAtPos(pos)) |link| {
-                    try self.setSelectionAndCopy(link.selection);
+                    selection_copied = try self.setSelectionAndCopy(link.selection);
                 } else {
                     const sel = screen.selectWord(
                         pin,
                         self.config.selection_word_chars,
                     ) orelse break :sel;
-                    try self.setSelectionAndCopy(sel);
+                    selection_copied = try self.setSelectionAndCopy(sel);
                 }
                 if (self.copy_mode_active) {
                     self.copy_mode_screen = self.io.terminal.screens.active_key;
@@ -6731,7 +6789,7 @@ pub fn mouseButtonCallback(
             },
             .copy => {
                 if (self.io.terminal.screens.active.selection) |sel| {
-                    _ = try self.copySelectionToClipboards(
+                    selection_copied = try self.copySelectionToClipboards(
                         sel,
                         &.{.standard},
                         .mixed,
@@ -6743,7 +6801,7 @@ pub fn mouseButtonCallback(
                 try self.queueRender();
             },
             .@"copy-or-paste" => if (self.io.terminal.screens.active.selection) |sel| {
-                _ = try self.copySelectionToClipboards(
+                selection_copied = try self.copySelectionToClipboards(
                     sel,
                     &.{.standard},
                     .mixed,
@@ -6977,7 +7035,7 @@ test "Surface: the release of a press reported to a program is not a prompt clic
 /// `selection_changed` reaches (Win32 ignores it), and `readonly`, so a
 /// prompt click's arrow keys are dropped instead of queued for an IO
 /// thread. Nothing may reach the clipboard: a test that selects text keeps
-/// copy-on-select off.
+/// copy-on-select off or sets the App's `test_clipboard_write`.
 const TestMouseSurface = struct {
     alloc: Allocator,
     mutex: rendererpkg.StateMutex,
@@ -7320,6 +7378,236 @@ test "Surface: triple-click drag extends selection through blank line" {
         .x = 39,
         .y = 1,
     } }).?, selection.end());
+
+    // Below the pane, the autoscroll tick keeps selecting whole lines.
+    fixture.rt_surface.cursor_pos = .{ .x = 25, .y = 125 };
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqualDeep(screen.pages.pin(.{ .viewport = .{} }).?, screen.selection.?.start());
+    try testing.expectEqualDeep(screen.pages.pin(.{ .viewport = .{
+        .x = 39,
+        .y = 5,
+    } }).?, screen.selection.?.end());
+}
+
+test "Surface: a selection drag held at a pane edge scrolls toward it" {
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    // Twelve rows in a six-row pane, which starts three rows down.
+    const fixture = try TestMouseSurface.create(
+        testing.allocator,
+        .none,
+        "r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\nr7\r\nr8\r\nr9\r\nr10\r\nr11",
+    );
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    surface.io.renderer_state = &surface.renderer_state;
+    surface.io.mailbox = try termio.Mailbox.initSPSC(testing.allocator);
+    defer surface.io.mailbox.deinit(testing.allocator);
+    surface.io.terminal.scrollViewport(.{ .row = 3 });
+
+    const Drag = struct {
+        fixture: *TestMouseSurface,
+
+        /// Moves the pointer to pixel row `y` and returns what that tells the
+        /// IO thread's autoscroll timer: start, stop, or nothing.
+        fn to(self: @This(), y: f32) !?bool {
+            self.fixture.rt_surface.cursor_pos = .{ .x = 25, .y = y };
+            try self.fixture.surface.cursorPosCallback(self.fixture.rt_surface.cursor_pos, .{});
+            return self.told();
+        }
+
+        /// The last message to that timer, if any.
+        fn told(self: @This()) ?bool {
+            const queue = self.fixture.surface.io.mailbox.spsc.queue;
+            const message = queue.pop(std.testing.io) orelse return null;
+            return message.selection_scroll;
+        }
+
+        /// The first row on screen.
+        fn top(self: @This()) u32 {
+            const pages = &self.fixture.surface.io.terminal.screens.active.pages;
+            return pages.pointFromPin(.screen, pages.getTopLeft(.viewport)).?.screen.y;
+        }
+    };
+    const drag: Drag = .{ .fixture = fixture };
+    _ = fixture.at(1, 2);
+    _ = try surface.mouseButtonCallback(.press, .left, .{});
+
+    // Below the pane, where a second move does not stop it.
+    try testing.expectEqual(@as(?bool, true), try drag.to(125));
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqual(4, drag.top());
+    try testing.expectEqual(@as(?bool, null), try drag.to(130));
+
+    // Back inside the pane, then below it again before the timer's last tick,
+    // which starts it again.
+    try testing.expectEqual(@as(?bool, false), try drag.to(60));
+    try testing.expectEqual(@as(?bool, null), try drag.to(125));
+    try surface.handleMessage(.{ .selection_scroll_tick = false });
+    try testing.expectEqual(@as(?bool, true), drag.told());
+    try testing.expectEqual(4, drag.top());
+
+    // Back inside the pane to stay.
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqual(5, drag.top());
+    try testing.expectEqual(@as(?bool, false), try drag.to(60));
+    try surface.handleMessage(.{ .selection_scroll_tick = false });
+    try testing.expectEqual(@as(?bool, null), drag.told());
+    try testing.expectEqual(5, drag.top());
+
+    // The pane's top pixel row, which a full screen pointer cannot pass.
+    try testing.expectEqual(@as(?bool, true), try drag.to(0));
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqual(4, drag.top());
+    try testing.expectEqual(@as(?bool, false), try drag.to(60));
+    try surface.handleMessage(.{ .selection_scroll_tick = false });
+
+    // Below the pane and back inside before the timer's first tick, which
+    // then stops it.
+    try testing.expectEqual(@as(?bool, true), try drag.to(125));
+    try testing.expectEqual(@as(?bool, null), try drag.to(60));
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqual(@as(?bool, false), drag.told());
+    try testing.expectEqual(4, drag.top());
+    try surface.handleMessage(.{ .selection_scroll_tick = false });
+
+    // The bottom pixel row, the last one a full screen pointer reaches.
+    try testing.expectEqual(@as(?bool, true), try drag.to(119));
+
+    // Released before the timer's first tick, which then stops it.
+    _ = try surface.mouseButtonCallback(.release, .left, .{});
+    try surface.handleMessage(.{ .selection_scroll_tick = true });
+    try testing.expectEqual(@as(?bool, false), drag.told());
+    try testing.expectEqual(4, drag.top());
+}
+
+test "Surface: a copy to a clipboard the runtime does not have copies nothing" {
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    const fixture = try TestMouseSurface.create(testing.allocator, .none, "alpha");
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    surface.config.app_notifications.@"clipboard-copy" = false;
+
+    // What `copy-on-select = primary` copies to.
+    const sel = surface.io.terminal.screens.active.selectAll().?;
+    try testing.expect(!try surface.copySelectionToClipboards(sel, &.{.selection}, .plain));
+}
+
+/// Stands in for the apprt's notifications in the test below: with no toast
+/// sink, a notice ends up as a banner. It records whether its caller held the
+/// renderer state mutex.
+const TestCopyNotice = struct {
+    const notifications = @import("apprt/win32/notifications.zig");
+
+    surface: *Surface,
+    count: usize = 0,
+    held: bool = false,
+
+    fn panes(self: *TestCopyNotice) notifications.Panes {
+        var result: notifications.Panes = .none;
+        result.ctx = self;
+        result.banner = &banner;
+        return result;
+    }
+
+    fn banner(ctx: *anyopaque, _: notifications.From, _: []const u8) bool {
+        const self: *TestCopyNotice = @ptrCast(@alignCast(ctx));
+        // As `assertHeld` reads it.
+        const owner = self.surface.renderer_state.mutex.owner.load(.monotonic);
+        if (owner == std.Thread.getCurrentId()) self.held = true;
+        self.count += 1;
+        return true;
+    }
+
+    fn write(_: *apprt.runtime.App, _: ?[]const u8, _: ?[]const u8) anyerror!void {}
+};
+
+test "Surface: a copy notifies after the renderer lock" {
+    // The stand-in reads the mutex's owner.
+    if (thread_role.layer == .off) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    const fixture = try TestMouseSurface.create(
+        testing.allocator,
+        .clipboard,
+        "\x1b]133;A\x07> \x1b]133;B\x07cmd\r\n" ++
+            "\x1b]133;C\x07out\r\n" ++
+            "\x1b]133;D;0\x07\x1b]133;A\x07> \x1b]133;B\x07",
+    );
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    const app = try testing.allocator.create(App);
+    defer testing.allocator.destroy(app);
+    @memset(std.mem.asBytes(app), 0);
+    surface.app = app;
+    var notice: TestCopyNotice = .{ .surface = surface };
+    fixture.rt_app.notifications = .init(testing.allocator, null, notice.panes());
+    fixture.rt_app.test_clipboard_write = &TestCopyNotice.write;
+    fixture.rt_surface.app = fixture.rt_app;
+
+    // Select-all leaves a selection for the release and the copy.
+    try testing.expect(try surface.performBindingAction(.select_all));
+    try testing.expectEqual(1, notice.count);
+
+    // Notices are limited to one a second.
+    app.last_notification_time = null;
+    _ = fixture.at(0, 0);
+    _ = try surface.mouseButtonCallback(.release, .left, .{});
+    try testing.expectEqual(2, notice.count);
+
+    app.last_notification_time = null;
+    try testing.expect(try surface.performBindingAction(.{ .copy_to_clipboard = .mixed }));
+    try testing.expectEqual(3, notice.count);
+
+    app.last_notification_time = null;
+    try testing.expect(try surface.performBindingAction(.copy_last_command_output));
+    try testing.expectEqual(4, notice.count);
+
+    try testing.expect(!notice.held);
+}
+
+test "Surface: a select all in copy mode after a screen switch is copy mode's selection" {
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+
+    const fixture = try TestMouseSurface.create(testing.allocator, .none, "shell");
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    const screens = &surface.io.terminal.screens;
+
+    // Copy mode starts at the shell, then a program opens the other screen.
+    const shell = screens.active;
+    const start = shell.pages.pin(.{ .active = .{} }).?;
+    try shell.select(terminal.Selection.init(start, start, false));
+    surface.copy_mode_active = true;
+    surface.copy_mode_screen = .primary;
+    {
+        var stream = surface.io.terminal.vtStream();
+        defer stream.deinit();
+        stream.nextSlice("\x1b[?1049h\x1b[Hfull screen");
+    }
+    try testing.expectEqual(.alternate, screens.active_key);
+
+    // The next copy mode action works on all of it, not on a new selection
+    // at the cursor.
+    try testing.expect(try surface.performBindingAction(.select_all));
+    try expectSelectionText(surface, "full screen");
+    try testing.expect(try surface.performBindingAction(.{ .adjust_selection = .left }));
+    try expectSelectionText(surface, "full scree");
+
+    // Leaving copy mode leaves nothing selected on either screen.
+    try surface.finishCopyMode();
+    try testing.expect(screens.active.selection == null);
+    try testing.expect(shell.selection == null);
 }
 
 const Link = struct {
@@ -7739,9 +8027,9 @@ pub fn cursorPosCallback(
     self.renderer_state.mutex.lockUncancelable();
     defer self.renderer_state.mutex.unlock();
 
-    // Stop selection scrolling when inside the viewport within a 1px buffer
-    // for fullscreen windows, but only when selection scrolling is active.
-    if (pos.y >= 1 and self.selection_scroll_active) {
+    // Stop selection scrolling when inside the viewport, but only when
+    // selection scrolling is active.
+    if (self.selectionScrollDelta(pos.y) == null and self.selection_scroll_active) {
         self.queueIo(
             .{ .selection_scroll = false },
             .locked,
@@ -7830,17 +8118,9 @@ pub fn cursorPosCallback(
         // All roads lead to requiring a re-render at this point.
         try self.queueRender();
 
-        // If our y is negative, we're above the window. In this case, we scroll
-        // up. The amount we scroll up is dependent on how negative we are.
-        // We allow for a 1 pixel buffer at the top and bottom to detect
-        // scroll even in full screen windows.
-        // Note: one day, we can change this from distance to time based if we want.
-        //log.warn("CURSOR POS: {} {}", .{ pos, self.size.screen });
-        const max_y: f32 = @floatFromInt(self.size.screen.height);
-
         // If the mouse is outside the viewport and we have the left
         // mouse button pressed then we need to start the scroll timer.
-        if ((pos.y <= 1 or pos.y > max_y - 1) and
+        if (self.selectionScrollDelta(pos.y) != null and
             !self.selection_scroll_active)
         {
             self.queueIo(
@@ -7861,16 +8141,23 @@ pub fn cursorPosCallback(
             return;
         };
 
-        // Handle dragging depending on click count
-        switch (self.mouse.left_click_count) {
-            1 => try self.dragLeftClickSingle(pin, pos.x),
-            2 => try self.dragLeftClickDouble(pin),
-            3 => try self.dragLeftClickTriple(pin),
-            0 => unreachable, // handled above
-            else => unreachable,
-        }
+        try self.dragLeftClick(pin, pos.x);
 
         return;
+    }
+}
+
+/// Handle dragging depending on click count, which must not be zero.
+fn dragLeftClick(
+    self: *Surface,
+    drag_pin: terminal.Pin,
+    drag_x: f64,
+) !void {
+    switch (self.mouse.left_click_count) {
+        1 => try self.dragLeftClickSingle(drag_pin, drag_x),
+        2 => try self.dragLeftClickDouble(drag_pin),
+        3 => try self.dragLeftClickTriple(drag_pin),
+        else => unreachable,
     }
 }
 
@@ -8336,6 +8623,16 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 // mode ConPTY asked for (`StreamHandler.resetFromBinding`).
                 self.io.terminal_stream.handler.resetFromBinding();
             }
+            // What ESC c asks of the surface through its mailbox.
+            _ = self.rt_app.performAction(
+                .{ .surface = self },
+                .mouse_shape,
+                .text,
+            ) catch |err| {
+                log.warn("apprt failed to reset the mouse shape err={}", .{err});
+            };
+            self.programStatus(.reset);
+            self.progressReport(.{ .state = .remove });
             // ConPTY's own buffer still holds the old screen and cursor.
             self.queueIo(.{ .pty_clear = .{ .keep_cursor_row = false } }, .unlocked);
         },
@@ -8407,6 +8704,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 break :copied true;
             };
             if (!copied) return false;
+            defer self.notifyCopied("Copied selection to clipboard");
 
             // Copy mode promises copy-and-exit, but only after the clipboard
             // write above succeeds. Keeping this in the action avoids an
@@ -8416,6 +8714,10 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         },
 
         .copy_last_command_output => {
+            // Runs after the unlock below.
+            var copied = false;
+            defer if (copied) self.notifyCopied("Copied last command output to clipboard");
+
             self.renderer_state.mutex.lockUncancelable();
             defer self.renderer_state.mutex.unlock();
 
@@ -8445,10 +8747,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 log.err("error copying last command output err={}", .{err});
                 return false;
             };
-
-            if (self.config.app_notifications.@"clipboard-copy") {
-                try self.showAppNotification("noctty", "Copied last command output to clipboard");
-            }
+            copied = true;
             return true;
         },
 
@@ -8760,7 +9059,8 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .scroll_page_fractional => |fraction| {
             const rows: f32 = @floatFromInt(self.size.grid().rows);
-            const delta: isize = @intFromFloat(@trunc(fraction * rows));
+            // A config can name any float, `nan` and `inf` included.
+            const delta = std.math.lossyCast(isize, @trunc(fraction * rows));
             self.queueIo(.{
                 .scroll_viewport = .{ .delta = delta },
             }, .unlocked);
@@ -8997,12 +9297,19 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         ),
 
         .select_all => {
+            // Runs after the unlock below.
+            var copied = false;
+            defer if (copied) self.notifyCopied("Copied selection to clipboard");
+
             self.renderer_state.mutex.lockUncancelable();
             defer self.renderer_state.mutex.unlock();
 
             const sel = self.io.terminal.screens.active.selectAll();
             if (sel) |s| {
-                try self.setSelectionAndCopy(s);
+                // The program may have switched screens in copy mode, whose
+                // selection then moves to this one.
+                if (self.copy_mode_active) _ = try self.ensureCopyModeSelectionLocked();
+                copied = try self.setSelectionAndCopy(s);
                 try self.queueRender();
             }
         },
@@ -11848,6 +12155,34 @@ test "queueIo frees allocated writes in readonly mode" {
     } }, .unlocked);
 }
 
+test "Surface: scroll_page_fractional takes any float a config can name" {
+    const testing = std.testing;
+
+    const surface = try testing.allocator.create(Surface);
+    defer testing.allocator.destroy(surface);
+    @memset(std.mem.asBytes(surface), 0);
+    surface.size = .{
+        .screen = .{ .width = 400, .height = 120 },
+        .cell = .{ .width = 10, .height = 20 },
+        .padding = .{},
+    };
+    surface.io.mailbox = try termio.Mailbox.initSPSC(testing.allocator);
+    defer surface.io.mailbox.deinit(testing.allocator);
+
+    const Case = struct { action: []const u8, delta: isize };
+    for ([_]Case{
+        .{ .action = "scroll_page_fractional:-1.5", .delta = -9 },
+        .{ .action = "scroll_page_fractional:nan", .delta = 0 },
+        .{ .action = "scroll_page_fractional:-inf", .delta = std.math.minInt(isize) },
+        .{ .action = "scroll_page_fractional:1e30", .delta = std.math.maxInt(isize) },
+    }) |case| {
+        const action = try input.Binding.Action.parse(case.action);
+        try testing.expect(try surface.performBindingAction(action));
+        const message = surface.io.mailbox.spsc.queue.pop(testing.io).?;
+        try testing.expectEqual(case.delta, message.scroll_viewport.delta);
+    }
+}
+
 test "Mouse.click_state holds every button" {
     var mouse: Mouse = .{};
     inline for (@typeInfo(input.MouseButton).@"enum".field_values) |value| {
@@ -11916,6 +12251,9 @@ test "Surface: the Win32 runtime declares every hook this file probes by name" {
         "requestWindowVisibility",
         "noteRendererCoreWakeupNotify",
         "receivesAppWideActions",
+        "captureUndoReset",
+        "captureUndoClearScreen",
+        "invalidateRedoForSnapshotlessLocalAction",
     }) |name| {
         errdefer std.debug.print("apprt.Surface does not declare the hook {s}\n", .{name});
         try std.testing.expect(@hasDecl(apprt.Surface, name));

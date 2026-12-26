@@ -62,6 +62,7 @@ height: usize,
 pub fn init(opts: Options) !Self {
     if (opts.sampled) return initSampled(opts);
     const rbo = try gl.Renderbuffer.create();
+    errdefer rbo.destroy();
     const bound_rbo = try rbo.bind();
     defer bound_rbo.unbind();
     try bound_rbo.storage(
@@ -71,6 +72,7 @@ pub fn init(opts: Options) !Self {
     );
 
     const fbo = try gl.Framebuffer.create();
+    errdefer fbo.destroy();
     const bound_fbo = try fbo.bind(.framebuffer);
     defer bound_fbo.unbind();
     try bound_fbo.renderbuffer(.color0, rbo);

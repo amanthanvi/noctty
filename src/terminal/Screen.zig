@@ -3256,21 +3256,94 @@ pub fn cursorSetSemanticContent(self: *Screen, t: union(enum) {
 /// prompt instead of scraping the cursor line so later extraction can use the
 /// semantic-content boundaries maintained by PageList.
 pub fn semanticPromptStartInput(self: *Screen) Allocator.Error!void {
-    return self.semantic_command.startInput(
+    try self.semantic_command.startInput(
         &self.pages,
         self.semantic_prompt.seen,
         self.cursor.page_pin.*,
     );
+    if (self.semantic_command.pending != null) self.markCursorGaps(.prompt);
 }
 
 /// Record OSC 133;C. Prefer the prompt tracked by OSC 133;B/I, but preserve
 /// C..D output recovery even when the shell omitted the input mark.
 pub fn semanticPromptStartOutput(self: *Screen) Allocator.Error!void {
-    return self.semantic_command.startOutput(
+    try self.semantic_command.startOutput(
         &self.pages,
         self.semantic_prompt.seen,
         self.cursor.page_pin.*,
     );
+    if (self.semantic_command.active != null) self.markCursorGaps(.input);
+}
+
+/// B can follow a cursor move over the end of a prompt. C immediately
+/// after input also identifies the blanks a line editor stepped over
+/// inside that input. Keep the semantic role without writing spaces or
+/// extending the span to a right prompt beyond the cursor.
+fn markCursorGaps(self: *Screen, role: Cell.SemanticContent) void {
+    const cursor = &self.cursor;
+    var row = cursor.page_pin.*;
+    var x: usize = @as(usize, cursor.x) + @intFromBool(cursor.pending_wrap);
+    const current = row.cells(.all);
+    if (role == .prompt) {
+        while (x > 0) {
+            x -= 1;
+            const cell = &current[x];
+            if (cell.semantic_content != .output or cell.hasText() or cell.wide != .narrow) break;
+            cell.semantic_content = .prompt;
+        }
+        return;
+    }
+
+    // Some editors print the padding before a right prompt, then
+    // return to the input end for C. On empty input a single prompt
+    // cell would still leave the timestamp looking like a command.
+    if (x < current.len and current[x].semantic_content == .input and
+        current[x].codepoint() == ' ' and !current[x].hasGrapheme() and
+        (x == 0 or current[x - 1].semantic_content != .output))
+    {
+        var suffix = row;
+        var start = x;
+        trim: while (true) {
+            for (suffix.cells(.all)[start..]) |*cell| {
+                if (cell.wide == .spacer_head or cell.wide == .spacer_tail) continue;
+                if (cell.semantic_content != .input) break :trim;
+                cell.semantic_content = .prompt;
+            }
+            if (!suffix.rowAndCell().row.wrap) break;
+            suffix = suffix.down(1) orelse break;
+            start = 0;
+        }
+    }
+
+    // Require input at both ends of a gap. Count across soft wraps
+    // and ignore wide-cell spacers, just as InputLineIterator does.
+    // A full tab stop needs an actual HT mark to rule out a right prompt.
+    var gap: [7]*Cell = undefined;
+    var count: usize = 0;
+    var seen_input = false;
+    while (true) {
+        const cells = row.cells(.all);
+        while (x > 0) {
+            x -= 1;
+            const cell = &cells[x];
+            if (cell.wide == .spacer_head or cell.wide == .spacer_tail) continue;
+            if (cell.semantic_content == .input) {
+                if (count <= gap.len) {
+                    for (gap[0..count]) |blank| blank.semantic_content = .input;
+                }
+                count = 0;
+                seen_input = true;
+                continue;
+            }
+            if (!seen_input or cell.semantic_content != .output or cell.hasText() or cell.wide != .narrow) return;
+            if (count < gap.len) gap[count] = cell;
+            if (count <= gap.len) count += 1;
+        }
+        if (!row.rowAndCell().row.wrap_continuation) return;
+        row = row.up(1) orelse return;
+        if (!row.rowAndCell().row.wrap) return;
+        x = row.cells(.all).len;
+    }
 }
 
 /// Record OSC 133;D and freeze the completed command's output endpoint.
@@ -3919,13 +3992,39 @@ pub fn lastCommandString(
     self: *Screen,
     alloc: Allocator,
 ) Allocator.Error!?[:0]const u8 {
-    const region = self.semantic_command.inputRegion(&self.pages) orelse
-        return null;
-
-    return try self.selectionString(alloc, .{
-        .sel = .init(region.start, region.end, false),
-        .trim = true,
-    });
+    var lines = self.semantic_command.inputLines(&self.pages) orelse return null;
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    var previous: ?usize = null;
+    while (lines.next()) |line| {
+        if (previous) |number| {
+            aw.writer.splatByteAll('\n', line.number - number) catch return error.OutOfMemory;
+        }
+        // Only the logical lines above contribute newlines. A tab can
+        // fill a whole physical row, even in the middle of a command.
+        var spaces: usize = 0;
+        var cells = line.start.cellIterator(.right_down, line.end);
+        while (cells.next()) |p| {
+            const cell = p.rowAndCell().cell;
+            if (cell.wide == .narrow or cell.wide == .wide) {
+                if (!cell.hasText() or (cell.codepoint() == ' ' and !cell.hasGrapheme())) {
+                    spaces += 1;
+                } else {
+                    aw.writer.splatByteAll(' ', spaces) catch return error.OutOfMemory;
+                    spaces = 0;
+                    aw.writer.print("{u}", .{cell.codepoint()}) catch return error.OutOfMemory;
+                    if (cell.hasGrapheme()) for (p.grapheme(cell).?) |cp| {
+                        aw.writer.print("{u}", .{cp}) catch return error.OutOfMemory;
+                    };
+                }
+            }
+            // CellIterator limits rows, not columns.
+            if (p.eql(line.end)) break;
+        }
+        previous = line.number;
+    }
+    if (std.mem.trim(u8, aw.written(), "\n").len == 0) return null;
+    return try aw.toOwnedSliceSentinel(0);
 }
 
 pub const LineIterator = struct {
@@ -13878,6 +13977,234 @@ test "Screen: last-command extracts most recent completed semantic regions" {
     const command = (try s.lastCommandString(alloc)).?;
     defer alloc.free(command);
     try testing.expectEqualStrings("  Write-Output second", command);
+}
+
+test "Screen: last-command reads every line of a multi-line command" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(std.testing.io, alloc, .{ .cols = 40, .rows = 8, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    // Neither line of the prompt nor of the command fills its row.
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("~/src\n$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.semanticPromptStartInput();
+    try s.testWriteString("first \\\nsecond");
+    s.cursorSetSemanticContent(.output);
+    try s.semanticPromptStartOutput();
+    try s.testWriteString("\noutput");
+    try s.semanticPromptEndCommand();
+
+    const command = try s.lastCommandString(alloc) orelse
+        return error.TestUnexpectedResult;
+    defer alloc.free(command);
+    try testing.expectEqualStrings("first \\\nsecond", command);
+}
+
+test "Screen: last-command leaves out a right prompt through reflow and hard line breaks" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // A shell prints its right prompt after the input mark, so its cells are
+    // input as well. Beside an empty line they are the only ones.
+    for ([_][]const u8{ "one", "", "one\ntwo", "one\n\ntwo" }) |typed| {
+        for ([_]size.CellCountInt{ 30, 24, 20, 15, 13 }) |cols| {
+            var s = try init(testing.io, alloc, .{ .cols = 30, .rows = 8, .max_scrollback_bytes = 0 });
+            defer s.deinit();
+
+            s.cursorSetSemanticContent(.{ .prompt = .initial });
+            try s.testWriteString("PS> ");
+            s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+            try s.semanticPromptStartInput();
+            s.cursorAbsolute(24, 0);
+            try s.testWriteString("12:00");
+            s.cursorAbsolute(4, 0);
+            try s.testWriteString(typed);
+            s.cursorSetSemanticContent(.output);
+            try s.semanticPromptStartOutput();
+            try s.testWriteString("\noutput");
+            try s.semanticPromptEndCommand();
+
+            if (cols != 30) try s.resize(.{ .cols = cols, .rows = 8, .reflow = true });
+            // The timestamp remains on screen, even split across wraps.
+            const screen_text = try s.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+            defer alloc.free(screen_text);
+            try testing.expect(std.mem.indexOf(u8, screen_text, "12:00") != null);
+            const command = try s.lastCommandString(alloc);
+            defer if (command) |text| alloc.free(text);
+            if (typed.len == 0) {
+                try testing.expect(command == null);
+            } else {
+                try testing.expectEqualStrings(typed, command orelse return error.TestCommandDropped);
+            }
+            const output = try s.lastCommandOutputString(alloc) orelse return error.TestOutputDropped;
+            defer alloc.free(output);
+            try testing.expectEqualStrings("output", output);
+        }
+    }
+}
+
+test "Screen: last-command keeps cursor gaps before B and within input ending at C" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var s = try init(testing.io, alloc, .{ .cols = 30, .rows = 8, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("PS>");
+    s.cursorAbsolute(8, 0);
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.semanticPromptStartInput();
+    s.cursorAbsolute(24, 0);
+    try s.testWriteString("12:00");
+    s.cursorAbsolute(8, 0);
+    try s.testWriteString("one");
+    s.cursorAbsolute(16, 0);
+    try s.testWriteString("two");
+    s.cursorSetSemanticContent(.output);
+    try s.semanticPromptStartOutput();
+    try s.semanticPromptEndCommand();
+    try s.resize(.{ .cols = 13, .rows = 8, .reflow = true });
+    const command = try s.lastCommandString(alloc) orelse return error.TestCommandDropped;
+    defer alloc.free(command);
+    try testing.expectEqualStrings("one     two", command);
+}
+
+test "Screen: last-command excludes a distant right prompt drawn immediately before C" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    for ([_][]const u8{ "", "one" }) |typed| {
+        var s = try init(testing.io, alloc, .{ .cols = 30, .rows = 8 });
+        defer s.deinit();
+        s.cursorSetSemanticContent(.{ .prompt = .initial });
+        try s.testWriteString("PS> ");
+        s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+        try s.semanticPromptStartInput();
+        try s.testWriteString(typed);
+        s.cursorAbsolute(24, 0);
+        try s.testWriteString("12:00");
+        s.cursorSetSemanticContent(.output);
+        try s.semanticPromptStartOutput();
+        try s.semanticPromptEndCommand();
+        const command = try s.lastCommandString(alloc);
+        defer if (command) |text| alloc.free(text);
+        if (typed.len == 0) {
+            try testing.expect(command == null);
+        } else {
+            try testing.expectEqualStrings(typed, command orelse return error.TestCommandDropped);
+        }
+    }
+}
+
+test "Screen: last-command counts a cursor gap across wraps and wide spacers before C" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    // Width 7 starts the gap at column zero, 9 splits it, and 15
+    // inserts a spacer before the wide character after the gap.
+    for ([_]size.CellCountInt{ 7, 9, 15 }) |cols| {
+        for ([_]size.CellCountInt{ 4, 8 }) |gap| {
+            var s = try init(testing.io, alloc, .{ .cols = 30, .rows = 8 });
+            defer s.deinit();
+            s.cursorSetSemanticContent(.{ .prompt = .initial });
+            try s.testWriteString("PS> ");
+            s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+            try s.semanticPromptStartInput();
+            try s.testWriteString("one");
+            s.cursorAbsolute(7 + gap, 0);
+            try s.testWriteString("two界");
+            try s.resize(.{ .cols = cols, .rows = 8, .reflow = true });
+            s.cursorSetSemanticContent(.output);
+            try s.semanticPromptStartOutput();
+            try s.semanticPromptEndCommand();
+            const command = try s.lastCommandString(alloc) orelse return error.TestCommandDropped;
+            defer alloc.free(command);
+            try testing.expectEqualStrings(if (gap == 4) "one    two界" else "one", command);
+        }
+    }
+}
+
+test "Screen: last-command ignores right prompt padding at column zero on a continuation" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var s = try init(testing.io, alloc, .{ .cols = 13, .rows = 8 });
+    defer s.deinit();
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("PS> \n");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.semanticPromptStartInput();
+    try s.testWriteString("          12:00");
+    s.cursorAbsolute(0, 1);
+    s.cursorSetSemanticContent(.output);
+    try s.semanticPromptStartOutput();
+    try s.semanticPromptEndCommand();
+    const command = try s.lastCommandString(alloc);
+    defer if (command) |text| alloc.free(text);
+    try testing.expect(command == null);
+    const text = try s.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+    defer alloc.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "12:00") != null);
+}
+
+test "Screen: last-command ends at C before a space-padded right prompt" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    for ([_][]const u8{ "", "one" }) |typed| {
+        for ([_]size.CellCountInt{ 30, 13 }) |cols| {
+            var s = try init(testing.io, alloc, .{ .cols = 30, .rows = 8, .max_scrollback_bytes = 0 });
+            defer s.deinit();
+            s.cursorSetSemanticContent(.{ .prompt = .initial });
+            try s.testWriteString("PS> ");
+            s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+            try s.semanticPromptStartInput();
+            try s.testWriteString(typed);
+            try s.testWriteString("                 12:00");
+            s.cursorAbsolute(@intCast(4 + typed.len), 0);
+            s.cursorSetSemanticContent(.output);
+            try s.semanticPromptStartOutput();
+            try s.testWriteString("\nresult");
+            try s.semanticPromptEndCommand();
+            if (cols != 30) try s.resize(.{ .cols = cols, .rows = 8, .reflow = true });
+            const screen_text = try s.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+            defer alloc.free(screen_text);
+            try testing.expect(std.mem.indexOf(u8, screen_text, "12:00") != null);
+            const command = try s.lastCommandString(alloc);
+            defer if (command) |text| alloc.free(text);
+            if (typed.len == 0) {
+                try testing.expect(command == null);
+            } else {
+                try testing.expectEqualStrings(typed, command orelse return error.TestCommandDropped);
+            }
+            const output = try s.lastCommandOutputString(alloc) orelse return error.TestOutputDropped;
+            defer alloc.free(output);
+            try testing.expectEqualStrings("result", output);
+        }
+    }
+}
+
+test "Screen: last-command unwraps typed text and omits continuation prompts" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var s = try init(testing.io, alloc, .{ .cols = 12, .rows = 8, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("PS> ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.semanticPromptStartInput();
+    try s.testWriteString("ordinary wrapped text\n");
+    s.cursorSetSemanticContent(.{ .prompt = .continuation });
+    try s.testWriteString(">> ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.testWriteString("  another line");
+    s.cursorSetSemanticContent(.output);
+    try s.semanticPromptStartOutput();
+    try s.semanticPromptEndCommand();
+    for ([_]size.CellCountInt{ 12, 20, 9 }) |cols| {
+        try s.resize(.{ .cols = cols, .rows = 8, .reflow = true });
+        const command = try s.lastCommandString(alloc) orelse return error.TestCommandDropped;
+        defer alloc.free(command);
+        try testing.expectEqualStrings("ordinary wrapped text\n  another line", command);
+    }
 }
 
 test "Screen: last-command survives a prompt on the top row after reset" {

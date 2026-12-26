@@ -679,12 +679,13 @@ function Get-RanListFontDirectories {
 # sibling (raccess_make_file_name in ftrfork.c puts its prefix after the last
 # `/`); one not starting with a drive letter and `:`, for which they put the
 # prefix before the whole path and so reach a file relative to the test's
-# working directory; or one holding a non-ASCII character, since FreeType opens
-# the UTF-8 bytes discovery passes with CreateFileA, which under an ANSI code
-# page can open a differently spelled file. Also one holding a `:` after its
-# drive: a value like `Q:foo.ttf`, which Zig joins to the system directory as
-# `<dir>\Q:foo.ttf` (a stream of a file named `Q`) while .NET reads it as
-# `Q:\foo.ttf` (council round 7 on #731, Opus L2).
+# working directory; or one holding a non-ASCII character, since in a checkout
+# without `pkg/freetype/windows.zig` FreeType opens the UTF-8 bytes discovery
+# passes with CreateFileA, which under an ANSI code page can open a differently
+# spelled file. Also one holding a `:` after its drive: a value like
+# `Q:foo.ttf`, which Zig joins to the system directory as `<dir>\Q:foo.ttf` (a
+# stream of a file named `Q`) while .NET reads it as `Q:\foo.ttf` (council
+# round 7 on #731, Opus L2).
 function Test-RanListUnsafeFontPath {
     param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Path)
     # -cmatch: with case folded, [^\x00-\x7F] does not match U+212A or U+0130,

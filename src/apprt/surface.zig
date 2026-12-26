@@ -534,10 +534,34 @@ pub const Message = union(enum) {
     };
 };
 
+/// The binding reset runs synchronously on the app thread, ahead of any
+/// messages still in flight from the terminal reader.
+pub const Envelope = struct {
+    surface_id: u64,
+    message: Message,
+    binding_reset: u64 = 0,
+
+    /// A discarded status report may own its payload.
+    pub fn take(self: Envelope, current_reset: u64) ?Message {
+        switch (self.message) {
+            .set_mouse_shape, .program_status, .progress_report => {
+                if (self.binding_reset != current_reset) {
+                    var dropped = self.message;
+                    dropped.deinit();
+                    return null;
+                }
+            },
+            else => {},
+        }
+        return self.message;
+    }
+};
+
 /// A surface mailbox.
 pub const Mailbox = struct {
     surface: *Surface,
     app: App.Mailbox,
+    binding_reset: u64 = 0,
 
     /// Send a message to the surface.
     pub fn push(
@@ -552,6 +576,7 @@ pub const Mailbox = struct {
             .surface_message = .{
                 .surface_id = self.surface.id,
                 .message = msg,
+                .binding_reset = self.binding_reset,
             },
         }, timeout);
     }

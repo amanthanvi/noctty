@@ -236,7 +236,8 @@ fn parseArgs(io: std.Io, raw: []const []const u8) !Args {
             try printHelp(io);
             std.process.exit(0);
         } else {
-            std.log.warn("bench:palette-match: unknown arg '{s}' — ignoring", .{arg});
+            std.log.err("bench:palette-match: unknown arg '{s}'", .{arg});
+            return error.InvalidArgument;
         }
     }
     if (out.keystrokes == 0) return error.InvalidArgument;

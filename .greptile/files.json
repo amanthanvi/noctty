@@ -80,6 +80,13 @@
       "description": "Self-Correction Log: terminal core (VT parser, PageList, OSC parsers, search thread, core Surface).",
       "scope": [
         "src/terminal/**",
+        "src/App.zig",
+        "src/renderer/generic.zig",
+        "src/renderer/image.zig",
+        "src/renderer/OpenGL.zig",
+        "src/font/discovery_windows.zig",
+        "pkg/freetype/windows.zig",
+        "pkg/freetype/face.zig",
         "src/inspector/widgets/pagelist.zig",
         "docs/upstream-merge-policy.md",
         "src/apprt/win32_uia/text.zig",

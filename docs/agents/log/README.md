@@ -110,8 +110,11 @@ Each item names an area file and the paths and symbols its entries cover.
   `formatPlainPreserving`, `terminalScreenIsUnpainted`), OSC parsers,
   OSC 133 exit codes, prompt typeahead
   in `semantic_command.zig` and what drops its last command when rows or
-  cells move (`invalidateRange`, `invalidateMarginShift`, from
-  `Terminal.scrollUp`) and the row marks a partial row move combines
+  cells move (`invalidateRange` from `Terminal.scrollUp`,
+  `invalidateMarginShift` and `invalidateLineShift` from `insertLines` and
+  `deleteLines`), the input spans `Screen.lastCommandString` formats
+  (`PageList.InputLineIterator`, `Terminal.horizontalTab` and
+  `Screen.markCursorGaps`), and the row marks a partial row move combines
   (`Page.moveCells`, `Page.clonePartialRowFrom`,
   `Row.SemanticPrompt.combine`), the scrollback search thread and its cached
   results (`ScreenSearch.pruneHistory`, `LiveNodes`), what a search window
@@ -148,7 +151,14 @@ Each item names an area file and the paths and symbols its entries cover.
   (`Mouse.left_click_pin`, `dragLeftClickTriple`, `selectionScrollTick`;
   not upstream's `SelectionGesture`),
   and `ShellExecute*` calls queued for the message loop
-  (`App.deferShellRequest`, `drainDeferredOpens`).
+  (`App.deferShellRequest`, `drainDeferredOpens`). Also covers frame health
+  and background upload retries (`takeRendererHealth` in `src/App.zig`,
+  `frameCompleted`, `uploadBackgroundImage`, `bg_image` and `images_rebuilt`
+  in `src/renderer/generic.zig`,
+  `beginFrame` in `src/renderer/OpenGL.zig`, `ForAPI` in `src/renderer/image.zig`)
+  and font scan failures (`openScanFace`, `weightAxis`, `sfntName` and
+  `localizedFamilies` in `src/font/discovery_windows.zig`, `MappedFile` in
+  `pkg/freetype/windows.zig` and `getSfntName` in `pkg/freetype/face.zig`).
 - [renderer.md](renderer.md): `src/renderer/` and
   `src/renderer.zig` (OpenGL/WGL and its debug callback behind the
   comptime-false `enable_gl_debug_output`,

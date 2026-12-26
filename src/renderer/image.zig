@@ -588,6 +588,9 @@ pub fn ForAPI(comptime GraphicsAPI: type) type {
                 if (gop.found_existing and
                     gop.value_ptr.generation == generation)
                 {
+                    // It may have left the screen and come back with no
+                    // draw in between to unload it.
+                    gop.value_ptr.image.unmarkForUnload();
                     return;
                 }
 
@@ -811,6 +814,20 @@ pub fn ForAPI(comptime GraphicsAPI: type) type {
                     .ready => |t| .{ .unload_ready = t },
                     .pending => |p| .{ .unload_pending = p },
                     .replace => |r| .{ .unload_replace = r },
+                };
+            }
+
+            /// Undo `markForUnload` for an image that was not unloaded yet.
+            pub fn unmarkForUnload(self: *Image) void {
+                self.* = switch (self.*) {
+                    .pending,
+                    .replace,
+                    .ready,
+                    => return,
+
+                    .unload_ready => |t| .{ .ready = t },
+                    .unload_pending => |p| .{ .pending = p },
+                    .unload_replace => |r| .{ .replace = r },
                 };
             }
 
@@ -1575,6 +1592,11 @@ test "image cleanup preserves live pending data without a graphics device" {
     try std.testing.expectEqual(@as(usize, 1), released);
     state.images.getPtr(.{ .kitty = 1 }).?.image.markForUnload();
     try std.testing.expect(!state.hasLiveImages());
+    // Placed again before the cleanup that would have freed it.
+    try state.prepImage(alloc, .{ .kitty = 1 }, generation, pending);
+    state.cleanup(alloc);
+    try std.testing.expect(state.hasLiveImages());
+    state.images.getPtr(.{ .kitty = 1 }).?.image.markForUnload();
     state.cleanup(alloc);
     try std.testing.expectEqual(@as(u32, 0), state.images.count());
 }

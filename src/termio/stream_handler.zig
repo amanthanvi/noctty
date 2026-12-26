@@ -39,6 +39,8 @@ pub const StreamHandler = struct {
 
     /// Mailbox for the surface.
     surface_mailbox: apprt.surface.Mailbox,
+    test_surface_retry: if (builtin.is_test) ?*const fn (*StreamHandler) void else void =
+        if (builtin.is_test) null else {},
 
     /// The shared render state
     renderer_state: *renderer.State,
@@ -188,10 +190,14 @@ pub const StreamHandler = struct {
         if (!self.stopping.load(.acquire)) {
             // See messageWriter which has similar logic and explains why
             // we may have to do this.
-            if (self.surface_mailbox.push(msg, .{ .instant = {} }) > 0) return;
+            // Keep the original reset generation even if a full queue lets
+            // the binding run while the reader has released the mutex.
+            const mailbox = self.surface_mailbox;
+            if (mailbox.push(msg, .{ .instant = {} }) > 0) return;
             self.renderer_state.mutex.unlock();
             defer self.renderer_state.mutex.lockUncancelable();
-            if (self.surface_mailbox.push(msg, .{ .forever_unless = self.stopping }) > 0) return;
+            if (comptime builtin.is_test) if (self.test_surface_retry) |retry| retry(self);
+            if (mailbox.push(msg, .{ .forever_unless = self.stopping }) > 0) return;
         }
         var dropped = msg;
         dropped.deinit();
@@ -343,8 +349,25 @@ pub const StreamHandler = struct {
             .tab_clear_all => self.terminal.tabClear(.all),
             .tab_set => self.terminal.tabSet(),
             .tab_reset => self.terminal.tabReset(),
-            .index => try self.index(),
-            .next_line => try self.nextLine(),
+            .index => {
+                const captured = self.capturesSemanticOutput();
+                self.index() catch |err| {
+                    if (captured) self.semantic_output.omitRemainder();
+                    return err;
+                };
+                if (captured) self.semantic_output.recordLinefeed();
+            },
+            .next_line => {
+                const captured = self.capturesSemanticOutput();
+                self.nextLine() catch |err| {
+                    if (captured) self.semantic_output.omitRemainder();
+                    return err;
+                };
+                if (captured) {
+                    self.semantic_output.recordCarriageReturn();
+                    self.semantic_output.recordLinefeed();
+                }
+            },
             .reverse_index => try self.reverseIndex(),
             .full_reset => {
                 self.fullReset() catch |err| {
@@ -679,7 +702,7 @@ pub const StreamHandler = struct {
     }
 
     inline fn printRepeat(self: *StreamHandler, count_req: usize) !void {
-        if (!self.capturesSemanticOutput()) {
+        if (!self.capturesSemanticOutput() or !self.semantic_output.active) {
             try self.terminal.printRepeat(count_req);
             return;
         }
@@ -1106,7 +1129,9 @@ pub const StreamHandler = struct {
     /// The reset the `reset` binding starts (`Surface.performBindingAction`),
     /// which the pty does not see. It runs on the UI thread with the renderer
     /// state mutex held, which the reader also holds while it runs this
-    /// handler.
+    /// handler. The UI thread also drains the surface's messages, so this
+    /// sends none. The caller clears the UI after unlocking. Invalidate the
+    /// matching reader messages already queued or waiting for space.
     pub fn resetFromBinding(self: *StreamHandler) void {
         // ConPTY asks for Win32 input mode once per session and again only
         // after a RIS it parsed itself (adaptDispatch.cpp `HardReset`,
@@ -1115,6 +1140,12 @@ pub const StreamHandler = struct {
         const win32_input = self.terminal.modes.get(.win32_input);
         self.terminal.fullReset();
         self.terminal.modes.set(.win32_input, win32_input);
+
+        self.surface_mailbox.binding_reset +%= 1;
+        self.terminal.mouse_shape = .text;
+        self.kitty_clipboard_grants.deinit(self.alloc);
+        self.kitty_clipboard_grants = .{};
+        self.program_status_reported = false;
     }
 
     /// Record a Kitty clipboard protocol session grant so future
@@ -2366,6 +2397,12 @@ test "semantic output capture follows real stream handler parser" {
     stream.nextSlice("X\r\n\tY");
     const controls = stream.handler.semantic_output.finish();
     try std.testing.expectEqualStrings("X\r\n\tY", controls.slice());
+
+    // NEL and IND move to another line as well.
+    stream.handler.semantic_output.begin(true);
+    stream.nextSlice("one\x1bEtwo\x1bDthree");
+    const line_moves = stream.handler.semantic_output.finish();
+    try std.testing.expectEqualStrings("one\r\ntwo\nthree", line_moves.slice());
 
     stream.handler.semantic_output.begin(true);
     stream.nextSlice(
@@ -4401,6 +4438,101 @@ test "KITTYANIM: the reset binding ends a chunked a=f load, and a static a=T loa
     try std.testing.expect(h.term.screens.active.kitty_images.imageById(1) == null);
 
     try expectKittyStaticLoad(&h);
+}
+
+test "binding reset discards old UI reports even when the reader retries after reset" {
+    const testing = std.testing;
+    var h: TestStream = undefined;
+    try h.init(testing.allocator, .{});
+    defer h.deinit(testing.allocator);
+
+    // Fill the last four slots with reports. Only the title survives.
+    for (0..60) |_| try testing.expect(h.app_queue.push(testing.io, .quit, .instant) != 0);
+    const long_msg = &@as(["QUFB".len * 80]u8, std.simd.repeat("QUFB".len * 80, "QUFB".*));
+    h.stream.nextSlice("\x1b]22;pointer\x07\x1b]9;4;1;20\x07" ++
+        "\x1b]7501;state=working:msg=" ++ long_msg ++ "\x07\x1b]2;title\x07");
+    try testing.expectEqual(64, h.app_queue.len);
+    // Run the binding exactly between unlock and retry. The real writer
+    // must still enqueue the pre-reset generation after space opens.
+    const Interleave = struct {
+        fn reset(handler: *StreamHandler) void {
+            const ui = thread_role.enter(.ui);
+            defer ui.exit();
+            handler.renderer_state.mutex.lockUncancelable();
+            defer handler.renderer_state.mutex.unlock();
+            handler.resetFromBinding();
+            const queue = handler.surface_mailbox.app.mailbox;
+            for (0..60) |_| {
+                const item = queue.pop(std.testing.io).?;
+                std.debug.assert(item == .quit);
+            }
+        }
+    };
+    h.stream.handler.test_surface_retry = Interleave.reset;
+    {
+        h.renderer_mutex.lockUncancelable();
+        defer h.renderer_mutex.unlock();
+        h.stream.handler.surfaceMessageWriter(.{ .set_mouse_shape = .pointer });
+    }
+    h.stream.handler.test_surface_retry = null;
+    const current = h.stream.handler.surface_mailbox.binding_reset;
+    try testing.expectEqual(1, current);
+    h.stream.nextSlice("\x1b]22;pointer\x07\x1b]9;4;1;60\x07\x1b]7501;state=working\x07\x1b]133;A\x07");
+
+    const Tag = std.meta.Tag(apprt.surface.Message);
+    const expected = [_]?Tag{
+        null,
+        null,
+        null,
+        .set_title,
+        null,
+        .set_mouse_shape,
+        .progress_report,
+        .program_status,
+        .program_status,
+    };
+    for (expected, 0..) |tag, i| {
+        const queued = h.app_queue.pop(testing.io) orelse return error.MissingMessage;
+        var delivered = queued.surface_message.take(current);
+        defer if (delivered) |*message| message.deinit();
+        try testing.expectEqual(tag, if (delivered) |msg| std.meta.activeTag(msg) else null);
+        switch (i) {
+            5 => try testing.expectEqual(.pointer, delivered.?.set_mouse_shape),
+            6 => try testing.expectEqual(@as(?u8, 60), delivered.?.progress_report.progress),
+            7 => try testing.expect(delivered.?.program_status == .report),
+            8 => try testing.expect(delivered.?.program_status == .prompt),
+            else => {},
+        }
+    }
+    try testing.expect(h.app_queue.pop(testing.io) == null);
+}
+
+test "the reset binding forgets the pointer shape, clipboard grants and program status" {
+    const alloc = std.testing.allocator;
+    var h: TestStream = undefined;
+    try h.init(alloc, .{});
+    defer h.deinit(alloc);
+
+    h.stream.nextSlice("\x1b]22;pointer\x1b\\\x1b]7501;state=working\x1b\\");
+    {
+        var message = try h.expectSurfaceMessage();
+        defer message.deinit();
+        try std.testing.expect(message == .program_status);
+    }
+    try std.testing.expectEqual(.pointer, h.term.mouse_shape);
+    try h.stream.handler.kittyClipboardGrant("password", .read);
+
+    // The binding runs on the thread that drains the surface's messages, so
+    // it sends none.
+    h.stream.handler.resetFromBinding();
+    try std.testing.expect(h.app_queue.pop(std.testing.io) == null);
+    try std.testing.expectEqual(.text, h.term.mouse_shape);
+    try std.testing.expectEqual(@as(usize, 0), h.stream.handler.kitty_clipboard_grants.entries.items.len);
+
+    // OSC 9;4 drives the progress bar again.
+    h.stream.nextSlice("\x1b]9;4;1;60\x1b\\");
+    const message = try h.expectSurfaceMessage();
+    try std.testing.expectEqual(@as(?u8, 60), message.progress_report.progress);
 }
 
 test "KITTYANIM: a direct a=f chunk during a static chunked load joins it, as upstream's" {

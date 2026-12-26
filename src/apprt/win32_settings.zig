@@ -27022,7 +27022,7 @@ test "settings a key binding reloaded with a zero of the other sign keeps its ro
     }.body);
 }
 
-test "settings two key bindings written the same way are two rows to UIA, and a held one is gone when a reload swaps them" {
+test "settings two key bindings are two rows to UIA, and a held one is gone when a reload swaps them" {
     try dialog_test.onHiddenDesktop(struct {
         const com = @import("win32_uia/com.zig");
         const constants = @import("win32_uia/constants.zig");
@@ -27067,13 +27067,10 @@ test "settings two key bindings written the same way are two rows to UIA, and a 
             settings.setActiveSection(.keybindings);
             _ = SetFocus(list.hwnd.?);
 
-            // `caps_lock+ctrl+f12` is written as `ctrl+f12` (the lock
-            // modifier is not printed): two bindings, two rows of one text.
-            var both = try only(alloc, &.{ "ctrl+f12=new_tab", "caps_lock+ctrl+f12=new_tab" });
+            var both = try only(alloc, &.{ "ctrl+f12=new_tab", "ctrl+shift+f12=new_tab" });
             defer both.deinit();
             settings.externalConfigChanged(&both, 100);
             try std.testing.expectEqual(@as(usize, 2), list.shown_count);
-            for (list.shown[0..2]) |id| try std.testing.expectEqualStrings("keybind = ctrl+f12=new_tab", settings.keybind_model.rows[id].entry);
             try std.testing.expect(settings.keybind_model.rows[list.shown[0]].id != settings.keybind_model.rows[list.shown[1]].id);
             const first = try hold(list, 0);
             defer _ = first.vtbl.Release(first);
@@ -27081,7 +27078,7 @@ test "settings two key bindings written the same way are two rows to UIA, and a 
             defer _ = second.vtbl.Release(second);
             try std.testing.expect(!std.mem.eql(i32, &(try runtimeId(first)), &(try runtimeId(second))));
 
-            // Hold the plain one's row; a reload puts the locked one in its
+            // Hold the plain one's row; a reload puts the shifted one in its
             // place. The held row is gone: it neither names the new binding
             // nor selects it.
             var plain = try only(alloc, &.{"ctrl+f12=new_tab"});
@@ -27089,13 +27086,13 @@ test "settings two key bindings written the same way are two rows to UIA, and a 
             settings.externalConfigChanged(&plain, 101);
             const held = try hold(list, 0);
             defer _ = held.vtbl.Release(held);
-            var locked = try only(alloc, &.{"caps_lock+ctrl+f12=new_tab"});
-            defer locked.deinit();
-            settings.externalConfigChanged(&locked, 102);
+            var shifted = try only(alloc, &.{"ctrl+shift+f12=new_tab"});
+            defer shifted.deinit();
+            settings.externalConfigChanged(&shifted, 102);
             try std.testing.expectEqual(@as(usize, 1), list.shown_count);
-            try std.testing.expectEqualStrings("keybind = ctrl+f12=new_tab", settings.keybind_model.rows[list.shown[0]].entry);
+            try std.testing.expectEqualStrings("keybind = ctrl+shift+f12=new_tab", settings.keybind_model.rows[list.shown[0]].entry);
             // The selected binding is gone too: the selection does not move
-            // to the one written like it.
+            // to the one in its place.
             try std.testing.expectEqual(@as(?u16, null), list.selected);
             var simple_ptr: ?*anyopaque = null;
             try std.testing.expectEqual(com.S_OK, held.vtbl.QueryInterface(held, &com.IID_IRawElementProviderSimple, &simple_ptr));
@@ -27107,10 +27104,10 @@ test "settings two key bindings written the same way are two rows to UIA, and a 
             var array: ?*com.SAFEARRAY = null;
             try std.testing.expectEqual(com.UIA_E_ELEMENTNOTAVAILABLE, held.vtbl.GetRuntimeId(held, &array));
             // And the same the other way round.
-            const held_locked = try hold(list, 0);
-            defer _ = held_locked.vtbl.Release(held_locked);
+            const held_shifted = try hold(list, 0);
+            defer _ = held_shifted.vtbl.Release(held_shifted);
             settings.externalConfigChanged(&plain, 103);
-            try std.testing.expectEqual(com.UIA_E_ELEMENTNOTAVAILABLE, held_locked.vtbl.SetFocus(held_locked));
+            try std.testing.expectEqual(com.UIA_E_ELEMENTNOTAVAILABLE, held_shifted.vtbl.SetFocus(held_shifted));
         }
     }.body);
 }
