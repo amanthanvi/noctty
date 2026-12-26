@@ -1549,9 +1549,11 @@ through its end:
   history rows plus the viewport (285 + 43 rows here), and the window slides
   only with a scrolled viewport (`snapshotDocumentWindow`), which this
   workload never scrolls. The walk counts only when the document holds the
-  last block's last line and the walk counted the whole document: the history
-  rows and the viewport, 328 lines at 140 x 43 (`Get-ExpectedUiaLines`); a
-  285-line document, the history rows alone, fails. Its `after`
+  last block's last line and the walk reaches its end. At 140 x 43,
+  `Get-ExpectedUiaLines` requires 328 lines. Only the Phase 0a measurement
+  build (`6c7401ce0`) requires 329 because it counted an extra move after a
+  blank line in all nine walks. Both checks use the admitted build's full
+  commit ID and verify the recorded count and expectation. Its `after`
   stage is sampled with the UIA client still connected: about 20 more handles
   than `start` in every Phase 0a run (595-599 against 575-579).
 - `session-capture`: `scrollback-default`'s output with

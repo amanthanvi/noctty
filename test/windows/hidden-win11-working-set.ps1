@@ -45,8 +45,8 @@ and on this harness's), the shell System32's cmd.exe started directly with /D (t
                       lines here), not a scrolling walk of the whole scrollback: the window slides only with a
                       scrolled viewport (`snapshotDocumentWindow`), which this workload never scrolls. The walk is
                       complete only when it ended, the document holds the last block's last line, and the walk
-                      counted the whole document: 328 lines on this grid (the history rows and the viewport). The
-                      client finds the pane from this copy's own window handle only.
+                      counted the whole document. This grid has 328 rows. Only the admitted Phase 0a build counts
+                      an extra move at the end (329). The client finds the pane from this copy's own window handle.
   session-capture     scrollback-default's output with window-save-state = always and
                       window-save-state-scrollback = 10000 (the session line cap), then 10 checkpoints, each a new tab
                       and its close, then a session write after the close that holds a new snapshot of the base pane
@@ -684,8 +684,12 @@ function Read-SharedText([string] $Path) {
 function Get-ExpectedSessionLines {
     return [int][Math]::Min($script:SessionLineCap, [Math]::Floor(($script:SessionBudgetBytes - $script:SessionOverheadBytes) / ($script:Cols + 1)))
 }
-function Get-ExpectedUiaLines {
-    return [int]([Math]::Min([Math]::Floor($script:UiaHistoryCells / $script:Cols), $script:UiaHistoryMaxRows) + $script:GridRows)
+function Get-ExpectedUiaLines([string] $MeasureHead) {
+    $rows = [int]([Math]::Min([Math]::Floor($script:UiaHistoryCells / $script:Cols), $script:UiaHistoryMaxRows) + $script:GridRows)
+    # All nine Phase 0a walks counted an extra move after a blank line (WORKING-SET-01, UIA-BLANK-LINE-01).
+    # Select by the admitted receipt, never by what the walk returned. The workload bytes stay identical.
+    if ([string]::Equals($MeasureHead, '6c7401ce01c0d574023c0900cf28c112dcd180b9', [StringComparison]::Ordinal)) { return $rows + 1 }
+    return $rows
 }
 
 # The workload's name exactly as one of the six, compared ordinally (Sol, round 5: a culture-aware comparison skips a
@@ -776,7 +780,7 @@ function Test-Settled([object[]] $Samples) {
 
 # What keeps a run's record from counting, as a list (empty: the run counts). The outer half runs it on
 # workingset.json before it declares the run complete. Pure, so the contract can run it.
-function Get-WorkingSetRecordProblems($Record) {
+function Get-WorkingSetRecordProblems($Record, $Build) {
     $problems = [Collections.Generic.List[string]]::new()
     if ($null -eq $Record) { return @('no record') }
     if ($Record.Schema -ne 2) { $problems.Add("schema $($Record.Schema)") }
@@ -801,8 +805,16 @@ function Get-WorkingSetRecordProblems($Record) {
         }
     }
     if ($Record.Workload -eq 'uia-walk') {
-        $expectedLines = Get-ExpectedUiaLines
-        if ($null -eq $Record.Uia -or -not $Record.Uia.walk_complete -or -not $Record.Uia.walk_ended -or -not $Record.Uia.holds_last_line -or [int]$Record.Uia.walked_lines -ne $expectedLines) {
+        if (-not $Build.Head -or -not [string]::Equals($Record.MeasureHead, $Build.Head, [StringComparison]::Ordinal) -or
+            -not [string]::Equals($Record.ReceiptSHA256, $Build.ReceiptSha256, [StringComparison]::Ordinal) -or
+            -not [string]::Equals($Record.ExeSHA256, $Build.ExeSha256, [StringComparison]::Ordinal) -or
+            -not [string]::Equals($Record.CliSHA256, $Build.CliSha256, [StringComparison]::Ordinal)) {
+            $problems.Add('UIA walk belongs to a different measurement build')
+        }
+        $expectedLines = Get-ExpectedUiaLines $Build.Head
+        if ($null -eq $Record.Uia -or -not $Record.Uia.walk_complete -or -not $Record.Uia.walk_ended -or -not $Record.Uia.holds_last_line -or
+            ($Record.Uia.expected_lines -isnot [int] -and $Record.Uia.expected_lines -isnot [long]) -or $Record.Uia.expected_lines -ne $expectedLines -or
+            ($Record.Uia.walked_lines -isnot [int] -and $Record.Uia.walked_lines -isnot [long]) -or $Record.Uia.walked_lines -ne $expectedLines) {
             $problems.Add("UIA walk incomplete: $($Record.Uia.walked_lines) lines of $expectedLines")
         }
     }
@@ -1132,9 +1144,9 @@ function Invoke-WorkingSetDriver {
                 }
                 # Complete only when the walk reached the end, the document holds the last block's last line, and
                 # the walk counted the whole bottom-of-scrollback document: the history rows and the viewport
-                # (Get-ExpectedUiaLines, 328 at 140 x 43).
+                # (328 rows, plus the extra move only on Phase 0a).
                 $lastLine = 'ws line {0:D6} the quick brown fox' -f ($script:BlockLines - 1)
-                $expectedLines = Get-ExpectedUiaLines
+                $expectedLines = Get-ExpectedUiaLines $build.Head
                 $holdsFixture = $whole.Contains($lastLine)
                 $record.Uia = [ordered]@{ document_chars = $whole.Length; document_ms = $wholeMs; walked_lines = $lines; walked_chars = $chars; walk_ms = $uiaWatch.ElapsedMilliseconds - $wholeMs
                     walk_ended = $ended; holds_last_line = $holdsFixture; expected_lines = $expectedLines; walk_complete = ($ended -and $holdsFixture -and $lines -eq $expectedLines) }
@@ -1197,7 +1209,7 @@ function Invoke-WorkingSetDriver {
         $record.Transport = if ($nocttyLog.Contains('using the in-box conhost')) { 'inbox' } elseif ($nocttyLog.IndexOf('using bundled ConPTY: ' + (Join-Path $Bin 'conpty.dll'), [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'bundled' } else { 'unknown' }
         if ($script:wsUnsettled.Count -gt 0) { $record.Error = "UNSETTLED $($script:wsUnsettled -join ',')" }
         ConvertTo-RecordArrays
-        $problems = @(Get-WorkingSetRecordProblems ([pscustomobject]$record))
+        $problems = @(Get-WorkingSetRecordProblems ([pscustomobject]$record) $build)
         if ($problems.Count -gt 0 -and -not $record.Error) { $record.Error = $problems -join '; ' }
         return $(if ($record.Error) { 1 } else { 0 })
     } catch {
@@ -1325,7 +1337,7 @@ function Invoke-WorkingSetOuterRun($build, [string] $source, [string] $Run) {
     # the counts, the grid, a close that took and a clean exit.
     $recordPath = Join-Path $Run 'workingset.json'
     $record = if (Test-Path -LiteralPath $recordPath) { Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json } else { $null }
-    $failed += @(Get-WorkingSetRecordProblems $record | ForEach-Object { "record: $_" })
+    $failed += @(Get-WorkingSetRecordProblems $record $build | ForEach-Object { "record: $_" })
     # The record is the run this half asked for: its workload, the limit the copy was launched with, and the blocks
     # that limit plans (Opus, round 2).
     if ($null -ne $record) {
