@@ -15,7 +15,7 @@ const minidump_windows = if (builtin.os.tag == .windows) @import("minidump_windo
 };
 pub const Envelope = sentry_envelope.Envelope;
 pub const defaultDir = dir.defaultDir;
-pub const legacyGhosttyDir = dir.legacyGhosttyDir;
+pub const legacyForkDir = dir.legacyForkDir;
 pub const Dir = dir.Dir;
 pub const ReportIterator = dir.ReportIterator;
 pub const Report = dir.Report;

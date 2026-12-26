@@ -18,15 +18,15 @@
 //! or `finalize`'s own choices) leaves no step. Given a default config, `of`
 //! tells such a value from the default and calls it `.derived`.
 //!
-//! Three keys `finalize` sets back to the command line's value over any file
+//! Four keys `finalize` sets back to the command line's value over any file
 //! read after the command line (an included file): `command`,
-//! `initial-command` and `default-profile`. For those the command line's step
-//! is the origin whenever the config holds a command-line value for them,
-//! which is what `finalize` applies; every config the app holds has been
-//! finalized. Two more choices of `finalize` are followed: it puts every
-//! `--elevated-profile-env=` it took over `env` (`elevatedEnv`), and it
-//! settles `single-instance` and its alias `gtk-single-instance` together
-//! (`SingleInstance`).
+//! `initial-command`, `single-instance` and `default-profile`. For those the
+//! command line's step is the origin whenever the config holds a command-line
+//! value for them, which is what `finalize` applies; every config the app
+//! holds has been finalized. Two more choices of `finalize` are followed: it
+//! puts every `--elevated-profile-env=` it took over `env` (`elevatedEnv`),
+//! and it settles `single-instance` and its alias `gtk-single-instance`
+//! together (`SingleInstance`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -470,7 +470,8 @@ fn scan(config: *const Config, refused: Refused, key: Key, defaults: ?*const Con
         .arg => |arg| if (!files_only or arg.location == .file) {
             if (stepSets(config, refused, arg.value, arg.location, key)) {
                 last = .{ .location = arg.location };
-                if (arg.location == .cli) last_cli = last;
+                if (arg.location == .cli and (key != .@"single-instance" or
+                    std.mem.startsWith(u8, arg.value, "--single-instance="))) last_cli = last;
             }
             if (single_instance) fold.see(config, refused, arg.value, arg.location, false);
             if (key == .env and elevatedEnv(arg.value, arg.location)) elevated = .{ .location = arg.location };
@@ -499,10 +500,10 @@ fn scan(config: *const Config, refused: Refused, key: Key, defaults: ?*const Con
         },
         .expand, .diagnostic => {},
     };
+    if (single_instance and !by_e) if (fold.decided()) |found| return found.origin(config);
     if (!files_only) if (last_cli) |found| if (restoredFromCli(config, key)) return found.origin(config);
     // `finalize` puts these over `env` once every file has been read.
     if (elevated) |found| return found.origin(config);
-    if (single_instance and !by_e) if (fold.decided()) |found| return found.origin(config);
     if (last) |found| return found.origin(config);
     const reference = defaults orelse return .default;
     return switch (key) {
@@ -517,6 +518,7 @@ fn restoredFromCli(config: *const Config, key: Key) bool {
     return switch (key) {
         .command => config._launch.command_cli != null,
         .@"initial-command" => config._launch.initial_command_cli != null,
+        .@"single-instance" => config._launch.single_instance_cli != null,
         .@"default-profile" => config._launch.default_profile_cli != null,
         else => false,
     };
@@ -538,7 +540,19 @@ fn stepSets(config: *const Config, refused: Refused, text: []const u8, location:
     if (value != null and takesAnyText(key)) return true;
     // A line that did not parse set nothing; the loader noted it there.
     if (location != .none and refused.at(config, name, location)) return false;
-    return true;
+    return !ofNoProfile(config, key, value orelse "");
+}
+
+/// Whether a line that gives the `profile-*` key `key` the value `value`
+/// writes a field of a profile no `profile-command` line names, live or
+/// removed. `finalize` drops such a field, and notes the problem at the last
+/// line that wrote it only (`pane_launch.finalizeProfiles`).
+fn ofNoProfile(config: *const Config, key: Key, value: []const u8) bool {
+    const parsed = switch (profileKind(key) orelse return false) {
+        .command => return false,
+        inline else => |kind| profile_map.check(kind, std.mem.trim(u8, value, &std.ascii.whitespace)),
+    } catch return false;
+    return !config.@"profile-command".contains(parsed.id);
 }
 
 /// Whether `key`'s field takes any text it is given: a string, or a list of
@@ -630,7 +644,8 @@ fn setByE(config: *const Config, key: Key) bool {
 
 /// What `Config.finalize` reads to settle `single-instance` and its GTK alias
 /// `gtk-single-instance` together. Each key holds what the last accepted
-/// assignment to it left there, a reset to the default (`detect`) included.
+/// assignment to it left there, a reset to the default (`detect`) included;
+/// for `single-instance` the command line's wins over a file read after it.
 /// `finalize` then takes `single-instance` unless it holds `detect`, else the
 /// alias unless it holds `detect`, works out a `detect` that is left, and
 /// gives the alias the result. So both keys have one origin: if the last
@@ -645,13 +660,19 @@ fn setByE(config: *const Config, key: Key) bool {
 /// both.
 const SingleInstance = struct {
     single: ?Set = null,
+    explicit_cli: ?Set = null,
     alias: ?Set = null,
 
     const Set = struct { candidate: Candidate, detect: bool };
 
     fn see(self: *SingleInstance, config: *const Config, refused: Refused, text: []const u8, location: Location, theme: bool) void {
-        if (stepSets(config, refused, text, location, .@"single-instance"))
+        if (stepSets(config, refused, text, location, .@"single-instance")) {
             self.single = .{ .candidate = .{ .location = location, .theme = theme }, .detect = setsDetect(text) };
+            // The desktop compatibility assignment writes both fields but
+            // finalizeCliLaunch restores only an explicit canonical option.
+            if (location == .cli and config._launch.single_instance_cli != null and
+                std.mem.startsWith(u8, text, "--single-instance=")) self.explicit_cli = self.single;
+        }
         if (stepSets(config, refused, text, location, .@"gtk-single-instance"))
             self.alias = .{ .candidate = .{ .location = location, .theme = theme }, .detect = setsDetect(text) };
     }
@@ -659,7 +680,7 @@ const SingleInstance = struct {
     /// The step whose value both keys hold, or null when `finalize` worked it
     /// out from `detect`.
     fn decided(self: SingleInstance) ?Candidate {
-        if (self.single) |set| if (!set.detect) return set.candidate;
+        if (self.explicit_cli orelse self.single) |set| if (!set.detect) return set.candidate;
         if (self.alias) |set| if (!set.detect) return set.candidate;
         return null;
     }
@@ -902,7 +923,7 @@ test "origin: a command-line value finalize restores over an included file is th
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "x.conf", .data = "command = pwsh.exe\ninitial-command = pwsh.exe\ndefault-profile = pwsh\nfont-size = 15\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "x.conf", .data = "command = pwsh.exe\ninitial-command = pwsh.exe\ndefault-profile = pwsh\nfont-size = 15\nsingle-instance = true\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "config-file = x.conf\n" });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
     defer alloc.free(path);
@@ -912,19 +933,21 @@ test "origin: a command-line value finalize restores over an included file is th
     var cfg = try Config.default(alloc);
     defer cfg.deinit();
     try cfg.loadFile(alloc, path);
-    var args: TestArgs = .{ .list = &.{ "--command=cmd.exe", "--initial-command=cmd.exe", "--default-profile=cmd", "--font-size=11" } };
+    var args: TestArgs = .{ .list = &.{ "--command=cmd.exe", "--initial-command=cmd.exe", "--default-profile=cmd", "--font-size=11", "--single-instance=false" } };
     try cfg.loadIter(alloc, &args);
     try cfg.loadRecursiveFiles(alloc);
     try cfg.finalize();
 
     // The included file is read after the command line; `finalize` puts the
-    // command line's values back for these three, and not for the others.
+    // command line's values back for these four, and not for the others.
     try std.testing.expectEqualStrings("cmd.exe", cfg.command.?.shell);
     try std.testing.expectEqual(Origin{ .cli = 0 }, of(&cfg, .command, null));
     try std.testing.expectEqualStrings("cmd.exe", cfg.@"initial-command".?.shell);
     try std.testing.expectEqual(Origin{ .cli = 1 }, of(&cfg, .@"initial-command", null));
     try std.testing.expectEqualStrings("cmd", cfg.@"default-profile".?);
     try std.testing.expectEqual(Origin{ .cli = 2 }, of(&cfg, .@"default-profile", null));
+    try std.testing.expectEqual(Config.GtkSingleInstance.false, cfg.@"single-instance");
+    try std.testing.expectEqual(Origin{ .cli = 4 }, of(&cfg, .@"single-instance", null));
     // The files' own value, which Settings shows, came from the included file;
     // a key no file sets has no file origin.
     try expectFile(ofFiles(&cfg, .@"default-profile"), included_path, 3, .included);
@@ -1252,6 +1275,30 @@ test "origin: a value no step set is derived when it differs from the default" {
     try std.testing.expect(of(&cfg, .@"font-size", null) == .default);
 }
 
+test "origin: desktop compatibility does not replace an explicit launch option" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "alias.conf", .data = "gtk-single-instance = false\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
+    defer alloc.free(path);
+    const included_path = try tmp.dir.realPathFileAlloc(std.testing.io, "alias.conf", alloc);
+    defer alloc.free(included_path);
+    for ([_]bool{ false, true }) |detect| {
+        var cfg = try loadWithArgs(alloc, tmp.dir, path, "config-file = alias.conf\n", &.{
+            if (detect) "--single-instance=detect" else "--single-instance=true",
+            "--gtk-single-instance=desktop",
+        });
+        defer cfg.deinit();
+        try std.testing.expectEqual(if (detect) Config.GtkSingleInstance.false else Config.GtkSingleInstance.true, cfg.@"single-instance");
+        for ([_]Key{ .@"single-instance", .@"gtk-single-instance" }) |key| {
+            const origin = of(&cfg, key, null);
+            if (detect) try expectFile(origin, included_path, 1, .included) else try std.testing.expectEqual(Origin{ .cli = 0 }, origin);
+        }
+    }
+}
+
 test "origin: single-instance and its alias gtk-single-instance name the step finalize took both values from, with or without a theme" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1510,6 +1557,8 @@ test "origin: a profile field's origin is the last step that wrote it, by id and
         \\profile-env = py: TEMP=t
         \\profile-working-directory = PY: home
         \\config-file = x.conf
+        \\profile-working-directory = ghost: first
+        \\profile-working-directory = ghost: second
         \\
     ;
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "\n" });
@@ -1544,6 +1593,9 @@ test "origin: a profile field's origin is the last step that wrote it, by id and
     try std.testing.expect(problems.ofProfile(.@"font-size", "py", null) == .default);
     // The removal leaves the folder as it was: line 9 is still its origin.
     try expectFile(problems.ofProfile(.@"profile-working-directory", "py", null), path, 9, .config);
+    // And of the key: neither line for a profile that does not exist set it,
+    // though only the last is reported.
+    try expectFile(problems.of(.@"profile-working-directory", null), path, 9, .config);
 }
 
 test "origin: whether another layer gives a profile field a value, without the lines of one file" {

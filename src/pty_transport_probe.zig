@@ -733,7 +733,7 @@ pub fn runParentIfRequested() !void {
         run_env_name,
     ) catch return error.SkipZigTest;
     defer std.testing.allocator.free(enabled);
-    if (!std.mem.eql(u8, enabled, "1")) return;
+    if (!std.mem.eql(u8, enabled, "1")) return error.SkipZigTest;
 
     std.debug.print("ConPTY transport execution=started expected_round_trips={d}\n", .{
         case_count,
@@ -745,6 +745,34 @@ pub fn runParentIfRequested() !void {
     });
 }
 
+const GraphicsSurvival = enum {
+    byte_exact,
+    altered,
+    /// Whole, but not where the child wrote it: the in-box conhost
+    /// paints text later than the sequences it passes on.
+    moved,
+    dropped,
+};
+
+/// `slot` is what `observed` holds between the markers written
+/// around `sequence`.
+fn classifyGraphics(observed: []const u8, slot: []const u8, sequence: []const u8) GraphicsSurvival {
+    if (std.mem.eql(u8, slot, sequence)) return .byte_exact;
+    if (std.mem.indexOf(u8, slot, sequence) == null and
+        std.mem.indexOf(u8, observed, sequence) != null) return .moved;
+    if (slot.len == 0) return .dropped;
+    return .altered;
+}
+
+test "ConPTY graphics classification distinguishes reordered sequences from drops" {
+    const expect = std.testing.expectEqual;
+    try expect(GraphicsSurvival.byte_exact, classifyGraphics(graphics_payload, kitty_apc, kitty_apc));
+    try expect(GraphicsSurvival.moved, classifyGraphics(sixel_dcs ++ graphics_begin_marker, "", sixel_dcs));
+    try expect(GraphicsSurvival.dropped, classifyGraphics(kitty_apc, "", sixel_dcs));
+    try expect(GraphicsSurvival.altered, classifyGraphics("x" ++ kitty_apc, "x" ++ kitty_apc, kitty_apc));
+    try expect(GraphicsSurvival.altered, classifyGraphics("partial", "partial", sixel_dcs));
+}
+
 test "Windows ConPTY transport probe reports APC and DCS survival" {
     if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
 
@@ -754,21 +782,9 @@ test "Windows ConPTY transport probe reports APC and DCS survival" {
         const quiet_ns = 500 * std.time.ns_per_ms;
         const wait_timeout: windows.DWORD = 258;
 
-        const Survival = enum {
-            byte_exact,
-            altered,
-            dropped,
-        };
-
         extern "kernel32" fn GetProcessId(
             process: windows.HANDLE,
         ) callconv(.winapi) windows.DWORD;
-
-        fn classify(observed: []const u8, sequence: []const u8) Survival {
-            if (std.mem.eql(u8, observed, sequence)) return .byte_exact;
-            if (observed.len == 0) return .dropped;
-            return .altered;
-        }
 
         fn between(
             observed: []const u8,
@@ -911,8 +927,8 @@ test "Windows ConPTY transport probe reports APC and DCS survival" {
             const info = ptypkg.conPtyInfo().?;
             const kitty_observed = try between(observed, graphics_begin_marker, graphics_middle_marker);
             const sixel_observed = try between(observed, graphics_middle_marker, graphics_end_marker);
-            const kitty = classify(kitty_observed, kitty_apc);
-            const sixel = classify(sixel_observed, sixel_dcs);
+            const kitty = classifyGraphics(observed, kitty_observed, kitty_apc);
+            const sixel = classifyGraphics(observed, sixel_observed, sixel_dcs);
 
             std.debug.print("transport-probe source={t}\n", .{info.source});
             printHex("expected_hex", graphics_payload);

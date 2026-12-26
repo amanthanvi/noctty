@@ -52,8 +52,10 @@ const Manifest = struct {
     config_key_names: ?[]const []const u8 = null,
     config_keys_scope: []const u8 = "default-files-only",
     conpty: ?pty.ConPtyInfo,
-    crash_report_count: usize,
-    crash_dumps_included: bool,
+    crash_report_count: usize = 0,
+    crash_dumps_included: bool = false,
+    crash_dumps_copied: usize = 0,
+    crash_dumps_skipped: usize = 0,
     privacy: Privacy = .{},
 };
 
@@ -239,9 +241,19 @@ fn create(alloc: Allocator, opts: Options, stdout: *std.Io.Writer) !u8 {
 
     var environ_map = try global.environMap();
     defer environ_map.deinit();
-    var reports: usize = 0;
-    reports += try collectCrashDir(alloc, output_absolute, try crash.defaultDir(io, alloc, &environ_map), opts.@"include-crash-dumps");
-    reports += try collectCrashDir(alloc, output_absolute, try crash.legacyGhosttyDir(io, alloc, &environ_map), opts.@"include-crash-dumps");
+    const architecture = windows_ext.detectProcessArchitecture();
+    const key_names = collectConfigKeyNames(alloc) catch null;
+    defer if (key_names) |names| alloc.free(names);
+    var manifest: Manifest = .{
+        .os_version = OsVersion.detect(),
+        .native_architecture = if (architecture) |value| windows_ext.machineArchitectureName(value.native_machine) else null,
+        .emulated = if (architecture) |value| if (value.native_machine == windows_ext.IMAGE_FILE_MACHINE_UNKNOWN) null else value.emulated() else null,
+        .install_kind = InstallKind.detect(alloc),
+        .config_key_names = key_names,
+        .conpty = pty.conPtyInfo(),
+    };
+    try collectCrashDir(alloc, output_absolute, try crash.defaultDir(io, alloc, &environ_map), opts.@"include-crash-dumps", &manifest, stdout);
+    try collectCrashDir(alloc, output_absolute, try crash.legacyForkDir(io, alloc, &environ_map), opts.@"include-crash-dumps", &manifest, stdout);
 
     const manifest_path = try std.fs.path.join(alloc, &.{ output_absolute, "manifest.json" });
     defer alloc.free(manifest_path);
@@ -250,19 +262,7 @@ fn create(alloc: Allocator, opts: Options, stdout: *std.Io.Writer) !u8 {
 
     var file_buf: [4096]u8 = undefined;
     var file_writer = manifest_file.writer(io, &file_buf);
-    const architecture = windows_ext.detectProcessArchitecture();
-    const key_names = collectConfigKeyNames(alloc) catch null;
-    defer if (key_names) |names| alloc.free(names);
-    try std.json.Stringify.value(Manifest{
-        .os_version = OsVersion.detect(),
-        .native_architecture = if (architecture) |value| windows_ext.machineArchitectureName(value.native_machine) else null,
-        .emulated = if (architecture) |value| if (value.native_machine == windows_ext.IMAGE_FILE_MACHINE_UNKNOWN) null else value.emulated() else null,
-        .install_kind = InstallKind.detect(alloc),
-        .config_key_names = key_names,
-        .conpty = pty.conPtyInfo(),
-        .crash_report_count = reports,
-        .crash_dumps_included = opts.@"include-crash-dumps",
-    }, .{ .whitespace = .indent_2 }, &file_writer.interface);
+    try std.json.Stringify.value(manifest, .{ .whitespace = .indent_2 }, &file_writer.interface);
     try file_writer.interface.writeByte('\n');
     try file_writer.interface.flush();
 
@@ -275,15 +275,16 @@ fn collectCrashDir(
     output: []const u8,
     crash_dir: crash.Dir,
     include_dumps: bool,
-) !usize {
+    manifest: *Manifest,
+    stdout: *std.Io.Writer,
+) !void {
     defer alloc.free(crash_dir.path);
     const io = global.io();
     var iterator = try crash_dir.iterator(io);
     defer iterator.deinit(io);
 
-    var count: usize = 0;
     while (try iterator.next(io)) |report| {
-        count += 1;
+        manifest.crash_report_count += 1;
         if (!include_dumps) continue;
 
         const destination_dir = try std.fs.path.join(alloc, &.{ output, "crash-dumps" });
@@ -294,9 +295,15 @@ fn collectCrashDir(
         defer alloc.free(source);
         const destination = try std.fs.path.join(alloc, &.{ destination_dir, report.name });
         defer alloc.free(destination);
-        try std.Io.Dir.copyFileAbsolute(source, destination, io, .{});
+        // One dump that cannot be copied does not cost the rest of the bundle.
+        std.Io.Dir.copyFileAbsolute(source, destination, io, .{}) catch |err| {
+            manifest.crash_dumps_skipped += 1;
+            try stdout.print("Skipped crash dump {s}: {t}\n", .{ report.name, err });
+            continue;
+        };
+        manifest.crash_dumps_copied += 1;
+        manifest.crash_dumps_included = true;
     }
-    return count;
 }
 
 test "diagnostic system metadata identifies the OS and embedded integration" {
@@ -346,8 +353,6 @@ test "diagnostic config scan emits recognized sorted names only" {
         .emulated = true,
         .install_kind = .portable,
         .conpty = null,
-        .crash_report_count = 0,
-        .crash_dumps_included = false,
     }, .{}, &writer);
     const json = writer.buffered();
     for ([_][]const u8{ "secret", "private-user", "pwsh", "TOKEN", "dll_path" }) |value| {
@@ -427,8 +432,6 @@ test "diagnostic bundle existing output is refused with guidance" {
 test "diagnostic manifest defaults exclude sensitive data" {
     const manifest: Manifest = .{
         .conpty = pty.conPtyInfo(),
-        .crash_report_count = 0,
-        .crash_dumps_included = false,
     };
     try std.testing.expectEqualStrings("noctty.diagnostics.v1", manifest.schema);
     try std.testing.expect(!manifest.crash_dumps_included);
@@ -463,27 +466,46 @@ test "diagnostic manifest defaults exclude sensitive data" {
     ) != null);
 }
 
-test "diagnostic crash dump copy uses canonical output path" {
+test "diagnostic crash dump copy uses canonical output path and skips a dump it cannot read" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     try tmp.dir.createDirPath(std.testing.io, "crash");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "crash/report.dmp", .data = "test dump" });
+    try tmp.dir.createDirPath(std.testing.io, "legacy");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "legacy/report.dmp", .data = "test dump" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "crash/held.dmp", .data = "held dump" });
     try tmp.dir.createDirPath(std.testing.io, "bundle");
 
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(root);
+    // Both opens of this dump, to read its time and to copy it, are refused
+    // after std's retry of about four seconds.
+    const held_path = try std.fs.path.join(alloc, &.{ root, "crash", "held.dmp" });
+    defer alloc.free(held_path);
+    const held = try sys.HeldFile.hold(held_path, .deny_read);
+    defer held.release();
     const crash_path = try std.fs.path.join(alloc, &.{ root, "crash" });
     const output_path = try std.fs.path.join(alloc, &.{ root, "bundle" });
     defer alloc.free(output_path);
 
-    try std.testing.expectEqual(@as(usize, 1), try collectCrashDir(
-        alloc,
-        output_path,
-        .{ .path = crash_path },
-        true,
-    ));
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var manifest: Manifest = .{ .conpty = null };
+    try collectCrashDir(alloc, output_path, .{ .path = crash_path }, true, &manifest, &writer);
+    try std.testing.expectEqualStrings("Skipped crash dump held.dmp: FileBusy\n", writer.buffered());
+    try std.testing.expectEqual(@as(usize, 1), manifest.crash_report_count);
+    try std.testing.expectEqual(@as(usize, 1), manifest.crash_dumps_skipped);
+    try std.testing.expectEqual(@as(usize, 0), manifest.crash_dumps_copied);
+    try std.testing.expect(!manifest.crash_dumps_included);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "bundle/crash-dumps/held.dmp", .{}));
+
+    const legacy_path = try std.fs.path.join(alloc, &.{ root, "legacy" });
+    try collectCrashDir(alloc, output_path, .{ .path = legacy_path }, true, &manifest, &writer);
+    try std.testing.expectEqual(@as(usize, 2), manifest.crash_report_count);
+    try std.testing.expectEqual(@as(usize, 1), manifest.crash_dumps_skipped);
+    try std.testing.expectEqual(@as(usize, 1), manifest.crash_dumps_copied);
+    try std.testing.expect(manifest.crash_dumps_included);
 
     const copied = try tmp.dir.readFileAlloc(std.testing.io, "bundle/crash-dumps/report.dmp", alloc, .limited(1024));
     defer alloc.free(copied);

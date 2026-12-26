@@ -58,13 +58,20 @@ extern "dbghelp" fn MiniDumpWriteDump(
 ) callconv(.winapi) win32_types.BOOL;
 
 var installed = false;
-var previous_filter: ExceptionFilter = null;
-var writing = std.atomic.Value(bool).init(false);
+var previous_filter = std.atomic.Value(ExceptionFilter).init(null);
+// Zero is idle. One reserves the buffers until final cleanup completes.
+// The installation and each entered filter hold one additional reference.
+var filter_refs = std.atomic.Value(usize).init(0);
+/// The thread that is writing a dump, or 0.
+var writer = std.atomic.Value(windows.DWORD).init(0);
+/// How long another faulting thread waits for that dump. Bounded, because the
+/// writer may need a lock the other thread faulted with.
+const dump_wait_ms = 10_000;
 var crash_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
 var crash_dir: []const u8 = "";
 var crash_dir_w: prefixed_path.PathSpace = undefined;
 // Static rather than on the stack: the filter runs on the faulting thread,
-// which may be a driver thread with a small stack. `writing` serializes use.
+// which may be a driver thread with a small stack. `writer` serializes use.
 var dump_path_buf: [std.fs.max_path_bytes]u8 = undefined;
 var dump_path_w: [windows.PATH_MAX_WIDE:0]u16 = undefined;
 
@@ -80,6 +87,7 @@ pub fn init(io: std.Io, alloc: std.mem.Allocator, environ_map: *const std.proces
 
 fn initIn(io: std.Io, path: []const u8) !void {
     if (installed) return;
+    if (filter_refs.load(.acquire) != 0) return error.FilterStillActive;
 
     if (path.len > crash_dir_buf.len) return error.NameTooLong;
     // Normalize and convert on the healthy startup stack, before the filter
@@ -98,7 +106,8 @@ fn initIn(io: std.Io, path: []const u8) !void {
     @memcpy(crash_dir_buf[0..path.len], path);
     crash_dir = crash_dir_buf[0..path.len];
 
-    previous_filter = SetUnhandledExceptionFilter(unhandledExceptionFilter);
+    filter_refs.store(2, .release);
+    previous_filter.store(SetUnhandledExceptionFilter(unhandledExceptionFilter), .release);
     installed = true;
     log.debug("windows minidump handler initialized path={s}", .{crash_dir});
 }
@@ -119,20 +128,76 @@ test "minidump init creates missing parent directories" {
     try std.testing.expect(installed);
     try std.testing.expectEqualStrings(path, crash_dir);
     try initIn(std.testing.io, path);
+    deinit();
+    try std.testing.expect(!installed);
+    try std.testing.expectEqualStrings("", crash_dir);
 }
 
 pub fn deinit() void {
     if (!installed) return;
-    _ = SetUnhandledExceptionFilter(previous_filter);
+    _ = SetUnhandledExceptionFilter(previous_filter.load(.acquire));
     installed = false;
-    previous_filter = null;
+    releaseFilter();
+}
+
+fn retainFilter() bool {
+    var refs = filter_refs.load(.acquire);
+    while (refs > 1) {
+        refs = filter_refs.cmpxchgWeak(refs, refs + 1, .acquire, .acquire) orelse return true;
+    }
+    return false;
+}
+
+fn releaseFilter() void {
+    if (filter_refs.fetchSub(1, .acq_rel) != 2) return;
+    previous_filter.store(null, .release);
+    crash_dir = "";
+    filter_refs.store(0, .release);
+}
+
+test "minidump directory survives filter return until teardown" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try initIn(std.testing.io, path);
+    defer deinit();
+
+    try std.testing.expect(retainFilter());
+    releaseFilter();
+    try std.testing.expect(installed);
+    try std.testing.expectEqualStrings(path, crash_dir);
+
+    deinit();
+    try std.testing.expect(!installed);
+    try std.testing.expectEqualStrings("", crash_dir);
+    try std.testing.expect(!retainFilter());
+}
+
+test "minidump teardown preserves an entered filter until it returns" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try initIn(std.testing.io, path);
+    defer deinit();
+    {
+        try std.testing.expect(retainFilter());
+        defer releaseFilter();
+        deinit();
+        try std.testing.expect(!installed);
+        try std.testing.expectEqualStrings(path, crash_dir);
+        try std.testing.expectError(error.FilterStillActive, initIn(std.testing.io, path));
+    }
+    try std.testing.expectEqualStrings("", crash_dir);
+    try std.testing.expect(!retainFilter());
 }
 
 fn unhandledExceptionFilter(info: *windows.EXCEPTION_POINTERS) callconv(.winapi) c_long {
-    if (writing.swap(true, .seq_cst)) {
-        return callPreviousFilter(info);
-    }
-    defer writing.store(false, .seq_cst);
+    if (!retainFilter()) return EXCEPTION_EXECUTE_HANDLER;
+    defer releaseFilter();
+    if (!claimDump(windows.GetCurrentThreadId(), win32_sys.GetTickCount64, win32_sys.Sleep)) return callPreviousFilter(info);
+    defer writer.store(0, .seq_cst);
 
     writeMinidump(info) catch |err| {
         log.warn("failed to write windows minidump err={}", .{err});
@@ -141,9 +206,55 @@ fn unhandledExceptionFilter(info: *windows.EXCEPTION_POINTERS) callconv(.winapi)
     return callPreviousFilter(info);
 }
 
+/// Whether this thread writes the dump. False when another one is at it, once
+/// that is done: returning from the filter ends the process, and an unfinished
+/// dump with it. A fault of the writer itself has nothing to wait for.
+fn claimDump(thread: windows.DWORD, comptime now: anytype, comptime sleep: anytype) bool {
+    const owner = writer.cmpxchgStrong(0, thread, .seq_cst, .seq_cst) orelse return true;
+    if (owner == thread) return false;
+    const start = now();
+    while (writer.load(.seq_cst) == owner) {
+        const elapsed = now() -% start;
+        if (elapsed >= dump_wait_ms) break;
+        sleep(@intCast(@min(10, dump_wait_ms - elapsed)));
+    }
+    return false;
+}
+
 fn callPreviousFilter(info: *windows.EXCEPTION_POINTERS) c_long {
-    if (previous_filter) |filter| return filter(info);
+    if (previous_filter.load(.acquire)) |filter| return filter(info);
     return EXCEPTION_EXECUTE_HANDLER;
+}
+
+test "another faulting thread waits for the dump being written" {
+    const Writing = struct {
+        var time: u64 = 0;
+        var last: windows.DWORD = 0;
+        fn now() u64 {
+            return time;
+        }
+        fn delayed(ms: windows.DWORD) void {
+            last = ms;
+            time += if (time == 0) @as(u64, dump_wait_ms - 3) else ms;
+        }
+        fn finish(_: windows.DWORD) void {
+            writer.store(0, .seq_cst);
+        }
+    };
+
+    defer writer.store(0, .seq_cst);
+    try std.testing.expect(claimDump(1, Writing.now, Writing.finish));
+    // A recursive fault cannot wait on itself. A different thread has to
+    // wait, but must not start a second dump after the first one finishes.
+    try std.testing.expect(!claimDump(1, Writing.now, Writing.finish));
+    try std.testing.expectEqual(@as(windows.DWORD, 1), writer.load(.seq_cst));
+    // A descheduled waiter wakes only three milliseconds before the limit.
+    Writing.time = 0;
+    try std.testing.expect(!claimDump(2, Writing.now, Writing.delayed));
+    try std.testing.expectEqual(@as(windows.DWORD, 3), Writing.last);
+    try std.testing.expectEqual(@as(u64, dump_wait_ms), Writing.time);
+    try std.testing.expect(!claimDump(2, Writing.now, Writing.finish));
+    try std.testing.expectEqual(@as(windows.DWORD, 0), writer.load(.seq_cst));
 }
 
 fn writeMinidump(info: *windows.EXCEPTION_POINTERS) !void {

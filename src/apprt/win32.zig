@@ -1108,28 +1108,13 @@ fn applySplitWorkingDirectoryPath(
     return true;
 }
 
-fn shouldTreatWslSplitPwdAsStartupFallback(
-    alloc: Allocator,
-    command: ?configpkg.Command,
-    candidate: []const u8,
-    startup_cwd: ?[]const u8,
-) !bool {
-    const cmd = command orelse return false;
-    if (!windows_shell.isWslCommand(cmd)) return false;
-    const startup = startup_cwd orelse return false;
-    if (candidate.len == 0 or startup.len == 0) return false;
-
-    if (std.ascii.eqlIgnoreCase(candidate, startup)) return true;
-    const startup_wsl = (try windows_shell.pathToWsl(alloc, startup)) orelse return false;
-    defer alloc.free(startup_wsl);
-    return std.mem.eql(u8, candidate, startup_wsl);
-}
-
+/// Start a pane where `source` is. Call it once the pane's launch is on
+/// `config`: which home a pane starts in depends on its command.
 pub fn applySplitWorkingDirectoryFromSource(
     app: *App,
     config: *configpkg.Config,
     source: *Surface,
-    startup_cwd: ?[]const u8,
+    directory_pinned: bool,
 ) !bool {
     if (!config.@"split-inherit-working-directory") return false;
 
@@ -1142,22 +1127,18 @@ pub fn applySplitWorkingDirectoryFromSource(
         break :blk null;
     };
 
-    if (live_pwd) |pwd| {
-        if (try shouldTreatWslSplitPwdAsStartupFallback(
-            alloc,
-            config.command,
-            pwd,
-            startup_cwd,
-        )) {
-            if (source.pwd) |cached| {
-                if (cached.len > 0) return try applySplitWorkingDirectoryPath(config, cached);
-            }
-            config.@"working-directory" = .home;
-            return true;
+    const candidate = splitWorkingDirectoryCandidate(live_pwd, source.pwd) orelse {
+        // A profile reloaded since the source launched can now name a
+        // directory. Only an actual report from the source overrides it.
+        if (directory_pinned) return false;
+        // A WSL shell that reports no directory started in the Linux home or
+        // the directory its `wsl.exe` line names. Home gives both again.
+        for ([_]?configpkg.Command{ source.launch_command, config.command }) |command| {
+            if (!windows_shell.isWslLaunch(command orelse return false)) return false;
         }
-    }
-
-    const candidate = splitWorkingDirectoryCandidate(live_pwd, source.pwd) orelse return false;
+        config.@"working-directory" = .home;
+        return true;
+    };
     if (live_pwd) |pwd| {
         if (candidate.ptr == pwd.ptr and candidate.len == pwd.len) {
             config.@"working-directory" = .{ .path = pwd };
@@ -1182,10 +1163,27 @@ pub fn shouldResetNewTabWorkingDirectory(
 pub fn detectExplicitStartupWorkingDirectory(alloc: Allocator) bool {
     var iter = cli_args.argsIterator(alloc, global.args()) catch return false;
     defer iter.deinit();
+    return namesWorkingDirectory(&iter);
+}
+
+fn namesWorkingDirectory(iter: anytype) bool {
     while (iter.next()) |arg| {
+        // The arguments after `-e` are its command's words.
+        if (std.mem.eql(u8, arg, "-e")) return false;
         if (std.mem.startsWith(u8, arg, "--working-directory=")) return true;
     }
     return false;
+}
+
+test "only a --working-directory before -e is noctty's own" {
+    for ([_]struct { argv: []const []const u8, want: bool }{
+        .{ .argv = &.{ "--title=x", "--working-directory=C:\\src", "-e", "tool" }, .want = true },
+        .{ .argv = &.{ "-e", "tool", "--working-directory=C:\\src" }, .want = false },
+        .{ .argv = &.{"--title=x"}, .want = false },
+    }) |case| {
+        var iter = cli_args.sliceIterator(case.argv);
+        try std.testing.expectEqual(case.want, namesWorkingDirectory(&iter));
+    }
 }
 
 pub fn getProcAddress(name: [*:0]const u8) callconv(.c) ?*const anyopaque {
@@ -1915,8 +1913,8 @@ pub fn settingsFileOpenable(
     _ = try settingsFileProbe(alloc, detail, what, path);
 }
 
-/// `settingsFileOpenable`, saying whether something is there: false for a
-/// missing file, true for one that opens and for a directory.
+/// `settingsFileOpenable`, saying whether a file is there: false for a missing
+/// one and for a directory.
 fn settingsFileProbe(
     alloc: Allocator,
     detail: ?*win32_settings.FailureDetail,
@@ -1929,8 +1927,7 @@ fn settingsFileProbe(
     // 0.17 would wait about four seconds per file first. Busy and a refusing
     // ACL stop the save alike, and the user saves again (re-check item 34).
     const file = sys.dirOpenFileOnce(std.Io.Dir.cwd(), path, .{ .allow_directory = false }) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        error.IsDir => return true,
+        error.FileNotFound, error.IsDir => return false,
         else => {
             log.warn("settings save: could not open {s} to check it for edits path={s} err={}", .{ what, path, err });
             try setSettingsFailureDetail(alloc, detail, "{s} {s}", .{ what, path });
@@ -2003,8 +2000,9 @@ fn settingsThemeOpenable(
     }
 }
 
-/// The loader uses the first directory that has `name` and never looks at the
-/// rest, so a later copy that is locked does not matter.
+/// The loader uses the first directory that has a file `name`, going on past a
+/// folder of that name, and never looks at the rest, so a later copy that is
+/// locked does not matter.
 fn settingsThemeNameOpenable(
     alloc: Allocator,
     detail: ?*win32_settings.FailureDetail,
@@ -7140,10 +7138,12 @@ fn appendSettingsPayload(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(
     var start: usize = 0;
     for (payload, 0..) |byte, i| {
         if (byte != '\n') continue;
+        if (i - start > cli_args.LineIterator.max_line_len) return error.SettingsLineTooLong;
         try out.appendSlice(alloc, payload[start..i]);
         try out.appendSlice(alloc, ending);
         start = i + 1;
     }
+    if (payload.len - start > cli_args.LineIterator.max_line_len) return error.SettingsLineTooLong;
     try out.appendSlice(alloc, payload[start..]);
 }
 
@@ -7418,8 +7418,25 @@ fn writeSettingsEntry(
     value: field.type,
     writer: *std.Io.Writer,
 ) !void {
-    if (field.type == configpkg.Config.RepeatableString and value.list.items.len != 0)
+    if (field.type == configpkg.Config.RepeatableString and value.list.items.len != 0) {
         try writer.print("{s} = \n", .{field.name});
+        if (comptime std.mem.eql(u8, field.name, "font-family")) {
+            for (value.list.items) |family| {
+                // LineIterator trims, then removes one outer quote pair.
+                // The inner quotes are literal in the file, unlike the editor.
+                if (std.mem.indexOfScalar(u8, family, '\n') != null) return error.InvalidValue;
+                const quote = std.mem.trim(u8, family, cli_args.whitespace ++ "\r").len != family.len or
+                    (family.len >= 2 and family[0] == '"' and family[family.len - 1] == '"');
+                const mark: []const u8 = if (quote) "\"" else "";
+                const sep: []const u8 = if (field.name.len + 3 + family.len + 2 * mark.len <= cli_args.LineIterator.max_line_len)
+                    " = "
+                else
+                    "=";
+                try writer.print("{s}{s}{s}{s}{s}\n", .{ field.name, sep, mark, family, mark });
+            }
+            return;
+        }
+    }
     try @import("../config/formatter.zig").formatEntry(field.type, field.name, value, writer);
 }
 
@@ -8318,6 +8335,7 @@ test "win32 settings disk check looks only at the theme copy the loader would us
     try tmp.dir.createDir(std.testing.io, "user", .default_dir);
     try tmp.dir.createDir(std.testing.io, "bundled", .default_dir);
     try tmp.dir.createDir(std.testing.io, "empty", .default_dir);
+    try tmp.dir.createDirPath(std.testing.io, "cloned/Mine");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "user/Mine", .data = "cursor-style = bar\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bundled/Mine", .data = "cursor-style = block\n" });
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
@@ -8328,6 +8346,8 @@ test "win32 settings disk check looks only at the theme copy the loader would us
     defer alloc.free(bundled);
     const empty = try std.fs.path.join(alloc, &.{ root, "empty" });
     defer alloc.free(empty);
+    const cloned = try std.fs.path.join(alloc, &.{ root, "cloned" });
+    defer alloc.free(cloned);
     const user_copy = try std.fs.path.join(alloc, &.{ user, "Mine" });
     defer alloc.free(user_copy);
     const bundled_copy = try std.fs.path.join(alloc, &.{ bundled, "Mine" });
@@ -8343,10 +8363,11 @@ test "win32 settings disk check looks only at the theme copy the loader would us
     defer std.os.windows.CloseHandle(held);
     try settingsThemeNameOpenable(alloc, null, "Mine", &.{ user, bundled });
     // Where the locked copy is the first one that exists, it is the one the
-    // load needs; a directory without the name is passed over.
+    // load needs; a directory without the name is passed over, and so is one
+    // where the name is a folder.
     var detail: win32_settings.FailureDetail = .{};
     defer detail.clear(alloc);
-    try std.testing.expectError(error.FileUnopenable, settingsThemeNameOpenable(alloc, &detail, "Mine", &.{ empty, bundled, user }));
+    try std.testing.expectError(error.FileUnopenable, settingsThemeNameOpenable(alloc, &detail, "Mine", &.{ empty, cloned, bundled, user }));
     const expected = try std.fmt.allocPrint(alloc, "the theme file {s}", .{bundled_copy});
     defer alloc.free(expected);
     try std.testing.expectEqualStrings(expected, detail.text.?);
@@ -8554,6 +8575,31 @@ test "win32 settings patch replaces the whole font list and resets lower layers"
     out.clearRetainingCapacity();
     try patchOrAppendEdits(alloc, "font-family = A\nfont-family = B\n", &pending, edited, &out);
     try std.testing.expectEqualStrings("font-family = \n", out.items);
+}
+
+test "win32 settings saves the font editor's literal quotes and edge spaces" {
+    const alloc = std.testing.allocator;
+    const fields = @import("win32_settings_fields.zig");
+    for ([_][]const u8{ "", "  font-family = old\r\n" }) |source| {
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        if (source.len != 0) try settingsTestLoadText(&original, source);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        pending.@"font-family" = try fields.parseFontFamilyEditText(
+            pending._arena.?.allocator(),
+            "\" \"\"A\"\" \", \"\"\"B\"\"\", \"Alpha\"\", Beta\", Plain",
+        );
+        const saved = try settingsTestSave(alloc, source, &original, &pending);
+        defer alloc.free(saved);
+        var loaded = try configpkg.Config.default(alloc);
+        defer loaded.deinit();
+        try settingsTestLoadText(&loaded, saved);
+        const expected = [_][]const u8{ " \"A\" ", "\"B\"", "Alpha\", Beta", "Plain" };
+        try std.testing.expectEqual(expected.len, loaded.@"font-family".list.items.len);
+        for (expected, loaded.@"font-family".list.items) |want, got|
+            try std.testing.expectEqualStrings(want, got);
+    }
 }
 
 test "win32 settings save preserves CRLF including multiline and appended edits, and a missing final newline" {
@@ -9595,6 +9641,32 @@ test "win32 settings a save rewrites the last assignment of either spelling, so 
         inline for (win32_settings.editable_keys) |key| {
             try std.testing.expect(!pending.changed(&reloaded, key));
         }
+    }
+}
+
+test "win32 settings refuses a quoted command the loader would skip on append or replacement" {
+    const alloc = std.testing.allocator;
+    const max = cli_args.LineIterator.max_line_len;
+    const fill = comptime win32_repeat.repeat("a", max - "command=".len - 4 - "é".len);
+    const fits = "\"" ++ fill ++ "é\"";
+    const long = "\"" ++ fill ++ "éx\"";
+    for ([_][]const u8{ "", "  command = old\n" }) |source| {
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        if (source.len != 0) try settingsTestLoadText(&original, source);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        pending.command = .{ .shell = fits };
+        const saved = try settingsTestSave(alloc, source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings("command=\"" ++ fits ++ "\"\n", saved);
+        try std.testing.expectEqual(max + 1, saved.len); // Including the LF.
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        try std.testing.expect(!pending.changed(&reloaded, .command));
+        pending.command = .{ .shell = long };
+        try std.testing.expectError(error.SerializeFailed, settingsTestSave(alloc, source, &original, &pending));
     }
 }
 
@@ -10647,10 +10719,9 @@ fn envEntriesEqual(a: anytype, b: anytype) bool {
     return true;
 }
 
-/// The profile list where no Host has one: a restore before the first window,
-/// an elevated window from no surface. `list` is `windows_shell.listProfiles`
-/// (tests pass a fake), given the SSH setting and a snapshot of the app
-/// config's user profiles.
+/// The profile list where no Host has one: an elevated window from no
+/// surface. `list` is `windows_shell.listProfiles` (tests pass a fake), given
+/// the SSH setting and a snapshot of the app config's user profiles.
 pub fn listProfilesForConfig(
     alloc: Allocator,
     config: *const configpkg.Config,
@@ -25951,9 +26022,9 @@ test "win32 a profile list built from the app config gets its user profiles and 
     try config.@"profile-env".parseCLI(arena, "vs18-cmd: SEEN=%noctty_test_team_dir%\\bin");
     try config.finalize();
 
-    // With no window (a restore before the first one, an elevated window
-    // from no surface), the list is built from the app config: its user
-    // profiles reach the lister, after the local shells, before SSH.
+    // With no window (an elevated window from no surface), the list is built
+    // from the app config: its user profiles reach the lister, after the
+    // local shells, before SSH.
     const user_lister = struct {
         fn list(a: Allocator, _: bool, user: *const windows_shell.UserProfiles) ![]windows_shell.Profile {
             const shell = try a.alloc(windows_shell.Profile, 1);
@@ -25997,7 +26068,7 @@ test "win32 default-profile runs where nothing chose a launch, and only there" {
     var app: App = undefined;
     var host: Host = undefined;
     var source: Surface = undefined;
-    var created: [10]Surface = undefined;
+    var created: [11]Surface = undefined;
     var session: TestSession = .{};
     var surfaces: [1 + created.len]TestSession.SurfaceOptions = undefined;
     surfaces[0] = .{ .storage = &source, .host = &host, .register = true, .free_launch_profile_key_on_deinit = true };
@@ -26179,6 +26250,14 @@ test "win32 default-profile runs where nothing chose a launch, and only there" {
     app.config.@"working-directory" = .{ .path = "C:\\cli" };
     try app.createWindow(default_title);
     try Expect.profile(&created[9], "C:\\cli");
+
+    // With the directory from a config file instead, one `-e`'s command
+    // names wins over it.
+    app.explicit_startup_working_directory = false;
+    const wsl_argv = [_][:0]const u8{ "wsl.exe", "--cd", "/srv" };
+    app.config.@"initial-command" = .{ .direct = &wsl_argv };
+    try app.createWindow(default_title);
+    try std.testing.expect(Hook.seen.dir == null);
     try std.testing.expectEqual(created.len, Hook.next);
 }
 
@@ -26246,14 +26325,17 @@ test "win32 a split or an elevated window of a default-profile pane needs no pro
     var app: App = undefined;
     var listed: Host = undefined;
     var unlisted: Host = undefined;
+    var pane: Surface = undefined;
     var session: TestSession = .{};
     try session.init(.{
         .core_app = &core_app,
         .app = &app,
         .hosts = &.{
-            .{ .storage = &listed, .register = true, .id = 1 },
+            .{ .storage = &listed, .register = true, .id = 1, .next_tab_id = 2 },
             .{ .storage = &unlisted, .register = true, .id = 2 },
         },
+        .surfaces = &.{.{ .storage = &pane, .host = &listed, .register = true }},
+        .tabs = &.{.{ .host = &listed, .surface = &pane, .id = 1 }},
     });
     defer session.deinit();
     defer testFreeHostProfiles(&app, &.{ &listed, &unlisted });
@@ -26282,16 +26364,33 @@ test "win32 a split or an elevated window of a default-profile pane needs no pro
     // An elevated window finds it whether or not the list has it, and
     // builds no list of its own.
     var temporary: ?[]windows_shell.Profile = null;
+    const machine: configpkg.pane_launch.fixtures.Machine = .{};
     for ([_]?*Host{ &listed, &unlisted, null }) |source_host| {
-        const found = (try app.elevatedWindowProfile(source_host, "user:py", &temporary)) orelse return error.TestUnexpectedResult;
+        const found = (try app.elevatedWindowProfile(source_host, "user:py", &temporary, machine)) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("user:py", found.key);
         try std.testing.expect(temporary == null);
     }
     try std.testing.expect(unlisted.profiles == null);
     // Another key is still looked up in the window's list.
-    const listed_profile = (try app.elevatedWindowProfile(&listed, "PWSH.EXE", &temporary)) orelse return error.TestUnexpectedResult;
+    const listed_profile = (try app.elevatedWindowProfile(&listed, "PWSH.EXE", &temporary, machine)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("pwsh.exe", listed_profile.key);
-    try std.testing.expect((try app.elevatedWindowProfile(&listed, "cmd.exe", &temporary)) == null);
+    try std.testing.expect((try app.elevatedWindowProfile(&listed, "cmd.exe", &temporary, machine)) == null);
+
+    // The default is a different user profile. A partial list alone
+    // must not redirect the elevated window to it.
+    listed.profiles_complete = false;
+    for ([_][]const u8{ "wsl:Ubuntu", "wsl-default", "vs:6bb7cfd9:cmd" }) |key| {
+        var owned: ?[]windows_shell.Profile = null;
+        defer if (owned) |profiles| windows_shell.deinitProfiles(alloc, profiles);
+        const found = (try app.elevatedWindowProfile(&listed, key, &owned, machine)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(key, found.key);
+    }
+    const offline: configpkg.pane_launch.fixtures.Machine = .{ .visual_studio_answers = false, .ssh = true };
+    try std.testing.expectError(error.VisualStudioUnavailable, app.elevatedWindowProfile(&listed, "vs:6bb7cfd9:cmd", &temporary, offline));
+    try std.testing.expect((try app.elevatedWindowProfile(&listed, "ssh:gone", &temporary, offline)) == null);
+    listed.wsl_profiles_complete = true;
+    try std.testing.expect((try app.elevatedWindowProfile(&listed, "wsl:gone", &temporary, machine)) == null);
+    listed.profiles_complete = true;
 
     // The elevated window is told the profile, the default one included
     // (by key or command, `elevatesBySelector`), so a file's
@@ -26301,6 +26400,29 @@ test "win32 a split or an elevated window of a default-profile pane needs no pro
     try std.testing.expectEqualStrings("user:py", elevatedProfileKey("user:py", null) orelse "");
     try std.testing.expect(elevatedProfileKey("", null) == null);
     try std.testing.expectEqualStrings("pwsh.exe", elevatedProfileKey("pwsh.exe", "USER:PY") orelse "");
+
+    // A pane whose own profile is not there gets what a split of it starts,
+    // the default profile or else `command`, and never a config file's
+    // `initial-command`.
+    app.test_automation_pwd = &struct {
+        fn pwd(a: Allocator, _: *Surface) anyerror!?[]const u8 {
+            return try a.dupe(u8, "C:\\work");
+        }
+    }.pwd;
+    defer app.discardDeferredOpens();
+    pane.launch_profile_key = "user:gone";
+    defer pane.launch_profile_key = null;
+    try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .new_window_elevated, .{ .profile_key = "" }));
+    app.config.command = .{ .direct = &.{"other.exe"} };
+    app.config._launch.command_from = .layer;
+    try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .new_window_elevated, .{ .profile_key = "" }));
+    const opens = app.deferred_opens.items;
+    try std.testing.expectEqual(@as(usize, 2), opens.len);
+    for (opens, [_][]const u8{ "--command=direct:cmd.exe /k py", "--command=direct:other.exe" }) |open, command| {
+        const parameters = open.elevated_window.parameters;
+        try std.testing.expect(std.mem.indexOf(u8, parameters, command) != null);
+        try std.testing.expect(std.mem.indexOf(u8, parameters, "--initial-command=") != null);
+    }
 }
 
 test "win32 an elevated window names a file-defined user profile and passes a command-line one" {
@@ -26603,6 +26725,49 @@ test "win32 hidden profiles stay out of the picker and the quick slots and still
     const restored = try configpkg.pane_launch.prepare(&clone, .{ .restored = "git-bash" }, app.launchContext(&host));
     try std.testing.expectEqualStrings("git-bash", restored.key orelse "");
     try std.testing.expectEqual(@as(?usize, 3), profile_pick.byKey(host.profiles.?, "git-bash"));
+
+    // A session restore has one list for the first pane of each window and
+    // the panes after it, and makes no other.
+    const Probe = struct {
+        var calls: usize = 0;
+        fn discover(a: Allocator) !windows_shell.ProfileDiscovery {
+            calls += 1;
+            return .{ .profiles = try testProfileList(a, &.{"restore-only"}), .complete = false, .wsl_complete = true };
+        }
+    };
+    Probe.calls = 0;
+    var session_profiles: session_module.RestoreProfiles = .{};
+    session_profiles.begin(&app);
+    defer session_profiles.end(&app);
+    for ([_]?*Host{ null, &host }) |window| {
+        var pane = app.config.shallowClone(alloc);
+        defer pane.deinit();
+        var context = app.launchContext(window);
+        context.test_discover = Probe.discover;
+        const found = try configpkg.pane_launch.prepare(&pane, .{ .restored = "restore-only" }, context);
+        try std.testing.expectEqualStrings("restore-only", found.key orelse "");
+        const snapshot = try context.discover(alloc);
+        defer windows_shell.deinitProfiles(alloc, snapshot.profiles);
+        try std.testing.expect(snapshot.wsl_complete and !snapshot.complete);
+    }
+    try std.testing.expectEqual(@as(usize, 1), Probe.calls);
+    {
+        var layout_profiles: session_module.RestoreProfiles = .{};
+        layout_profiles.begin(&app);
+        defer layout_profiles.end(&app);
+        for ([_]?*Host{ null, &host, &host }) |window| {
+            var pane = app.config.shallowClone(alloc);
+            defer pane.deinit();
+            var context = app.launchContext(window);
+            context.test_discover = Probe.discover;
+            const key = "vs:6bb7cfd9:cmd";
+            const stamp = try configpkg.pane_launch.prepare(&pane, .{ .restored = key }, context);
+            try std.testing.expectEqualStrings(key, stamp.key orelse "");
+            try std.testing.expect(!stamp.ssh);
+        }
+        try std.testing.expectEqual(@as(usize, 2), Probe.calls);
+    }
+    try std.testing.expect(app.restore_profiles.? == &session_profiles.found);
 }
 
 test "win32 a reload that changes any profile key drops the profile lists" {
@@ -26751,34 +26916,6 @@ test "win32 applySplitWorkingDirectoryPath respects disabled inheritance" {
 
     try std.testing.expect(!try applySplitWorkingDirectoryPath(&clone, "/home/user/project"));
     try std.testing.expectEqualStrings("C:\\explicit", clone.@"working-directory".?.path);
-}
-
-test "win32 WSL split cwd treats startup cwd as stale fallback" {
-    const command: configpkg.Command = .{ .direct = &.{"wsl.exe"} };
-
-    try std.testing.expect(try shouldTreatWslSplitPwdAsStartupFallback(
-        std.testing.allocator,
-        command,
-        "/mnt/c/Users/example/src/noctty",
-        "C:\\Users\\example\\src\\noctty",
-    ));
-    try std.testing.expect(!try shouldTreatWslSplitPwdAsStartupFallback(
-        std.testing.allocator,
-        command,
-        "/home/user",
-        "C:\\Users\\example\\src\\noctty",
-    ));
-}
-
-test "win32 non-WSL split cwd keeps startup cwd candidate" {
-    const command: configpkg.Command = .{ .direct = &.{"cmd.exe"} };
-
-    try std.testing.expect(!try shouldTreatWslSplitPwdAsStartupFallback(
-        std.testing.allocator,
-        command,
-        "C:\\Users\\example\\src\\noctty",
-        "C:\\Users\\example\\src\\noctty",
-    ));
 }
 
 test "win32 splitDirectionFromAction preserves requested split direction" {

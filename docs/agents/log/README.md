@@ -410,8 +410,12 @@ Each item names an area file and the paths and symbols its entries cover.
 - [launch-and-paths.md](launch-and-paths.md): which process a
   terminal starts and with what environment: a new pane's launch
   (`src/config/pane_launch.zig` `prepare`, its `Origin` and `Stamp`,
-  `defaultApplies`; where `App.createNewTab` and `App.createNewSplit`
-  call it against `applySplitWorkingDirectoryFromSource`), the default
+  `defaultApplies`, `startSource`, `startRestored`, `startSavedKey`,
+  `unlistedProfile` and `localFallback`, where `App.createNewTab` and
+  `App.createNewSplit` call `prepare` in relation to
+  `applySplitWorkingDirectoryFromSource`), the directory a
+  pane has before its shell reports one (`Subprocess.initial_pwd` in
+  `src/termio/Exec.zig`), the default
   `command` (what a config load decides of
   the launch, in the same file: `finalize`, `default-profile` resolution and
   its problems, the automatic default, the `Ledger` a load keeps in
@@ -424,11 +428,16 @@ Each item names an area file and the paths and symbols its entries cover.
   `environ`, `environMap` and `syncEnviron`, `os/env.zig` `setenv`), profile
   discovery and user-defined profiles (`src/config/windows_shell.zig`: the
   `profile-*` keys, `default-profile`, `profile-order`, `profile-hidden`,
+  `prepareWslDirect`, `ProfileDiscovery.isWslKey`, `ProfileDiscovery.completeForKey`,
   `verbatimCommandLine`, `arrangeProfiles`, profile key equality
   `profileKeyEquals`, `storedProfileKeyEquals`, `sshProfileAlias`, and
   which profile the app picks by it, `src/apprt/win32/profile_pick.zig`:
   `byKey`, `pinByKey`, `byTyped`, `preferred`, `quickSlot`; Visual Studio
-  developer shells in `src/config/windows_visual_studio.zig`;
+  developer shells in `src/config/windows_visual_studio.zig`, WSL probe
+  caching in `src/config/windows_shell.zig` (`probeWslExecutableCached`),
+  shared profile discovery in `src/apprt/win32/app.zig`
+  (`LaunchContext.discover` and `App.restore_profiles`) and
+  `RestoreProfiles` in `src/apprt/win32/session.zig`,
   `win32_elevation.RelaunchProfile`), safe mode's
   `cmd.exe /D`, the `utf8-console` cmd preamble and how it names `chcp`
   (`prepareCmdUtf8`, `cmdUtf8Preamble`, `isPlainCmdPath` in
@@ -457,7 +466,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `terminal/kitty/windows.zig`, the `t=t` delete through the opened handle
   in `os/windows.zig` `deleteOpenedFile`, and the length of a path before
   Zig converts it);
-  link and quick-select path detection and opening (`os/local_path.zig`
+  link and quick-select path detection and opening (`src/config/url.zig`
+  `windows_quoted_path`, `win_internal_apostrophe`, `win_single_quote_atom`
+  and `win_quoted_word`, `os/local_path.zig`
   `linkTarget` and `isLocalShape`; the opener's gate:
   `prepareWin32OpenTarget`, `prepareWin32LocalFile`, `isSafeLinkText`,
   `local_path.Found.storedName`, and its hidden-desktop probe
@@ -486,7 +497,11 @@ Each item names an area file and the paths and symbols its entries cover.
   `showConfirmOverlay` and `invokeConfirmCancel` in `win32/overlay_session.zig`,
   and `Host.commitConfirmBanners` in `win32/host.zig`).
 - [settings.md](settings.md): the Settings window
-  (`win32_settings.zig`, `win32_settings_fields.zig`): its controls and when
+  (`win32_settings.zig`, `win32_settings_fields.zig`), font list editing
+  (`parseFontFamilyEditText` and `writeFontFamiliesForEdit` in
+  `src/apprt/win32_settings_fields.zig`), saving font lists
+  (`writeSettingsEntry` in `src/apprt/win32.zig`) and scalar edits
+  (`trackEdit` and `externalConfigChanged`), its controls and when
   they are made (`SettingsWindow.open`, `materializeSection`), dialog
   manager, viewport, live preview (`App.settings_preview`, `App.shownConfig`,
   `App.shownBackgroundOpacity`, and its rollback at a close or Discard:
@@ -533,7 +548,9 @@ Each item names an area file and the paths and symbols its entries cover.
   tagged-union parse it takes (`parseTaggedUnion`), Windows environment
   expansion (`src/config/windows_shell.zig` `expandProfileText`), a
   value that is a Windows command line and its write-back
-  (`src/config/editor_command.zig` `EditorCommand.formatEntry`),
+  (`src/config/editor_command.zig` `EditorCommand.formatEntry`), a value
+  whose field has quoting rules of its own (`RepeatableLink`,
+  `QuickSelectPatterns`, `QuickSelectAlphabet`),
   `--config-file` and
   `startup_cwd` on reload, diagnostics shown in the GUI, the updater policy
   gate (`src/apprt/win32/app.zig` `updateConfigIncomplete`), conditional replay
@@ -570,7 +587,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `win32_taskbar_progress.zig` `Shell.current`, `Host.taskbar_button_ready`,
   `taskbar_button_shows`, `taskbar_replay_clear`, `taskbarButtonLost` and
   `taskbarRetryTick`, `TASKBAR_RETRY_TIMER_ID` in `win32/consts.zig` and the
-  `TaskbarFixture` tests in `win32.zig`), crash minidumps and
+  `TaskbarFixture` tests in `win32.zig`), crash minidumps
+  (`src/crash/minidump_windows.zig` `initIn`, `deinit`, `retainFilter`,
+  `releaseFilter`, `unhandledExceptionFilter` and `FilterStillActive`) and
   Sentry, the COM apartment, default-terminal handoff, the CLI (the flush
   of an action's buffered stdout: `src/cli/list_colors.zig`, listing font
   names in `src/cli/list_fonts.zig`) and the

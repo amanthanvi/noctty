@@ -1,6 +1,7 @@
 const std = @import("std");
 const win32_sys = @import("../apprt/win32/sys.zig");
 const win32_types = @import("../apprt/win32_types.zig");
+const win32_repeat = @import("../apprt/win32_repeat.zig");
 const builtin = @import("builtin");
 const util = @import("util.zig");
 
@@ -693,10 +694,13 @@ pub fn prepareBackup(
         defer alloc.free(source);
         const destination = try std.fs.path.join(alloc, &.{ backup_root, name });
         defer alloc.free(destination);
-        copyPath(alloc, source, destination) catch |err| switch (err) {
-            error.FileNotFound => {},
+        // An install need not have every managed entry, but one that goes
+        // missing while it is copied leaves the backup incomplete.
+        _ = pathKind(source) catch |err| switch (err) {
+            error.FileNotFound => continue,
             else => return err,
         };
+        try copyPath(alloc, source, destination);
     }
 
     try syncDirectory(alloc, backup_root);
@@ -709,10 +713,10 @@ pub fn backupIsComplete(alloc: Allocator, backup_root: []const u8) bool {
 }
 
 pub fn validateBackup(alloc: Allocator, backup_root: []const u8) !void {
-    if (try pathIsWindowsReparsePointChecked(alloc, backup_root)) {
+    if (try pathIsWindowsReparsePointChecked(backup_root)) {
         return error.IncompletePortableUpdateBackup;
     }
-    try verifyBackupManifest(alloc, backup_root, null, false);
+    try verifyBackupManifest(alloc, backup_root, null);
 }
 
 pub fn swapPayload(
@@ -775,11 +779,28 @@ pub fn rollback(
     const backup_share = try std.fs.path.join(alloc, &.{ backup_root, "share" });
     defer alloc.free(backup_share);
 
+    const displaced_share_kind = pathKind(displaced_share) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    // A partial swap can leave share\ untouched. A locked root file or an
+    // unreadable manifest says nothing about whether that tree needs repair.
+    if (displaced_share_kind != .directory) {
+        const linked = pathIsWindowsReparsePointChecked(install_share) catch |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        };
+        if (!linked) {
+            if (verifyBackupManifest(alloc, backup_root, install_root)) |_| return else |err| switch (err) {
+                error.PortableShareMismatch => {},
+                else => return err,
+            }
+        }
+    }
     removePathIfExists(install_share) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
-    const displaced_share_kind = pathKind(displaced_share) catch null;
     const restored_share_by_rename = restored: {
         if (displaced_share_kind != .directory) break :restored false;
         std.Io.Dir.renameAbsolute(displaced_share, install_share, updateIo()) catch break :restored false;
@@ -796,7 +817,7 @@ pub fn rollback(
         };
     }
 
-    try verifyBackupManifest(alloc, backup_root, install_root, true);
+    try verifyBackupManifest(alloc, backup_root, install_root);
 }
 
 pub fn cleanupBackup(backup_root: []const u8) !void {
@@ -904,18 +925,12 @@ fn syncDirectory(alloc: Allocator, path: []const u8) !void {
         null,
     );
     if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
-        log.debug("directory sync open unsupported path={s} err={}", .{
-            path,
-            std.os.windows.GetLastError(),
-        });
+        log.debug("directory sync open unsupported err={}", .{std.os.windows.GetLastError()});
         return;
     }
     defer std.os.windows.CloseHandle(handle);
     if (win32_sys.FlushFileBuffers(handle) == 0) {
-        log.debug("directory sync unsupported path={s} err={}", .{
-            path,
-            std.os.windows.GetLastError(),
-        });
+        log.debug("directory sync unsupported err={}", .{std.os.windows.GetLastError()});
     }
 }
 
@@ -970,7 +985,6 @@ fn verifyBackupManifest(
     alloc: Allocator,
     backup_root: []const u8,
     restore_root: ?[]const u8,
-    share_already_restored: bool,
 ) !void {
     const marker_path = try std.fs.path.join(alloc, &.{ backup_root, backup_complete_name });
     defer alloc.free(marker_path);
@@ -1019,10 +1033,9 @@ fn verifyBackupManifest(
         if (restore_root) |root| {
             const target = try joinPortableRelativePath(alloc, root, name);
             defer alloc.free(target);
-            if ((!share_already_restored or
-                !(std.mem.eql(u8, name, "share") or std.mem.startsWith(u8, name, "share/"))) and
-                !fileMatches(target, &expected))
-            {
+            const share = std.mem.eql(u8, name, "share") or std.mem.startsWith(u8, name, "share/");
+            if (!try fileMatches(target, &expected)) {
+                if (share) return error.PortableShareMismatch;
                 // A file the failed swap never changed already holds the
                 // backup's bytes. Rewriting it anyway fails exactly when the
                 // swap did, on a copy another process holds open without
@@ -1036,9 +1049,9 @@ fn verifyBackupManifest(
                 };
                 try copyPath(alloc, backup_path, restore_temp);
                 try replaceFileAtomic(alloc, restore_temp, target);
+                const restored = try sha256File(target);
+                if (!std.mem.eql(u8, &expected, &restored)) return error.IncompletePortableUpdateRollback;
             }
-            const restored = try sha256File(target);
-            if (!std.mem.eql(u8, &expected, &restored)) return error.IncompletePortableUpdateRollback;
         }
         file_count += 1;
     }
@@ -1046,8 +1059,7 @@ fn verifyBackupManifest(
 
     if (restore_root) |root| {
         for (managed_entries) |managed_entry| {
-            if (std.mem.eql(u8, managed_entry, "share") or
-                std.mem.eql(u8, managed_entry, "noctty.exe")) continue;
+            if (std.mem.eql(u8, managed_entry, "share")) continue;
             const key = try std.ascii.allocLowerString(alloc, managed_entry);
             defer alloc.free(key);
             if (seen.contains(key)) continue;
@@ -1075,14 +1087,14 @@ fn verifyBackupManifest(
                 restored_file_count += 1;
                 continue;
             }
-            if (kind != .directory) return error.IncompletePortableUpdateRollback;
+            if (kind != .directory) return error.PortableShareMismatch;
             var managed_dir = try std.Io.Dir.openDirAbsolute(io, managed_path, .{ .iterate = true });
             defer managed_dir.close(io);
             var walker = try managed_dir.walk(alloc);
             defer walker.deinit();
             while (try walker.next(io)) |entry| {
                 if (entry.kind == .directory) continue;
-                if (entry.kind != .file) return error.IncompletePortableUpdateRollback;
+                if (entry.kind != .file) return error.PortableShareMismatch;
                 const native_relative = try std.fs.path.join(
                     alloc,
                     &.{ managed_entry, entry.path },
@@ -1092,7 +1104,7 @@ fn verifyBackupManifest(
                 defer alloc.free(relative);
                 const key = try std.ascii.allocLowerString(alloc, relative);
                 defer alloc.free(key);
-                if (!seen.contains(key)) return error.IncompletePortableUpdateRollback;
+                if (!seen.contains(key)) return error.PortableShareMismatch;
                 restored_file_count += 1;
             }
         }
@@ -1100,13 +1112,14 @@ fn verifyBackupManifest(
     }
 }
 
-/// Whether `path` is a file whose SHA-256 is `expected`. Any failure to read
-/// it (missing, a directory, unreadable) is a no.
-fn fileMatches(path: []const u8, expected: *const [std.crypto.hash.sha2.Sha256.digest_length]u8) bool {
-    if (pathIsWindowsReparsePoint(path)) return false;
-    const kind = pathKind(path) catch return false;
-    if (kind != .file) return false;
-    const actual = sha256File(path) catch return false;
+/// Only a known mismatch warrants replacement. Propagate read failures.
+fn fileMatches(path: []const u8, expected: *const [std.crypto.hash.sha2.Sha256.digest_length]u8) !bool {
+    const kind = pathKind(path) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (kind != .file or try pathIsWindowsReparsePointChecked(path)) return false;
+    const actual = try sha256File(path);
     return std.mem.eql(u8, expected, &actual);
 }
 
@@ -1132,18 +1145,9 @@ pub fn isManagedRelativePath(path: []const u8) bool {
 }
 
 fn removePathIfExists(path: []const u8) !void {
-    if (builtin.os.tag == .windows) {
-        const path_w = try std.unicode.utf8ToUtf16LeAllocZ(std.heap.page_allocator, path);
-        defer std.heap.page_allocator.free(path_w);
-        const attributes = win32_sys.GetFileAttributesW(path_w.ptr);
-        if (attributes != std.os.windows.INVALID_FILE_ATTRIBUTES and
-            attributes & win32_types.FILE_ATTRIBUTE_REPARSE_POINT != 0)
-        {
-            if (attributes & file_attribute_directory != 0) {
-                return std.Io.Dir.deleteDirAbsolute(updateIo(), path);
-            }
-            return std.Io.Dir.deleteFileAbsolute(updateIo(), path);
-        }
+    if (pathIsWindowsReparsePoint(path)) {
+        if (try pathKind(path) == .directory) return std.Io.Dir.deleteDirAbsolute(updateIo(), path);
+        return std.Io.Dir.deleteFileAbsolute(updateIo(), path);
     }
     // 0.17 has no `deleteTreeAbsolute`; `deleteTree` from the cwd takes the
     // absolute path as is.
@@ -1153,35 +1157,17 @@ fn removePathIfExists(path: []const u8) !void {
 
 fn pathKind(path: []const u8) !std.Io.File.Kind {
     if (builtin.os.tag != .windows) return (try std.Io.Dir.cwd().statFile(updateIo(), path, .{})).kind;
-    const path_w = try std.unicode.utf8ToUtf16LeAllocZ(std.heap.page_allocator, path);
-    defer std.heap.page_allocator.free(path_w);
-    const attributes = win32_sys.GetFileAttributesW(path_w.ptr);
-    if (attributes == std.os.windows.INVALID_FILE_ATTRIBUTES) {
-        const err = std.os.windows.GetLastError();
-        return switch (err) {
-            .FILE_NOT_FOUND, .PATH_NOT_FOUND => error.FileNotFound,
-            else => std.os.windows.unexpectedError(err),
-        };
-    }
+    const attributes = try win32_sys.getFileAttributes(path);
     return if (attributes & file_attribute_directory != 0) .directory else .file;
 }
 
 fn pathIsWindowsReparsePoint(path: []const u8) bool {
-    return pathIsWindowsReparsePointChecked(std.heap.page_allocator, path) catch false;
+    return pathIsWindowsReparsePointChecked(path) catch false;
 }
 
-fn pathIsWindowsReparsePointChecked(alloc: Allocator, path: []const u8) !bool {
+fn pathIsWindowsReparsePointChecked(path: []const u8) !bool {
     if (builtin.os.tag != .windows) return false;
-    const path_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, path);
-    defer alloc.free(path_w);
-    const attributes = win32_sys.GetFileAttributesW(path_w.ptr);
-    if (attributes == std.os.windows.INVALID_FILE_ATTRIBUTES) {
-        const err = std.os.windows.GetLastError();
-        return switch (err) {
-            .FILE_NOT_FOUND, .PATH_NOT_FOUND => error.FileNotFound,
-            else => std.os.windows.unexpectedError(err),
-        };
-    }
+    const attributes = try win32_sys.getFileAttributes(path);
     return attributes & win32_types.FILE_ATTRIBUTE_REPARSE_POINT != 0;
 }
 
@@ -1295,6 +1281,30 @@ test "portable update preserves complete backup across interrupted retry" {
     try std.testing.expectEqualStrings("old", backed_up);
 }
 
+test "portable backup keeps a share file whose path is longer than MAX_PATH" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Twelve components are 300 characters on their own, however short the
+    // checkout's path is.
+    const deep = "share/" ++ comptime win32_repeat.repeat("long-directory-component/", 12) ++ "deep.ps1";
+    try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname("install/" ++ deep).?);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/" ++ deep, .data = "deep" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/noctty.com", .data = "old" });
+
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const install_root = try std.fs.path.join(alloc, &.{ root, "install" });
+    defer alloc.free(install_root);
+    const backup_root = try std.fs.path.join(alloc, &.{ root, "backup" });
+    defer alloc.free(backup_root);
+
+    try prepareBackup(alloc, install_root, backup_root);
+    const copied = try tmp.dir.readFileAlloc(std.testing.io, "backup/" ++ deep, alloc, .limited(16));
+    defer alloc.free(copied);
+    try std.testing.expectEqualStrings("deep", copied);
+}
+
 test "portable rollback removes new-only managed files without deleting user data" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1302,6 +1312,7 @@ test "portable rollback removes new-only managed files without deleting user dat
     try tmp.dir.createDirPath(std.testing.io, "install/share");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/noctty.com", .data = "old" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/share/resource theme.txt", .data = "old-resource" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/share/bin", .data = "old-bin" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/user-data.txt", .data = "keep" });
 
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
@@ -1316,7 +1327,13 @@ test "portable rollback removes new-only managed files without deleting user dat
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/noctty.com", .data = "new" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/share/resource theme.txt", .data = "new-resource" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/share/new-only.ps1", .data = "new-only share" });
+    // The new version has a folder where the old one has a file, and the
+    // check comes to it before the changed file.
+    try tmp.dir.deleteFile(std.testing.io, "install/share/bin");
+    try tmp.dir.createDirPath(std.testing.io, "install/share/bin/x64");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/LICENSE", .data = "new-only" });
+    // The user renamed the executable, so the swap added this one.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install/noctty.exe", .data = "new-only" });
 
     try rollback(alloc, install_root, backup_root, displaced_root);
     const restored = try tmp.dir.readFileAlloc(std.testing.io, "install/noctty.com", alloc, .limited(16));
@@ -1325,11 +1342,15 @@ test "portable rollback removes new-only managed files without deleting user dat
     const restored_resource = try tmp.dir.readFileAlloc(std.testing.io, "install/share/resource theme.txt", alloc, .limited(32));
     defer alloc.free(restored_resource);
     try std.testing.expectEqualStrings("old-resource", restored_resource);
+    const restored_bin = try tmp.dir.readFileAlloc(std.testing.io, "install/share/bin", alloc, .limited(32));
+    defer alloc.free(restored_bin);
+    try std.testing.expectEqualStrings("old-bin", restored_bin);
     const sentinel = try tmp.dir.readFileAlloc(std.testing.io, "install/user-data.txt", alloc, .limited(16));
     defer alloc.free(sentinel);
     try std.testing.expectEqualStrings("keep", sentinel);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "install/share/new-only.ps1", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "install/LICENSE", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "install/noctty.exe", .{}));
 }
 
 test "portable rollback renames displaced share tree back exactly" {
@@ -1506,24 +1527,31 @@ test "portable rollback succeeds when the swap failed on a file held without del
     defer alloc.free(backup_root);
     const displaced_root = try std.fs.path.join(alloc, &.{ root, "displaced" });
     defer alloc.free(displaced_root);
-    const dll_path = try std.fs.path.join(alloc, &.{ install_root, "ghostty-vt.dll" });
-    defer alloc.free(dll_path);
 
-    // Another process reading the DLL without FILE_SHARE_DELETE: it can be
-    // read and copied, but neither renamed nor replaced.
-    const dll_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, dll_path);
-    defer alloc.free(dll_w);
-    const holder = win32_sys.CreateFileW(
-        dll_w.ptr,
-        win32_types.GENERIC_READ,
-        win32_types.FILE_SHARE_READ | win32_types.FILE_SHARE_WRITE,
-        null,
-        win32_types.OPEN_EXISTING,
-        win32_types.FILE_ATTRIBUTE_NORMAL,
-        null,
-    );
-    try std.testing.expect(holder != std.os.windows.INVALID_HANDLE_VALUE);
-    defer std.os.windows.CloseHandle(holder);
+    // Another process reading the DLL and a file under share\ without
+    // FILE_SHARE_DELETE: they can be read and copied, but neither renamed,
+    // replaced nor deleted.
+    const Hold = struct {
+        fn open(dir: []const u8, name: []const u8) !std.os.windows.HANDLE {
+            const path = try std.fs.path.join(std.testing.allocator, &.{ dir, name });
+            defer std.testing.allocator.free(path);
+            const wide = try std.unicode.utf8ToUtf16LeAllocZ(std.testing.allocator, path);
+            defer std.testing.allocator.free(wide);
+            const handle = win32_sys.CreateFileW(
+                wide.ptr,
+                win32_types.GENERIC_READ,
+                win32_types.FILE_SHARE_READ | win32_types.FILE_SHARE_WRITE,
+                null,
+                win32_types.OPEN_EXISTING,
+                win32_types.FILE_ATTRIBUTE_NORMAL,
+                null,
+            );
+            try std.testing.expect(handle != std.os.windows.INVALID_HANDLE_VALUE);
+            return handle;
+        }
+    };
+    const dll = try Hold.open(install_root, "ghostty-vt.dll");
+    defer std.os.windows.CloseHandle(dll);
 
     try prepareBackup(alloc, install_root, backup_root);
     // The swap replaced noctty.com, then could not move the held DLL aside.
@@ -1534,7 +1562,28 @@ test "portable rollback succeeds when the swap failed on a file held without del
     defer alloc.free(partial);
     try std.testing.expectEqualStrings("new noctty.com", partial);
 
-    // Rollback leaves the untouched, still held DLL alone and restores the
+    // An empty directory is absent from the file manifest. A needless
+    // delete and recopy loses it even if all the files come back intact.
+    try tmp.dir.createDirPath(std.testing.io, "install/share/untouched");
+    {
+        const com = try Hold.open(install_root, "noctty.com");
+        defer std.os.windows.CloseHandle(com);
+        try std.testing.expectError(error.PortableUpdateReplaceFailed, rollback(alloc, install_root, backup_root, displaced_root));
+        try tmp.dir.access(std.testing.io, "install/share/untouched", .{});
+    }
+    // A read failure is not a mismatch. This handle permits deletion, so
+    // the empty directory also catches a delete-and-copy recovery attempt.
+    {
+        const path = try std.fs.path.join(alloc, &.{ install_root, "share", "theme.txt" });
+        defer alloc.free(path);
+        const unreadable = try win32_sys.HeldFile.hold(path, .deny_read);
+        defer unreadable.release();
+        try std.testing.expectError(error.FileBusy, rollback(alloc, install_root, backup_root, displaced_root));
+        try tmp.dir.access(std.testing.io, "install/share/untouched", .{});
+    }
+    const theme = try Hold.open(install_root, "share\\theme.txt");
+    defer std.os.windows.CloseHandle(theme);
+    // Rollback leaves the untouched, still held files alone and restores the
     // rest, so the helper goes on to relaunch the old build.
     try rollback(alloc, install_root, backup_root, displaced_root);
     for ([_][2][]const u8{
