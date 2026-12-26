@@ -943,10 +943,7 @@ pub const Windows = struct {
             });
         }
 
-        const decoded = try pickSfntName(alloc, entries.items) orelse return null;
-        if (usableName(decoded)) return decoded;
-        alloc.free(decoded);
-        return null;
+        return pickSfntName(alloc, entries.items);
     }
 
     /// Whether a name from the name table can go into a record. The cache
@@ -1013,25 +1010,30 @@ pub const Windows = struct {
         alloc: Allocator,
         entries: []const SfntNameEntry,
     ) error{OutOfMemory}!?[:0]const u8 {
-        var best: ?SfntNameEntry = null;
+        var best: ?[:0]const u8 = null;
+        errdefer if (best) |name| alloc.free(name);
         var best_rank: u8 = 0;
         for (entries) |entry| {
             const rank = sfntNameRank(entry) orelse continue;
-            if (rank > best_rank) {
-                best_rank = rank;
-                best = entry;
-            }
-        }
-        const entry = best orelse return null;
+            if (rank <= best_rank) continue;
 
-        if (entry.platform_id == platform_macintosh) {
-            // Treated as ASCII; sfntNameRank already rejected high bytes.
-            return try alloc.dupeSentinel(u8, entry.string, 0);
+            // Only a usable record can displace a fallback or win a tie.
+            const name = if (entry.platform_id == platform_macintosh)
+                try alloc.dupeSentinel(u8, entry.string, 0)
+            else
+                utf16BeToUtf8Alloc(alloc, entry.string) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidUtf16 => continue,
+                };
+            if (!usableName(name)) {
+                alloc.free(name);
+                continue;
+            }
+            if (best) |previous| alloc.free(previous);
+            best = name;
+            best_rank = rank;
         }
-        return utf16BeToUtf8Alloc(alloc, entry.string) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidUtf16 => return null,
-        };
+        return best;
     }
 
     /// OS/2 usWeightClass for the face, or 0 when there is no usable OS/2
@@ -2123,6 +2125,27 @@ test "windowsSfntNamePick" {
         })).?;
         defer alloc.free(got);
         try testing.expectEqualStrings("Best", got);
+    }
+
+    // A damaged preferred record can precede or follow the fallback.
+    for ([_][]const u8{ "", "\x00", "\xd8\x00", "\x00\n", "\x00\x00" }) |invalid| {
+        const got = try Windows.pickSfntName(alloc, &.{
+            .{ .platform_id = 3, .encoding_id = 1, .language_id = 0x0409, .string = invalid },
+            .{ .platform_id = 3, .encoding_id = 1, .language_id = 0x0809, .string = be.best },
+            .{ .platform_id = 3, .encoding_id = 1, .language_id = 0x0409, .string = invalid },
+        }) orelse return error.MissingFallback;
+        defer alloc.free(got);
+        try testing.expectEqualStrings("Best", got);
+    }
+
+    // An unusable record does not block another record of the same rank.
+    {
+        const got = try Windows.pickSfntName(alloc, &.{
+            .{ .platform_id = 1, .encoding_id = 0, .language_id = 0, .string = "\t" },
+            .{ .platform_id = 1, .encoding_id = 0, .language_id = 0, .string = "MacName" },
+        }) orelse return error.MissingFallback;
+        defer alloc.free(got);
+        try testing.expectEqualStrings("MacName", got);
     }
 
     // Mac Roman ASCII works as a last resort.
