@@ -467,7 +467,8 @@ Each item names an area file and the paths and symbols its entries cover.
   in `os/windows.zig` `deleteOpenedFile`, and the length of a path before
   Zig converts it);
   link and quick-select path detection and opening (`src/config/url.zig`
-  `windows_quoted_path` and `win_internal_apostrophe`, `os/local_path.zig`
+  `windows_quoted_path`, `win_internal_apostrophe`, `win_single_quote_atom`
+  and `win_quoted_word`, `os/local_path.zig`
   `linkTarget` and `isLocalShape`; the opener's gate:
   `prepareWin32OpenTarget`, `prepareWin32LocalFile`, `isSafeLinkText`,
   `local_path.Found.storedName`, and its hidden-desktop probe

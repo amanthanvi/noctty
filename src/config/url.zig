@@ -196,22 +196,27 @@ const win_unc_root =
 const win_quoted_root =
     "(?:" ++ win_drive_root ++ "|" ++ win_unc_root ++ "|\\.\\.?\\\\)";
 
-const win_single_quote_char =
-    \\[^'\x00-\x1f<>|?*]
+// Treat a quoted word inside a name as one unit in both the scan and the
+// lookahead. Neither quote in `'draft'` closes `'D'Angelo's 'draft' notes.txt'`.
+const win_quoted_word =
+    \\(?<=[\s\\/])'\w+'
 ;
+
+const win_single_quote_atom =
+    "(?:[^'\\x00-\\x1f<>|?*]|" ++ win_quoted_word ++ ")";
 
 // A word after an apostrophe can belong to the name (O'Brien), but a
 // connector before a new quoted root ends the path. For two joined words
 // (`'wasn't`), require another closing quote as in `O'Brien's file.txt'`.
-// A quote after whitespace starts a new string instead.
+// Leave paired quotes to win_quoted_word but allow a lone one as in '90s.
 const win_internal_apostrophe =
-    "'(?=\\w)(?!\\w+'" ++ win_quoted_root ++ ")" ++
-    "(?!\\w+'\\w(?!" ++ win_single_quote_char ++ "*(?<!\\s)'))";
+    "(?!" ++ win_quoted_word ++ ")'(?=\\w)(?!\\w+'" ++ win_quoted_root ++ ")" ++
+    "(?!\\w+'\\w(?!" ++ win_single_quote_atom ++ "*(?<!\\s)'))";
 
 const windows_quoted_path =
     "(?<=\")" ++ win_quoted_root ++ "[^\"\\x00-\\x1f<>|?*]+(?=\")" ++
-    "|(?<=')" ++ win_quoted_root ++ win_single_quote_char ++ "+" ++
-    "(?:" ++ win_internal_apostrophe ++ win_single_quote_char ++ "+)*(?=')";
+    "|(?<=')" ++ win_quoted_root ++ win_single_quote_atom ++ "+" ++
+    "(?:" ++ win_internal_apostrophe ++ win_single_quote_atom ++ "+)*(?=')";
 
 const windows_drive_path =
     win_drive_root ++ win_path_tail;
@@ -820,6 +825,17 @@ test "url regex Windows paths" {
             .expect = &.{ "C:\\O'Brien\\a.txt", "D:\\D'Angelo\\b c.txt" },
         },
         .{ .input = "'C:\\a b.txt'wasn't found", .expect = &.{"C:\\a b.txt"} },
+        .{ .input = "'C:\\a b.txt'wasn't found in 'draft'", .expect = &.{"C:\\a b.txt"} },
+        .{ .input = "'C:\\Favorites '90s music.txt'", .expect = &.{"C:\\Favorites '90s music.txt"} },
+        .{
+            .input = "'C:\\D'Angelo's 'draft' notes.txt'",
+            .expect = &.{"C:\\D'Angelo's 'draft' notes.txt"},
+        },
+        .{ .input = "'C:\\'draft' notes.txt'", .expect = &.{"C:\\'draft' notes.txt"} },
+        .{
+            .input = "'C:\\O'Brien\\report 'draft' 'copy'.txt'wasn't found in 'D:\\b c'",
+            .expect = &.{ "C:\\O'Brien\\report 'draft' 'copy'.txt", "D:\\b c" },
+        },
         .{
             .input = "'C:\\O'Brien\\a.txt'wasn't found in '..\\b c'",
             .expect = &.{ "C:\\O'Brien\\a.txt", "..\\b c" },
