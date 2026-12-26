@@ -111,8 +111,10 @@ Each item names an area file and the paths and symbols its entries cover.
   OSC 133 exit codes, prompt typeahead
   in `semantic_command.zig` and what drops its last command when rows or
   cells move (`invalidateRange` from `Terminal.scrollUp`,
-  `invalidateMarginShift` from `insertLines` and `deleteLines`) and the row
-  marks a partial row move combines
+  `invalidateMarginShift` and `invalidateLineShift` from `insertLines` and
+  `deleteLines`), the input spans `Screen.lastCommandString` formats
+  (`PageList.InputLineIterator`, `Terminal.horizontalTab` and
+  `Screen.markCursorGaps`), and the row marks a partial row move combines
   (`Page.moveCells`, `Page.clonePartialRowFrom`,
   `Row.SemanticPrompt.combine`), the scrollback search thread and its cached
   results (`ScreenSearch.pruneHistory`, `LiveNodes`), what a search window

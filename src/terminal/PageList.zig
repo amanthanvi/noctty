@@ -6255,7 +6255,7 @@ pub fn diagram(
     }
 }
 
-/// Input spans by logical line. A shell may draw a right prompt after
+/// Iterate command input by logical line. A shell may draw a right prompt after
 /// the input mark, so its cells also say .input. Once an unwritten gap
 /// separates it from the prompt or command, exclude the rest of that
 /// logical line, including any further pieces created by reflow. HT gaps
