@@ -659,23 +659,61 @@ pub const StreamHandler = struct {
     }
 
     /// A run of printable codepoints. Upstream's batched print runs unless
-    /// the run goes to an active spoken-output capture, which records each
-    /// committed codepoint as the `.print` arm does.
+    /// the run goes to a spoken-output capture that still records.
     inline fn printSlice(self: *StreamHandler, cps: []const u32) !void {
-        if (!self.capturesSemanticOutput() or !self.semantic_output.active) {
+        if (!self.capturesSemanticOutput() or !self.semantic_output.recording()) {
             try self.terminal.printSlice(cps);
             return;
         }
+        try self.printSliceCaptured(cps);
+    }
 
-        for (cps) |cp| {
-            self.terminal.print(@intCast(cp)) catch |err| {
+    /// Print a run that an active capture records. One accessibility message
+    /// from any program arms the capture of a focused pane, so this has to be
+    /// fast without a screen reader too. Most text is committed as it came and
+    /// prints in one batch; for the rest, the terminal says what it committed.
+    fn printSliceCaptured(self: *StreamHandler, cps: []const u32) !void {
+        const unchanged = self.committedUnchanged();
+        var rest = cps;
+        while (rest.len != 0) {
+            // Nothing after an omission is recorded, so nothing is asked.
+            if (!self.semantic_output.recording()) return self.terminal.printSlice(rest);
+
+            const staged = self.semantic_output.stage(rest, unchanged);
+            if (staged.codepoints != 0) {
+                self.terminal.printSlice(rest[0..staged.codepoints]) catch |err| {
+                    self.semantic_output.omitRemainder();
+                    return err;
+                };
+                self.semantic_output.keep(staged);
+                rest = rest[staged.codepoints..];
+                continue;
+            }
+
+            self.terminal.print(@intCast(rest[0])) catch |err| {
                 self.semantic_output.omitRemainder();
                 return err;
             };
             if (self.terminal.committedPrintCodepoint()) |committed| {
                 self.semantic_output.recordPrint(committed);
             }
+            rest = rest[1..];
         }
+    }
+
+    /// Which codepoints of a run print commits as they came, whatever is on
+    /// the screen: only a charset maps them, and only a wide character that
+    /// may not wrap is dropped.
+    fn committedUnchanged(self: *const StreamHandler) SemanticOutputCapture.Unchanged {
+        const charset = &self.terminal.screens.active.charset;
+        if (charset.single_shift != null) return .none;
+        switch (charset.charsets.get(charset.gl)) {
+            .utf8, .ascii => {},
+            else => return .none,
+        }
+        const region = &self.terminal.scrolling_region;
+        if (!self.terminal.modes.get(.wraparound) or region.left == region.right) return .ascii;
+        return .unicode;
     }
 
     inline fn printRepeat(self: *StreamHandler, count_req: usize) !void {
@@ -2482,6 +2520,148 @@ test "semantic output capture asks the consumer to forget typed input on a scree
     const other_modes = h.stream.handler.semantic_output.finish();
     try std.testing.expectEqual(@as(?usize, null), other_modes.reset_at);
     try std.testing.expectEqualStrings("plain", other_modes.slice());
+}
+
+/// Send exactly one run so these tests control the batch boundaries
+/// independently of how the stream splits its input.
+fn printRun(h: *TestStream, text: []const u8) !void {
+    var cps: [256]u32 = undefined;
+    var len: usize = 0;
+    var it = (try std.unicode.Utf8View.init(text)).iterator();
+    while (it.nextCodepoint()) |cp| : (len += 1) cps[len] = cp;
+    h.stream.handler.vt(.print_slice, .{ .cps = cps[0..len] });
+}
+
+test "semantic output capture prints a run of text in one batch" {
+    // A single print notes the codepoint it committed and the batched print
+    // does not, so a note left behind means the run was taken apart. Taking it
+    // apart is what made output in an armed pane several times slower.
+    for ([_][]const u8{
+        "a plain line that is longer than one vector of codepoints",
+        "编译模块完成，没有发现错误。한국어 출력",
+        "mixed 日本語 and ASCII",
+    }) |text| {
+        var h: TestStream = undefined;
+        try h.init(std.testing.allocator, .{});
+        defer h.deinit(std.testing.allocator);
+        h.stream.handler.semantic_output.begin(true);
+        try printRun(&h, text);
+        try std.testing.expectEqual(@as(?u21, null), h.term.committedPrintCodepoint());
+        try std.testing.expectEqualStrings(text, h.stream.handler.semantic_output.finish().slice());
+    }
+}
+
+test "semantic output capture prints in batches once it has omitted" {
+    var h: TestStream = undefined;
+    try h.init(std.testing.allocator, .{});
+    defer h.deinit(std.testing.allocator);
+
+    // Mapped characters print one at a time while they are recorded, and in
+    // one batch when the omission already covers them.
+    h.stream.nextSlice("\x1b(0");
+    h.stream.handler.semantic_output.begin(true);
+    try printRun(&h, "qx");
+    try std.testing.expectEqual(@as(?u21, '│'), h.term.committedPrintCodepoint());
+    h.stream.handler.semantic_output.omitRemainder();
+    h.term.last_printed_codepoint = null;
+    try printRun(&h, "qx");
+    try std.testing.expectEqual(@as(?u21, null), h.term.committedPrintCodepoint());
+    const batch = h.stream.handler.semantic_output.finish();
+    try std.testing.expectEqualStrings("─│", batch.slice());
+    try std.testing.expect(batch.omitted_after);
+}
+
+test "semantic output capture records only what a run commits" {
+    var h: TestStream = undefined;
+    try h.init(std.testing.allocator, .{});
+    defer h.deinit(std.testing.allocator);
+
+    // Select G1 for GL, leaving G0 unchanged.
+    h.stream.nextSlice("\x1b)0\x0e");
+    h.stream.handler.semantic_output.begin(true);
+    try printRun(&h, "qx");
+    try std.testing.expectEqualStrings("─│", h.stream.handler.semantic_output.finish().slice());
+
+    // Select G0 again and map '#' through the British character set.
+    h.stream.nextSlice("\x0f\x1b(A");
+    h.stream.handler.semantic_output.begin(true);
+    try printRun(&h, "#");
+    try std.testing.expectEqualStrings("£", h.stream.handler.semantic_output.finish().slice());
+
+    // Even with wraparound a wide character cannot fit in one column.
+    h.term.fullReset();
+    try h.term.resize(std.testing.allocator, .{ .cols = 1, .rows = 4 });
+    h.stream.handler.semantic_output.begin(true);
+    try printRun(&h, "日a");
+    const batch = h.stream.handler.semantic_output.finish();
+    try std.testing.expectEqualStrings("a", batch.slice());
+    try std.testing.expect(!batch.omitted_after);
+}
+
+test "semantic output capture records a run as it records single prints" {
+    const alloc = std.testing.allocator;
+    const setups = [_][]const u8{
+        "",
+        "\x1b[1;78H\x1b[?2027h", // grapheme clustering, about to wrap
+        "\x1b[1;78H\x1b[?7l", // no wraparound: a wide character can vanish
+        "\x1b[4h", // insert mode
+        "\x1b[?69h\x1b[3;4s\x1b[1;3H", // margins two columns apart
+        "\x1b(0", // special graphics
+        "\x1b*0\x1bN", // one special graphics character, then ASCII
+        "\x1b[1$}", // the status display is never spoken
+        "\x1b[?1049h", // nor is the alternate screen
+    };
+    const texts = [_][]const u8{
+        "plain ASCII, enough of it to wrap past the last column of the row it starts in",
+        "aq日本語 e\u{301}\u{302} 한 \u{A0}é x",
+        "\u{301}\u{FE0F}👩\u{200D}🚀 👍🏽 ❤\u{FE0F} 🇯🇵 \u{10EEEE}\u{305}",
+        "ก\u{E33}ล\u{E31}ง क\u{94D}ष",
+    };
+    // The room left in the batch when the run starts, down to none, so the
+    // omission falls before, inside and after multi-byte codepoints.
+    const rooms = [_]usize{ SemanticOutputCapture.capacity, 40, 9, 8, 7, 6, 5, 3, 1, 0 };
+    const Printed = struct {
+        batch: SemanticOutputCapture.Batch,
+        screen: []const u8,
+        x: usize,
+        y: usize,
+        pending_wrap: bool,
+
+        fn init(setup: []const u8, text: []const u8, room: usize, as_run: bool) !@This() {
+            var h: TestStream = undefined;
+            try h.init(std.testing.allocator, .{});
+            defer h.deinit(std.testing.allocator);
+            h.stream.nextSlice(setup);
+            const capture = &h.stream.handler.semantic_output;
+            capture.begin(true);
+            capture.len = SemanticOutputCapture.capacity - room;
+            @memset(capture.bytes[0..capture.len], '.');
+            if (as_run) try printRun(&h, text) else {
+                var it = (try std.unicode.Utf8View.init(text)).iterator();
+                while (it.nextCodepoint()) |cp| h.stream.handler.vt(.print, .{ .cp = cp });
+            }
+            return .{
+                .batch = capture.finish(),
+                .screen = try h.term.plainString(std.testing.allocator),
+                .x = h.term.screens.active.cursor.x,
+                .y = h.term.screens.active.cursor.y,
+                .pending_wrap = h.term.screens.active.cursor.pending_wrap,
+            };
+        }
+    };
+    for (setups) |setup| for (texts) |text| for (rooms) |room| {
+        const single: Printed = try .init(setup, text, room, false);
+        defer alloc.free(single.screen);
+        const run: Printed = try .init(setup, text, room, true);
+        defer alloc.free(run.screen);
+        try std.testing.expectEqualStrings(single.batch.slice(), run.batch.slice());
+        try std.testing.expectEqual(single.batch.omitted_after, run.batch.omitted_after);
+        try std.testing.expectEqualStrings(single.screen, run.screen);
+        try std.testing.expectEqual(single.batch.reset_at, run.batch.reset_at);
+        try std.testing.expectEqual(single.x, run.x);
+        try std.testing.expectEqual(single.y, run.y);
+        try std.testing.expectEqual(single.pending_wrap, run.pending_wrap);
+    };
 }
 
 fn expectIssue149Write(mailbox: *termio.Mailbox, expected: []const u8) !void {
