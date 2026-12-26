@@ -432,24 +432,22 @@ pub fn build(b: *std.Build) !void {
     }
 }
 
-/// Makes `step` run the tests of `test_exe`, as `shards` processes side by
-/// side when it is above 1. Each process runs a disjoint shard (`--shard=K/N`,
+/// Makes `step` run the tests of `test_exe` as `shards` processes side by
+/// side. Each process runs a disjoint shard (`--shard=K/N`,
 /// src/test_runner.zig), and the build runner runs independent steps in
 /// parallel and adds their counts into the one `Build Summary` line.
+/// `--filtered` fails the run when the filters matched no named test.
 fn addTestRuns(
     b: *std.Build,
     step: *std.Build.Step,
     test_exe: *std.Build.Step.Compile,
     shards: u32,
 ) void {
-    if (shards == 1) {
-        step.dependOn(&b.addRunArtifact(test_exe).step);
-        return;
-    }
     for (1..shards + 1) |k| {
         const run = b.addRunArtifact(test_exe);
-        run.setName(b.fmt("run test {s} {d}/{d}", .{ test_exe.name, k, shards }));
+        if (shards > 1) run.setName(b.fmt("run test {s} {d}/{d}", .{ test_exe.name, k, shards }));
         run.addArg(b.fmt("--shard={d}/{d}", .{ k, shards }));
+        if (test_exe.filters.len > 0) run.addArg("--filtered");
         step.dependOn(&run.step);
     }
 }
