@@ -5695,8 +5695,7 @@ fn expandPaths(self: *Config, base: []const u8) !void {
 /// Expand tilde paths to absolute paths to the user's home directory.
 /// If expansion fails, an error is logged and the original path is returned.
 fn expandHome(path: []const u8, buf: []u8) []const u8 {
-    if (!std.mem.startsWith(u8, path, "~/"))
-        return path;
+    if (!Path.isHomeRelative(path)) return path;
 
     var environ_map = global.environMap() catch |err| {
         log.warn("failed to get environment map for path={f}: {}", .{ internal_os.redact.bytes(path), err });
@@ -7771,7 +7770,7 @@ pub const WorkingDirectory = union(enum) {
             else => return,
         };
 
-        if (!std.mem.startsWith(u8, path, "~")) return;
+        if (!Path.isHomeRelative(path)) return;
 
         var environ_map = global.environMap() catch |err| {
             log.warn(
@@ -13907,6 +13906,21 @@ test "quick-terminal-screen accepts all" {
     try cfg.finalize();
 
     try testing.expectEqual(QuickTerminalScreen.all, cfg.@"quick-terminal-screen");
+}
+
+test "Windows themes and working directories accept both home separators" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var theme: Theme = .{ .light = "~/night", .dark = "~\\night" };
+    try theme.finalize(alloc);
+    var wd: WorkingDirectory = .{ .path = "~\\night" };
+    try wd.finalize(alloc);
+    try testing.expect(std.fs.path.isAbsolute(theme.light));
+    try testing.expect(std.mem.eql(u8, theme.light, theme.dark));
+    try testing.expect(std.mem.eql(u8, theme.light, wd.value().?));
 }
 
 test "working-directory expands tilde" {

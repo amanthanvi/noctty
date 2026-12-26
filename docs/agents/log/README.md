@@ -527,7 +527,10 @@ Each item names an area file and the paths and symbols its entries cover.
   UIA (a tab's name: `uiaName` and `Key.sameUiaName` in
   `win32/tab_label.zig`).
 - [config.md](config.md): config loading and reload outside
-  the Settings window: the config file reader (`cli/args.zig` `LineIterator`,
+  the Settings window: home-relative paths (`Path.isHomeRelative`,
+  `Path.expand` in `src/config/path.zig`, theme `expandHome` and
+  `WorkingDirectory.finalize` in `src/config/Config.zig`), the config file
+  reader (`cli/args.zig` `LineIterator`,
   `streamDelimiterEnding`, `parseIntoField`, `ProfileMap`,
   `Config.file_read_buffer_len`), a `command-palette-entry` action and the
   tagged-union parse it takes (`parseTaggedUnion`), Windows environment
@@ -553,8 +556,8 @@ Each item names an area file and the paths and symbols its entries cover.
 - [app-lifecycle.md](app-lifecycle.md): `App.init` and
   startup stalls, a cold `--launch-layout` (`App.startup_launch_layout`,
   `forgetLaunchLayout`), a forwarded layout (`openForwardedStartupLayout`,
-  `openFailedLayoutWindow` in `src/apprt/win32/app.zig`, `primarySurface` and
-  `newWindowSource` in `src/apprt/win32/registry.zig`),
+  `openFailedLayoutWindow` and `launchNamedLayout` in `src/apprt/win32/app.zig`,
+  `primarySurface` and `newWindowSource` in `src/apprt/win32/registry.zig`),
   startup attempts and safe mode, session state
   (capture, restore, owner lock and quarantine: `win32/session.zig`) and
   state-file schemas, IPC and single instance (`win32/ipc_server.zig`), AUMID
