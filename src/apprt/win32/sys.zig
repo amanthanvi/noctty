@@ -2378,12 +2378,10 @@ const HeldAccess = enum {
     }
 };
 
-/// The held-file test for one access: unheld, the single attempt and std's
-/// open both open at once; held (`deny_read` for a reader, `deny_write` for
-/// the rest) and left pending delete, the single attempt is `FileBusy` within
-/// `once_bound_ms`, and std's open of the same held file, the positive
-/// control, is `FileBusy` only after `std_retry_floor_ms`. Prints each wait.
-fn expectHeldAccess(access: HeldAccess) !void {
+/// Each hold gets its own temporary file so the two four-second std retries
+/// can overlap. Check the unheld baseline once, before denying access.
+/// Await the pending delete even if the sharing check fails.
+fn expectHeldAccess(access: HeldAccess, kind: HeldFile.Kind) !void {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2394,7 +2392,7 @@ fn expectHeldAccess(access: HeldAccess) !void {
     defer alloc.free(path);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "held.bin", .data = "x" });
-    {
+    if (kind != .delete_pending) {
         const start = HeldFile.now();
         const file = try access.once(path);
         file.close(io);
@@ -2406,39 +2404,48 @@ fn expectHeldAccess(access: HeldAccess) !void {
         std.debug.print("held file: {t} unheld: one attempt opened after {d} ms, std after {d} ms\n", .{ access, once_ms, std_ms });
         try std.testing.expect(once_ms < HeldFile.once_bound_ms);
         try std.testing.expect(std_ms < HeldFile.once_bound_ms);
+        try tmp.dir.writeFile(io, .{ .sub_path = "held.bin", .data = "x" });
     }
 
-    const holder: HeldFile.Kind = if (access == .read) .deny_read else .deny_write;
-    for ([_]HeldFile.Kind{ holder, .delete_pending }) |kind| {
-        try tmp.dir.writeFile(io, .{ .sub_path = "held.bin", .data = "x" });
-        const held = try HeldFile.hold(path, kind);
-        defer held.release();
-        const start = HeldFile.now();
-        try std.testing.expectError(error.FileBusy, access.once(path));
-        const once_ms = HeldFile.msSince(start);
-        const std_start = HeldFile.now();
-        try std.testing.expectError(error.FileBusy, access.std017(path));
-        const std_ms = HeldFile.msSince(std_start);
-        std.debug.print("held file: {t} against {t}: one attempt FileBusy after {d} ms, std FileBusy after {d} ms\n", .{ access, kind, once_ms, std_ms });
-        try std.testing.expect(once_ms < HeldFile.once_bound_ms);
-        try std.testing.expect(std_ms > HeldFile.std_retry_floor_ms);
-    }
+    const held = try HeldFile.hold(path, kind);
+    defer held.release();
+    const start = HeldFile.now();
+    try std.testing.expectError(error.FileBusy, access.once(path));
+    const once_ms = HeldFile.msSince(start);
+    const std_start = HeldFile.now();
+    try std.testing.expectError(error.FileBusy, access.std017(path));
+    const std_ms = HeldFile.msSince(std_start);
+    std.debug.print("held file: {t} against {t}: one attempt FileBusy after {d} ms, std FileBusy after {d} ms\n", .{ access, kind, once_ms, std_ms });
+    try std.testing.expect(once_ms < HeldFile.once_bound_ms);
+    try std.testing.expect(std_ms > HeldFile.std_retry_floor_ms);
 }
 
 test "held file: a reader's single attempt is busy at once where std 0.17 waits (re-check item 34)" {
-    try expectHeldAccess(.read);
+    var pending = std.testing.io.async(expectHeldAccess, .{ .read, .delete_pending });
+    const denied = expectHeldAccess(.read, .deny_read);
+    try pending.await(std.testing.io);
+    try denied;
 }
 
 test "held file: a writer's single attempt is busy at once where std 0.17 waits (re-check item 34)" {
-    try expectHeldAccess(.write);
+    var pending = std.testing.io.async(expectHeldAccess, .{ .write, .delete_pending });
+    const denied = expectHeldAccess(.write, .deny_write);
+    try pending.await(std.testing.io);
+    try denied;
 }
 
 test "held file: an open-if-exists create's single attempt is busy at once where std 0.17 waits (re-check item 34)" {
-    try expectHeldAccess(.create);
+    var pending = std.testing.io.async(expectHeldAccess, .{ .create, .delete_pending });
+    const denied = expectHeldAccess(.create, .deny_write);
+    try pending.await(std.testing.io);
+    try denied;
 }
 
 test "held file: a truncating create's single attempt is busy at once where std 0.17 waits (re-check item 34)" {
-    try expectHeldAccess(.create_truncate);
+    var pending = std.testing.io.async(expectHeldAccess, .{ .create_truncate, .delete_pending });
+    const denied = expectHeldAccess(.create_truncate, .deny_write);
+    try pending.await(std.testing.io);
+    try denied;
 }
 
 test "held file: a single attempt reads a permission refusal as AccessDenied and takes std's lock" {
