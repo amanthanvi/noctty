@@ -123,7 +123,8 @@ pub const ExpandError = error{
 };
 
 /// Expands a path that starts with a tilde (~) to the home directory of
-/// the current user.
+/// the current user. On Windows the tilde can be followed by either
+/// separator.
 ///
 /// Errors if `home` fails or if the size of the expanded path is larger
 /// than `buf.len`.
@@ -135,9 +136,7 @@ pub fn expandHome(
 ) ExpandError![]const u8 {
     return switch (builtin.target.os.tag) {
         .linux, .freebsd, .macos => try expandHomeUnix(io, environ_map, path, buf),
-
-        // `~/` is not an idiom generally used on Windows
-        .windows => return path,
+        .windows => try expandHomeWindows(io, environ_map, path, buf),
 
         // iOS doesn't have a user-writable home directory
         .ios => return path,
@@ -164,6 +163,54 @@ fn expandHomeUnix(
     @memcpy(buf[home_dir.len..expanded_len], rest);
 
     return buf[0..expanded_len];
+}
+
+fn expandHomeWindows(
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    path: []const u8,
+    buf: []u8,
+) ExpandError![]const u8 {
+    if (path.len < 2 or path[0] != '~' or !std.fs.path.isSep(path[1])) return path;
+    const home_dir: []const u8 = if (home(io, environ_map, buf)) |home_|
+        home_ orelse return error.HomeDetectionFailed
+    else |_|
+        return error.HomeDetectionFailed;
+    // A home can be a drive root, which ends in a separator.
+    const base = std.mem.trimEnd(u8, home_dir, "\\/");
+    const rest = path[2..];
+    const expanded_len = base.len + 1 + rest.len;
+
+    if (expanded_len > buf.len) return Error.BufferTooSmall;
+    buf[base.len] = '\\';
+    @memcpy(buf[base.len + 1 .. expanded_len], rest);
+
+    return buf[0..expanded_len];
+}
+
+test "expandHomeWindows" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+
+    const testing = std.testing;
+    var environ_map: std.process.Environ.Map = .init(testing.allocator);
+    defer environ_map.deinit();
+    var buf: [32]u8 = undefined;
+
+    try environ_map.put("HOMEDRIVE", "C:");
+    try environ_map.put("HOMEPATH", "\\Users\\me");
+    for ([_][2][]const u8{
+        .{ "~/src", "C:\\Users\\me\\src" },
+        .{ "~\\src", "C:\\Users\\me\\src" },
+        .{ "~/", "C:\\Users\\me\\" },
+        .{ "~", "~" },
+        .{ "~abc/", "~abc/" },
+        .{ "D:\\src", "D:\\src" },
+        .{ "", "" },
+    }) |case| try testing.expectEqualStrings(case[1], try expandHome(testing.io, &environ_map, case[0], &buf));
+    try testing.expectError(error.BufferTooSmall, expandHome(testing.io, &environ_map, "~/a-path-longer-than-the-buffer", &buf));
+
+    try environ_map.put("HOMEPATH", "\\");
+    try testing.expectEqualStrings("C:\\src", try expandHome(testing.io, &environ_map, "~/src", &buf));
 }
 
 test "expandHomeUnix" {

@@ -488,14 +488,12 @@ fn keyEventTogglesCommandPalette(
     return bindingActionsToggleCommandPalette(generic.actionsSlice());
 }
 
-/// A menu item's text: the label, then the shortcut after a tab. In a menu
-/// `&` marks the next character as the mnemonic and a tab starts the
-/// shortcut column, and a `profile-name` may contain either, so the label
-/// doubles `&` and turns a tab into a space.
+/// A menu item's text. In a menu `&` marks the next character as the
+/// mnemonic and a tab starts the shortcut column, and a `profile-name` may
+/// contain either, so the label doubles `&` and turns a tab into a space.
 fn buildDropdownProfileLabel(
     alloc: Allocator,
     profile: *const windows_shell.Profile,
-    index: usize,
 ) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -504,7 +502,6 @@ fn buildDropdownProfileLabel(
         '\t' => try out.append(alloc, ' '),
         else => try out.append(alloc, byte),
     };
-    if (index < 9) try out.print(alloc, "\tCtrl+Shift+{d}", .{index + 1});
     return try out.toOwnedSlice(alloc);
 }
 
@@ -1728,10 +1725,25 @@ pub const Host = struct {
             try self.tabs.insert(self.app.core_app.alloc, index, removed);
             value.tab = null;
             self.active_tab = previous_active;
-            var restored_it = self.tabs.items[index].tree.iterator();
-            while (restored_it.next()) |entry| entry.view.host_active = true;
+            // The caller lays nothing out for a redo that fails, and the
+            // tab's panes are hidden and its button is gone.
+            self.prepareActiveTabVisibility(self.active_tab);
+            self.layout() catch |layout_err| log.warn("tab close redo rollback layout failed err={}", .{layout_err});
+            self.refreshChrome() catch |chrome_err| log.warn("tab close redo rollback chrome sync failed err={}", .{chrome_err});
+            if (self.activeSurface()) |surface| {
+                // A global redo can arrive while a confirmation has the
+                // keyboard. Repair the active pane without taking focus
+                // from either button or raising a hidden window.
+                if (self.overlay_mode == .confirm)
+                    self.app.activateSurfaceNoFocus(surface)
+                else
+                    self.app.activateSurface(surface);
+            }
             return err;
         };
+        // Only a committed detach puts the requester into undo history.
+        // A failed commit restores the live tab with its prompt intact.
+        self.cancelConfirmFromTab(&removed);
         if (shell_prepared) |*prepared| self.app.applyShellEffects(prepared.effects(), .{});
         // As the close it redoes (`detachTabForUndo`).
         self.app.notifications.panesChanged();
@@ -1773,6 +1785,8 @@ pub const Host = struct {
             self.active_tab = edit.tab_index;
             hideDetachedSplitSurface(value.created_surface);
         }
+        // A failed tree edit can roll the detach back and leave the pane live.
+        self.cancelConfirmFromPane(value.created_surface);
         value.detached = true;
         // The pane waits in redo history now, like a closed tab's panes.
         self.app.notifications.panesChanged();
@@ -2129,6 +2143,7 @@ pub const Host = struct {
             return err;
         };
         if (shell_prepared) |*prepared| self.app.applyShellEffects(prepared.effects(), .{});
+        self.cancelConfirmFromTab(&value.source_tab.?);
         self.notifyActiveTabUiaSelectionChanged(previous_tab_id);
         self.notifyTabListUiaChanged();
         self.prepareActiveTabVisibility(self.active_tab);
@@ -4591,10 +4606,9 @@ pub const Host = struct {
         if (index >= self.tabs.items.len) return false;
         const tab = &self.tabs.items[index];
         const surface = tab.focusedSurface() orelse return false;
-        // Delete on a focused background tab destroys the focused button;
-        // the keyboard stays in the tab strip rather than jumping away.
-        const button_focused = index != self.active_tab and
-            tab.button_hwnd != null and sys.GetFocus() == tab.button_hwnd;
+        // Delete on a focused tab destroys the focused button; the keyboard
+        // stays in the tab strip rather than jumping away.
+        const button_focused = tab.button_hwnd != null and sys.GetFocus() == tab.button_hwnd;
         const tab_count = self.tabs.items.len;
         const closed = self.app.closeTab(.{ .surface = surface.core() }, .this) catch |err| {
             log.warn("tab close failed err={}", .{err});
@@ -6269,6 +6283,9 @@ pub const Host = struct {
 
     fn startTitlebarHoverFade(self: *Host, role: TitlebarButtonRole) void {
         if (role == .none) return;
+        // The tick repaints only the button that owns the one fade slot, so
+        // a button that loses it mid-fade repaints here, at rest.
+        self.invalidateTitlebarButtonRole(self.titlebar_hover_fade_role);
         const duration = self.titlebarHoverFadeDuration();
         if (duration == 0) {
             self.titlebar_hover_fade = .{};
@@ -6997,8 +7014,10 @@ pub const Host = struct {
         if (self.banner_expires_at != null) return;
         if (!infoBannersExpire()) return;
         const duration_ms = bannerMessageDurationMs();
-        self.banner_expires_at = sys.GetTickCount64() + duration_ms;
-        _ = sys.SetTimer(hwnd, c.BANNER_TIMER_ID, duration_ms, null);
+        const deadline = sys.GetTickCount64() + duration_ms;
+        // Without a timer there is no countdown, and the next call tries again.
+        if (sys.SetTimer(hwnd, c.BANNER_TIMER_ID, duration_ms, null) == 0) return;
+        self.banner_expires_at = deadline;
     }
 
     /// The banner child answered `WM_PAINT` (never `WM_PRINTCLIENT`, which
@@ -7050,7 +7069,8 @@ pub const Host = struct {
         const deadline = self.banner_expires_at orelse return;
         const now = sys.GetTickCount64();
         if (now < deadline) {
-            _ = sys.SetTimer(hwnd, c.BANNER_TIMER_ID, @intCast(@min(deadline - now, std.math.maxInt(u31))), null);
+            const left: UINT = @intCast(@min(deadline - now, std.math.maxInt(u31)));
+            if (sys.SetTimer(hwnd, c.BANNER_TIMER_ID, left, null) == 0) self.banner_expires_at = null;
             return;
         }
         self.banner_expires_at = null;
@@ -8640,12 +8660,15 @@ pub const Host = struct {
 
     /// Cancel a confirm that a terminal in `tab` asked for.
     fn cancelConfirmFromTab(self: *Host, tab: *Tab) void {
+        var it = tab.tree.iterator();
+        while (it.next()) |entry| self.cancelConfirmFromPane(entry.view);
+    }
+
+    /// Cancel a confirm that `surface` asked for.
+    fn cancelConfirmFromPane(self: *Host, surface: *Surface) void {
         const payload = self.confirm_payload orelse return;
         const userdata = payload.userdata orelse return;
-        var it = tab.tree.iterator();
-        while (it.next()) |entry| {
-            if (@as(*anyopaque, @ptrCast(entry.view)) == userdata) return self.hideOverlay();
-        }
+        if (@as(*anyopaque, @ptrCast(surface)) == userdata) self.hideOverlay();
     }
 
     pub const holdProgramConfirm = overlay_session.HostControls.holdProgramConfirm;
@@ -8877,8 +8900,7 @@ pub const Host = struct {
     fn ensureSearchTimer(self: *Host) void {
         if (self.search_timer_active) return;
         const hwnd = self.hwnd orelse return;
-        _ = sys.SetTimer(hwnd, c.SEARCH_TIMER_ID, c.SEARCH_TIMER_INTERVAL_MS, null);
-        self.search_timer_active = true;
+        self.search_timer_active = sys.SetTimer(hwnd, c.SEARCH_TIMER_ID, c.SEARCH_TIMER_INTERVAL_MS, null) != 0;
     }
 
     fn killSearchTimer(self: *Host) void {
@@ -8920,8 +8942,7 @@ pub const Host = struct {
     pub fn ensureScrollbarTimer(self: *Host) void {
         if (self.scrollbar_timer_active) return;
         const hwnd = self.hwnd orelse return;
-        _ = sys.SetTimer(hwnd, c.SCROLLBAR_TIMER_ID, c.SCROLLBAR_TIMER_INTERVAL_MS, null);
-        self.scrollbar_timer_active = true;
+        self.scrollbar_timer_active = sys.SetTimer(hwnd, c.SCROLLBAR_TIMER_ID, c.SCROLLBAR_TIMER_INTERVAL_MS, null) != 0;
     }
 
     pub fn killScrollbarTimer(self: *Host) void {
@@ -8959,7 +8980,11 @@ pub const Host = struct {
         self.refreshScrollbarTimerState();
     }
 
+    /// Show the terminal's right-click menu. `self` may be gone when it
+    /// returns: a window can close while its menu is open.
     pub fn showContextMenu(self: *Host, screen_x: i32, screen_y: i32) void {
+        const app = self.app;
+        const host_id = self.id;
         const hwnd = self.hwnd orelse return;
         const menu = sys.CreatePopupMenu() orelse return;
         defer _ = sys.DestroyMenu(menu);
@@ -8994,8 +9019,10 @@ pub const Host = struct {
         const cmd = sys.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_LEFTALIGN | c.TPM_TOPALIGN, screen_x, screen_y, 0, hwnd, null);
         _ = sys.PostMessageW(hwnd, c.WM_NULL, 0, 0);
 
-        // Dispatch command (cmd is 0 on cancel)
-        self.handleContextMenuCommand(cmd);
+        // A modal menu pumps window messages. A close can free the Host,
+        // so resolve its identity through the still-live App before reading it.
+        const live = app.registry.findHostById(host_id) orelse return;
+        live.handleContextMenuCommand(cmd);
     }
 
     fn handleContextMenuCommand(self: *Host, cmd: BOOL) void {
@@ -9230,8 +9257,12 @@ pub const Host = struct {
         return true;
     }
 
+    /// Show the [▾] menu. `self` may be gone when it returns: a window can
+    /// close while its menu is open.
     pub fn showOverflowMenu(self: *Host) void {
-        const alloc = self.app.core_app.alloc;
+        const app = self.app;
+        const host_id = self.id;
+        const alloc = app.core_app.alloc;
         const hwnd = self.hwnd orelse return;
         const button = self.overflow_hwnd orelse return;
 
@@ -9246,11 +9277,11 @@ pub const Host = struct {
         const menu = sys.CreatePopupMenu() orelse return;
         defer _ = sys.DestroyMenu(menu);
 
-        // Profile list — each profile gets a numbered shortcut hint
+        // Profile list
         const selected_idx = self.selectedProfileIndex();
         if (self.shownProfiles()) |profiles| {
             for (profiles, 0..) |*profile, i| {
-                const label_utf8 = buildDropdownProfileLabel(alloc, profile, i) catch continue;
+                const label_utf8 = buildDropdownProfileLabel(alloc, profile) catch continue;
                 defer alloc.free(label_utf8);
                 const label_w = std.unicode.utf8ToUtf16LeAllocZ(alloc, label_utf8) catch continue;
                 defer alloc.free(label_w);
@@ -9274,8 +9305,9 @@ pub const Host = struct {
         const cmd = sys.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_LEFTALIGN | c.TPM_TOPALIGN, rect.left, rect.bottom, 0, hwnd, null);
         _ = sys.PostMessageW(hwnd, c.WM_NULL, 0, 0);
 
-        // Guard: host may have been destroyed during the modal menu loop
-        if (self.hwnd == null) return;
+        // A modal menu pumps window messages. A close can free the Host,
+        // so resolve its identity through the still-live App before reading it.
+        const live = app.registry.findHostById(host_id) orelse return;
         // The BUTTON class takes focus on the click that opened the menu,
         // and nothing gives it back when the menu closes without a
         // command: the next keystroke went to the chevron, not the shell.
@@ -9284,10 +9316,10 @@ pub const Host = struct {
         // when the pointer opened the menu. A keyboard user who reached
         // the chevron with Ctrl+F6 and opened it with Space expects Escape to
         // put them back on the chevron, as every menu does.
-        if (cmd <= 0 and self.focus_input_mode == .pointer and sys.GetFocus() == button) {
-            refocusHostAfterActivation(self);
+        if (cmd <= 0 and live.focus_input_mode == .pointer and sys.GetFocus() == button) {
+            refocusHostAfterActivation(live);
         }
-        self.handleOverflowMenuCommand(cmd);
+        live.handleOverflowMenuCommand(cmd);
     }
 
     fn handleOverflowMenuCommand(self: *Host, cmd: BOOL) void {
@@ -9295,7 +9327,7 @@ pub const Host = struct {
         const cmd_id = @as(usize, @intCast(cmd));
 
         // Profile item dispatch — open the selected profile in a new tab
-        if (cmd_id >= c.CTX_PROFILE_BASE and cmd_id < c.CTX_PROFILE_BASE + 100) {
+        if (cmd_id >= c.CTX_PROFILE_BASE) {
             const profile_index = cmd_id - c.CTX_PROFILE_BASE;
             // Validate index against current profiles (may have changed during modal menu)
             if (self.shownProfiles()) |profiles| {
@@ -12739,12 +12771,9 @@ test "win32 a profile's menu item keeps an ampersand and a tab in its label" {
         .label = "Q&A\tshell",
         .command = .{ .shell = "cmd.exe" },
     };
-    const first = try buildDropdownProfileLabel(alloc, &profile, 0);
-    defer alloc.free(first);
-    try std.testing.expectEqualStrings("Q&&A shell\tCtrl+Shift+1", first);
-    const tenth = try buildDropdownProfileLabel(alloc, &profile, 9);
-    defer alloc.free(tenth);
-    try std.testing.expectEqualStrings("Q&&A shell", tenth);
+    const label = try buildDropdownProfileLabel(alloc, &profile);
+    defer alloc.free(label);
+    try std.testing.expectEqualStrings("Q&&A shell", label);
 }
 
 test "win32 buttonLabelRightInset reserves slot and target badge space" {
@@ -13475,7 +13504,7 @@ const PaletteCapacityTest = struct {
         host.profiles_complete = true;
 
         // A full recent-action list, of distinct commands the palette lists
-        // (`catalog.listsAction`: not `open_config:new_window`).
+        // (`catalog.listsAction`).
         const snap = host.paletteSnapshot();
         defer app.palette_mru = @splat(null);
         var recent: usize = 0;
@@ -13815,6 +13844,55 @@ test "win32 moveTab immediately lays out focused tabs and updates numbered label
                     }
                 }
             }
+        }
+    }.body);
+}
+
+test "win32 the tab strip's own keys keep the keyboard on the strip" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try win32.runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: win32.WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.use_integrated_titlebar = true;
+            try app.createWindow(default_title);
+            const first = fixture.newest();
+            const host = first.host.?;
+            for (0..2) |_| app.activateSurface(try app.createWindowSurface(&app.config, default_title, .{ .host_id = first.host_id }));
+            try std.testing.expect(host.activateTabIndex(0));
+            const button = host.tabs.items[0].button_hwnd.?;
+
+            var keys = @as([256]u8, @splat(0));
+            keys[c.VK_CONTROL] = 0x80;
+            const keyboard = win32_input.TestingKeyboard.pin(&keys);
+            defer keyboard.release();
+            // The second Home finds the tab at the edge and moves nothing.
+            _ = sys.SetFocus(button);
+            for ([_]WPARAM{ c.VK_RIGHT, c.VK_END, c.VK_LEFT, c.VK_HOME, c.VK_HOME }, [_]usize{ 1, 2, 1, 0, 0 }) |key, index| {
+                _ = sys.SendMessageW(button, c.WM_KEYDOWN, key, 0);
+                try std.testing.expectEqual(@as(?HWND, button), host.tabs.items[index].button_hwnd);
+                try std.testing.expectEqual(@as(?HWND, button), sys.GetFocus());
+            }
+
+            // Ctrl+Space on another tab does not activate it.
+            const other = host.tabs.items[1].button_hwnd.?;
+            _ = sys.SetFocus(other);
+            _ = sys.SendMessageW(other, c.WM_KEYDOWN, c.VK_SPACE, 0);
+            _ = sys.SendMessageW(other, c.WM_KEYUP, c.VK_SPACE, 0);
+            try std.testing.expectEqual(@as(usize, 0), host.active_tab);
+
+            // Delete closes the active tab, and its repeat closes no other.
+            keyboard.set(&(@as([256]u8, @splat(0))));
+            _ = sys.SetFocus(button);
+            fixture.core_app.deleteSurface(first);
+            _ = sys.SendMessageW(button, c.WM_KEYDOWN, c.VK_DELETE, 0);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
+            const next = host.tabs.items[host.active_tab].button_hwnd.?;
+            try std.testing.expectEqual(@as(?HWND, next), sys.GetFocus());
+            _ = sys.SendMessageW(next, c.WM_KEYDOWN, c.VK_DELETE, c.KF_REPEAT);
+            try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
         }
     }.body);
 }

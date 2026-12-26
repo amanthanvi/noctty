@@ -347,7 +347,10 @@ Each item names an area file and the paths and symbols its entries cover.
   `Host.closing`), quit teardown (`destroyAllWindows`,
   `App.destroyPaneOf`, both in `win32/app.zig`; host and surface lookups in
   `win32/registry.zig`), focus after a close, shell reducer effects,
-  local and structural undo/redo (`win32_undo.zig`,
+  local and structural undo/redo (tab close rollback in
+  `src/apprt/win32/host.zig` `Host.redoClosedTabEntry`, app-level redo
+  and `activateSurfaceNoFocus` in `win32/app.zig`, `Surface.presentWindow`
+  in `win32/terminal_window.zig`, `win32_undo.zig`,
   `win32_structural_history.zig`, `undo-timeout`, split undo and redo through
   the shell model: `Host.applyCommittedSplitHistory`), moving a tab to a new
   window or another window (tab tear-off: `App.moveTabToWindow`,
@@ -527,7 +530,10 @@ Each item names an area file and the paths and symbols its entries cover.
   UIA (a tab's name: `uiaName` and `Key.sameUiaName` in
   `win32/tab_label.zig`).
 - [config.md](config.md): config loading and reload outside
-  the Settings window: the config file reader (`cli/args.zig` `LineIterator`,
+  the Settings window: home-relative paths (`Path.isHomeRelative`,
+  `Path.expand` in `src/config/path.zig`, theme `expandHome` and
+  `WorkingDirectory.finalize` in `src/config/Config.zig`), the config file
+  reader (`cli/args.zig` `LineIterator`,
   `streamDelimiterEnding`, `parseIntoField`, `ProfileMap`,
   `Config.file_read_buffer_len`), a `command-palette-entry` action and the
   tagged-union parse it takes (`parseTaggedUnion`), Windows environment
@@ -552,10 +558,15 @@ Each item names an area file and the paths and symbols its entries cover.
   the config file, adding config keys.
 - [app-lifecycle.md](app-lifecycle.md): `App.init` and
   startup stalls, a cold `--launch-layout` (`App.startup_launch_layout`,
-  `forgetLaunchLayout`), startup attempts and safe mode, session state
+  `forgetLaunchLayout`), a forwarded layout (`openForwardedStartupLayout`,
+  `openFailedLayoutWindow` and `launchNamedLayout` in `src/apprt/win32/app.zig`,
+  `primarySurface` and `newWindowSource` in `src/apprt/win32/registry.zig`),
+  startup attempts and safe mode, session state
   (capture, restore, owner lock and quarantine: `win32/session.zig`) and
   state-file schemas, IPC and single instance (`win32/ipc_server.zig`), AUMID
-  and portable identity, the jump list, toasts and desktop notifications
+  and portable identity, the jump list (`src/apprt/win32_jump_list.zig`,
+  `applyPendingState`, `clampMergedEvents`, `alreadyObserved` and
+  `oldestEventIndex`), toasts and desktop notifications
   (`win32/notifications.zig`: their tab attribution, tags and history
   removal, `Notifications.show`, `seen`, `panesChanged` and `flush`, what a
   click presents, `Notifications.click`, the App's `notificationPanes`

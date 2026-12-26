@@ -459,6 +459,11 @@ pub const Surface = struct {
     size: apprt.SurfaceSize = .{ .width = 800, .height = 600 },
     cursor_pos: apprt.CursorPos = .{ .x = -1, .y = -1 },
     right_press_consumed: bool = false,
+    /// A press took the mouse capture and no release has given it back.
+    mouse_captured: bool = false,
+    /// The capture went elsewhere with a button down, and the core has not had
+    /// the release yet (`releaseLostButtons`).
+    mouse_release_owed: bool = false,
     title: ?[:0]const u8 = null,
     title_override: ?[:0]const u8 = null,
     tab_title_override: ?[:0]const u8 = null,
@@ -2545,7 +2550,7 @@ pub const Surface = struct {
                 try surface.core_surface.handleMessage(.{ .window_visibility = visible });
                 var message: MSG = undefined;
                 if (sys.PeekMessageW(&message, surface.host.?.hwnd, c.WM_WINHOSTTY_CONSOLE_VISIBILITY, c.WM_WINHOSTTY_CONSOLE_VISIBILITY, c.PM_REMOVE) == 0) return error.MissingVisibilityRequest;
-                applyConsoleWindowVisibility(message.hwnd, message.wParam != 0);
+                applyConsoleWindowVisibility(message.hwnd.?, message.wParam != 0);
             }
             fn drain(owner_hwnd: HWND) void {
                 var message: MSG = undefined;
@@ -3302,10 +3307,11 @@ pub const Surface = struct {
             255,
             c.LWA_ALPHA | c.LWA_COLORKEY,
         ) == 0) {
+            const err = std.os.windows.GetLastError();
             _ = sys.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
             _ = sys.DestroyWindow(hwnd);
             self.quick_select_hwnd = null;
-            return windows.unexpectedError(std.os.windows.GetLastError());
+            return windows.unexpectedError(err);
         }
     }
 
@@ -3499,9 +3505,8 @@ pub const Surface = struct {
         // Checking here, at the moment of use, is the only point where "what
         // the user sees" and "what we act on" can be compared.
         if (!self.quickSelectTargetUnchanged(session, index)) {
-            log.warn("quick select target changed under the overlay; ignoring", .{});
             self.closeQuickSelect(true);
-            return;
+            return error.QuickSelectTargetChanged;
         }
 
         // Outside WSL, `/c/x` opens as `C:\x`, as a Ctrl+click on it does.
@@ -3637,7 +3642,10 @@ pub const Surface = struct {
             0,
             c.LWA_ALPHA | c.LWA_COLORKEY,
         ) == 0) {
-            return lastError();
+            const err = lastError();
+            _ = sys.DestroyWindow(scrollbar_hwnd);
+            self.scrollbar_hwnd = null;
+            return err;
         }
         self.scrollbar_uia_provider = self.createChromeUiaProvider(scrollbar_hwnd, .{
             .ctx = @ptrCast(self),
@@ -4005,7 +4013,9 @@ pub const Surface = struct {
             self.scrollbarHoverWidthPx(),
             lParam,
         );
-        if (proxy.over_band or self.scrollbar_state.dragging) {
+        // The band is not the bar's while a button pressed in the terminal
+        // holds the mouse: the selection it drags goes on under it.
+        if (self.scrollbar_state.dragging or (proxy.over_band and sys.GetCapture() != hwnd)) {
             self.handleScrollbarMouseMoveLocal(hwnd, proxy.local_x, proxy.local_y);
             return true;
         }
@@ -4031,12 +4041,14 @@ pub const Surface = struct {
         );
         return switch (msg) {
             c.WM_LBUTTONDOWN => blk: {
-                if (!proxy.over_band) break :blk false;
+                // As for a move: a button pressed in the terminal keeps it.
+                if (!proxy.over_band or sys.GetCapture() == hwnd) break :blk false;
                 self.handleScrollbarLeftButtonDownLocal(hwnd, proxy.local_x, proxy.local_y);
                 break :blk true;
             },
             c.WM_LBUTTONUP => blk: {
-                if (!self.scrollbar_state.dragging and !proxy.over_band) break :blk false;
+                // Any other release over the band ends a press in the terminal.
+                if (!self.scrollbar_state.dragging) break :blk false;
                 self.handleScrollbarLeftButtonUpLocal(proxy.local_x, proxy.local_y);
                 break :blk true;
             },
@@ -4730,6 +4742,11 @@ pub const Surface = struct {
         const button = mouseButtonFromMessage(msg) orelse return true;
         const state = mouseButtonStateFromMessage(msg) orelse return true;
         const mods = mouseModsFromWParam(wParam);
+        self.releaseLostButtons();
+        if (state == .release) {
+            self.releaseMouseCapture(wParam);
+            if (!self.coreHoldsButton(button)) return true;
+        }
 
         self.cursor_pos = cursorPosFromLParam(lParam);
         if (state == .press) {
@@ -4740,9 +4757,8 @@ pub const Surface = struct {
             if (self.hwnd) |hwnd| {
                 _ = sys.SetFocus(hwnd);
                 _ = sys.SetCapture(hwnd);
+                self.mouse_captured = true;
             }
-        } else {
-            _ = sys.ReleaseCapture();
         }
 
         self.core_surface.cursorPosCallback(self.cursor_pos, mods) catch |err| {
@@ -4768,6 +4784,11 @@ pub const Surface = struct {
             else => return,
         };
         const mods = mouseModsFromWParam(wParam);
+        self.releaseLostButtons();
+        if (state == .release) {
+            self.releaseMouseCapture(wParam);
+            if (!self.coreHoldsButton(button)) return;
+        }
 
         self.cursor_pos = cursorPosFromLParam(lParam);
         if (state == .press) {
@@ -4775,9 +4796,8 @@ pub const Surface = struct {
             if (self.hwnd) |h| {
                 _ = sys.SetFocus(h);
                 _ = sys.SetCapture(h);
+                self.mouse_captured = true;
             }
-        } else {
-            _ = sys.ReleaseCapture();
         }
 
         self.core_surface.cursorPosCallback(self.cursor_pos, mods) catch |err| {
@@ -4786,6 +4806,61 @@ pub const Surface = struct {
         _ = self.core_surface.mouseButtonCallback(state, button, mods) catch |err| {
             log.err("win32 xbutton callback failed err={} button={} state={}", .{ err, button, state });
         };
+    }
+
+    /// Give back the capture a press took, unless `wParam` says that another
+    /// button is still down: its drag goes on, and its release needs it.
+    fn releaseMouseCapture(self: *Surface, wParam: WPARAM) void {
+        const buttons = c.MK_LBUTTON | c.MK_RBUTTON | c.MK_MBUTTON | c.MK_XBUTTON1 | c.MK_XBUTTON2;
+        if (!self.mouse_captured or (wParam & buttons) != 0) return;
+        self.mouse_captured = false;
+        _ = sys.ReleaseCapture();
+    }
+
+    /// Whether the core has a press of `button` and no release. The release of
+    /// a button it does not hold has reached it already (`releaseLostButtons`),
+    /// or belongs to a scrollbar drag that ended before it: the bar went away
+    /// (`setScrollbar`), or another window took the capture.
+    fn coreHoldsButton(self: *const Surface, button: input.MouseButton) bool {
+        return self.core_surface.mouse.click_state[@intCast(@backingInt(button))] == .press;
+    }
+
+    /// Something else took the mouse capture while a button was down: quick
+    /// select's overlay, another application, or the end of a scrollbar drag.
+    /// The release can go elsewhere too, so the core is owed one, or it would
+    /// go on dragging with no button down. Not from here: this can run in a
+    /// sent message while the core holds the renderer mutex on this thread (its
+    /// copy path holds it across `EmptyClipboard`, which lets those in), and a
+    /// release takes that mutex.
+    pub fn mouseCaptureLost(self: *Surface) void {
+        if (!self.mouse_captured) return;
+        self.mouse_captured = false;
+        self.mouse_release_owed = true;
+        if (self.hwnd) |hwnd| _ = sys.PostMessageW(hwnd, c.WM_WINHOSTTY_CAPTURE_LOST, 0, 0);
+    }
+
+    /// Give the core the release of every button it holds, if a lost capture
+    /// owes it one. Runs from the message loop, or ahead of the next button
+    /// message when that comes first.
+    pub fn releaseLostButtons(self: *Surface) void {
+        if (!self.mouse_release_owed) return;
+        self.mouse_release_owed = false;
+        if (!self.core_initialized) return;
+        // The press was cut short, so its release is no click: it opens no
+        // link, leaves the cursor of a prompt where it is, and the next press
+        // does not count from it.
+        const mouse = &self.core_surface.mouse;
+        const over_link = mouse.over_link;
+        mouse.over_link = false;
+        defer mouse.over_link = over_link;
+        mouse.left_click_count = 0;
+        for (0..mouse.click_state.len) |i| {
+            const button: input.MouseButton = @fromBackingInt(@intCast(i));
+            if (!self.coreHoldsButton(button)) continue;
+            _ = self.core_surface.mouseButtonCallback(.release, button, mouse.mods) catch |err| {
+                log.err("win32 mouse release on capture loss failed err={} button={}", .{ err, button });
+            };
+        }
     }
 
     pub fn wheelNormalizationContext(self: *const Surface) WheelNormalizationContext {
@@ -5125,6 +5200,7 @@ pub const Surface = struct {
             self.clearScrollbarMarkers();
         }
         if (!self.scrollbarScrollable()) {
+            if (self.scrollbar_state.dragging) _ = sys.ReleaseCapture();
             self.scrollbar_state = .{};
         } else {
             const now_ms = sys.GetTickCount64();
@@ -5477,10 +5553,9 @@ pub const Surface = struct {
     /// without HTML support) read the fallback.
     ///
     /// If `plain` is provided (core passes both `text/html` and
-    /// `text/plain` when the action is, say, `copy_on_select`), we
-    /// use it verbatim. Otherwise (e.g. explicit
-    /// `copy_to_clipboard:html` which only provides `text/html`),
-    /// we synthesize a plain fallback by stripping HTML tags so
+    /// `text/plain` for a copy of the selection), we use it verbatim.
+    /// Otherwise (a program that wrote `text/html` alone), we
+    /// synthesize a plain fallback by stripping HTML tags so
     /// Notepad etc. get readable text instead of raw markup.
     pub fn writeClipboardHtml(self: *const Surface, html: []const u8, plain: ?[]const u8) !void {
         if (comptime builtin.is_test) return self.writeTestClipboard(html, plain);
@@ -5746,6 +5821,111 @@ test "win32 scrollbar UIA range clamps value and exposes viewport bounds" {
     try std.testing.expectEqual(@as(f64, 80), range.maximum);
     try std.testing.expectEqual(@as(f64, 20), range.large_change);
     try std.testing.expectEqual(@as(f64, 1), range.small_change);
+}
+
+test "win32 a pane that loses the mouse capture gives its core the release" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            try fixture.app.createWindow(default_title);
+            const surface = fixture.newest();
+
+            // What a release reads of the core, which this window's never
+            // started: its teardown must not stop it.
+            const core = &surface.core_surface;
+            var mutex: rendererpkg.StateMutex = .{};
+            core.io.terminal = try terminal.Terminal.init(std.testing.io, std.testing.allocator, .{ .cols = 10, .rows = 10 });
+            defer core.io.terminal.deinit(std.testing.allocator);
+            core.renderer_state = .{ .mutex = &mutex, .terminal = &core.io.terminal };
+            core.mouse = .{};
+            core.inspector = null;
+            core.selection_scroll_active = false;
+            core.config.copy_on_select = .none;
+            core.config.mouse_reporting = false;
+            core.config.mouse_shift_capture = .never;
+            surface.core_initialized = true;
+            defer surface.core_initialized = false;
+
+            // A drag, which another button's release leaves its capture.
+            const left: usize = @intCast(@backingInt(input.MouseButton.left));
+            core.mouse.click_state[left] = .press;
+            core.mouse.left_click_count = 1;
+            _ = sys.SetCapture(surface.hwnd.?);
+            defer _ = sys.ReleaseCapture();
+            surface.mouse_captured = true;
+            _ = surface.handleMouseButton(c.WM_RBUTTONUP, c.MK_LBUTTON, 0);
+            try std.testing.expectEqual(surface.hwnd, sys.GetCapture());
+            // So does another button's press, which takes it again.
+            _ = sys.SendMessageW(surface.hwnd.?, c.WM_CAPTURECHANGED, 0, @bitCast(@intFromPtr(surface.hwnd.?)));
+            try std.testing.expect(surface.mouse_captured);
+
+            // Then the capture goes to another window, as when quick select
+            // opens. The core may be holding its mutex just then, so the
+            // release waits for the message loop.
+            const other = surface.host.?.hwnd.?;
+            _ = sys.SetCapture(other);
+            try std.testing.expectEqual(input.MouseButtonState.press, core.mouse.click_state[left]);
+            var msg: MSG = undefined;
+            const lost = c.WM_WINHOSTTY_CAPTURE_LOST;
+            try std.testing.expect(sys.PeekMessageW(&msg, surface.hwnd, lost, lost, c.PM_REMOVE) != 0);
+            _ = sys.DispatchMessageW(&msg);
+            try std.testing.expectEqual(input.MouseButtonState.release, core.mouse.click_state[left]);
+
+            // The button's own release can come before that message, and is
+            // then no click either.
+            core.mouse.click_state[left] = .press;
+            core.mouse.left_click_count = 1;
+            _ = sys.SetCapture(surface.hwnd.?);
+            surface.mouse_captured = true;
+            _ = sys.SetCapture(other);
+            _ = surface.handleMouseButton(c.WM_LBUTTONUP, 0, 0);
+            try std.testing.expectEqual(input.MouseButtonState.release, core.mouse.click_state[left]);
+            try std.testing.expectEqual(0, core.mouse.left_click_count);
+            try std.testing.expectEqual(@as(?HWND, other), sys.GetCapture());
+        }
+    }.body);
+}
+
+test "win32 a drag from the terminal keeps the mouse over the scrollbar band" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            try fixture.app.createWindow(default_title);
+            const surface = fixture.newest();
+            const hwnd = surface.hwnd.?;
+            surface.window_visible = true;
+            surface.placement.rect = .{ .left = 0, .top = 0, .right = 400, .bottom = 300 };
+            surface.placement.rect_known = true;
+            surface.scrollbar = .{ .total = 100, .offset = 80, .len = 20 };
+            defer surface.scrollbar = .zero;
+            const over_band: LPARAM = (10 << 16) | 399;
+
+            // The capture a press in the terminal takes.
+            _ = sys.SetCapture(hwnd);
+            defer _ = sys.ReleaseCapture();
+            try std.testing.expect(!surface.handleScrollbarProxyMouseMove(hwnd, over_band));
+            try std.testing.expect(!surface.handleScrollbarProxyButton(hwnd, c.WM_LBUTTONDOWN, over_band));
+            try std.testing.expect(!surface.handleScrollbarProxyButton(hwnd, c.WM_LBUTTONUP, over_band));
+
+            // With no button down the band is the scrollbar's.
+            _ = sys.ReleaseCapture();
+            surface.placement.visible = false; // So that no bar window is made.
+            try std.testing.expect(surface.handleScrollbarProxyMouseMove(hwnd, over_band));
+            try std.testing.expect(surface.handleScrollbarProxyButton(hwnd, c.WM_LBUTTONDOWN, over_band));
+
+            // A bar that goes away under its own drag lets go of the mouse.
+            _ = sys.SetCapture(hwnd);
+            surface.scrollbar_state.dragging = true;
+            try surface.setScrollbar(.{ .total = 20, .offset = 0, .len = 20 });
+            try std.testing.expectEqual(@as(?HWND, null), sys.GetCapture());
+        }
+    }.body);
 }
 
 test "win32 a committed Restart Manager close keeps every window through WM_CLOSE and quits them from the message loop" {

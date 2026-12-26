@@ -396,7 +396,27 @@ pub fn sendNewWindowIpc(
     arguments: ?[]const [:0]const u8,
     response_timeout_ms: u64,
 ) !bool {
-    return sendNewWindowIpcGranting(alloc, pipe_name, elevated, arguments, response_timeout_ms, null);
+    const pipe = connectToIpcPipe(alloc, pipe_name, elevated) catch |err| switch (err) {
+        error.FileNotFound, error.UntrustedIpcServer => return false,
+        // No instance we are allowed to talk to. Report "not forwarded" so
+        // the caller starts a local instance instead of aborting startup.
+        error.PipeUnreachable => {
+            log.info(
+                "single-instance pipe exists but is not accessible to this token; starting a local instance",
+                .{},
+            );
+            return false;
+        },
+        error.PipeBusy => return error.IPCFailed,
+        else => return err,
+    };
+    defer _ = windows.CloseHandle(pipe);
+
+    const request = try win32_ipc.encodeNewWindowRequest(alloc, arguments);
+    defer alloc.free(request);
+
+    try win32_ipc.writeAll(.{ .handle = pipe }, request);
+    return try win32_ipc.readAckWithTimeout(pipe, response_timeout_ms);
 }
 
 /// Lets a process take the foreground (`AllowSetForegroundWindow`); false
@@ -421,42 +441,46 @@ fn grantForegroundToPipeServer(pipe: windows.HANDLE, grant: ForegroundGrant) voi
         log.info("forwarded toast click: Windows did not let pid={d} take the foreground", .{server_process_id});
 }
 
-/// `sendNewWindowIpc`, first granting the receiver the foreground when
-/// `grant` is set (a forwarded toast click: COM gave the foreground right to
-/// this process, which is about to exit, not to the one that shows the tab).
-fn sendNewWindowIpcGranting(
+/// Ask for a UI round trip before offering any executable work. A worker
+/// or UI that stalls here, or an older server that rejects the probe, owns
+/// nothing. Automation verbs continue to use their original single frame.
+fn sendStartupRequest(
     alloc: Allocator,
     pipe_name: [:0]const u16,
     elevated: bool,
-    arguments: ?[]const [:0]const u8,
-    response_timeout_ms: u64,
+    request: []u8,
+    timeout_ms: u64,
     grant: ?ForegroundGrant,
 ) !bool {
     const pipe = connectToIpcPipe(alloc, pipe_name, elevated) catch |err| switch (err) {
-        error.FileNotFound, error.UntrustedIpcServer => return false,
-        // No instance we are allowed to talk to. Report "not forwarded" so
-        // the caller starts a local instance instead of aborting startup.
-        error.PipeUnreachable => {
-            log.info(
-                "single-instance pipe exists but is not accessible to this token; starting a local instance",
-                .{},
-            );
-            return false;
-        },
-        error.PipeBusy => return error.IPCFailed,
+        // No bytes sent. If the pipe is still occupied when we try to claim
+        // the name, startIpcServer can retry once, even after PipeBusy.
+        error.FileNotFound, error.UntrustedIpcServer, error.PipeUnreachable, error.PipeBusy => return false,
         else => return err,
     };
     defer _ = windows.CloseHandle(pipe);
-
-    // Before the request: the receiver presents the window as soon as it
-    // reads it.
     if (grant) |allow| grantForegroundToPipeServer(pipe, allow);
 
-    const request = try win32_ipc.encodeNewWindowRequest(alloc, arguments);
-    defer alloc.free(request);
+    return forwardStartupOnPipe(pipe, request, timeout_ms);
+}
 
+fn forwardStartupOnPipe(pipe: windows.HANDLE, request: []const u8, timeout_ms: u64) !bool {
+    try win32_ipc.writeAll(.{ .handle = pipe }, &win32_ipc.startup_probe);
+    _ = try win32_ipc.readAckWithTimeout(pipe, timeout_ms);
+    // A partial frame cannot be decoded. Once the whole frame is sent,
+    // however, the primary owns it until it explicitly declines the work.
     try win32_ipc.writeAll(.{ .handle = pipe }, request);
-    return try win32_ipc.readAckWithTimeout(pipe, response_timeout_ms);
+    return startupRequestOwned(pipe, timeout_ms);
+}
+
+fn startupRequestOwned(pipe: windows.HANDLE, timeout_ms: u64) !bool {
+    return win32_ipc.readAckWithTimeout(pipe, timeout_ms) catch |err| switch (err) {
+        error.IPCFailed => return error.IPCFailed, // Explicit refusal before enqueue.
+        else => owned: {
+            log.warn("win32 startup request delivered but reply unavailable err={}", .{err});
+            break :owned true;
+        },
+    };
 }
 
 pub fn sendListWindowsIpc(
@@ -968,13 +992,9 @@ fn trySendStartupLaunchLayoutIpc(
         .name => |name| name,
     };
     win32_ipc.validateLaunchLayoutName(layout_name) catch return false;
-    return try sendLaunchLayoutIpc(
-        alloc,
-        pipe_name,
-        elevated,
-        layout_name,
-        win32_ipc.automation_response_timeout_ms,
-    );
+    const encoded = try win32_ipc.encodeLaunchLayoutRequest(alloc, layout_name, std.math.maxInt(u64));
+    defer alloc.free(encoded);
+    return try sendStartupRequest(alloc, pipe_name, elevated, encoded, win32_ipc.automation_response_timeout_ms, null);
 }
 
 const LaunchLayoutIpcArgument = union(enum) {
@@ -1405,8 +1425,8 @@ fn createIpcServerPipe(
 ///
 /// The first instance is claimed by `startIpcServer` rather than here,
 /// because the claim RESULT is a startup decision: losing it means another
-/// instance already owns this integrity-scoped name, and the loser retries
-/// its startup forward instead of listening. `security_arg` owns the
+/// instance already owns this integrity-scoped name, and the loser forwards
+/// its startup there, or runs without a server. `security_arg` owns the
 /// descriptor every instance is created with and is released here, and so is
 /// `io_event`, the manual-reset event every connect, read and write on an
 /// instance completes on. `stopIpcServer` sets `stop_event`, which ends any
@@ -1511,10 +1531,8 @@ fn handleIpcClient(app: *App, pipe: win32_ipc.Pipe) !void {
     };
 
     switch (kind) {
-        .new_window => handleNewWindowIpcClient(app, pipe) catch |err| {
-            log.warn("failed to process win32 new-window IPC request err={}", .{err});
-            try win32_ipc.writeAck(pipe, false);
-        },
+        .startup_probe => try handleStartupIpcClient(app, pipe),
+        .new_window => try acknowledgeWindowRequest(pipe, enqueueNewWindow(app, pipe)),
         .list_windows, .list_windows_timed => handleListWindowsIpcClient(
             app,
             pipe,
@@ -1578,25 +1596,59 @@ fn handleIpcClient(app: *App, pipe: win32_ipc.Pipe) !void {
     }
 }
 
-fn handleNewWindowIpcClient(app: *App, pipe: win32_ipc.Pipe) !void {
+fn handleStartupIpcClient(app: *App, pipe: win32_ipc.Pipe) !void {
+    // The probe has no side effects even if the client is already gone.
+    _ = requestWindowList(app, app.core_app.alloc, std.math.maxInt(u64), true) catch {
+        return win32_ipc.writeAck(pipe, false);
+    };
+    try win32_ipc.writeAck(pipe, true);
+    const kind = win32_ipc.decodeRequestKind(pipe) catch return win32_ipc.writeAck(pipe, false);
+    switch (kind) {
+        .new_window => try acknowledgeWindowRequest(pipe, enqueueNewWindow(app, pipe)),
+        .launch_layout_timed => try acknowledgeWindowRequest(pipe, acceptStartupLayout(app, pipe)),
+        else => try win32_ipc.writeAck(pipe, false),
+    }
+}
+
+fn acceptStartupLayout(app: *App, pipe: win32_ipc.Pipe) !void {
+    const alloc = app.core_app.alloc;
+    const payload = try win32_ipc.decodeLaunchLayoutPayload(alloc, pipe, true);
+    errdefer alloc.free(payload.name);
+    // After a successful probe, a layout is a window launch. Once queued
+    // it must survive a delayed UI tick, even after the sender has exited.
+    if (!pushIpcMailboxMessage(app, .{ .new_window = .{ .startup_layout = payload.name } }))
+        return error.IPCFailed;
+}
+
+/// Only a failure before ownership transfers warrants a negative reply.
+/// Never convert a failed success write into a second, negative ack.
+fn acknowledgeWindowRequest(pipe: win32_ipc.Pipe, result: anyerror!void) !void {
+    result catch |err| {
+        log.warn("declined win32 window IPC request err={}", .{err});
+        return win32_ipc.writeAck(pipe, false);
+    };
+    try win32_ipc.writeAck(pipe, true);
+}
+
+fn enqueueNewWindow(app: *App, pipe: win32_ipc.Pipe) !void {
     const arguments = try win32_ipc.decodeNewWindowPayload(app.core_app.alloc, pipe);
-    errdefer win32_ipc.freeOwnedArguments(app.core_app.alloc, arguments);
 
     // Reject policy-invalid requests before the success ACK. The UI-thread
     // path repeats the same checks as defense in depth, but acknowledging
     // here first would make +new-window exit successfully without creating a
     // window.
     if (!newWindowIpcArgumentsAccepted(arguments)) {
-        try win32_ipc.writeAck(pipe, false);
         win32_ipc.freeOwnedArguments(app.core_app.alloc, arguments);
-        return;
+        return error.ForbiddenForwardedArgument;
     }
 
     if (!pushIpcMailboxMessage(app, .{ .new_window = .{ .arguments = arguments } })) {
+        win32_ipc.freeOwnedArguments(app.core_app.alloc, arguments);
         return error.IPCFailed;
     }
 
-    try win32_ipc.writeAck(pipe, true);
+    // The mailbox owns the arguments now, also when the client has left and
+    // the ack fails.
 }
 
 fn newWindowIpcArgumentsAccepted(arguments: ?[]const [:0]const u8) bool {
@@ -1610,11 +1662,8 @@ fn newWindowIpcArgumentsAccepted(arguments: ?[]const [:0]const u8) bool {
 
 fn handleListWindowsIpcClient(app: *App, pipe: win32_ipc.Pipe, timed: bool) !void {
     const deadline_ms = try win32_ipc.decodeListWindowsDeadline(pipe, timed);
-    const json = try requestAutomationWindowListJson(
-        app,
-        app.core_app.alloc,
-        deadline_ms,
-    );
+    const json = try requestWindowList(app, app.core_app.alloc, deadline_ms, false) orelse
+        return error.IPCFailed;
     defer app.core_app.alloc.free(json);
     try win32_ipc.writeDataResponse(pipe, true, json);
 }
@@ -1774,11 +1823,12 @@ fn pushIpcMailboxMessage(app: *App, message: CoreApp.Message) bool {
     return mailbox.push(message, .{ .ns = win32_ipc.io_timeout_ms * std.time.ns_per_ms }) != 0;
 }
 
-fn requestAutomationWindowListJson(
+fn requestWindowList(
     app: *App,
     alloc: Allocator,
     client_deadline_ms: u64,
-) ![]u8 {
+    probe_only: bool,
+) !?[]u8 {
     const request = try CoreApp.Message.AutomationWindowListRequest.create(
         alloc,
         serverAutomationDeadline(client_deadline_ms),
@@ -1786,6 +1836,7 @@ fn requestAutomationWindowListJson(
     );
     defer request.release();
     request.retain(); // Mailbox-consumer ownership.
+    request.probe_only = probe_only;
     if (!pushIpcMailboxMessage(app, .{ .automation_window_list = request })) {
         request.release();
         return error.IPCFailed;
@@ -1793,7 +1844,7 @@ fn requestAutomationWindowListJson(
 
     try waitForAutomationCompletion(app, &request.lifecycle);
     if (request.err) |err| return err;
-    return request.takeResult() orelse error.IPCFailed;
+    return request.takeResult();
 }
 
 fn requestAutomationAction(
@@ -1928,11 +1979,13 @@ pub fn tryForwardStartupToExistingInstance(self: *App) !bool {
     if (self.toast_activated) {
         const launch_z = try coldToastForwardArgument(self.core_app.alloc, self.cold_toast_activation);
         defer self.core_app.alloc.free(launch_z);
-        return try sendNewWindowIpcGranting(
+        const encoded = try win32_ipc.encodeNewWindowRequest(self.core_app.alloc, &.{launch_z});
+        defer self.core_app.alloc.free(encoded);
+        return try sendStartupRequest(
             self.core_app.alloc,
             pipe_name,
             self.is_elevated,
-            &.{launch_z},
+            encoded,
             win32_ipc.automation_response_timeout_ms,
             allowSetForegroundWindow,
         );
@@ -1944,18 +1997,23 @@ pub fn tryForwardStartupToExistingInstance(self: *App) !bool {
     );
     defer win32_ipc.freeOwnedArguments(self.core_app.alloc, arguments);
 
-    return try sendNewWindowIpc(
+    const encoded = try win32_ipc.encodeNewWindowRequest(self.core_app.alloc, arguments);
+    defer self.core_app.alloc.free(encoded);
+    return try sendStartupRequest(
         self.core_app.alloc,
         pipe_name,
         self.is_elevated,
-        arguments,
+        encoded,
         win32_ipc.automation_response_timeout_ms,
+        null,
     );
 }
 
 /// Start the IPC server. Returns true only when a lost first-instance race
-/// was resolved by forwarding this startup to the process that won it.
-pub fn startIpcServer(self: *App) !bool {
+/// was resolved by forwarding this startup to the process that won it, which
+/// `may_forward` allows after a missing or busy endpoint. A refusal or a
+/// failed probe goes directly to local startup.
+pub fn startIpcServer(self: *App, may_forward: bool) !bool {
     if (self.config.@"single-instance" != .true) return false;
     if (self.ipc_thread != null) return false;
 
@@ -2006,8 +2064,8 @@ pub fn startIpcServer(self: *App) !bool {
     if (first_pipe == windows.INVALID_HANDLE_VALUE) {
         const create_error = std.os.windows.GetLastError();
         if (win32_ipc.isIpcPipeClaimConflict(create_error)) {
-            log.warn("win32 IPC pipe ownership claim failed err={}; retrying startup forward once", .{create_error});
-            const forwarded = tryForwardStartupToExistingInstance(self) catch |err| failed: {
+            log.warn("win32 IPC pipe ownership claim failed err={}", .{create_error});
+            const forwarded = may_forward and tryForwardStartupToExistingInstance(self) catch |err| failed: {
                 log.warn("win32 IPC retry forward failed err={}", .{err});
                 break :failed false;
             };
@@ -2846,15 +2904,10 @@ test "win32 IPC client authenticates the connected pipe descriptor" {
     try std.testing.expect(server != windows.INVALID_HANDLE_VALUE);
     defer _ = windows.CloseHandle(server);
 
-    // `connectToIpcPipe` performs the authentication itself, so connecting
-    // to OUR OWN server succeeding is what proves the check ran and passed
-    // rather than being skipped: if the SID comparison were broken in the
-    // "reject" direction this returns `error.PipeUnreachable` instead.
+    // Our own server passes the authentication `connectToIpcPipe` performs.
     const client = try connectToIpcPipe(alloc, pipe_name, false);
     defer _ = windows.CloseHandle(client);
 
-    // And directly, so a future refactor that drops the call site still
-    // fails a test rather than silently disabling the check.
     try std.testing.expect(ipcPipeServerIsTrusted(client));
 
     // The comparison operates on a real, well-formed SID rather than an
@@ -2879,12 +2932,40 @@ test "win32 IPC client authenticates the connected pipe descriptor" {
     // would make the `>=` comparison vacuous.
     try std.testing.expect(rid >= c.SECURITY_MANDATORY_LOW_RID);
 
-    // NOTE: the REJECT directions cannot be exercised here. A foreign-user
-    // server needs a second local account, and a lower-integrity server
-    // needs a medium process while this suite runs elevated; neither is
-    // creatable from a test. Both are argued from the fail-closed structure
-    // of `ipcPipeServerIsTrusted` (every error path returns false, and the
-    // final comparison is `server_rid >= own_rid`), not observed.
+    // A same-user server below our integrity level is refused. A process may
+    // label an object it creates lower than itself, so this one can stand in
+    // for a low-integrity squatter on the name.
+    var user_sid: ?[*:0]u16 = null;
+    try std.testing.expect(sys.ConvertSidToStringSidW(@ptrCast(own_sid.ptr), &user_sid) != 0);
+    defer _ = sys.LocalFree(@ptrCast(user_sid.?));
+    var low_sddl_buf: [320]u16 = undefined;
+    const low_sddl = try buildIpcPipeSddl(
+        &low_sddl_buf,
+        std.mem.span(user_sid.?),
+        std.unicode.utf8ToUtf16LeStringLiteral("S-1-16-4096"),
+    );
+    var low_descriptor: ?*anyopaque = null;
+    try std.testing.expect(sys.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        low_sddl.ptr,
+        c.SDDL_REVISION_1,
+        &low_descriptor,
+        null,
+    ) != 0);
+    defer _ = sys.LocalFree(low_descriptor.?);
+    const low_name = try testUniquePipeName(alloc, "lowserver");
+    defer alloc.free(low_name);
+    const low_server = testCreateSecuredPipe(low_name, low_descriptor.?);
+    try std.testing.expect(low_server != windows.INVALID_HANDLE_VALUE);
+    defer _ = windows.CloseHandle(low_server);
+    try std.testing.expectError(error.PipeUnreachable, connectToIpcPipe(alloc, low_name, false));
+    // A client did open it and left: the check refused it, not the open.
+    try std.testing.expectEqual(@as(BOOL, 0), sys.ConnectNamedPipe(low_server, null));
+    try std.testing.expectEqual(windows.Win32Error.NO_DATA, std.os.windows.GetLastError());
+
+    // NOTE: a foreign-user server needs a second local account, which a test
+    // cannot create. That direction is argued from the fail-closed structure
+    // of `ipcPipeServerIsTrusted` (every error path returns false), not
+    // observed.
 }
 
 test "a forwarded toast click passes the foreground to the authenticated receiver before it is sent" {
@@ -2916,9 +2997,9 @@ test "a forwarded toast click passes the foreground to the authenticated receive
 
     const launch: [:0]const u8 = "wgh://activate?surface=9&pid=77&action=focus";
     // The test server never answers, so the send ends at its ack timeout.
-    _ = sendNewWindowIpcGranting(alloc, pipe_name, false, &.{launch}, 50, Grant.allow) catch |err| {
-        try std.testing.expectEqual(error.IpcTimeout, err);
-    };
+    const request = try win32_ipc.encodeNewWindowRequest(alloc, &.{launch});
+    defer alloc.free(request);
+    try std.testing.expectError(error.IpcTimeout, sendStartupRequest(alloc, pipe_name, false, request, 0, Grant.allow));
     // The grant went to the process at the far end of the authenticated
     // pipe (this one, which owns the server end), and nothing had been
     // sent yet.
@@ -2926,7 +3007,7 @@ test "a forwarded toast click passes the foreground to the authenticated receive
     try std.testing.expectEqual(@as(windows.DWORD, 0), Grant.queued_at_grant);
     var queued_after: windows.DWORD = 0;
     try std.testing.expect(sys.PeekNamedPipe(server, null, 0, null, &queued_after, null) != 0);
-    try std.testing.expect(queued_after > 0);
+    try std.testing.expectEqual(win32_ipc.startup_probe.len, queued_after);
 }
 
 test "automation working directory receiver policy mirrors forwarded syntax" {
@@ -3000,9 +3081,10 @@ test "security regression win32 IPC server claims the first pipe instance" {
 }
 
 /// An App holding only the state `startIpcServer` and `stopIpcServer` read,
-/// serving a pipe namespace unique to this process and server. No request in
-/// these tests reaches the core mailbox, so `core_app` carries only the
-/// allocator. Keep the value in place once started: `app` points into it.
+/// serving a pipe namespace unique to this process and server. `core_app`
+/// carries only the allocator: a test whose request reaches the core mailbox
+/// sets the mailbox up itself. Keep the value in place once started: `app`
+/// points into it.
 const TestIpcServer = struct {
     var next_id: std.atomic.Value(u32) = .init(0);
 
@@ -3035,7 +3117,7 @@ const TestIpcServer = struct {
     fn start(self: *TestIpcServer) !void {
         try self.prepare();
         errdefer self.app.config.deinit();
-        try std.testing.expect(!try startIpcServer(&self.app));
+        try std.testing.expect(!try startIpcServer(&self.app, true));
         try std.testing.expect(self.app.ipc_thread != null);
     }
 
@@ -3145,6 +3227,205 @@ test "win32 IPC server replaces an instance whose client left before it was acce
     defer _ = windows.CloseHandle(client);
     try win32_ipc.writeAll(.{ .handle = client }, &.{ 0, 0, 0, 0, 1 });
     try std.testing.expectError(error.IPCFailed, win32_ipc.readAck(client));
+}
+
+test "win32 a new-window request whose client left before the ack keeps its arguments" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var server: TestIpcServer = .{};
+    try server.prepare();
+    defer server.stop();
+    server.app.ui_thread_id = 0; // No UI thread to wake.
+    server.core_app.mailbox = .{};
+
+    const pipe_name = try testUniquePipeName(alloc, "ackless");
+    defer alloc.free(pipe_name);
+    var security = win32_elevation.adoptPipeSecurityDescriptor(try allocIpcPipeSecurityDescriptor());
+    defer security.deinit();
+    const pipe = createIpcServerPipe(pipe_name, security.securityAttributes(), true);
+    try std.testing.expect(pipe != windows.INVALID_HANDLE_VALUE);
+    defer _ = windows.CloseHandle(pipe);
+    const io_event = createIpcServerEvent().?;
+    defer _ = windows.CloseHandle(io_event);
+    const stop_event = createIpcServerEvent().?;
+    defer _ = windows.CloseHandle(stop_event);
+
+    // `+new-window --timeout=0` sends its request and closes the pipe.
+    {
+        const request = try win32_ipc.encodeNewWindowRequest(alloc, &.{"--title=Inbox"});
+        defer alloc.free(request);
+        const client = try connectToIpcPipe(alloc, pipe_name, false);
+        defer _ = windows.CloseHandle(client);
+        try win32_ipc.writeAll(.{ .handle = client }, request);
+    }
+
+    var attempts: usize = 0;
+    try std.testing.expectError(error.EndOfStream, handleIpcClient(&server.app, .{
+        .handle = pipe,
+        .event = io_event,
+        .stop_event = stop_event,
+        .test_ack_attempts = &attempts,
+    }));
+    try std.testing.expectEqual(@as(usize, 1), attempts);
+
+    const message = server.core_app.mailbox.pop(std.testing.io).?;
+    defer message.deinit(alloc);
+    try std.testing.expectEqualStrings("--title=Inbox", message.new_window.arguments.?[0]);
+}
+
+test "win32 startup never offers a launch to an older server or replays a delivered window" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const pipe_name = try testUniquePipeName(alloc, "startup");
+    defer alloc.free(pipe_name);
+    const descriptor = try allocIpcPipeSecurityDescriptor();
+    defer _ = sys.LocalFree(descriptor);
+    const handle = testCreateSecuredPipe(pipe_name, descriptor);
+    try std.testing.expect(handle != windows.INVALID_HANDLE_VALUE);
+    defer _ = windows.CloseHandle(handle);
+    const pipe: win32_ipc.Pipe = .{ .handle = handle };
+    const client = try connectToIpcPipe(alloc, pipe_name, false);
+    defer _ = windows.CloseHandle(client);
+
+    // This client occupies the only instance. No request has been sent,
+    // so a busy endpoint must leave the claim-conflict retry enabled.
+    const window = try win32_ipc.encodeNewWindowRequest(alloc, &.{"--title=Inbox"});
+    defer alloc.free(window);
+    try std.testing.expect(!try sendStartupRequest(alloc, pipe_name, false, window, 0, null));
+
+    // Prebuffer the replies so the test can stop either side at each
+    // protocol boundary. A v1 server knowing only kinds 1..16 rejects 17.
+    const layout = try win32_ipc.encodeLaunchLayoutRequest(alloc, "work", 0);
+    defer alloc.free(layout);
+    try win32_ipc.writeAck(pipe, false);
+    try std.testing.expectError(error.IPCFailed, forwardStartupOnPipe(client, layout, 0));
+    try std.testing.expectEqual(@as(u8, 17), @backingInt(try win32_ipc.decodeRequestKind(pipe)));
+    var byte: [1]u8 = undefined;
+    try std.testing.expectError(error.IpcTimeout, win32_ipc.readExactWithTimeout(handle, &byte, 0));
+
+    // A ready server can read the whole request after the client timeout.
+    // Neither that interval nor the one between enqueue and ack permits a
+    // second window. An explicit refusal permits fallback.
+    var server: TestIpcServer = .{};
+    try server.prepare();
+    defer server.stop();
+    server.app.ui_thread_id = 0;
+    server.core_app.mailbox = .{};
+    try win32_ipc.writeAck(pipe, true);
+    try std.testing.expect(try forwardStartupOnPipe(client, window, 0));
+    try std.testing.expectEqual(win32_ipc.RequestKind.startup_probe, try win32_ipc.decodeRequestKind(pipe));
+    try std.testing.expectEqual(win32_ipc.RequestKind.new_window, try win32_ipc.decodeRequestKind(pipe));
+    try enqueueNewWindow(&server.app, pipe);
+    const message = server.core_app.mailbox.pop(std.testing.io) orelse return error.TestUnexpectedResult;
+    defer message.deinit(alloc);
+    try std.testing.expect(try startupRequestOwned(client, 0));
+    try std.testing.expectEqualStrings("--title=Inbox", message.new_window.arguments.?[0]);
+    try std.testing.expect(server.core_app.mailbox.pop(std.testing.io) == null);
+    try acknowledgeWindowRequest(pipe, {});
+    try std.testing.expect(try win32_ipc.readAck(client));
+    try win32_ipc.writeAck(pipe, false);
+    try std.testing.expectError(error.IPCFailed, startupRequestOwned(client, 0));
+
+    // Stop the server until the production sender has already timed out.
+    // The frame's zero deadline cannot expire a delivered startup layout.
+    try win32_ipc.writeAck(pipe, true);
+    try std.testing.expect(try forwardStartupOnPipe(client, layout, 0));
+    try std.testing.expectEqual(win32_ipc.RequestKind.startup_probe, try win32_ipc.decodeRequestKind(pipe));
+    try std.testing.expectEqual(win32_ipc.RequestKind.launch_layout_timed, try win32_ipc.decodeRequestKind(pipe));
+    try acknowledgeWindowRequest(pipe, acceptStartupLayout(&server.app, pipe));
+    try std.testing.expect(try win32_ipc.readAck(client));
+    const queued = server.core_app.mailbox.pop(std.testing.io) orelse return error.TestUnexpectedResult;
+    defer queued.deinit(alloc);
+    try std.testing.expectEqualStrings("work", queued.new_window.startup_layout.?);
+    try std.testing.expect(server.core_app.mailbox.pop(std.testing.io) == null);
+
+    // A negative reply to the second frame permits local fallback.
+    try win32_ipc.writeAck(pipe, true);
+    try win32_ipc.writeAck(pipe, false);
+    try std.testing.expectError(error.IPCFailed, forwardStartupOnPipe(client, layout, 0));
+    try std.testing.expectEqual(win32_ipc.RequestKind.startup_probe, try win32_ipc.decodeRequestKind(pipe));
+    try std.testing.expectEqual(win32_ipc.RequestKind.launch_layout_timed, try win32_ipc.decodeRequestKind(pipe));
+    const declined = try win32_ipc.decodeLaunchLayoutPayload(alloc, pipe, true);
+    defer alloc.free(declined.name);
+    try std.testing.expectEqualStrings("work", declined.name);
+    // A partial ack cannot establish a refusal either.
+    try win32_ipc.writeAll(pipe, win32_ipc.startup_probe[0..4]);
+    try std.testing.expect(try startupRequestOwned(client, 0));
+}
+
+fn testNextIpcMessage(server: *TestIpcServer) !CoreApp.Message {
+    for (0..1_000) |_| {
+        if (server.core_app.mailbox.pop(std.testing.io)) |message| return message;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "win32 startup layout waits for UI readiness then acknowledges the queue, not execution" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var server: TestIpcServer = .{};
+    server.app.ui_thread_id = 0;
+    server.core_app.mailbox = .{};
+    try server.start();
+    defer server.stop();
+
+    for ([_]enum { frozen, queued, legacy, expired }{ .frozen, .queued, .legacy, .expired }) |mode| {
+        const client = try server.connect();
+        defer _ = windows.CloseHandle(client);
+        const pipe: win32_ipc.Pipe = .{ .handle = client };
+        if (mode == .frozen or mode == .queued) {
+            try win32_ipc.writeAll(pipe, &win32_ipc.startup_probe);
+            const probe = (try testNextIpcMessage(&server)).automation_window_list;
+            defer probe.release();
+            try std.testing.expect(probe.probe_only);
+            try std.testing.expectError(error.IpcTimeout, win32_ipc.readAckWithTimeout(client, 0));
+            if (mode == .frozen) {
+                try std.testing.expect(probe.lifecycle.cancel());
+                try std.testing.expectError(error.IPCFailed, win32_ipc.readAck(client));
+                try std.testing.expect(!probe.lifecycle.claim());
+                try std.testing.expect(server.core_app.mailbox.pop(std.testing.io) == null);
+                continue;
+            }
+            try std.testing.expect(probe.lifecycle.claim());
+            probe.lifecycle.complete();
+            try std.testing.expect(try win32_ipc.readAck(client));
+        }
+
+        const request = try win32_ipc.encodeLaunchLayoutRequest(
+            alloc,
+            "work",
+            if (mode == .legacy) automationRequestDeadline(win32_ipc.automation_response_timeout_ms) else 0,
+        );
+        defer alloc.free(request);
+        try win32_ipc.writeAll(pipe, request);
+        if (mode == .queued) {
+            // Read a real positive ack while the UI is still stopped.
+            try std.testing.expect(try win32_ipc.readAck(client));
+            const msg = try testNextIpcMessage(&server);
+            defer msg.deinit(alloc);
+            try std.testing.expectEqualStrings("work", msg.new_window.startup_layout.?);
+            try std.testing.expect(server.core_app.mailbox.pop(std.testing.io) == null);
+            continue;
+        }
+        // Without the probe, the same wire shape is ordinary automation.
+        const action = (try testNextIpcMessage(&server)).automation_action;
+        defer action.release();
+        try std.testing.expectEqualStrings("launch_layout:work", action.action_text);
+        if (mode == .expired) {
+            try std.testing.expectError(error.IPCFailed, win32_ipc.readAck(client));
+            try std.testing.expect(!action.lifecycle.claim());
+            continue;
+        }
+
+        try std.testing.expect(action.lifecycle.claim());
+        const waiting = win32_ipc.readAckWithTimeout(client, 0);
+        action.err = error.LayoutActionFailed;
+        action.lifecycle.complete();
+        try std.testing.expectError(error.IpcTimeout, waiting);
+        try std.testing.expectError(error.IPCFailed, win32_ipc.readAck(client));
+    }
 }
 
 test "win32 IPC server stops promptly while a client holds a request open" {

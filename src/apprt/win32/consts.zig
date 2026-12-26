@@ -225,6 +225,10 @@ pub const WM_WINHOSTTY_RENDERER_SWITCHED = WM_APP + 17;
 pub const WM_WINHOSTTY_TAB_MOVE = WM_APP + 18;
 /// WPARAM identifies the banner revision, LPARAM the invoked child button.
 pub const WM_WINHOSTTY_BANNER_INVOKE = WM_APP + 19;
+/// A pane lost the mouse capture with a button down
+/// (`Surface.mouseCaptureLost`). Posted: the capture can change in a sent
+/// message, below a call that holds the renderer mutex.
+pub const WM_WINHOSTTY_CAPTURE_LOST = WM_APP + 20;
 
 pub const PM_NOREMOVE: UINT = 0x0000;
 pub const PM_REMOVE: UINT = 0x0001;
@@ -321,6 +325,7 @@ pub const BN_SETFOCUS = 6;
 pub const BN_KILLFOCUS = 7;
 pub const EM_SETSEL = 0x00B1;
 pub const EM_GETSEL = 0x00B0;
+pub const EM_GETFIRSTVISIBLELINE = 0x00CE;
 pub const EM_CHARFROMPOS = 0x00D7;
 pub const EM_SETMARGINS = 0x00D3;
 pub const EM_SETCUEBANNER = 0x1501;
@@ -444,7 +449,7 @@ pub const CTX_TAB_CLOSE: usize = 4021;
 pub const CTX_TAB_CLOSE_OTHERS: usize = 4022;
 pub const CTX_TAB_MOVE_LEFT: usize = 4023;
 pub const CTX_TAB_MOVE_RIGHT: usize = 4024;
-pub const CTX_PROFILE_BASE: usize = 4100; // profile dropdown items: CTX_PROFILE_BASE + index
+pub const CTX_PROFILE_BASE: usize = 4100; // profile dropdown items: CTX_PROFILE_BASE + index, with no other id above
 pub const SEARCH_BG_ID: usize = 2100;
 pub const SEARCH_EDIT_ID: usize = 2101;
 pub const SEARCH_PREV_ID: usize = 2102;

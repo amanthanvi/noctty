@@ -172,12 +172,12 @@ $workingSetRules = @(
     }
     @{
         Description = 'the outer half checks the record itself and says complete only when every guard, the driver and the record passed'
-        Pattern = '(?s)\$failed \+= @\(Get-WorkingSetRecordProblems \$record \| ForEach-Object \{ "record: \$_" \}\).*?if \(\$failed\.Count -gt 0\) \{ throw \(''working-set harness: '' \+ \(\$failed -join ''; ''\)\) \}\s+Write-Host "working-set harness: \$Workload complete: \$Run"\s+\}'
-        Mutation = @('$failed += @(Get-WorkingSetRecordProblems $record | ForEach-Object { "record: $_" })', '')
+        Pattern = '(?s)\$failed \+= @\(Get-WorkingSetRecordProblems \$record \$build \| ForEach-Object \{ "record: \$_" \}\).*?if \(\$failed\.Count -gt 0\) \{ throw \(''working-set harness: '' \+ \(\$failed -join ''; ''\)\) \}\s+Write-Host "working-set harness: \$Workload complete: \$Run"\s+\}'
+        Mutation = @('$failed += @(Get-WorkingSetRecordProblems $record $build | ForEach-Object { "record: $_" })', '')
     }
     @{
         Description = 'the driver''s verdict includes the record check'
-        Pattern = '(?s)\$problems = @\(Get-WorkingSetRecordProblems \(\[pscustomobject\]\$record\)\)\s+if \(\$problems\.Count -gt 0 -and -not \$record\.Error\) \{ \$record\.Error = \$problems -join ''; '' \}\s+return \$\(if \(\$record\.Error\) \{ 1 \} else \{ 0 \}\)'
+        Pattern = '(?s)\$problems = @\(Get-WorkingSetRecordProblems \(\[pscustomobject\]\$record\) \$build\)\s+if \(\$problems\.Count -gt 0 -and -not \$record\.Error\) \{ \$record\.Error = \$problems -join ''; '' \}\s+return \$\(if \(\$record\.Error\) \{ 1 \} else \{ 0 \}\)'
         Mutation = @('if ($problems.Count -gt 0 -and -not $record.Error)', 'if ($false)')
     }
     # --- what the harness may not do
@@ -299,8 +299,13 @@ $workingSetRules = @(
     }
     @{
         Description = 'the UIA walk is complete only when it ended, the document holds the last block''s last line, and it counted the whole document (council round 1; Sol, round 2)'
-        Pattern = '(?s)\$expectedLines = Get-ExpectedUiaLines.*?walk_complete = \(\$ended -and \$holdsFixture -and \$lines -eq \$expectedLines\)'
-        Mutation = @('$ended -and $holdsFixture -and $lines -eq $expectedLines', '$ended')
+        Pattern = '(?s)\$expectedLines = Get-ExpectedUiaLines \$build\.Head\s+\$holdsFixture = \$whole\.Contains\(\$lastLine\)\s+\$readFixture = \$walkedFixture -or \(Test-Phase0aUia \$build\.Head\)\s+\$record\.Uia = .*?expected_lines = \$expectedLines; walk_complete = \(\$ended -and \$holdsFixture -and \$readFixture -and \$lines -eq \$expectedLines\)'
+        Mutation = @('$ended -and $holdsFixture -and $readFixture -and $lines -eq $expectedLines', '$ended')
+    }
+    @{
+        Description = 'the UIA line walk must see the fixture through its own GetText calls'
+        Pattern = '(?s)\$lineText = \$range\.GetText\(-1\)\s+\$chars \+= \$lineText\.Length\s+if \(\$lineText\.Contains\(\$lastLine\)\) \{ \$walkedFixture = \$true \}'
+        Mutation = @('$lineText = $range.GetText(-1)', '$lineText = $whole')
     }
     @{
         Description = 'the UIA client takes the pane from this copy''s own window handle'
@@ -602,29 +607,70 @@ $problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
     . ([scriptblock]::Create($stagesText))
     . ([scriptblock]::Create($problemsText))
     . ([scriptblock]::Create((Get-WorkingSetFunction 'Get-ExpectedSessionLines')))
+    . ([scriptblock]::Create((Get-WorkingSetFunction 'Test-Phase0aUia')))
     . ([scriptblock]::Create((Get-WorkingSetFunction 'Get-ExpectedUiaLines')))
-    # The formulas give what every run measured: 3,717 session lines at 140 columns and a 329-line walk at 140 x 43.
+    # The formulas give the 3,717 session lines every run measured at 140 columns and the 285 + 43 rows of the UIA
+    # document at 140 x 43.
     if ((Get-ExpectedSessionLines) -ne 3717) { throw "Get-ExpectedSessionLines gives $(Get-ExpectedSessionLines), not the 3,717 measured." }
-    if ((Get-ExpectedUiaLines) -ne 329) { throw "Get-ExpectedUiaLines gives $(Get-ExpectedUiaLines), not the 329 measured." }
-    function New-WorkingSetRecord([string] $Name) {
+    $current = [pscustomobject]@{ Head = '6c7401ce01c0d574023c0900cf28c112dcd180ba'; ReceiptSha256 = 'r1'; ExeSha256 = 'e1'; CliSha256 = 'c1' }
+    $phase0a = [pscustomobject]@{ Head = '6c7401ce01c0d574023c0900cf28c112dcd180b9'; ReceiptSha256 = 'r0'; ExeSha256 = 'e0'; CliSha256 = 'c0' }
+    if ((Get-ExpectedUiaLines $current.Head) -ne 328 -or (Get-ExpectedUiaLines $phase0a.Head) -ne 329) { throw 'Only the exact Phase 0a head counts the extra move.' }
+    if ((Get-ExpectedUiaLines ($phase0a.Head + [char]0x00AD)) -ne 328) { throw 'The Phase 0a match must be ordinal.' }
+    function New-WorkingSetRecord([string] $Name, $Build = $current) {
         $limit = if ($Name -eq 'scrollback-max') { 1073741824 } else { 10000000 }
         $blocks = Get-WorkloadBlocks $Name $limit
         $cycles = switch ($Name) { 'fixed' { 20 } 'tab-churn' { 50 } 'session-capture' { 10 } default { 0 } }
         $stages = @(Get-WorkloadStages $Name $blocks | ForEach-Object { [pscustomobject]@{ name = $_; settled = -not $_.StartsWith('block-'); base_pane_only = $true } })
         return [pscustomobject]@{
+            MeasureHead = $Build.Head; ReceiptSHA256 = $Build.ReceiptSha256; ExeSHA256 = $Build.ExeSha256; CliSHA256 = $Build.CliSha256
             Schema = 2; Workload = $Name; Error = $null; Exit = 0; QuitPosts = 1; GridCols = 140; GridRows = 43
             ScrollbackLimitBytes = $limit; Blocks = $blocks; BlocksPlanned = $blocks; Cycles = $cycles; CyclesMissed = 0
             SessionSaves = $(if ($Name -eq 'session-capture') { 10 } else { 0 })
             SessionSnapshots = @(if ($Name -eq 'session-capture') { foreach ($k in 1..10) { [pscustomobject]@{ close_at_unix_ms = [uint64](1000 * $k); snapshot_at_unix_ms = [uint64](1000 * $k + 900); lines = 3717; fixture_lines = 3715 } } })
-            Uia = $(if ($Name -eq 'uia-walk') { [pscustomobject]@{ walk_complete = $true; walk_ended = $true; holds_last_line = $true; walked_lines = 329 } } else { $null })
+            Uia = $(if ($Name -eq 'uia-walk') { [pscustomobject]@{ walk_complete = $true; walk_ended = $true; holds_last_line = $true; expected_lines = 328; walked_lines = 328; walked_chars = 20000; walked_last_line = $true } } else { $null })
             LaunchConfigDefaultFiles = $false; LaunchConfigFile = 'C:\run\copy\config.ghostty'
             Transport = 'bundled'; ConptyDllSHA256 = 'aa'; PrefixConptyDllSHA256 = 'aa'; OpenConsoleSHA256 = 'bb'; PrefixOpenConsoleSHA256 = 'bb'
             Stages = $stages
         }
     }
     foreach ($name in 'fixed', 'scrollback-default', 'scrollback-max', 'uia-walk', 'session-capture', 'tab-churn') {
-        $problems = @(Get-WorkingSetRecordProblems (New-WorkingSetRecord $name))
+        $problems = @(Get-WorkingSetRecordProblems (New-WorkingSetRecord $name) $current)
         if ($problems.Count -ne 0) { throw "A complete $name record gave problems: $($problems -join '; ')" }
+    }
+    foreach ($case in @(@{ Build = $phase0a; Lines = 329; Other = $current }, @{ Build = $current; Lines = 328; Other = $phase0a })) {
+        foreach ($walked in 327, 328, 329, 330) {
+            foreach ($expected in 328, 329) {
+                $record = New-WorkingSetRecord 'uia-walk' $case.Build
+                $record.Uia.walked_lines = $walked
+                $record.Uia.expected_lines = $expected
+                if ($case.Build -eq $phase0a) { $record.Uia.PSObject.Properties.Remove('walked_last_line') }
+                $valid = $walked -eq $case.Lines -and $expected -eq $case.Lines
+                $roundTrip = $record | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+                foreach ($sample in $record, $roundTrip) {
+                    if ((@(Get-WorkingSetRecordProblems $sample $case.Build).Count -eq 0) -ne $valid) {
+                        throw "UIA verdict wrong for $walked walked, $expected expected, $($case.Lines) required."
+                    }
+                }
+            }
+        }
+        if ($case.Build -eq $current) {
+            foreach ($fault in 'empty', 'missing', 'wrong text', 'string verdict') {
+                $record = New-WorkingSetRecord 'uia-walk'
+                switch ($fault) {
+                    'empty' { $record.Uia.walked_chars = 0 }
+                    'missing' { $record.Uia.PSObject.Properties.Remove('walked_last_line') }
+                    'wrong text' { $record.Uia.walked_last_line = $false }
+                    'string verdict' { $record.Uia.walked_last_line = 'false' }
+                }
+                if (@(Get-WorkingSetRecordProblems $record $current).Count -eq 0) { throw "The UIA record accepted $fault line evidence." }
+            }
+        }
+        foreach ($field in 'MeasureHead', 'ReceiptSHA256', 'ExeSHA256', 'CliSHA256') {
+            $record = New-WorkingSetRecord 'uia-walk' $case.Build
+            $record.Uia.walked_lines = $record.Uia.expected_lines = $case.Lines
+            $record.$field = (New-WorkingSetRecord 'uia-walk' $case.Other).$field
+            if (@(Get-WorkingSetRecordProblems $record $case.Build).Count -eq 0) { throw "The UIA record mixed builds at $field." }
+        }
     }
     $controls = @(
         @{ Name = 'a removed after stage'; Workload = 'scrollback-default'; Change = { param($r) $r.Stages = @($r.Stages | Where-Object { $_.name -ne 'after' }) } }
@@ -657,7 +703,7 @@ $problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
     foreach ($control in $controls) {
         $record = New-WorkingSetRecord $control.Workload
         & $control.Change $record
-        if (@(Get-WorkingSetRecordProblems $record).Count -eq 0) { throw "The record verdict accepted $($control.Name)." }
+        if (@(Get-WorkingSetRecordProblems $record $current).Count -eq 0) { throw "The record verdict accepted $($control.Name)." }
     }
 }
 

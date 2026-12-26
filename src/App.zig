@@ -491,10 +491,12 @@ fn drainMailbox(self: *App, rt_app: *apprt.App, mode: MailboxTickMode) !void {
             },
             .automation_window_list => |request| {
                 if (request.lifecycle.claim()) {
-                    request.result = rt_app.buildAutomationWindowListJson(request.alloc) catch |err| blk: {
-                        request.err = err;
-                        break :blk null;
-                    };
+                    if (!request.probe_only) {
+                        request.result = rt_app.buildAutomationWindowListJson(request.alloc) catch |err| blk: {
+                            request.err = err;
+                            break :blk null;
+                        };
+                    }
                     request.lifecycle.complete();
                 }
                 request.release();
@@ -874,6 +876,11 @@ pub fn focusSurface(self: *App, surface: *Surface) void {
 
 /// Create a new window
 pub fn newWindow(self: *App, rt_app: *apprt.App, msg: Message.NewWindow) !void {
+    if (msg.startup_layout) |name| {
+        if (comptime @hasDecl(apprt.App, "openForwardedStartupLayout"))
+            return rt_app.openForwardedStartupLayout(name);
+        return error.UnsupportedRuntime;
+    }
     const target: apprt.Target = target: {
         const parent = msg.parent orelse break :target .app;
         if (self.hasSurface(parent)) break :target .{ .surface = parent };
@@ -1469,6 +1476,9 @@ fn performAutomationAction(
         },
         .surface_id => |id| {
             const surface = self.findSurfaceByID(id) orelse return error.NoAutomationTarget;
+            // A pane kept hidden for undo is still listed, and an action on
+            // it can free it: `reset` drops the redo entry that owns it.
+            if (!receivesAppWideActions(surface.rt_surface)) return error.NoAutomationTarget;
             _ = try surface.performBindingAction(action);
         },
     }
@@ -1779,6 +1789,8 @@ pub const Message = union(enum) {
         alloc: Allocator,
         refs: std.atomic.Value(u32) = .init(1),
         lifecycle: AutomationRequestLifecycle,
+        // Startup only needs a round trip through the same queue.
+        probe_only: bool = false,
         result: ?[]u8 = null,
         err: ?anyerror = null,
 
@@ -1912,7 +1924,11 @@ pub const Message = union(enum) {
         /// Optional CLI-style arguments forwarded from a platform IPC path.
         arguments: ?[]const [:0]const u8 = null,
 
+        /// An owned, validated name from the startup probe's second frame.
+        startup_layout: ?[]const u8 = null,
+
         pub fn deinit(self: NewWindow, alloc: Allocator) void {
+            if (self.startup_layout) |name| alloc.free(name);
             if (self.arguments) |arguments| {
                 for (arguments) |arg| alloc.free(arg);
                 alloc.free(arguments);

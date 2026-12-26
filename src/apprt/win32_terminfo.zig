@@ -177,7 +177,7 @@ fn installFiles(
     defer home.close(io);
     var dir = try home.createDirPathOpen(io, std.fs.path.basename(dir_path), .{});
     defer dir.close(io);
-    const recorded = readRecordedHash(dir);
+    const recorded = try readRecordedHash(dir);
 
     var result: InstallResult = .current;
     // Whether any file holds the entry once the loop is done.
@@ -231,9 +231,14 @@ fn sha256(data: []const u8) [32]u8 {
     return hash;
 }
 
-fn readRecordedHash(dir: std.Io.Dir) ?[32]u8 {
+/// Null when nothing is recorded. A record that cannot be read now is an
+/// error: taken for none, it would make every older entry the user's.
+fn readRecordedHash(dir: std.Io.Dir) !?[32]u8 {
     var buf: [128]u8 = undefined;
-    const contents = readFileOnce(dir, record_name, &buf) catch return null;
+    const contents = readFileOnce(dir, record_name, &buf) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
     const hex = std.mem.trim(u8, contents, &std.ascii.whitespace);
     var hash: [32]u8 = undefined;
     const decoded = std.fmt.hexToBytes(&hash, hex) catch return null;
@@ -340,7 +345,7 @@ const TestPaths = struct {
     fn recorded(self: *TestPaths) ?[32]u8 {
         var dir = std.Io.Dir.openDirAbsolute(testing.io, self.db, .{}) catch return null;
         defer dir.close(testing.io);
-        return readRecordedHash(dir);
+        return readRecordedHash(dir) catch null;
     }
 
     fn record(self: *TestPaths, data: []const u8) !void {
@@ -471,6 +476,29 @@ test "held file: install fails at once on an entry another handle holds (re-chec
         try testing.expect(install(testing.allocator, test_source, paths.db) != .failed);
         try testing.expect(hasEntry(testing.allocator, paths.db, "xterm-test"));
     }
+}
+
+test "held file: an update cut short is not given up when its record is held" {
+    var paths: TestPaths = try .init();
+    defer paths.deinit();
+    const entry = try testEntry(test_source);
+    defer testing.allocator.free(entry);
+    // The update wrote the first name only, so the older entry is still the
+    // recorded one.
+    try paths.put("78/xterm-test", entry);
+    try paths.put("74/test", "old entry");
+    try paths.record("old entry");
+    const record_path = try std.fs.path.join(testing.allocator, &.{ paths.db, record_name });
+    defer testing.allocator.free(record_path);
+    {
+        const held = try win32_sys.HeldFile.hold(record_path, .deny_read);
+        defer held.release();
+        try testing.expectEqual(.failed, install(testing.allocator, test_source, paths.db));
+    }
+    try testing.expectEqual(.installed, install(testing.allocator, test_source, paths.db));
+    const updated = try paths.read("74/test");
+    defer testing.allocator.free(updated);
+    try testing.expectEqualSlices(u8, entry, updated);
 }
 
 test "install does not create a missing home" {

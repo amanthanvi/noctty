@@ -4165,6 +4165,17 @@ pub const TerminalProvider = struct {
             );
         }
 
+        if (self.state.role == .edit) {
+            // Only the control knows its margins, font and scrolling.
+            const client_x: usize = @intCast(std.math.clamp(client_point.x, 0, @max(0, client_rect.right - 1)));
+            const client_y: usize = @intCast(std.math.clamp(client_point.y, 0, @max(0, client_rect.bottom - 1)));
+            const reply = SendMessageW(self.hwnd, win32_consts.EM_CHARFROMPOS, 0, @bitCast(client_x | client_y << 16));
+            const first_visible = SendMessageW(self.hwnd, win32_consts.EM_GETFIRSTVISIBLELINE, 0, 0);
+            const index = editCharacterIndex(@bitCast(first_visible), @bitCast(reply));
+            const before = utf8PrefixForUtf16Limit(snapshot.document_text, index) catch return 0;
+            return before.len;
+        }
+
         const visible_offset = byteOffsetForClientPoint(snapshot.visibleText(), client_rect, client_point);
         return visibleOffsetToDocumentOffset(snapshot.document_text, snapshot.visible_range, visible_offset);
     }
@@ -4610,6 +4621,8 @@ const TerminalTextRangeProvider = struct {
             if (moved.count == 0) break;
             const next = textUnitRange(self.text, effective_unit, moved.offset);
             if (next.start == candidate.start and next.end == candidate.end) break;
+            // The empty line after a last newline would make this a caret.
+            if (next.start == next.end) break;
             candidate = next;
             moved_count += step;
         }
@@ -4734,28 +4747,6 @@ const TerminalTextRangeProvider = struct {
     }
 };
 
-/// Handle `WM_GETOBJECT` for the palette list HWND. `state` gives the
-/// provider a way to query live name text from the owning Host.
-/// Returns the `LRESULT` the window proc should return, or null when
-/// the caller should fall through to `DefWindowProcW`.
-pub fn handlePaletteListGetObject(
-    alloc: std.mem.Allocator,
-    hwnd: com.HWND,
-    wParam: com.WPARAM,
-    lParam: com.LPARAM,
-    state: PaletteListState,
-) ?com.LRESULT {
-    if (lParam != com.UiaRootObjectId) return null;
-
-    const provider = PaletteListProvider.create(alloc, hwnd, state) catch |err| {
-        std.log.warn("uia: PaletteListProvider.create failed err={}", .{err});
-        return null;
-    };
-    defer _ = PaletteListProvider.Release(&provider.base);
-
-    return com.UiaReturnRawElementProvider(hwnd, wParam, lParam, &provider.base);
-}
-
 /// Return an already-owned palette provider for `WM_GETOBJECT`. A stable
 /// provider identity is required when the widget also raises events between
 /// accessibility queries.
@@ -4812,6 +4803,30 @@ fn allocBstrFromUtf8Max(
     if (max_utf16_len < 0) return allocBstrFromUtf8(alloc, text);
     const limited = utf8PrefixForUtf16Limit(text, @intCast(max_utf16_len)) catch return null;
     return allocBstrFromUtf8(alloc, limited);
+}
+
+/// The UTF-16 index of the character an `EM_CHARFROMPOS` reply names. The
+/// reply holds only its low 16 bits; the character is on screen, so it is the
+/// nearest one with those bits to `first_visible`, the index a single-line edit
+/// control gives for `EM_GETFIRSTVISIBLELINE`.
+fn editCharacterIndex(first_visible: usize, reply: usize) usize {
+    const low: u16 = @truncate(reply);
+    const ahead: i16 = @bitCast(low -% @as(u16, @truncate(first_visible)));
+    // Left of the text comes the character before the first visible one.
+    return if (ahead < 0) first_visible -| @abs(ahead) else first_visible + @as(usize, @intCast(ahead));
+}
+
+test "an edit control's character index is found past 65,535" {
+    for ([_][3]usize{
+        .{ 0, 8, 8 },
+        .{ 69_990, 69_995 & 0xFFFF, 69_995 },
+        .{ 65_530, 65_540 & 0xFFFF, 65_540 },
+        .{ 65_536, 0xFFFF, 65_535 },
+        // The high word is a line index.
+        .{ 4, 0x0001_0006, 6 },
+    }) |case| {
+        try std.testing.expectEqual(case[2], editCharacterIndex(case[0], case[1]));
+    }
 }
 
 fn utf8PrefixForUtf16Limit(text: []const u8, max_utf16_len: usize) ![]const u8 {
@@ -5005,6 +5020,9 @@ fn lineByteRangeForOffset(text: []const u8, offset: usize) terminal_text.OffsetR
 
     var end = safe_offset;
     while (end < text.len and text[end] != '\n') : (end += 1) {}
+    // A blank line takes its newline: an empty range would turn a walk by
+    // lines into the walk of a caret, which reads nothing from there on.
+    if (start == end and end < text.len) end += 1;
 
     return .{
         .start = utf8BoundaryAtOrBefore(text, start),
@@ -5020,14 +5038,26 @@ fn characterByteRange(text: []const u8, offset: usize) terminal_text.OffsetRange
     return .{ .start = start, .end = @min(text.len, start + len) };
 }
 
+/// The word at `offset`. The blanks after a word are still at that word, as
+/// `nextUnitOffset` steps over both; blanks no word precedes on their line
+/// are a range of their own.
 fn wordByteRange(text: []const u8, offset: usize) terminal_text.OffsetRange {
     if (text.len == 0) return .{ .start = 0, .end = 0 };
 
     var start = utf8BoundaryAtOrBefore(text, @min(offset, text.len - 1));
-    while (start > 0 and !std.ascii.isWhitespace(text[start - 1])) : (start -= 1) {}
+    while (std.ascii.isWhitespace(text[start])) : (start -= 1) {
+        if (start > 0 and text[start - 1] != '\n') continue;
+        var end = start;
+        while (end < text.len and std.ascii.isWhitespace(text[end])) {
+            end += 1;
+            if (text[end - 1] == '\n') break;
+        }
+        return .{ .start = start, .end = end };
+    }
 
-    var end = @min(offset, text.len);
+    var end = start;
     while (end < text.len and !std.ascii.isWhitespace(text[end])) : (end += 1) {}
+    while (start > 0 and !std.ascii.isWhitespace(text[start - 1])) : (start -= 1) {}
 
     return .{
         .start = utf8BoundaryAtOrBefore(text, start),
@@ -6798,6 +6828,94 @@ test "TerminalTextRangeProvider normalizes a non-degenerate move to the requeste
     try std.testing.expectEqual(@as(i32, 0), moved);
 }
 
+test "word ranges in blanks are the word before them or the blanks alone" {
+    for ([_]struct { text: []const u8, offset: usize, word: []const u8, start: usize }{
+        .{ .text = "a  b", .offset = 1, .word = "a", .start = 0 },
+        .{ .text = "a  b", .offset = 2, .word = "a", .start = 0 },
+        .{ .text = "a  b", .offset = 3, .word = "b", .start = 3 },
+        .{ .text = "é  ", .offset = 4, .word = "é", .start = 0 },
+        // Indentation and a blank line take no word from the line above.
+        .{ .text = "a\n  b", .offset = 3, .word = "  ", .start = 2 },
+        .{ .text = "a\n\nb", .offset = 2, .word = "\n", .start = 2 },
+        .{ .text = "  ", .offset = 2, .word = "  ", .start = 0 },
+    }) |case| {
+        const range = wordByteRange(case.text, case.offset);
+        try std.testing.expectEqualStrings(case.word, case.text[range.start..range.end]);
+        try std.testing.expectEqual(case.start, range.start);
+    }
+}
+
+test "TerminalTextRangeProvider stops a word walk at trailing blanks" {
+    const document = "one two  ";
+    var state_data = TestTerminalStateData{ .value_text = document };
+    var provider = try TerminalProvider.create(
+        std.testing.allocator,
+        @ptrFromInt(0x1),
+        testTerminalState(&state_data),
+    );
+    defer _ = TerminalProvider.Release(&provider.base);
+
+    var range = try TerminalTextRangeProvider.createOwned(
+        std.testing.allocator,
+        provider,
+        try std.testing.allocator.dupe(u8, document),
+        .{ .start = 0, .end = 3 },
+    );
+    defer _ = TerminalTextRangeProvider.Release(&range.base);
+
+    var moved: i32 = 0;
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Word, 1, &moved));
+    try std.testing.expectEqual(@as(i32, 1), moved);
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Word, 1, &moved));
+    try std.testing.expectEqual(@as(i32, 0), moved);
+    try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 4, .end = 7 }, range.range);
+}
+
+test "TerminalTextRangeProvider reads every line of a walk past blank lines" {
+    const document = "a\n\n\nb";
+    var state_data = TestTerminalStateData{ .value_text = document };
+    var provider = try TerminalProvider.create(
+        std.testing.allocator,
+        @ptrFromInt(0x1),
+        testTerminalState(&state_data),
+    );
+    defer _ = TerminalProvider.Release(&provider.base);
+
+    var range = try TerminalTextRangeProvider.createOwned(
+        std.testing.allocator,
+        provider,
+        try std.testing.allocator.dupe(u8, document),
+        .{ .start = 0, .end = 0 },
+    );
+    defer _ = TerminalTextRangeProvider.Release(&range.base);
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.ExpandToEnclosingUnit(&range.base, com.TextUnit_Line));
+
+    var moved: i32 = 0;
+    for ([_][]const u8{ "a", "\n", "\n", "b" }, 0..) |line, index| {
+        try std.testing.expectEqual(@as(i32, if (index == 0) 0 else 1), moved);
+        try std.testing.expectEqualStrings(line, document[range.range.start..range.range.end]);
+        try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Line, 1, &moved));
+    }
+    try std.testing.expectEqual(@as(i32, 0), moved);
+
+    // And back.
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&range.base, com.TextUnit_Line, -3, &moved));
+    try std.testing.expectEqual(@as(i32, -3), moved);
+    try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 0, .end = 1 }, range.range);
+
+    // The empty line after a last newline has no text to take the range to.
+    var last = try TerminalTextRangeProvider.createOwned(
+        std.testing.allocator,
+        provider,
+        try std.testing.allocator.dupe(u8, "a\n"),
+        .{ .start = 0, .end = 1 },
+    );
+    defer _ = TerminalTextRangeProvider.Release(&last.base);
+    try std.testing.expectEqual(com.S_OK, TerminalTextRangeProvider.Move(&last.base, com.TextUnit_Line, 1, &moved));
+    try std.testing.expectEqual(@as(i32, 0), moved);
+    try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 0, .end = 1 }, last.range);
+}
+
 test "TerminalTextRangeProvider endpoint movement collapses crossing ranges" {
     var state_data = TestTerminalStateData{ .value_text = "one two" };
     var provider = try TerminalProvider.create(
@@ -7106,6 +7224,59 @@ test "TerminalProvider RangeFromPoint returns document-coordinate offsets" {
     try std.testing.expectEqual(terminal_text.OffsetRange{ .start = 11, .end = 11 }, concrete.range);
     try std.testing.expectEqual(@as(u32, 1), state_data.value_calls);
     try std.testing.expectEqual(@as(u32, 1), state_data.snapshot_calls);
+}
+
+test "TerminalProvider RangeFromPoint finds the character an edit control shows at the point" {
+    const win32 = @import("../win32/sys.zig");
+    const EM_POSFROMCHAR: u32 = 0x00D6;
+    const document = "é🔥 hello";
+    const hwnd = win32.CreateWindowExW(
+        0,
+        std.unicode.utf8ToUtf16LeStringLiteral("EDIT"),
+        std.unicode.utf8ToUtf16LeStringLiteral(document),
+        win32_consts.WS_POPUP,
+        0,
+        0,
+        240,
+        24,
+        null,
+        null,
+        null,
+        null,
+    ) orelse return error.SkipZigTest;
+    defer _ = win32.DestroyWindow(hwnd);
+
+    var state_data = TestTerminalStateData{
+        .value_text = document,
+        .visible_range = .{ .start = 0, .end = document.len },
+    };
+    var state = testTerminalState(&state_data);
+    state.role = .edit;
+    var p = try TerminalProvider.create(std.testing.allocator, hwnd, state);
+    defer _ = TerminalProvider.Release(&p.base);
+
+    // The "o", the ninth UTF-16 unit.
+    const position: usize = @bitCast(SendMessageW(hwnd, EM_POSFROMCHAR, 8, 0));
+    var point: POINT = .{
+        .x = @intCast((position & 0xFFFF) + 1),
+        .y = @intCast(((position >> 16) & 0xFFFF) + 1),
+    };
+    try std.testing.expect(ClientToScreen(hwnd, &point) != 0);
+
+    var range: ?*com.ITextRangeProvider = null;
+    try std.testing.expectEqual(
+        com.S_OK,
+        TerminalProvider.RangeFromPoint(&p.text_iface, .{
+            .x = @floatFromInt(point.x),
+            .y = @floatFromInt(point.y),
+        }, &range),
+    );
+    defer _ = TerminalTextRangeProvider.Release(range.?);
+    const offset = document.len - 1;
+    try std.testing.expectEqual(
+        terminal_text.OffsetRange{ .start = offset, .end = offset },
+        TerminalTextRangeProvider.fromBase(range.?).range,
+    );
 }
 
 test "TerminalProvider point mapping uses client coordinates and UTF-8 boundaries" {

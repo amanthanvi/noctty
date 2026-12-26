@@ -595,6 +595,28 @@ fn isHidden(cp: u21) bool {
     };
 }
 
+/// Whether `text`, which is valid UTF-8, has anything to see once
+/// `writeSanitized` has written it.
+fn isVisible(text: []const u8) bool {
+    var it: std.unicode.Utf8Iterator = .{ .bytes = text, .i = 0 };
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        ' ',
+        0x00A0,
+        0x1680,
+        0x2000...0x200A,
+        0x2028,
+        0x2029,
+        0x202F,
+        0x205F,
+        0x3000,
+        0xFFFE,
+        0xFFFF,
+        => {},
+        else => if (!isHidden(cp)) return true,
+    };
+    return false;
+}
+
 /// Feed `hasher` what a screen reader is told about `record`: who it
 /// speaks for, its state and kind, and for blocked, done and error its
 /// message. Progress and a working record's message change too often to
@@ -610,9 +632,11 @@ pub fn hashAnnounced(
     if (record.needsUser()) if (record.msg) |msg| hasher.update(msg);
 }
 
-/// Who a record speaks for: its title, else its (inherited) app.
+/// Who a record speaks for: its title, else its (inherited) app. A title
+/// of nothing but blanks and invisible characters names no one.
 pub fn subject(records: *const Records, record: *const Record) ?[]const u8 {
-    return record.title orelse records.app(record);
+    if (record.title) |title| if (isVisible(title)) return title;
+    return records.app(record);
 }
 
 /// The same as `statePhrase`, to start a line with: "Needs permission".
@@ -653,7 +677,7 @@ pub fn writeStatusLine(
     if (record.state == .working or record.state == .blocked) {
         if (record.progress) |value| try writer.print(", {d}%", .{value});
     }
-    if (with_msg) if (record.msg) |msg| {
+    if (with_msg) if (record.msg) |msg| if (isVisible(msg)) {
         try writer.writeAll(": ");
         try writeSanitized(writer, msg, max_shown_text_bytes);
     };
@@ -1107,6 +1131,16 @@ test "status lines name the record and say what it needs" {
     w = .fixed(&buf);
     try writeStatusLine(&w, &records, records.root().?, "pwsh", true);
     try testing.expectEqualStrings("ab is working, 40%", w.buffered());
+
+    // A title and message of U+200B, which show nothing.
+    _ = try testApply(&records, "state=blocked:app=claude:title=4oCL:msg=4oCL");
+    w = .fixed(&buf);
+    try writeStatusLine(&w, &records, records.root().?, "pwsh", true);
+    try testing.expectEqualStrings("claude needs your input", w.buffered());
+    _ = try testApply(&records, "state=blocked:title=4oCL");
+    w = .fixed(&buf);
+    try writeStatusLine(&w, &records, records.root().?, "pwsh", true);
+    try testing.expectEqualStrings("pwsh needs your input", w.buffered());
 
     // "Build broke"
     _ = try testApply(&records, "state=error:msg=QnVpbGQgYnJva2U");

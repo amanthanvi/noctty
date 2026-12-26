@@ -318,7 +318,7 @@ fn captureValue(alloc: Allocator, spec: ValueSpec) !SnapshotResult {
         .status = query_status,
     } };
 
-    const data = try alloc.alloc(u8, size);
+    var data = try alloc.alloc(u8, size);
     errdefer alloc.free(data);
     var read_size = size;
     const read_status = RegQueryValueExW(
@@ -329,11 +329,16 @@ fn captureValue(alloc: Allocator, spec: ValueSpec) !SnapshotResult {
         if (data.len == 0) null else &data[0],
         &read_size,
     );
-    if (read_status != ERROR_SUCCESS) return .{ .failure = .{
-        .operation = .query_value,
-        .key_path = key_path,
-        .status = read_status,
-    } };
+    if (read_status != ERROR_SUCCESS) {
+        alloc.free(data);
+        return .{ .failure = .{
+            .operation = .query_value,
+            .key_path = key_path,
+            .status = read_status,
+        } };
+    }
+    // The value can have shrunk since the size query.
+    if (read_size < data.len) data = try alloc.realloc(data, read_size);
     return .{ .snapshot = .{ .value_type = value_type, .data = data } };
 }
 

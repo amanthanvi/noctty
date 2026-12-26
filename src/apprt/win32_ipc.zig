@@ -58,7 +58,12 @@ pub const RequestKind = enum(u8) {
     send_text_timed = 14,
     launch_layout_timed = 15,
     toggle_quick_terminal_timed = 16,
+    // No payload. Only a positive reply permits a second frame on this pipe.
+    startup_probe = 17,
 };
+
+pub const startup_probe = std.mem.toBytes(std.mem.nativeToLittle(u32, wire_version)) ++
+    [_]u8{@backingInt(RequestKind.startup_probe)};
 
 pub const PerformActionPayload = struct {
     deadline_ms: u64,
@@ -112,6 +117,7 @@ pub const Pipe = struct {
     handle: windows.HANDLE,
     event: ?windows.HANDLE = null,
     stop_event: ?windows.HANDLE = null,
+    test_ack_attempts: if (builtin.is_test) ?*usize else void = if (builtin.is_test) null else {},
 };
 
 /// Did the first-instance claim lose to a process that already owns the
@@ -607,6 +613,9 @@ pub fn writeAck(pipe: Pipe, success: bool) !void {
 }
 
 pub fn writeAckStatus(pipe: Pipe, status: u8) !void {
+    if (builtin.is_test) {
+        if (pipe.test_ack_attempts) |attempts| attempts.* += 1;
+    }
     var response: [5]u8 = undefined;
     std.mem.writeInt(u32, response[0..4], wire_version, .little);
     response[4] = status;
@@ -789,14 +798,16 @@ pub fn writeAll(pipe: Pipe, src: []const u8) !void {
                 null,
             ) == 0) {
                 const err = std.os.windows.GetLastError();
-                if (pipeIoPending(err)) {
-                    if (sys.GetTickCount64() -| started_at >= io_timeout_ms) {
-                        return error.IpcTimeout;
-                    }
-                    std.Io.sleep(global.io(), .fromNanoseconds(poll_interval_ns), .awake) catch {};
-                    continue;
+                if (!pipeIoPending(err)) return windows.unexpectedError(err);
+            }
+            // A PIPE_NOWAIT write to a full pipe succeeds with 0 bytes
+            // written, so that means "wait for the reader", not failure.
+            if (write_len == 0) {
+                if (sys.GetTickCount64() -| started_at >= io_timeout_ms) {
+                    return error.IpcTimeout;
                 }
-                return windows.unexpectedError(err);
+                std.Io.sleep(global.io(), .fromNanoseconds(poll_interval_ns), .awake) catch {};
+                continue;
             }
             break :write write_len;
         };
@@ -1194,6 +1205,32 @@ test "win32 IPC silent client read is bounded" {
     try readExactWithTimeout(server, &byte, 0);
     try std.testing.expectEqual(@as(u8, 'x'), byte[0]);
 
+    // A payload over the pipe's 1 KiB buffer waits for a reader that has not
+    // started yet.
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 8 * 1024);
+    defer alloc.free(payload);
+    @memset(payload, 'p');
+    const received = try alloc.alloc(u8, payload.len);
+    defer alloc.free(received);
+    @memset(received, 0);
+    const DelayedReader = struct {
+        fn run(pipe: windows.HANDLE, dst: []u8) void {
+            std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
+            readExactWithTimeout(pipe, dst, std.math.maxInt(u64)) catch {};
+        }
+    };
+    const reader = try std.Thread.spawn(.{}, DelayedReader.run, .{ client, received });
+    writeAll(.{ .handle = server }, payload) catch |err| {
+        // Closing the server's end is what lets the blocked reader return.
+        _ = windows.CloseHandle(server);
+        server_open = false;
+        reader.join();
+        return err;
+    };
+    reader.join();
+    try std.testing.expectEqualSlices(u8, payload, received);
+
     const DelayedWriter = struct {
         fn run(pipe: windows.HANDLE) void {
             std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
@@ -1439,16 +1476,24 @@ test "win32 decodeNewWindowPayload rejects aggregate argument bytes before alloc
     });
     defer file.close(std.testing.io);
 
-    var buf: [12]u8 = undefined;
-    std.mem.writeInt(u32, buf[0..4], 2, .little);
-    std.mem.writeInt(u32, buf[4..8], max_new_window_args_bytes, .little);
-    std.mem.writeInt(u32, buf[8..12], 1, .little);
-    try file.writeStreamingAll(std.testing.io, &buf);
+    // Every argument is within its own limit; one byte more than the total
+    // allows is refused at its length, before its (missing) bytes are read.
+    const alloc = std.testing.allocator;
+    const full_args = max_new_window_args_bytes / max_new_window_arg_len;
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(alloc);
+    try appendU32(&request, alloc, full_args + 1);
+    for (0..full_args) |_| {
+        try appendU32(&request, alloc, max_new_window_arg_len);
+        try request.appendNTimes(alloc, 'x', max_new_window_arg_len);
+    }
+    try appendU32(&request, alloc, 1);
+    try file.writeStreamingAll(std.testing.io, request.items);
     try seekTestFile(file, 0);
 
     try std.testing.expectError(
         error.InvalidIpcRequest,
-        decodeNewWindowPayload(std.testing.allocator, .{ .handle = file.handle }),
+        decodeNewWindowPayload(alloc, .{ .handle = file.handle }),
     );
 }
 
@@ -1488,6 +1533,17 @@ test "win32 encodeNewWindowRequest rejects oversized forwarded arguments" {
     try std.testing.expectError(
         error.InvalidIpcRequest,
         encodeNewWindowRequest(std.testing.allocator, &.{oversized}),
+    );
+
+    // Arguments within their own limit are still refused over the total.
+    const full_args = max_new_window_args_bytes / max_new_window_arg_len;
+    const largest = oversized[1..];
+    try std.testing.expectError(
+        error.InvalidIpcRequest,
+        encodeNewWindowRequest(
+            std.testing.allocator,
+            &@as([full_args + 1][:0]const u8, @splat(largest)),
+        ),
     );
 }
 

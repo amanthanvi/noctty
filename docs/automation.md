@@ -40,6 +40,18 @@ wire-v1 kinds 2 through 8 remain accepted for older clients under the server's f
 10-second bound; new clients use the deadline-capable kinds, which older
 servers reject generically rather than misparsing a changed v1 payload.
 
+A plain startup (including `--launch-layout`) first sends a non-mutating
+probe (kind 17). Only after a round trip through the app thread does it send
+the window or layout request on that same connection. A missing probe reply
+or a server too old to recognize the probe leaves the launch local. The
+sender waits up to 10 seconds for the probe reply and another 10 seconds
+for the window or layout reply. The running instance acknowledges a startup
+layout when it queues the request. Unlike an automation command, the queued
+layout has no claim deadline and can open after the sender exits. Once the
+sender delivers the complete request, only an explicit refusal permits local
+startup. If the reply is lost, the launch stays with the running instance,
+even if it exits before opening the window.
+
 | Verb              | Target and arguments                                                                                                                                                  | Exit codes       |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
 | `+new-window`     | No target. Existing forwarded window arguments remain subject to the receiver policy described below.                                                                 | 0, 1, 5          |

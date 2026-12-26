@@ -457,6 +457,8 @@ fn probeFormats(data_object: *IDataObject) bool {
             defer _ = e.vtbl.Release(e);
             var fmt: FORMATETC = undefined;
             while (e.vtbl.Next(e, 1, @ptrCast(&fmt), null) == S_OK) {
+                // The target device of an entry is the caller's to free.
+                sys.CoTaskMemFree(fmt.ptd);
                 if (fmt.cfFormat == CF_HDROP) return true;
                 if (fmt.cfFormat == CF_UNICODETEXT) return true;
                 if (ole_types.htmlFormat() != 0 and fmt.cfFormat == @as(WORD, @intCast(ole_types.htmlFormat()))) return true;

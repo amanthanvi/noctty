@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const windows = std.os.windows;
 
 const chrome_layout = @import("chrome_layout.zig");
+const config_problems = @import("config_problems.zig");
 const c = @import("consts.zig");
 const paint_text = @import("text.zig");
 const sys = @import("sys.zig");
@@ -119,16 +120,24 @@ pub fn applyChildVisibility(hwnd: HWND, placement: *ChildPlacement, visible: boo
     return true;
 }
 
+/// Both syncs allocate everything before they change the control or `cached`,
+/// so the two agree when memory runs out and the next call tries again.
 pub fn syncWindowTextUtf8Cached(
     alloc: Allocator,
     hwnd: HWND,
     cached: *?[:0]const u8,
     value: []const u8,
 ) !bool {
-    if (ownedStringEquals(cached.*, value)) return false;
-    try appendOwnedString(alloc, cached, value);
-    const value_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, value);
+    // A palette or profile name can be any bytes; what is readable shows.
+    const repaired: ?[]u8 = if (std.unicode.utf8ValidateSlice(value)) null else try alloc.dupe(u8, value);
+    defer if (repaired) |text| alloc.free(text);
+    if (repaired) |text| config_problems.replaceInvalidUtf8(text);
+    const shown: []const u8 = if (repaired) |text| text else value;
+
+    if (ownedStringEquals(cached.*, shown)) return false;
+    const value_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, shown);
     defer alloc.free(value_w);
+    try appendOwnedString(alloc, cached, shown);
     _ = sys.SetWindowTextW(hwnd, value_w.ptr);
     return true;
 }
@@ -148,8 +157,10 @@ pub fn syncWindowTextUtf8CachedAfterSet(
     if (ownedStringEquals(cached.*, value)) return false;
     const value_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, value);
     defer alloc.free(value_w);
+    const next = try alloc.dupeSentinel(u8, value, 0);
     _ = sys.SetWindowTextW(hwnd, value_w.ptr);
-    try appendOwnedString(alloc, cached, value);
+    if (cached.*) |existing| alloc.free(existing);
+    cached.* = next;
     return true;
 }
 
@@ -291,6 +302,36 @@ pub fn selectNativeEditRange(
     const end = utf8ByteOffsetToUtf16CodeUnitOffset(snapshot_text, range.end);
     _ = sys.SendMessageW(hwnd, c.EM_SETSEL, start, @intCast(end));
     _ = sys.SetFocus(hwnd);
+}
+
+test "win32 a control shows the readable part of text that is not UTF-8" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const hwnd = sys.CreateWindowExW(
+        0,
+        prompt_label_class,
+        std.unicode.utf8ToUtf16LeStringLiteral("before"),
+        c.WS_POPUP,
+        0,
+        0,
+        100,
+        20,
+        null,
+        null,
+        sys.GetModuleHandleW(null),
+        null,
+    ) orelse return lastError();
+    defer _ = sys.DestroyWindow(hwnd);
+    var cached: ?[:0]const u8 = null;
+    defer if (cached) |text| alloc.free(text);
+
+    // A profile name saved as Latin-1.
+    try std.testing.expect(try syncWindowTextUtf8Cached(alloc, hwnd, &cached, "Caf\xE9 shell"));
+    const shown = try readWindowTextUtf8Alloc(alloc, hwnd);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("Caf? shell", shown);
+    // The next refresh with the same name changes nothing.
+    try std.testing.expect(!try syncWindowTextUtf8Cached(alloc, hwnd, &cached, "Caf\xE9 shell"));
 }
 
 test "win32 chrome child placement invalidates a moved button" {

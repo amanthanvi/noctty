@@ -3905,23 +3905,9 @@ fn copySelectionToClipboards(
             });
         },
 
-        .html => {
-            var formatter: ScreenFormatter = .init(self.io.terminal.screens.active, opts: {
-                var copy = opts;
-                copy.emit = .html;
-                break :opts copy;
-            });
-            formatter.content = .{ .selection = sel };
-            try formatter.format(&aw.writer);
-
-            // Codepoint mappings are applied before HTML encoding.
-            contents.appendAssumeCapacity(.{
-                .mime = "text/html",
-                .data = try aw.toOwnedSliceSentinel(0),
-            });
-        },
-
-        .mixed => {
+        // An HTML copy carries plain text too, for programs that do not read
+        // HTML.
+        .html, .mixed => {
             // First, generate plain text with codepoint mappings applied
             var formatter: ScreenFormatter = .init(self.io.terminal.screens.active, opts);
             formatter.content = .{ .selection = sel };
@@ -3940,8 +3926,10 @@ fn copySelectionToClipboards(
                 // We purposely don't emit background/foreground for mixed
                 // mode because the HTML contents is often used for rich text
                 // input and with trimmed spaces it looks pretty bad.
-                copy.background = null;
-                copy.foreground = null;
+                if (format == .mixed) {
+                    copy.background = null;
+                    copy.foreground = null;
+                }
 
                 break :opts copy;
             });
@@ -7236,6 +7224,28 @@ test "Surface: a left release over a refused link in a prompt is a prompt click 
     try testing.expect(!TestLinkOpener.held);
     try testing.expectEqual(apprt.action.OpenUrl.Kind.unknown, TestLinkOpener.kind);
     try testing.expectEqualStrings("https://example.com/x", TestLinkOpener.url());
+}
+
+test "Surface: a copy as HTML carries the selection as plain text" {
+    if (comptime !@hasField(apprt.runtime.App, "test_clipboard_write")) return error.SkipZigTest;
+    const testing = std.testing;
+    const fixture = try TestMouseSurface.create(testing.allocator, .none, "a<b> \"&\" \u{e9}");
+    defer fixture.destroy();
+    const surface = fixture.surface;
+    surface.config.app_notifications.@"clipboard-copy" = false;
+    // A test build's clipboard write lands here, never on the clipboard.
+    const Written = struct {
+        fn write(_: *apprt.runtime.App, html: ?[]const u8, plain: ?[]const u8) anyerror!void {
+            try std.testing.expect(html != null);
+            try std.testing.expectEqualStrings("a<b> \"&\" \u{e9}", plain orelse return error.TestNoPlainText);
+        }
+    };
+    fixture.rt_app.test_clipboard_write = &Written.write;
+    fixture.rt_surface.app = fixture.rt_app;
+
+    const screen = surface.io.terminal.screens.active;
+    const sel = screen.selectLine(.{ .pin = screen.pages.pin(.{ .viewport = .{} }).? }).?;
+    try testing.expect(try surface.copySelectionToClipboards(sel, &.{.standard}, .html));
 }
 
 fn expectSelectionText(surface: *Surface, expected: []const u8) !void {

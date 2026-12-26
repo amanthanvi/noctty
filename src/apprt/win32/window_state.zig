@@ -789,7 +789,7 @@ fn enterFullscreen(host: *Host) !void {
     const monitor = try windowMonitor(hwnd);
     back.monitor = monitor;
     host.top_level.fullscreen = back;
-    try applyWindowStyle(host);
+    try applyWindowStyle(host, c.WS_VISIBLE);
 
     const screen = fullscreenRect(host, monitor.info.rcMonitor);
     if (sys.SetWindowPos(
@@ -905,7 +905,7 @@ fn leaveFullscreen(host: *Host) !void {
     defer refreshBackgroundOpacity(host);
     const back = try fullscreenReturn(host.top_level.fullscreen.?, hwnd);
     host.top_level.fullscreen = null;
-    try applyWindowStyle(host);
+    try applyWindowStyle(host, c.WS_VISIBLE);
 
     // A maximized window is maximized again and given back the normal
     // rect it had before. Moving it to its maximized rect first, while
@@ -964,7 +964,7 @@ fn setDecorationsVisible(host: *Host, visible: bool) !void {
     const used_integrated_titlebar_before = host.usingIntegratedTitlebar();
     host.top_level.decorations_visible = visible;
 
-    applyWindowStyle(host) catch |err| {
+    applyDecorationStyle(host) catch |err| {
         rollbackDecorationsVisible(host, previous_visible, false);
         return err;
     };
@@ -987,7 +987,7 @@ fn setDecorationsVisible(host: *Host, visible: bool) !void {
 
 fn rollbackDecorationsVisible(host: *Host, previous_visible: bool, integrated_titlebar_changed: bool) void {
     host.top_level.decorations_visible = previous_visible;
-    applyWindowStyle(host) catch |err| {
+    applyDecorationStyle(host) catch |err| {
         log.warn("win32 decoration rollback style update failed err={}", .{err});
     };
     if (integrated_titlebar_changed) host.handleNcMouseLeave();
@@ -1075,7 +1075,7 @@ fn takeSourceState(host: *Host, pending: *const Pending) !void {
     const top_level = &host.top_level;
     top_level.fullscreen = placed.fullscreen;
 
-    try applyWindowStyle(host);
+    try applyWindowStyle(host, c.WS_VISIBLE);
     try applyTopmost(host);
     try applyBackgroundOpacity(host);
 
@@ -1108,7 +1108,39 @@ fn keepsFrameUndecorated(host: *const Host) bool {
     return undecoratedKeepsFrame(host.app.os_build, host.quick_terminal);
 }
 
-fn applyWindowStyle(host: *Host) !void {
+/// A decoration reload also reaches background windows. ShowWindow with
+/// SW_MAXIMIZE activates one, which can hide the active quick terminal
+/// before focus could be restored. Keep the zoom and the normal placement
+/// throughout the frame change and fit the new frame without activation.
+fn applyDecorationStyle(host: *Host) !void {
+    const hwnd = host.hwnd orelse return;
+    var kept: u32 = c.WS_VISIBLE | c.WS_MINIMIZE;
+    if (sys.IsWindowVisible(hwnd) != 0 and !host.top_level.isFullscreen()) kept |= c.WS_MAXIMIZE;
+    try applyWindowStyle(host, kept);
+}
+
+/// The old frame's maximized rect would put a frameless window past all
+/// four work-area edges. A framed window puts just the resize margins
+/// outside the work area. The top margin equals the bottom one because
+/// the caption is inside the work area.
+fn maximizedDecorationRect(hwnd: HWND, framed: bool) !RECT {
+    const monitor = try windowMonitor(hwnd);
+    const work = monitor.info.rcWork;
+    if (!framed) return work;
+    const ex_style: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWL_EXSTYLE))));
+    var frame = std.mem.zeroes(RECT);
+    if (sys.AdjustWindowRectExForDpi(&frame, hostStyle(true, false), 0, ex_style, monitor.dpi) == 0) return lastError();
+    return .{
+        .left = work.left + frame.left,
+        .top = work.top - frame.bottom,
+        .right = work.right + frame.right,
+        .bottom = work.bottom + frame.bottom,
+    };
+}
+
+/// `kept` is what the write keeps of the window's own state: `WS_VISIBLE`,
+/// and more where the caller wants it.
+fn applyWindowStyle(host: *Host, kept: u32) !void {
     const hwnd = host.hwnd orelse return;
     const keeps_frame = keepsFrameUndecorated(host);
     const current: u32 = @truncate(@as(usize, @bitCast(sys.GetWindowLongPtrW(hwnd, c.GWL_STYLE))));
@@ -1118,23 +1150,30 @@ fn applyWindowStyle(host: *Host) !void {
     const style = hostStyle(
         host.top_level.decorations_visible or keeps_frame,
         host.top_level.isFullscreen(),
-    ) | (current & c.WS_VISIBLE);
-    // On Windows 11 a decoration toggle keeps the frame, so the style is
-    // already right, and writing it anyway would drop WS_MAXIMIZE: a
-    // maximized window left un-maximized in its maximized rect.
+    ) | (current & kept);
+    // Windows 11 ordinarily keeps the frame. Only refit a zoomed window
+    // when the style actually changes, before sending WM_NCCALCSIZE.
     const state_bits: u32 = c.WS_VISIBLE | c.WS_MAXIMIZE | c.WS_MINIMIZE | c.WS_CLIPSIBLINGS;
-    if ((current & ~state_bits) != (style & ~state_bits)) {
+    var flags: UINT = c.SWP_NOZORDER | c.SWP_NOACTIVATE | c.SWP_FRAMECHANGED;
+    var rect = std.mem.zeroes(RECT);
+    const changed = (current & ~state_bits) != (style & ~state_bits);
+    if (changed and style & (c.WS_MAXIMIZE | c.WS_MINIMIZE) == c.WS_MAXIMIZE) {
+        rect = try maximizedDecorationRect(hwnd, style & c.WS_THICKFRAME != 0);
+    } else {
+        flags |= c.SWP_NOMOVE | c.SWP_NOSIZE;
+    }
+    if (changed) {
         _ = sys.SetWindowLongPtrW(hwnd, c.GWL_STYLE, @bitCast(@as(isize, @intCast(style))));
     }
     if (keeps_frame) win32_theme.WindowThemeAdapter.setHostBorderVisible(hwnd, host.top_level.decorations_visible);
     if (sys.SetWindowPos(
         hwnd,
         null,
-        0,
-        0,
-        0,
-        0,
-        c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOZORDER | c.SWP_NOACTIVATE | c.SWP_FRAMECHANGED,
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        flags,
     ) == 0) {
         return lastError();
     }
@@ -4369,6 +4408,96 @@ test "win32 a background tab's config change, goto_tab and a tab click leave the
             try std.testing.expect(try app.performAction(.{ .surface = first.core() }, .goto_tab, .next));
             try std.testing.expectEqual(second, host.activeSurface().?);
             try std.testing.expectEqual(@as(?u8, null), shownAlpha(hwnd));
+        }
+    }.body);
+}
+
+test "win32 toggling decorations keeps a maximized or minimized window's state" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn normalRect(hwnd: HWND) !RECT {
+            var placement: WINDOWPLACEMENT = std.mem.zeroes(WINDOWPLACEMENT);
+            placement.length = @sizeOf(WINDOWPLACEMENT);
+            if (sys.GetWindowPlacement(hwnd, &placement) == 0) return lastError();
+            return placement.rcNormalPosition;
+        }
+
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            // Only Windows 10 changes the frame.
+            fixture.app.os_build = 19045;
+            try fixture.app.createWindow(default_title);
+            const pane = fixture.newest();
+            const host = pane.host.?;
+            const hwnd = host.hwnd.?;
+
+            _ = sys.ShowWindow(hwnd, c.SW_MAXIMIZE);
+            const normal = try normalRect(hwnd);
+            for (0..2) |_| {
+                try std.testing.expect(try perform(host, pane, .toggle_window_decorations, {}));
+                try std.testing.expect(sys.IsZoomed(hwnd) != 0);
+                try std.testing.expectEqualDeep(normal, try normalRect(hwnd));
+            }
+
+            _ = sys.ShowWindow(hwnd, c.SW_SHOWMINNOACTIVE);
+            for (0..2) |_| {
+                try std.testing.expect(try perform(host, pane, .toggle_window_decorations, {}));
+                try std.testing.expect(sys.IsIconic(hwnd) != 0);
+            }
+        }
+    }.body);
+}
+
+test "win32 a frame-changing reload never activates the maximized window behind the quick terminal" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            _ = sys.SetThreadDpiAwarenessContext(-4);
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            app.os_build = 19045;
+            app.config.@"quick-terminal-autohide" = true;
+            try app.createWindow(default_title);
+            const back = fixture.newest().host.?;
+            const hwnd = back.hwnd.?;
+            _ = sys.ShowWindow(hwnd, c.SW_MAXIMIZE);
+            const normal = try WindowStartTestApp.normalRect(hwnd);
+            const framed = try WindowStartTestApp.screenRect(hwnd);
+            const work = (try windowMonitor(hwnd)).info.rcWork;
+
+            try app.createWindow(default_title);
+            const quick = fixture.newest().host.?;
+            quick.quick_terminal = true;
+            const front = quick.hwnd.?;
+            _ = sys.SetActiveWindow(front);
+            try std.testing.expectEqual(@as(?HWND, front), sys.GetActiveWindow());
+            try std.testing.expect(sys.IsWindowVisible(front) != 0);
+            const activated = back.activated;
+            var config = try app.config.clone(std.testing.allocator);
+            defer config.deinit();
+            for ([_]configpkg.Config.WindowDecoration{ .none, .auto }) |decoration| {
+                config.@"window-decoration" = decoration;
+                try reloadConfig(app, &config);
+                try std.testing.expectEqual(activated, back.activated);
+                try std.testing.expectEqual(@as(?HWND, front), sys.GetActiveWindow());
+                try std.testing.expect(sys.IsWindowVisible(front) != 0);
+                try std.testing.expect(sys.IsZoomed(hwnd) != 0);
+                try std.testing.expectEqual(decoration != .none, WindowStartTestApp.framed(hwnd));
+                try std.testing.expectEqualDeep(normal, try WindowStartTestApp.normalRect(hwnd));
+                try std.testing.expectEqualDeep(if (decoration == .none) work else framed, try WindowStartTestApp.screenRect(hwnd));
+            }
+
+            // Control: this desktop delivers WA_INACTIVE and the fixture
+            // really does hide the quick terminal on an activation.
+            _ = sys.SetActiveWindow(hwnd);
+            try std.testing.expect(back.activated > activated);
+            try std.testing.expect(sys.IsWindowVisible(front) == 0);
+            _ = sys.ShowWindow(hwnd, c.SW_RESTORE);
+            try std.testing.expectEqualDeep(normal, try WindowStartTestApp.screenRect(hwnd));
         }
     }.body);
 }

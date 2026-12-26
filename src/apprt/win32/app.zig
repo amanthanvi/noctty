@@ -1084,6 +1084,13 @@ pub const App = struct {
     /// unavailable, in which case progress continues to render only in
     /// the window title/status text.
     taskbar_progress: ?win32_taskbar_progress.TaskbarProgress = null,
+    /// `syncTaskbarButton` is in its `ITaskbarList3` call, or
+    /// `initTaskbarProgress` is making the interface. Either can wait on
+    /// Explorer and let a message another process sent run. A `WM_CLOSE`
+    /// then waits for the message loop (`hostWindowProc`, `windowProc`):
+    /// closing the window there would free the Host under every caller of the
+    /// sync.
+    taskbar_posting: bool = false,
     /// The desktop and taskbar that own all ready buttons.
     taskbar_shell: ?win32_taskbar_progress.Shell = null,
     /// The registered `TaskbarButtonCreated` message, which Explorer sends a
@@ -1363,7 +1370,7 @@ pub const App = struct {
             if (win32_powershell_install.resolveInstallPath(core_app.alloc)) |ps1_path| {
                 defer core_app.alloc.free(ps1_path);
                 const result = win32_powershell_install.installIfStale(core_app.alloc, ps1_path);
-                log.info("powershell integration install path={s} result={s}", .{ ps1_path, @tagName(result) });
+                log.info("powershell integration install result={s}", .{@tagName(result)});
             } else |err| {
                 std.log.warn("powershell integration install path resolve failed err={}", .{err});
             }
@@ -1559,15 +1566,24 @@ pub const App = struct {
             .lost => false,
         };
         self.releaseStartupLaunchLayout();
-        if (!launched) {
-            // Handled, as for a skipped restore window.
-            gl_startup.clearOpenGLStartupFailure();
-            try self.createWindow(default_title);
-            if (self.registry.primarySurface()) |surface| if (surface.host) |host| {
-                host.setBanner(.err, "Layout could not be opened.") catch {};
-            };
-        }
+        if (!launched) try self.openFailedLayoutWindow();
         return true;
+    }
+
+    pub fn openForwardedStartupLayout(self: *App, name: []const u8) !void {
+        // A hidden quick terminal or an empty undo host cannot show the error.
+        const host = self.registry.newWindowSource(.app);
+        if (!self.launchNamedLayout(name, host) and host == null) try self.openFailedLayoutWindow();
+    }
+
+    fn openFailedLayoutWindow(self: *App) !void {
+        // Handled, as for a skipped restore window.
+        gl_startup.clearOpenGLStartupFailure();
+        try self.createWindow(default_title);
+        // Both callers had no ordinary window with a pane before this one.
+        if (self.registry.newWindowSource(.app)) |host| {
+            host.setBanner(.err, "Layout could not be opened.") catch {};
+        }
     }
 
     /// Drop a command-line `launch-layout` from `config`, which is about to
@@ -1617,17 +1633,16 @@ pub const App = struct {
             _ = self.notifications.click(.{ .start = activation });
         }
 
+        var forward_failed = false;
         const forwarded = if (self.embedding_mode or self.safe_mode)
             false
         else
-            ipc_server.tryForwardStartupToExistingInstance(self) catch |err| switch (err) {
-                // A busy or rejecting primary must not turn this launch into
-                // false crash-loop evidence. Continue as a local instance.
-                error.IPCFailed => failed: {
-                    log.warn("win32 startup forwarding failed; continuing locally", .{});
-                    break :failed false;
-                },
-                else => return err,
+            ipc_server.tryForwardStartupToExistingInstance(self) catch |err| failed: {
+                // Only unsent or explicitly declined requests reach here.
+                // A missing reply after delivery counts as forwarded.
+                log.warn("win32 startup forwarding failed; continuing locally err={}", .{err});
+                forward_failed = true;
+                break :failed false;
             };
         if (forwarded) {
             // Forwarding is a successful startup outcome for this process.
@@ -1689,7 +1704,7 @@ pub const App = struct {
 
         // Safe mode is an isolated recovery process. It neither forwards into
         // the normal instance nor competes for that instance's IPC endpoint.
-        if (!self.embedding_mode and !self.safe_mode and try ipc_server.startIpcServer(self)) {
+        if (!self.embedding_mode and !self.safe_mode and try ipc_server.startIpcServer(self, !forward_failed)) {
             // Lost the first-instance race and the retry forward succeeded:
             // same successful-startup outcome as the forward above, and the
             // same reason the marker failure is only logged.
@@ -2516,17 +2531,14 @@ pub const App = struct {
     pub const loadSessionStateAt = session_module.loadSessionStateAt;
 
     pub fn launchNamedLayout(self: *App, name: []const u8, preferred_banner_host: ?*Host) bool {
-        const banner_host = preferred_banner_host orelse if (self.registry.primarySurface()) |surface|
-            surface.host
-        else
-            null;
+        const banner_host = preferred_banner_host orelse self.registry.newWindowSource(.app);
         win32_layouts.validateName(name) catch |err| {
-            log.warn("named layout launch rejected invalid name name={s} err={}", .{ name, err });
+            log.warn("named layout launch rejected invalid name name={f} err={}", .{ internal_os.redact.bytes(name), err });
             if (banner_host) |host| host.setBanner(.err, "Invalid layout name.") catch {};
             return false;
         };
         const path = self.namedLayoutPath(name) catch |err| {
-            log.warn("named layout launch path resolution failed name={s} err={}", .{ name, err });
+            log.warn("named layout launch path resolution failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
             if (banner_host) |host| host.setBanner(.err, "Layout path is unavailable.") catch {};
             return false;
         };
@@ -2540,22 +2552,22 @@ pub const App = struct {
         defer loaded.deinit();
         switch (loaded) {
             .missing => {
-                log.warn("named layout launch file not found name={s} path={s}", .{ name, path });
+                log.warn("named layout launch file not found name={f}", .{internal_os.redact.bytes(name)});
                 if (banner_host) |host| host.setBanner(.err, "Layout was not found.") catch {};
                 return false;
             },
             .oversized => {
-                log.warn("named layout launch file exceeds size limit name={s} path={s}", .{ name, path });
+                log.warn("named layout launch file exceeds size limit name={f}", .{internal_os.redact.bytes(name)});
                 if (banner_host) |host| host.setBanner(.err, "Layout file is too large.") catch {};
                 return false;
             },
             .transient => |err| {
-                log.warn("named layout launch read failed name={s} path={s} err={}", .{ name, path, err });
+                log.warn("named layout launch read failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
                 if (banner_host) |host| host.setBanner(.err, "Layout could not be read.") catch {};
                 return false;
             },
             .newer_schema => {
-                log.warn("named layout launch file was written by a newer noctty name={s} path={s}", .{ name, path });
+                log.warn("named layout launch file was written by a newer noctty name={f}", .{internal_os.redact.bytes(name)});
                 if (banner_host) |host| host.setBanner(.err, "Layout was saved by a newer noctty.") catch {};
                 return false;
             },
@@ -2591,7 +2603,7 @@ pub const App = struct {
                 // documents instead of quarantining them: the file may well be
                 // the user's own, just too large for one window.
                 win32_layouts.validateLaunchSize(parsed.value.windows[0]) catch |err| {
-                    log.warn("named layout launch rejected oversized document name={s} err={}", .{ name, err });
+                    log.warn("named layout launch rejected oversized document name={f} err={}", .{ internal_os.redact.bytes(name), err });
                     if (banner_host) |host| host.setBanner(.err, "Layout has too many tabs or panes.") catch {};
                     return false;
                 };
@@ -2607,7 +2619,7 @@ pub const App = struct {
                 shape.state = null;
                 shape.fullscreen_maximized = null;
                 const surface = self.restoreSessionWindow(shape) catch |err| {
-                    log.warn("named layout materialization failed name={s} err={}", .{ name, err });
+                    log.warn("named layout materialization failed name={f} err={}", .{ internal_os.redact.bytes(name), err });
                     if (banner_host) |host| host.setBanner(.err, "Layout could not be opened.") catch {};
                     return false;
                 };
@@ -2627,11 +2639,11 @@ pub const App = struct {
             self.core_app.alloc,
             path,
         ) catch |err| {
-            log.warn("named layout quarantine failed name={s} path={s} parse_err={} move_err={}", .{ name, path, parse_error, err });
+            log.warn("named layout quarantine failed name={f} parse_err={} move_err={}", .{ internal_os.redact.bytes(name), parse_error, err });
             return false;
         };
         defer self.core_app.alloc.free(destination);
-        log.warn("named layout quarantined invalid file name={s} path={s} parse_err={}", .{ name, destination, parse_error });
+        log.warn("named layout quarantined invalid file name={f} parse_err={}", .{ internal_os.redact.bytes(name), parse_error });
         return true;
     }
 
@@ -4343,20 +4355,14 @@ pub const App = struct {
 
         // Other copies share this staging directory. Never wait on the
         // UI thread for another process to finish its download.
-        var stage_lock = updatepkg.tryLockStaging(self.core_app.alloc, state_path) catch |err| {
-            self.showUpdateApplyFailure(err);
-            return err;
-        };
+        var stage_lock = try updatepkg.tryLockStaging(self.core_app.alloc, state_path);
         defer stage_lock.close();
-        var staged = updatepkg.verifyStagedWindowsInstall(
+        var staged = try updatepkg.verifyStagedWindowsInstall(
             self.core_app.alloc,
             state_path,
             release_feed_url,
             expected_kind,
-        ) catch |err| {
-            self.showUpdateApplyFailure(err);
-            return err;
-        };
+        );
         defer staged.deinit(self.core_app.alloc);
         // Another process can stage a different version while the session
         // confirmation is open. Consent belongs to the displayed release.
@@ -4364,34 +4370,29 @@ pub const App = struct {
             !std.mem.eql(u8, self.update_notice.?.feed_url, release_feed_url) or
             !ownedBytesEquals(self.update_notice.?.version_text, staged.version_text))
         {
-            self.showUpdateApplyFailure(error.UpdateStateChangedDuringStaging);
             return error.UpdateStateChangedDuringStaging;
         }
 
-        const install_dir = currentInstallDir(self.core_app.alloc) catch |err| {
-            self.showUpdateApplyFailure(err);
-            return err;
-        };
+        const install_dir = try currentInstallDir(self.core_app.alloc);
         defer self.core_app.alloc.free(install_dir);
 
         if (staged.kind == .portable) {
-            updatepkg.recordPortableApplyPending(self.core_app.alloc, state_path, release_feed_url, &staged) catch |err| {
-                self.showUpdateApplyFailure(err);
-                return err;
-            };
+            try updatepkg.recordPortableApplyPending(self.core_app.alloc, state_path, release_feed_url, &staged);
             self.quitConfirmed();
             return;
         }
 
         if (!internal_os.windows_ext.isInstallerManagedInstallDir(global.io(), install_dir)) {
-            self.showUpdateApplyFailure(error.InvalidInstallPath);
             return error.InvalidInstallPath;
         }
 
         const stage_dir = std.fs.path.dirname(staged.artifact_path) orelse return error.InvalidStagedInstallerPath;
         const log_path = try updatepkg.applyLogPathAlloc(self.core_app.alloc, staged.artifact_path);
         defer self.core_app.alloc.free(log_path);
-        try std.Io.Dir.cwd().createDirPath(global.io(), std.fs.path.dirname(log_path).?);
+        std.Io.Dir.cwd().createDirPath(global.io(), std.fs.path.dirname(log_path).?) catch |err| {
+            log.warn("failed to create the installer log folder err={}", .{err});
+            return error.UpdateApplyLaunchFailed;
+        };
 
         const params = try buildInstallerApplyArgs(self.core_app.alloc, install_dir, log_path);
         defer self.core_app.alloc.free(params);
@@ -4413,7 +4414,6 @@ pub const App = struct {
             c.SW_SHOW,
         );
         if (@intFromPtr(result) <= 32) {
-            self.showUpdateApplyFailure(error.UpdateApplyLaunchFailed);
             return error.UpdateApplyLaunchFailed;
         }
 
@@ -6148,11 +6148,12 @@ pub const App = struct {
         defer argv.deinit(alloc);
 
         try argv.append(alloc, exe_path);
-        if (target == .class) {
-            const class_arg = try std.fmt.allocPrint(alloc, "--class={s}", .{target.class});
-            defer alloc.free(class_arg);
-            try argv.append(alloc, class_arg);
-        }
+        const class_arg: ?[]const u8 = if (target == .class)
+            try std.fmt.allocPrint(alloc, "--class={s}", .{target.class})
+        else
+            null;
+        defer if (class_arg) |arg| alloc.free(arg);
+        if (class_arg) |arg| try argv.append(alloc, arg);
         if (value.arguments) |arguments| {
             for (arguments) |arg| try argv.append(alloc, arg);
         }
@@ -8152,7 +8153,11 @@ pub const App = struct {
     }
 
     fn initTaskbarProgress(self: *App) bool {
-        const replacement = win32_taskbar_progress.TaskbarProgress.init() catch |err| {
+        const outer_posting = self.taskbar_posting;
+        self.taskbar_posting = true;
+        const made = win32_taskbar_progress.TaskbarProgress.init();
+        self.taskbar_posting = outer_posting;
+        const replacement = made catch |err| {
             log.warn("taskbar progress init failed err={}", .{err});
             return false;
         };
@@ -8278,7 +8283,10 @@ pub const App = struct {
         const state_name = if (report) |value| @tagName(value.state) else "remove";
         std.log.debug("taskbar progress sync host_id={d} state={s} attention={s}", .{ host.id, state_name, @tagName(attention) });
         const host_id = host.id;
+        const outer_posting = self.taskbar_posting;
+        self.taskbar_posting = true;
         const applied = taskbar.apply(hwnd, report);
+        self.taskbar_posting = outer_posting;
         // `apply` can wait on Explorer, and a message sent to this thread
         // meanwhile can close this window and free its host
         // (`App.removeHost`). Find it again before recording the result.
@@ -10444,6 +10452,13 @@ pub const App = struct {
             defer request.deinit(alloc);
             self.dispatchDeferredOpen(&request) catch |err| {
                 log.warn("deferred shell request failed kind={s} err={}", .{ @tagName(request), err });
+                // The action that queued these has already answered that it was
+                // performed.
+                switch (request) {
+                    .apply_staged_update => self.showUpdateApplyFailure(err),
+                    .elevated_window => _ = self.showHostBanner(.app, .err, "Elevated window could not be opened.") catch false,
+                    else => {},
+                }
             };
         }
         return true;
@@ -11096,6 +11111,45 @@ pub const App = struct {
         }
         app.discardDeferredOpens();
         try std.testing.expectEqual(@as(usize, 0), app.deferred_opens.items.len);
+    }
+
+    test "an install or an elevated window that fails after it was queued says so" {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+        var core_app: CoreApp = undefined;
+        var app: App = undefined;
+        var host: Host = undefined;
+        var surface: Surface = undefined;
+        var session: TestSession = .{};
+        try session.init(.{
+            .core_app = &core_app,
+            .app = &app,
+            .hosts = &.{.{ .storage = &host, .register = true, .next_tab_id = 2 }},
+            .surfaces = &.{.{ .storage = &surface, .host = &host, .register = true }},
+            .tabs = &.{.{ .host = &host, .surface = &surface, .id = 1 }},
+        });
+        defer session.deinit();
+
+        const Hook = struct {
+            fn launch(_: *App, _: *const DeferredOpen) anyerror!void {
+                return error.AccessDenied;
+            }
+        };
+        app.test_shell_request = &Hook.launch;
+
+        try app.queueApplyStagedUpdate();
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+        try std.testing.expectEqualStrings(updateApplyFailureMessage(error.AccessDenied), host.banner_text.?);
+
+        try host.setBanner(.none, null);
+        try app.deferShellRequest(.{ .elevated_window = .{
+            .parameters = try std.testing.allocator.dupeSentinel(u8, "--test", 0),
+            .cwd = null,
+        } });
+        try std.testing.expect(app.runDeferredOpens());
+        try std.testing.expectEqual(HostBannerKind.err, host.banner_kind);
+        try std.testing.expectEqualStrings("Elevated window could not be opened.", host.banner_text.?);
     }
 
     test "the message loop ticks the core after the opens it ran" {
@@ -14552,10 +14606,11 @@ pub const App = struct {
     }
 
     /// The pane `which` names. Pane ids are looked up in the windows first,
-    /// then the tabs' trees (`Registry.findSurfaceById`).
+    /// then the tabs' trees, and one in undo history has nothing to show
+    /// (`Registry.findLiveSurfaceById`).
     fn notificationTargetSurface(self: *App, which: notifications.Present) ?*Surface {
         return switch (which) {
-            .pane => |id| self.registry.findSurfaceById(id),
+            .pane => |id| self.registry.findLiveSurfaceById(id),
             .tab => |tab| if (self.registry.findHostById(tab.window)) |host| host.focusedSurfaceForTab(tab.tab) else null,
             .window => |id| if (self.registry.findHostById(id)) |host| host.activeSurface() else null,
             .primary => self.registry.primarySurface(),
@@ -14812,7 +14867,7 @@ pub const App = struct {
             try win32_program_status.writeSanitized(&body, msg, win32_program_status.max_shown_text_bytes);
         }
 
-        log.debug("program status notification tab={d} title={s}", .{ index + 1, title.buffered() });
+        log.debug("program status notification tab={d} title={f}", .{ index + 1, internal_os.redact.bytes(title.buffered()) });
         self.notifications.show(.{ .pane = surface.core().id }, title.buffered(), body.buffered());
     }
 
@@ -16779,6 +16834,7 @@ test "win32 the notification panes adapter reports a pane's tab, name, window an
     var entry = w.host.detachTabForUndo(1).?;
     defer entry.dispose(&w.host, .host_destroy) catch {}; // Best-effort test teardown.
     try std.testing.expect(panes.find(panes.ctx, 0x2002).?.tab == null);
+    try std.testing.expectEqual(@as(?u64, null), Presented.id(&w.app, .{ .pane = 0x2002 }));
     try std.testing.expect(try w.host.restoreClosedTabEntry(&entry.payload.close_tab));
     try std.testing.expectEqual(@as(u32, 2), (try Find.tab(panes, 0x2002)).id);
 
@@ -18288,7 +18344,7 @@ test "win32 an only tab's window move that cannot start swallows the release it 
 
 const TestShellStepFailure = struct {
     var failing: std.testing.FailingAllocator = undefined;
-    var kept: std.mem.Allocator = undefined;
+    var kept: ?std.mem.Allocator = null;
     var step_wanted: App.TabMoveShellStep = .commit;
     var refocus: ?win32_shell.model.PaneId = null;
 
@@ -18298,13 +18354,16 @@ const TestShellStepFailure = struct {
     fn hook(app: *App, step: App.TabMoveShellStep) void {
         if (step != step_wanted) return;
         if (refocus) |pane| _ = app.shell_runtime.focusPane(pane) catch {};
-        kept = app.shell_runtime.state.allocator;
-        failing = std.testing.FailingAllocator.init(kept, .{ .fail_index = 0 });
+        const alloc = app.shell_runtime.state.allocator;
+        kept = alloc;
+        failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
         app.shell_runtime.state.allocator = failing.allocator();
     }
 
+    /// Undoes `hook`, if the move got as far as calling it.
     fn restore(app: *App) void {
-        app.shell_runtime.state.allocator = kept;
+        app.shell_runtime.state.allocator = kept orelse return;
+        kept = null;
     }
 };
 
