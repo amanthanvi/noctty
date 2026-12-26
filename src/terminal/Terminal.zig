@@ -2997,22 +2997,24 @@ fn lineMoveCopiesAcrossPage(
     return first.node != last.node;
 }
 
-/// Drop the last-command record before a left/right-margin line move that
+/// Drop the last-command record before a line move that
 /// changes what it reads. Each of the active rows `top` to `bottom` takes the
 /// cells between the margins from `shift` rows below it, or above it when
 /// `shift` is negative. A move that copies a row across a page boundary
 /// (lineMoveCopiesAcrossPage) takes the source row's metadata, prompt mark
 /// included, which the record's checks do not model, so it always drops the
-/// record. A full-width move is left to the callers' own rules.
-fn dropCommandBeforeMarginMove(
+/// record for a partial-width move. Full-width moves shift entire rows.
+fn dropCommandBeforeLineMove(
     self: *Terminal,
     top: usize,
     bottom: usize,
     shift: isize,
 ) void {
-    if (self.scrolling_region.left == 0 and
-        self.scrolling_region.right == self.cols - 1) return;
     const screen = self.screens.active;
+    if (self.scrolling_region.left == 0 and self.scrolling_region.right == self.cols - 1) {
+        screen.semantic_command.invalidateLineShift(&screen.pages, top, bottom, shift);
+        return;
+    }
     if (self.lineMoveCopiesAcrossPage(top, bottom, @abs(shift))) {
         screen.semantic_command.dropCompleted(&screen.pages);
         return;
@@ -3337,9 +3339,8 @@ pub fn insertLines(self: *Terminal, count: usize) void {
     // region. So we take whichever is smaller.
     const adjusted_count = @min(count, rem);
 
-    // Between left and right margins the cells move under the last-command
-    // record's pins.
-    self.dropCommandBeforeMarginMove(
+    // Both whole rows and partial rows move under the record's pins.
+    self.dropCommandBeforeLineMove(
         self.screens.active.cursor.y,
         self.scrolling_region.bottom,
         -@as(isize, @intCast(adjusted_count)),
@@ -3532,9 +3533,8 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
     // region. So we take whichever is smaller.
     const adjusted_count = @min(count, rem);
 
-    // Between left and right margins the cells move under the last-command
-    // record's pins.
-    self.dropCommandBeforeMarginMove(
+    // Both whole rows and partial rows move under the record's pins.
+    self.dropCommandBeforeLineMove(
         self.screens.active.cursor.y,
         self.scrolling_region.bottom,
         @intCast(adjusted_count),
@@ -13631,6 +13631,80 @@ test "Terminal: scrollUp in margins bringing a prompt mark into a command's text
     try testing.expect((try s.lastCommandString(alloc)) == null);
 }
 
+test "Terminal: a margin continuation joined to the prompt keeps the completed command" {
+    const alloc = testing.allocator;
+    var t = try init(std.testing.io, alloc, .{ .cols = 30, .rows = 6, .max_scrollback_bytes = 0 });
+    defer t.deinit(alloc);
+    const s = t.screens.active;
+
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("PS> ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.semanticPromptStartInput();
+    try s.testWriteString("one");
+    s.cursorAbsolute(0, 1);
+    try s.testWriteString("two");
+    try testing.expectEqual(.none, s.cursor.page_row.semantic_prompt);
+    s.cursorSetSemanticContent(.output);
+    try s.semanticPromptStartOutput();
+    try s.testWriteString("\nout");
+    try s.semanticPromptEndCommand();
+    s.cursorAbsolute(0, 3);
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("PS> \n> ");
+
+    // Move only blank cells. Row 1 gains row 4's continuation mark.
+    t.modes.set(.enable_left_and_right_margin, true);
+    t.setTopAndBottomMargin(2, 5);
+    t.setLeftAndRightMargin(15, 25);
+    try t.scrollUp(3);
+    const row = s.pages.pin(.{ .active = .{ .y = 1 } }).?.rowAndCell().row;
+    try testing.expectEqual(.prompt_continuation, row.semantic_prompt);
+    const command = try s.lastCommandString(alloc) orelse return error.TestCommandDropped;
+    defer alloc.free(command);
+    try testing.expectEqualStrings("one\ntwo", command);
+    const output = try s.lastCommandOutputString(alloc) orelse return error.TestOutputDropped;
+    defer alloc.free(output);
+    try testing.expectEqualStrings("out", output);
+}
+
+test "Terminal: full-width DL losing the next prompt drops only the completed command" {
+    const alloc = testing.allocator;
+    for ([_]bool{ false, true }) |remove_boundary| {
+        var t = try init(std.testing.io, alloc, .{ .cols = 30, .rows = 6, .max_scrollback_bytes = 0 });
+        defer t.deinit(alloc);
+        const s = t.screens.active;
+        s.cursorSetSemanticContent(.{ .prompt = .initial });
+        try s.testWriteString("PS> ");
+        s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+        try s.semanticPromptStartInput();
+        try s.testWriteString("one");
+        s.cursorSetSemanticContent(.output);
+        try s.semanticPromptStartOutput();
+        try s.semanticPromptEndCommand();
+        s.cursorAbsolute(0, 1);
+        s.cursorSetSemanticContent(.{ .prompt = .initial });
+        try s.testWriteString("PS> \n");
+        s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+        try s.semanticPromptStartInput();
+        try s.testWriteString("two");
+        const before = try s.lastCommandString(alloc) orelse return error.TestCommandDropped;
+        defer alloc.free(before);
+        try testing.expectEqualStrings("one", before);
+
+        s.cursorAbsolute(0, if (remove_boundary) 1 else 2);
+        t.deleteLines(1);
+        try testing.expect(s.semanticPromptInputPending());
+        const after = try s.lastCommandString(alloc);
+        defer if (after) |text| alloc.free(text);
+        if (remove_boundary) {
+            try testing.expect(after == null);
+        } else {
+            try testing.expectEqualStrings("one", after orelse return error.TestCommandDropped);
+        }
+    }
+}
+
 test "Terminal: a margin line move over a command with scrollback drops the command" {
     const alloc = testing.allocator;
     for ([_]TestMarginMove{ .su, .sd, .dl, .il }) |op| {
@@ -13877,8 +13951,8 @@ test "Terminal: an erase after a full-width insert leaves a command's prompt row
 
     // "PS> one" with no output on row 2. A full-width IL at row 1 shifts the
     // rows under the record's pin, which stays on row 2, now unmarked. The
-    // erase then drops the unreadable record instead of looking for its
-    // span from an unmarked row (an assert in highlightSemanticContent).
+    // record must be gone before the erase looks for its span from an
+    // unmarked row (an assert in highlightSemanticContent).
     s.cursorAbsolute(0, 2);
     s.cursorSetSemanticContent(.{ .prompt = .initial });
     try s.testWriteString("PS> ");
@@ -13890,6 +13964,7 @@ test "Terminal: an erase after a full-width insert leaves a command's prompt row
     try s.semanticPromptEndCommand();
     s.cursorAbsolute(0, 1);
     t.insertLines(1);
+    try testing.expect(s.semantic_command.completed == null);
     {
         const row2 = s.pages.pin(.{ .active = .{ .y = 2 } }).?.rowAndCell().row;
         try testing.expectEqual(.none, row2.semantic_prompt);
