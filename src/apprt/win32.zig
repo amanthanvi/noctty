@@ -22869,18 +22869,25 @@ test "win32 undoing then redoing an in-place tab close leaves the same tab in fr
     // sides, shown and still waiting for the user's answer.
     try std.testing.expect(surface_c.window_visible);
     try surface_c.requestPasteConfirm(.{ .paste = .standard }, "a\nb", null);
+    // TestSession leaves a live prompt to its owner if an assertion
+    // returns before the successful redo dismisses it.
+    errdefer if (host.confirm_payload != null) host.hideOverlay();
     try std.testing.expect(host.confirm_payload != null);
-    var no_memory: [0]u8 = .{};
-    var failing = std.heap.FixedBufferAllocator.init(&no_memory);
-    const working_alloc = app.shell_runtime.state.allocator;
-    Interleave.model_alloc = failing.allocator();
     // A global binding targets the app even while the prompt has the
     // keyboard. In this HWND-less fixture the focus-taking activation
     // path is observable because it also clears windows_hidden.
     app.windows_hidden = true;
-    try std.testing.expectError(error.OutOfMemory, app.performAction(.app, .redo, {}));
-    app.shell_runtime.state.allocator = working_alloc;
-    Interleave.model_alloc = null;
+    {
+        var no_memory: [0]u8 = .{};
+        var failing = std.heap.FixedBufferAllocator.init(&no_memory);
+        const working_alloc = app.shell_runtime.state.allocator;
+        Interleave.model_alloc = failing.allocator();
+        defer {
+            app.shell_runtime.state.allocator = working_alloc;
+            Interleave.model_alloc = null;
+        }
+        try std.testing.expectError(error.OutOfMemory, app.performAction(.app, .redo, {}));
+    }
     try std.testing.expect(app.windows_hidden);
     app.windows_hidden = false;
     try std.testing.expectEqual(@as(?*Surface, &surface_c), host.activeSurface());
