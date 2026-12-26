@@ -498,6 +498,15 @@ test "a background image retries one transient GPU allocation failure" {
     const r = try alloc.create(Gl);
     defer alloc.destroy(r);
     r.alloc = alloc;
+    const pane = try alloc.create(apprt.Surface);
+    defer alloc.destroy(pane);
+    pane.core_initialized = true;
+    const core = pane.core();
+    core.rt_surface = pane;
+    core.renderer_state.wake_sources = .init(0);
+    core.renderer_thread.wakeup = try @TypeOf(core.renderer_thread.wakeup).init();
+    defer core.renderer_thread.wakeup.deinit();
+    r.surface_mailbox.surface = core;
     for ([_]bool{ true, false }) |recovers| {
         r.bg_image = .{ .pending = .{
             .width = 1,
@@ -509,6 +518,7 @@ test "a background image retries one transient GPU allocation failure" {
         r.bg_upload_retried = false;
         r.images_rebuilt = false;
         r.uploadBackgroundImage(Upload.fail);
+        try std.testing.expectEqual(renderer.State.WakeSource.apprt_repaint_retry.bit(), core.renderer_state.takeWakeSources());
         try std.testing.expect(r.images_rebuilt);
         try std.testing.expect(r.bg_image != null and r.bg_image.?.isPending());
         r.images_rebuilt = false;
@@ -520,6 +530,7 @@ test "a background image retries one transient GPU allocation failure" {
             try std.testing.expect(r.bg_image == null);
         }
         try std.testing.expect(!r.images_rebuilt);
+        try std.testing.expectEqual(@as(u32, 0), core.renderer_state.takeWakeSources());
     }
 }
 
@@ -2744,6 +2755,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     if (err == error.UploadFailed and !self.bg_upload_retried) {
                         self.bg_upload_retried = true;
                         self.images_rebuilt = true;
+                        // A steady cursor may never draw again. If this paint
+                        // still owns the frame, its completion retries the wake.
+                        if (apprt.runtime == apprt.win32)
+                            self.surface_mailbox.surface.rt_surface.requestRendererFrameNow(.apprt_repaint_retry);
                         return;
                     }
                     log.warn("error uploading background image err={}", .{err});
