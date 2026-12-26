@@ -23,27 +23,29 @@ export module ghostty {
     if (has_feature "ssh-terminfo") {
       let ghostty = ($env.GHOSTTY_BIN_DIR? | default "") | path join "noctty"
 
-      # The fallback is built whether or not it is used, and Windows sets
-      # USERNAME instead of USER.
+      # ssh -G can print only part of the configuration or none at all.
       let ssh_cfg = ^ssh -G ...$args
         | lines
         | parse "{key} {value}"
         | where key in ["user" "hostname" "port"]
-        | select key value
         | transpose -rd
-        | default {user: ($env.USER? | default $env.USERNAME? | default "") hostname: "localhost" port: "22"}
-      # Each port can be a different machine, so the cache keeps one that is
-      # not 22 as a suffix.
-      let ssh_dest = if $ssh_cfg.port == "22" {
-        $ssh_cfg.hostname
-      } else if ":" in $ssh_cfg.hostname {
-        $"[($ssh_cfg.hostname)]:($ssh_cfg.port)"
+        | default {}
+      let host = $ssh_cfg.hostname? | default ""
+      let user = $ssh_cfg.user? | default $env.USER? | default $env.USERNAME? | default ""
+      let port = $ssh_cfg.port? | default "22"
+      # Each port can be a different machine.
+      let ssh_dest = if $port == "22" {
+        $host
+      } else if ":" in $host {
+        $"[($host)]:($port)"
       } else {
-        $"($ssh_cfg.hostname):($ssh_cfg.port)"
+        $"($host):($port)"
       }
-      let ssh_id = $"($ssh_cfg.user)@($ssh_dest)"
+      let ssh_id = $"($user)@($ssh_dest)"
 
-      if (^$ghostty "+ssh-cache" $ssh_id | complete | $in.exit_code == 0) {
+      if ($host | is-empty) or ($user | is-empty) {
+        $ssh_env.TERM = "xterm-256color"
+      } else if (^$ghostty "+ssh-cache" $ssh_id | complete | $in.exit_code == 0) {
         $ssh_env.TERM = "xterm-ghostty"
       } else {
         $ssh_env.TERM = "xterm-256color"
@@ -55,10 +57,10 @@ export module ghostty {
         }
 
         if ($terminfo | is-not-empty) {
-          print $"Setting up xterm-ghostty terminfo on ($ssh_cfg.hostname)..."
+          print $"Setting up xterm-ghostty terminfo on ($host)..."
 
           let ctrl_path = (
-            mktemp -td $"ghostty-ssh-($ssh_cfg.user).XXXXXX"
+            mktemp -td $"ghostty-ssh-($user).XXXXXX"
             | path join "socket"
           )
 
