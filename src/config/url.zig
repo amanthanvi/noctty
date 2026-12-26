@@ -81,8 +81,12 @@ const scheme_url_branch =
     "(?:" ++ ipv6_url_pattern ++ "|" ++ scheme_url_chars ++ "+" ++ optional_bracketed_word_suffix ++ ")+" ++
     no_trailing_punctuation;
 
+// In foo/$VAR/bar, a match starting inside "foo" could also start one
+// character earlier. Only try the start of the word or the search offset
+// (\G), so a long word without a slash is scanned once. Later segments
+// always start after a slash. Keep the separate boundary check for $VAR.
 const rooted_or_relative_path_prefix =
-    \\(?:\.\.\/|\.\/|(?<!\w)~\/|(?:[\w][\w\-.]*\/)*(?<!\w)\$[A-Za-z_]\w*\/|\.[\w][\w\-.]*\/|(?<![\w~\/])\/(?!\/))
+    \\(?:\.\.\/|\.\/|(?<!\w)~\/|(?:(?:(?<!\w)|\G)[\w][\w\-.]*\/)*(?<!\w)\$[A-Za-z_]\w*\/|\.[\w][\w\-.]*\/|(?<![\w~\/])\/(?!\/))
 ;
 
 // Branch 2: Absolute paths and dot-relative paths (/, ./, ../).
@@ -104,17 +108,17 @@ const rooted_or_relative_path_branch =
 
 // Branch 3: Bare relative paths such as src/config/url.zig.
 //
-// Each lookbehind is one character wide. An unbounded one such as `(?<!\$\d*)`
-// walks back to the start of the text from every word with a dot further along,
-// so the cost of a search grows with the square of the text. `$12/a.b` needs no
-// `\d*`: the digit before any later start already fails `(?<!\w)`.
+// Reject impossible starts before looking ahead for a dot. An unbounded
+// lookbehind such as `(?<!\$\d*)` walks back to the start of the text.
+// `$12/a.b` needs no `\d*` because a preceding digit already fails `(?<!\w)`.
 const bare_relative_path_prefix =
-    \\(?<!\$)(?<!\w)[\w][\w\-.]*\/
+    \\(?<!\$)(?<!\w)
 ;
 
 const bare_relative_path_branch =
-    bare_dotted_path_lookahead ++
     bare_relative_path_prefix ++
+    bare_dotted_path_lookahead ++
+    "[\\w][\\w\\-.]*\\/" ++
     path_chars ++ "+" ++
     no_trailing_path_punctuation;
 
@@ -670,6 +674,17 @@ test "url regex" {
         try testing.expectEqualStrings(case.expect, match);
     }
 
+    // A search can resume inside a word. The prefix before $VAR still
+    // belongs to the match, even with a word character before the offset.
+    {
+        const text = "xfoo/$VAR/bar";
+        var region: oni.Region = .{};
+        defer region.deinit();
+        const start = try re.searchAdvanced(text, 1, text.len, &region, .{});
+        try testing.expectEqual(@as(usize, 1), start);
+        try testing.expectEqualStrings("foo/$VAR/bar", text[start..@intCast(region.ends()[0])]);
+    }
+
     const no_match_cases = [_][]const u8{
         // bare relative paths without any dot should not match as file paths
         "input/output",
@@ -850,7 +865,7 @@ test "url regex Windows paths" {
     }
 }
 
-test "url regex search cost grows linearly with the text" {
+test "url regex finds a link after a directory listing within the retry budget" {
     const testing = std.testing;
     try oni.testing.ensureInit();
     var re = try oni.Regex.init(regex, .{}, oni.Encoding.utf8, oni.Syntax.default, null);
@@ -867,8 +882,7 @@ test "url regex search cost grows linearly with the text" {
     try buf.appendSlice(testing.allocator, link);
     const text = buf.items;
 
-    // Retry steps, not time, so the result does not depend on the machine.
-    // This search takes about 32 steps per byte.
+    // A retry cap makes the check independent of machine speed.
     var match_param = try oni.MatchParam.init();
     defer match_param.deinit();
     try match_param.setRetryLimitInSearch(100 * text.len);
