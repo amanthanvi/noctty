@@ -3947,7 +3947,7 @@ pub fn lastCommandString(
     var previous: ?usize = null;
     while (lines.next()) |line| {
         if (previous) |number| {
-            aw.writer.writeByteNTimes('\n', line.number - number) catch return error.OutOfMemory;
+            aw.writer.splatByteAll('\n', line.number - number) catch return error.OutOfMemory;
         }
         formatter.content = .{ .selection = Selection.init(line.start, line.end, false) };
         formatter.format(&aw.writer) catch return error.OutOfMemory;
