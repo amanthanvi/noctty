@@ -3915,7 +3915,7 @@ pub const App = struct {
                 log.warn("deferred profile discovery failed err={}", .{err});
                 continue;
             };
-            _ = host.applyProfileDiscovery(.{ .profiles = profiles, .complete = discovery.complete }) catch |err| {
+            _ = host.applyProfileDiscovery(.{ .profiles = profiles, .complete = discovery.complete, .wsl_complete = discovery.wsl_complete }) catch |err| {
                 log.warn("deferred profile discovery failed err={}", .{err});
             };
             if (host != self.profiles_requesting_host) host.profilesArrived(had_profiles);
@@ -6423,6 +6423,7 @@ pub const App = struct {
         /// The process's first pane, which runs `initial-command` (`-e`).
         first: bool,
         shell_host: windows_shell.ReferenceHost = .{},
+        test_discover: if (builtin.is_test) ?*const fn (Allocator) anyerror!windows_shell.ProfileDiscovery else void = if (builtin.is_test) null else {},
 
         pub fn windowed(self: LaunchContext) bool {
             return self.host != null and self.app.restore_profiles == null;
@@ -6433,18 +6434,20 @@ pub const App = struct {
             return try host.profileForKey(key);
         }
 
-        pub fn listComplete(self: LaunchContext) bool {
-            return if (self.host) |host| host.profiles_complete else true;
+        pub fn listComplete(self: LaunchContext, key: []const u8) bool {
+            const host = self.host orelse return true;
+            return windows_shell.ProfileDiscovery.completeForKey(host.profiles_complete, host.wsl_profiles_complete, key);
         }
 
         pub fn discover(self: LaunchContext, alloc: Allocator) !windows_shell.ProfileDiscovery {
             const shared = self.app.restore_profiles orelse return try self.discoverNow(alloc);
             if (shared.* == null) shared.* = try self.discoverNow(self.app.core_app.alloc);
             const found = shared.*.?;
-            return .{ .profiles = try windows_shell.cloneProfiles(alloc, found.profiles), .complete = found.complete };
+            return .{ .profiles = try windows_shell.cloneProfiles(alloc, found.profiles), .complete = found.complete, .wsl_complete = found.wsl_complete };
         }
 
         fn discoverNow(self: LaunchContext, alloc: Allocator) !windows_shell.ProfileDiscovery {
+            if (builtin.is_test) if (self.test_discover) |discover_fn| return discover_fn(alloc);
             var user = try windows_shell.UserProfiles.init(alloc, &self.app.config);
             defer user.deinit();
             return try windows_shell.discoverProfiles(alloc, false, &user);

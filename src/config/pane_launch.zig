@@ -105,7 +105,7 @@ pub const Stamp = struct {
 ///   `initial-command` (`-e`) and no profile;
 /// - `windowed()`: whether the pane opens in a window, whose list `listed`
 ///   reads (a session restore looks every pane up through `discover`);
-/// - `listComplete()`: whether that list is complete. A key that an
+/// - `listComplete(key)`: whether that list is complete for the key. A key that an
 ///   incomplete one lacks is looked up by itself, through `shell_host`;
 /// - `listed(key)`: that window's profile for `key`, or null;
 /// - `discover(alloc)`: every profile, listed for a pane with no window or
@@ -149,8 +149,13 @@ fn startSource(pane: *Config, key: ?[]const u8, context: anytype) !Stamp {
     if (key) |source_key| {
         if (defaultProfileForKey(pane, source_key) orelse try context.listed(source_key)) |profile| return try startProfile(pane, profile);
         const alloc = pane._arena.?.child_allocator;
-        const unlisted = unlistedProfile(alloc, source_key, context.listComplete(), context) catch |err| switch (err) {
-            error.VisualStudioUnavailable => null,
+        const unlisted = unlistedProfile(alloc, source_key, context.listComplete(source_key), context) catch |err| switch (err) {
+            error.VisualStudioUnavailable => {
+                // Keep the retry key through a split just as restore does.
+                var fallback = try startDefault(pane, false, context.first);
+                fallback.key = source_key;
+                return fallback;
+            },
             else => |e| return e,
         };
         if (unlisted) |found| {
@@ -219,7 +224,7 @@ fn startSavedKey(pane: *Config, key: []const u8, context: anytype) !?Stamp {
     if (defaultProfileForKey(pane, key)) |profile| return try startSaved(pane, profile);
     if (context.windowed()) {
         if (try context.listed(key)) |profile| return try startSaved(pane, profile);
-        return try startUnlisted(pane, key, context.listComplete(), context);
+        return try startUnlisted(pane, key, context.listComplete(key), context);
     }
     // The allocator the pane's arena was made on (`Config.shallowClone`; the
     // app's, for `apprt.surface.newConfig`): the list is freed before this
@@ -230,7 +235,8 @@ fn startSavedKey(pane: *Config, key: []const u8, context: anytype) !?Stamp {
     for (profiles.profiles) |*profile| {
         if (windows_shell.profileKeyEquals(profile.*, key)) return try startSaved(pane, profile);
     }
-    return try startUnlisted(pane, key, profiles.complete, context);
+    const complete = windows_shell.ProfileDiscovery.completeForKey(profiles.complete, profiles.wsl_complete, key);
+    return try startUnlisted(pane, key, complete, context);
 }
 
 fn startUnlisted(pane: *Config, key: []const u8, complete: bool, context: anytype) !?Stamp {
@@ -1163,6 +1169,7 @@ pub const fixtures = struct {
         discovered: []const windows_shell.Profile = &.{},
         /// False: a probe timed out, so either list may lack profiles.
         complete: bool = true,
+        wsl_complete: bool = false,
         listed_count: usize = 0,
         discover_count: usize = 0,
 
@@ -1180,13 +1187,13 @@ pub const fixtures = struct {
             return null;
         }
 
-        pub fn listComplete(self: *const Context) bool {
-            return self.complete;
+        pub fn listComplete(self: *const Context, key: []const u8) bool {
+            return windows_shell.ProfileDiscovery.completeForKey(self.complete, self.wsl_complete, key);
         }
 
         pub fn discover(self: *Context, alloc: Allocator) !windows_shell.ProfileDiscovery {
             self.discover_count += 1;
-            return .{ .profiles = try windows_shell.cloneProfiles(alloc, self.discovered), .complete = self.complete };
+            return .{ .profiles = try windows_shell.cloneProfiles(alloc, self.discovered), .complete = self.complete, .wsl_complete = self.wsl_complete };
         }
 
         pub fn automatic(_: *const Context, _: Allocator) !Command {
@@ -2738,6 +2745,7 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         discovered_count: usize = 0,
         /// Whether the list has every profile, and Visual Studio answers.
         complete: bool = true,
+        wsl_complete: bool = false,
         visual_studio_answers: bool = true,
     };
     for ([_]Row{
@@ -2759,6 +2767,9 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         .{ .config = &plain, .saved = "wsl:Ubuntu", .window = null, .complete = false, .key = "wsl:Ubuntu", .directory = "~", .discovered_count = 1 },
         .{ .config = &plain, .saved = "wsl:Ubuntu", .window = &window, .complete = false, .key = "wsl:Ubuntu", .directory = "~", .listed = 1 },
         .{ .config = &plain, .saved = "wsl:Ubuntu", .window = &window, .key = null, .listed = 1 },
+        // Only another provider failed. WSL answered without this key.
+        .{ .config = &plain, .saved = "wsl:Ubuntu", .window = null, .complete = false, .wsl_complete = true, .key = null, .discovered_count = 1 },
+        .{ .config = &plain, .saved = "WSL:Ubuntu", .window = &window, .complete = false, .wsl_complete = true, .key = null, .listed = 1 },
         // While Visual Studio does not answer, the pane runs the default
         // profile and keeps its key for the next restore.
         .{ .config = &cfg, .saved = "vs:6bb7cfd9:pwsh", .window = null, .complete = false, .visual_studio_answers = false, .key = "vs:6bb7cfd9:pwsh", .directory = "D:\\pinned", .line = "cmd.exe /k py", .discovered_count = 1 },
@@ -2782,6 +2793,7 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
             .window = row.window,
             .discovered = row.discovered,
             .complete = row.complete,
+            .wsl_complete = row.wsl_complete,
         };
         const stamp = try prepare(&pane, .{ .restored = row.saved }, &context);
         testing.expectEqualStrings(row.key orelse "", stamp.key orelse "") catch |err| {
@@ -2796,6 +2808,27 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         try testing.expectEqual(row.discovered_count, context.discover_count);
         if (row.key == null) try testing.expect(pane.command == null);
     }
+    // Restore, split before Setup Configuration recovers, then restore
+    // the split from the key a session saves.
+    {
+        const key = "vs:6bb7cfd9:cmd";
+        var unavailable: fixtures.Context = .{ .window = &.{}, .complete = false, .shell_host = .{ .visual_studio_answers = false } };
+        var first = try testPane(alloc, &cfg);
+        defer first.deinit();
+        const restored = try prepare(&first, .{ .restored = key }, &unavailable);
+        var split = try testPane(alloc, &cfg);
+        defer split.deinit();
+        const next = try prepare(&split, .{ .split = restored.key }, &unavailable);
+        try testing.expectEqualStrings(key, next.key orelse "");
+        try testing.expectEqualStrings("cmd.exe /k py", (next.user orelse return error.TestUnexpectedResult).command_line);
+
+        var recovered: fixtures.Context = .{ .window = vs };
+        var again = try testPane(alloc, &cfg);
+        defer again.deinit();
+        const final = try prepare(&again, .{ .restored = next.key }, &recovered);
+        try testing.expectEqualStrings(vs_cmd_line, (final.user orelse return error.TestUnexpectedResult).command_line);
+    }
+
     // Visual Studio 2022's pair, hidden under `newest` behind 18's, still
     // restores by its key, with a window and without one.
     {

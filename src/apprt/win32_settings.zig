@@ -3131,6 +3131,14 @@ pub const SettingsWindow = struct {
             std.log.warn("settings: edit transaction failed field={s} err={}", .{ @tagName(field), err });
             return;
         };
+        // Save and its disk check compare pending to original. A field
+        // typed to the reloaded value must drop out of both comparisons.
+        // The transaction keeps its own baseline for a later edit away.
+        if (transaction.entryConst(field)) |entry| {
+            if (!entry.dirty) {
+                if (self.original) |*original| setSettingValue(original, entry.current);
+            }
+        }
         if (live_preview) for (emitted) |*effect| switch (effect.*) {
             .set_preview => |*change| change.value = previewValue(transaction, change.value),
             else => {},
@@ -12588,12 +12596,13 @@ test "settings Discard changes gives way to the conflict choices and to the clos
             // Choosing the disk's value here ends the conflict and gives the
             // row back; the value from before the edit is not the disk's, so
             // it is a conflict again.
+            const before = settings.original.?.@"cursor-style";
             settings.pending.?.@"cursor-style" = reloaded.@"cursor-style";
             settings.trackFieldEdit(.cursor_style);
             try std.testing.expect(settings.active_conflict_field == null);
             try std.testing.expect(sys.IsWindowVisible(settings.btn_conflict_keep.?) == 0);
             try std.testing.expect(sys.IsWindowVisible(discard) != 0);
-            settings.pending.?.@"cursor-style" = settings.original.?.@"cursor-style";
+            settings.pending.?.@"cursor-style" = before;
             settings.trackFieldEdit(.cursor_style);
             try std.testing.expect(settings.hasPendingChanges());
             try std.testing.expect(settings.active_conflict_field != null);
@@ -12831,6 +12840,11 @@ test "settings action bar pins normal conflict prompt and stacked actions" {
         // Where the buttons fit in one row (376 logical px), a line of the
         // question always shows.
         if (pane_width >= capped.px(376)) try std.testing.expect(bar.prompt_height >= capped.px(20));
+        if (work.dpi == 288 and work.w == 1872) {
+            try std.testing.expect(!bar.actions.stacked);
+            try std.testing.expectEqual(pane_width, bar.prompt_width);
+            try std.testing.expect(bar.prompt_top + bar.prompt_height < bar.actions_top);
+        }
         try std.testing.expectEqual(client.bottom - bar.bar_height - capped.px(settings_pane_padding), viewport_bottom);
     }
 
@@ -19633,6 +19647,45 @@ test "settings a long origin note is shortened, and the field's label keeps its 
             try std.testing.expectEqual(@as(usize, 0), with_note.countDifferent(without_note, start, 0, 0));
             const right: RECT = .{ .left = @divTrunc(client.right, 2), .top = 0, .right = client.right, .bottom = client.bottom };
             try std.testing.expect(with_note.bestContrast(right, settings.theme_adapter.colors.window_bg) > 3);
+        }
+    }.body);
+}
+
+test "settings Save leaves a converged field alone after the file changes back" {
+    try dialog_test.onHiddenDesktop(struct {
+        fn body() !void {
+            const alloc = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const initial = "  font-size=12\ncursor-style = block\n";
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "noctty.conf", .data = initial });
+            const path = try tmp.dir.realPathFileAlloc(std.testing.io, "noctty.conf", alloc);
+            defer alloc.free(path);
+            const fixture = try dialog_test.Fixture.prepare(false);
+            defer fixture.finish();
+            try fixture.config.loadFile(alloc, path);
+            fixture.save_path = path;
+            fixture.reload_from_disk = true;
+            const settings = &fixture.settings;
+            try settings.open();
+            settings.setActiveSection(.appearance);
+            const size = settings.fields.edit_font_size.?;
+            typeInto(size, "16");
+            fixture.config.@"font-size" = 18;
+            settings.externalConfigChanged(&fixture.config, 100);
+            try std.testing.expect(settings.hasConflict(.font_size));
+            typeInto(size, "18");
+            try std.testing.expect(!settings.hasPendingChanges());
+
+            // Disk is back at 12 without a further reload. Only the cursor
+            // edit belongs in the patch, even though 12 was our first read.
+            settings.pending.?.@"cursor-style" = .underline;
+            settings.trackFieldEdit(.cursor_style);
+            settings.save();
+            try std.testing.expectEqual(@as(u32, 1), fixture.saved);
+            const saved = try tmp.dir.readFileAlloc(std.testing.io, "noctty.conf", alloc, .limited(1024));
+            defer alloc.free(saved);
+            try std.testing.expectEqualStrings("  font-size=12\ncursor-style = underline\n", saved);
         }
     }.body);
 }

@@ -7134,10 +7134,12 @@ fn appendSettingsPayload(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(
     var start: usize = 0;
     for (payload, 0..) |byte, i| {
         if (byte != '\n') continue;
+        if (i - start > cli_args.LineIterator.max_line_len) return error.SettingsLineTooLong;
         try out.appendSlice(alloc, payload[start..i]);
         try out.appendSlice(alloc, ending);
         start = i + 1;
     }
+    if (payload.len - start > cli_args.LineIterator.max_line_len) return error.SettingsLineTooLong;
     try out.appendSlice(alloc, payload[start..]);
 }
 
@@ -9593,6 +9595,27 @@ test "win32 settings a save rewrites the last assignment of either spelling, so 
         inline for (win32_settings.editable_keys) |key| {
             try std.testing.expect(!pending.changed(&reloaded, key));
         }
+    }
+}
+
+test "win32 settings refuses a quoted command the loader would skip on append or replacement" {
+    const alloc = std.testing.allocator;
+    const max = cli_args.LineIterator.max_line_len;
+    const fill = comptime win32_repeat.repeat("a", max - "command=\"\"\"é\"\"".len);
+    const fits = "\"" ++ fill ++ "é\"";
+    const long = "\"" ++ fill ++ "éx\"";
+    for ([_][]const u8{ "", "  command = old\n" }) |source| {
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        try settingsTestLoadText(&original, source);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        pending.command = .{ .shell = fits };
+        const saved = try settingsTestSave(alloc, source, &original, &pending);
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings("command=\"" ++ fits ++ "\"\n", saved);
+        pending.command = .{ .shell = long };
+        try std.testing.expectError(error.SerializeFailed, settingsTestSave(alloc, source, &original, &pending));
     }
 }
 
@@ -26637,16 +26660,30 @@ test "win32 hidden profiles stay out of the picker and the quick slots and still
 
     // A session restore has one list for the first pane of each window and
     // the panes after it, and makes no other.
-    var restore_list: ?windows_shell.ProfileDiscovery = .{ .profiles = try testProfileList(alloc, &.{"restore-only"}), .complete = true };
-    defer windows_shell.deinitProfiles(alloc, restore_list.?.profiles);
+    const Probe = struct {
+        var calls: usize = 0;
+        fn discover(a: Allocator) !windows_shell.ProfileDiscovery {
+            calls += 1;
+            return .{ .profiles = try testProfileList(a, &.{"restore-only"}), .complete = false, .wsl_complete = true };
+        }
+    };
+    Probe.calls = 0;
+    var restore_list: ?windows_shell.ProfileDiscovery = null;
+    defer if (restore_list) |list_| windows_shell.deinitProfiles(alloc, list_.profiles);
     app.restore_profiles = &restore_list;
     defer app.restore_profiles = null;
     for ([_]?*Host{ null, &host }) |window| {
         var pane = app.config.shallowClone(alloc);
         defer pane.deinit();
-        const found = try configpkg.pane_launch.prepare(&pane, .{ .restored = "restore-only" }, app.launchContext(window));
+        var context = app.launchContext(window);
+        context.test_discover = Probe.discover;
+        const found = try configpkg.pane_launch.prepare(&pane, .{ .restored = "restore-only" }, context);
         try std.testing.expectEqualStrings("restore-only", found.key orelse "");
+        const snapshot = try context.discover(alloc);
+        defer windows_shell.deinitProfiles(alloc, snapshot.profiles);
+        try std.testing.expect(snapshot.wsl_complete and !snapshot.complete);
     }
+    try std.testing.expectEqual(@as(usize, 1), Probe.calls);
 }
 
 test "win32 a reload that changes any profile key drops the profile lists" {

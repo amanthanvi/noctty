@@ -1144,6 +1144,13 @@ test "profileShellIntegrationDiagnostic reads a user profile's program" {
 pub const ProfileDiscovery = struct {
     profiles: []Profile,
     complete: bool,
+    /// A later Visual Studio or SSH failure cannot make a missing WSL
+    /// distribution eligible for a direct launch.
+    wsl_complete: bool = false,
+
+    pub fn completeForKey(complete: bool, wsl_complete: bool, key: []const u8) bool {
+        return complete or (wsl_complete and std.ascii.startsWithIgnoreCase(std.mem.trim(u8, key, &std.ascii.whitespace), "wsl:"));
+    }
 };
 
 /// The command a terminal runs when `command` is unset: PowerShell 7+
@@ -1211,8 +1218,9 @@ pub fn discoverProfiles(
         order_hint,
         &complete,
     );
+    const wsl_complete = complete;
     const profiles = try appendLaterProfiles(alloc, shell_profiles, user, SystemStages{ .include_ssh_hosts = include_ssh_hosts }, &complete);
-    return .{ .profiles = profiles, .complete = complete };
+    return .{ .profiles = profiles, .complete = complete, .wsl_complete = wsl_complete };
 }
 
 /// The stages after the detected local shells, in the picker's order: the

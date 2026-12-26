@@ -792,6 +792,7 @@ pub const Host = struct {
     overlay_completion_result_id: ?PaletteStableId = null,
     profiles: ?[]windows_shell.Profile = null,
     profiles_complete: bool = false,
+    wsl_profiles_complete: bool = false,
     /// The picker or the palette asked the discovery worker for a list;
     /// its result is applied here even when a list is already loaded.
     profiles_requested: bool = false,
@@ -5867,6 +5868,7 @@ pub const Host = struct {
         if (self.profiles) |profiles| windows_shell.deinitProfiles(self.app.core_app.alloc, profiles);
         self.profiles = next_profiles;
         self.profiles_complete = discovery.complete;
+        self.wsl_profiles_complete = discovery.wsl_complete;
         if (self.app.jump_list) |*jump_list| {
             // A later user-initiated load recovers startup discovery after its
             // bounded transient-failure retry budget has been exhausted.
@@ -5892,6 +5894,7 @@ pub const Host = struct {
             self.profiles = null;
         }
         self.profiles_complete = false;
+        self.wsl_profiles_complete = false;
     }
 
     pub fn reapplyLauncherProfilePreferences(self: *Host) !void {
@@ -5973,7 +5976,7 @@ pub const Host = struct {
             if (other == self or (complete_only and !other.profiles_complete)) continue;
             const source = other.profiles orelse continue;
             const copy = windows_shell.cloneProfiles(self.app.core_app.alloc, source) catch return false;
-            _ = self.applyProfiles(.{ .profiles = copy, .complete = other.profiles_complete }) catch |err| {
+            _ = self.applyProfiles(.{ .profiles = copy, .complete = other.profiles_complete, .wsl_complete = other.wsl_profiles_complete }) catch |err| {
                 log.warn("profile list copy failed err={}", .{err});
             };
             return self.profiles != null;
