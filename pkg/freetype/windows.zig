@@ -8,6 +8,19 @@ const alloc = std.heap.c_allocator;
 /// A file mapped read-only as a FreeType stream. This is what FreeType does
 /// with a path itself, but it opens the file with CreateFileA.
 pub const MappedFile = struct {
+    fn openError(err: windows.Win32Error, fallback: Error) Error {
+        return switch (err) {
+            .NOT_ENOUGH_MEMORY,
+            .OUTOFMEMORY,
+            .NO_SYSTEM_RESOURCES,
+            .WORKING_SET_QUOTA,
+            .PAGEFILE_QUOTA,
+            .COMMITMENT_LIMIT,
+            => error.OutOfMemory,
+            else => fallback,
+        };
+    }
+
     /// Map the file at `path`, which is WTF-8. The stream's close function
     /// frees it.
     pub fn open(path: []const u8) Error!*c.FT_StreamRec {
@@ -26,11 +39,11 @@ pub const MappedFile = struct {
             0,
             null,
         );
-        if (file == windows.INVALID_HANDLE_VALUE) return error.CannotOpenResource;
+        if (file == windows.INVALID_HANDLE_VALUE) return openError(windows.GetLastError(), error.CannotOpenResource);
         defer windows.CloseHandle(file);
 
         var size: i64 = undefined;
-        if (GetFileSizeEx(file, &size) == 0) return error.CannotOpenStream;
+        if (GetFileSizeEx(file, &size) == 0) return openError(windows.GetLastError(), error.CannotOpenStream);
         const stream_size = std.math.cast(c_ulong, size) orelse return error.CannotOpenStream;
 
         // The view keeps the mapping and the file open.
@@ -41,10 +54,11 @@ pub const MappedFile = struct {
             0,
             0,
             null,
-        ) orelse return error.CannotOpenStream;
+        ) orelse return openError(windows.GetLastError(), error.CannotOpenStream);
         defer windows.CloseHandle(mapping);
-        const view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) orelse
-            return error.CannotOpenStream;
+        const forced: ?windows.Win32Error = if (@import("builtin").is_test) @import("test.zig").map_view_error else null;
+        const mapped = if (forced == null) MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) else null;
+        const view = mapped orelse return openError(forced orelse windows.GetLastError(), error.CannotOpenStream);
         errdefer _ = UnmapViewOfFile(view);
 
         const stream = try alloc.create(c.FT_StreamRec);

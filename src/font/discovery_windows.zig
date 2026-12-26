@@ -852,6 +852,7 @@ pub const Windows = struct {
 
         const style_flags = face.handle.*.style_flags;
         const face_flags = face.handle.*.face_flags;
+        const weight_axis = try weightAxis(lib, face);
 
         return .{
             .path = try alloc.dupeSentinel(u8, path, 0),
@@ -863,7 +864,7 @@ pub const Windows = struct {
             .typographic_style = typographic_style,
             .localized_families = localized_families,
             .weight = weightClass(face),
-            .weight_axis = weightAxis(lib, face),
+            .weight_axis = weight_axis,
             .monospace = face_flags & freetype.c.FT_FACE_FLAG_FIXED_WIDTH != 0,
             .bold = style_flags & freetype.c.FT_STYLE_FLAG_BOLD != 0,
             .italic = style_flags & freetype.c.FT_STYLE_FLAG_ITALIC != 0 or
@@ -874,9 +875,18 @@ pub const Windows = struct {
         };
     }
 
-    fn weightAxis(lib: freetype.Library, face: freetype.Face) ?WeightRange {
+    threadlocal var test_fail_weight_axis: bool = false;
+
+    fn weightAxis(lib: freetype.Library, face: freetype.Face) error{OutOfMemory}!?WeightRange {
         if (!face.hasMultipleMasters()) return null;
-        const mm = face.getMMVar() catch return null;
+        const result: @TypeOf(face.getMMVar()) = if (builtin.is_test and test_fail_weight_axis)
+            error.OutOfMemory
+        else
+            face.getMMVar();
+        const mm = result catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
         defer lib.doneMMVar(mm);
         for (0..mm.num_axis) |i| {
             const axis = mm.axis[i];
@@ -2470,11 +2480,25 @@ test "windows font cache reuses inspections across launches and listing reads no
 }
 
 test "windows font refresh retries a failed face allocation without publishing partial records" {
+    try testScanAllocationFailure(.face);
+}
+
+test "windows font refresh retries a failed file mapping without publishing partial records" {
+    for ([_]std.os.windows.Win32Error{ .NOT_ENOUGH_MEMORY, .OUTOFMEMORY, .COMMITMENT_LIMIT }) |err| {
+        try testScanAllocationFailure(.{ .view = err });
+    }
+}
+
+test "windows font refresh retries a failed variable axis lookup without publishing partial records" {
+    try testScanAllocationFailure(.axis);
+}
+
+fn testScanAllocationFailure(failure: union(enum) { face, view: std.os.windows.Win32Error, axis }) !void {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "one.ttf", "twö.ttf" }) |name|
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = @import("embedded.zig").regular });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "one.ttf", .data = @import("embedded.zig").regular });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "twö.ttf", .data = @import("embedded.zig").variable });
     const one = try tmp.dir.realPathFileAlloc(testing.io, "one.ttf", alloc);
     defer alloc.free(one);
     const two = try tmp.dir.realPathFileAlloc(testing.io, "twö.ttf", alloc);
@@ -2489,19 +2513,28 @@ test "windows font refresh retries a failed face allocation without publishing p
 
     fixture.machine = two;
     fixture.stamp += 1;
-    disco.test_scan_hook.?.fail_face = 0;
-    disco.refresh();
-    try testing.expectEqual(generation, disco.generation);
-    try testing.expect(state.eql(disco.state.?));
-    try testing.expectEqual(1, disco.records.len);
-    try testing.expectEqualStrings(one, disco.records[0].path);
+    {
+        switch (failure) {
+            .face => disco.test_scan_hook.?.fail_face = 0,
+            .view => |err| freetype.testing.map_view_error = err,
+            .axis => Windows.test_fail_weight_axis = true,
+        }
+        defer disco.test_scan_hook.?.fail_face = null;
+        defer freetype.testing.map_view_error = null;
+        defer Windows.test_fail_weight_axis = false;
+        disco.refresh();
+        try testing.expectEqual(generation, disco.generation);
+        try testing.expect(state.eql(disco.state.?));
+        try testing.expectEqual(1, disco.records.len);
+        try testing.expectEqualStrings(one, disco.records[0].path);
+    }
 
     // No further source change. A successful retry publishes both faces.
-    disco.test_scan_hook.?.fail_face = null;
     disco.refresh();
     try testing.expectEqual(generation + 1, disco.generation);
     try testing.expectEqual(2, disco.records.len);
     try testing.expectEqualStrings(two, disco.records[1].path);
+    try testing.expect(disco.records[1].weight_axis != null);
 }
 
 test "windows font cache follows live registry paths and order, repairs corrupt data" {
