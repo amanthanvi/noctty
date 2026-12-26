@@ -1726,12 +1726,19 @@ pub const Host = struct {
             value.tab = null;
             self.active_tab = previous_active;
             // The caller lays nothing out for a redo that fails, and the
-            // tab's panes are hidden and its button is gone. Activation also
-            // takes the focus back from the pane that got it meanwhile.
+            // tab's panes are hidden and its button is gone.
             self.prepareActiveTabVisibility(self.active_tab);
             self.layout() catch |layout_err| log.warn("tab close redo rollback layout failed err={}", .{layout_err});
             self.refreshChrome() catch |chrome_err| log.warn("tab close redo rollback chrome sync failed err={}", .{chrome_err});
-            if (self.activeSurface()) |surface| self.app.activateSurface(surface);
+            if (self.activeSurface()) |surface| {
+                // A global redo can arrive while a confirmation has the
+                // keyboard. Repair the active pane without taking focus
+                // from either button or raising a hidden window.
+                if (self.overlay_mode == .confirm)
+                    self.app.activateSurfaceNoFocus(surface)
+                else
+                    self.app.activateSurface(surface);
+            }
             return err;
         };
         // Only a committed detach puts the requester into undo history.

@@ -22874,9 +22874,15 @@ test "win32 undoing then redoing an in-place tab close leaves the same tab in fr
     var failing = std.heap.FixedBufferAllocator.init(&no_memory);
     const working_alloc = app.shell_runtime.state.allocator;
     Interleave.model_alloc = failing.allocator();
-    try std.testing.expectError(error.OutOfMemory, host.applyLatestStructuralRedo());
+    // A global binding targets the app even while the prompt has the
+    // keyboard. In this HWND-less fixture the focus-taking activation
+    // path is observable because it also clears windows_hidden.
+    app.windows_hidden = true;
+    try std.testing.expectError(error.OutOfMemory, app.performAction(.app, .redo, {}));
     app.shell_runtime.state.allocator = working_alloc;
     Interleave.model_alloc = null;
+    try std.testing.expect(app.windows_hidden);
+    app.windows_hidden = false;
     try std.testing.expectEqual(@as(?*Surface, &surface_c), host.activeSurface());
     try std.testing.expect(surface_c.window_visible);
     try std.testing.expect(host.confirm_payload != null);

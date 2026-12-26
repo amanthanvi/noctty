@@ -347,7 +347,10 @@ Each item names an area file and the paths and symbols its entries cover.
   `Host.closing`), quit teardown (`destroyAllWindows`,
   `App.destroyPaneOf`, both in `win32/app.zig`; host and surface lookups in
   `win32/registry.zig`), focus after a close, shell reducer effects,
-  local and structural undo/redo (`win32_undo.zig`,
+  local and structural undo/redo (tab close rollback in
+  `src/apprt/win32/host.zig` `Host.redoClosedTabEntry`, app-level redo
+  and `activateSurfaceNoFocus` in `win32/app.zig`, `Surface.presentWindow`
+  in `win32/terminal_window.zig`, `win32_undo.zig`,
   `win32_structural_history.zig`, `undo-timeout`, split undo and redo through
   the shell model: `Host.applyCommittedSplitHistory`), moving a tab to a new
   window or another window (tab tear-off: `App.moveTabToWindow`,
