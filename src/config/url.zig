@@ -103,8 +103,13 @@ const rooted_or_relative_path_branch =
     ")";
 
 // Branch 3: Bare relative paths such as src/config/url.zig.
+//
+// Each lookbehind is one character wide. An unbounded one such as `(?<!\$\d*)`
+// walks back to the start of the text from every word with a dot further along,
+// so the cost of a search grows with the square of the text. `$12/a.b` needs no
+// `\d*`: the digit before any later start already fails `(?<!\w)`.
 const bare_relative_path_prefix =
-    \\(?<!\$\d*)(?<!\w)[\w][\w\-.]*\/
+    \\(?<!\$)(?<!\w)[\w][\w\-.]*\/
 ;
 
 const bare_relative_path_branch =
@@ -843,4 +848,34 @@ test "url regex Windows paths" {
             return err;
         };
     }
+}
+
+test "url regex search cost grows linearly with the text" {
+    const testing = std.testing;
+    try oni.testing.ensureInit();
+    var re = try oni.Regex.init(regex, .{}, oni.Encoding.utf8, oni.Syntax.default, null);
+    defer re.deinit();
+
+    // Words with a dot further along.
+    const link = "https://example.com/docs/page";
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    while (buf.items.len < 12_000) try buf.appendSlice(
+        testing.allocator,
+        "-rw-r--r-- 1 user group 18234 Mar 14 09:26 report-2026.03.14.txt\n",
+    );
+    try buf.appendSlice(testing.allocator, link);
+    const text = buf.items;
+
+    // Retry steps, not time, so the result does not depend on the machine.
+    // This search takes about 32 steps per byte.
+    var match_param = try oni.MatchParam.init();
+    defer match_param.deinit();
+    try match_param.setRetryLimitInSearch(100 * text.len);
+
+    var region = try re.searchWithParam(text, .{}, &match_param);
+    defer region.deinit();
+    const start: usize = @intCast(region.starts()[0]);
+    const end: usize = @intCast(region.ends()[0]);
+    try testing.expectEqualStrings(link, text[start..end]);
 }
