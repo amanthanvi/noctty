@@ -23414,9 +23414,20 @@ test "win32 split_create structural undo removes and redoes the split" {
     };
     app.test_before_structural_shell_commit = &FocusInterleave.run;
 
-    // A prompt of the pane goes with it into redo history.
+    // A failed undo leaves the prompt usable. Only the retry detaches B.
     try surface_b.requestPasteConfirm(.{ .osc_52_read = .standard }, "secret", null);
+    {
+        var no_memory: [0]u8 = .{};
+        var failing = std.heap.FixedBufferAllocator.init(&no_memory);
+        const working = app.shell_runtime.state.allocator;
+        app.shell_runtime.state.allocator = failing.allocator();
+        defer app.shell_runtime.state.allocator = working;
+        try std.testing.expectError(error.OutOfMemory, host.undoSplitCreateEntry(&split_create));
+    }
+    try std.testing.expect(host.confirm_payload != null and !split_create.detached);
+    try std.testing.expectEqualStrings("secret", (surface_b.pending_clipboard_op orelse return error.PromptLost).paste.data);
     try std.testing.expect(try host.undoSplitCreateEntry(&split_create));
+    try std.testing.expect(host.confirm_payload == null);
     try std.testing.expect(surface_b.pending_clipboard_op == null);
     try std.testing.expectEqual(@as(?SplitTreeSurface.Node.Handle, null), host.tabs.items[0].findHandle(&surface_b));
     try std.testing.expectEqual(@as(?*Surface, &surface_a), host.tabs.items[0].focusedSurface());
@@ -23638,7 +23649,18 @@ test "win32 shell and native projections agree through split undo and redo, and 
     _ = try host.applyLatestStructuralUndo();
     try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
     try Step.expectEqual(&app, &host, &surface_d);
+    try surface_d.requestPasteConfirm(.{ .paste = .standard }, "d\ne", null);
+    {
+        const working = app.shell_runtime.state.allocator;
+        app.shell_runtime.state.allocator = failing.allocator();
+        defer app.shell_runtime.state.allocator = working;
+        try std.testing.expectError(error.OutOfMemory, host.applyLatestStructuralRedo());
+    }
+    try std.testing.expect(host.confirm_payload != null);
+    try std.testing.expectEqualStrings("d\ne", (surface_d.pending_clipboard_op orelse return error.PromptLost).paste.data);
+    try Step.expectEqual(&app, &host, &surface_d);
     _ = try host.applyLatestStructuralRedo();
+    try std.testing.expect(host.confirm_payload == null and surface_d.pending_clipboard_op == null);
     try std.testing.expectEqual(@as(usize, 1), host.tabs.items.len);
     try Step.expectEqual(&app, &host, &surface_d);
 

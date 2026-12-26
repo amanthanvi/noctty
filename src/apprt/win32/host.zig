@@ -1753,9 +1753,6 @@ pub const Host = struct {
         const tab_index = self.livePaneTabIndex(value.source_surface, value.source_pane) orelse return false;
         const created_tab = self.livePaneTabIndex(value.created_surface, value.created_pane) orelse return false;
         if (created_tab != tab_index) return false;
-        // The pane becomes redo history, like a closed tab's panes
-        // (`detachTabForUndo`).
-        self.cancelConfirmFromPane(value.created_surface);
         const previous_tab_id = if (self.active_tab < self.tabs.items.len)
             self.tabs.items[self.active_tab].id
         else
@@ -1781,6 +1778,8 @@ pub const Host = struct {
             self.active_tab = edit.tab_index;
             hideDetachedSplitSurface(value.created_surface);
         }
+        // A failed tree edit can roll the detach back and leave the pane live.
+        self.cancelConfirmFromPane(value.created_surface);
         value.detached = true;
         // The pane waits in redo history now, like a closed tab's panes.
         self.app.notifications.panesChanged();
@@ -2098,8 +2097,6 @@ pub const Host = struct {
             &.{&value.alternate_tree},
             &.{ self.tabs.items[live_target].shell_id, self.tabs.items[source_index].shell_id },
         )) return false;
-        // As the drag it redoes: a prompt of the source tab loses its tab.
-        self.cancelConfirmFromTab(&self.tabs.items[source_index]);
         var shell_prepared: ?win32_shell.runtime.Prepared = null;
         if (self.app.shell_runtime_initialized) {
             shell_prepared = try self.app.shell_runtime.prepare(.{ .set_transfer_applied = .{
@@ -2139,6 +2136,7 @@ pub const Host = struct {
             return err;
         };
         if (shell_prepared) |*prepared| self.app.applyShellEffects(prepared.effects(), .{});
+        self.cancelConfirmFromTab(&value.source_tab.?);
         self.notifyActiveTabUiaSelectionChanged(previous_tab_id);
         self.notifyTabListUiaChanged();
         self.prepareActiveTabVisibility(self.active_tab);
