@@ -53,13 +53,22 @@ function Get-DirectUpdateProblems([string] $Text) {
     $controller=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '-not $Driver' })
     if($controller.Count -ne 1){throw 'Missing direct-update controller'}
     $samples=@('historyGuard','clipboardBefore','clipboardAfter','startupBefore','startupAfter','jumpsBefore','parentBefore','parentAfter')
-    $writes=Get-HarnessGuardWrites $ast ($samples + @('ephemeral','historyFailure','localStateFailure'))
+    $writes=Get-HarnessGuardWrites $ast ($samples + @('ephemeral','historyFailure','localStateFailure','localStateUnchanged','realStartupChanged'))
     if($writes.Indirect){$problems.Add('IndirectWrite')}
     $hosted=$writes.ephemeral
     if($hosted.Count -ne 1 -or $hosted[0].Parent -ne $ast.EndBlock -or $hosted[0].Extent.StartOffset -gt $controller[0].Extent.StartOffset -or
         $hosted[0].Extent.Text -cne '$ephemeral=$env:GITHUB_ACTIONS -ceq ''true'' -and $env:RUNNER_ENVIRONMENT -ceq ''github-hosted'''){$problems.Add('HostedOnly')}
     $driver=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
     if($driver.Count -ne 1 -or $driver[0].Body.Statements[1].Extent.Text -cne '$isolated=Assert-DriverProfile $env:LOCALAPPDATA $env:APPDATA $Run'){$problems.Add('DriverProfile')}
+    # The hash check must run on the installed DLL after the update has finished.
+    $update=@($driver[0].Body.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and
+        $_.ElseClause -and $_.Clauses.Count -eq 1 -and $_.Clauses[0].Item1.Extent.Text -ceq '$Expected -ceq ''Rejected''' })
+    $applied=$update[0].ElseClause.Statements
+    $finalized=[array]::IndexOf($applied.Extent.Text,'Wait-Check ''target confirmed and helper finalized'' { Test-FinalizedUpdate (Get-UpdateState $script:install) $script:states $exe (Join-Path $target ''noctty.exe'') }')
+    $stub=$applied[$finalized+1]
+    if($update.Count -ne 1 -or $finalized -lt 0 -or $stub -isnot [Management.Automation.Language.IfStatementAst] -or
+        $stub.Clauses[0].Item1.Extent.Text -cne '$Expected -ceq ''Stub''' -or
+        $stub.Clauses[0].Item2.Statements[0].Extent.Text -cne 'Assert-InstalledStub $result (Join-Path $script:install ''ghostty-vt.dll'')'){$problems.Add('InstalledStubCall')}
     $body=$controller[0].Clauses[0].Item2.Statements
     $runTry=@($body | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
     if($runTry.Count -ne 1){throw 'Missing direct-update run and cleanup'}
@@ -107,10 +116,24 @@ function Get-DirectUpdateProblems([string] $Text) {
     $read=[array]::IndexOf($after,'$clipboardAfter=[HiddenWin]::GetClipboardSequenceNumber()')
     $receipt=[array]::IndexOf($after,'Write-IsolationReceipt $historyGuard $isolation')
     if($read -lt 0 -or $receipt -le $read -or $after[$receipt+1] -cne 'Assert-ClipboardSequence $clipboardBefore $clipboardAfter'){$problems.Add('IsolationChecks')}
+    # A receipt is saved even when a later assertion fails. Its fields must
+    # report the observed values on both the success and the failure path.
+    $record=$cleanup[0].Finally.Statements[$receipt-1]
+    $fields=@{}
+    if($record -is [Management.Automation.Language.AssignmentStatementAst] -and $record.Left.Extent.Text -ceq '$isolation' -and
+        $record.Right -is [Management.Automation.Language.CommandExpressionAst] -and $record.Right.Expression -is [Management.Automation.Language.HashtableAst]){
+        foreach($pair in $record.Right.Expression.KeyValuePairs){$fields[$pair.Item1.Extent.Text]=$pair.Item2.Extent.Text}
+    }
+    if($fields['ClipboardBefore'] -cne '$clipboardBefore' -or $fields['ClipboardAfter'] -cne '$clipboardAfter' -or
+        $fields['LocalStateUnchanged'] -cne '$localStateUnchanged' -or
+        $fields['RealNocttyDirectoryAccessed'] -cne '$(if($realStartupChanged -eq $true){$true}else{$null})'){$problems.Add('IsolationFields')}
+    if($writes.localStateUnchanged.Count -ne 3 -or $writes.realStartupChanged.Count -ne 2 -or
+        $after[$read+1] -cne '$localStateUnchanged=$null' -or $after[$read+2] -cne '$realStartupChanged=$null'){$problems.Add('IsolationRewrite')}
     if($after[$receipt+2] -cne 'if($localStateFailure){throw $localStateFailure}' -or
         $after[$receipt+3] -cne 'if($ephemeral){$isolation.HostedClipboardPositive=Invoke-HostedClipboardPositive $pwsh;Save-Receipt ''isolation.json'' $isolation}'){$problems.Add('IsolationVerdict')}
     $local=@($cleanup[0].Finally.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '-not $ephemeral' })
     if($local.Count -ne 1 -or $local[0].Clauses[0].Item2.Statements.Extent.Text -cnotcontains '$startupAfter=Startup-Fingerprint' -or
+        $local[0].Clauses[0].Item2.Statements.Extent.Text -cnotcontains '$realStartupChanged=$startupBefore.Exists -ne $startupAfter.Exists -or $startupBefore.Hash -ne $startupAfter.Hash -or $startupBefore.Modified -ne $startupAfter.Modified' -or
         $local[0].Clauses[0].Item2.Statements.Extent.Text -cnotcontains 'try{$localStateUnchanged=Assert-LocalState $startupBefore $startupAfter $jumpsBefore @(Get-NocttyJumpList @(Jump-List-Files))}catch{$localStateUnchanged=$false;$localStateFailure=$_}'){$problems.Add('LocalState')}
     if($code -cnotmatch 'function Write-IsolationReceipt\(\$historyGuard,\$isolation\) \{\s+\$historyFailure=\$null\s+try \{ Assert-WindowsHarnessHistoryGuard -Guard \$historyGuard \} catch \{ \$historyFailure=\$_ \}\s+\$isolation\.HistoryUnchanged=\$null -eq \$historyFailure\s+Save-Receipt ''isolation\.json'' \$isolation\s+if\(\$historyFailure\)\{throw \$historyFailure\}'){$problems.Add('HistoryCheck')}
     if($code -cnotmatch 'function Assert-ClipboardSequence\(\$clipboardBefore,\$clipboardAfter\) \{\s+if\(\$clipboardBefore -ne \$clipboardAfter\)\{throw'){$problems.Add('ClipboardCheck')}
@@ -203,6 +226,12 @@ if(-not (Test-LocalStateVerdict $source) -or (Test-LocalStateVerdict $source.Rep
     throw 'Local state comparison did not distinguish a changed startup record or jump list.'
 }
 foreach($control in @(
+    @('InstalledStubCall', 'Assert-InstalledStub $result (Join-Path $script:install ''ghostty-vt.dll'')', 'if($false){Assert-InstalledStub $result (Join-Path $script:install ''ghostty-vt.dll'')}'),
+    @('IsolationRewrite', '$isolation=@{ Desktop=', '$localStateUnchanged=$true; $isolation=@{ Desktop='),
+    @('IsolationRewrite', '$isolation=@{ Desktop=', '$realStartupChanged=$false; $isolation=@{ Desktop='),
+    @('IsolationFields', 'ClipboardAfter=$clipboardAfter;', 'ClipboardAfter=$clipboardBefore;'),
+    @('IsolationFields', 'LocalStateUnchanged=$localStateUnchanged;', 'LocalStateUnchanged=$true;'),
+    @('IsolationFields', 'if($realStartupChanged -eq $true)', 'if($false)'),
     @('LocalBefore', '$startupBefore=Startup-Fingerprint', '$startupBefore=$null'),
     @('LocalBefore', '$jumpsBefore=@(Get-NocttyJumpList @(Jump-List-Files))', '$jumpsBefore=@()'),
     @('IsolationRewrite', 'Write-IsolationReceipt $historyGuard $isolation', '$localStateFailure=$null;Write-IsolationReceipt $historyGuard $isolation'),

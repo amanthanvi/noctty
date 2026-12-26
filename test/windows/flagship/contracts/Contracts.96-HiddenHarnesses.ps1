@@ -188,9 +188,10 @@ public static class TYPE_NAME {
     static class Marshal { public static int GetLastWin32Error() { return lastError; } }
     static IntPtr GetThreadDesktop(uint id) {
         if (id == 2) lastError = 5;
-        return id == 3 ? new IntPtr(1) : IntPtr.Zero;
+        return id >= 3 ? new IntPtr(id) : IntPtr.Zero;
     }
     static bool GetUserObjectInformationW(IntPtr d, int i, StringBuilder b, int n, out int needed) {
+        if (d == new IntPtr(4)) { needed = 1024; lastError = 122; return false; }
         b.Append("fixture"); needed = 16; return true;
     }
 METHOD
@@ -199,12 +200,20 @@ METHOD
     $type = Add-Type -TypeDefinition ($support.Replace('TYPE_NAME',$typeName).Replace('METHOD',$Method)) -PassThru | Where-Object Name -eq $typeName
     if ($null -ne $type::ThreadDesktopName(1)) { throw 'An unconnected thread returned a desktop.' }
     if ($type::ThreadDesktopName(3) -cne 'fixture') { throw 'Missing a connected desktop.' }
-    try { $null = $type::ThreadDesktopName(2) }
-    catch [ComponentModel.Win32Exception] { if ($_.Exception.NativeErrorCode -eq 5) { return }; throw }
-    throw 'A denied desktop observation must preserve its error.'
+    foreach ($case in @(@(2, 5, 'GetThreadDesktop'), @(4, 122, 'GetUserObjectInformationW'))) {
+        try { $null = $type::ThreadDesktopName($case[0]) }
+        catch [ComponentModel.Win32Exception] {
+            if ($_.Exception.NativeErrorCode -eq $case[1] -and $_.Exception.Message -ceq $case[2]) { continue }
+            throw
+        }
+        throw "The desktop observation lost a failure in $($case[2])."
+    }
 }
 Assert-HiddenMutation 'stale last error' $threadDesktop ($threadDesktop.Replace('SetLastError(0);','')) ${function:Test-ThreadDesktopResult}
 Assert-HiddenMutation 'denied query treated as disconnected' $threadDesktop ($threadDesktop.Replace('if (error == 0)', 'if (error == 0 || error == 5)')) ${function:Test-ThreadDesktopResult}
+$nameError = 'throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "GetUserObjectInformationW")'
+Assert-HiddenMutation 'unreadable name treated as disconnected' $threadDesktop ($threadDesktop.Replace($nameError, 'return null')) ${function:Test-ThreadDesktopResult}
+Assert-HiddenMutation 'wrong desktop error stage' $threadDesktop ($threadDesktop.Replace('"GetUserObjectInformationW"', '"GetThreadDesktop"')) ${function:Test-ThreadDesktopResult}
 
 # Real native observation only: no process/window is created and no existing job is touched.
 . $hiddenLib

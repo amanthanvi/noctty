@@ -43,9 +43,17 @@ foreach ($threshold in $thresholds) {
     }
 }
 
-# Run just the provenance check, never the benchmark or its bootstrap.
+# Run only target binding and the provenance check, never the benchmark or its bootstrap.
 & {
     $ast = [Management.Automation.Language.Parser]::ParseInput($benchmarkHarnessText, [ref]$null, [ref]$null)
+    $first = $ast.EndBlock.Statements[0]
+    if ($first -isnot [Management.Automation.Language.AssignmentStatementAst] -or $first.Left.Extent.Text -cne '$Target') {
+        throw 'Normalize the target before dispatching or writing benchmark evidence.'
+    }
+    $bind = [scriptblock]::Create($ast.ParamBlock.Extent.Text + "`n" + $first.Extent.Text + "`n" + '$Target')
+    if ((& $bind -Target Noctty) -cne 'noctty' -or (& $bind -Target WINDOWS-Terminal) -cne 'windows-terminal') {
+        throw 'Benchmark targets must use the lowercase v1 names.'
+    }
     $validator = @(Get-NamedFunctionDefinitions -Ast $ast -Name 'Test-BenchThreshold')
     $calls = @(Get-NamedCommands -Ast $ast -Name 'Test-BenchThreshold')
     if ($validator.Count -ne 1 -or $calls.Count -ne 1 -or $calls[0].Extent.Text -cne 'Test-BenchThreshold $threshold $thresholdBaselineExpected') {

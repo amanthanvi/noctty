@@ -26,6 +26,9 @@ param(
     [switch] $Visible
 )
 
+# ValidateSet accepts mixed case. The v1 evidence and its baseline use lowercase names.
+$Target = $Target.ToLowerInvariant()
+
 # -Metric frame-pacing is frame_time_p95_ms under the per-copy rules (AGENTS.md "Running noctty"): each run a fresh
 # portable copy of the receipt-bound measurement build, its shell the copy's config's cmd.exe, no PowerShell fixture,
 # the clipboard denied. bench-frame-pacing.ps1 runs it whole, before anything of this script starts (no bootstrap,
