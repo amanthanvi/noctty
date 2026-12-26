@@ -249,13 +249,9 @@ fn snapshotDocumentWindow(
     if (pin_points.count() != text.len) return error.PinMapLengthMismatch;
     if (widths.items.len != text.len) return error.PinMapLengthMismatch;
 
-    // The formatter's map keeps a coordinate per byte and a page node per run
-    // of bytes; the reads below take one pin per byte.
-    const pin_map = try alloc.alloc(terminal.Pin, text.len);
+    // Only selection mapping revisits the pins after the grid pass.
+    const pin_map = try alloc.alloc(terminal.Pin, if (screen.selection != null) text.len else 0);
     defer alloc.free(pin_map);
-    for (pin_map, 0..) |*pin, index| {
-        pin.* = pin_points.get(index) orelse return error.PinMapLengthMismatch;
-    }
 
     const cell_for_byte = try alloc.alloc(TerminalCellPosition, text.len);
     errdefer alloc.free(cell_for_byte);
@@ -281,7 +277,9 @@ fn snapshotDocumentWindow(
     var rows: ScreenRows = .{ .pages = pages };
     var visible_start: ?usize = null;
     var visible_end: usize = 0;
-    for (pin_map, 0..) |pin, index| {
+    for (0..text.len) |index| {
+        const pin = pin_points.get(index) orelse return error.PinMapLengthMismatch;
+        if (pin_map.len != 0) pin_map[index] = pin;
         const screen_y = rows.of(pin) orelse return error.UnknownPoint;
         cell_for_byte[index] = .{
             .row = @intCast(@as(i64, @intCast(screen_y)) - viewport_y),
@@ -437,8 +435,12 @@ fn scalarBoundaryBeforePin(
         const scalar_len = std.unicode.utf8ByteSequenceLength(text[index]) catch return null;
         if (text[index] != '\n') {
             const pin = pin_map[index];
-            if (target.before(pin)) break;
-            if (pin.before(target)) boundary = index + scalar_len;
+            // Most pins precede the target. Look ahead from the pin
+            // first, since searching for an earlier page from the target
+            // would walk to the end of scrollback for every scalar.
+            if (pin.before(target)) {
+                boundary = index + scalar_len;
+            } else if (target.before(pin)) break;
         }
         index += scalar_len;
     }
@@ -1204,6 +1206,37 @@ fn feedTwoColdPages(t: *terminal.Terminal) !usize {
     return count;
 }
 
+test "accessible selection ends on a trimmed cell across a page boundary" {
+    const testing = std.testing;
+    var t = try terminal.Terminal.init(testing.io, testing.allocator, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 10_000_000,
+    });
+    defer t.deinit(testing.allocator);
+    _ = try feedTwoColdPages(&t);
+
+    const screen = t.screens.active;
+    const pages = &screen.pages;
+    const split = pages.pages.first.?.rows();
+    pages.scroll(.{ .row = split - 24 });
+    const start = pages.pin(.{ .screen = .{ .x = 1, .y = @intCast(split - 1) } }).?;
+    const end = pages.pin(.{ .screen = .{ .x = 74, .y = @intCast(split) } }).?;
+    try testing.expect(start.node != end.node);
+    var buf: [32]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&buf, "ow-{d:0>5}\nrow-{d:0>5}", .{ split - 1, split });
+    for ([_]bool{ false, true }) |reverse| {
+        const anchor = if (reverse) end else start;
+        const active = if (reverse) start else end;
+        try screen.select(terminal.Selection.init(anchor, active, false));
+        var snapshot = try snapshotTerminalAccessiblePlainText(testing.allocator, &t);
+        defer snapshot.deinit();
+        const range = snapshot.selection_range orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(expected, snapshot.text[range.start..range.end]);
+        try testing.expectEqual(if (reverse) range.start else range.end, snapshot.selection_active_offset.?);
+    }
+}
+
 test "accessible snapshot reads reclaim-compressed history without restoring it" {
     const alloc = std.testing.allocator;
     var t = try terminal.Terminal.init(std.testing.io, alloc, .{
@@ -1253,6 +1286,8 @@ test "accessible snapshot reads reclaim-compressed history without restoring it"
     try std.testing.expectEqual(resident.visible_range, compressed.visible_range);
     try std.testing.expectEqual(resident.caret_offset, compressed.caret_offset);
     try std.testing.expectEqual(resident.scroll_token, compressed.scroll_token);
+    try std.testing.expectEqual(null, compressed.selection_range);
+    try std.testing.expectEqual(null, compressed.selection_active_offset);
     try std.testing.expectEqual(.compressed, newest_history.storage());
     try std.testing.expectEqual(stats, pages.memoryStats());
 

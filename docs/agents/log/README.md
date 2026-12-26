@@ -519,7 +519,8 @@ Each item names an area file and the paths and symbols its entries cover.
   events (adding a native widget, or changing its focus, children or
   notifiable properties); UIA providers under `src/apprt/win32_uia/` (COM
   identity and refcounts, BSTR and VARIANT ownership, `events.zig`); terminal
-  text (`win32_terminal_accessibility.zig`, TextPattern, ScrollIntoView, the
+  text (`win32_terminal_accessibility.zig`, TextPattern, ScrollIntoView,
+  `win32_uia/text.zig` and `scalarBoundaryBeforePin` for trimmed endpoints, the
   echo queue, and the output transport that feeds it:
   `TerminalOutputTransport` in `apprt/surface.zig`; the viewport a range's
   `GetBoundingRectangles` reads: `terminalAccessibilityViewport`'s try-lock in
