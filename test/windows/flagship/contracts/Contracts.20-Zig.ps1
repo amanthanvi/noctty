@@ -964,7 +964,7 @@ function Get-TestShardProblems {
     }
     $runnerUses = [regex]::Matches($BuildText, '(?m)^            \.test_runner = test_runner,\r?$').Count
     if ($runnerUses -ne 3) {
-        $problems.Add("build.zig must give its 3 test executables the shard runner ($runnerUses do)")
+        $problems.Add("build.zig must give its 3 test roots the shard runner ($runnerUses do)")
     }
     return , $problems.ToArray()
 }

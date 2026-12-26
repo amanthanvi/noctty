@@ -37,9 +37,11 @@ in [log/](log/README.md).
     `N/M tests passed` line also counts about 90 unnamed `test { ... }`
     blocks that no filter excludes. A filter that matches only
     `src/test_shard.zig`'s tests fails too, because `ghostty-test` has none
-    of them. Use `ConPTY` to
-    reach the probe tests in `src/pty_transport_probe.zig`. A filtered build
-    compiles the whole tree, about a minute.
+    of them. Run `zig test src/test_shard.zig` for that standalone helper.
+    Avoid names ending in `.test_` followed only by digits. Zig uses that
+    suffix for anonymous blocks, including in modules named `test.zig`.
+    Use `ConPTY` to reach the probe tests in `src/pty_transport_probe.zig`.
+    A filtered build compiles the whole tree, about a minute.
     `Build Summary: 41/41 steps succeeded` counts build steps, not tests.
     Filter traps: the 2026-10-06
     entry in `log/test-harnesses.md`.

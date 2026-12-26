@@ -6,9 +6,8 @@
 //! `anyNamed` is here for the runner's `--filtered`.
 //!
 //! Its own file because the runner's module is not the tested module: a test
-//! block in src/test_runner.zig is never compiled into the executable (a
-//! `-Dtest-filter=test_runner` run counted the 72 tests of a filter that matches
-//! nothing). build.zig tests this file on its own in the `test` step.
+//! block in src/test_runner.zig is never compiled into the test executable.
+//! build.zig tests this file separately in the `test` step.
 const std = @import("std");
 
 pub const Shard = struct {
@@ -46,7 +45,7 @@ pub fn anyNamed(tests: []const std.builtin.TestFn) bool {
     for (tests) |t| {
         const dot = std.mem.lastIndexOfScalar(u8, t.name, '.') orelse return true;
         const number = std.mem.cutPrefix(u8, t.name[dot + 1 ..], "test_") orelse return true;
-        if (std.mem.indexOfNone(u8, number, "0123456789") != null) return true;
+        if (number.len == 0 or std.mem.indexOfNone(u8, number, "0123456789") != null) return true;
     }
     return false;
 }
@@ -64,6 +63,7 @@ test "an unnamed test block is not a named test" {
     try std.testing.expect(!T.named("apprt.win32.test_12"));
     try std.testing.expect(!T.named("lib.tinyio.test.test_0"));
     try std.testing.expect(T.named("apprt.win32.test.a name"));
+    try std.testing.expect(T.named("lib.tinyio.test.test.test_"));
     try std.testing.expect(T.named("lib.tinyio.test.test.test_name"));
     try std.testing.expect(T.named("benchmark.ApcParser.decltest.ApcParser"));
 }
