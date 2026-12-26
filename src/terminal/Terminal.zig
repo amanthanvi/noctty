@@ -8823,6 +8823,38 @@ test "Terminal: last-command keeps tab gaps in the prompt and input across reflo
     }
 }
 
+test "Terminal: last-command keeps leading tabs on each input line only when followed by text" {
+    const alloc = testing.allocator;
+    for ([_]bool{ false, true }) |with_text| {
+        var t = try init(testing.io, alloc, .{ .cols = 30, .rows = 8, .max_scrollback_bytes = 0 });
+        defer t.deinit(alloc);
+        const s = t.screens.active;
+        s.cursorSetSemanticContent(.{ .prompt = .initial });
+        try t.printString("PS> ");
+        s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+        try s.semanticPromptStartInput();
+        t.horizontalTab();
+        if (with_text) {
+            try t.printString("first\n");
+            t.horizontalTab();
+            try t.printString("second");
+        }
+        s.cursorSetSemanticContent(.output);
+        try s.semanticPromptStartOutput();
+        try s.semanticPromptEndCommand();
+        for ([_]size.CellCountInt{ 30, 7 }) |cols| {
+            if (cols != 30) try s.resize(.{ .cols = cols, .rows = 8, .reflow = true });
+            const command = try s.lastCommandString(alloc);
+            defer if (command) |text| alloc.free(text);
+            if (with_text) {
+                try testing.expectEqualStrings("    first\n        second", command orelse return error.TestCommandDropped);
+            } else {
+                try testing.expect(command == null);
+            }
+        }
+    }
+}
+
 test "Terminal: horizontal tabs starting on tabstop" {
     const alloc = testing.allocator;
     const io_impl = testing.io;

@@ -6279,6 +6279,7 @@ pub const InputLineIterator = struct {
     pub fn next(self: *InputLineIterator) ?Line {
         if (self.done) return null;
         var result: ?Line = null;
+        var leading: ?Pin = null;
         var gap = false;
         while (self.rows.next()) |row| {
             const cells = row.cells(.all);
@@ -6294,14 +6295,23 @@ pub const InputLineIterator = struct {
                     },
                     // A prompt can itself contain gaps. A prompt drawn
                     // after input has begun ends that line's input.
-                    .prompt => gap = result != null,
+                    .prompt => {
+                        leading = null;
+                        gap = result != null;
+                    },
                     .input => {
-                        if (gap or !cell.hasText()) continue;
+                        if (gap) continue;
+                        // Keep leading HT cells across wraps, but a tab
+                        // alone does not make an empty line a command.
+                        if (!cell.hasText()) {
+                            if (result == null and leading == null) leading = row.right(x);
+                            continue;
+                        }
                         const pos = row.right(x);
                         if (result) |*line| {
                             line.end = pos;
                         } else {
-                            result = .{ .start = pos, .end = pos, .number = self.number };
+                            result = .{ .start = leading orelse pos, .end = pos, .number = self.number };
                         }
                     },
                 }
@@ -6310,6 +6320,7 @@ pub const InputLineIterator = struct {
             if (row.rowAndCell().row.wrap) continue;
             self.number += 1;
             if (result != null) return result;
+            leading = null;
             gap = false;
         }
         return result;
