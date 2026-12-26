@@ -7430,19 +7430,8 @@ fn linkAtPin(
     if (self.config.links.len == 0) return null;
 
     const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
-    const line = screen.selectLine(.{
-        .pin = mouse_pin,
-        .whitespace = null,
-        // Respect semantic prompt boundaries so link/path matching doesn't
-        // merge shell prompt content with the text beside it.
-        .semantic_prompt_boundary = true,
-    }) orelse return null;
-
-    const strmap = try screen.selectionStringMap(self.alloc, .{
-        .sel = line,
-        .trim = false,
-    });
-    defer strmap.deinit(self.alloc);
+    var strmap: ?terminal.StringMap = null;
+    defer if (strmap) |map| map.deinit(self.alloc);
 
     for (self.config.links) |link| {
         // Skip highlight/mods check when mouse_mods is null (double-click mode)
@@ -7451,7 +7440,22 @@ fn linkAtPin(
             .always_mods, .hover_mods => |v| if (!v.equal(mods)) continue,
         };
 
-        var it = strmap.searchIterator(link.regex);
+        // Mapping a whole wrapped line can be expensive. Most pointer
+        // moves have no applicable rule, and matching rules share one map.
+        if (strmap == null) {
+            const line = screen.selectLine(.{
+                .pin = mouse_pin,
+                .whitespace = null,
+                // Respect semantic prompt boundaries so link/path matching doesn't
+                // merge shell prompt content with the text beside it.
+                .semantic_prompt_boundary = true,
+            }) orelse return null;
+            strmap = try screen.selectionStringMap(self.alloc, .{
+                .sel = line,
+                .trim = false,
+            });
+        }
+        var it = strmap.?.searchIterator(link.regex);
         while (true) {
             var match = (try it.next()) orelse break;
             defer match.deinit();
@@ -7513,6 +7517,47 @@ test "Surface: a link does not run from a prompt into the command after it" {
     const url = try Probe.link(surface, 10, 1) orelse return error.TestUnexpectedResult;
     defer alloc.free(url);
     try testing.expectEqualStrings("https://example.com/a", url);
+}
+
+test "Surface: link modifiers skip line mapping until a rule applies" {
+    const testing = std.testing;
+    const role = thread_role.fixture(.ui);
+    defer role.exit();
+    const fixture = try TestMouseSurface.create(testing.allocator, .none, "see https://example.com/a");
+    defer fixture.destroy();
+    fixture.mutex.lockUncancelable();
+    defer fixture.mutex.unlock();
+    const surface = fixture.surface;
+    const screen = surface.io.terminal.screens.active;
+    const pin = screen.pages.pin(.{ .viewport = .{ .x = 10, .y = 0 } }).?;
+    const ctrl = input.ctrlOrSuper(.{});
+
+    // The default URL rule needs Ctrl. Make a premature map observable.
+    {
+        var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        surface.alloc = fail.allocator();
+        defer surface.alloc = testing.allocator;
+        try testing.expect(try surface.linkAtPin(pin, .{}) == null);
+        try testing.expect(!fail.has_induced_failure);
+        try testing.expectError(error.OutOfMemory, surface.linkAtPin(pin, ctrl));
+    }
+    try testing.expect(try surface.linkAtPin(pin, ctrl) != null);
+    try testing.expect(try surface.linkAtPin(pin, null) != null); // double-click
+
+    // A skipped first rule must not suppress a later one.
+    const url = surface.config.links[0];
+    var rules = [_]DerivedConfig.Link{ url, url };
+    surface.config.links = &rules;
+    defer surface.config.links = fixture.derived.links;
+    rules[1].highlight = .{ .always_mods = .{ .shift = true } };
+    try testing.expect(try surface.linkAtPin(pin, .{}) == null);
+    try testing.expect(try surface.linkAtPin(pin, .{ .shift = true }) != null);
+    rules[1].highlight = .hover;
+    try testing.expect(try surface.linkAtPin(pin, .{}) != null);
+    rules[1].highlight = .always;
+    try testing.expect(try surface.linkAtPin(pin, .{}) != null);
+    const outside = screen.pages.pin(.{ .viewport = .{} }).?;
+    try testing.expect(try surface.linkAtPin(outside, null) == null); // both rules miss
 }
 
 /// This returns the mouse mods to consider for link highlighting or
