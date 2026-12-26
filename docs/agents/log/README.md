@@ -565,7 +565,8 @@ Each item names an area file and the paths and symbols its entries cover.
   (capture, restore, owner lock and quarantine: `win32/session.zig`) and
   state-file schemas, IPC and single instance (`win32/ipc_server.zig`), AUMID
   and portable identity, the jump list (`src/apprt/win32_jump_list.zig`,
-  `applyPendingState` and `oldestEventIndex`), toasts and desktop notifications
+  `applyPendingState`, `clampMergedEvents`, `alreadyObserved` and
+  `oldestEventIndex`), toasts and desktop notifications
   (`win32/notifications.zig`: their tab attribution, tags and history
   removal, `Notifications.show`, `seen`, `panesChanged` and `flush`, what a
   click presents, `Notifications.click`, the App's `notificationPanes`
