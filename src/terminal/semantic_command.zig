@@ -301,8 +301,8 @@ pub fn invalidateRange(
     }
 }
 
-/// A full-width IL/DL shifts whole rows under stationary pins. Follow a
-/// pending prompt when its row moves. For a command with
+/// A full-width IL/DL shifts whole rows under stationary pins. Follow
+/// pending and active prompts when their rows move. For a command with
 /// no output, also protect the boundary that keeps the next prompt's
 /// unsubmitted continuation out of the completed input.
 pub fn invalidateLineShift(
@@ -312,18 +312,27 @@ pub fn invalidateLineShift(
     bottom: usize,
     shift: isize,
 ) void {
-    if (shift == 0 or (self.completed == null and self.pending == null)) return;
+    if (shift == 0 or (self.completed == null and self.pending == null and self.active == null)) return;
     self.dropUnreadable(pages);
     const first = pages.pin(.{ .active = .{ .y = @intCast(top) } }) orelse return;
     var last = first.down(bottom - top) orelse return;
     last.x = pages.cols - 1;
+    const kept = bottom - top + 1 - @abs(shift);
     if (self.pending) |pin| {
-        if (pinIsValid(pin) and pin.isBetween(first, last)) {
-            const moved = if (shift > 0) pin.up(@abs(shift)) else pin.down(@abs(shift));
-            if (moved) |dest| {
-                if (dest.isBetween(first, last)) pin.* = dest;
-            }
+        if (!movePrompt(pin, first, last, shift)) {
+            // DL can leave the rest of the same multi-line prompt at
+            // the top. A different prompt must never inherit its B mark.
+            const next = if (shift > 0 and kept > 0) first.down(@abs(shift)) else null;
+            if (next != null and pinIsValid(pin) and
+                next.?.rowAndCell().row.semantic_prompt == .prompt_continuation and
+                !pages.promptZoneEnd(pin.*).before(next.?))
+            {
+                pin.* = first;
+            } else self.clearPending(pages);
         }
+    }
+    if (self.active) |pin| {
+        if (!movePrompt(pin, first, last, shift)) self.clearActive(pages);
     }
     const command = self.completed orelse return;
     if (pinRangesOverlap(command.prompt.*, completedEnd(pages, command), first, last)) {
@@ -335,7 +344,6 @@ pub fn invalidateLineShift(
     // DL discards the top rows, IL the bottom rows. A boundary that
     // merely moves over blank rows still separates the two commands.
     const boundary = pages.promptZoneEnd(command.prompt.*).down(1) orelse return;
-    const kept = bottom - top + 1 - @abs(shift);
     const removed_first = if (shift > 0) first else first.down(kept).?;
     const removed_last = if (shift > 0) last.up(kept).? else last;
     if (boundary.isBetween(removed_first, removed_last)) {
@@ -350,6 +358,15 @@ pub fn invalidateLineShift(
         const prev = first.up(1) orelse return;
         if (prev.rowAndCell().row.semantic_prompt != .none) self.clearCompleted(pages);
     }
+}
+
+fn movePrompt(pin: *Pin, first: Pin, last: Pin, shift: isize) bool {
+    if (!pinIsValid(pin)) return false;
+    if (!pin.isBetween(first, last)) return true;
+    const dest = (if (shift > 0) pin.up(@abs(shift)) else pin.down(@abs(shift))) orelse return false;
+    if (!dest.isBetween(first, last)) return false;
+    pin.* = dest;
+    return true;
 }
 
 /// Active-area cells a move inside left and right margins rewrites,
@@ -554,10 +571,19 @@ fn pinRangesOverlap(a_top: Pin, a_bottom: Pin, b_top: Pin, b_bottom: Pin) bool {
     return !a_bottom.before(b_top) and !b_bottom.before(a_top);
 }
 
-/// IND in a full-width region below the first row rotates pins with
-/// surviving content. Drop anchors and spans crossing the erased row.
-pub fn invalidateScrollRegionTop(self: *SemanticCommand, pages: *PageList, y: usize) void {
+/// In-place IND moves surviving rows with their pins. A command across
+/// the bottom edge would gain a blank row in the middle of its span.
+pub fn invalidateScrollRegion(self: *SemanticCommand, pages: *PageList, y: usize, bottom: usize) void {
     if (self.pending == null and self.active == null and self.completed == null) return;
+    if (bottom + 1 < pages.rows) {
+        self.dropUnreadable(pages);
+        if (self.completed) |command| {
+            const below = pages.pin(.{ .active = .{ .y = @intCast(bottom + 1) } }).?;
+            if (command.prompt.*.before(below) and !completedEnd(pages, command).before(below))
+                self.clearCompleted(pages);
+        }
+    }
+    if (y == 0) return self.invalidateActiveTopRow(pages);
     const point_at_top: point.Point = .{ .active = .{ .y = @intCast(y) } };
     self.invalidateRange(pages, point_at_top, point_at_top);
     const command = self.completed orelse return;

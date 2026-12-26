@@ -2594,11 +2594,11 @@ pub fn index(self: *Terminal) !void {
 
         // The in-place scroll moves pins with their rows, except for
         // the erased row at the top of the region.
-        if (self.scrolling_region.top == 0) {
-            screen.semantic_command.invalidateActiveTopRow(&screen.pages);
-        } else {
-            screen.semantic_command.invalidateScrollRegionTop(&screen.pages, self.scrolling_region.top);
-        }
+        screen.semantic_command.invalidateScrollRegion(
+            &screen.pages,
+            self.scrolling_region.top,
+            self.scrolling_region.bottom,
+        );
 
         // Kitty image placements may need adjusting around the scroll;
         // handled out of line like the scrollback path above.
@@ -13802,6 +13802,64 @@ test "Terminal: a margin continuation joined to the prompt keeps the completed c
     try testing.expectEqualStrings("out", output);
 }
 
+test "Terminal: discarded whole-row prompts cannot adopt the replacement prompt" {
+    const alloc = testing.allocator;
+    for ([_]bool{ false, true }) |active| {
+        for ([_]bool{ false, true }) |down| {
+            var t = try init(testing.io, alloc, .{ .cols = 30, .rows = 6 });
+            defer t.deinit(alloc);
+            const s = t.screens.active;
+            s.cursorAbsolute(0, if (down) 4 else 2);
+            s.cursorSetSemanticContent(.{ .prompt = .initial });
+            try s.testWriteString("other> ");
+            s.cursorAbsolute(0, if (down) 5 else 1);
+            s.cursorSetSemanticContent(.{ .prompt = .initial });
+            try s.testWriteString("PS> ");
+            s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+            try s.semanticPromptStartInput();
+            try s.testWriteString("one");
+            if (active) {
+                s.cursorSetSemanticContent(.output);
+                try s.semanticPromptStartOutput();
+            }
+            try testing.expectEqual(active, s.semanticPromptCommandRunning());
+            try testing.expectEqual(!active, s.semanticPromptInputPending());
+            s.cursorAbsolute(0, 1);
+            if (down) t.insertLines(1) else t.deleteLines(1);
+            try testing.expect(s.semantic_command.pending == null);
+            try testing.expect(!s.semanticPromptCommandRunning());
+            try s.semanticPromptEndCommand();
+            try testing.expect(s.semantic_command.completed == null);
+        }
+    }
+}
+
+test "Terminal: active prompt follows full-width IL and DL before command completion" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 30, .rows = 6 });
+    defer t.deinit(alloc);
+    const s = t.screens.active;
+    s.cursorAbsolute(0, 2);
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("PS> ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.semanticPromptStartInput();
+    try s.testWriteString("one");
+    s.cursorSetSemanticContent(.output);
+    try s.semanticPromptStartOutput();
+    s.cursorAbsolute(0, 1);
+    t.insertLines(2);
+    try testing.expect(s.semantic_command.active.?.eql(s.pages.pin(.{ .active = .{ .y = 4 } }).?));
+    t.deleteLines(1);
+    try testing.expect(s.semantic_command.active.?.eql(s.pages.pin(.{ .active = .{ .y = 3 } }).?));
+    s.cursorAbsolute(0, 4);
+    try s.testWriteString("result");
+    try s.semanticPromptEndCommand();
+    const command = try s.lastCommandString(alloc) orelse return error.TestCommandDropped;
+    defer alloc.free(command);
+    try testing.expectEqualStrings("one", command);
+}
+
 test "Terminal: full-width DL losing the next prompt drops only the completed command" {
     const alloc = testing.allocator;
     for ([_]bool{ false, true }) |remove_boundary| {
@@ -14168,6 +14226,48 @@ test "Terminal: erasing below an unmarked completed pin drops the unreadable rec
     try testing.expect(s.semantic_command.completed != null);
     t.eraseDisplay(.below, false);
     try testing.expect(s.semantic_command.completed == null);
+}
+
+test "Terminal: in-place index drops only a command split across the bottom margin" {
+    const alloc = testing.allocator;
+    for ([_]size.CellCountInt{ 1, 2 }) |top| {
+        for ([_]bool{ false, true }) |output| {
+            for ([_]bool{ false, true }) |split| {
+                var t = try init(testing.io, alloc, .{ .cols = 30, .rows = 6, .max_scrollback_bytes = 0 });
+                defer t.deinit(alloc);
+                const s = t.screens.active;
+                s.cursorAbsolute(0, 2);
+                s.cursorSetSemanticContent(.{ .prompt = .initial });
+                try s.testWriteString("PS> ");
+                s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+                try s.semanticPromptStartInput();
+                try s.testWriteString("one");
+                if (!output) try s.testWriteString("\ntwo\nthree");
+                s.cursorSetSemanticContent(.output);
+                try s.semanticPromptStartOutput();
+                if (output) try s.testWriteString("\nfirst\nsecond");
+                try s.semanticPromptEndCommand();
+                const before = try s.lastCommandString(alloc) orelse return error.TestCommandDropped;
+                defer alloc.free(before);
+                try testing.expectEqualStrings(if (output) "one" else "one\ntwo\nthree", before);
+                if (output) {
+                    const result = try s.lastCommandOutputString(alloc) orelse return error.TestOutputDropped;
+                    defer alloc.free(result);
+                    try testing.expectEqualStrings("first\nsecond", result);
+                }
+                t.setTopAndBottomMargin(top, if (split) 4 else 5);
+                s.cursorAbsolute(0, if (split) 3 else 4);
+                try t.index();
+                const after = try s.lastCommandString(alloc);
+                defer if (after) |text| alloc.free(text);
+                if (split) {
+                    try testing.expect(s.semantic_command.completed == null);
+                } else {
+                    try testing.expectEqualStrings(before, after orelse return error.TestCommandDropped);
+                }
+            }
+        }
+    }
 }
 
 test "Terminal: index below a fixed row removes the erased prompt and command boundary" {
