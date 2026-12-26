@@ -139,6 +139,19 @@ fn explainKeybind(name: []const u8) ?[]const u8 {
     };
 }
 
+// The generator reads source without importing these types. Cross-check its
+// output here, where the app already has both. Related config options can
+// share a doc comment, so some config fields have no declaration of their own.
+test "generated help names match public config fields and keybind actions" {
+    @setEvalBranchQuota(10_000);
+    inline for (@typeInfo(help_strings.Config).@"struct".decl_names) |name| {
+        try std.testing.expect(name[0] != '_' and @hasField(Config, name));
+    }
+    inline for (@typeInfo(KeybindAction).@"union".field_names) |name| {
+        if (name[0] != '_') try std.testing.expect(@hasDecl(help_strings.KeybindAction, name));
+    }
+}
+
 test "explain" {
     // Config options
     try std.testing.expect(explainOption("font-size") != null);
