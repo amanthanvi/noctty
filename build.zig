@@ -291,7 +291,10 @@ pub fn build(b: *std.Build) !void {
             .filters = test_filters,
             .test_runner = test_runner,
         });
-        addTestRuns(b, test_lib_vt_step, mod_vt_test, test_shards);
+        // Compiled, not run: the C API executable below runs every test in it.
+        // Nothing takes its binary, so the compiler stops after analysis, and
+        // an error only the Zig root reaches still fails the step.
+        test_lib_vt_step.dependOn(&mod_vt_test.step);
 
         const mod_vt_c_test = b.addTest(.{
             .name = "ghostty-vt-c-test",
@@ -300,13 +303,13 @@ pub fn build(b: *std.Build) !void {
             .test_runner = test_runner,
         });
         addTestRuns(b, test_lib_vt_step, mod_vt_c_test, test_shards);
+        // One compile at a time: together they can run a CI runner out of memory.
+        mod_vt_test.step.dependOn(&mod_vt_c_test.step);
 
         if (config.emit_test_exe) {
             // With -Demit-test-exe, test-lib-vt-build builds only the C API
             // test binary and installs it to zig-out/bin, so it can run on
-            // another machine. The C API binary already runs every test in
-            // the Zig one, and compiling both at once can run a CI runner out
-            // of memory.
+            // another machine.
             const install = b.addInstallArtifact(mod_vt_c_test, .{});
             test_lib_vt_build_step.dependOn(&install.step);
         } else {
@@ -429,24 +432,22 @@ pub fn build(b: *std.Build) !void {
     }
 }
 
-/// Makes `step` run the tests of `test_exe`, as `shards` processes side by
-/// side when it is above 1. Each process runs a disjoint shard (`--shard=K/N`,
+/// Makes `step` run the tests of `test_exe` as `shards` processes side by
+/// side. Each process runs a disjoint shard (`--shard=K/N`,
 /// src/test_runner.zig), and the build runner runs independent steps in
 /// parallel and adds their counts into the one `Build Summary` line.
+/// `--filtered` fails the run when the filters matched no named test.
 fn addTestRuns(
     b: *std.Build,
     step: *std.Build.Step,
     test_exe: *std.Build.Step.Compile,
     shards: u32,
 ) void {
-    if (shards == 1) {
-        step.dependOn(&b.addRunArtifact(test_exe).step);
-        return;
-    }
     for (1..shards + 1) |k| {
         const run = b.addRunArtifact(test_exe);
-        run.setName(b.fmt("run test {s} {d}/{d}", .{ test_exe.name, k, shards }));
+        if (shards > 1) run.setName(b.fmt("run test {s} {d}/{d}", .{ test_exe.name, k, shards }));
         run.addArg(b.fmt("--shard={d}/{d}", .{ k, shards }));
+        if (test_exe.filters.len > 0) run.addArg("--filtered");
         step.dependOn(&run.step);
     }
 }

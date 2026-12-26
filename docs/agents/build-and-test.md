@@ -31,13 +31,17 @@ in [log/](log/README.md).
   - `-Dtest-filter=<token>` (one token: quote it or use a no-space
     substring, or `zig build` reads the rest as step names) runs the tests
     whose fully qualified name (file path, `.test.`, test name) contains the
-    token, for quick iteration; it is not evidence on its own. Read the
-    count: the `N/M tests passed` line counts the matching tests plus about
-    90 unnamed `test { ... }` blocks that no filter excludes (87 at 1B.6),
-    so a token that matches nothing still reports about 90 passes, not
-    zero. Use `ConPTY` to
-    reach the probe tests in `src/pty_transport_probe.zig`. A filtered build
-    compiles the whole tree, about a minute.
+    token, for quick iteration; it is not evidence on its own. A run whose
+    filters match no named test fails and says so (`src/test_runner.zig`,
+    `--filtered`), but with several filters one match is enough, and the
+    `N/M tests passed` line also counts about 90 unnamed `test { ... }`
+    blocks that no filter excludes. A filter that matches only
+    `src/test_shard.zig`'s tests fails too, because `ghostty-test` has none
+    of them. Run `zig test src/test_shard.zig` for that standalone helper.
+    Avoid names ending in `.test_` followed only by digits. Zig uses that
+    suffix for anonymous blocks, including in modules named `test.zig`.
+    Use `ConPTY` to reach the probe tests in `src/pty_transport_probe.zig`.
+    A filtered build compiles the whole tree, about a minute.
     `Build Summary: 41/41 steps succeeded` counts build steps, not tests.
     Filter traps: the 2026-10-06
     entry in `log/test-harnesses.md`.
@@ -65,7 +69,10 @@ in [log/](log/README.md).
   `windows-lib-vt` job; the step errors without `-Demit-lib-vt=true` in
   this fork). It is the only step that runs the C API tests in
   `src/terminal/c/`, so a change in a libghostty-vt file runs it as well
-  as the full suite above. `-Dtest-filter=<token>` works here as above,
-  for iteration only.
+  as the full suite above. It runs only the C API executable,
+  `ghostty-vt-c-test`, which holds every test of the Zig module's
+  (`ghostty-vt-test`): that one is analysed, not linked or run, so an error
+  only it reaches still fails the step. `-Dtest-filter=<token>` works here as
+  above, for iteration only.
 - All C enums in `include/ghostty/vt/` must have a `_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE`
   sentinel as the last entry to force int enum sizing (pre-C23 portability).
