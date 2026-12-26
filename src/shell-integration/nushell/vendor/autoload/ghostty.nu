@@ -77,7 +77,8 @@ export module ghostty {
             exit 1'
           | complete
           | if $in.exit_code == 0 {
-            ^$ghostty "+ssh-cache" $"--add=($ssh_id)" e>| print -e
+            # A failed cache write only means another setup next time.
+            ^$ghostty "+ssh-cache" $"--add=($ssh_id)" | complete | ignore
             $ssh_env.TERM = "xterm-ghostty"
             $ssh_opts = ($ssh_opts ++ ["-o" $"ControlPath=($ctrl_path)"])
           } else {
