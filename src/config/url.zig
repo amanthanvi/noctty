@@ -193,16 +193,14 @@ const win_unc_root =
     \\(?<![\w\\/])\\\\(?![.?]\\)[A-Za-z0-9._-]+\$?\\
 ;
 
-// The quotes tell where a path with spaces ends, whatever follows them. An
-// apostrophe with a word character after it belongs to a name (`O'Brien`) and
-// does not close a single-quoted path, so two such paths with a word and no
-// space between them (`'C:\a b'to'D:\c d'`) are one match.
+// A word after an apostrophe can belong to the name (`O'Brien`), unless
+// that word separates two quoted paths (`'C:\a b'to'D:\c d'`).
 const win_quoted_root =
     "(?:" ++ win_drive_root ++ "|" ++ win_unc_root ++ "|\\.\\.?\\\\)";
 
 const windows_quoted_path =
     "(?<=\")" ++ win_quoted_root ++ "[^\"\\x00-\\x1f<>|?*]+(?=\")" ++
-    "|(?<=')" ++ win_quoted_root ++ "[^'\\x00-\\x1f<>|?*]+(?:'(?=\\w)[^'\\x00-\\x1f<>|?*]+)*(?=')";
+    "|(?<=')" ++ win_quoted_root ++ "[^'\\x00-\\x1f<>|?*]+(?:'(?=\\w)(?!\\w+'" ++ win_quoted_root ++ ")[^'\\x00-\\x1f<>|?*]+)*(?=')";
 
 const windows_drive_path =
     win_drive_root ++ win_path_tail;
@@ -802,11 +800,13 @@ test "url regex Windows paths" {
             .input = "'C:\\Users\\O'Brien\\my tool.exe' is not recognized as an internal or external command",
             .expect = &.{"C:\\Users\\O'Brien\\my tool.exe"},
         },
-        // The apostrophe between word characters belongs to the name, so two
-        // single-quoted paths with no space between them read as one.
         .{
             .input = "'C:\\a b.txt'to'D:\\c d.txt'",
-            .expect = &.{"C:\\a b.txt'to'D:\\c d.txt"},
+            .expect = &.{ "C:\\a b.txt", "D:\\c d.txt" },
+        },
+        .{
+            .input = "'C:\\O'Brien\\a.txt'and'D:\\D'Angelo\\b c.txt'",
+            .expect = &.{ "C:\\O'Brien\\a.txt", "D:\\D'Angelo\\b c.txt" },
         },
         .{ .input = "['C:\\a b.txt', 'C:\\c d.txt']", .expect = &.{ "C:\\a b.txt", "C:\\c d.txt" } },
         .{ .input = "open \"C:\\my docs\\a b.txt\" now", .expect = &.{"C:\\my docs\\a b.txt"} },

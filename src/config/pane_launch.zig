@@ -256,7 +256,7 @@ fn startUnlisted(pane: *Config, key: []const u8, complete: bool, context: anytyp
 /// still be there, so it is looked up by itself, which starts a distribution
 /// without asking WSL; `error.VisualStudioUnavailable` when Visual Studio
 /// fails that too.
-fn unlistedProfile(alloc: Allocator, key: []const u8, complete: bool, context: anytype) !?windows_shell.Profile {
+pub fn unlistedProfile(alloc: Allocator, key: []const u8, complete: bool, context: anytype) !?windows_shell.Profile {
     if (complete) return null;
     // Incomplete discovery does not make a removed SSH alias launchable.
     const ref = std.mem.trim(u8, key, &std.ascii.whitespace);

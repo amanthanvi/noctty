@@ -2610,6 +2610,9 @@ pub const App = struct {
                 shape.height = null;
                 shape.state = null;
                 shape.fullscreen_maximized = null;
+                var profiles: session_module.RestoreProfiles = .{};
+                profiles.begin(self);
+                defer profiles.end(self);
                 const surface = self.restoreSessionWindow(shape) catch |err| {
                     log.warn("named layout materialization failed name={s} err={}", .{ name, err });
                     if (banner_host) |host| host.setBanner(.err, "Layout could not be opened.") catch {};
@@ -5005,7 +5008,16 @@ pub const App = struct {
                         surface.host
                     else
                         null;
-                    const found = (try self.elevatedWindowProfile(source_host, key, &temporary_profiles)) orelse other: {
+                    const resolved = self.elevatedWindowProfile(
+                        source_host,
+                        key,
+                        &temporary_profiles,
+                        self.launchContext(source_host).shell_host,
+                    ) catch |err| switch (err) {
+                        error.VisualStudioUnavailable => return false,
+                        else => |e| return e,
+                    };
+                    const found = resolved orelse other: {
                         log.warn("elevated window profile not found key={s}", .{key});
                         if (value.profile_key.len > 0) return false;
                         // The pane's own, which cannot start now: what a
@@ -6776,16 +6788,27 @@ pub const App = struct {
 
     /// The profile `new_window_elevated` runs for `key`: `default-profile`'s
     /// own when the key is its, else the one in the source window's list,
-    /// else in a list built for the purpose, stored in `temporary` for the
-    /// caller to free.
+    /// else in a list built for the purpose. A timed-out provider gets
+    /// the same individual lookup as a split. The caller frees `temporary`.
     pub fn elevatedWindowProfile(
         self: *App,
         source_host: ?*Host,
         key: []const u8,
         temporary: *?[]windows_shell.Profile,
+        shell_host: anytype,
     ) !?*const windows_shell.Profile {
         if (pane_launch.defaultProfileForKey(&self.config, key)) |profile| return profile;
-        if (source_host) |host| return try host.profileForKey(key);
+        if (source_host) |host| {
+            if (try host.profileForKey(key)) |profile| return profile;
+            const alloc = self.core_app.alloc;
+            const complete = windows_shell.ProfileDiscovery.completeForKey(host.profiles_complete, host.wsl_profiles_complete, key);
+            var profile = try pane_launch.unlistedProfile(alloc, key, complete, .{ .shell_host = shell_host }) orelse return null;
+            errdefer profile.deinit(alloc);
+            const profiles = try alloc.alloc(windows_shell.Profile, 1);
+            profiles[0] = profile;
+            temporary.* = profiles;
+            return &profiles[0];
+        }
         const profiles = try listProfilesForConfig(self.core_app.alloc, &self.config, windows_shell.listProfiles);
         temporary.* = profiles;
         const index = profile_pick.byKey(profiles, key) orelse return null;

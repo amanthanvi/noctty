@@ -402,6 +402,23 @@ pub fn loadSessionStateAt(self: *App, path: []const u8) !?std.json.Parsed(win32_
     };
 }
 
+/// A session or named layout needs one discovery even when later panes
+/// have a Host. A nested launch must restore the outer lookup on return.
+pub const RestoreProfiles = struct {
+    found: ?configpkg.windows_shell.ProfileDiscovery = null,
+    previous: ?*?configpkg.windows_shell.ProfileDiscovery = null,
+
+    pub fn begin(self: *RestoreProfiles, app: *App) void {
+        self.previous = app.restore_profiles;
+        app.restore_profiles = &self.found;
+    }
+
+    pub fn end(self: *RestoreProfiles, app: *App) void {
+        app.restore_profiles = self.previous;
+        if (self.found) |found| configpkg.windows_shell.deinitProfiles(app.core_app.alloc, found.profiles);
+    }
+};
+
 pub fn restoreSessionState(self: *App) !bool {
     var parsed = self.loadSessionState() catch |err| {
         log.warn("win32 session restore: state read failed; leaving file untouched err={}", .{err});
@@ -424,12 +441,9 @@ pub fn restoreSessionState(self: *App) !bool {
         std.process.exit(3);
     }
 
-    var profiles: ?configpkg.windows_shell.ProfileDiscovery = null;
-    self.restore_profiles = &profiles;
-    defer {
-        self.restore_profiles = null;
-        if (profiles) |found| configpkg.windows_shell.deinitProfiles(self.core_app.alloc, found.profiles);
-    }
+    var profiles: RestoreProfiles = .{};
+    profiles.begin(self);
+    defer profiles.end(self);
 
     var restored = false;
     for (parsed.value.windows) |window| {

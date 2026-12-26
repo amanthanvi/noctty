@@ -7418,8 +7418,25 @@ fn writeSettingsEntry(
     value: field.type,
     writer: *std.Io.Writer,
 ) !void {
-    if (field.type == configpkg.Config.RepeatableString and value.list.items.len != 0)
+    if (field.type == configpkg.Config.RepeatableString and value.list.items.len != 0) {
         try writer.print("{s} = \n", .{field.name});
+        if (comptime std.mem.eql(u8, field.name, "font-family")) {
+            for (value.list.items) |family| {
+                // LineIterator trims, then removes one outer quote pair.
+                // The inner quotes are literal in the file, unlike the editor.
+                if (std.mem.indexOfScalar(u8, family, '\n') != null) return error.InvalidValue;
+                const quote = std.mem.trim(u8, family, cli_args.whitespace ++ "\r").len != family.len or
+                    (family.len >= 2 and family[0] == '"' and family[family.len - 1] == '"');
+                const mark: []const u8 = if (quote) "\"" else "";
+                const sep: []const u8 = if (field.name.len + 3 + family.len + 2 * mark.len <= cli_args.LineIterator.max_line_len)
+                    " = "
+                else
+                    "=";
+                try writer.print("{s}{s}{s}{s}{s}\n", .{ field.name, sep, mark, family, mark });
+            }
+            return;
+        }
+    }
     try @import("../config/formatter.zig").formatEntry(field.type, field.name, value, writer);
 }
 
@@ -8558,6 +8575,31 @@ test "win32 settings patch replaces the whole font list and resets lower layers"
     out.clearRetainingCapacity();
     try patchOrAppendEdits(alloc, "font-family = A\nfont-family = B\n", &pending, edited, &out);
     try std.testing.expectEqualStrings("font-family = \n", out.items);
+}
+
+test "win32 settings saves the font editor's literal quotes and edge spaces" {
+    const alloc = std.testing.allocator;
+    const fields = @import("win32_settings_fields.zig");
+    for ([_][]const u8{ "", "  font-family = old\r\n" }) |source| {
+        var original = try configpkg.Config.default(alloc);
+        defer original.deinit();
+        if (source.len != 0) try settingsTestLoadText(&original, source);
+        var pending = try original.clone(alloc);
+        defer pending.deinit();
+        pending.@"font-family" = try fields.parseFontFamilyEditText(
+            pending._arena.?.allocator(),
+            "\" \"\"A\"\" \", \"\"\"B\"\"\", \"Alpha\"\", Beta\", Plain",
+        );
+        const saved = try settingsTestSave(alloc, source, &original, &pending);
+        defer alloc.free(saved);
+        var loaded = try configpkg.Config.default(alloc);
+        defer loaded.deinit();
+        try settingsTestLoadText(&loaded, saved);
+        const expected = [_][]const u8{ " \"A\" ", "\"B\"", "Alpha\", Beta", "Plain" };
+        try std.testing.expectEqual(expected.len, loaded.@"font-family".list.items.len);
+        for (expected, loaded.@"font-family".list.items) |want, got|
+            try std.testing.expectEqualStrings(want, got);
+    }
 }
 
 test "win32 settings save preserves CRLF including multiline and appended edits, and a missing final newline" {
@@ -26322,16 +26364,33 @@ test "win32 a split or an elevated window of a default-profile pane needs no pro
     // An elevated window finds it whether or not the list has it, and
     // builds no list of its own.
     var temporary: ?[]windows_shell.Profile = null;
+    const machine: configpkg.pane_launch.fixtures.Machine = .{};
     for ([_]?*Host{ &listed, &unlisted, null }) |source_host| {
-        const found = (try app.elevatedWindowProfile(source_host, "user:py", &temporary)) orelse return error.TestUnexpectedResult;
+        const found = (try app.elevatedWindowProfile(source_host, "user:py", &temporary, machine)) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("user:py", found.key);
         try std.testing.expect(temporary == null);
     }
     try std.testing.expect(unlisted.profiles == null);
     // Another key is still looked up in the window's list.
-    const listed_profile = (try app.elevatedWindowProfile(&listed, "PWSH.EXE", &temporary)) orelse return error.TestUnexpectedResult;
+    const listed_profile = (try app.elevatedWindowProfile(&listed, "PWSH.EXE", &temporary, machine)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("pwsh.exe", listed_profile.key);
-    try std.testing.expect((try app.elevatedWindowProfile(&listed, "cmd.exe", &temporary)) == null);
+    try std.testing.expect((try app.elevatedWindowProfile(&listed, "cmd.exe", &temporary, machine)) == null);
+
+    // The default is a different user profile. A partial list alone
+    // must not redirect the elevated window to it.
+    listed.profiles_complete = false;
+    for ([_][]const u8{ "wsl:Ubuntu", "wsl-default", "vs:6bb7cfd9:cmd" }) |key| {
+        var owned: ?[]windows_shell.Profile = null;
+        defer if (owned) |profiles| windows_shell.deinitProfiles(alloc, profiles);
+        const found = (try app.elevatedWindowProfile(&listed, key, &owned, machine)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(key, found.key);
+    }
+    const offline: configpkg.pane_launch.fixtures.Machine = .{ .visual_studio_answers = false, .ssh = true };
+    try std.testing.expectError(error.VisualStudioUnavailable, app.elevatedWindowProfile(&listed, "vs:6bb7cfd9:cmd", &temporary, offline));
+    try std.testing.expect((try app.elevatedWindowProfile(&listed, "ssh:gone", &temporary, offline)) == null);
+    listed.wsl_profiles_complete = true;
+    try std.testing.expect((try app.elevatedWindowProfile(&listed, "wsl:gone", &temporary, machine)) == null);
+    listed.profiles_complete = true;
 
     // The elevated window is told the profile, the default one included
     // (by key or command, `elevatesBySelector`), so a file's
@@ -26677,10 +26736,9 @@ test "win32 hidden profiles stay out of the picker and the quick slots and still
         }
     };
     Probe.calls = 0;
-    var restore_list: ?windows_shell.ProfileDiscovery = null;
-    defer if (restore_list) |list_| windows_shell.deinitProfiles(alloc, list_.profiles);
-    app.restore_profiles = &restore_list;
-    defer app.restore_profiles = null;
+    var session_profiles: session_module.RestoreProfiles = .{};
+    session_profiles.begin(&app);
+    defer session_profiles.end(&app);
     for ([_]?*Host{ null, &host }) |window| {
         var pane = app.config.shallowClone(alloc);
         defer pane.deinit();
@@ -26693,6 +26751,23 @@ test "win32 hidden profiles stay out of the picker and the quick slots and still
         try std.testing.expect(snapshot.wsl_complete and !snapshot.complete);
     }
     try std.testing.expectEqual(@as(usize, 1), Probe.calls);
+    {
+        var layout_profiles: session_module.RestoreProfiles = .{};
+        layout_profiles.begin(&app);
+        defer layout_profiles.end(&app);
+        for ([_]?*Host{ null, &host, &host }) |window| {
+            var pane = app.config.shallowClone(alloc);
+            defer pane.deinit();
+            var context = app.launchContext(window);
+            context.test_discover = Probe.discover;
+            const key = "vs:6bb7cfd9:cmd";
+            const stamp = try configpkg.pane_launch.prepare(&pane, .{ .restored = key }, context);
+            try std.testing.expectEqualStrings(key, stamp.key orelse "");
+            try std.testing.expect(!stamp.ssh);
+        }
+        try std.testing.expectEqual(@as(usize, 2), Probe.calls);
+    }
+    try std.testing.expect(app.restore_profiles.? == &session_profiles.found);
 }
 
 test "win32 a reload that changes any profile key drops the profile lists" {
