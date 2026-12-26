@@ -1680,8 +1680,6 @@ pub const Host = struct {
     pub fn redoClosedTabEntry(self: *Host, value: *CloseTabUndo) !bool {
         if (value.tab != null) return false;
         const index = self.findTabIndexById(value.tab_id) orelse return false;
-        // As the close it redoes (`detachTabForUndo`).
-        self.cancelConfirmFromTab(&self.tabs.items[index]);
         const previous_tab_id = if (self.active_tab < self.tabs.items.len)
             self.tabs.items[self.active_tab].id
         else
@@ -1736,6 +1734,9 @@ pub const Host = struct {
             if (self.activeSurface()) |surface| self.app.activateSurface(surface);
             return err;
         };
+        // Only a committed detach puts the requester into undo history.
+        // A failed commit restores the live tab with its prompt intact.
+        self.cancelConfirmFromTab(&removed);
         if (shell_prepared) |*prepared| self.app.applyShellEffects(prepared.effects(), .{});
         // As the close it redoes (`detachTabForUndo`).
         self.app.notifications.panesChanged();

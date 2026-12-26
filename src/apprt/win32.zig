@@ -22866,8 +22866,10 @@ test "win32 undoing then redoing an in-place tab close leaves the same tab in fr
     app.test_before_structural_shell_commit = &Interleave.run;
 
     // A retry that runs out of memory leaves C as it was: in front on both
-    // sides, and shown.
+    // sides, shown and still waiting for the user's answer.
     try std.testing.expect(surface_c.window_visible);
+    try surface_c.requestPasteConfirm(.{ .paste = .standard }, "a\nb", null);
+    try std.testing.expect(host.confirm_payload != null);
     var no_memory: [0]u8 = .{};
     var failing = std.heap.FixedBufferAllocator.init(&no_memory);
     const working_alloc = app.shell_runtime.state.allocator;
@@ -22877,9 +22879,13 @@ test "win32 undoing then redoing an in-place tab close leaves the same tab in fr
     Interleave.model_alloc = null;
     try std.testing.expectEqual(@as(?*Surface, &surface_c), host.activeSurface());
     try std.testing.expect(surface_c.window_visible);
+    try std.testing.expect(host.confirm_payload != null);
+    try std.testing.expectEqualStrings("a\nb", (surface_c.pending_clipboard_op orelse return error.PromptLost).paste.data);
     try app.validateShellNativeMapping();
 
     _ = try host.applyLatestStructuralRedo();
+    try std.testing.expect(host.confirm_payload == null);
+    try std.testing.expect(surface_c.pending_clipboard_op == null);
     try std.testing.expectEqual(@as(?*Surface, &surface_d), host.activeSurface());
     try std.testing.expectEqual(@as(usize, 2), host.tabs.items.len);
     try app.validateShellNativeMapping();
