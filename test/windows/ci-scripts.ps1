@@ -206,15 +206,21 @@ function Get-GuiSelectionGaps {
     param([string[]] $Roots)
     return @(Get-ScriptClosure -Roots $Roots | Where-Object { -not (Get-CiJobSelection -ChangedPaths @($_)).gui })
 }
-# A literal C# helper must be visible to the scan as well as selected.
-$csFixture = 'test/windows/fixtures/hidden-input.cs'
-$addedFixture = $trackedSet.Add($csFixture)
+# A mixed-case reference outside the GUI pattern must still reach both scans.
+$csFixture = 'test/windows/flagship/fixtures/HiddenInput.cs'
+$addedFixture = $scriptPaths.Add($csFixture)
 try {
-    $references = @(Get-ScriptReferences 'test/windows/gui-hidden-runner.ps1' 'Add-Type -Path (Join-Path $PSScriptRoot ''fixtures\hidden-input.cs'')')
-    Assert-True ($references -ccontains $csFixture) 'The GUI reachability check missed a literal C# helper.'
-} finally { if ($addedFixture) { [void]$trackedSet.Remove($csFixture) } }
+    $references = @(Get-ScriptReferences 'test/windows/gui-hidden-runner.ps1' 'Add-Type -Path (Join-Path $PSScriptRoot ''flagship\Fixtures\HiddenInput.CS'')')
+    Assert-True ($references -ccontains $csFixture) 'The shared scan lost the tracked spelling of a literal C# helper.'
+    Assert-True (-not (Get-CiJobSelection -ChangedPaths $references).gui) 'The control must exercise a path outside the GUI pattern.'
+    $scripts = @(Get-ScriptReferences 'test/windows/gui-hidden-runner.ps1' '".\FLAGSHIP\contracts\contracthelpers.PS1"')
+    Assert-True ($scripts -ccontains 'test/windows/flagship/contracts/ContractHelpers.ps1') 'The scan missed a mixed-case PowerShell dependency.'
+} finally { if ($addedFixture) { [void]$scriptPaths.Remove($csFixture) } }
 $guiRoots = @(Get-JobRoots -WorkflowPath '.github/workflows/gui-hidden.yml' -JobId 'suite')
 $guiFiles = @(Get-ScriptClosure -Roots $guiRoots)
+foreach ($roleFile in 'ci/role_compare3.py', 'ci/role-runs.tsv', 'ci/lock-inventory-threads.tsv', 'ci/role_supervisor.py') {
+    Assert-True ($guiFiles -ccontains $roleFile) "The GUI suite scan missed $roleFile."
+}
 $guiPlan = Get-Content -LiteralPath (Join-Path $repoRoot 'test\windows\gui-hidden-plan.json') -Raw | ConvertFrom-Json
 foreach ($leaf in $guiPlan.leaves) {
     Assert-True ($guiFiles -ccontains $leaf.script) "The script closure of the GUI suite misses its leaf '$($leaf.script)'; the extraction is broken."

@@ -2289,8 +2289,33 @@ $thresholdBaselineExpected = [ordered]@{
     seed = $Seed
     idle_seconds = $IdleSeconds
 }
-function Test-BenchThresholdBaseline($Threshold, $Expected) {
+function Test-BenchThreshold($Threshold, $Expected) {
+    foreach ($requiredProperty in @('metric', 'direction', 'value', 'active', 'provisional', 'source', 'baseline')) {
+        if ($null -eq $threshold.PSObject.Properties[$requiredProperty]) {
+            throw "Threshold entry is missing required property '$requiredProperty': $($threshold | ConvertTo-Json -Compress)"
+        }
+    }
     $thresholdMetric = $Threshold.metric
+    if ($thresholdMetric -isnot [string] -or [string]::IsNullOrWhiteSpace($thresholdMetric)) { throw 'Threshold metric must be a nonempty string' }
+    if ($threshold.active -isnot [System.Boolean]) {
+        throw "Threshold active for metric '$thresholdMetric' must be a JSON boolean"
+    }
+    if ($threshold.provisional -isnot [System.Boolean]) {
+        throw "Threshold provisional for metric '$thresholdMetric' must be a JSON boolean"
+    }
+    if ($threshold.active -and $threshold.provisional) {
+        throw "Threshold metric '$thresholdMetric' cannot be both active and provisional"
+    }
+    if ($threshold.value -isnot [int] -and $threshold.value -isnot [long] -and $threshold.value -isnot [double] -and $threshold.value -isnot [decimal]) {
+        throw "Threshold value for metric '$thresholdMetric' must be a JSON number"
+    }
+    $thresholdValue = [double] $threshold.value
+    if ([double]::IsNaN($thresholdValue) -or [double]::IsInfinity($thresholdValue)) { throw "Threshold value for metric '$thresholdMetric' must be finite" }
+    if ($threshold.source -isnot [string] -or [string]::IsNullOrWhiteSpace($threshold.source)) { throw "Threshold source for metric '$thresholdMetric' must be nonempty" }
+
+    if ($Threshold.direction -isnot [string] -or $Threshold.direction -cnotmatch '\A(?:min|minimum|at-least|max|maximum|at-most)\z') {
+        throw "Unknown threshold direction '$($Threshold.direction)' for metric $thresholdMetric"
+    }
     $baselineMatched = $null
     if ($null -ne $Threshold.baseline) {
         $baselineProperties = @($Threshold.baseline.PSObject.Properties.Name)
@@ -2351,34 +2376,9 @@ $parsedThresholds = Get-Content -LiteralPath $ThresholdPath -Raw | ConvertFrom-J
 $thresholds = @($parsedThresholds | ForEach-Object { $_ })
 $thresholdByMetric = @{}
 foreach ($threshold in $thresholds) {
-    foreach ($requiredProperty in @('metric', 'direction', 'value', 'active', 'provisional', 'source', 'baseline')) {
-        if ($null -eq $threshold.PSObject.Properties[$requiredProperty]) {
-            throw "Threshold entry is missing required property '$requiredProperty': $($threshold | ConvertTo-Json -Compress)"
-        }
-    }
-    $thresholdMetric = [string] $threshold.metric
-    if ([string]::IsNullOrWhiteSpace($thresholdMetric)) { throw 'Threshold metric must be nonempty' }
+    $baselineMatched = Test-BenchThreshold $threshold $thresholdBaselineExpected
+    $thresholdMetric = $threshold.metric
     if ($thresholdByMetric.ContainsKey($thresholdMetric)) { throw "Threshold metric '$thresholdMetric' is duplicated" }
-    if ([string] $threshold.direction -notmatch '^(min|minimum|at-least|max|maximum|at-most)$') {
-        throw "Unknown threshold direction '$($threshold.direction)' for metric $thresholdMetric"
-    }
-    if ($threshold.active -isnot [System.Boolean]) {
-        throw "Threshold active for metric '$thresholdMetric' must be a JSON boolean"
-    }
-    if ($threshold.provisional -isnot [System.Boolean]) {
-        throw "Threshold provisional for metric '$thresholdMetric' must be a JSON boolean"
-    }
-    if ($threshold.active -and $threshold.provisional) {
-        throw "Threshold metric '$thresholdMetric' cannot be both active and provisional"
-    }
-    if ($threshold.value -isnot [int] -and $threshold.value -isnot [long] -and $threshold.value -isnot [double] -and $threshold.value -isnot [decimal]) {
-        throw "Threshold value for metric '$thresholdMetric' must be a JSON number"
-    }
-    $thresholdValue = [double] $threshold.value
-    if ([double]::IsNaN($thresholdValue) -or [double]::IsInfinity($thresholdValue)) { throw "Threshold value for metric '$thresholdMetric' must be finite" }
-    if ($threshold.source -isnot [string] -or [string]::IsNullOrWhiteSpace($threshold.source)) { throw "Threshold source for metric '$thresholdMetric' must be nonempty" }
-
-    $baselineMatched = Test-BenchThresholdBaseline $threshold $thresholdBaselineExpected
     $thresholdBaselineMatchByMetric[$thresholdMetric] = $baselineMatched
     $thresholdByMetric[$thresholdMetric] = $threshold
 }

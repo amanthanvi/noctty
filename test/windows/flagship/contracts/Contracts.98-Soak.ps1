@@ -48,6 +48,11 @@ $soakRules = @(
         Mutation = @('$desktopPath = "WinSta0\$DesktopName"', '$desktopPath = "WinSta0\Default"')
     }
     @{
+        Description = 'the soak job kills descendants on close and ends an unhandled exception without a dialog'
+        Pattern = '(?s)public static IntPtr CreateSoakJob\(\) \{[^}]*limits\.basic\.flags = 0x2000 \| 0x400;\s+if \(!SetInformationJobObject\(job, 9, ref limits,'
+        Mutation = @('limits.basic.flags = 0x2000 | 0x400;', 'limits.basic.flags = 0x2000;')
+    }
+    @{
         Description = 'the driver starts on a new private desktop inside the owned job, with LOCALAPPDATA and APPDATA redirected into the run'
         Pattern = '(?s)\$desktopName = ''noctty-soak-'' \+ \[guid\]::NewGuid\(\).*?\$job = \[SoakNative\]::CreateSoakJob\(\).*?\$env:LOCALAPPDATA = Join-Path \$Run ''localappdata''; \$env:APPDATA = Join-Path \$Run ''appdata''.*?\[HiddenLocal\]::Launch\(\$pwsh, \$line, \$Run, "WinSta0\\\$desktopName", \$job\)'
         Mutation = @("`$env:LOCALAPPDATA = Join-Path `$Run 'localappdata'; ", '')
@@ -97,10 +102,22 @@ foreach ($rule in $soakRules) {
     $soakMutations++
 }
 
+$soakAst = [Management.Automation.Language.Parser]::ParseFile($soakScript, [ref]$null, [ref]$null)
+$soakSource = @($soakAst.FindAll({ param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] -and $n.Value.Contains('public static class SoakNative') }, $true))
+if ($soakSource.Count -ne 1) { throw 'Missing unique soak native layer.' }
+$soakType = 'SoakContract' + [guid]::NewGuid().ToString('N')
+Add-Type -TypeDefinition ($soakSource[0].Value.Replace('public static class SoakNative', "public static class $soakType"))
+$soakNative = $soakType -as [type]
+if ($soakNative::JobLimitsSize -ne 144) { throw 'Unexpected soak job limits layout.' }
+# Only this newly created, empty job is queried or closed.
+$soakJob = $soakNative::CreateSoakJob()
+try {
+    if ($soakNative::JobLimitFlags($soakJob) -ne 0x2400) { throw 'The soak job lost a required limit.' }
+} finally { [void]$soakNative::CloseHandle($soakJob) }
+
 # The quit's end row (council round 3, Sol: a copy that left on its own between the last liveness check and the
 # posts read as a clean quit). The harness's Invoke-SoakQuit, taken from its AST, runs with test doubles: `quit`
 # only when a post took and the exit followed; no window, or a post that failed, then an exit is `unasked`.
-$soakAst = [Management.Automation.Language.Parser]::ParseFile($soakScript, [ref]$null, [ref]$null)
 $quitAst = @($soakAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-SoakQuit' }, $false))
 if ($quitAst.Count -ne 1) { throw 'The soak harness must define Invoke-SoakQuit once.' }
 # End rows hold a tab, and pwsh 7.6's -ceq ignores control characters (PWSH-CEQ-ICU), so rows compare ordinally.

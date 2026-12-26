@@ -20,7 +20,7 @@ function Get-DirectUpdateProblems([string] $Text) {
         NewDownload="if \(Test-Path -LiteralPath \`$destination\) \{ throw 'Download destination already exists' \}"
         PublishedHash='(?s)if \(\(Get-Sha \$zip\) -cne \$published -or \$zipAsset\[0\]\.digest -cne "sha256:\$published"\) \{ throw.*?\[IO\.Compression\.ZipFile\]::ExtractToDirectory'
         DriverDesktop='\[HiddenWin\]::CurrentDesktopName\(\) -cne \$DesktopName'
-        Profile='if\(-not \$isolated\)\{throw'
+        Profile='\$isolated=\$ActualLocal -ceq \(Join-Path \$Run ''localappdata''\) -and \$ActualRoaming -ceq \(Join-Path \$Run ''appdata''\)\s+if\(-not \$isolated\)\{throw'
         DefaultOracle='if \(\$escaped\.Count -ne 0\) \{ throw'
         StubHash='\$result\.FinalStub\.Sha256 -cne \$result\.TargetStub\.Sha256'
         Rollback="\`$state.Phase -ceq 'rollback'\) \{ throw"
@@ -42,6 +42,7 @@ function Get-DirectUpdateProblems([string] $Text) {
         StubLoadApi='function Get-StubLoadError\(\[string\] \$Path\) \{ \[DirectUpdateUi\]::StubLoadError\(\$Path\) \}'
         ClipboardHosted='function Invoke-ClipboardPositive\(\[string\] \$Pwsh,\[IntPtr\] \$Job,\[string\] \$DesktopName\) \{\s*if\(-not \$ephemeral\)\{return'
         HostedWinSta0='function Invoke-HostedClipboardPositive\(\[string\] \$Pwsh\) \{\s*if\(-not \$ephemeral\)\{throw'
+        HostedVerdict='function Assert-HostedClipboardControl\(\$fact,\$Before,\$After\) \{\s*if\(-not \$fact\.Supported -or -not \$fact\.HostedWinSta0 -or \$Before -eq \$After -or \$fact\.Before -ne \$Before -or \$fact\.After -ne \$After\)\{throw'
         ClipboardSupported='if\(-not \$fact.Supported -or -not \$fact.IsolatedStation -or -not \$fact.SequenceAdvanced\)\{throw'
     }
     $problems=[Collections.Generic.List[string]]::new()
@@ -50,6 +51,11 @@ function Get-DirectUpdateProblems([string] $Text) {
     # or a guard with -Paths pointing at the scratch profile proves nothing here.
     $controller=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '-not $Driver' })
     if($controller.Count -ne 1){throw 'Missing direct-update controller'}
+    $hosted=$ast.FindAll({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$ephemeral'},$true)
+    if($hosted.Count -ne 1 -or $hosted[0].Parent -ne $ast.EndBlock -or $hosted[0].Extent.StartOffset -gt $controller[0].Extent.StartOffset -or
+        $hosted[0].Extent.Text -cne '$ephemeral=$env:GITHUB_ACTIONS -ceq ''true'' -and $env:RUNNER_ENVIRONMENT -ceq ''github-hosted'''){$problems.Add('HostedOnly')}
+    $driver=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
+    if($driver.Count -ne 1 -or $driver[0].Body.Statements[1].Extent.Text -cne '$isolated=Assert-DriverProfile $env:LOCALAPPDATA $env:APPDATA $Run'){$problems.Add('DriverProfile')}
     $body=$controller[0].Clauses[0].Item2.Statements
     $runTry=@($body | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
     if($runTry.Count -ne 1){throw 'Missing direct-update run and cleanup'}
@@ -60,7 +66,27 @@ function Get-DirectUpdateProblems([string] $Text) {
         $writes=$controller[0].FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq $sample },$true)
         if($writes.Count -ne 1){$problems.Add('IsolationRewrite')}
     }
-    $poll=@($runTry[0].Body.Statements | Where-Object { $_ -is [Management.Automation.Language.DoWhileStatementAst] })
+    $run=$runTry[0].Body.Statements
+    $positive=@($run | Where-Object { $_.Extent.Text -ceq 'Invoke-DefaultOraclePositive $pwsh' })
+    $launch=@($run | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq '$launch' })
+    if($positive.Count -ne 1 -or $launch.Count -ne 1 -or $positive[0].Extent.StartOffset -ge $launch[0].Extent.StartOffset){$problems.Add('DefaultPositiveCall')}
+    function Get-ControlSteps($Name) {
+        $helper=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $Name })
+        if($helper.Count -ne 1){throw "Missing unique $Name"}
+        $probe=@($helper[0].Body.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
+        if($probe.Count -ne 1){throw "Missing guarded probe in $Name"}
+        $probe[0].Body.Statements.Extent.Text
+    }
+    $defaultSteps=@(Get-ControlSteps 'Invoke-DefaultOraclePositive')
+    if($defaultSteps -cnotcontains 'if(-not $detected -or -not $refused){throw ''Default oracle positive control failed''}'){$problems.Add('DefaultPositiveVerdict')}
+    $samples=@(Get-ControlSteps 'Invoke-HostedClipboardPositive')
+    if($samples[0] -cne '$parentBefore=[HiddenWin]::GetClipboardSequenceNumber()' -or
+        -not $samples[1].StartsWith('$controlLaunch=[HiddenWin]::Launch(') -or
+        -not $samples[2].StartsWith('if([HiddenWin]::WaitForSingleObject($controlLaunch.process,') -or
+        $samples[3] -cne '$parentAfter=[HiddenWin]::GetClipboardSequenceNumber()' -or
+        $samples[-2] -cne 'Assert-HostedClipboardControl $fact $parentBefore $parentAfter'){$problems.Add('HostedSamples')}
+    if($run.Extent.Text -cnotcontains '$clipboardPositive=Invoke-ClipboardPositive $pwsh $job $DesktopName'){$problems.Add('PrivateClipboardCall')}
+    $poll=@($run | Where-Object { $_ -is [Management.Automation.Language.DoWhileStatementAst] })
     if($poll.Count -ne 1 -or $poll[0].Body.Statements[0].Extent.Text -cne 'Assert-NoDefaultWindows $job'){$problems.Add('DefaultCall')}
     $cleanup=@($runTry[0].Finally.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
     if($cleanup.Count -ne 1){throw 'Missing owned job cleanup'}
@@ -68,6 +94,11 @@ function Get-DirectUpdateProblems([string] $Text) {
     $read=[array]::IndexOf($after,'$clipboardAfter=[HiddenWin]::GetClipboardSequenceNumber()')
     $receipt=[array]::IndexOf($after,'Write-IsolationReceipt $historyGuard $isolation')
     if($read -lt 0 -or $receipt -le $read -or $after[$receipt+1] -cne 'Assert-ClipboardSequence $clipboardBefore $clipboardAfter'){$problems.Add('IsolationChecks')}
+    if($after[$receipt+2] -cne 'if($localStateFailure){throw $localStateFailure}' -or
+        $after[$receipt+3] -cne 'if($ephemeral){$isolation.HostedClipboardPositive=Invoke-HostedClipboardPositive $pwsh;Save-Receipt ''isolation.json'' $isolation}'){$problems.Add('IsolationVerdict')}
+    $local=@($cleanup[0].Finally.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '-not $ephemeral' })
+    if($local.Count -ne 1 -or $local[0].Clauses[0].Item2.Statements.Extent.Text -cnotcontains '$startupAfter=Startup-Fingerprint' -or
+        $local[0].Clauses[0].Item2.Statements.Extent.Text -cnotcontains 'try{$localStateUnchanged=Assert-LocalState $startupBefore $startupAfter $jumpsBefore @(Get-NocttyJumpList @(Jump-List-Files))}catch{$localStateUnchanged=$false;$localStateFailure=$_}'){$problems.Add('LocalState')}
     if($code -cnotmatch 'function Write-IsolationReceipt\(\$historyGuard,\$isolation\) \{\s+\$historyFailure=\$null\s+try \{ Assert-WindowsHarnessHistoryGuard -Guard \$historyGuard \} catch \{ \$historyFailure=\$_ \}\s+\$isolation\.HistoryUnchanged=\$null -eq \$historyFailure\s+Save-Receipt ''isolation\.json'' \$isolation\s+if\(\$historyFailure\)\{throw \$historyFailure\}'){$problems.Add('HistoryCheck')}
     if($code -cnotmatch 'function Assert-ClipboardSequence\(\$clipboardBefore,\$clipboardAfter\) \{\s+if\(\$clipboardBefore -ne \$clipboardAfter\)\{throw'){$problems.Add('ClipboardCheck')}
     # Fixture here-strings are later written as scripts: scan ALL original text.
@@ -137,6 +168,17 @@ foreach($control in @(
     @('HistoryCheck', 'Assert-WindowsHarnessHistoryGuard -Guard $historyGuard', '$null'),
     @('HistoryCheck', 'throw $historyFailure', '$null'),
     @('DefaultCall', 'Assert-NoDefaultWindows $job', '$null'),
+    @('DefaultPositiveCall', 'Invoke-DefaultOraclePositive $pwsh', '$null'),
+    @('DefaultPositiveVerdict', 'if(-not $detected -or -not $refused){throw ''Default oracle positive control failed''}', '$null'),
+    @('DriverProfile', 'Assert-DriverProfile $env:LOCALAPPDATA $env:APPDATA $Run', '$true'),
+    @('HostedOnly', '$env:RUNNER_ENVIRONMENT -ceq ''github-hosted''', '$true'),
+    @('PrivateClipboardCall', 'Invoke-ClipboardPositive $pwsh $job $DesktopName', '$null'),
+    @('HostedSamples', '$parentAfter=[HiddenWin]::GetClipboardSequenceNumber()', '$parentAfter=$parentBefore'),
+    @('HostedSamples', 'Assert-HostedClipboardControl $fact $parentBefore $parentAfter', '$null'),
+    @('HostedVerdict', '$Before -eq $After -or ', ''),
+    @('IsolationVerdict', 'Invoke-HostedClipboardPositive $pwsh', '$null'),
+    @('LocalState', 'Assert-LocalState $startupBefore $startupAfter $jumpsBefore @(Get-NocttyJumpList @(Jump-List-Files))', '$true'),
+    @('IsolationVerdict', 'if($localStateFailure){throw $localStateFailure}', '$null'),
     @('HistoryCheck', 'Assert-WindowsHarnessHistoryGuard -Guard $historyGuard', 'Assert-WindowsHarnessHistoryGuard -Guard $other'),
     @('IsolationRewrite', 'Write-IsolationReceipt $historyGuard $isolation', '$clipboardAfter=$clipboardBefore; Write-IsolationReceipt $historyGuard $isolation'),
     @('ClipboardBefore', '$clipboardBefore=[HiddenWin]::GetClipboardSequenceNumber()', '$clipboardBefore=0'),

@@ -46,21 +46,52 @@ foreach ($threshold in $thresholds) {
 # Run just the provenance check, never the benchmark or its bootstrap.
 & {
     $ast = [Management.Automation.Language.Parser]::ParseInput($benchmarkHarnessText, [ref]$null, [ref]$null)
-    $validator = @(Get-NamedFunctionDefinitions -Ast $ast -Name 'Test-BenchThresholdBaseline')
-    $calls = @(Get-NamedCommands -Ast $ast -Name 'Test-BenchThresholdBaseline')
-    if ($validator.Count -ne 1 -or $calls.Count -ne 1 -or $calls[0].Extent.Text -cne 'Test-BenchThresholdBaseline $threshold $thresholdBaselineExpected') {
+    $validator = @(Get-NamedFunctionDefinitions -Ast $ast -Name 'Test-BenchThreshold')
+    $calls = @(Get-NamedCommands -Ast $ast -Name 'Test-BenchThreshold')
+    if ($validator.Count -ne 1 -or $calls.Count -ne 1 -or $calls[0].Extent.Text -cne 'Test-BenchThreshold $threshold $thresholdBaselineExpected') {
         throw 'Every benchmark threshold must pass the provenance check.'
     }
     . ([scriptblock]::Create($validator[0].Extent.Text))
     $expected = [ordered]@{ rows = 45; font_size_pt = 12.5; target = 'noctty' }
-    $fixture = '{"metric":"test","active":false,"baseline":{"rows":45,"font_size_pt":12.5,"target":"noctty"}}'
+    $fixture = '{"metric":"test","direction":"min","value":1,"source":"fixture","active":false,"provisional":false,"baseline":{"rows":45,"font_size_pt":12.5,"target":"noctty"}}'
     $threshold = $fixture | ConvertFrom-Json
-    if ($true -ne (Test-BenchThresholdBaseline $threshold $expected)) { throw 'Valid benchmark provenance did not match.' }
+    foreach ($direction in @('min','minimum','at-least','max','maximum','at-most')) {
+        $threshold.direction = $direction
+        if ($true -ne (Test-BenchThreshold $threshold $expected)) { throw 'Valid benchmark provenance did not match.' }
+    }
     $threshold.baseline.rows = 46
-    if ($false -ne (Test-BenchThresholdBaseline $threshold $expected)) { throw 'A valid inactive mismatch was lost.' }
+    if ($false -ne (Test-BenchThreshold $threshold $expected)) { throw 'A valid inactive mismatch was lost.' }
+    $active = $fixture.Replace('"active":false', '"active":true')
+    foreach ($case in @(
+        @($fixture.Replace('"test"', '["test"]'), 'Threshold metric *'),
+        @($fixture.Replace('"value":1', '"value":"1"'), 'Threshold value *'),
+        @($fixture.Replace('"fixture"', 'true'), 'Threshold source *'),
+        @($fixture.Replace('"noctty"', 'true'), "Threshold baseline 'target' must be *"),
+        @($fixture.Replace('12.5', '"12.5"'), "Threshold baseline 'font_size_pt' must be *"),
+        @($fixture.Replace('"rows"', '"Rows"'), 'Threshold baseline for metric *'),
+        @($fixture.Replace('"rows":45,', ''), 'Threshold baseline for metric *'),
+        @($fixture.Replace('"rows":45', '"rows":45,"extra":1'), 'Threshold baseline for metric *'),
+        @($active.Replace('45', '46'), 'Active threshold baseline *'),
+        @(($active -replace '"baseline":\{[^}]*\}', '"baseline":null'), 'Active threshold metric *')
+    )) {
+        $threshold = $case[0] | ConvertFrom-Json
+        try { $null = Test-BenchThreshold $threshold $expected } catch {
+            if ($_.Exception.Message -like $case[1]) { continue }
+            throw
+        }
+        throw "Expected rejection matching $($case[1])."
+    }
+    foreach ($bad in @('"MIN"', '"min\n"', '["min"]')) {
+        $threshold = $fixture.Replace('"min"', $bad) | ConvertFrom-Json
+        try { $null = Test-BenchThreshold $threshold $expected } catch {
+            if ($_.Exception.Message -like 'Unknown threshold direction *') { continue }
+            throw
+        }
+        throw "Benchmark accepted invalid direction $bad."
+    }
     foreach ($bad in @('"45"', 'true', 'null', '[45]', '45.5', '0')) {
         $threshold = $fixture.Replace(':45,', ":$bad,") | ConvertFrom-Json
-        try { $null = Test-BenchThresholdBaseline $threshold $expected } catch {
+        try { $null = Test-BenchThreshold $threshold $expected } catch {
             if ($_.Exception.Message -like "Threshold baseline 'rows' must be *") { continue }
             throw
         }

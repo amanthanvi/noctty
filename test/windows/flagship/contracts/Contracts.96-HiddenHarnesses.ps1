@@ -127,6 +127,53 @@ foreach ($script in $hiddenScripts) {
     }
 }
 
+# Run the actual launch sequence with managed stand-ins. No native process
+# or file is created, including when the driver requests stderr capture.
+$launch = [regex]::Match($hiddenLibText, '(?ms)^    public static ProcessInfo Launch\(.*?^    }').Value
+function Test-HiddenLaunch([string] $Method) {
+    $typeName = 'HiddenLaunch' + [guid]::NewGuid().ToString('N')
+    $support = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class TYPE_NAME {
+    public struct Startup { public int cb, flags; public string desktop; public IntPtr error; }
+    public struct ProcessInfo { public IntPtr process, thread; }
+    public struct SecurityAttributes { public int length; public bool inherit; }
+    public static string Calls;
+    static IntPtr CreateFileW(string p, uint a, uint s, ref SecurityAttributes sa, uint d, uint f, IntPtr t) { return new IntPtr(3); }
+    static bool CloseHandle(IntPtr h) { return true; }
+    static bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref Startup si, out ProcessInfo pi) {
+        if (si.desktop != @"WinSta0\contract-private" || !inherit || (flags & 0x08000004) != 0x08000004) throw new Exception("Wrong desktop or creation flags");
+        Calls += "create ";
+        pi = new ProcessInfo { process = new IntPtr(1), thread = new IntPtr(2) };
+        return true;
+    }
+    static bool AssignProcessToJobObject(IntPtr job, IntPtr process) {
+        Calls += "assign ";
+        return job == new IntPtr(7) && process == new IntPtr(1);
+    }
+    static uint ResumeThread(IntPtr thread) {
+        Calls += "resume";
+        return thread == new IntPtr(2) ? 1u : uint.MaxValue;
+    }
+    static bool TerminateProcess(IntPtr process, uint code) { throw new Exception("Launch failed"); }
+METHOD
+}
+'@
+    $type = Add-Type -TypeDefinition ($support.Replace('TYPE_NAME', $typeName).Replace('METHOD', $Method)) -PassThru | Where-Object Name -eq $typeName
+    foreach ($stderr in @('', 'unused-stderr')) {
+        $type::Calls = ''
+        $null = $type::Launch('unused.exe', 'unused', 'unused', 'WinSta0\contract-private', [IntPtr]7, $stderr)
+        if ($type::Calls -cne 'create assign resume') { throw 'Hidden driver must join the owned job before resuming.' }
+    }
+}
+Assert-HiddenMutation 'missing private desktop' $launch ($launch.Replace('desktop = desktop', 'desktop = null')) ${function:Test-HiddenLaunch}
+Assert-HiddenMutation 'created running' $launch ($launch.Replace('0x08004004', '0x08004000')) ${function:Test-HiddenLaunch}
+$assign = '!AssignProcessToJobObject(job, pi.process)'
+$resume = 'ResumeThread(pi.thread) == 0xFFFFFFFF'
+Assert-HiddenMutation 'resume before assignment' $launch ($launch.Replace("$assign || $resume", "$resume || $assign")) ${function:Test-HiddenLaunch}
+
 # Real native observation only: no process/window is created and no existing job is touched.
 . $hiddenLib
 $closeImport = [HiddenWin].GetMethod('CloseDesktop').GetCustomAttributes([Runtime.InteropServices.DllImportAttribute], $false)
@@ -163,8 +210,8 @@ $embeddingPoll = $embeddingPoll.Replace('[HiddenWin]::VisibleTopLevelClasses($st
 $windowCheck = Get-HiddenFunction $hiddenLibText 'Assert-HiddenDesktop'
 $windowCheck = [regex]::Match($windowCheck, '(?ms)^    \$toleratedHidden = .*?(?=^\})').Value
 if (-not $windowCheck) { throw 'Missing private-window classification.' }
-function Test-EmbeddingPoll([string] $Code) {
-    foreach ($case in @('empty', 'window', 'query failed', 'ordinary control')) {
+function Test-EmbeddingPoll([string] $Code, [string] $Classification = $windowCheck) {
+    foreach ($case in @('empty', 'window', 'hidden host', 'visible lifecycle', 'query failed', 'ordinary control')) {
         $Run = $repoRoot; $desktopName = 'fixture'; $job = [IntPtr]7
         $NegativeControl = $case -eq 'ordinary control'
         $started = @{ Process = [pscustomobject]@{ Ticks = 0 }; Pid = 42 }
@@ -177,8 +224,9 @@ function Test-EmbeddingPoll([string] $Code) {
             $calls.Add($(if ($NoWindows) { 'empty' } else { 'confined' }))
             if ($case -eq 'query failed') { throw 'Observation failed' }
             $rows = @(@{ ClassName = 'noctty.win32.lifecycle'; Visible = $false })
-            if ($case -ne 'empty') { $rows += @{ ClassName = 'noctty.win32.host'; Visible = $true } }
-            . ([scriptblock]::Create($windowCheck))
+            if ($case -eq 'visible lifecycle') { $rows[0].Visible = $true }
+            elseif ($case -ne 'empty') { $rows += @{ ClassName = 'noctty.win32.host'; Visible = $case -ne 'hidden host' } }
+            . ([scriptblock]::Create($Classification))
         }
         function Check($Name, $Passed) { if (-not $Passed) { $calls.Add('failed') } }
         function Set-Content { param([Parameter(ValueFromPipeline)] $Value, $LiteralPath)
@@ -191,7 +239,7 @@ function Test-EmbeddingPoll([string] $Code) {
         }
         $expected = switch ($case) {
             'empty' { 'confined,empty,wait' }
-            'window' { 'confined,empty,failed,receipt,rethrow' }
+            { $_ -in 'window', 'hidden host', 'visible lifecycle' } { 'confined,empty,failed,receipt,rethrow' }
             'query failed' { 'confined,failed,receipt,rethrow' }
             'ordinary control' { 'confined,wait' }
         }
@@ -200,6 +248,8 @@ function Test-EmbeddingPoll([string] $Code) {
 }
 Assert-HiddenMutation 'embedding window check dropped' $embeddingPoll ($embeddingPoll.Replace(' -NoWindows', '')) ${function:Test-EmbeddingPoll}
 Assert-HiddenMutation 'embedding observation failure swallowed' $embeddingPoll ($embeddingPoll -replace '(?m)^    throw\r?$', '') ${function:Test-EmbeddingPoll}
+Assert-HiddenMutation 'visible lifecycle window tolerated' $windowCheck ($windowCheck.Replace(' -and $_.Visible -eq $false', '')) { Test-EmbeddingPoll $embeddingPoll $args[0] }
+Assert-HiddenMutation 'every hidden class tolerated' $windowCheck ($windowCheck.Replace('$toleratedHidden -ccontains $_.ClassName', '$true')) { Test-EmbeddingPoll $embeddingPoll $args[0] }
 
 # The -Embedding delegation guard has one copy, which both hidden libraries dot-source.
 $embeddingGuardText = Remove-PowerShellComments (Get-Content -LiteralPath (Join-Path $repoRoot 'test\windows\hidden-win11-embedding-guard.ps1') -Raw)

@@ -545,7 +545,7 @@ $framePacingRules += @(
     }
 )
 
-foreach ($key in @(@('the command key', '0x74'), @('the start key', '0x75'))) {
+foreach ($key in @(@('the command key', '0x74'), @('the start key', '0x75'), @("the dry run''s key probe", '0xFC'))) {
     $quietGate = "Assert-Quiet '$($key[0])'"
     $framePacingRules += @{
         Description = "the visible input gate is the last statement before posting $($key[0])"
@@ -573,8 +573,10 @@ function Test-FramePacingInputDiscipline([string] $Text) {
     $foregroundCalls = [regex]::Matches($Text, '\[FramePacingNative\]::Foreground\(').Count
     $probeCalls = [regex]::Matches($Text, '\[FramePacingNative\]::KeyProbe\(').Count
     $sendInputs = [regex]::Matches($Text, '\bSendInput\(').Count
-    return $foregroundCalls -eq 1 -and $probeCalls -eq 1 -and $sendInputs -eq 4 -and -not $Text.Contains('KEYEVENTF') -and -not $Text.Contains('VK_MENU') -and -not $Text.Contains('SendUnicodeText') -and -not $Text.Contains('SendKeys')
+    $posts = [regex]::Matches($Text, '(?i)\[FramePacingNative\]::PostKey\s*\(').Count
+    return $posts -eq 3 -and $foregroundCalls -eq 1 -and $probeCalls -eq 1 -and $sendInputs -eq 4 -and -not $Text.Contains('KEYEVENTF') -and -not $Text.Contains('VK_MENU') -and -not $Text.Contains('SendUnicodeText') -and -not $Text.Contains('SendKeys')
 }
+if (Test-FramePacingInputDiscipline ($framePacingText + '; [FramePacingNative]::PostKey($pane, $nocttyPid, 0x74)')) { throw 'The input discipline check accepted an ungated fourth key.' }
 if (-not (Test-FramePacingInputDiscipline $framePacingText)) { throw 'The harness must take the foreground in one place and send no input but the one unlock and the key probe.' }
 if (Test-FramePacingInputDiscipline ($framePacingText + "`n[FramePacingNative]::Foreground(`$h, 1, 1)")) { throw 'The input discipline check accepted a second foreground call.' }
 if (Test-FramePacingInputDiscipline ($framePacingText.Replace('if (SendInput(1, unlock,', 'SendInput(1, keys, 40); if (SendInput(1, unlock,'))) { throw 'The input discipline check accepted a third SendInput.' }

@@ -62,20 +62,13 @@ if ($win32RuntimeText -notmatch '\bwin32_theme\.WindowThemeAdapter\.applyHost\s*
     $win32SettingsText -notmatch '\bwin32_theme\.WindowThemeAdapter\.applyNativeControl\s*\(') {
     throw 'Win32 host and Settings callers must use the shared WindowThemeAdapter interface.'
 }
-$outputMarkerFunctions = @(
-    Get-NamedFunctionDefinitions -Ast $accessibilityHarnessAst -Name 'Send-AccessibilityOutputMarker'
-)
-if ($outputMarkerFunctions.Count -ne 1) {
-    throw 'Accessibility evidence must define exactly one output-marker input helper.'
-}
-$outputMarkerFunction = $outputMarkerFunctions[0]
-Assert-NoUnreachableStatements -Ast $outputMarkerFunction.Body -Context 'Send-AccessibilityOutputMarker'
 function Test-OutputMarkerOwnership($Body) {
     $owners = @(Get-NamedCommands -Ast $Body -Name 'Assert-AccessibilityInputOwner')
     $sends = @(Get-NamedMemberExpressions -Ast $Body -Name 'SendUnicodeText' -InvocationOnly)
     $enter = @(Get-NamedCommands -Ast $Body -Name 'Send-AccessibilityChord')
-    if ($owners.Count -ne 2 -or $sends.Count -ne 1 -or $enter.Count -ne 1) { return $false }
-    foreach ($owner in $owners) {
+    # Cold first-read also checks ownership later, before triggering output.
+    if ($owners.Count -lt 2 -or $sends.Count -ne 1 -or $enter.Count -ne 1) { return $false }
+    foreach ($owner in $owners + $enter) {
         if ((Get-CommandParameterArgument $owner 'Process').Extent.Text -cne '$Process' -or
             (Get-CommandParameterArgument $owner 'ExpectedFocusedHwnd').Extent.Text -cne '$ExpectedFocusedHwnd') { return $false }
     }
@@ -83,20 +76,28 @@ function Test-OutputMarkerOwnership($Body) {
     # the send. A second assertion after sending cannot guard the text.
     $statements = $owners[0].Parent.Parent.Statements
     $at = $statements.IndexOf($owners[0].Parent)
-    return $at -ge 0 -and $statements[$at + 1] -is [Management.Automation.Language.IfStatementAst] -and
+    return $at -ge 0 -and $at + 1 -lt $statements.Count -and
+        $statements.IndexOf($owners[1].Parent) -gt $at -and $statements.IndexOf($enter[0].Parent) -gt $at -and
+        $statements[$at + 1] -is [Management.Automation.Language.IfStatementAst] -and
         $statements[$at + 1].Clauses[0].Item1.Extent.Text -ceq '-not [NocttyAccessibilityNative]::SendUnicodeText($command)' -and
         $sends[0].Extent.EndOffset -lt $owners[1].Extent.StartOffset -and
         $owners[1].Extent.EndOffset -lt $enter[0].Extent.StartOffset
 }
-if (-not (Test-OutputMarkerOwnership $outputMarkerFunction.Body)) { throw 'Check the output marker process and focused pane before sending text and again before Enter.' }
-$markerText = $outputMarkerFunction.Extent.Text
-$markerGuard = @(Get-NamedCommands -Ast $outputMarkerFunction.Body -Name 'Assert-AccessibilityInputOwner')[0].Extent.Text
-foreach ($mutation in @(
-    $markerText.Replace($markerGuard, '').Replace('$sendInputRequested =', $markerGuard + [Environment]::NewLine + '        $sendInputRequested =')
-    $markerText.Replace($markerGuard, $markerGuard.Replace('-Process $Process', '-Process $other'))
-    $markerText.Replace($markerGuard, $markerGuard.Replace('-ExpectedFocusedHwnd $ExpectedFocusedHwnd', '-ExpectedFocusedHwnd 0'))
-)) {
-    if (Test-OutputMarkerOwnership ([scriptblock]::Create($mutation).Ast)) { throw 'The output marker accepted a late or misdirected ownership check.' }
+foreach ($helper in 'Send-AccessibilityOutputMarker', 'Invoke-AccessibilityColdFirstReadAttempt') {
+    $markers = @(Get-NamedFunctionDefinitions -Ast $accessibilityHarnessAst -Name $helper)
+    if ($markers.Count -ne 1) { throw "Expected exactly one $helper." }
+    $body = $markers[0].Body
+    Assert-NoUnreachableStatements -Ast $body -Context $helper
+    if (-not (Test-OutputMarkerOwnership $body)) { throw "$helper must check the process and focused pane before text and again before Enter." }
+    $markerText = $markers[0].Extent.Text
+    $markerGuard = @(Get-NamedCommands -Ast $body -Name 'Assert-AccessibilityInputOwner')[0].Extent.Text
+    foreach ($mutation in @(
+        $markerText.Replace($markerGuard, '').Replace('$sendInputRequested =', $markerGuard + [Environment]::NewLine + '        $sendInputRequested =')
+        $markerText.Replace($markerGuard, $markerGuard.Replace('-Process $Process', '-Process $other'))
+        $markerText.Replace($markerGuard, $markerGuard.Replace('-ExpectedFocusedHwnd $ExpectedFocusedHwnd', '-ExpectedFocusedHwnd 0'))
+    )) {
+        if (Test-OutputMarkerOwnership ([scriptblock]::Create($mutation).Ast)) { throw "$helper accepted a late or misdirected ownership check." }
+    }
 }
 
 # Both success paths (retry loop and final read) must check both PIDs and

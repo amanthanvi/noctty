@@ -202,10 +202,9 @@ $guiHiddenProblems = & {
     }
 
     # ---- (b, c) the runner, leaves and their literal dependencies -----------------------------------------------
-    . (Join-Path $repoRoot 'test\windows\ci-script-references.ps1')
     $tracked = @(& git -C $repoRoot ls-files)
     if ($LASTEXITCODE -ne 0 -or -not $tracked.Count) { throw 'Cannot enumerate GUI suite dependencies.' }
-    $trackedSet = [Collections.Generic.HashSet[string]]::new([string[]]$tracked, [StringComparer]::Ordinal)
+    . (Join-Path $repoRoot 'test\windows\ci-script-references.ps1')
     $roots = @(Get-JobRoots -WorkflowPath '.github/workflows/gui-hidden.yml' -JobId 'suite')
     $files = @(Get-ScriptClosure -Roots $roots -Hosted)
     foreach ($required in $leafEntries + @('test/windows/gui-hidden-runner.ps1', 'test/windows/hidden-win11-local-lib.ps1', 'scripts/interactive-win11-realinput.ps1')) {
@@ -216,13 +215,23 @@ $guiHiddenProblems = & {
     # methods are the only permitted receivers, whatever another class is named.
     $banned = $realInputBannedEntryPoints + $realInputBannedMethods
     function Get-GuiHiddenInputProblems([string] $Text, [switch] $CSharp) {
-        $code = if ($CSharp) { $Text } else { Remove-PowerShellComments $Text }
-        & $realInputBannedDeclarations $code
-        $native = [regex]::Replace($code, '(?s)/\*.*?\*/|//[^\r\n]*', '')
-        if ($native -match '\b(?:class|struct)\s+InteractiveWin11RealInput\b') { 'duplicate real-input class' }
-        if ($native -match ('(?<!::)\b(' + ($banned -join '|') + ')\s*\(')) { "native call $($Matches[1])" }
-        if ($CSharp) { return }
-        $ast = [Management.Automation.Language.Parser]::ParseInput($code, [ref]$null, [ref]$null)
+        if ($CSharp) {
+            & $realInputBannedDeclarations $Text
+            $native = & $realInputCSharpCode $Text
+            if ($native -match '\b(?:class|struct)\s+InteractiveWin11RealInput\b') { 'duplicate real-input class' }
+            if ($native -match ('(?<!::)\b(' + ($banned -join '|') + ')\s*\(')) { "native call $($Matches[1])" }
+            return
+        }
+        # Scan decoded literals independently. PowerShell can escape a C#
+        # quote, and comment markers in another literal do not apply here.
+        $ast = [Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$null)
+        $names = 'InteractiveWin11RealInput|' + ($banned -join '|')
+        foreach ($literal in $ast.FindAll({ param($n)
+            ($n -is [Management.Automation.Language.StringConstantExpressionAst] -or
+             $n -is [Management.Automation.Language.ExpandableStringExpressionAst]) -and $n.Value -match $names
+        }, $true)) {
+            Get-GuiHiddenInputProblems $literal.Value -CSharp
+        }
         foreach ($member in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.MemberExpressionAst] -and
                 $n.Member -is [Management.Automation.Language.StringConstantExpressionAst] -and $n.Member.Value -in $banned }, $true)) {
             if (-not $member.Static -or $member.Expression -isnot [Management.Automation.Language.TypeExpressionAst] -or
@@ -241,6 +250,9 @@ $guiHiddenProblems = & {
         '$type::ForceForeground($h, $true, $true)'
         'Show-StatefulHost $h'
         'Add-Type ''class Other { [DllImport("user32.dll", EntryPoint="SendInput")] static extern void Inject(); }'''
+        'Add-Type "class Other { [DllImport(`"user32.dll`", EntryPoint=`"SendInput`")] static extern void Inject(); }"'
+        'Add-Type ''class Other { string url="https://example.invalid"; void Run() { Native.SendInput(); } }'''
+        'Add-Type ''class Other { string glob="logs/*"; [DllImport("user32.dll", EntryPoint="SendInput")] static extern void Inject(); string tail="*/out"; }'''
     )) {
         if (@(Get-GuiHiddenInputProblems $control).Count -eq 0) { $problems.Add("The hosted input scan missed $control.") }
     }

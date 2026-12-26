@@ -75,7 +75,22 @@ function Get-ReplyPathProblems {
     Need 'try { Assert-WindowsHarnessHistoryGuard -Guard $historyGuard }' 'the history guard is not asserted'
     Need '$aumidUnchanged=($aumidBefore.Keys -join ''|'') -ceq ($aumidAfter.Keys -join ''|'') -and $aumidBefore.Sha256 -ceq $aumidAfter.Sha256' 'the AUMID key comparison changed'
     Need '$clipboardUnchanged=$clipboardBefore -eq $clipboardAfter' 'the clipboard sequence comparison changed'
-    Need '$clipboardBefore=[ReplyPath]::GetClipboardSequenceNumber()' 'the clipboard sequence number is not read before the run'
+    # Require direct statements in the controller. Initializing the guard in
+    # a helper or a conditional would let a run skip the entire comparison.
+    $driver = $launches | Where-Object { $_.Arguments[3].Extent.Text -ceq '"WinSta0\$desktopName"' }
+    $run = $ast.Find({ param($node) $node -is [Management.Automation.Language.TryStatementAst] -and
+        $node.Body.Statements.Extent.Text -ccontains ('$pi=' + $driver.Extent.Text) }, $true)
+    if (-not $run) { throw 'Expected a guarded driver launch.' }
+    $steps = $run.Body.Statements.Extent.Text
+    $before = [array]::IndexOf($steps, '$clipboardBefore=[ReplyPath]::GetClipboardSequenceNumber()')
+    if ($before -lt 0 -or $steps[$before+1] -cne '$historyGuard=Start-WindowsHarnessHistoryGuard -Harness ''hidden-win11-conpty-reply-path.ps1''' -or
+        $steps[$before+2] -cne '$guardsRead=$true' -or $run.Body.Statements[$before+2].Extent.StartOffset -gt $driver.Extent.StartOffset) {
+        $problems.Add('the real history and clipboard guards must be active before the driver launch')
+    }
+    $guards = @($run.Finally.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '$guardsRead' })
+    if ($guards.Count -ne 1 -or $guards[0].Clauses[0].Item2.Statements.Extent.Text -cnotcontains '$clipboardAfter=[ReplyPath]::GetClipboardSequenceNumber()') {
+        $problems.Add('the active guard must take a second clipboard sample during cleanup')
+    }
     Need 'if(-not $keysDeleted -or $links.Count -gt 0 -or ($guardsRead -and ($historyFailure -or -not $unchanged -or -not $aumidUnchanged -or -not $clipboardUnchanged))) {' 'a changed guard no longer stops the run'
     if ($code -notmatch '(?s)-not \$clipboardUnchanged\)\)\) \{\s*\$compared=[^\n]*\n\s*Write-Host \(''ISOLATION GUARD CHANGED:[^\n]*\n\s*exit 3\s*\}') { $problems.Add('a changed guard no longer exits 3') }
     # The ssh keys are made inside the try whose finally deletes them, so every exit path deletes them.
@@ -128,3 +143,12 @@ function Get-ReplyPathProblems {
 $replyPathHarnessText = Get-Content -LiteralPath $replyPathScript -Raw
 $replyPathProblems = @(Get-ReplyPathProblems -Harness $replyPathHarnessText)
 if ($replyPathProblems.Count -gt 0) { throw "The ConPTY reply-path harness breaks its contract: $($replyPathProblems -join '; ')" }
+foreach ($control in @(
+    @('$guardsRead=$true', '$null'),
+    @('Start-WindowsHarnessHistoryGuard -Harness ''hidden-win11-conpty-reply-path.ps1''', 'Start-WindowsHarnessHistoryGuard -Harness ''hidden-win11-conpty-reply-path.ps1'' -Paths nul'),
+    @('$clipboardAfter=[ReplyPath]::GetClipboardSequenceNumber()', '$clipboardAfter=$clipboardBefore')
+)) {
+    if (@(Get-ReplyPathProblems ($replyPathHarnessText.Replace($control[0], $control[1]))).Count -eq 0) {
+        throw 'The reply-path contract accepted an inactive, redirected or stale guard.'
+    }
+}

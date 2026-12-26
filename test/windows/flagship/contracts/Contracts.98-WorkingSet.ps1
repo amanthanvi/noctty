@@ -296,6 +296,30 @@ $problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
         @{ Name = 'an incomplete UIA walk'; Workload = 'uia-walk'; Change = { param($r) $r.Uia.walk_complete = $false } }
         @{ Name = 'an older schema'; Workload = 'fixed'; Change = { param($r) $r.Schema = 1 } }
     )
+    # Self-validation cannot tell a complete scrollback-default record
+    # from the wrong response to a UIA request. Both plan four blocks.
+    $outer = $workingSetAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-WorkingSetOuterRun' }, $false)
+    $binding = @($outer.Body.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '$null -ne $record'
+    })
+    if ($binding.Count -ne 1) { throw 'Missing the outer working-set request check.' }
+    $checkRequest = [scriptblock]::Create($binding[0].Extent.Text)
+    $copy = $repoRoot
+    foreach ($fault in 'none', 'workload', 'record limit', 'launch limit', 'blocks') {
+        $record = New-WorkingSetRecord 'scrollback-default'
+        $record.LaunchConfigFile = Join-Path $copy 'config.ghostty'
+        $record | Add-Member LaunchScrollbackLimit $record.ScrollbackLimitBytes
+        $Workload = 'scrollback-default'
+        switch ($fault) {
+            'workload' { $Workload = 'uia-walk' }
+            'record limit' { $record.ScrollbackLimitBytes++ }
+            'launch limit' { $record.LaunchScrollbackLimit++ }
+            'blocks' { $record.BlocksPlanned++ }
+        }
+        $failed = @()
+        . $checkRequest
+        if ($failed.Count -ne [int]($fault -ne 'none')) { throw "Wrong working-set request verdict for $fault." }
+    }
     foreach ($control in $controls) {
         $record = New-WorkingSetRecord $control.Workload
         & $control.Change $record
