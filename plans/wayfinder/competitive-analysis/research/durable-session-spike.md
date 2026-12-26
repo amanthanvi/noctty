@@ -1,14 +1,14 @@
 # Spike: durable-session feasibility (C16 / F6 process-durability aspiration)
 
-Research date: 2026-08-19. Resolves ticket
-[R13](../tickets/R13-durable-session-spike.md). Method: primary-source
-research (Microsoft console docs, microsoft/terminal source and issues,
-competitor docs/issues) plus local code reading (`src/pty.zig`,
-`src/termio/Exec.zig`, `src/Command.zig`, `src/apprt/win32_session_*.zig`).
-The original research sections did not run experiments; every
-load-bearing external claim carries a URL. The dated feasibility
-increment appended below records the later local experiment. Uncertainty
-is marked inline.
+Research date: 2026-08-19. The reports this one calls local are in the
+same folder [at commit `1f9dd7642`](https://github.com/amanthanvi/noctty/tree/1f9dd76422c72a2a70a8dfd199d6a8e29c80a3cc/plans/wayfinder/competitive-analysis/research).
+Method: primary-source research (Microsoft console docs,
+microsoft/terminal source and issues, competitor docs/issues) plus local
+code reading (`src/pty.zig`, `src/termio/Exec.zig`, `src/Command.zig`,
+`src/apprt/win32_session_*.zig`). The original research sections did not
+run experiments; every load-bearing external claim carries a URL. The
+dated feasibility increment appended below records the later local
+experiment. Uncertainty is marked inline.
 
 ## Executive summary (verdict first)
 
@@ -274,7 +274,7 @@ config flag, sessions marked non-durable everywhere else.
 **WezTerm mux.** `wezterm-mux-server` + domains is the full option-C
 architecture: server-side terminal model, reattach with scrollback,
 remote domains ([multiplexing docs](https://wezterm.org/multiplexing.html);
-local §5 of [wezterm.md](wezterm.md)). Its Windows record is the
+local §5 of `wezterm.md`). Its Windows record is the
 cautionary tale: crashes with unix domains on Windows
 ([#1747](https://github.com/wezterm/wezterm/issues/1747)), mux-socket
 setup implicated in minute-scale Windows startup stalls
@@ -289,7 +289,7 @@ buffers, and treat mux-grade fidelity as a separate future decision.
 remote job manager over Unix sockets keeps SSH shells alive and buffers
 output, while "Local terminals and WSL connections use standard
 sessions" ([durable sessions doc](https://docs.waveterm.dev/durable-sessions);
-local [wave-terminal.md](wave-terminal.md) §5) — and its users promptly
+local `wave-terminal.md` §5) — and its users promptly
 asked for local durability
 ([wavetermdev/waveterm#3248](https://github.com/wavetermdev/waveterm/issues/3248)).
 Lesson: demand is validated, the local-ConPTY half is the unclaimed
@@ -300,7 +300,7 @@ feature.
 background process with `contour client` attach — architecturally the
 same broker shape, proving a single-binary terminal can grow one
 without a rewrite ([README](https://github.com/contour-terminal/contour/blob/master/README.md);
-local [long-tail.md](long-tail.md)). Whether daemon mode actually works
+local `long-tail.md`). Whether daemon mode actually works
 on Windows/ConPTY is undocumented (README is silent; "new … and still
 settling") — uncertain, and noctty should assume no one has proven
 the ConPTY-broker terminal yet outside VS Code's embedded case: a real
@@ -310,7 +310,7 @@ first-mover slot for a native Windows terminal.
 process inside the guest speaking Hyper-V sockets/VSOCK and allocating
 real Linux PTYs, plus a WSL keepalive
 ([repo](https://github.com/Codavo/ghostinthewsl); local
-[ghostty-windows-forks.md](ghostty-windows-forks.md)). It documents no
+`ghostty-windows-forks.md`). It documents no
 detach/reattach today (uncertain whether sessions survive UI restart),
 but the architecture is inherently broker-shaped on the Linux side:
 guest-side PTY ownership would give WSL sessions durability that even

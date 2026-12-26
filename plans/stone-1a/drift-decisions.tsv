@@ -1,5 +1,6 @@
 # Decisions for the 1A drift report (PLAN.md r46a §6.1 row 1A.7), recorded as they are taken on stone-1a. Source:
 # the lead's decisions (zig017\1a\lead-decisions-1a1.md) and the 1A.1 reviews.
+# test-absences.tsv is at tag v1.4.102: git show v1.4.102:plans/stone-1a/test-absences.tsv.
 id	date	decision	applied_in
 Qg11-1	2026-11-20	§2.5's 1A exception takes the strip option: GhosttyLibVt.zig's Apple paths and build.zig's lib-vt xcframework block go; LipoStep.zig, XCFrameworkStep.zig and LibtoolStep.zig are deleted and must-be-empty (LibtoolStep's only caller was CombineArchivesStep's Darwin branch, behind Darwin host and target guards, so no non-Apple path used it); CombineArchivesStep.zig and combine_archives.zig stay for the lib-vt fat static archive on Windows	ab950cd81 (xcframework block), 23afb1ad7
 Qg07-1	2026-11-20	keep the fork's cmd.exe /C shell launch (#151); upstream ef7ecbd3e refused; its 4 tests are ledgered absences (test-absences.tsv)	ab950cd81
