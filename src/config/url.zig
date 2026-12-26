@@ -193,14 +193,25 @@ const win_unc_root =
     \\(?<![\w\\/])\\\\(?![.?]\\)[A-Za-z0-9._-]+\$?\\
 ;
 
-// A word after an apostrophe can belong to the name (`O'Brien`), unless
-// that word separates two quoted paths (`'C:\a b'to'D:\c d'`).
 const win_quoted_root =
     "(?:" ++ win_drive_root ++ "|" ++ win_unc_root ++ "|\\.\\.?\\\\)";
 
+const win_single_quote_char =
+    \\[^'\x00-\x1f<>|?*]
+;
+
+// A word after an apostrophe can belong to the name (O'Brien), but a
+// connector before a new quoted root ends the path. For two joined words
+// (`'wasn't`), require another closing quote as in `O'Brien's file.txt'`.
+// A quote after whitespace starts a new string instead.
+const win_internal_apostrophe =
+    "'(?=\\w)(?!\\w+'" ++ win_quoted_root ++ ")" ++
+    "(?!\\w+'\\w(?!" ++ win_single_quote_char ++ "*(?<!\\s)'))";
+
 const windows_quoted_path =
     "(?<=\")" ++ win_quoted_root ++ "[^\"\\x00-\\x1f<>|?*]+(?=\")" ++
-    "|(?<=')" ++ win_quoted_root ++ "[^'\\x00-\\x1f<>|?*]+(?:'(?=\\w)(?!\\w+'" ++ win_quoted_root ++ ")[^'\\x00-\\x1f<>|?*]+)*(?=')";
+    "|(?<=')" ++ win_quoted_root ++ win_single_quote_char ++ "+" ++
+    "(?:" ++ win_internal_apostrophe ++ win_single_quote_char ++ "+)*(?=')";
 
 const windows_drive_path =
     win_drive_root ++ win_path_tail;
@@ -807,6 +818,15 @@ test "url regex Windows paths" {
         .{
             .input = "'C:\\O'Brien\\a.txt'and'D:\\D'Angelo\\b c.txt'",
             .expect = &.{ "C:\\O'Brien\\a.txt", "D:\\D'Angelo\\b c.txt" },
+        },
+        .{ .input = "'C:\\a b.txt'wasn't found", .expect = &.{"C:\\a b.txt"} },
+        .{
+            .input = "'C:\\O'Brien\\a.txt'wasn't found in '..\\b c'",
+            .expect = &.{ "C:\\O'Brien\\a.txt", "..\\b c" },
+        },
+        .{
+            .input = "'C:\\O'Brien'to'D:\\D'Angelo's file.txt'",
+            .expect = &.{ "C:\\O'Brien", "D:\\D'Angelo's file.txt" },
         },
         .{ .input = "['C:\\a b.txt', 'C:\\c d.txt']", .expect = &.{ "C:\\a b.txt", "C:\\c d.txt" } },
         .{ .input = "open \"C:\\my docs\\a b.txt\" now", .expect = &.{"C:\\my docs\\a b.txt"} },

@@ -436,7 +436,8 @@ Each item names an area file and the paths and symbols its entries cover.
   developer shells in `src/config/windows_visual_studio.zig`, WSL probe
   caching in `src/config/windows_shell.zig` (`probeWslExecutableCached`),
   shared profile discovery in `src/apprt/win32/app.zig`
-  (`LaunchContext.discover` and `App.restore_profiles`),
+  (`LaunchContext.discover` and `App.restore_profiles`) and
+  `RestoreProfiles` in `src/apprt/win32/session.zig`,
   `win32_elevation.RelaunchProfile`), safe mode's
   `cmd.exe /D`, the `utf8-console` cmd preamble and how it names `chcp`
   (`prepareCmdUtf8`, `cmdUtf8Preamble`, `isPlainCmdPath` in
@@ -465,7 +466,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `terminal/kitty/windows.zig`, the `t=t` delete through the opened handle
   in `os/windows.zig` `deleteOpenedFile`, and the length of a path before
   Zig converts it);
-  link and quick-select path detection and opening (`os/local_path.zig`
+  link and quick-select path detection and opening (`src/config/url.zig`
+  `windows_quoted_path` and `win_internal_apostrophe`, `os/local_path.zig`
   `linkTarget` and `isLocalShape`; the opener's gate:
   `prepareWin32OpenTarget`, `prepareWin32LocalFile`, `isSafeLinkText`,
   `local_path.Found.storedName`, and its hidden-desktop probe
@@ -495,7 +497,8 @@ Each item names an area file and the paths and symbols its entries cover.
   and `Host.commitConfirmBanners` in `win32/host.zig`).
 - [settings.md](settings.md): the Settings window
   (`win32_settings.zig`, `win32_settings_fields.zig`), font lists
-  (`parseFontFamilyEditText` and `writeFontFamiliesForEdit`) and scalar edits
+  (`parseFontFamilyEditText`, `writeFontFamiliesForEdit` and
+  `writeSettingsEntry` in `src/apprt/win32.zig`) and scalar edits
   (`trackEdit` and `externalConfigChanged`), its controls and when
   they are made (`SettingsWindow.open`, `materializeSection`), dialog
   manager, viewport, live preview (`App.settings_preview`, `App.shownConfig`,
@@ -582,7 +585,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `win32_taskbar_progress.zig` `Shell.current`, `Host.taskbar_button_ready`,
   `taskbar_button_shows`, `taskbar_replay_clear`, `taskbarButtonLost` and
   `taskbarRetryTick`, `TASKBAR_RETRY_TIMER_ID` in `win32/consts.zig` and the
-  `TaskbarFixture` tests in `win32.zig`), crash minidumps and
+  `TaskbarFixture` tests in `win32.zig`), crash minidumps
+  (`src/crash/minidump_windows.zig` `initIn`, `deinit`, `retainFilter`,
+  `releaseFilter`, `unhandledExceptionFilter` and `FilterStillActive`) and
   Sentry, the COM apartment, default-terminal handoff, the CLI (the flush
   of an action's buffered stdout: `src/cli/list_colors.zig`, listing font
   names in `src/cli/list_fonts.zig`) and the
