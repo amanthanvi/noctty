@@ -4,7 +4,7 @@
 # code with the comments removed, each with a mutation that must fail it).
 $pkg23Script = Join-Path $repoRoot 'test\windows\hidden-win11-pkg23-ctrl-click.ps1'
 $pkg23Raw = Get-Content -LiteralPath $pkg23Script -Raw
-$pkg23Text = Remove-PowerShellComments $pkg23Raw
+$pkg23Text = (Remove-PowerShellComments $pkg23Raw).Replace("`r`n", "`n")
 $pkg23Fragment = $script:CurrentContractFragment
 
 function Add-Pkg23Failure([string] $Description, [string] $Detail) {
@@ -28,6 +28,22 @@ function Assert-Pkg23Rules([string] $Text, [object[]] $Rules, [string] $Label) {
     }
 }
 
+# Only Debug intercepts URL opens. Check the receipt before the first driver
+# invocation, independently of the driver's check of the copy's own +version.
+$pkg23BeforeDriver = ($pkg23Text -split '\bInvoke-LocalHiddenDriver\b', 2)[0]
+Assert-Pkg23Rules $pkg23BeforeDriver @(
+    @{
+        Description = 'the outer half validates the measurement build and refuses a non-Debug receipt before launch'
+        Pattern = '\$exe = Get-InteractiveWin11MeasureExePath -RepoRoot \$MeasureRepo\s+' +
+            'Assert-InteractiveWin11MeasureBuild -RepoRoot \$MeasureRepo -ExePath \$exe\s+' +
+            '\$layout = Get-InteractiveWin11MeasureLayout -RepoRoot \$MeasureRepo\s+' +
+            '\$receipt = Get-Content -LiteralPath \$layout\.Receipt -Raw \| ConvertFrom-Json\s+' +
+            'if \(-not \[string\]::Equals\(\[string\]\$receipt\.Optimize, ''Debug'', \[StringComparison\]::Ordinal\)\) \{\s+' +
+            'Write-Host ''[^'']*''\s+exit 4\s*\}'
+        Mutation = @('$receipt.Optimize', '''Debug''')
+    }
+) 'hidden-win11-pkg23-ctrl-click.ps1'
+
 # What the harness may do.
 $pkg23Rules = @(
     @{
@@ -39,6 +55,14 @@ $pkg23Rules = @(
         Description = 'before the driver, the outer half checks the seam in the source the measurement build was made from, and a problem exits 4'
         Pattern = '(?s)\$layout = Get-InteractiveWin11MeasureLayout -RepoRoot \$MeasureRepo.*?\$seamProblems = Get-Pkg23SeamProblems \(\[IO\.File\]::ReadAllText\(\(Join-Path \$layout\.Source ''src\\apprt\\win32\\app\.zig''\)\)\) `\s+\(\[IO\.File\]::ReadAllText\(\(Join-Path \$layout\.Source ''src\\apprt\\win32\.zig''\)\)\)\s+if \(\$seamProblems\.Count -ne 0\) \{[^}]*?exit 4\s*\}.*?Invoke-LocalHiddenDriver -Script'
         Mutation = @('if ($seamProblems.Count -ne 0) {', 'if ($false) {')
+    }
+    @{
+        Description = 'the driver refuses a non-Debug copy before running any click set'
+        Pattern = 'function Invoke-Pkg23Driver \{\s+\$results\.Stage = ''build-mode''\s+' +
+            '\$buildMode = Get-Pkg23BuildMode\s+\$results\.BuildMode = \$buildMode\s+' +
+            'if \(-not \[string\]::Equals\(\$buildMode, ''Debug'', \[StringComparison\]::Ordinal\)\) ' +
+            '\{ \$results\.Stage = ''dry-failed''; return \}\s+foreach \(\$name in \$setNames\)'
+        Mutation = @('$buildMode = Get-Pkg23BuildMode', '$buildMode = ''Debug''')
     }
     @{
         Description = 'the copy is the measurement AUMID''s: the variable is set before the launch'

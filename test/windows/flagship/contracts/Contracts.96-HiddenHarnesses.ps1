@@ -127,6 +127,33 @@ foreach ($script in $hiddenScripts) {
     }
 }
 
+# The weekly desktop control deliberately creates a window on Default.
+# Inspect its source only. The helper gates cannot replace the entry gate.
+$desktopControl = Remove-PowerShellComments (Get-Content -LiteralPath (Join-Path $repoRoot 'test\windows\hidden-win11-desktop-control.ps1') -Raw)
+function Test-DesktopControlStructure([string] $Code) {
+    $ast = [Management.Automation.Language.Parser]::ParseInput($Code, [ref]$null, [ref]$null)
+    $entry = $ast.EndBlock.Statements
+    if ($entry[0].Extent.Text -ne '$ErrorActionPreference = ''Stop''' -or
+        $entry[1].Extent.Text -ne '. (Join-Path $PSScriptRoot ''hidden-win11-lib.ps1'')' -or
+        $entry[2].Extent.Text -ne 'Assert-HiddenRunner') {
+        throw 'The desktop control must check the hosted runner immediately after loading the library.'
+    }
+    if ($Code -notmatch $hiddenForbidden -or $Code -match '\b(ShowWindow|SetActiveWindow|SwitchDesktop|BringWindowToTop|OpenClipboard)\b') {
+        throw 'The desktop control contains a prohibited operation.'
+    }
+    $window = Get-HiddenFunction $Code 'Invoke-DesktopControlWindow'
+    # One declaration and one call. Require WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+    # and WS_POPUP without WS_VISIBLE at the actual creation site.
+    if ([regex]::Matches($window, '\bCreateWindowExW\s*\(').Count -ne 2 -or
+        $window -cnotmatch '(?m)^\s*var hwnd = CreateWindowExW\(0x08000080, "STATIC", "", 0x80000000,') {
+        throw 'The Default desktop control requires a hidden, nonactivating tool window.'
+    }
+}
+Assert-HiddenMutation 'desktop control missing entry gate' $desktopControl ($desktopControl -replace '(?m)^Assert-HiddenRunner\r?\n', '') ${function:Test-DesktopControlStructure}
+Assert-HiddenMutation 'desktop control clipboard access' $desktopControl ($desktopControl + "`nGet-Clipboard") ${function:Test-DesktopControlStructure}
+Assert-HiddenMutation 'desktop control visible window' $desktopControl ($desktopControl.Replace('0x80000000', '0x90000000')) ${function:Test-DesktopControlStructure}
+Assert-HiddenMutation 'desktop control activating window' $desktopControl ($desktopControl.Replace('0x08000080', '0x00000080')) ${function:Test-DesktopControlStructure}
+
 # Run the actual launch sequence with managed stand-ins. No native process
 # or file is created, including when the driver requests stderr capture.
 $launch = [regex]::Match($hiddenLibText, '(?ms)^    public static ProcessInfo Launch\(.*?^    }').Value

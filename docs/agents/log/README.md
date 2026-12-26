@@ -693,7 +693,10 @@ Each item names an area file and the paths and symbols its entries cover.
   claims about behaviour.
 - [test-harnesses.md](test-harnesses.md): writing or running
   `test/windows/` harnesses (hidden desktops, the foreground, sandboxes, the
-  interactive composite, the flagship contracts, isolation checks in
+  interactive composite, the flagship contracts, the hosted desktop control
+  (`hidden-win11-desktop-control.ps1`, its entry `Assert-HiddenRunner` and
+  `Test-DesktopControlStructure` in `Contracts.96-HiddenHarnesses.ps1`),
+  isolation checks in
   `direct-update-contract.ps1` and
   `flagship/contracts/Contracts.98-ConptyReplyPath.ps1` using
   `Get-HarnessGuardWrites` in `harness-guard-writes.ps1`, the renderer parity harness
