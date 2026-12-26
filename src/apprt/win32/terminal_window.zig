@@ -2921,14 +2921,9 @@ pub const Surface = struct {
         const match_rows = self.docked_search.view().match_rows;
         if (marker_budget == 0 or match_rows.len == 0 or self.scrollbar.total == 0) return;
 
-        const alloc = self.app.core_app.alloc;
-        const rows = try alloc.alloc(usize, match_rows.len);
-        defer alloc.free(rows);
-        for (match_rows, 0..) |row, i| rows[i] = @intCast(row);
-
         self.scrollbar_markers = try win32_scrollbar_geometry.downsampleMarkers(
-            alloc,
-            rows,
+            self.app.core_app.alloc,
+            match_rows,
             self.scrollbar.total,
             marker_budget,
         );
