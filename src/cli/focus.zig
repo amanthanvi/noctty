@@ -54,7 +54,7 @@ pub fn run(alloc: Allocator) !u8 {
     defer iter.deinit();
 
     var buf: [1024]u8 = undefined;
-    var writer = std.Io.File.stderr().writer(global.io(), &buf);
+    var writer = std.Io.File.stderr().writerStreaming(global.io(), &buf);
     const result = runArgs(alloc, &iter, &writer.interface);
 
     try writer.interface.flush();

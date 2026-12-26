@@ -405,6 +405,41 @@ try {
         [IO.File]::WriteAllText($input, "stdin must not become argv or terminal input`n")
         Assert-Version (Invoke-Cli '+version' 'pipes' $input)
     }
+    Test-Case 'cmd redirection to a file keeps what the file already holds' {
+        # cmd hands the action the file itself, for append or part-written.
+        # PowerShell's >> goes through a pipe and would hide a positional writer.
+        $cmd = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+        $prefix = "existing first line`r`n"
+        function Invoke-CmdRedirection([string] $Name, [string] $Command, [int] $ExpectedExit = 0) {
+            $report = Join-Path $OutputDir "cmd-$Name.txt"
+            [IO.File]::WriteAllText($report, $prefix)
+            # cmd expands %names% even in quotes. Expand each path just once
+            # and turn off delayed expansion so literal exclamation marks survive.
+            $oldCom = $env:NOCTTY_TEST_COM
+            $oldReport = $env:NOCTTY_TEST_REPORT
+            try {
+                $env:NOCTTY_TEST_COM = $com
+                $env:NOCTTY_TEST_REPORT = $report
+                $child = [ComCliNative]::Launch($cmd, "/D /V:OFF /S /C `"$Command`"", $BinDir, $desktopPath, 'files', $null,
+                    (Join-Path $OutputDir "cmd-$Name.stdout.txt"), (Join-Path $OutputDir "cmd-$Name.stderr.txt"), 0x08000000)
+            } finally {
+                $env:NOCTTY_TEST_COM = $oldCom
+                $env:NOCTTY_TEST_REPORT = $oldReport
+            }
+            try {
+                Assert-Condition ($child.Wait($TimeoutSeconds * 1000)) "cmd redirection '$Name' timed out."
+                Assert-Condition ($child.ExitCode -eq $ExpectedExit) "cmd redirection '$Name' returned $($child.ExitCode), expected $ExpectedExit."
+                Assert-JobEmpty $child "cmd redirection '$Name'"
+            } finally { $child.Dispose() }
+            return [IO.File]::ReadAllText($report)
+        }
+        $text = Invoke-CmdRedirection 'append' '"%NOCTTY_TEST_COM%" +version >> "%NOCTTY_TEST_REPORT%"'
+        Assert-Condition ($text.StartsWith($prefix, [StringComparison]::Ordinal) -and $text.Contains('Build Config')) '`+version >> file` lost text the file already held.'
+        $text = Invoke-CmdRedirection 'append-stderr' '"%NOCTTY_TEST_COM%" +pkg74-invalid-action >> "%NOCTTY_TEST_REPORT%" 2>&1' 1
+        Assert-Condition ($text.StartsWith($prefix, [StringComparison]::Ordinal) -and $text.Contains('unknown CLI action')) '`>> file 2>&1` lost text the file already held.'
+        $text = Invoke-CmdRedirection 'group' '("%NOCTTY_TEST_COM%" +version && "%NOCTTY_TEST_COM%" +list-actions) > "%NOCTTY_TEST_REPORT%"'
+        Assert-Condition ($text.Contains('Build Config') -and $text.Contains('new_window')) 'Two commands redirected to one file overwrote each other.'
+    }
     Test-Case 'Unicode and spaced config-file argument' {
         $config = Join-Path $OutputDir 'config 空間 😀.ghostty'
         [IO.File]::WriteAllText($config, "pkg74-invalid-field = true`n", [Text.UTF8Encoding]::new($false))
