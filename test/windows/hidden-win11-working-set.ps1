@@ -684,11 +684,14 @@ function Read-SharedText([string] $Path) {
 function Get-ExpectedSessionLines {
     return [int][Math]::Min($script:SessionLineCap, [Math]::Floor(($script:SessionBudgetBytes - $script:SessionOverheadBytes) / ($script:Cols + 1)))
 }
+function Test-Phase0aUia([string] $MeasureHead) {
+    return [string]::Equals($MeasureHead, '6c7401ce01c0d574023c0900cf28c112dcd180b9', [StringComparison]::Ordinal)
+}
 function Get-ExpectedUiaLines([string] $MeasureHead) {
     $rows = [int]([Math]::Min([Math]::Floor($script:UiaHistoryCells / $script:Cols), $script:UiaHistoryMaxRows) + $script:GridRows)
     # All nine Phase 0a walks counted an extra move after a blank line (WORKING-SET-01, UIA-BLANK-LINE-01).
     # Select by the admitted receipt, never by what the walk returned. The workload bytes stay identical.
-    if ([string]::Equals($MeasureHead, '6c7401ce01c0d574023c0900cf28c112dcd180b9', [StringComparison]::Ordinal)) { return $rows + 1 }
+    if (Test-Phase0aUia $MeasureHead) { return $rows + 1 }
     return $rows
 }
 
@@ -812,6 +815,15 @@ function Get-WorkingSetRecordProblems($Record, $Build) {
             $problems.Add('UIA walk belongs to a different measurement build')
         }
         $expectedLines = Get-ExpectedUiaLines $Build.Head
+        if (-not (Test-Phase0aUia $Build.Head)) {
+            $walk = [pscustomobject]$Record.Uia
+            if ($null -eq $walk -or -not $walk.PSObject.Properties['walked_last_line'] -or
+                $walk.walked_last_line -isnot [bool] -or -not $walk.walked_last_line -or
+                -not $walk.PSObject.Properties['walked_chars'] -or
+                ($walk.walked_chars -isnot [int] -and $walk.walked_chars -isnot [long]) -or $walk.walked_chars -le 0) {
+                $problems.Add('UIA line reads missed the last fixture line')
+            }
+        }
         if ($null -eq $Record.Uia -or -not $Record.Uia.walk_complete -or -not $Record.Uia.walk_ended -or -not $Record.Uia.holds_last_line -or
             ($Record.Uia.expected_lines -isnot [int] -and $Record.Uia.expected_lines -isnot [long]) -or $Record.Uia.expected_lines -ne $expectedLines -or
             ($Record.Uia.walked_lines -isnot [int] -and $Record.Uia.walked_lines -isnot [long]) -or $Record.Uia.walked_lines -ne $expectedLines) {
@@ -1136,20 +1148,23 @@ function Invoke-WorkingSetDriver {
                 $range = $document.Clone()
                 [void]$range.MoveEndpointByRange([System.Windows.Automation.Text.TextPatternRangeEndpoint]::End, $range, [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start)
                 $range.ExpandToEnclosingUnit([System.Windows.Automation.Text.TextUnit]::Line)
-                $lines = 0; $chars = 0L; $ended = $false
+                $lastLine = 'ws line {0:D6} the quick brown fox' -f ($script:BlockLines - 1)
+                $lines = 0; $chars = 0L; $ended = $false; $walkedFixture = $false
                 while ($uiaWatch.ElapsedMilliseconds -lt 900000) {
-                    $chars += $range.GetText(-1).Length
+                    $lineText = $range.GetText(-1)
+                    $chars += $lineText.Length
+                    if ($lineText.Contains($lastLine)) { $walkedFixture = $true }
                     $lines++
                     if ($range.Move([System.Windows.Automation.Text.TextUnit]::Line, 1) -eq 0) { $ended = $true; break }
                 }
-                # Complete only when the walk reached the end, the document holds the last block's last line, and
-                # the walk counted the whole bottom-of-scrollback document: the history rows and the viewport
-                # (328 rows, plus the extra move only on Phase 0a).
-                $lastLine = 'ws line {0:D6} the quick brown fox' -f ($script:BlockLines - 1)
+                # Phase 0a returned empty ranges after a blank line. On the corrected build the
+                # line reads themselves must find the marker, independently of DocumentRange.
                 $expectedLines = Get-ExpectedUiaLines $build.Head
                 $holdsFixture = $whole.Contains($lastLine)
+                $readFixture = $walkedFixture -or (Test-Phase0aUia $build.Head)
                 $record.Uia = [ordered]@{ document_chars = $whole.Length; document_ms = $wholeMs; walked_lines = $lines; walked_chars = $chars; walk_ms = $uiaWatch.ElapsedMilliseconds - $wholeMs
-                    walk_ended = $ended; holds_last_line = $holdsFixture; expected_lines = $expectedLines; walk_complete = ($ended -and $holdsFixture -and $lines -eq $expectedLines) }
+                    walk_ended = $ended; holds_last_line = $holdsFixture; walked_last_line = $walkedFixture
+                    expected_lines = $expectedLines; walk_complete = ($ended -and $holdsFixture -and $readFixture -and $lines -eq $expectedLines) }
                 Log "uia: document $($whole.Length) chars in $wholeMs ms; walked $lines lines, ended $ended, holds the last line $holdsFixture"
                 $whole = $null; $document = $null; $range = $null; $pattern = $null; $element = $null
                 Add-Stage 'after'

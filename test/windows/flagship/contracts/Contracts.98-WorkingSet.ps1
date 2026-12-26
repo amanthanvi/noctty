@@ -299,8 +299,13 @@ $workingSetRules = @(
     }
     @{
         Description = 'the UIA walk is complete only when it ended, the document holds the last block''s last line, and it counted the whole document (council round 1; Sol, round 2)'
-        Pattern = '(?s)\$expectedLines = Get-ExpectedUiaLines \$build\.Head\s+\$holdsFixture = \$whole\.Contains\(\$lastLine\)\s+\$record\.Uia = .*?expected_lines = \$expectedLines; walk_complete = \(\$ended -and \$holdsFixture -and \$lines -eq \$expectedLines\)'
-        Mutation = @('$ended -and $holdsFixture -and $lines -eq $expectedLines', '$ended')
+        Pattern = '(?s)\$expectedLines = Get-ExpectedUiaLines \$build\.Head\s+\$holdsFixture = \$whole\.Contains\(\$lastLine\)\s+\$readFixture = \$walkedFixture -or \(Test-Phase0aUia \$build\.Head\)\s+\$record\.Uia = .*?expected_lines = \$expectedLines; walk_complete = \(\$ended -and \$holdsFixture -and \$readFixture -and \$lines -eq \$expectedLines\)'
+        Mutation = @('$ended -and $holdsFixture -and $readFixture -and $lines -eq $expectedLines', '$ended')
+    }
+    @{
+        Description = 'the UIA line walk must see the fixture through its own GetText calls'
+        Pattern = '(?s)\$lineText = \$range\.GetText\(-1\)\s+\$chars \+= \$lineText\.Length\s+if \(\$lineText\.Contains\(\$lastLine\)\) \{ \$walkedFixture = \$true \}'
+        Mutation = @('$lineText = $range.GetText(-1)', '$lineText = $whole')
     }
     @{
         Description = 'the UIA client takes the pane from this copy''s own window handle'
@@ -602,6 +607,7 @@ $problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
     . ([scriptblock]::Create($stagesText))
     . ([scriptblock]::Create($problemsText))
     . ([scriptblock]::Create((Get-WorkingSetFunction 'Get-ExpectedSessionLines')))
+    . ([scriptblock]::Create((Get-WorkingSetFunction 'Test-Phase0aUia')))
     . ([scriptblock]::Create((Get-WorkingSetFunction 'Get-ExpectedUiaLines')))
     # The formulas give the 3,717 session lines every run measured at 140 columns and the 285 + 43 rows of the UIA
     # document at 140 x 43.
@@ -621,7 +627,7 @@ $problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
             ScrollbackLimitBytes = $limit; Blocks = $blocks; BlocksPlanned = $blocks; Cycles = $cycles; CyclesMissed = 0
             SessionSaves = $(if ($Name -eq 'session-capture') { 10 } else { 0 })
             SessionSnapshots = @(if ($Name -eq 'session-capture') { foreach ($k in 1..10) { [pscustomobject]@{ close_at_unix_ms = [uint64](1000 * $k); snapshot_at_unix_ms = [uint64](1000 * $k + 900); lines = 3717; fixture_lines = 3715 } } })
-            Uia = $(if ($Name -eq 'uia-walk') { [pscustomobject]@{ walk_complete = $true; walk_ended = $true; holds_last_line = $true; expected_lines = 328; walked_lines = 328 } } else { $null })
+            Uia = $(if ($Name -eq 'uia-walk') { [pscustomobject]@{ walk_complete = $true; walk_ended = $true; holds_last_line = $true; expected_lines = 328; walked_lines = 328; walked_chars = 20000; walked_last_line = $true } } else { $null })
             LaunchConfigDefaultFiles = $false; LaunchConfigFile = 'C:\run\copy\config.ghostty'
             Transport = 'bundled'; ConptyDllSHA256 = 'aa'; PrefixConptyDllSHA256 = 'aa'; OpenConsoleSHA256 = 'bb'; PrefixOpenConsoleSHA256 = 'bb'
             Stages = $stages
@@ -637,6 +643,7 @@ $problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
                 $record = New-WorkingSetRecord 'uia-walk' $case.Build
                 $record.Uia.walked_lines = $walked
                 $record.Uia.expected_lines = $expected
+                if ($case.Build -eq $phase0a) { $record.Uia.PSObject.Properties.Remove('walked_last_line') }
                 $valid = $walked -eq $case.Lines -and $expected -eq $case.Lines
                 $roundTrip = $record | ConvertTo-Json -Depth 8 | ConvertFrom-Json
                 foreach ($sample in $record, $roundTrip) {
@@ -644,6 +651,18 @@ $problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
                         throw "UIA verdict wrong for $walked walked, $expected expected, $($case.Lines) required."
                     }
                 }
+            }
+        }
+        if ($case.Build -eq $current) {
+            foreach ($fault in 'empty', 'missing', 'wrong text', 'string verdict') {
+                $record = New-WorkingSetRecord 'uia-walk'
+                switch ($fault) {
+                    'empty' { $record.Uia.walked_chars = 0 }
+                    'missing' { $record.Uia.PSObject.Properties.Remove('walked_last_line') }
+                    'wrong text' { $record.Uia.walked_last_line = $false }
+                    'string verdict' { $record.Uia.walked_last_line = 'false' }
+                }
+                if (@(Get-WorkingSetRecordProblems $record $current).Count -eq 0) { throw "The UIA record accepted $fault line evidence." }
             }
         }
         foreach ($field in 'MeasureHead', 'ReceiptSHA256', 'ExeSHA256', 'CliSHA256') {
