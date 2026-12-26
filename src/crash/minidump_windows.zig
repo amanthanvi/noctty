@@ -155,6 +155,25 @@ fn releaseFilter() void {
     filter_refs.store(0, .release);
 }
 
+test "minidump directory survives filter return until teardown" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try initIn(std.testing.io, path);
+    defer deinit();
+
+    try std.testing.expect(retainFilter());
+    releaseFilter();
+    try std.testing.expect(installed);
+    try std.testing.expectEqualStrings(path, crash_dir);
+
+    deinit();
+    try std.testing.expect(!installed);
+    try std.testing.expectEqualStrings("", crash_dir);
+    try std.testing.expect(!retainFilter());
+}
+
 test "minidump teardown preserves an entered filter until it returns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

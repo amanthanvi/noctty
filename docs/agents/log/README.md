@@ -497,9 +497,10 @@ Each item names an area file and the paths and symbols its entries cover.
   `showConfirmOverlay` and `invokeConfirmCancel` in `win32/overlay_session.zig`,
   and `Host.commitConfirmBanners` in `win32/host.zig`).
 - [settings.md](settings.md): the Settings window
-  (`win32_settings.zig`, `win32_settings_fields.zig`), font lists
-  (`parseFontFamilyEditText`, `writeFontFamiliesForEdit` and
-  `writeSettingsEntry` in `src/apprt/win32.zig`) and scalar edits
+  (`win32_settings.zig`, `win32_settings_fields.zig`), font list editing
+  (`parseFontFamilyEditText` and `writeFontFamiliesForEdit` in
+  `src/apprt/win32_settings_fields.zig`), saving font lists
+  (`writeSettingsEntry` in `src/apprt/win32.zig`) and scalar edits
   (`trackEdit` and `externalConfigChanged`), its controls and when
   they are made (`SettingsWindow.open`, `materializeSection`), dialog
   manager, viewport, live preview (`App.settings_preview`, `App.shownConfig`,
