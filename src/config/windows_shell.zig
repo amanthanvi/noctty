@@ -1152,7 +1152,12 @@ pub const ProfileDiscovery = struct {
     later_complete: bool = false,
 
     pub fn completeForKey(complete: bool, wsl_complete: bool, key: []const u8) bool {
-        return complete or (wsl_complete and std.ascii.startsWithIgnoreCase(std.mem.trim(u8, key, &std.ascii.whitespace), "wsl:"));
+        return complete or (wsl_complete and isWslKey(key));
+    }
+
+    pub fn isWslKey(key: []const u8) bool {
+        const ref = std.mem.trim(u8, key, &std.ascii.whitespace);
+        return std.ascii.eqlIgnoreCase(ref, "wsl-default") or std.ascii.startsWithIgnoreCase(ref, "wsl:");
     }
 };
 

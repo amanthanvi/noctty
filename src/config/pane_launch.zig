@@ -260,7 +260,7 @@ fn unlistedProfile(alloc: Allocator, key: []const u8, complete: bool, context: a
     if (complete) return null;
     // Incomplete discovery does not make a removed SSH alias launchable.
     const ref = std.mem.trim(u8, key, &std.ascii.whitespace);
-    if (!std.ascii.startsWithIgnoreCase(ref, "wsl:") and !std.ascii.startsWithIgnoreCase(ref, "vs:")) return null;
+    if (!windows_shell.ProfileDiscovery.isWslKey(key) and !std.ascii.startsWithIgnoreCase(ref, "vs:")) return null;
     return try windows_shell.resolveProfileReference(alloc, key, &.{}, context.shell_host);
 }
 
@@ -2692,6 +2692,23 @@ test "prepare: a split starts the source's profile as it is defined now" {
         try testing.expectEqualStrings("Ubuntu", pane.command.?.direct[2]);
     }
 
+    // A failed status probe omits the default too. A complete WSL list
+    // remains authoritative when a later provider failed.
+    for ([_]bool{ false, true }) |wsl_complete| {
+        var pane = try testPane(alloc, &cfg);
+        defer pane.deinit();
+        var context: fixtures.Context = .{ .window = profiles, .complete = false, .wsl_complete = wsl_complete };
+        const stamp = try prepare(&pane, .{ .split = "WSL-Default" }, &context);
+        if (wsl_complete) {
+            try testing.expectEqualStrings("user:py", stamp.key orelse "");
+        } else {
+            try testing.expectEqualStrings("WSL-Default", stamp.key orelse "");
+            const argv = pane.command.?.direct;
+            try testing.expectEqual(@as(usize, 1), argv.len);
+            try testing.expectEqualStrings("C:\\Windows\\System32\\wsl.exe", argv[0]);
+        }
+    }
+
     // A missing alias stays missing even if a different provider timed out.
     for ([_]bool{ true, false }) |complete| {
         var pane = try testPane(alloc, &cfg);
@@ -2799,7 +2816,11 @@ test "prepare: a restored pane runs its saved profile, and never connects over S
         .{ .config = &plain, .saved = "wsl:Ubuntu", .window = null, .complete = false, .key = "wsl:Ubuntu", .directory = "~", .discovered_count = 1 },
         .{ .config = &plain, .saved = "wsl:Ubuntu", .window = &window, .complete = false, .key = "wsl:Ubuntu", .directory = "~", .listed = 1 },
         .{ .config = &plain, .saved = "wsl:Ubuntu", .window = &window, .key = null, .listed = 1 },
+        .{ .config = &plain, .saved = "wsl-default", .window = null, .complete = false, .key = "wsl-default", .directory = "~", .discovered_count = 1 },
+        .{ .config = &plain, .saved = "WSL-Default", .window = &window, .complete = false, .key = "WSL-Default", .directory = "~", .listed = 1 },
+        .{ .config = &plain, .saved = "wsl-default", .window = &window, .key = null, .listed = 1 },
         // Only another provider failed. WSL answered without this key.
+        .{ .config = &plain, .saved = "WSL-Default", .window = null, .complete = false, .wsl_complete = true, .key = null, .discovered_count = 1 },
         .{ .config = &plain, .saved = "wsl:Ubuntu", .window = null, .complete = false, .wsl_complete = true, .key = null, .discovered_count = 1 },
         .{ .config = &plain, .saved = "WSL:Ubuntu", .window = &window, .complete = false, .wsl_complete = true, .key = null, .listed = 1 },
         // While Visual Studio does not answer, the pane runs the default
