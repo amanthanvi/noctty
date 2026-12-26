@@ -151,7 +151,13 @@ Each item names an area file and the paths and symbols its entries cover.
   (`Mouse.left_click_pin`, `dragLeftClickTriple`, `selectionScrollTick`;
   not upstream's `SelectionGesture`),
   and `ShellExecute*` calls queued for the message loop
-  (`App.deferShellRequest`, `drainDeferredOpens`).
+  (`App.deferShellRequest`, `drainDeferredOpens`). Also covers frame health
+  and background upload retries (`takeRendererHealth` in `src/App.zig`,
+  `frameCompleted` and `uploadBackgroundImage` in `src/renderer/generic.zig`,
+  `beginFrame` in `src/renderer/OpenGL.zig`, `ForAPI` in `src/renderer/image.zig`)
+  and font scan failures (`openScanFace`, `weightAxis`, `sfntName` and
+  `localizedFamilies` in `src/font/discovery_windows.zig`, `MappedFile` in
+  `pkg/freetype/windows.zig` and `getSfntName` in `pkg/freetype/face.zig`).
 - [renderer.md](renderer.md): `src/renderer/` and
   `src/renderer.zig` (OpenGL/WGL and its debug callback behind the
   comptime-false `enable_gl_debug_output`,
