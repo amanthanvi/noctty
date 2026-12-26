@@ -204,7 +204,12 @@ foreach($case in @(
     @('IndirectWrite', 'Set-Variable ephemeral $true'),
     @('IndirectWrite', 'New-Variable -Name ephemeral -Value $true -Force'),
     @('IndirectWrite', 'Write-Output $true -OutVariable ephemeral'),
-    @('IndirectWrite', 'Write-Output $true -ov ephemeral')
+    @('IndirectWrite', 'Write-Output $true -ov ephemeral'),
+    @('IndirectWrite', '$p=@{OutVariable="ephemeral"}; Write-Output $false @p'),
+    @('IndirectWrite', 'Set-Item variable:ephemeral $true'),
+    @('IndirectWrite', 'Invoke-Expression ''$ephemeral = $true'''),
+    @('IndirectWrite', '$c = "Set-Variable"; & $c ephemeral $true'),
+    @('IndirectWrite', '$ExecutionContext.SessionState.PSVariable.Set("ephemeral", $true)')
 )){
     $mutated=$source.Replace($hostCheck,($hostCheck+'; '+$case[1]))
     if(@(Get-DirectUpdateProblems $mutated) -cnotcontains $case[0]){throw "Direct update admission missed $($case[0]) override"}
