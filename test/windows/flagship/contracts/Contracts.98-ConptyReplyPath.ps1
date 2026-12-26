@@ -8,6 +8,7 @@
 # readers d and d-notiming opt-in only, with their ssh client and sshd hardened;
 # and the startup-ledger, history, AUMID-key and clipboard comparisons.
 $replyPathScript = Join-Path $repoRoot 'test\windows\hidden-win11-conpty-reply-path.ps1'
+. (Join-Path $repoRoot 'test/windows/harness-guard-writes.ps1')
 
 function Get-ReplyPathProblems {
     param(
@@ -87,22 +88,28 @@ function Get-ReplyPathProblems {
         $steps[$before+2] -cne '$guardsRead=$true' -or $run.Body.Statements[$before+2].Extent.StartOffset -gt $driver.Extent.StartOffset) {
         $problems.Add('the real history and clipboard guards must be active before the driver launch')
     }
-    # An additional write can turn off both the cleanup samples and their verdict.
-    $guardWrites = $ast.FindAll({
-        param($node)
-        $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Find({
-            param($target)
-            $target -is [Management.Automation.Language.VariableExpressionAst] -and
-                $target.VariablePath.IsVariable -and ($target.VariablePath.UserPath -split ':')[-1] -eq 'guardsRead'
-        }, $true)
-    }, $true)
+    $samples = @('before','after','aumidBefore','aumidAfter','clipboardBefore','clipboardAfter',
+        'historyGuard','unchanged','aumidUnchanged','clipboardUnchanged')
+    $writes = Get-HarnessGuardWrites $ast ($samples + @('guardsRead','historyFailure'))
+    if ($writes.Indirect) { $problems.Add('indirect variable writes can replace isolation evidence') }
+    foreach ($name in $samples) {
+        if ($writes[$name].Count -ne 1) { $problems.Add("isolation sample or verdict rewritten: $name") }
+    }
+    if ($writes.historyFailure.Count -ne 2 -or $writes.historyFailure[0].Extent.Text -cne '$historyFailure=$null' -or
+        $writes.historyFailure[1].Extent.Text -cne '$historyFailure=$_.Exception.Message') {
+        $problems.Add('the history failure must survive cleanup')
+    }
+    $guardWrites = $writes.guardsRead
     if ($guardWrites.Count -ne 2 -or $guardWrites[0].Extent.Text -cne '$guardsRead=$false' -or
         $guardWrites[1].Extent.Text -cne '$guardsRead=$true') {
         $problems.Add('the isolation guard may only be initialized and armed once')
     }
     $guards = @($run.Finally.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '$guardsRead' })
-    if ($guards.Count -ne 1 -or $guards[0].Clauses[0].Item2.Statements.Extent.Text -cnotcontains '$clipboardAfter=[ReplyPath]::GetClipboardSequenceNumber()') {
-        $problems.Add('the active guard must take a second clipboard sample during cleanup')
+    if ($before -lt 2 -or $steps[$before-2] -cne '$before=Startup-Fingerprint' -or $steps[$before-1] -cne '$aumidBefore=Aumid-Fingerprint' -or
+        $guards.Count -ne 1 -or $guards[0].Clauses[0].Item2.Statements[0].Extent.Text -cne '$after=Startup-Fingerprint' -or
+        $guards[0].Clauses[0].Item2.Statements[1].Extent.Text -cne '$aumidAfter=Aumid-Fingerprint' -or
+        $guards[0].Clauses[0].Item2.Statements[2].Extent.Text -cne '$clipboardAfter=[ReplyPath]::GetClipboardSequenceNumber()') {
+        $problems.Add('the active guard must sample startup, AUMID and clipboard before launch and in cleanup')
     }
     Need 'if(-not $keysDeleted -or $links.Count -gt 0 -or ($guardsRead -and ($historyFailure -or -not $unchanged -or -not $aumidUnchanged -or -not $clipboardUnchanged))) {' 'a changed guard no longer stops the run'
     if ($code -notmatch '(?s)-not \$clipboardUnchanged\)\)\) \{\s*\$compared=[^\n]*\n\s*Write-Host \(''ISOLATION GUARD CHANGED:[^\n]*\n\s*exit 3\s*\}') { $problems.Add('a changed guard no longer exits 3') }
@@ -156,6 +163,16 @@ function Get-ReplyPathProblems {
 $replyPathHarnessText = Get-Content -LiteralPath $replyPathScript -Raw
 $replyPathProblems = @(Get-ReplyPathProblems -Harness $replyPathHarnessText)
 if ($replyPathProblems.Count -gt 0) { throw "The ConPTY reply-path harness breaks its contract: $($replyPathProblems -join '; ')" }
+$comparison = '$clipboardUnchanged=$clipboardBefore -eq $clipboardAfter'
+foreach ($override in @('$before=$after','$aumidBefore=$aumidAfter','$clipboardBefore=$clipboardAfter',
+    '$unchanged=$true','$aumidUnchanged=$true','$clipboardUnchanged=$true','$historyGuard=$null')) {
+    $replacement = if ($override -match 'Unchanged=') { $comparison+'; '+$override } else { $override+'; '+$comparison }
+    $mutated = $replyPathHarnessText.Replace($comparison, $replacement)
+    $name = $override.Split('=')[0].Substring(1)
+    if (@(Get-ReplyPathProblems $mutated) -cnotcontains "isolation sample or verdict rewritten: $name") {
+        throw "The reply-path contract missed an extra write to $name"
+    }
+}
 foreach ($control in @(
     @('$guardsRead=$true', '$null'),
     @('[void][ReplyPath]::GetExitCodeProcess($pi.process,[ref]$code)', '[void][ReplyPath]::GetExitCodeProcess($pi.process,[ref]$code); $guardsRead=$false'),

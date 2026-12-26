@@ -4,6 +4,7 @@
 [CmdletBinding()]
 param()
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'harness-guard-writes.ps1')
 function Get-DirectUpdateProblems([string] $Text) {
     $tokens=$null; $errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseInput($Text,[ref]$tokens,[ref]$errors)
@@ -51,18 +52,9 @@ function Get-DirectUpdateProblems([string] $Text) {
     # or a guard with -Paths pointing at the scratch profile proves nothing here.
     $controller=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '-not $Driver' })
     if($controller.Count -ne 1){throw 'Missing direct-update controller'}
-    # Inspect the variable inside a typed or scoped assignment, too.
-    function Get-GuardWrites($Root, $Name) {
-        $Root.FindAll({
-            param($n)
-            $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Find({
-                param($v)
-                $v -is [Management.Automation.Language.VariableExpressionAst] -and
-                    $v.VariablePath.IsVariable -and ($v.VariablePath.UserPath -split ':')[-1] -eq $Name
-            }, $true)
-        }, $true)
-    }
-    $hosted=@(Get-GuardWrites $ast 'ephemeral')
+    $writes=Get-HarnessGuardWrites $ast @('ephemeral','historyGuard','clipboardBefore','clipboardAfter')
+    if($writes.Indirect){$problems.Add('IndirectWrite')}
+    $hosted=$writes.ephemeral
     if($hosted.Count -ne 1 -or $hosted[0].Parent -ne $ast.EndBlock -or $hosted[0].Extent.StartOffset -gt $controller[0].Extent.StartOffset -or
         $hosted[0].Extent.Text -cne '$ephemeral=$env:GITHUB_ACTIONS -ceq ''true'' -and $env:RUNNER_ENVIRONMENT -ceq ''github-hosted'''){$problems.Add('HostedOnly')}
     $driver=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
@@ -74,8 +66,7 @@ function Get-DirectUpdateProblems([string] $Text) {
     if($before -cnotcontains '$historyGuard=Start-WindowsHarnessHistoryGuard -Harness ''direct-update-acceptance'''){$problems.Add('HistoryStart')}
     if($before -cnotcontains '$clipboardBefore=[HiddenWin]::GetClipboardSequenceNumber()'){$problems.Add('ClipboardBefore')}
     foreach($sample in @('historyGuard','clipboardBefore','clipboardAfter')){
-        $writes=@(Get-GuardWrites $controller[0] $sample)
-        if($writes.Count -ne 1){$problems.Add('IsolationRewrite')}
+        if($writes[$sample].Count -ne 1){$problems.Add('IsolationRewrite')}
     }
     $run=$runTry[0].Body.Statements
     $positive=@($run | Where-Object { $_.Extent.Text -ceq 'Invoke-DefaultOraclePositive $pwsh' })
@@ -199,10 +190,24 @@ foreach($control in @(
     @('IsolationChecks', '$clipboardAfter=[HiddenWin]::GetClipboardSequenceNumber()', '$clipboardAfter=$clipboardBefore'),
     @('IsolationChecks', 'Write-IsolationReceipt $historyGuard $isolation', 'Write-IsolationReceipt $null $isolation'),
     @('IsolationChecks', 'Assert-ClipboardSequence $clipboardBefore $clipboardAfter', 'Assert-ClipboardSequence $clipboardBefore $clipboardBefore'),
-    @('ClipboardCheck', 'if($clipboardBefore -ne $clipboardAfter)', 'if($false)')
+    @('ClipboardCheck', 'if($clipboardBefore -ne $clipboardAfter)', 'if($false)'),
+    @('IsolationRewrite', 'Write-IsolationReceipt $historyGuard $isolation', '[void]([ref]$clipboardBefore); Write-IsolationReceipt $historyGuard $isolation')
 )){
     $mutated=$source.Replace($control[1],$control[2])
     if(@(Get-DirectUpdateProblems $mutated) -cnotcontains $control[0]){throw "Direct update admission missed $($control[0]) mutation"}
+}
+$hostCheck='$env:RUNNER_ENVIRONMENT -ceq ''github-hosted'''
+foreach($case in @(
+    @('HostedOnly', 'foreach($ephemeral in $true) {}'),
+    @('HostedOnly', '[void]([ref]$ephemeral)'),
+    @('HostedOnly', '$script:ephemeral++'),
+    @('IndirectWrite', 'Set-Variable ephemeral $true'),
+    @('IndirectWrite', 'New-Variable -Name ephemeral -Value $true -Force'),
+    @('IndirectWrite', 'Write-Output $true -OutVariable ephemeral'),
+    @('IndirectWrite', 'Write-Output $true -ov ephemeral')
+)){
+    $mutated=$source.Replace($hostCheck,($hostCheck+'; '+$case[1]))
+    if(@(Get-DirectUpdateProblems $mutated) -cnotcontains $case[0]){throw "Direct update admission missed $($case[0]) override"}
 }
 $privateSource=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'direct-update-clipboard-control.cs') -Raw
 $hostedSource=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'direct-update-hosted-clipboard-control.cs') -Raw
