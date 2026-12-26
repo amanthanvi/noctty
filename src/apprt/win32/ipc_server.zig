@@ -1065,10 +1065,10 @@ pub fn applyNewWindowArguments(
         return error.ForbiddenForwardedArgument;
     }
 
-    // This clone inherits the app config's replay history, and `+new-window`
-    // always forwards at least a working directory, so the `finalize` below
-    // always runs. `launch-layout` is one-shot: an inherited startup step
-    // replayed here would turn an ordinary new window into a layout launch.
+    // This clone inherits the app config's replay history, which the
+    // `finalize` below can replay. `launch-layout` is one-shot: an inherited
+    // startup step replayed here would turn an ordinary new window into a
+    // layout launch.
     _ = config.dropLaunchLayoutReplaySteps(0);
     config.@"launch-layout" = null;
 

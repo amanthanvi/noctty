@@ -101,7 +101,7 @@ if (-not [string]::IsNullOrWhiteSpace($stderr)) {
 $expectedRuntime = [ordered]@{
     'osc-7-working-directory' = 'parser-only'
     'osc-8-hyperlink' = 'pending'
-    'osc-9-desktop-notification' = 'validated'
+    'osc-9-desktop-notification' = 'parser-only'
     'osc-777-desktop-notification' = 'parser-only'
     'osc-9-4-progress' = 'validated'
     'osc-52-clipboard' = 'pending'
@@ -109,7 +109,7 @@ $expectedRuntime = [ordered]@{
     'osc-10-11-colors' = 'parser-only'
     'osc-21-kitty-color-stack' = 'parser-only'
     'csi-2026-synchronized-output' = 'parser-only'
-    'kitty-graphics' = 'pending'
+    'kitty-graphics' = 'validated'
 }
 
 foreach ($entry in $expectedRuntime.GetEnumerator()) {

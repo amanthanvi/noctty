@@ -19,8 +19,8 @@ const windows = std.os.windows;
 const wsl_probe_timeout_ms: windows.DWORD = 1500;
 const wsl_list_timeout_ms: windows.DWORD = 1500;
 var wsl_probe_mutex: std.Io.Mutex = .init;
-var wsl_probe_cache: ?bool = null;
-var wsl_profile_probe_cache: ?bool = null;
+/// Whether WSL has answered a probe in this process.
+var wsl_responsive = false;
 var ssh_missing_mutex: std.Io.Mutex = .init;
 var ssh_missing_logged = false;
 const wsl_shell_integration_next_step =
@@ -1144,6 +1144,21 @@ test "profileShellIntegrationDiagnostic reads a user profile's program" {
 pub const ProfileDiscovery = struct {
     profiles: []Profile,
     complete: bool,
+    /// A later Visual Studio or SSH failure cannot make a missing WSL
+    /// distribution eligible for a direct launch.
+    wsl_complete: bool = false,
+    /// Session discovery omits SSH, so only Visual Studio can make the
+    /// stages after WSL incomplete there.
+    later_complete: bool = false,
+
+    pub fn completeForKey(complete: bool, wsl_complete: bool, key: []const u8) bool {
+        return complete or (wsl_complete and isWslKey(key));
+    }
+
+    pub fn isWslKey(key: []const u8) bool {
+        const ref = std.mem.trim(u8, key, &std.ascii.whitespace);
+        return std.ascii.eqlIgnoreCase(ref, "wsl-default") or std.ascii.startsWithIgnoreCase(ref, "wsl:");
+    }
 };
 
 /// The command a terminal runs when `command` is unset: PowerShell 7+
@@ -1206,13 +1221,14 @@ pub fn discoverProfiles(
     const shell_profiles = try listProfilesWithLookupAndProbeAndWslListAndOrder(
         alloc,
         lookupExecutable,
-        probeWslExecutableForProfiles,
+        probeWslExecutableCached,
         listWslDistros,
         order_hint,
         &complete,
     );
-    const profiles = try appendLaterProfiles(alloc, shell_profiles, user, SystemStages{ .include_ssh_hosts = include_ssh_hosts }, &complete);
-    return .{ .profiles = profiles, .complete = complete };
+    var later_complete = true;
+    const profiles = try appendLaterProfiles(alloc, shell_profiles, user, SystemStages{ .include_ssh_hosts = include_ssh_hosts }, &later_complete);
+    return .{ .profiles = profiles, .complete = complete and later_complete, .wsl_complete = complete, .later_complete = later_complete };
 }
 
 /// The stages after the detected local shells, in the picker's order: the
@@ -2295,19 +2311,23 @@ pub fn profileShellIntegrationDiagnostic(alloc: Allocator, profile: *const Profi
 pub fn executableCommand(alloc: Allocator, command: Command) !Command {
     if (builtin.os.tag != .windows or command == .direct) return command;
     const path = stripOuterQuotes(std.mem.trim(u8, command.shell, " \t"));
-    // A relative executable is resolved against the pane's cwd by cmd, not
-    // the app's cwd used by this probe and lpApplicationName. Keep that
-    // existing contract, including drive-relative and root-relative values.
-    if (!isDriveAbsolutePath(path)) return command;
-    if (!isExeOrCom(std.fs.path.extension(path))) return command;
-    // Screen these before querying attributes. A command value must not
-    // introduce a network timeout on the terminal's startup path.
-    if (!isOnLocalDrive(path)) return command;
-    if (!windowsNonDirectoryPathExists(path)) return command;
+    if (!isWholeExecutablePath(path)) return command;
     const argv = try alloc.alloc([:0]const u8, 1);
     errdefer alloc.free(argv);
     argv[0] = try alloc.dupeSentinel(u8, path, 0);
     return .{ .direct = argv };
+}
+
+fn isWholeExecutablePath(path: []const u8) bool {
+    // A relative executable is resolved against the pane's cwd by cmd, not
+    // the app's cwd used by this probe and lpApplicationName. Keep that
+    // existing contract, including drive-relative and root-relative values.
+    if (!isDriveAbsolutePath(path)) return false;
+    if (!isExeOrCom(std.fs.path.extension(path))) return false;
+    // Screen these before querying attributes. A command value must not
+    // introduce a network timeout on the terminal's startup path.
+    if (!isOnLocalDrive(path)) return false;
+    return windowsNonDirectoryPathExists(path);
 }
 
 /// Resolve a bare integration executable using the child's search environment.
@@ -2650,6 +2670,12 @@ test "PKG08 whole executable path with spaces launches directly" {
     try std.testing.expect(result == .direct);
     try std.testing.expectEqual(@as(usize, 1), result.direct.len);
     try std.testing.expectEqualStrings(path, result.direct[0]);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "PowerShell 7/wsl.exe", .data = "" });
+    const wsl = try tmp.dir.realPathFileAlloc(std.testing.io, "PowerShell 7/wsl.exe", alloc);
+    try std.testing.expect(isWslLaunch(.{ .shell = try alloc.dupeSentinel(u8, wsl, 0) }));
+    try std.testing.expect(!isWslLaunch(.{ .shell = "wsl.exe -d Ubuntu" }));
+    try std.testing.expect(!isWslLaunch(.{ .shell = "relative\\wsl.exe" }));
+
     const current = try std.process.currentPathAlloc(std.testing.io, alloc);
     const relative = try std.fs.path.relativeAlloc(alloc, current, null, current, path);
     const relative_input: Command = .{ .shell = try alloc.dupeSentinel(u8, relative, 0) };
@@ -2845,7 +2871,9 @@ fn prepareCommandWithHost(
 
     const target_cwd: ?[]const u8 = cwd_: {
         if (cwd) |v| break :cwd_ try pathToWsl(alloc, v);
-        if (working_directory_home) break :cwd_ try alloc.dupe(u8, "~");
+        // Home is also where a pane starts when nobody chose a directory,
+        // so the one the command line itself names wins over it.
+        if (working_directory_home and !wslNamesDirectory(command)) break :cwd_ try alloc.dupe(u8, "~");
         break :cwd_ null;
     };
     defer if (target_cwd) |v| alloc.free(v);
@@ -3003,6 +3031,15 @@ fn classifyCmdArg(arg: []const u8) CmdArg {
     }
 
     return .option;
+}
+
+/// Before executableCommand runs, a command may still be a single path
+/// in shell form. Do not treat a cmd line with arguments as direct WSL.
+pub fn isWslLaunch(command: Command) bool {
+    if (command == .direct) return isWslCommand(command);
+    if (builtin.os.tag != .windows) return false;
+    const path = stripOuterQuotes(std.mem.trim(u8, command.shell, " \t"));
+    return isExecutableName(path, "wsl.exe") and isWholeExecutablePath(path);
 }
 
 pub fn isWslCommand(command: Command) bool {
@@ -4270,32 +4307,17 @@ test "UserProfiles frees profile-order and profile-hidden when no profile is def
     try testing.expectEqualStrings("wsl:docker-desktop", user.hidden[0]);
 }
 
+/// `probeWslExecutable`, asked until it succeeds once: a failure may be one
+/// slow start, so the next listing asks again, while a success stays for the
+/// process.
 fn probeWslExecutableCached(alloc: Allocator, exe_path: []const u8) !bool {
     if (builtin.os.tag != .windows) return true;
 
     wsl_probe_mutex.lockUncancelable(global.io());
     defer wsl_probe_mutex.unlock(global.io());
 
-    if (wsl_probe_cache) |cached| return cached;
-
-    const result = try probeWslExecutable(alloc, exe_path);
-    wsl_probe_cache = result;
-    return result;
-}
-
-fn probeWslExecutableForProfiles(alloc: Allocator, exe_path: []const u8) !bool {
-    if (builtin.os.tag != .windows) return true;
-
-    wsl_probe_mutex.lockUncancelable(global.io());
-    defer wsl_probe_mutex.unlock(global.io());
-
-    if ((wsl_profile_probe_cache orelse false) or (wsl_probe_cache orelse false)) return true;
-
-    const result = try probeWslExecutable(alloc, exe_path);
-    // Profile discovery keeps transient negative results retryable while a
-    // successful probe remains stable for later palette/jump-list refreshes.
-    if (result) wsl_profile_probe_cache = true;
-    return result;
+    if (!wsl_responsive) wsl_responsive = try probeWslExecutable(alloc, exe_path);
+    return wsl_responsive;
 }
 
 fn probeWslExecutable(alloc: Allocator, exe_path: []const u8) !bool {
@@ -4348,66 +4370,65 @@ fn prepareWslDirect(
 ) !Command {
     const resolved_exe = try resolveExecutableForArgv0(alloc, argv, lookup);
     defer if (resolved_exe) |path| alloc.free(path);
-    const target_home = if (target_cwd) |cwd| std.mem.eql(u8, cwd, "~") else false;
 
     if (argv.len == 0) {
         if (resolved_exe) |path| return try directCommand(alloc, &.{path});
         return try directCommand(alloc, &.{"wsl.exe"});
     }
 
-    var count: usize = 1;
-    if (target_cwd != null) count += 2;
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(alloc);
+    try args.append(alloc, resolved_exe orelse argv[0]);
+    if (target_cwd) |cwd| try args.appendSlice(alloc, &.{ "--cd", cwd });
 
-    var i: usize = 1;
-    while (i < argv.len) : (i += 1) {
-        if (isCdFlag(argv[i])) {
-            if (std.mem.eql(u8, argv[i], "--cd") and i + 1 < argv.len) i += 1;
-            continue;
-        }
-
-        if (std.mem.eql(u8, argv[i], "~")) {
-            // Treat a bare "~" as our legacy home sentinel for WSL launches.
-            // Modern WSL expects "--cd ~" instead of a positional "~".
-            continue;
-        }
-
-        count += 1;
+    // Only the options are wsl.exe's: a `~` or `--cd` after them belongs to
+    // the Linux command. The pane's directory replaces theirs; with none,
+    // theirs stays. wsl.exe takes a `~` only as its first word and refuses
+    // `--cd=<dir>`, so both become `--cd <dir>`. The last `--cd` wins, so
+    // a leading home shorthand gives way to a directory the line names.
+    var rest = argv[1..];
+    if (rest.len != 0 and std.mem.eql(u8, rest[0], "~")) {
+        if (target_cwd == null) try args.appendSlice(alloc, &.{ "--cd", "~" });
+        rest = rest[1..];
     }
-
-    const args = try alloc.alloc([:0]const u8, count);
-    var j: usize = 0;
-    if (resolved_exe) |path| {
-        args[j] = try alloc.dupeSentinel(u8, path, 0);
-    } else {
-        args[j] = try alloc.dupeSentinel(u8, argv[0], 0);
-    }
-    j += 1;
-
-    if (target_cwd) |cwd| {
-        _ = target_home;
-        args[j] = try alloc.dupeSentinel(u8, "--cd", 0);
-        j += 1;
-        args[j] = try alloc.dupeSentinel(u8, cwd, 0);
-        j += 1;
-    }
-
-    i = 1;
-    while (i < argv.len) : (i += 1) {
-        if (isCdFlag(argv[i])) {
-            if (std.mem.eql(u8, argv[i], "--cd") and i + 1 < argv.len) i += 1;
-            continue;
+    while (wslOptionLen(rest)) |len| {
+        if (target_cwd == null or !isWslDirectoryOption(rest[0])) {
+            if (std.mem.startsWith(u8, rest[0], "--cd="))
+                try args.appendSlice(alloc, &.{ "--cd", rest[0]["--cd=".len..] })
+            else
+                try args.appendSlice(alloc, rest[0..len]);
         }
-
-        if (std.mem.eql(u8, argv[i], "~")) {
-            continue;
-        }
-
-        args[j] = try alloc.dupeSentinel(u8, argv[i], 0);
-        j += 1;
+        rest = rest[len..];
     }
+    try args.appendSlice(alloc, rest);
+    return try directCommand(alloc, args.items);
+}
 
-    std.debug.assert(j == count);
-    return .{ .direct = args };
+/// How many words the `wsl.exe` option that starts `args` takes, its value
+/// included. Null where the Linux command starts: at `--`, `-e` or `--exec`,
+/// or at the first word that is no option. The caller handles a leading ~.
+fn wslOptionLen(args: []const [:0]const u8) ?usize {
+    if (args.len == 0) return null;
+    const arg = args[0];
+    if (arg.len == 0 or arg[0] != '-' or std.mem.eql(u8, arg, "--") or
+        std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--exec")) return null;
+    for ([_][]const u8{ "-d", "--distribution", "--distribution-id", "-u", "--user", "--cd", "--shell-type" }) |option| {
+        if (std.mem.eql(u8, arg, option)) return @min(2, args.len);
+    }
+    return 1;
+}
+
+/// Whether `command` runs `wsl.exe` with an option that picks the directory
+/// WSL starts in.
+pub fn wslNamesDirectory(command: Command) bool {
+    if (!isWslCommand(command)) return false;
+    var rest = command.direct[1..];
+    if (rest.len != 0 and std.mem.eql(u8, rest[0], "~")) return true;
+    while (wslOptionLen(rest)) |len| {
+        if (isWslDirectoryOption(rest[0])) return true;
+        rest = rest[len..];
+    }
+    return false;
 }
 
 fn resolveExecutableForArgv0(
@@ -5166,7 +5187,7 @@ fn wslOutputUtf16(raw: []const u8) bool {
 fn parseWslDistros(alloc: Allocator, text: []const u8) Allocator.Error![][]u8 {
     var result: std.ArrayList([]u8) = .empty;
     errdefer {
-        deinitOwnedStringList(alloc, result.items);
+        for (result.items) |name| alloc.free(name);
         result.deinit(alloc);
     }
     var it = std.mem.splitAny(u8, text, "\r\n");
@@ -5174,7 +5195,9 @@ fn parseWslDistros(alloc: Allocator, text: []const u8) Allocator.Error![][]u8 {
         const line = std.mem.trim(u8, line_raw, " \t\r\n\x00");
         if (line.len == 0) continue;
         if (isWslServiceDistro(line)) continue;
-        try result.append(alloc, try alloc.dupe(u8, line));
+        const name = try alloc.dupe(u8, line);
+        errdefer alloc.free(name);
+        try result.append(alloc, name);
     }
     return try result.toOwnedSlice(alloc);
 }
@@ -5212,7 +5235,8 @@ fn isExecutableName(path: []const u8, exe: []const u8) bool {
     return std.ascii.eqlIgnoreCase(std.fs.path.basename(path), exe);
 }
 
-fn isCdFlag(arg: []const u8) bool {
+/// Whether a `wsl.exe` option picks the directory WSL starts in.
+fn isWslDirectoryOption(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--cd") or std.mem.startsWith(u8, arg, "--cd=");
 }
 
@@ -6277,6 +6301,15 @@ test "wsl -l -q is read as distributions, as WSL absent (complete), or as a fail
     }
 }
 
+test "the distributions read are freed when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: Allocator) !void {
+            const names = try parseWslDistros(alloc, "Ubuntu\r\nDebian\r\n");
+            deinitOwnedStringList(alloc, names);
+        }
+    }.run, .{});
+}
+
 test "wsl -l -q answering none is not complete while Windows has a distribution registered" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -7026,27 +7059,88 @@ test "prepareCommand rewrites wsl home sentinel to explicit --cd" {
     try testing.expectEqualStrings("~", prepared.direct[2]);
 }
 
-test "prepareCommand replaces existing wsl --cd" {
+test "prepareCommand replaces the directory in wsl.exe's options only with one the pane has" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    const command = try directCommand(alloc, &.{ "wsl.exe", "--cd", "~", "--", "bash" });
-    defer command.deinit(alloc);
-    const prepared = try prepareCommandWithLookup(alloc, command, "/home/aman/src", false, false, struct {
-        fn lookup(a: Allocator, exe: []const u8) !?[]u8 {
-            if (std.mem.eql(u8, exe, "wsl.exe")) return try a.dupe(u8, "C:\\Windows\\System32\\wsl.exe");
-            return null;
-        }
-    }.lookup);
-    defer prepared.deinit(alloc);
+    const exe = "C:\\Windows\\System32\\wsl.exe";
+    const Row = struct {
+        argv: []const []const u8,
+        cwd: ?[]const u8 = null,
+        home: bool = false,
+        want: []const []const u8,
+    };
+    for ([_]Row{
+        .{
+            .argv = &.{ "wsl.exe", "--cd", "~", "--", "bash" },
+            .cwd = "/home/aman/src",
+            .want = &.{ exe, "--cd", "/home/aman/src", "--", "bash" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "-d", "Ubuntu", "--", "tmux", "new", "-c", "~" },
+            .home = true,
+            .want = &.{ exe, "--cd", "~", "-d", "Ubuntu", "--", "tmux", "new", "-c", "~" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "-u", "root", "~", "tool", "--cd", "/x", "~" },
+            .cwd = "D:\\work",
+            .want = &.{ exe, "--cd", "/mnt/d/work", "-u", "root", "~", "tool", "--cd", "/x", "~" },
+        },
+        // The line's own directory wins over home, and stays with none.
+        .{
+            .argv = &.{ "wsl.exe", "-d", "Ubuntu", "--cd", "/srv/app" },
+            .home = true,
+            .want = &.{ exe, "-d", "Ubuntu", "--cd", "/srv/app" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "--cd", "~", "-d", "Ubuntu" },
+            .want = &.{ exe, "--cd", "~", "-d", "Ubuntu" },
+        },
+        // A share has no WSL path, so it cannot replace one.
+        .{
+            .argv = &.{ "wsl.exe", "--cd", "/srv", "--", "bash" },
+            .cwd = "\\\\server\\share",
+            .want = &.{ exe, "--cd", "/srv", "--", "bash" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "-d", "Ubuntu", "~" },
+            .want = &.{ exe, "-d", "Ubuntu", "~" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "-d", "Ubuntu", "~", "--cd", "/x" },
+            .home = true,
+            .want = &.{ exe, "--cd", "~", "-d", "Ubuntu", "~", "--cd", "/x" },
+        },
+        // A nonleading ~ starts the child command. A leading one names home.
+        .{
+            .argv = &.{ "wsl.exe", "--cd", "/srv", "~", "-d", "Ubuntu" },
+            .want = &.{ exe, "--cd", "/srv", "~", "-d", "Ubuntu" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "~", "--cd=/srv", "-d", "Ubuntu" },
+            .home = true,
+            .want = &.{ exe, "--cd", "~", "--cd", "/srv", "-d", "Ubuntu" },
+        },
+        .{
+            .argv = &.{ "wsl.exe", "--cd=/srv", "-d", "Ubuntu" },
+            .home = true,
+            .want = &.{ exe, "--cd", "/srv", "-d", "Ubuntu" },
+        },
+    }) |row| {
+        const command = try directCommand(alloc, row.argv);
+        defer command.deinit(alloc);
+        const prepared = try prepareCommandWithLookup(alloc, command, row.cwd, row.home, false, struct {
+            fn lookup(a: Allocator, name: []const u8) !?[]u8 {
+                if (std.mem.eql(u8, name, "wsl.exe")) return try a.dupe(u8, exe);
+                return null;
+            }
+        }.lookup);
+        defer prepared.deinit(alloc);
 
-    try testing.expect(prepared == .direct);
-    try testing.expectEqual(@as(usize, 5), prepared.direct.len);
-    try testing.expectEqualStrings("C:\\Windows\\System32\\wsl.exe", prepared.direct[0]);
-    try testing.expectEqualStrings("--cd", prepared.direct[1]);
-    try testing.expectEqualStrings("/home/aman/src", prepared.direct[2]);
-    try testing.expectEqualStrings("--", prepared.direct[3]);
-    try testing.expectEqualStrings("bash", prepared.direct[4]);
+        try testing.expect(prepared == .direct);
+        try testing.expectEqual(row.want.len, prepared.direct.len);
+        for (row.want, prepared.direct) |want, arg| try testing.expectEqualStrings(want, arg);
+    }
 }
 
 test "spawnCwd uses home for wsl-style cwd" {

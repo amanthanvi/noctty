@@ -97,12 +97,8 @@ pub const Action = enum {
     @"unregister-shell-menu",
 
     pub fn detectSpecialCase(arg: []const u8) ?SpecialCase(Action) {
-        // If we see a "-e" and we haven't seen a command yet, then
-        // we are done looking for commands. This special case enables
-        // `ghostty -e ghostty +command`. If we've seen a command we
-        // still want to keep looking because
-        // `ghostty +command -e +command` is invalid.
-        if (std.mem.eql(u8, arg, "-e")) return .abort_if_no_action;
+        // Both ordinary startup and +new-window pass the rest to a child.
+        if (std.mem.eql(u8, arg, "-e")) return .{ .child_command = .@"new-window" };
 
         // Special case, --version always outputs the version no
         // matter what, no matter what other args exist.

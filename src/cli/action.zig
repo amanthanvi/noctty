@@ -48,7 +48,7 @@ pub fn detectIter(
             switch (special) {
                 .action => |a| return a,
                 .fallback => |a| fallback = a,
-                .abort_if_no_action => if (pending == null) return null,
+                .child_command => |action| if (pending == null or pending == action) return pending,
             }
         }
 
@@ -79,10 +79,9 @@ pub fn SpecialCase(comptime E: type) type {
         /// Return this action if no other action is found.
         fallback: E,
 
-        /// If there is no pending action (we haven't seen an action yet)
-        /// then we should return no action. This is kind of weird but is
-        /// a special case to allow "-e" in Ghostty.
-        abort_if_no_action,
+        /// The remaining arguments belong to a child when launching
+        /// directly or via this action.
+        child_command: E,
     };
 }
 
@@ -253,20 +252,20 @@ test "detect special case fallback" {
     }
 }
 
-test "detect special case abort_if_no_action" {
+test "detect stops at a child command only for launch actions" {
     const testing = std.testing;
     const alloc = testing.allocator;
-    const Enum = enum {
-        foo,
-        bar,
-
-        pub fn detectSpecialCase(arg: []const u8) ?SpecialCase(@This()) {
-            return if (std.mem.eql(u8, arg, "-e"))
-                .abort_if_no_action
-            else
-                null;
-        }
-    };
+    const Enum = @import("ghostty_action.zig").Action;
+    for ([_][]const u8{ "+new-window -e nvim +42 notes.txt", "+new-window -e tool --version" }) |line| {
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(alloc, line);
+        defer iter.deinit();
+        try testing.expectEqual(Enum.@"new-window", (try detectIter(Enum, &iter)).?);
+    }
+    {
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(alloc, "+list-fonts -e +help");
+        defer iter.deinit();
+        try testing.expectError(error.MultipleActions, detectIter(Enum, &iter));
+    }
 
     {
         var iter = try std.process.Args.IteratorGeneral(.{}).init(
@@ -281,11 +280,11 @@ test "detect special case abort_if_no_action" {
     {
         var iter = try std.process.Args.IteratorGeneral(.{}).init(
             alloc,
-            "+foo -e",
+            "+list-fonts -e",
         );
         defer iter.deinit();
         const result = try detectIter(Enum, &iter);
-        try testing.expectEqual(Enum.foo, result.?);
+        try testing.expectEqual(Enum.@"list-fonts", result.?);
     }
 
     {

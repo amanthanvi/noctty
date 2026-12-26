@@ -589,18 +589,53 @@ pub fn scalarValidationMessage(comptime field: SettingField, out_of_range: bool)
     };
 }
 
+/// A comma-separated list of families. Inside a quoted name a pair of
+/// double quotes represents one literal quote.
 pub fn parseFontFamilyEditText(alloc: std.mem.Allocator, text: []const u8) !Config.RepeatableString {
-    const trimmed = std.mem.trim(u8, text, " \t");
-    if (trimmed.len == 0) return .{};
-
     var next: Config.RepeatableString = .{};
-    var parts = std.mem.splitScalar(u8, trimmed, ',');
-    while (parts.next()) |part| {
-        const family = std.mem.trim(u8, part, " \t");
-        if (family.len == 0) continue;
-        try next.parseCLI(alloc, family);
+    var rest = std.mem.trimStart(u8, text, " \t");
+    while (rest.len != 0) {
+        if (rest[0] == '"') {
+            var pos: usize = 1;
+            while (true) {
+                const quote = std.mem.indexOfScalarPos(u8, rest, pos, '"') orelse return error.InvalidValue;
+                if (quote + 1 < rest.len and rest[quote + 1] == '"') {
+                    pos = quote + 2;
+                    continue;
+                }
+                const family = try std.mem.replaceOwned(u8, alloc, rest[1..quote], "\"\"", "\"");
+                defer alloc.free(family);
+                if (family.len != 0) try next.parseCLI(alloc, family);
+                rest = std.mem.trimStart(u8, rest[quote + 1 ..], " \t");
+                if (rest.len != 0 and rest[0] != ',') return error.InvalidValue;
+                break;
+            }
+        } else {
+            const end = std.mem.indexOfScalar(u8, rest, ',') orelse rest.len;
+            const family = std.mem.trimEnd(u8, rest[0..end], " \t");
+            if (family.len != 0) try next.parseCLI(alloc, family);
+            rest = rest[end..];
+        }
+        if (rest.len != 0) rest = std.mem.trimStart(u8, rest[1..], " \t");
     }
     return next;
+}
+
+/// `families` as `parseFontFamilyEditText` reads them back.
+pub fn writeFontFamiliesForEdit(writer: *std.Io.Writer, families: Config.RepeatableString) !void {
+    for (families.list.items, 0..) |family, i| {
+        if (i != 0) try writer.writeAll(", ");
+        if (std.mem.indexOfAny(u8, family, "\",") == null and std.mem.trim(u8, family, " \t").len == family.len) {
+            try writer.writeAll(family);
+            continue;
+        }
+        try writer.writeByte('"');
+        for (family) |byte| {
+            if (byte == '"') try writer.writeByte('"');
+            try writer.writeByte(byte);
+        }
+        try writer.writeByte('"');
+    }
 }
 
 pub fn writeCommandForEdit(writer: *std.Io.Writer, value: Config.Command) !void {
@@ -620,10 +655,7 @@ pub fn writeOwnedSettingValue(comptime key: Config.Key, writer: *std.Io.Writer, 
     switch (key) {
         .@"font-family" => {
             if (config.@"font-family".list.items.len == 0) return writer.writeAll("(default)");
-            for (config.@"font-family".list.items, 0..) |family, i| {
-                if (i != 0) try writer.writeAll(", ");
-                try writer.writeAll(family);
-            }
+            try writeFontFamiliesForEdit(writer, config.@"font-family");
         },
         .theme => if (config.theme) |theme| {
             try theme.formatValue(writer);

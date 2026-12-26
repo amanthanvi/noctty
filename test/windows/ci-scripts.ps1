@@ -141,7 +141,7 @@ foreach ($rule in $script:CiPathRules) {
 # stopped being "script-only": a unit test compares its managed-file list.
 # Evidence labels in vt_probe.zig are printed, never opened.
 $zigLabelOnly = @{
-    'src/cli/vt_probe.zig' = @('test/windows/interactive-win11-command-finish.ps1', 'test/windows/interactive-win11-progress.ps1')
+    'src/cli/vt_probe.zig' = @('test/windows/interactive-win11-command-finish.ps1', 'test/windows/interactive-win11-progress.ps1', 'test/windows/renderer/Invoke-RendererParity.ps1')
 }
 $zigFiles = @($tracked | Where-Object { $_ -like '*.zig' -and ($_ -like 'src/*' -or $_ -like 'pkg/*' -or $_ -eq 'build.zig') })
 $zigNamedFiles = 0

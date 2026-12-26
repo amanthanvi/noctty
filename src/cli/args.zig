@@ -82,7 +82,7 @@ pub fn parse(
     assert(info == .@"struct");
 
     // Make an arena for all our allocations if we support it. Otherwise,
-    // use an allocator that always fails. If the arena is already set on
+    // use the given allocator directly. If the arena is already set on
     // the config, then we reuse that. See memory note in parse docs.
     const arena_available = @hasField(T, "_arena");
     var arena_owned: bool = false;
@@ -95,11 +95,7 @@ pub fn parse(
         }
 
         break :arena dst._arena.?.allocator();
-    } else fail: {
-        // Note: this is... not safe...
-        var fail = std.testing.FailingAllocator.init(alloc, .{});
-        break :fail fail.allocator();
-    };
+    } else alloc;
     errdefer if (arena_available and arena_owned) {
         dst._arena.?.deinit();
         dst._arena = null;
@@ -1529,9 +1525,9 @@ pub fn ArgsIterator(comptime Iterator: type) type {
         /// values yet.
         index: usize = 0,
 
-        /// Once the conventional literal delimiter is observed, arguments
-        /// belong to the selected action and must no longer be filtered as
-        /// top-level +actions.
+        /// Once the conventional literal delimiter or `-e` is observed,
+        /// arguments belong to the selected action or to the command to run
+        /// and must no longer be filtered as top-level +actions.
         literal: bool = false,
 
         pub fn deinit(self: *Self) void {
@@ -1544,7 +1540,7 @@ pub fn ArgsIterator(comptime Iterator: type) type {
             const value = self.iterator.next() orelse return null;
             self.index += 1;
 
-            if (std.mem.eql(u8, value, "--")) {
+            if (std.mem.eql(u8, value, "--") or std.mem.eql(u8, value, "-e")) {
                 self.literal = true;
                 return value;
             }
@@ -1606,6 +1602,24 @@ test "ArgsIterator preserves plus-prefixed values after literal delimiter" {
     try testing.expectEqualStrings("--surface-id=42", iter.next().?);
     try testing.expectEqualStrings("--", iter.next().?);
     try testing.expectEqualStrings("+focus", iter.next().?);
+    try testing.expectEqual(@as(?[]const u8, null), iter.next());
+}
+
+test "ArgsIterator preserves plus-prefixed values after -e" {
+    const testing = std.testing;
+
+    const child = try std.process.Args.IteratorGeneral(.{}).init(
+        testing.allocator,
+        "-e nvim +42 notes.txt",
+    );
+    const Iter = ArgsIterator(@TypeOf(child));
+    var iter: Iter = .{ .iterator = child };
+    defer iter.deinit();
+
+    try testing.expectEqualStrings("-e", iter.next().?);
+    try testing.expectEqualStrings("nvim", iter.next().?);
+    try testing.expectEqualStrings("+42", iter.next().?);
+    try testing.expectEqualStrings("notes.txt", iter.next().?);
     try testing.expectEqual(@as(?[]const u8, null), iter.next());
 }
 

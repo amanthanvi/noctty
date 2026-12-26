@@ -1157,6 +1157,10 @@ pub const App = struct {
     /// `launch-layout` as a request already honored, and on a dark system
     /// `init`'s own color-scheme sync is one.
     startup_launch_layout: StartupLaunchLayout = .none,
+    /// While a session is restored, the one profile list all of its panes'
+    /// saved keys are looked up in, made for the first pane that needs it
+    /// (`LaunchContext.discover`): making it waits for a WSL that hangs.
+    restore_profiles: ?*?windows_shell.ProfileDiscovery = null,
     /// Ephemeral recovery launch: default config, no saved workspace restore.
     safe_mode: bool = false,
     /// COM SCM activation for the Windows default-terminal handoff server.
@@ -2606,6 +2610,9 @@ pub const App = struct {
                 shape.height = null;
                 shape.state = null;
                 shape.fullscreen_maximized = null;
+                var profiles: session_module.RestoreProfiles = .{};
+                profiles.begin(self);
+                defer profiles.end(self);
                 const surface = self.restoreSessionWindow(shape) catch |err| {
                     log.warn("named layout materialization failed name={s} err={}", .{ name, err });
                     if (banner_host) |host| host.setBanner(.err, "Layout could not be opened.") catch {};
@@ -3911,7 +3918,7 @@ pub const App = struct {
                 log.warn("deferred profile discovery failed err={}", .{err});
                 continue;
             };
-            _ = host.applyProfileDiscovery(.{ .profiles = profiles, .complete = discovery.complete }) catch |err| {
+            _ = host.applyProfileDiscovery(.{ .profiles = profiles, .complete = discovery.complete, .wsl_complete = discovery.wsl_complete }) catch |err| {
                 log.warn("deferred profile discovery failed err={}", .{err});
             };
             if (host != self.profiles_requesting_host) host.profilesArrived(had_profiles);
@@ -4965,12 +4972,18 @@ pub const App = struct {
 
                 const cwd = cwd: {
                     if (source) |surface| {
-                        if (surface.core().pwd(alloc) catch null) |live_pwd| {
+                        const live = if (self.test_automation_pwd) |query| query(alloc, surface) else surface.core().pwd(alloc);
+                        if (live catch null) |live_pwd| {
                             if (live_pwd.len > 0) break :cwd live_pwd;
                             alloc.free(live_pwd);
                         }
                         if (surface.pwd) |cached_pwd| {
                             if (cached_pwd.len > 0) break :cwd try alloc.dupe(u8, cached_pwd);
+                        }
+                        // A WSL pane that knows no directory started in home
+                        // or where its own line says, and home gives both.
+                        if (surface.launch_command) |command| {
+                            if (windows_shell.isWslLaunch(command)) break :cwd try alloc.dupe(u8, "home");
                         }
                     }
                     if (self.startup_cwd) |startup_cwd| {
@@ -4989,14 +5002,35 @@ pub const App = struct {
                     value.profile_key,
                     if (source) |surface| surface.launch_profile_key else null,
                 );
-                if (profile_key) |key| {
+                if (profile_key) |wanted| launch: {
+                    var key = wanted;
                     const source_host: ?*Host = if (source) |surface|
                         surface.host
                     else
                         null;
-                    const found = (try self.elevatedWindowProfile(source_host, key, &temporary_profiles)) orelse {
+                    const resolved = self.elevatedWindowProfile(
+                        source_host,
+                        key,
+                        &temporary_profiles,
+                        self.launchContext(source_host).shell_host,
+                    ) catch |err| switch (err) {
+                        error.VisualStudioUnavailable => return false,
+                        else => |e| return e,
+                    };
+                    const found = resolved orelse other: {
                         log.warn("elevated window profile not found key={s}", .{key});
-                        return false;
+                        if (value.profile_key.len > 0) return false;
+                        // The pane's own, which cannot start now: what a
+                        // split of the pane starts. It is passed, because on
+                        // its own the elevated process would run a config
+                        // file's `initial-command`.
+                        if (pane_launch.defaultApplies(&self.config, false)) {
+                            const profile = pane_launch.defaultProfile(&self.config).?;
+                            key = profile.key;
+                            break :other profile;
+                        }
+                        if (self.config.command) |command| relaunch = .{ .command = .{ .command = command } };
+                        break :launch;
                     };
                     // An unknown token passes the profile as arguments,
                     // which start it whichever account UAC uses.
@@ -5033,7 +5067,12 @@ pub const App = struct {
                     argv,
                     self.config.class,
                     cwd,
-                    self.startup_cwd orelse cwd,
+                    // "home" is a working-directory setting, never a
+                    // directory to resolve a relative config file against.
+                    self.startup_cwd orelse if (std.mem.eql(u8, cwd, "home"))
+                        try currentDirAlloc(args_arena.allocator())
+                    else
+                        cwd,
                     relaunch,
                 );
                 errdefer alloc.free(parameters);
@@ -6395,9 +6434,11 @@ pub const App = struct {
         host: ?*Host,
         /// The process's first pane, which runs `initial-command` (`-e`).
         first: bool,
+        shell_host: windows_shell.ReferenceHost = .{},
+        test_discover: if (builtin.is_test) ?*const fn (Allocator) anyerror!windows_shell.ProfileDiscovery else void = if (builtin.is_test) null else {},
 
         pub fn windowed(self: LaunchContext) bool {
-            return self.host != null;
+            return self.host != null and self.app.restore_profiles == null;
         }
 
         pub fn listed(self: LaunchContext, key: []const u8) !?*const windows_shell.Profile {
@@ -6405,8 +6446,24 @@ pub const App = struct {
             return try host.profileForKey(key);
         }
 
-        pub fn discover(self: LaunchContext, alloc: Allocator) ![]windows_shell.Profile {
-            return try listProfilesForConfig(alloc, &self.app.config, windows_shell.listProfiles);
+        pub fn listComplete(self: LaunchContext, key: []const u8) bool {
+            const host = self.host orelse return true;
+            return windows_shell.ProfileDiscovery.completeForKey(host.profiles_complete, host.wsl_profiles_complete, key);
+        }
+
+        pub fn discover(self: LaunchContext, alloc: Allocator) !windows_shell.ProfileDiscovery {
+            const shared = self.app.restore_profiles orelse return try self.discoverNow(alloc);
+            if (shared.* == null) shared.* = try self.discoverNow(self.app.core_app.alloc);
+            var found = shared.*.?;
+            found.profiles = try windows_shell.cloneProfiles(alloc, found.profiles);
+            return found;
+        }
+
+        fn discoverNow(self: LaunchContext, alloc: Allocator) !windows_shell.ProfileDiscovery {
+            if (builtin.is_test) if (self.test_discover) |discover_fn| return discover_fn(alloc);
+            var user = try windows_shell.UserProfiles.init(alloc, &self.app.config);
+            defer user.deinit();
+            return try windows_shell.discoverProfiles(alloc, false, &user);
         }
 
         pub fn automatic(_: LaunchContext, alloc: Allocator) !configpkg.Command {
@@ -6415,7 +6472,12 @@ pub const App = struct {
     };
 
     pub fn launchContext(self: *App, host: ?*Host) LaunchContext {
-        return .{ .app = self, .host = host, .first = self.core_app.first };
+        return .{
+            .app = self,
+            .host = host,
+            .first = self.core_app.first,
+            .shell_host = .{ .visual_studio = self.config.@"visual-studio-profiles" },
+        };
     }
 
     /// What `surface` launched, for a pane that repeats its launch or starts
@@ -6453,20 +6515,19 @@ pub const App = struct {
         // Launch command selection is app-runtime state and must be
         // inherited from the source snapshot rather than re-resolved from
         // mutable global/profile configuration. It comes before the
-        // explicit target's directory, which reads the command for its WSL
-        // fallback.
+        // source's directory, which reads the command for its WSL fallback.
         const inherited: ?*Surface = if (inherit_launch_config) source else null;
         var launch: pane_launch.Stamp = if (inherited) |surface|
             try pane_launch.prepare(&config, .{ .inherit = launchSource(surface) }, self.launchContext(surface.host))
         else
             .{};
         if (source) |surface| {
-            if (explicit_window_target and shouldInheritSplitWorkingDirectory(surface.launched_ssh)) {
+            if ((explicit_window_target or inherit_launch_config) and shouldInheritSplitWorkingDirectory(surface.launched_ssh)) {
                 const split_inherit = config.@"split-inherit-working-directory";
                 {
                     defer config.@"split-inherit-working-directory" = split_inherit;
                     config.@"split-inherit-working-directory" = config.@"tab-inherit-working-directory";
-                    _ = try applySplitWorkingDirectoryFromSource(self, &config, surface, self.startup_cwd);
+                    _ = try applySplitWorkingDirectoryFromSource(self, &config, surface, launch.directory_pinned);
                 }
             }
         }
@@ -6506,7 +6567,7 @@ pub const App = struct {
         // An SSH launch keeps its hardened directory, an SSH default's too:
         // a local pane's directory means nothing to ssh.exe.
         if (shouldInheritSplitWorkingDirectory(source.launched_ssh or launch.ssh)) {
-            _ = try applySplitWorkingDirectoryFromSource(self, &config, source, self.startup_cwd);
+            _ = try applySplitWorkingDirectoryFromSource(self, &config, source, launch.directory_pinned);
         }
         if (working_directory) |cwd| try applyAutomationWorkingDirectory(&config, cwd);
         const surface = try self.createWindowSurface(&config, default_title, .{
@@ -6543,7 +6604,7 @@ pub const App = struct {
         var app: App = undefined;
         var host: Host = undefined;
         var source: Surface = undefined;
-        var created: [4]Surface = undefined;
+        var created: [8]Surface = undefined;
         var surfaces: [1 + created.len]TestSession.SurfaceOptions = undefined;
         surfaces[0] = .{ .storage = &source, .host = &host, .register = true };
         for (&created, 1..) |*storage, index| surfaces[index] = .{
@@ -6570,11 +6631,10 @@ pub const App = struct {
         try app.config.@"profile-command".parseCLI(arena, "tool: new.exe");
         try app.config.@"profile-env".parseCLI(arena, "tool: MODE=new");
         app.config.@"tab-inherit-working-directory" = true;
+        // Unset, `finalize` makes it home, which the last panes below are to
+        // get from their source pane.
+        app.config.@"working-directory" = .{ .path = "C:\\configured" };
         try app.config.finalize();
-        // A live directory that is noctty's own start directory.
-        var startup = "C:\\startup".*;
-        app.startup_cwd = &startup;
-        defer app.startup_cwd = null;
 
         const Seen = struct {
             program: []const u8,
@@ -6589,9 +6649,10 @@ pub const App = struct {
             var seen: Seen = undefined;
             var storage: []Surface = undefined;
             var next: usize = 0;
+            var live: ?[]const u8 = null;
 
             fn pwd(a: Allocator, _: *Surface) anyerror!?[]const u8 {
-                return try a.dupe(u8, "C:\\startup");
+                return try a.dupe(u8, live orelse return null);
             }
 
             fn createSurface(hook_app: *App, config: *const configpkg.Config, _: LPCWSTR, opts: SurfaceInitOptions) anyerror!*Surface {
@@ -6637,6 +6698,7 @@ pub const App = struct {
         defer Hook.seen_arena.deinit();
         Hook.storage = &created;
         Hook.next = 0;
+        Hook.live = "C:\\live";
         app.test_create_window_surface = &Hook.createSurface;
         app.test_automation_pwd = &Hook.pwd;
 
@@ -6666,7 +6728,7 @@ pub const App = struct {
         _ = try app.createNewTab(&source, null, true, true);
         try Expect.snapshot(&created[0]);
         // The window's tab takes the pane's live directory.
-        try std.testing.expectEqualStrings("C:\\startup", Hook.seen.dir);
+        try std.testing.expectEqualStrings("C:\\live", Hook.seen.dir);
         _ = try app.createNewSplit(&source, .right, null, true);
         try Expect.snapshot(&created[1]);
 
@@ -6682,9 +6744,9 @@ pub const App = struct {
         try std.testing.expectEqualStrings("ssh:prod", created[2].launch_profile_key orelse "");
         try std.testing.expect(created[2].launched_ssh);
 
-        // A WSL pane whose live directory is noctty's start directory: the
-        // explicit target's directory step reads the inherited command, so
-        // the tab falls back to the pane's last reported folder.
+        // A WSL pane with no live directory: the tab falls back to the pane's
+        // last reported folder.
+        Hook.live = null;
         const wsl = [_][:0]const u8{ "wsl.exe", "-d", "Ubuntu" };
         source.launch_command = .{ .direct = &wsl };
         source.launch_profile_key = "wsl:Ubuntu";
@@ -6694,21 +6756,59 @@ pub const App = struct {
         _ = try app.createNewTab(&source, null, true, true);
         try std.testing.expectEqualStrings("wsl.exe", Hook.seen.program);
         try std.testing.expectEqualStrings("C:\\cached", Hook.seen.dir);
+        // With none saved either, a split or a tab beside the focused one
+        // starts in home, where the pane did: the directory step reads the
+        // inherited command.
+        try appendOwnedString(alloc, &source.pwd, null);
+        _ = try app.createNewSplit(&source, .right, null, true);
+        try std.testing.expectEqualStrings("~", Hook.seen.dir);
+        _ = try app.createNewTab(&source, null, false, true);
+        try std.testing.expectEqualStrings("~", Hook.seen.dir);
+
+        // An ordinary split takes the current profile definition, including
+        // a new pin, unless the source reports a folder to inherit.
+        var reloaded = try pane_launch.fixtures.loadWith(alloc,
+            \\profile-command = ubuntu: wsl.exe -d Ubuntu
+            \\profile-working-directory = ubuntu: D:\project
+            \\default-profile = ubuntu
+            \\
+        , .{});
+        defer reloaded.deinit();
+        std.mem.swap(configpkg.Config, &app.config, &reloaded);
+        defer std.mem.swap(configpkg.Config, &app.config, &reloaded);
+        source.launch_profile_key = "user:ubuntu";
+        _ = try app.createNewSplit(&source, .right, null, false);
+        try std.testing.expectEqualStrings("user:ubuntu", created[6].launch_profile_key orelse "");
+        try std.testing.expectEqualStrings("D:\\project", Hook.seen.dir);
+        Hook.live = "/srv/live";
+        _ = try app.createNewSplit(&source, .right, null, false);
+        try std.testing.expectEqualStrings("/srv/live", Hook.seen.dir);
         try std.testing.expectEqual(created.len, Hook.next);
     }
 
     /// The profile `new_window_elevated` runs for `key`: `default-profile`'s
     /// own when the key is its, else the one in the source window's list,
-    /// else in a list built for the purpose, stored in `temporary` for the
-    /// caller to free.
+    /// else in a list built for the purpose. A timed-out provider gets
+    /// the same individual lookup as a split. The caller frees `temporary`.
     pub fn elevatedWindowProfile(
         self: *App,
         source_host: ?*Host,
         key: []const u8,
         temporary: *?[]windows_shell.Profile,
+        shell_host: anytype,
     ) !?*const windows_shell.Profile {
         if (pane_launch.defaultProfileForKey(&self.config, key)) |profile| return profile;
-        if (source_host) |host| return try host.profileForKey(key);
+        if (source_host) |host| {
+            if (try host.profileForKey(key)) |profile| return profile;
+            const alloc = self.core_app.alloc;
+            const complete = windows_shell.ProfileDiscovery.completeForKey(host.profiles_complete, host.wsl_profiles_complete, key);
+            var profile = try pane_launch.unlistedProfile(alloc, key, complete, .{ .shell_host = shell_host }) orelse return null;
+            errdefer profile.deinit(alloc);
+            const profiles = try alloc.alloc(windows_shell.Profile, 1);
+            profiles[0] = profile;
+            temporary.* = profiles;
+            return &profiles[0];
+        }
         const profiles = try listProfilesForConfig(self.core_app.alloc, &self.config, windows_shell.listProfiles);
         temporary.* = profiles;
         const index = profile_pick.byKey(profiles, key) orelse return null;
@@ -6761,8 +6861,12 @@ pub const App = struct {
 
     pub fn createWindow(self: *App, title: LPCWSTR) !void {
         // The first window runs the app config itself, and a clone only when
-        // a default profile's variables, line and directory go on it.
-        if (!pane_launch.defaultApplies(&self.config, self.core_app.first)) {
+        // a default profile's variables, line and directory go on it, or
+        // `-e`'s command names its own directory.
+        const first = self.core_app.first;
+        if (!pane_launch.defaultApplies(&self.config, first) and
+            !pane_launch.initialCommandNamesDirectory(&self.config, first))
+        {
             _ = try self.createWindowSurface(&self.config, title, .{});
             return;
         }

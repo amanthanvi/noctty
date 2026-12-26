@@ -230,7 +230,7 @@ pub fn initTerminal(self: *Exec, term: *terminal.Terminal) !void {
     // If we have an initial pwd requested by the subprocess, then we
     // set that on the terminal now. This allows rapidly initializing
     // new surfaces to use the proper pwd.
-    if (self.subprocess.cwd) |cwd| term.setPwd(cwd) catch |err| {
+    if (self.subprocess.initial_pwd) |pwd| term.setPwd(pwd) catch |err| {
         log.warn("error setting initial pwd err={}", .{err});
     };
 
@@ -875,6 +875,10 @@ const Subprocess = struct {
 
     arena: std.heap.ArenaAllocator,
     cwd: ?[:0]const u8,
+    /// The directory the shell starts in, which the terminal has until the
+    /// shell reports one. `cwd`, except for a `wsl.exe` told to start
+    /// elsewhere; null when only Linux knows where that is.
+    initial_pwd: ?[:0]const u8,
     env: ?EnvMap,
     args: []const [:0]const u8,
     windows_cmd_shell: bool,
@@ -939,6 +943,7 @@ const Subprocess = struct {
                 .arena = arena,
                 .env = cfg.env,
                 .cwd = null,
+                .initial_pwd = null,
                 .args = &.{},
                 // An adopted session never spawns anything, so there is no
                 // command line to wrap in `cmd.exe /C`.
@@ -1224,8 +1229,7 @@ const Subprocess = struct {
         // For WSL launches, the shell may start in `~` or another WSL path
         // via `wsl.exe --cd ...`, while CreateProcess still needs a valid
         // Windows-local working directory.
-        const shell_pwd: ?[:0]u8 = if (builtin.os.tag == .windows) pwd: {
-            if (!cfg.inject_pwd) break :pwd null;
+        const shell_dir: ?[:0]u8 = if (builtin.os.tag == .windows) pwd: {
             const resolved = try windows_shell.shellPwd(
                 alloc,
                 cfg.working_directory,
@@ -1237,6 +1241,7 @@ const Subprocess = struct {
             try alloc.dupeSentinel(u8, cwd, 0)
         else
             null;
+        const shell_pwd = if (builtin.os.tag == .windows and !cfg.inject_pwd) null else shell_dir;
         const cwd: ?[:0]u8 = if (builtin.os.tag == .windows) cwd: {
             const resolved = try windows_shell.safeCurrentDirectory(
                 alloc,
@@ -1247,6 +1252,13 @@ const Subprocess = struct {
             if (resolved) |value| break :cwd try alloc.dupeSentinel(u8, value, 0);
             break :cwd null;
         } else shell_pwd;
+
+        // The line's `--cd` is the pane's own directory when it has one, else
+        // the Linux home or one the line names itself.
+        const initial_pwd = if (builtin.os.tag == .windows and windows_shell.wslNamesDirectory(launch_command))
+            shell_dir
+        else
+            cwd;
 
         if (builtin.os.tag == .windows) {
             log.info("windows launch host_cwd={f} shell_pwd={f} is_wsl={}", .{
@@ -1299,6 +1311,7 @@ const Subprocess = struct {
             .arena = arena,
             .env = env,
             .cwd = cwd,
+            .initial_pwd = initial_pwd,
             .args = exec_command.args,
             .windows_cmd_shell = exec_command.windows_cmd_shell,
             .command_line = command_line,
@@ -3651,6 +3664,56 @@ test "a pane knows it runs WSL from its launch command, probe or not" {
         });
         defer exec.deinit();
         try testing.expectEqual(case.wsl, exec.launchesWsl());
+    }
+}
+
+test "a WSL pane starts with the directory its shell starts in, or none" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const own: configpkg.Command = .{ .direct = &.{ "wsl.exe", "-d", "Ubuntu", "--cd", "/srv" } };
+    const plain: configpkg.Command = .{ .direct = &.{ "wsl.exe", "-d", "Ubuntu" } };
+
+    const Want = union(enum) { none, launch_folder, dir: []const u8 };
+    for ([_]struct {
+        command: configpkg.Command,
+        dir: ?[]const u8 = null,
+        home: bool = false,
+        inject_pwd: bool = true,
+        want: Want,
+    }{
+        // The Linux home, or the directory the line names.
+        .{ .command = plain, .home = true, .want = .none },
+        .{ .command = own, .home = true, .want = .none },
+        .{ .command = own, .want = .none },
+        // A directory the pane was given, `PWD` injected or not.
+        .{ .command = own, .dir = "C:\\src", .want = .{ .dir = "C:\\src" } },
+        .{ .command = plain, .dir = "/srv/app", .want = .{ .dir = "/srv/app" } },
+        .{ .command = plain, .dir = "/srv/app", .inject_pwd = false, .want = .{ .dir = "/srv/app" } },
+        // Nothing moves these out of the folder they are launched from.
+        .{ .command = plain, .want = .launch_folder },
+        .{ .command = .{ .direct = &.{"cmd.exe"} }, .home = true, .want = .launch_folder },
+    }) |case| {
+        var subprocess = try Subprocess.init(testing.allocator, .{
+            .command = case.command,
+            .env = EnvMap.init(testing.allocator),
+            .working_directory = case.dir,
+            .working_directory_home = case.home,
+            .inject_pwd = case.inject_pwd,
+            .resources_dir = null,
+            .term = "xterm-256color",
+            .rt_pre_exec_info = undefined,
+            .rt_post_fork_info = undefined,
+        });
+        defer subprocess.deinit();
+        const folder = subprocess.cwd orelse return error.MissingCwd;
+        const want: ?[]const u8 = switch (case.want) {
+            .none => null,
+            .launch_folder => folder,
+            .dir => |dir| dir,
+        };
+        if (want) |dir| {
+            try testing.expectEqualStrings(dir, subprocess.initial_pwd orelse return error.MissingPwd);
+        } else try testing.expect(subprocess.initial_pwd == null);
     }
 }
 

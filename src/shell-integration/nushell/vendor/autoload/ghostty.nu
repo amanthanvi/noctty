@@ -23,16 +23,29 @@ export module ghostty {
     if (has_feature "ssh-terminfo") {
       let ghostty = ($env.GHOSTTY_BIN_DIR? | default "") | path join "noctty"
 
+      # ssh -G can print only part of the configuration or none at all.
       let ssh_cfg = ^ssh -G ...$args
         | lines
         | parse "{key} {value}"
-        | where key in ["user" "hostname"]
-        | select key value
+        | where key in ["user" "hostname" "port"]
         | transpose -rd
-        | default {user: $env.USER hostname: "localhost"}
-      let ssh_id = $"($ssh_cfg.user)@($ssh_cfg.hostname)"
+        | default {}
+      let host = $ssh_cfg.hostname? | default ""
+      let user = $ssh_cfg.user? | default $env.USER? | default $env.USERNAME? | default ""
+      let port = $ssh_cfg.port? | default "22"
+      # Each port can be a different machine.
+      let ssh_dest = if $port == "22" {
+        $host
+      } else if ":" in $host {
+        $"[($host)]:($port)"
+      } else {
+        $"($host):($port)"
+      }
+      let ssh_id = $"($user)@($ssh_dest)"
 
-      if (^$ghostty "+ssh-cache" $ssh_id | complete | $in.exit_code == 0) {
+      if ($host | is-empty) or ($user | is-empty) {
+        $ssh_env.TERM = "xterm-256color"
+      } else if (^$ghostty "+ssh-cache" $ssh_id | complete | $in.exit_code == 0) {
         $ssh_env.TERM = "xterm-ghostty"
       } else {
         $ssh_env.TERM = "xterm-256color"
@@ -44,10 +57,10 @@ export module ghostty {
         }
 
         if ($terminfo | is-not-empty) {
-          print $"Setting up xterm-ghostty terminfo on ($ssh_cfg.hostname)..."
+          print $"Setting up xterm-ghostty terminfo on ($host)..."
 
           let ctrl_path = (
-            mktemp -td $"ghostty-ssh-($ssh_cfg.user).XXXXXX"
+            mktemp -td $"ghostty-ssh-($user).XXXXXX"
             | path join "socket"
           )
 
@@ -64,11 +77,13 @@ export module ghostty {
             exit 1'
           | complete
           | if $in.exit_code == 0 {
-            ^$ghostty "+ssh-cache" $"--add=($ssh_id)" e>| print -e
+            # A failed cache write only means another setup next time.
+            ^$ghostty "+ssh-cache" $"--add=($ssh_id)" | complete | ignore
             $ssh_env.TERM = "xterm-ghostty"
             $ssh_opts = ($ssh_opts ++ ["-o" $"ControlPath=($ctrl_path)"])
           } else {
             print -e "terminfo install failed, using xterm-256color"
+            try { rm -rfp ($ctrl_path | path dirname) }
           }
         }
       }

@@ -15,7 +15,6 @@ pub const ReleaseChannel = BuildConfig.ReleaseChannel;
 pub const app_name = "noctty";
 pub const exe_name = "noctty.exe";
 pub const data_dir_name = "noctty";
-pub const legacy_data_dir_name = "ghostty";
 
 /// The semantic version of this build.
 pub const version = options.app_version;

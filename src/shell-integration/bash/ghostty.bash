@@ -148,9 +148,10 @@ if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
   }
 
   function ssh() {
-    builtin local ssh_term ssh_opts
+    builtin local ssh_term ssh_opts ssh_cpath_dir ssh_cpath ssh_status
     ssh_term="xterm-256color"
     ssh_opts=()
+    ssh_cpath_dir=""
 
     # Configure environment variables for remote session
     if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-env* ]]; then
@@ -159,25 +160,33 @@ if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
 
     # Install terminfo on remote host if needed
     if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-terminfo* ]]; then
-      builtin local ssh_user ssh_hostname
+      builtin local ssh_key ssh_value ssh_user ssh_hostname ssh_port
 
       while IFS=' ' read -r ssh_key ssh_value; do
         case "$ssh_key" in
         user) ssh_user="$ssh_value" ;;
         hostname) ssh_hostname="$ssh_value" ;;
+        port) ssh_port="$ssh_value" ;;
         esac
-        [[ -n "$ssh_user" && -n "$ssh_hostname" ]] && break
+        [[ -n "$ssh_user" && -n "$ssh_hostname" && -n "$ssh_port" ]] && break
       done < <(builtin command ssh -G "$@" 2>/dev/null)
 
       if [[ -n "$ssh_hostname" ]]; then
         builtin local ssh_target="$ssh_hostname"
-        [[ -n "$ssh_user" ]] && ssh_target="${ssh_user}@${ssh_hostname}"
+        # A bare host matches every port in +ssh-cache. Without a user,
+        # name even the default port so a different server cannot match.
+        ssh_port=${ssh_port:-22}
+        if [[ -z "$ssh_user" || "$ssh_port" != 22 ]]; then
+          [[ "$ssh_target" == *:* ]] && ssh_target="[${ssh_target}]"
+          ssh_target="${ssh_target}:${ssh_port}"
+        fi
+        [[ -n "$ssh_user" ]] && ssh_target="${ssh_user}@${ssh_target}"
 
         # Check if terminfo is already cached
         if __ghostty_ssh_cache "$ssh_target" >/dev/null 2>&1; then
           ssh_term="xterm-ghostty"
         elif builtin command -v infocmp >/dev/null 2>&1; then
-          builtin local ssh_terminfo ssh_cpath_dir ssh_cpath
+          builtin local ssh_terminfo
 
           ssh_terminfo=$(infocmp -0 -x xterm-ghostty 2>/dev/null)
 
@@ -212,6 +221,14 @@ if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
 
     # Execute SSH with TERM environment variable
     TERM="$ssh_term" COLORTERM=truecolor builtin command ssh "${ssh_opts[@]}" "$@"
+    ssh_status=$?
+
+    # Nothing connects through the install's control socket after this
+    if [[ -n "$ssh_cpath_dir" ]]; then
+      builtin command rm -f "$ssh_cpath" 2>/dev/null
+      builtin command rmdir "$ssh_cpath_dir" 2>/dev/null
+    fi
+    return "$ssh_status"
   }
 fi
 

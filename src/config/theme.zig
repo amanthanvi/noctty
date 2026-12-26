@@ -6,6 +6,7 @@ const internal_os = @import("../os/main.zig");
 const cli_diags = @import("../cli/diagnostics.zig");
 const file_load = @import("file_load.zig");
 const global = @import("../global.zig");
+const win32_sys = @import("../apprt/win32/sys.zig");
 
 /// Location of possible themes. The order of this enum matters because it
 /// defines the priority of theme search (from top to bottom).
@@ -145,7 +146,8 @@ pub fn list(alloc: Allocator, arena_alloc: Allocator) ![]Entry {
 
 /// Enumerate installed theme files with the same directory priority as
 /// `open`: current user themes first, legacy user themes second, and bundled
-/// resources last. Duplicate names keep the first location deterministically.
+/// resources last. Duplicate names, which may differ in case as `open` finds
+/// either on Windows, keep the first location deterministically.
 pub fn listFromDirectories(alloc: Allocator, dirs: []const Directory) ![]Entry {
     var themes: std.ArrayList(Entry) = .empty;
     errdefer {
@@ -198,9 +200,28 @@ pub fn freeList(alloc: Allocator, themes: []Entry) void {
 
 fn containsThemeName(themes: []const Entry, name: []const u8) bool {
     for (themes) |theme| {
-        if (std.mem.eql(u8, theme.name, name)) return true;
+        if (std.ascii.eqlIgnoreCase(theme.name, name)) return true;
+    }
+    // Windows ignores the case of letters outside ASCII as well.
+    if (builtin.os.tag != .windows) return false;
+    for (name) |byte| {
+        if (byte >= 0x80) break;
+    } else return false;
+    var name_buf: [std.fs.max_name_bytes]u16 = undefined;
+    const name_w = nameToWide(&name_buf, name) orelse return false;
+    for (themes) |theme| {
+        var theme_buf: [std.fs.max_name_bytes]u16 = undefined;
+        const theme_w = nameToWide(&theme_buf, theme.name) orelse continue;
+        if (win32_sys.eqlIgnoreCaseWtf16(name_w, theme_w)) return true;
     }
     return false;
+}
+
+/// A file name in UTF-16, which never takes more units than it has bytes.
+fn nameToWide(buf: *[std.fs.max_name_bytes]u16, name: []const u8) ?[]const u16 {
+    if (name.len > buf.len) return null;
+    const len = std.unicode.wtf8ToWtf16Le(buf, name) catch return null;
+    return buf[0..len];
 }
 
 /// Open the given named theme. If there are any errors then messages
@@ -307,8 +328,9 @@ pub fn open(
                 .file = file,
             };
         } else |err| switch (err) {
-            // Not an error, just continue to the next location.
-            error.FileNotFound => {},
+            // Not an error, just continue to the next location. A folder is
+            // no theme, and `list` skips one too.
+            error.FileNotFound, error.IsDir => {},
 
             // Anything else is an error we log and give up on.
             else => {
@@ -412,12 +434,19 @@ test "theme list keeps first duplicate by directory priority" {
         file.close(std.testing.io);
     }
     {
-        var file = try tmp.dir.createFile(std.testing.io, "resources/Dupe", .{});
+        var file = try tmp.dir.createFile(std.testing.io, "resources/dupe", .{});
         file.close(std.testing.io);
     }
     {
         var file = try tmp.dir.createFile(std.testing.io, "resources/LegacyWins", .{});
         file.close(std.testing.io);
+    }
+    // Two spellings of one name to Windows, in letters outside ASCII too.
+    if (builtin.os.tag == .windows) {
+        for ([_][]const u8{ "user/\u{C9}t\u{E9}", "resources/\u{E9}t\u{C9}" }) |name| {
+            var file = try tmp.dir.createFile(std.testing.io, name, .{});
+            file.close(std.testing.io);
+        }
     }
 
     var user_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -433,7 +462,7 @@ test "theme list keeps first duplicate by directory priority" {
     });
     defer freeList(std.testing.allocator, entries);
 
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqual(@as(usize, if (builtin.os.tag == .windows) 3 else 2), entries.len);
     var found_user = false;
     var found_legacy_user = false;
     for (entries) |entry| {
@@ -504,6 +533,27 @@ test "a theme no directory has is one diagnostic that names every path tried" {
     }
     // At least both user directories, so the check above is not empty.
     try std.testing.expect(tried >= 2);
+}
+
+test "a folder with a theme's name does not hide the theme in a later location" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, build_config.data_dir_name ++ "/themes/Cloned");
+    try tmp.dir.createDirPath(std.testing.io, "ghostty/themes");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ghostty/themes/Cloned", .data = "font-size = 31\n" });
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena.allocator());
+    file_load.test_config_root = home;
+    defer file_load.test_config_root = null;
+
+    var diags: cli_diags.DiagnosticList = .{};
+    const hit = (try open(arena.allocator(), "Cloned", &diags)) orelse
+        return error.TestExpectedTheme;
+    defer hit.file.close(std.testing.io);
+    const expected = try std.fs.path.join(arena.allocator(), &.{ home, "ghostty", "themes", "Cloned" });
+    try std.testing.expectEqualStrings(expected, hit.path);
+    try std.testing.expect(diags.empty());
 }
 
 test "a test build looks for user themes only under the config home its test names" {

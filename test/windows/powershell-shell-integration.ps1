@@ -114,6 +114,28 @@ try {
         -CacheProbe $cachedProbe
     Assert-True ($uncachedInvocation.Term -eq 'xterm-256color') "Uncached SSH terminfo target should fall back to xterm-256color"
 
+    # A port other than 22 can be another machine, so it is part of the target.
+    foreach ($case in @(
+        @('example.com', '22', 'alice@example.com'),
+        @('example.com', '2222', 'alice@example.com:2222'),
+        @('2001:db8::1', '2222', 'alice@[2001:db8::1]:2222')
+    )) {
+        $sshTarget = (__ghostty_ssh_target_from_config @('user alice', "hostname $($case[0])", "port $($case[1])")).Target
+        Assert-True ($sshTarget -eq $case[2]) "SSH cache target for $($case[0]) port $($case[1]) was $sshTarget"
+    }
+    foreach ($case in @(
+        @('example.com', '', 'example.com:22'),
+        @('example.com', '22', 'example.com:22'),
+        @('example.com', '2222', 'example.com:2222'),
+        @('2001:db8::1', '', '[2001:db8::1]:22'),
+        @('2001:db8::1', '2222', '[2001:db8::1]:2222')
+    )) {
+        $lines = @("hostname $($case[0])")
+        if ($case[1]) { $lines += "port $($case[1])" }
+        $sshTarget = (__ghostty_ssh_target_from_config $lines).Target
+        Assert-True ($sshTarget -eq $case[2]) "Userless SSH cache target for $($case[0]) was $sshTarget"
+    }
+
     $env:GHOSTTY_SHELL_FEATURES = ''
     $plainInvocation = __ghostty_build_ssh_invocation `
         -Arguments @('plain') `

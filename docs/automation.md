@@ -135,7 +135,8 @@ own `cmd /C` wrapper of a shell-form `command`.
 - Pane `title` is nullable and uses runtime precedence: tab override, surface
   override, then terminal title. It is `null` before any title exists.
 - Pane `working_directory` is the last-known cwd, seeded from the launch cwd
-  and refreshed by OSC 7. It is `null` when unknown.
+  and refreshed by OSC 7. It is `null` when unknown, as for a WSL pane that
+  started in its Linux home and whose shell reports no directory.
 - Nullable fields are emitted as JSON `null`, never omitted. Retained hosts
   with no tabs are omitted from `windows`.
 

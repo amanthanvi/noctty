@@ -67,8 +67,8 @@ const capabilities = [_]capability{
         .id = "osc-9-desktop-notification",
         .category = .osc,
         .direction = .parse,
-        .win32_runtime = .validated,
-        .evidence = "test/windows/interactive-win11-command-finish.ps1",
+        .win32_runtime = .parser_only,
+        .evidence = "core notification parser tests; no Win32 harness sends an OSC 9 notification",
     },
     .{
         .id = "osc-777-desktop-notification",
@@ -130,8 +130,8 @@ const capabilities = [_]capability{
         .id = "kitty-graphics",
         .category = .graphics,
         .direction = .parse,
-        .win32_runtime = .pending,
-        .evidence = "core Kitty graphics tests; no Win32 pixel/renderer harness",
+        .win32_runtime = .validated,
+        .evidence = "test/windows/renderer/Invoke-RendererParity.ps1",
     },
 };
 
@@ -258,11 +258,11 @@ test "vt-probe report includes core capabilities" {
     try testing.expectEqualStrings("osc-21-kitty-color-stack", probe.capabilities[10].id);
     try testing.expectEqualStrings("csi-2026-synchronized-output", probe.capabilities[11].id);
     try testing.expectEqualStrings("kitty-graphics", probe.capabilities[12].id);
-    try testing.expectEqual(win32_runtime.validated, probe.capabilities[3].win32_runtime);
+    try testing.expectEqual(win32_runtime.parser_only, probe.capabilities[3].win32_runtime);
     try testing.expectEqual(win32_runtime.validated, probe.capabilities[5].win32_runtime);
     try testing.expectEqual(win32_runtime.validated, probe.capabilities[7].win32_runtime);
     try testing.expectEqual(win32_runtime.parser_only, probe.capabilities[11].win32_runtime);
-    try testing.expectEqual(win32_runtime.pending, probe.capabilities[12].win32_runtime);
+    try testing.expectEqual(win32_runtime.validated, probe.capabilities[12].win32_runtime);
 }
 
 test "vt-probe terminfo claim tracks compiled terminfo" {
@@ -285,7 +285,7 @@ test "vt-probe plain output is deterministic" {
         \\capability=terminfo-xterm-ghostty category=terminfo direction=advertise win32-runtime=not-applicable evidence="terminfo-advertisement"
         \\capability=osc-7-working-directory category=osc direction=parse win32-runtime=parser-only evidence="powershell-shell-integration emits OSC 7; no Win32 GUI state harness"
         \\capability=osc-8-hyperlink category=osc direction=parse+emit win32-runtime=pending evidence="link storage/formatter covered by core tests; no Win32 click/tooltip harness"
-        \\capability=osc-9-desktop-notification category=osc direction=parse win32-runtime=validated evidence="test/windows/interactive-win11-command-finish.ps1"
+        \\capability=osc-9-desktop-notification category=osc direction=parse win32-runtime=parser-only evidence="core notification parser tests; no Win32 harness sends an OSC 9 notification"
         \\capability=osc-777-desktop-notification category=osc direction=parse win32-runtime=parser-only evidence="shared notification parser path; no dedicated Win32 OSC 777 payload harness"
         \\capability=osc-9-4-progress category=osc direction=parse win32-runtime=validated evidence="test/windows/interactive-win11-progress.ps1"
         \\capability=osc-52-clipboard category=osc direction=parse+emit win32-runtime=pending evidence="Win32 clipboard policy exists; no non-interactive OSC 52 prompt/read/write harness"
@@ -294,7 +294,7 @@ test "vt-probe plain output is deterministic" {
         \\capability=osc-10-11-colors category=osc direction=parse+emit win32-runtime=parser-only evidence="core color protocol tests; no Win32 rendered default-color harness"
         \\capability=osc-21-kitty-color-stack category=osc direction=parse win32-runtime=parser-only evidence="core kitty color protocol tests; no Win32 rendered color-stack harness"
         \\capability=csi-2026-synchronized-output category=csi direction=parse win32-runtime=parser-only evidence="core synchronized-output tests; no Win32 repaint-cadence harness"
-        \\capability=kitty-graphics category=graphics direction=parse win32-runtime=pending evidence="core Kitty graphics tests; no Win32 pixel/renderer harness"
+        \\capability=kitty-graphics category=graphics direction=parse win32-runtime=validated evidence="test/windows/renderer/Invoke-RendererParity.ps1"
         \\
     ,
         writer.written(),
