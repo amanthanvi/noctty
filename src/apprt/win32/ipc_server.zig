@@ -467,13 +467,18 @@ fn sendStartupRequest(
 fn forwardStartupOnPipe(pipe: windows.HANDLE, request: []u8, timeout_ms: u64) !bool {
     try win32_ipc.writeAll(.{ .handle = pipe }, &win32_ipc.startup_probe);
     _ = try win32_ipc.readAckWithTimeout(pipe, timeout_ms);
+    var reply_timeout_ms = timeout_ms;
     if (request[4] == @backingInt(win32_ipc.RequestKind.launch_layout_timed)) {
         try win32_ipc.setAutomationRequestDeadline(request, automationRequestDeadline(timeout_ms));
+        // The server cancels only *after* the claim deadline. Give it an
+        // I/O interval to deliver that refusal if the UI stalled again
+        // after the probe. Silence is still ambiguous at either deadline.
+        if (timeout_ms != 0) reply_timeout_ms +|= win32_ipc.io_timeout_ms;
     }
     // A partial frame cannot be decoded. Once the whole frame is sent,
     // however, the primary owns it until it explicitly declines the work.
     try win32_ipc.writeAll(.{ .handle = pipe }, request);
-    return startupRequestOwned(pipe, timeout_ms);
+    return startupRequestOwned(pipe, reply_timeout_ms);
 }
 
 fn startupRequestOwned(pipe: windows.HANDLE, timeout_ms: u64) !bool {
@@ -3293,6 +3298,12 @@ test "win32 startup never offers a launch to an older server or replays a delive
     const client = try connectToIpcPipe(alloc, pipe_name, false);
     defer _ = windows.CloseHandle(client);
 
+    // This client occupies the only instance. No request has been sent,
+    // so a busy endpoint must leave the claim-conflict retry enabled.
+    const window = try win32_ipc.encodeNewWindowRequest(alloc, &.{"--title=Inbox"});
+    defer alloc.free(window);
+    try std.testing.expect(!try sendStartupRequest(alloc, pipe_name, false, window, 0, null));
+
     // Prebuffer the replies so the test can stop either side at each
     // protocol boundary. A v1 server knowing only kinds 1..16 rejects 17.
     const layout = try win32_ipc.encodeLaunchLayoutRequest(alloc, "work", 0);
@@ -3311,8 +3322,6 @@ test "win32 startup never offers a launch to an older server or replays a delive
     defer server.stop();
     server.app.ui_thread_id = 0;
     server.core_app.mailbox = .{};
-    const window = try win32_ipc.encodeNewWindowRequest(alloc, &.{"--title=Inbox"});
-    defer alloc.free(window);
     try win32_ipc.writeAck(pipe, true);
     try std.testing.expect(try forwardStartupOnPipe(client, window, 0));
     try std.testing.expectEqual(win32_ipc.RequestKind.startup_probe, try win32_ipc.decodeRequestKind(pipe));

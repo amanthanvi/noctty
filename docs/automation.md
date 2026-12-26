@@ -43,9 +43,11 @@ servers reject generically rather than misparsing a changed v1 payload.
 A plain startup (including `--launch-layout`) first sends a non-mutating
 probe (kind 17). Only after a round trip through the app thread does it send
 the window or layout request on that same connection. A missing probe reply
-or a server too old to recognize the probe leaves the launch local. Each
-reply has a 10-second wait. After delivery, only an explicit refusal or
-cancellation permits local startup. If the reply is lost, the launch stays
+or a server too old to recognize the probe leaves the launch local. The
+probe and window replies each have a 10-second wait. A layout gets two
+more seconds for a cancellation to arrive after its 10-second claim
+deadline. After delivery, only an explicit refusal or cancellation permits
+local startup. If the reply is lost, the launch stays
 with the running instance, even if it exits before opening the window.
 
 | Verb              | Target and arguments                                                                                                                                                  | Exit codes       |
