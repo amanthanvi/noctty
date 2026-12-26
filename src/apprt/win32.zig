@@ -9601,19 +9601,24 @@ test "win32 settings a save rewrites the last assignment of either spelling, so 
 test "win32 settings refuses a quoted command the loader would skip on append or replacement" {
     const alloc = std.testing.allocator;
     const max = cli_args.LineIterator.max_line_len;
-    const fill = comptime win32_repeat.repeat("a", max - "command=\"\"\"é\"\"".len);
+    const fill = comptime win32_repeat.repeat("a", max - "command=".len - 4 - "é".len);
     const fits = "\"" ++ fill ++ "é\"";
     const long = "\"" ++ fill ++ "éx\"";
     for ([_][]const u8{ "", "  command = old\n" }) |source| {
         var original = try configpkg.Config.default(alloc);
         defer original.deinit();
-        try settingsTestLoadText(&original, source);
+        if (source.len != 0) try settingsTestLoadText(&original, source);
         var pending = try original.clone(alloc);
         defer pending.deinit();
         pending.command = .{ .shell = fits };
         const saved = try settingsTestSave(alloc, source, &original, &pending);
         defer alloc.free(saved);
         try std.testing.expectEqualStrings("command=\"" ++ fits ++ "\"\n", saved);
+        try std.testing.expectEqual(max + 1, saved.len); // Including the LF.
+        var reloaded = try configpkg.Config.default(alloc);
+        defer reloaded.deinit();
+        try settingsTestLoadText(&reloaded, saved);
+        try std.testing.expect(!pending.changed(&reloaded, .command));
         pending.command = .{ .shell = long };
         try std.testing.expectError(error.SerializeFailed, settingsTestSave(alloc, source, &original, &pending));
     }
