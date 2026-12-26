@@ -658,14 +658,20 @@ pub const StreamHandler = struct {
             self.terminal.screens.active_key == .primary;
     }
 
-    /// A run of printable codepoints. Upstream's batched print runs unless
-    /// the run goes to a spoken-output capture that still records.
+    /// A run of printable codepoints. Only an active capture needs staging.
     inline fn printSlice(self: *StreamHandler, cps: []const u32) !void {
-        if (!self.capturesSemanticOutput() or !self.semantic_output.recording()) {
+        if (!self.capturesSemanticOutput() or !self.semantic_output.active) {
             try self.terminal.printSlice(cps);
             return;
         }
-        try self.printSliceCaptured(cps);
+
+        // Terminal.printSlice checks the width of a run before discovering
+        // that a complex cell needs a scalar print. Overwriting a row of
+        // graphemes can repeat that scan at every cell. Bound the suffix
+        // it can rescan, including after the capture has filled up.
+        const batch_size = 64;
+        var batches = std.mem.window(u32, cps, batch_size, batch_size);
+        while (batches.next()) |batch| try self.printSliceCaptured(batch);
     }
 
     /// Print a run that an active capture records. One accessibility message
@@ -2606,6 +2612,7 @@ test "semantic output capture records a run as it records single prints" {
         "\x1b[1;78H\x1b[?7l", // no wraparound: a wide character can vanish
         "\x1b[4h", // insert mode
         "\x1b[?69h\x1b[3;4s\x1b[1;3H", // margins two columns apart
+        "\x1b[1;64Ha\u{301}b\u{301}\r", // overwrite graphemes across the batch boundary
         "\x1b(0", // special graphics
         "\x1b*0\x1bN", // one special graphics character, then ASCII
         "\x1b[1$}", // the status display is never spoken
@@ -2619,7 +2626,7 @@ test "semantic output capture records a run as it records single prints" {
     };
     // The room left in the batch when the run starts, down to none, so the
     // omission falls before, inside and after multi-byte codepoints.
-    const rooms = [_]usize{ SemanticOutputCapture.capacity, 40, 9, 8, 7, 6, 5, 3, 1, 0 };
+    const rooms = [_]usize{ SemanticOutputCapture.capacity, 64, 40, 9, 8, 7, 6, 5, 3, 1, 0 };
     const Printed = struct {
         batch: SemanticOutputCapture.Batch,
         screen: []const u8,
