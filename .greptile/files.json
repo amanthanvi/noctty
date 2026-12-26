@@ -421,6 +421,7 @@
         "flake.lock",
         "nix/**",
         "src/build/**",
+        "src/helpgen.zig",
         "src/extra/pkg-config.zig",
         "src/update/**",
         "pkg/wuffs/**",
