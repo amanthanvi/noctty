@@ -52,7 +52,7 @@ fn printActionHelp(self: Action) !u8 {
         // All action help text is emitted through this shared path.
         if (self == @field(Action, field_name)) {
             var buffer: [1024]u8 = undefined;
-            var stdout_writer = std.Io.File.stdout().writerStreaming(global.io(), &buffer);
+            var stdout_writer = std.Io.File.stdout().writer(global.io(), &buffer);
             const stdout = &stdout_writer.interface;
             const text = @field(help_strings.Action, field_name) ++ "\n";
             stdout.writeAll(text) catch return error.ActionHelpOutputUnavailable;

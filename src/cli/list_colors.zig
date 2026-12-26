@@ -57,7 +57,7 @@ pub fn run(alloc: Allocator) !u8 {
         return prettyPrint(arena.allocator(), keys.items);
     } else {
         var buffer: [4096]u8 = undefined;
-        var stdout_writer = stdout.writerStreaming(global.io(), &buffer);
+        var stdout_writer = stdout.writer(global.io(), &buffer);
         const writer = &stdout_writer.interface;
         for (keys.items) |name| {
             const rgb = x11_color.map.get(name).?;

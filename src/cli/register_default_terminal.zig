@@ -25,7 +25,7 @@ pub fn run(alloc: std.mem.Allocator) !u8 {
     try args.parse(Options, alloc, &opts, &iter);
 
     var buffer: [1024]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(global.io(), &buffer);
+    var stderr_writer = std.Io.File.stderr().writer(global.io(), &buffer);
     const stderr = &stderr_writer.interface;
     const exe_path = handoff.currentNocttyExePath(alloc) catch |err| {
         try stderr.print("Could not resolve the sibling noctty.exe path: {}\n", .{err});
@@ -59,7 +59,7 @@ pub fn run(alloc: std.mem.Allocator) !u8 {
     };
 
     var stdout_buffer: [512]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(global.io(), &stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writer(global.io(), &stdout_buffer);
     const stdout = &stdout_writer.interface;
     if (result.selection_changed) {
         try stdout.print("Registered and selected noctty as the current user's default terminal: {s}\n", .{exe_path});

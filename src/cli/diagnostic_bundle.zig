@@ -210,7 +210,7 @@ pub fn run(alloc: Allocator) !u8 {
     try args.parse(Options, alloc, &opts, &iter);
 
     var stdout_buf: [1024]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(global.io(), &stdout_buf);
+    var stdout_writer = std.Io.File.stdout().writer(global.io(), &stdout_buf);
     const result = try create(alloc, opts, &stdout_writer.interface);
     try stdout_writer.interface.flush();
     return result;

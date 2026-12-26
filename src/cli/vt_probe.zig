@@ -163,7 +163,7 @@ pub fn run(alloc: Allocator) !u8 {
     }
 
     var buffer: [2048]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(global.io(), &buffer);
+    var stdout_writer = std.Io.File.stdout().writer(global.io(), &buffer);
     try writePlain(&stdout_writer.interface, probeReport());
     try stdout_writer.interface.flush();
 

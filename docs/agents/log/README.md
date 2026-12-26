@@ -831,8 +831,7 @@ Each item names an area file and the paths and symbols its entries cover.
   `noteRendererFollowupCallback`) or its own file probes (on Zig 0.17,
   `Minimums` in `src/font/Metrics.zig`), a `std.Io.Dir` `openFile` or
   `openFileAbsolute` that means a file (0.17's `allow_directory`, and the
-  contract that holds it, `Contracts.22-OpenFileDirectory.ps1`), a writer on
-  stdout or stderr (`std.Io.File` `writer`, `writerStreaming`),
+  contract that holds it, `Contracts.22-OpenFileDirectory.ps1`),
   adding a name to `src/apprt/win32.zig` or to one of its `*_runtime` bags
   (the budget in `win32/facade_budget.zig`, and the facade importer list in
   `Contracts.20-Zig.ps1`), `union(enum)` tests, PowerShell language traps

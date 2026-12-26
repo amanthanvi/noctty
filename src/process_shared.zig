@@ -110,7 +110,7 @@ pub fn reportStateInitError(err: anyerror) !void {
     attachParentConsole();
     var buffer: [1024]u8 = undefined;
     // The global state failed to initialize, so its Io may not exist.
-    var stderr_writer = std.Io.File.stderr().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &buffer);
+    var stderr_writer = std.Io.File.stderr().writer(std.Io.Threaded.global_single_threaded.io(), &buffer);
     const stderr = &stderr_writer.interface;
 
     const ErrSet = @TypeOf(err) || error{Unknown};
@@ -173,7 +173,7 @@ fn formatCliActionFailureMessage(
 
 fn writePlainStderr(message: []const u8) bool {
     var buffer: [1024]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(global.io(), &buffer);
+    var stderr_writer = std.Io.File.stderr().writer(global.io(), &buffer);
     const stderr = &stderr_writer.interface;
     stderr.writeAll(message) catch return false;
     stderr.flush() catch return false;

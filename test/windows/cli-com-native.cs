@@ -64,7 +64,6 @@ public static class ComCliNative {
     static readonly ControlHandler Control = kind => kind==0;
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateProcessW(string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string cwd,ref Startup si,out ProcessInfo pi);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr CreateFileW(string path,uint access,uint share,ref Security sa,uint disposition,uint flags,IntPtr template);
-    [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetFilePointerEx(IntPtr h,long distance,IntPtr position,uint method);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool CreatePipe(out IntPtr read,out IntPtr write,ref Security sa,uint size);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetHandleInformation(IntPtr h,uint mask,uint flags);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool PeekNamedPipe(IntPtr pipe,IntPtr buffer,uint size,IntPtr read,out uint available,IntPtr left);
@@ -156,12 +155,11 @@ public static class ComCliNative {
         var handle=OpenDesktopW(desktop,0,false,0x41);
         if(handle==IntPtr.Zero) throw new Win32Exception(); return handle;
     }
-    static IntPtr FileHandle(string path,bool input,bool append=false) {
+    static IntPtr FileHandle(string path,bool input) {
         var sa=Inheritable();
         bool device=path=="NUL" || path=="CONOUT$" || path=="CONIN$";
-        var h=CreateFileW(path,input?0x80000000u:0x40000000u,7,ref sa,(input || device || append)?3u:2u,0x80,IntPtr.Zero);
+        var h=CreateFileW(path,input?0x80000000u:0x40000000u,7,ref sa,(input || device)?3u:2u,0x80,IntPtr.Zero);
         if(h==new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(),"Capture open failed: "+Path.GetFileName(path));
-        if(append) Check(SetFilePointerEx(h,0,IntPtr.Zero,2));
         return h;
     }
     // Keeps at most 1 MiB and keeps reading (discarding) so a noisy child is
@@ -186,8 +184,7 @@ public static class ComCliNative {
         using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
         using(var reader=new StreamReader(stream,new UTF8Encoding(false,true))) return reader.ReadToEnd();
     }
-    // mode: files, append (existing files, the handles at their end, as cmd's
-    // >> passes them), pipes, blocked (undrained stdout pipe), console, or none.
+    // mode: files, pipes, blocked (undrained stdout pipe), console, or none.
     // flags always include CREATE_SUSPENDED; console callers deliberately inherit
     // the CREATE_NO_WINDOW driver's private console. Never create a visible one.
     // show is the launcher's wShowWindow (0 SW_HIDE, 1 SW_SHOWNORMAL).
@@ -211,7 +208,7 @@ public static class ComCliNative {
                     Check(CreatePipe(out errRead,out stderr,ref sa,4096)); Check(SetHandleInformation(errRead,1,0));
                 } else if(mode=="console") {
                     stdout=FileHandle("CONOUT$",false); stderr=FileHandle("CONOUT$",false);
-                } else { stdout=FileHandle(output,false,mode=="append"); stderr=FileHandle(error,false,mode=="append"); }
+                } else { stdout=FileHandle(output,false); stderr=FileHandle(error,false); }
                 si.flags|=0x100; si.input=stdin; si.output=stdout; si.error=stderr;
             }
             var command=new StringBuilder(rawCommandLine?raw:Quote(image)+" "+raw);

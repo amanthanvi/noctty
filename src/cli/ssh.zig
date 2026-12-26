@@ -217,7 +217,7 @@ pub const Options = struct {
 /// Available since: 1.4.0
 pub fn run(alloc_gpa: Allocator) !u8 {
     var stderr_buffer: [1024]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(global.io(), &stderr_buffer);
+    var stderr_writer = std.Io.File.stderr().writer(global.io(), &stderr_buffer);
     const stderr = &stderr_writer.interface;
     defer stderr.flush() catch {};
     return runWithStderr(alloc_gpa, stderr);

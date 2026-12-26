@@ -78,17 +78,13 @@ const ThemeListElement = struct {
 /// command, a plain list of theme names will be printed to the screen. A plain
 /// list can be forced using the `--plain` CLI flag.
 ///
-/// Three different directories will be searched for themes.
+/// Two different directories will be searched for themes.
 ///
 /// The first directory is the `themes` subdirectory of your noctty
-/// configuration directory. This is `%XDG_CONFIG_HOME%\noctty\themes` if that
-/// variable is set and `%LOCALAPPDATA%\noctty\themes` otherwise. A portable
-/// copy uses the `themes` folder beside its `noctty.exe`.
+/// configuration directory. This is `$XDG_CONFIG_HOME/noctty/themes` or
+/// `~/.config/noctty/themes`.
 ///
-/// The second directory is Ghostty's: `ghostty\themes` in place of
-/// `noctty\themes`.
-///
-/// The third directory is the `themes` subdirectory of the resources
+/// The second directory is the `themes` subdirectory of the resources
 /// directory. noctty ships with a multitude of themes that will be installed
 /// into this directory. In this Windows fork, the resources directory is the
 /// `share/ghostty/themes` tree next to the built application. If you're
@@ -121,11 +117,11 @@ pub fn run(gpa_alloc: std.mem.Allocator) !u8 {
 
     var stdout_buf: [4096]u8 = undefined;
     var stdout_file: std.Io.File = .stdout();
-    var stdout_writer = stdout_file.writerStreaming(global.io(), &stdout_buf);
+    var stdout_writer = stdout_file.writer(global.io(), &stdout_buf);
     const stdout = &stdout_writer.interface;
 
     var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(global.io(), &stderr_buf);
+    var stderr_writer = std.Io.File.stderr().writer(global.io(), &stderr_buf);
     const stderr = &stderr_writer.interface;
 
     const resources_dir = global.resourcesDir().app();
