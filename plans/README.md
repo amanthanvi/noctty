@@ -17,5 +17,8 @@ removed once their evidence lives in merged PRs and releases.
   - [October 2026 drift report](upstream-drift-2026-10.md): maintainer
     decisions, divergences and review follow-ups
 
-Upstream ledgers and drift reports that are no longer here are at tag
-`v1.4.102` under the same paths: `git show v1.4.102:plans/<path>`.
+Use `git show v1.4.102:<path>` with the full repository path to recover
+removed ledgers, drift reports and the validation, session restore and
+update installation drafts under `docs/superpowers/specs/`. Of the 76
+deleted files, 75 match the tag byte for byte. Recover the later research
+synthesis with `git show 1f9dd7642:plans/wayfinder/competitive-analysis/research/synthesis.md`.

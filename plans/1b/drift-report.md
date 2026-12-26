@@ -16,15 +16,15 @@
 | Gated tip                    | `0edc84a0ccca5f7d4676b0db6558109853217d7b`                                                              |
 | Landing merge (`main` after) | `d6da0a5b5` (2026-12-12), a merge commit of #766: first parent `fde39050e`, second parent the gated tip |
 | Tree                         | `0eb37557a3f52405f8d3723e29b7b8680e74effa`, equal to the gated tip's tree                               |
-| Head the ledgers classify    | `5e59dfb11`                                                                                             |
+| Classified tip               | `5e59dfb11`                                                                                             |
 | First release on the base    | `v1.4.100`, at `6e2442927` (2026-12-12)                                                                 |
 | Previous base                | the stepping stone `74d0c72fd` ([`../stone-1a/drift-report.md`](../stone-1a/drift-report.md))           |
 
-The gate evidence for the landing is in #766 and is not repeated here. Five more pull requests, #788 to #792, landed
-between it and `v1.4.100`: `git diff --stat d6da0a5b5 6e2442927` lists their 15 files. In what `noctty.exe` is built
-from, they changed the Settings handling of the legacy scrollback key (#788: `src/apprt/win32.zig`,
-`src/apprt/win32_settings_reference.zig`, `src/config/origin.zig`). #791 changed a benchmark. The results of the
-policy's checks at the final head are not recorded in this repository.
+The gate evidence for the landing is in #766. Five more pull requests, #788 to #792, landed before `v1.4.100`.
+Run `git diff --stat d6da0a5b5 6e2442927` to see the 15 files they changed. In the application, #788 corrected
+how Settings matches `scrollback-limit` and `background-blur-radius` and handles the config line length limit
+(`src/apprt/win32.zig`, `src/apprt/win32_settings_reference.zig` and `src/config/origin.zig`). PR #791 changed
+a benchmark. The repository does not record the policy checks at the final head.
 
 ## How the merge resolved
 
@@ -32,9 +32,12 @@ policy's checks at the final head are not recorded in this repository.
   (`plans/1b/resolution-ledger.tsv`).
 - 2,199 differences from v1.4.0 remain on shared paths, each with its reason
   ([`residual-ledger.tsv`](residual-ledger.tsv)).
-- 189 upstream commits have lines the merge left out, and the left-out lines of 152 more are all in removed runtimes.
-  Each has a disposition (`plans/1b/dropped-commits.tsv`), and so do the 42 commits that deleted lines the fork still
-  has.
+- At the classified tip `5e59dfb11`, `plans/1b/dropped-delta.tsv` names 348 distinct upstream commits across
+  three overlapping groups. The `upstream-dropped` rows name 193 commits with lines left out, `platform-parallel`
+  names 152 with changes to removed runtimes, and `upstream-deletion-reverse` names 37 with deletions the fork
+  did not take. Count distinct values of `upstream` within each `kind` and across all three together.
+- The earlier review at `bdaab78df` recorded dispositions in `plans/1b/dropped-commits.tsv` for 189, 152 and 42
+  commits respectively, 344 distinct. For example, both snapshots count `7a171895ddf7` in the first two groups.
 - Every upstream commit the three older reports deferred is an ancestor of v1.4.0, so the merge brought it in. The
   exceptions are six tmux commits from after the tag (see "After v1.4.0"). What is still missing is the Win32 half of
   some commits, and the lines the merge left out on purpose. Both are listed next.
@@ -227,6 +230,7 @@ Not taken, and also newer than the tag: tmux `7e7968826`, `c2d93620e`, `9a920818
 `d03983f02` (dead ID reuse in `RefCountedSet`). The merge branch's ports came from an audit of `v1.4.0..1d15433c6`. Its
 list of commits not taken is not in this repository, so the next window reads that range again. For part of it,
 `plans/stone-1a/post-stone-audit.tsv` at the tag helps: its 75 `upstream-main` rows are commits after v1.4.0 (to
-2026-11-14), 62 of them marked "defer to 1B" with a reason. Ten are
-in the table above, and the fork already has the other three in its own form: `ef1649c85` (test shards), `f7d91fa45` (a
-search thread test) and `f4830b2f1` (integrity checks while rows grow).
+2026-11-14). The audit marked 62 for deferral to 1B, ten for immediate porting and three as already present.
+The table above includes all ten immediate ports and two of the deferred commits, `636c1d780` and `738d8f7f5`,
+which 1B later ported. The three already present were `ef1649c85` (test shards), `f7d91fa45` (a search thread test)
+and `f4830b2f1` (integrity checks while rows grow).
