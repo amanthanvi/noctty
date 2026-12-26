@@ -5945,16 +5945,26 @@ test "a portable copy moved while an update was pending or after it finished sta
     defer alloc.free(root);
     const state_path = try std.fs.path.join(alloc, &.{ root, "update-state.json" });
     defer alloc.free(state_path);
+    const old_state = try std.fs.path.join(alloc, &.{ root, "old", "update-state.json" });
+    defer alloc.free(old_state);
+    const old_stage = try std.fs.path.join(alloc, &.{ root, "old", "updates", "1.3.200" });
+    defer alloc.free(old_stage);
+    const name = try std.fmt.allocPrint(alloc, "noctty-1.3.200-windows-{s}-portable.zip", .{windowsInstallerArch()});
+    defer alloc.free(name);
     for ([_]portable_apply.Phase{ .pending, .confirmed }) |phase| {
         var state: State = .{
             .staged_version = try alloc.dupe(u8, "1.3.200"),
             .staged_kind = .portable,
-            .staged_portable_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\noctty.zip"),
-            .staged_payload_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\payload\\noctty"),
+            .staged_portable_path = try std.fs.path.join(alloc, &.{ old_stage, name }),
+            .staged_payload_path = try std.fs.path.join(alloc, &.{ old_stage, "payload", "noctty" }),
             .portable_apply_phase = phase,
-            .portable_backup_path = try alloc.dupe(u8, "D:\\old\\updates\\1.3.200\\backup"),
+            .portable_backup_path = try std.fs.path.join(alloc, &.{ old_stage, "backup" }),
         };
         defer state.deinit(alloc);
+        // Only the move invalidates the previously usable paths.
+        var valid = try portableStageLayout(alloc, old_state, &state);
+        defer valid.deinit(alloc);
+        try std.testing.expectError(error.InvalidPortableUpdatePath, portableStageLayout(alloc, state_path, &state));
         try saveState(state_path, &state);
 
         try std.testing.expect(!try preflightPortableUpdateStartupIn(alloc, "1.3.200", root, state_path));

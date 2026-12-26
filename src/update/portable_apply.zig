@@ -716,7 +716,7 @@ pub fn validateBackup(alloc: Allocator, backup_root: []const u8) !void {
     if (try pathIsWindowsReparsePointChecked(backup_root)) {
         return error.IncompletePortableUpdateBackup;
     }
-    try verifyBackupManifest(alloc, backup_root, null, false);
+    try verifyBackupManifest(alloc, backup_root, null);
 }
 
 pub fn swapPayload(
@@ -779,15 +779,23 @@ pub fn rollback(
     const backup_share = try std.fs.path.join(alloc, &.{ backup_root, "share" });
     defer alloc.free(backup_share);
 
-    const displaced_share_kind = pathKind(displaced_share) catch null;
-    // A link in place of share\ goes, though the files behind it match.
-    if (displaced_share_kind != .directory and !pathIsWindowsReparsePoint(install_share)) {
-        // A swap that failed before it displaced share\ left the old one in
-        // place. Deleting it to copy the same files back loses them when the
-        // copy fails, and cannot finish while a process holds one open.
-        // Whatever this check fails on, the backup is complete, so share\ is
-        // restored from it.
-        if (verifyBackupManifest(alloc, backup_root, install_root, true)) |_| return else |_| {}
+    const displaced_share_kind = pathKind(displaced_share) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    // A partial swap can leave share\ untouched. A locked root file or an
+    // unreadable manifest says nothing about whether that tree needs repair.
+    if (displaced_share_kind != .directory) {
+        const linked = pathIsWindowsReparsePointChecked(install_share) catch |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        };
+        if (!linked) {
+            if (verifyBackupManifest(alloc, backup_root, install_root)) |_| return else |err| switch (err) {
+                error.PortableShareMismatch => {},
+                else => return err,
+            }
+        }
     }
     removePathIfExists(install_share) catch |err| switch (err) {
         error.FileNotFound => {},
@@ -809,7 +817,7 @@ pub fn rollback(
         };
     }
 
-    try verifyBackupManifest(alloc, backup_root, install_root, true);
+    try verifyBackupManifest(alloc, backup_root, install_root);
 }
 
 pub fn cleanupBackup(backup_root: []const u8) !void {
@@ -977,7 +985,6 @@ fn verifyBackupManifest(
     alloc: Allocator,
     backup_root: []const u8,
     restore_root: ?[]const u8,
-    share_already_restored: bool,
 ) !void {
     const marker_path = try std.fs.path.join(alloc, &.{ backup_root, backup_complete_name });
     defer alloc.free(marker_path);
@@ -1026,10 +1033,9 @@ fn verifyBackupManifest(
         if (restore_root) |root| {
             const target = try joinPortableRelativePath(alloc, root, name);
             defer alloc.free(target);
-            if ((!share_already_restored or
-                !(std.mem.eql(u8, name, "share") or std.mem.startsWith(u8, name, "share/"))) and
-                !fileMatches(target, &expected))
-            {
+            const share = std.mem.eql(u8, name, "share") or std.mem.startsWith(u8, name, "share/");
+            if (!try fileMatches(target, &expected)) {
+                if (share) return error.PortableShareMismatch;
                 // A file the failed swap never changed already holds the
                 // backup's bytes. Rewriting it anyway fails exactly when the
                 // swap did, on a copy another process holds open without
@@ -1043,9 +1049,9 @@ fn verifyBackupManifest(
                 };
                 try copyPath(alloc, backup_path, restore_temp);
                 try replaceFileAtomic(alloc, restore_temp, target);
+                const restored = try sha256File(target);
+                if (!std.mem.eql(u8, &expected, &restored)) return error.IncompletePortableUpdateRollback;
             }
-            const restored = try sha256File(target);
-            if (!std.mem.eql(u8, &expected, &restored)) return error.IncompletePortableUpdateRollback;
         }
         file_count += 1;
     }
@@ -1081,14 +1087,14 @@ fn verifyBackupManifest(
                 restored_file_count += 1;
                 continue;
             }
-            if (kind != .directory) return error.IncompletePortableUpdateRollback;
+            if (kind != .directory) return error.PortableShareMismatch;
             var managed_dir = try std.Io.Dir.openDirAbsolute(io, managed_path, .{ .iterate = true });
             defer managed_dir.close(io);
             var walker = try managed_dir.walk(alloc);
             defer walker.deinit();
             while (try walker.next(io)) |entry| {
                 if (entry.kind == .directory) continue;
-                if (entry.kind != .file) return error.IncompletePortableUpdateRollback;
+                if (entry.kind != .file) return error.PortableShareMismatch;
                 const native_relative = try std.fs.path.join(
                     alloc,
                     &.{ managed_entry, entry.path },
@@ -1098,7 +1104,7 @@ fn verifyBackupManifest(
                 defer alloc.free(relative);
                 const key = try std.ascii.allocLowerString(alloc, relative);
                 defer alloc.free(key);
-                if (!seen.contains(key)) return error.IncompletePortableUpdateRollback;
+                if (!seen.contains(key)) return error.PortableShareMismatch;
                 restored_file_count += 1;
             }
         }
@@ -1106,13 +1112,14 @@ fn verifyBackupManifest(
     }
 }
 
-/// Whether `path` is a file whose SHA-256 is `expected`. Any failure to read
-/// it (missing, a directory, unreadable) is a no.
-fn fileMatches(path: []const u8, expected: *const [std.crypto.hash.sha2.Sha256.digest_length]u8) bool {
-    if (pathIsWindowsReparsePoint(path)) return false;
-    const kind = pathKind(path) catch return false;
-    if (kind != .file) return false;
-    const actual = sha256File(path) catch return false;
+/// Only a known mismatch warrants replacement. Propagate read failures.
+fn fileMatches(path: []const u8, expected: *const [std.crypto.hash.sha2.Sha256.digest_length]u8) !bool {
+    const kind = pathKind(path) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (kind != .file or try pathIsWindowsReparsePointChecked(path)) return false;
+    const actual = try sha256File(path);
     return std.mem.eql(u8, expected, &actual);
 }
 
@@ -1524,27 +1531,27 @@ test "portable rollback succeeds when the swap failed on a file held without del
     // Another process reading the DLL and a file under share\ without
     // FILE_SHARE_DELETE: they can be read and copied, but neither renamed,
     // replaced nor deleted.
-    const held_names = [_][]const u8{ "ghostty-vt.dll", "share\\theme.txt" };
-    var holders: [held_names.len]std.os.windows.HANDLE = @splat(std.os.windows.INVALID_HANDLE_VALUE);
-    defer for (holders) |holder| {
-        if (holder != std.os.windows.INVALID_HANDLE_VALUE) std.os.windows.CloseHandle(holder);
+    const Hold = struct {
+        fn open(dir: []const u8, name: []const u8) !std.os.windows.HANDLE {
+            const path = try std.fs.path.join(std.testing.allocator, &.{ dir, name });
+            defer std.testing.allocator.free(path);
+            const wide = try std.unicode.utf8ToUtf16LeAllocZ(std.testing.allocator, path);
+            defer std.testing.allocator.free(wide);
+            const handle = win32_sys.CreateFileW(
+                wide.ptr,
+                win32_types.GENERIC_READ,
+                win32_types.FILE_SHARE_READ | win32_types.FILE_SHARE_WRITE,
+                null,
+                win32_types.OPEN_EXISTING,
+                win32_types.FILE_ATTRIBUTE_NORMAL,
+                null,
+            );
+            try std.testing.expect(handle != std.os.windows.INVALID_HANDLE_VALUE);
+            return handle;
+        }
     };
-    for (held_names, &holders) |name, *holder| {
-        const held_path = try std.fs.path.join(alloc, &.{ install_root, name });
-        defer alloc.free(held_path);
-        const held_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, held_path);
-        defer alloc.free(held_w);
-        holder.* = win32_sys.CreateFileW(
-            held_w.ptr,
-            win32_types.GENERIC_READ,
-            win32_types.FILE_SHARE_READ | win32_types.FILE_SHARE_WRITE,
-            null,
-            win32_types.OPEN_EXISTING,
-            win32_types.FILE_ATTRIBUTE_NORMAL,
-            null,
-        );
-        try std.testing.expect(holder.* != std.os.windows.INVALID_HANDLE_VALUE);
-    }
+    const dll = try Hold.open(install_root, "ghostty-vt.dll");
+    defer std.os.windows.CloseHandle(dll);
 
     try prepareBackup(alloc, install_root, backup_root);
     // The swap replaced noctty.com, then could not move the held DLL aside.
@@ -1555,6 +1562,17 @@ test "portable rollback succeeds when the swap failed on a file held without del
     defer alloc.free(partial);
     try std.testing.expectEqualStrings("new noctty.com", partial);
 
+    // An empty directory is absent from the file manifest. A needless
+    // delete and recopy loses it even if all the files come back intact.
+    try tmp.dir.createDirPath(std.testing.io, "install/share/untouched");
+    {
+        const com = try Hold.open(install_root, "noctty.com");
+        defer std.os.windows.CloseHandle(com);
+        try std.testing.expectError(error.PortableUpdateReplaceFailed, rollback(alloc, install_root, backup_root, displaced_root));
+        try tmp.dir.access(std.testing.io, "install/share/untouched", .{});
+    }
+    const theme = try Hold.open(install_root, "share\\theme.txt");
+    defer std.os.windows.CloseHandle(theme);
     // Rollback leaves the untouched, still held files alone and restores the
     // rest, so the helper goes on to relaunch the old build.
     try rollback(alloc, install_root, backup_root, displaced_root);
