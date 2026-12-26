@@ -775,7 +775,7 @@ function Test-Settled([object[]] $Samples) {
 }
 
 # What keeps a run's record from counting, as a list (empty: the run counts). The outer half runs it on
-# workingset.json before it declares the run complete. Pure.
+# workingset.json before it declares the run complete. Pure, so the contract can run it.
 function Get-WorkingSetRecordProblems($Record) {
     $problems = [Collections.Generic.List[string]]::new()
     if ($null -eq $Record) { return @('no record') }

@@ -1,7 +1,7 @@
 # The working-set harness: test/windows/hidden-win11-working-set.ps1 runs one portable copy of the receipt-bound
 # measurement build on a private desktop through one fixed workload and samples its memory. Checked here: its isolation
 # (patterns over its code with the comments removed, each with a mutation that must fail it), the shared state guard's
-# paths, its native layer's struct layout and the desktops that layer refuses (both compiled). No noctty is started.
+# paths, the workload record verdict, its native layer's struct layout and the desktops that layer refuses (both compiled). No noctty is started.
 $workingSetScript = Join-Path $repoRoot 'test\windows\hidden-win11-working-set.ps1'
 # Ordinal string equality for every comparison of config, argv, path, receipt and hash text here (Sol and Opus,
 # round 5): -ceq and -cne are culture-aware and skip a soft hyphen.
@@ -80,6 +80,17 @@ $workingSetRules = @(
         Mutation = @("`$sessionPath = Join-Path `$realLocal 'noctty\session-state.json'", "`$sessionPath = Join-Path `$Run 'session-state.json'")
     }
     @{
+        Description = 'the outer half checks the record itself and says complete only when every guard, the driver and the record passed'
+        Pattern = '(?s)\$failed \+= @\(Get-WorkingSetRecordProblems \$record \| ForEach-Object \{ "record: \$_" \}\).*?if \(\$failed\.Count -gt 0\) \{ throw \(''working-set harness: '' \+ \(\$failed -join ''; ''\)\) \}\s+Write-Host "working-set harness: \$Workload complete: \$Run"\s+\}'
+        Mutation = @('$failed += @(Get-WorkingSetRecordProblems $record | ForEach-Object { "record: $_" })', '')
+    }
+    @{
+        Description = 'the driver''s verdict includes the record check'
+        Pattern = '(?s)\$problems = @\(Get-WorkingSetRecordProblems \(\[pscustomobject\]\$record\)\)\s+if \(\$problems\.Count -gt 0 -and -not \$record\.Error\) \{ \$record\.Error = \$problems -join ''; '' \}\s+return \$\(if \(\$record\.Error\) \{ 1 \} else \{ 0 \}\)'
+        Mutation = @('if ($problems.Count -gt 0 -and -not $record.Error)', 'if ($false)')
+    }
+    # --- what the harness may not do
+    @{
         Description = 'nothing in the harness uses real input, the foreground, the clipboard, Start-Process or a recursive delete'
         Pattern = '(?s)\A(?!.*(?:SendInput|keybd_event|mouse_event|SetForegroundWindow|BringWindowToTop|OpenClipboard|SetClipboardData|GetClipboardData|EmptyClipboard|Set-Clipboard|Get-Clipboard|Windows\.Forms\.Clipboard|Windows\.Clipboard|Start-Process|Invoke-Item|Remove-Item\b[^\r\n;|]*\s-r\w*\b|Directory\]::Delete\(|\.Delete\(\s*\$true\s*\)))'
         Mutation = @('[WorkingSetNative]::Key($base, $nocttyPid, 0x74)', "[WorkingSetNative]::Key(`$base, `$nocttyPid, 0x74); [System.Windows.Forms.Clipboard]::SetText('x')")
@@ -103,6 +114,11 @@ $workingSetRules = @(
         Description = 'the config clears every default binding, binds nothing that copies or pastes, and denies OSC 52 and updates'
         Pattern = '(?s)\$bindings = \[ordered\]@\{(?:(?!copy|paste)[^}])*\}.*?''auto-update = off''.*?''clipboard-read = deny''.*?''clipboard-write = deny''.*?''copy-on-select = false''.*?''keybind = clear''\s*foreach \(\$key in \$bindings\.Keys\) \{ foreach \(\$chord in \$chords\) \{ "keybind = \$chord\$key=\$\(\$bindings\[\$key\]\)" \} \}\s*\)\s+return \(\$lines -join "`n"\) \+ "`n"'
         Mutation = @("f7 = 'close_tab' }", "f7 = 'close_tab'; f9 = 'copy_to_clipboard' }")
+    }
+    @{
+        Description = 'the UIA walk is complete only when it ended, the document holds the last block''s last line, and it counted the whole document (council round 1; Sol, round 2)'
+        Pattern = '(?s)\$expectedLines = Get-ExpectedUiaLines.*?walk_complete = \(\$ended -and \$holdsFixture -and \$lines -eq \$expectedLines\)'
+        Mutation = @('$ended -and $holdsFixture -and $lines -eq $expectedLines', '$ended')
     }
     @{
         Description = 'every driver launch names the driver''s own private desktop (Opus, round 2: m03, Default for $desktopPath)'
@@ -195,11 +211,109 @@ if (Test-WorkingSetStateGuardPaths ($workingSetGuardText.Replace('c2214d6ebc43ff
     throw 'The state-guard path check accepted another jump list name.'
 }
 
+# The pure functions, taken from the harness's AST and run with the harness's own constants (evaluated from its
+# `$script:` assignments; the runner's script scope is restored afterwards, values and existence both).
+$workingSetAst = [Management.Automation.Language.Parser]::ParseFile($workingSetScript, [ref]$null, [ref]$null)
+function Get-WorkingSetFunction([string] $Name) {
+    $found = @($workingSetAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $Name }, $false))
+    if ($found.Count -ne 1) { throw "The working-set harness must define $Name once." }
+    return $found[0].Extent.Text
+}
+$constantNames = @('BlockLines', 'RowPageBytes', 'Cols', 'Rows', 'GridRows', 'FixedCycles', 'ChurnCycles', 'SessionCheckpoints', 'SessionBudgetBytes', 'SessionOverheadBytes', 'SessionLineCap', 'UiaHistoryCells', 'UiaHistoryMaxRows')
+$constantLines = foreach ($name in $constantNames) {
+    $line = [regex]::Match($workingSetText, "(?m)^\`$script:$name = \d+[ \t]*$").Value.Trim()
+    if (-not $line) { throw "The working-set harness has no `$script:$name = <number> line." }
+    $line
+}
+$savedScriptVars = @{}
+foreach ($name in $constantNames) {
+    $existing = Get-Variable -Scope Script -Name $name -ErrorAction SilentlyContinue
+    $savedScriptVars[$name] = [pscustomobject]@{ Existed = $null -ne $existing; Value = $(if ($null -ne $existing) { $existing.Value } else { $null }) }
+}
+try {
+. ([scriptblock]::Create(($constantLines -join "`n")))
+$blocksText = Get-WorkingSetFunction 'Get-WorkloadBlocks'
+$stagesText = Get-WorkingSetFunction 'Get-WorkloadStages'
+
+# The record verdict: a complete synthetic record of each workload passes; each control (council round 1: a removed
+# after stage, an unsettled stage, a stage off the base pane, the wrong grid, no close that took, a non-zero exit, a
+# missed block, a short session or an incomplete UIA walk) must give a problem.
+$problemsText = Get-WorkingSetFunction 'Get-WorkingSetRecordProblems'
+& {
+    . ([scriptblock]::Create($blocksText))
+    . ([scriptblock]::Create($stagesText))
+    . ([scriptblock]::Create($problemsText))
+    . ([scriptblock]::Create((Get-WorkingSetFunction 'Get-ExpectedSessionLines')))
+    . ([scriptblock]::Create((Get-WorkingSetFunction 'Get-ExpectedUiaLines')))
+    # The formulas give what every run measured: 3,717 session lines at 140 columns and a 329-line walk at 140 x 43.
+    if ((Get-ExpectedSessionLines) -ne 3717) { throw "Get-ExpectedSessionLines gives $(Get-ExpectedSessionLines), not the 3,717 measured." }
+    if ((Get-ExpectedUiaLines) -ne 329) { throw "Get-ExpectedUiaLines gives $(Get-ExpectedUiaLines), not the 329 measured." }
+    function New-WorkingSetRecord([string] $Name) {
+        $limit = if ($Name -eq 'scrollback-max') { 1073741824 } else { 10000000 }
+        $blocks = Get-WorkloadBlocks $Name $limit
+        $cycles = switch ($Name) { 'fixed' { 20 } 'tab-churn' { 50 } 'session-capture' { 10 } default { 0 } }
+        $stages = @(Get-WorkloadStages $Name $blocks | ForEach-Object { [pscustomobject]@{ name = $_; settled = -not $_.StartsWith('block-'); base_pane_only = $true } })
+        return [pscustomobject]@{
+            Schema = 2; Workload = $Name; Error = $null; Exit = 0; QuitPosts = 1; GridCols = 140; GridRows = 43
+            ScrollbackLimitBytes = $limit; Blocks = $blocks; BlocksPlanned = $blocks; Cycles = $cycles; CyclesMissed = 0
+            SessionSaves = $(if ($Name -eq 'session-capture') { 10 } else { 0 })
+            SessionSnapshots = @(if ($Name -eq 'session-capture') { foreach ($k in 1..10) { [pscustomobject]@{ close_at_unix_ms = [uint64](1000 * $k); snapshot_at_unix_ms = [uint64](1000 * $k + 900); lines = 3717; fixture_lines = 3715 } } })
+            Uia = $(if ($Name -eq 'uia-walk') { [pscustomobject]@{ walk_complete = $true; walk_ended = $true; holds_last_line = $true; walked_lines = 329 } } else { $null })
+            LaunchConfigDefaultFiles = $false; LaunchConfigFile = 'C:\run\copy\config.ghostty'
+            Transport = 'bundled'; ConptyDllSHA256 = 'aa'; PrefixConptyDllSHA256 = 'aa'; OpenConsoleSHA256 = 'bb'; PrefixOpenConsoleSHA256 = 'bb'
+            Stages = $stages
+        }
+    }
+    foreach ($name in 'fixed', 'scrollback-default', 'scrollback-max', 'uia-walk', 'session-capture', 'tab-churn') {
+        $problems = @(Get-WorkingSetRecordProblems (New-WorkingSetRecord $name))
+        if ($problems.Count -ne 0) { throw "A complete $name record gave problems: $($problems -join '; ')" }
+    }
+    $controls = @(
+        @{ Name = 'a removed after stage'; Workload = 'scrollback-default'; Change = { param($r) $r.Stages = @($r.Stages | Where-Object { $_.name -ne 'after' }) } }
+        @{ Name = 'an unsettled after stage'; Workload = 'fixed'; Change = { param($r) $r.Stages[-1].settled = $false } }
+        @{ Name = 'a stage off the base pane'; Workload = 'tab-churn'; Change = { param($r) $r.Stages[-1].base_pane_only = $false } }
+        @{ Name = 'the wrong grid'; Workload = 'uia-walk'; Change = { param($r) $r.GridRows = 30 } }
+        @{ Name = 'the configured 45 rows'; Workload = 'fixed'; Change = { param($r) $r.GridRows = 45 } }
+        @{ Name = 'no close that took'; Workload = 'fixed'; Change = { param($r) $r.QuitPosts = 0 } }
+        @{ Name = 'a non-zero exit'; Workload = 'fixed'; Change = { param($r) $r.Exit = 1 } }
+        @{ Name = 'a missed block'; Workload = 'scrollback-max'; Change = { param($r) $r.Blocks = 47 } }
+        @{ Name = 'a planned block count off the limit'; Workload = 'scrollback-max'; Change = { param($r) $r.Blocks = 20; $r.BlocksPlanned = 20 } }
+        @{ Name = 'a missed cycle'; Workload = 'tab-churn'; Change = { param($r) $r.Cycles = 49; $r.CyclesMissed = 1 } }
+        @{ Name = 'a short session'; Workload = 'session-capture'; Change = { param($r) $r.SessionSaves = 9 } }
+        @{ Name = 'a session snapshot from before its close'; Workload = 'session-capture'; Change = { param($r) $r.SessionSnapshots[4].snapshot_at_unix_ms = $r.SessionSnapshots[4].close_at_unix_ms - 10 } }
+        @{ Name = 'a session snapshot no newer than the one before'; Workload = 'session-capture'; Change = { param($r) $r.SessionSnapshots[4].snapshot_at_unix_ms = $r.SessionSnapshots[3].snapshot_at_unix_ms } }
+        @{ Name = 'a counted snapshot without its times'; Workload = 'session-capture'; Change = { param($r) $r.SessionSnapshots = @($r.SessionSnapshots | Select-Object -First 9) } }
+        @{ Name = 'a halved session capture, 1,858 lines (Sol, round 2: the formatter''s retry)'; Workload = 'session-capture'; Change = { param($r) $r.SessionSnapshots[6].lines = 1858; $r.SessionSnapshots[6].fixture_lines = 1856 } }
+        @{ Name = 'a checkpoint of the right length that is not the fixture (Opus, round 3)'; Workload = 'session-capture'; Change = { param($r) $r.SessionSnapshots[2].fixture_lines = 100 } }
+        @{ Name = 'a UIA document of the history rows alone, 285 lines (Sol, round 2)'; Workload = 'uia-walk'; Change = { param($r) $r.Uia.walked_lines = 285 } }
+        @{ Name = 'a UIA walk that never ended'; Workload = 'uia-walk'; Change = { param($r) $r.Uia.walk_ended = $false } }
+        @{ Name = 'the in-box conhost'; Workload = 'fixed'; Change = { param($r) $r.Transport = 'inbox' } }
+        @{ Name = 'default config files left on (Sol, round 3)'; Workload = 'uia-walk'; Change = { param($r) $r.LaunchConfigDefaultFiles = $true } }
+        @{ Name = 'no generated config named'; Workload = 'fixed'; Change = { param($r) $r.LaunchConfigFile = $null } }
+        @{ Name = 'a transport the log did not name'; Workload = 'tab-churn'; Change = { param($r) $r.Transport = $null } }
+        @{ Name = 'a conpty.dll not the build''s'; Workload = 'scrollback-default'; Change = { param($r) $r.ConptyDllSHA256 = 'ab' } }
+        @{ Name = 'no OpenConsole.exe digest'; Workload = 'fixed'; Change = { param($r) $r.OpenConsoleSHA256 = $null; $r.PrefixOpenConsoleSHA256 = $null } }
+        @{ Name = 'an incomplete UIA walk'; Workload = 'uia-walk'; Change = { param($r) $r.Uia.walk_complete = $false } }
+        @{ Name = 'an older schema'; Workload = 'fixed'; Change = { param($r) $r.Schema = 1 } }
+    )
+    foreach ($control in $controls) {
+        $record = New-WorkingSetRecord $control.Workload
+        & $control.Change $record
+        if (@(Get-WorkingSetRecordProblems $record).Count -eq 0) { throw "The record verdict accepted $($control.Name)." }
+    }
+}
+
+} finally {
+    foreach ($name in $savedScriptVars.Keys) {
+        if ($savedScriptVars[$name].Existed) { Set-Variable -Scope Script -Name $name -Value $savedScriptVars[$name].Value }
+        else { Remove-Variable -Scope Script -Name $name -ErrorAction SilentlyContinue }
+    }
+}
+
 # The native layer: the harness's Add-Type source, compiled here under another class name, must give the SDK's x64
 # layout string the harness checks at run time (psapi.h PROCESS_MEMORY_COUNTERS_EX2, processthreadsapi.h
 # STARTUPINFOW and STARTUPINFOEXW, winnt.h JOBOBJECT_EXTENDED_LIMIT_INFORMATION, tlhelp32.h PROCESSENTRY32W,
 # consoleapi2.h CONSOLE_SCREEN_BUFFER_INFO with COORD and SMALL_RECT).
-$workingSetAst = [Management.Automation.Language.Parser]::ParseFile($workingSetScript, [ref]$null, [ref]$null)
 $nativeSource = @($workingSetAst.FindAll({ param($node) $node -is [Management.Automation.Language.StringConstantExpressionAst] -and $node.Value -match 'public static class WorkingSetNative' }, $true))
 if ($nativeSource.Count -ne 1) { throw 'The working-set harness must hold one WorkingSetNative source.' }
 $layoutWanted = [regex]::Match($workingSetText, "\`$script:SdkLayout = '([^']+)'").Groups[1].Value
