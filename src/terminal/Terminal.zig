@@ -2428,17 +2428,22 @@ pub fn cursorIsAtPrompt(self: *Terminal) bool {
     };
 }
 
-/// Horizontal tab moves the cursor to the next tabstop, clearing
-/// the screen to the left the tabstop.
+/// Move to the next tabstop without overwriting existing text.
 pub fn horizontalTab(self: *Terminal) void {
-    while (self.screens.active.cursor.x < self.scrolling_region.right) {
-        // Move the cursor right
+    const cursor = &self.screens.active.cursor;
+    while (cursor.x < self.scrolling_region.right) {
+        // A tab is part of the prompt or input. Keep that information in
+        // the skipped blank cells so it survives reflow. A cursor jump to
+        // draw a right prompt leaves those cells unmarked.
+        const cell = cursor.page_cell;
+        if (cursor.semantic_content != .output and cell.semantic_content == .output and
+            cell.wide == .narrow and !cell.hasText())
+        {
+            cell.semantic_content = cursor.semantic_content;
+        }
         self.screens.active.cursorRight(1);
 
-        // If the last cursor position was a tabstop we return. We do
-        // "last cursor position" because we want a space to be written
-        // at the tabstop unless we're at the end (the while condition).
-        if (self.tabstops.get(self.screens.active.cursor.x)) return;
+        if (self.tabstops.get(cursor.x)) return;
     }
 }
 
@@ -8789,6 +8794,33 @@ test "Terminal: horizontal tabs" {
     try testing.expectEqual(@as(usize, 19), t.screens.active.cursor.x);
     t.horizontalTab();
     try testing.expectEqual(@as(usize, 19), t.screens.active.cursor.x);
+}
+
+test "Terminal: last-command keeps tab gaps in the prompt and input across reflow" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 30, .rows = 8, .max_scrollback_bytes = 0 });
+    defer t.deinit(alloc);
+    const s = t.screens.active;
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try t.printString("PS>");
+    t.horizontalTab();
+    try testing.expectEqual(@as(usize, 8), s.cursor.x);
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.semanticPromptStartInput();
+    try t.printString("one");
+    t.horizontalTab();
+    try testing.expectEqual(@as(usize, 16), s.cursor.x);
+    // C will be on a different line, so it can't identify this gap.
+    try t.printString("two\nthree");
+    s.cursorSetSemanticContent(.output);
+    try s.semanticPromptStartOutput();
+    try s.semanticPromptEndCommand();
+    for ([_]size.CellCountInt{ 30, 13 }) |cols| {
+        if (cols != 30) try s.resize(.{ .cols = cols, .rows = 8, .reflow = true });
+        const command = try s.lastCommandString(alloc) orelse return error.TestCommandDropped;
+        defer alloc.free(command);
+        try testing.expectEqualStrings("one     two\nthree", command);
+    }
 }
 
 test "Terminal: horizontal tabs starting on tabstop" {

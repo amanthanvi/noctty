@@ -542,17 +542,12 @@ pub fn invalidateActiveTopRow(
     }
 }
 
-pub fn inputRegion(
+pub fn inputLines(
     self: *const SemanticCommand,
     pages: *const PageList,
-) ?Region {
+) ?PageList.InputLineIterator {
     const command = self.lastCompleted() orelse return null;
-    const hl = pages.highlightSemanticContent(
-        command.prompt.*,
-        .input,
-    ) orelse return null;
-
-    return .{ .start = hl.start, .end = hl.end };
+    return .init(command.prompt.*, pages.promptZoneEnd(command.prompt.*));
 }
 
 pub fn outputRegion(

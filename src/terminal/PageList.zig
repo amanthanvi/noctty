@@ -6255,6 +6255,67 @@ pub fn diagram(
     }
 }
 
+/// Input spans by logical line. A shell may draw a right prompt after
+/// the input mark, so its cells also say .input. Once an unwritten gap
+/// separates it from the prompt or command, exclude the rest of that
+/// logical line, including any further pieces created by reflow. HT gaps
+/// carry the semantic content of the tab and are part of the line.
+pub const InputLineIterator = struct {
+    rows: RowIterator,
+    first_x: usize,
+    number: usize = 0,
+    done: bool = false,
+
+    pub const Line = struct {
+        start: Pin,
+        end: Pin,
+        number: usize,
+    };
+
+    pub fn init(at: Pin, end: Pin) InputLineIterator {
+        return .{ .rows = at.rowIterator(.right_down, end), .first_x = at.x };
+    }
+
+    pub fn next(self: *InputLineIterator) ?Line {
+        if (self.done) return null;
+        var result: ?Line = null;
+        var gap = false;
+        while (self.rows.next()) |row| {
+            const cells = row.cells(.all);
+            for (cells[self.first_x..], self.first_x..) |cell, x| {
+                if (cell.wide == .spacer_head or cell.wide == .spacer_tail) continue;
+                switch (cell.semantic_content) {
+                    .output => {
+                        if (cell.hasText()) {
+                            self.done = true;
+                            return result;
+                        }
+                        gap = true;
+                    },
+                    // A prompt can itself contain gaps. A prompt drawn
+                    // after input has begun ends that line's input.
+                    .prompt => gap = result != null,
+                    .input => {
+                        if (gap or !cell.hasText()) continue;
+                        const pos = row.right(x);
+                        if (result) |*line| {
+                            line.end = pos;
+                        } else {
+                            result = .{ .start = pos, .end = pos, .number = self.number };
+                        }
+                    },
+                }
+            }
+            self.first_x = 0;
+            if (row.rowAndCell().row.wrap) continue;
+            self.number += 1;
+            if (result != null) return result;
+            gap = false;
+        }
+        return result;
+    }
+};
+
 /// Returns the boundaries of the given semantic content type for
 /// the prompt at the given pin. The pin row MUST be the first row
 /// of a prompt, otherwise the results may be nonsense.
@@ -6299,61 +6360,13 @@ pub fn highlightSemanticContent(
             return result;
         },
 
-        // For input, we include the start of the input to the end of
-        // the input, which may include all the prompts in the middle, too.
+        // Highlighting needs the outer bounds. Command extraction uses
+        // the individual spans so text excluded between them stays out.
         .input => {
-            var result: highlight.Untracked = .{
-                .start = undefined,
-                .end = undefined,
-            };
-
-            // Find the start
-            var it = at.cellIterator(.right_down, end);
-            while (it.next()) |p| {
-                const cell = p.rowAndCell().cell;
-                switch (cell.semantic_content) {
-                    .prompt => {},
-                    .input => {
-                        // A typed line starts where the prompt ends. After a
-                        // gap it is a right prompt, beside an empty line.
-                        if (p.x > 0 and
-                            p.left(1).rowAndCell().cell.semantic_content == .output) return null;
-                        result.start = p;
-                        result.end = p;
-                        break;
-                    },
-                    // Skip empty cells - they default to .output but aren't
-                    // real output, and a prompt or input line that doesn't
-                    // fill its row ends in them.
-                    .output => if (cell.hasText()) return null,
-                }
-            } else {
-                // No input found
-                return null;
-            }
-
-            // Find the end
-            while (it.next()) |p| {
-                const cell = p.rowAndCell().cell;
-                switch (cell.semantic_content) {
-                    // Prompts can be nested in our input for continuation
-                    .prompt => {},
-
-                    .output => {
-                        // Output means we're done
-                        if (cell.hasText()) break;
-
-                        // A typed line has no gaps, so what follows one on
-                        // its row is a right prompt. More input can only be
-                        // below.
-                        if (p.node == result.end.node and p.y == result.end.y and
-                            p.x + 1 < p.node.cols()) it.cell = it.row_it.next();
-                    },
-
-                    .input => result.end = p,
-                }
-            }
-
+            var lines = InputLineIterator.init(at, end);
+            const first = lines.next() orelse return null;
+            var result: highlight.Untracked = .{ .start = first.start, .end = first.end };
+            while (lines.next()) |line| result.end = line.end;
             return result;
         },
 
