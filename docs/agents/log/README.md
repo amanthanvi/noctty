@@ -164,7 +164,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `Image.deinitAbandoningTexture` in `image.zig`,
   `Shaders.deinitAbandoningPipelines`, the test fixture
   `generic.test_gl_teardown`, the Win32 `makeGLContextCurrentForTeardown`
-  and its log line, `releaseGL`), frame pacing, the cursor blink
+  and its log line, `releaseGL`), background uploads
+  (`uploadBackgroundImage`, `bg_image` and `images_rebuilt` in `generic.zig`,
+  `ForAPI` in `image.zig`), frame pacing, the cursor blink
   and their timers in `Pacer.zig` (`Pacer.turn`, `Pacer.Clock`, the port
   `Thread.Frame`, the test adapter `pacer_sim.zig`), Kitty animation
   (`beginFrameUpdate` in `image.zig`, `kitty_due_ms` in `generic.zig`

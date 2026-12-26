@@ -476,7 +476,7 @@ test "a background image that fails to upload is dropped" {
         .data = data.ptr,
     } };
 
-    r.uploadBackgroundImage(@typeInfo(@FieldType(Gl, "bg_image")).optional.child.upload);
+    r.uploadBackgroundImage(@import("image.zig").ForAPI(Gl.API).Image.upload);
     try std.testing.expect(failing.has_induced_failure);
     try std.testing.expect(r.bg_image == null);
 }
@@ -485,7 +485,7 @@ test "a background image retries one transient GPU allocation failure" {
     const alloc = std.testing.allocator;
     const Api = @import("OpenGL.zig");
     const Gl = Renderer(Api);
-    const Image = @typeInfo(@FieldType(Gl, "bg_image")).optional.child;
+    const Image = @import("image.zig").ForAPI(Api).Image;
     const Upload = struct {
         fn fail(_: *Image, _: Allocator, _: *const Api) error{UploadFailed}!void {
             return error.UploadFailed;
