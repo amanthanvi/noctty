@@ -4456,11 +4456,16 @@ test "binding reset discards old UI reports even when the reader retries after r
     // must still enqueue the pre-reset generation after space opens.
     const Interleave = struct {
         fn reset(handler: *StreamHandler) void {
+            const ui = thread_role.enter(.ui);
+            defer ui.exit();
             handler.renderer_state.mutex.lockUncancelable();
             defer handler.renderer_state.mutex.unlock();
             handler.resetFromBinding();
             const queue = handler.surface_mailbox.app.mailbox;
-            for (0..60) |_| std.debug.assert(queue.pop(std.testing.io).? == .quit);
+            for (0..60) |_| {
+                const item = queue.pop(std.testing.io).?;
+                std.debug.assert(item == .quit);
+            }
         }
     };
     h.stream.handler.test_surface_retry = Interleave.reset;
