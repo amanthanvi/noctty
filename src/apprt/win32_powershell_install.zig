@@ -1808,8 +1808,8 @@ test "integration.ps1 changes only with its revision" {
     // to the revision and SHA-256 it now has, which puts the question of
     // whether to bump in front of the author and the reviewer; it cannot judge
     // whether the change needed one.
-    const pinned_revision: u32 = 4;
-    const pinned_sha256 = "4678e55a9ab27065ea5c256660744684fdc30250ba45e271e03f19ebd11d25bd";
+    const pinned_revision: u32 = 5;
+    const pinned_sha256 = "331b6205f5f08404dd3f3d5da52883c427ac76474e1e7b7f8623c69a8cb2d1da";
     const hex = std.fmt.bytesToHex(integration_script_sha256, .lower);
     try std.testing.expectEqual(@as(?u32, pinned_revision), scriptRevision(integration_script));
     try std.testing.expectEqualStrings(pinned_sha256, &hex);
