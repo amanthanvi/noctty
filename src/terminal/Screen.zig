@@ -3949,8 +3949,18 @@ pub fn lastCommandString(
         if (previous) |number| {
             aw.writer.splatByteAll('\n', line.number - number) catch return error.OutOfMemory;
         }
-        formatter.content = .{ .selection = Selection.init(line.start, line.end, false) };
-        formatter.format(&aw.writer) catch return error.OutOfMemory;
+        // A tab may fill the entire selected part of a wrapped row.
+        // Formatting that blank slice as a row would insert a newline.
+        var cells = line.start.cellIterator(.right_down, line.end);
+        while (cells.next()) |p| {
+            const cell = p.rowAndCell().cell;
+            if (cell.hasText()) {
+                formatter.content = .{ .selection = Selection.init(p, line.end, false) };
+                formatter.format(&aw.writer) catch return error.OutOfMemory;
+                break;
+            }
+            if (cell.wide == .narrow) aw.writer.writeByte(' ') catch return error.OutOfMemory;
+        }
         previous = line.number;
     }
     if (previous == null) return null;
