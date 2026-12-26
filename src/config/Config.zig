@@ -6186,6 +6186,29 @@ test "link and quick-select values load from a config file as written, and read 
     }
 }
 
+test "link and quick-select patterns fit the loader at the byte limit" {
+    const alloc = std.testing.allocator;
+    const max = cli_args.LineIterator.max_line_len;
+    const bare = "link=" ++ &@as([max - "link=".len]u8, @splat('x'));
+    const quoted = "quick-select-patterns=\" " ++ &@as([max - "quick-select-patterns=\" \"".len]u8, @splat('y')) ++ "\"";
+    var cfg = try testLoadProfileText(alloc, bare ++ "\n" ++ quoted ++ "\n");
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(usize, 1), cfg.link.links.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cfg.@"quick-select-patterns".list.items.len);
+    const formatted = try testFormatChanged(alloc, &cfg);
+    defer alloc.free(formatted);
+    var again = try testLoadProfileText(alloc, formatted);
+    defer again.deinit();
+    try std.testing.expect(cfg.link.equal(again.link));
+    try std.testing.expect(cfg.@"quick-select-patterns".equal(again.@"quick-select-patterns"));
+
+    // A literal line feed has no single-line literal representation.
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try std.testing.expectError(error.InvalidRegexLine, writeRegexEntry(formatterpkg.entryFormatter("link", &out.writer), "[a\n]"));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
 test "windows-opengl-driver defaults to system and accepts only explicit provider names" {
     const alloc = std.testing.allocator;
     var defaults = try Config.default(alloc);
@@ -11476,6 +11499,23 @@ pub const FontShapingBreak = packed struct {
     cursor: bool = true,
 };
 
+/// File values are literal. Keep the usual quotes unless they would
+/// overflow a line that the reader accepted without them.
+fn writeRegexEntry(formatter: formatterpkg.EntryFormatter, pattern: []const u8) !void {
+    const max = cli_args.LineIterator.max_line_len;
+    if (std.mem.indexOfScalar(u8, pattern, '\n') != null) return error.InvalidRegexLine;
+    const compact = formatter.name.len + 1 + pattern.len;
+    if (compact + 2 <= max) {
+        const sep: []const u8 = if (compact + 4 <= max) " = " else "=";
+        return formatter.writer.print("{s}{s}\"{s}\"\n", .{ formatter.name, sep, pattern });
+    }
+    // An outer quote pair or edge whitespace would be stripped on reload.
+    if (compact > max or std.mem.trim(u8, pattern, cli_args.whitespace ++ "\r").len != pattern.len or
+        (pattern.len >= 2 and pattern[0] == '"' and pattern[pattern.len - 1] == '"'))
+        return error.InvalidRegexLine;
+    try formatter.writer.print("{s}={s}\n", .{ formatter.name, pattern });
+}
+
 /// See "link" for documentation.
 pub const RepeatableLink = struct {
     const Self = @This();
@@ -11534,10 +11574,7 @@ pub const RepeatableLink = struct {
             return;
         }
 
-        // The config reader takes this pair of quotes off again.
-        for (self.links.items) |item| {
-            try formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, item.regex });
-        }
+        for (self.links.items) |item| try writeRegexEntry(formatter, item.regex);
     }
 
     test "RepeatableLink parseCLI bare regex uses system opener defaults" {
@@ -11651,10 +11688,7 @@ pub const QuickSelectPatterns = struct {
             try formatter.formatEntry(void, {});
             return;
         }
-        // The config reader takes this pair of quotes off again.
-        for (self.list.items) |item| {
-            try formatter.writer.print("{s} = \"{s}\"\n", .{ formatter.name, item });
-        }
+        for (self.list.items) |item| try writeRegexEntry(formatter, item);
     }
 
     test "hints: quick select patterns add and clear values" {

@@ -470,7 +470,8 @@ fn scan(config: *const Config, refused: Refused, key: Key, defaults: ?*const Con
         .arg => |arg| if (!files_only or arg.location == .file) {
             if (stepSets(config, refused, arg.value, arg.location, key)) {
                 last = .{ .location = arg.location };
-                if (arg.location == .cli) last_cli = last;
+                if (arg.location == .cli and (key != .@"single-instance" or
+                    std.mem.startsWith(u8, arg.value, "--single-instance="))) last_cli = last;
             }
             if (single_instance) fold.see(config, refused, arg.value, arg.location, false);
             if (key == .env and elevatedEnv(arg.value, arg.location)) elevated = .{ .location = arg.location };
@@ -659,15 +660,18 @@ fn setByE(config: *const Config, key: Key) bool {
 /// both.
 const SingleInstance = struct {
     single: ?Set = null,
+    explicit_cli: ?Set = null,
     alias: ?Set = null,
 
     const Set = struct { candidate: Candidate, detect: bool };
 
     fn see(self: *SingleInstance, config: *const Config, refused: Refused, text: []const u8, location: Location, theme: bool) void {
         if (stepSets(config, refused, text, location, .@"single-instance")) {
-            const from_cli = if (self.single) |set| set.candidate.location == .cli else false;
-            if (location == .cli or !from_cli or config._launch.single_instance_cli == null)
-                self.single = .{ .candidate = .{ .location = location, .theme = theme }, .detect = setsDetect(text) };
+            self.single = .{ .candidate = .{ .location = location, .theme = theme }, .detect = setsDetect(text) };
+            // The desktop compatibility assignment writes both fields but
+            // finalizeCliLaunch restores only an explicit canonical option.
+            if (location == .cli and config._launch.single_instance_cli != null and
+                std.mem.startsWith(u8, text, "--single-instance=")) self.explicit_cli = self.single;
         }
         if (stepSets(config, refused, text, location, .@"gtk-single-instance"))
             self.alias = .{ .candidate = .{ .location = location, .theme = theme }, .detect = setsDetect(text) };
@@ -676,7 +680,7 @@ const SingleInstance = struct {
     /// The step whose value both keys hold, or null when `finalize` worked it
     /// out from `detect`.
     fn decided(self: SingleInstance) ?Candidate {
-        if (self.single) |set| if (!set.detect) return set.candidate;
+        if (self.explicit_cli orelse self.single) |set| if (!set.detect) return set.candidate;
         if (self.alias) |set| if (!set.detect) return set.candidate;
         return null;
     }
@@ -1269,6 +1273,30 @@ test "origin: a value no step set is derived when it differs from the default" {
     try std.testing.expectEqual(Origin{ .derived = .automatic }, of(&cfg, .@"font-size", &defaults));
     // Without a default config to compare with, it reads as the default.
     try std.testing.expect(of(&cfg, .@"font-size", null) == .default);
+}
+
+test "origin: desktop compatibility does not replace an explicit launch option" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "alias.conf", .data = "gtk-single-instance = false\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "config", alloc);
+    defer alloc.free(path);
+    const included_path = try tmp.dir.realPathFileAlloc(std.testing.io, "alias.conf", alloc);
+    defer alloc.free(included_path);
+    for ([_]bool{ false, true }) |detect| {
+        var cfg = try loadWithArgs(alloc, tmp.dir, path, "config-file = alias.conf\n", &.{
+            if (detect) "--single-instance=detect" else "--single-instance=true",
+            "--gtk-single-instance=desktop",
+        });
+        defer cfg.deinit();
+        try std.testing.expectEqual(if (detect) Config.GtkSingleInstance.false else Config.GtkSingleInstance.true, cfg.@"single-instance");
+        for ([_]Key{ .@"single-instance", .@"gtk-single-instance" }) |key| {
+            const origin = of(&cfg, key, null);
+            if (detect) try expectFile(origin, included_path, 1, .included) else try std.testing.expectEqual(Origin{ .cli = 0 }, origin);
+        }
+    }
 }
 
 test "origin: single-instance and its alias gtk-single-instance name the step finalize took both values from, with or without a theme" {

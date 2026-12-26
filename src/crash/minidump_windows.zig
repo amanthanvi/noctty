@@ -133,7 +133,7 @@ pub fn deinit() void {
 }
 
 fn unhandledExceptionFilter(info: *windows.EXCEPTION_POINTERS) callconv(.winapi) c_long {
-    if (!claimDump(windows.GetCurrentThreadId(), win32_sys.Sleep)) return callPreviousFilter(info);
+    if (!claimDump(windows.GetCurrentThreadId(), win32_sys.GetTickCount64, win32_sys.Sleep)) return callPreviousFilter(info);
     defer writer.store(0, .seq_cst);
 
     writeMinidump(info) catch |err| {
@@ -146,11 +146,14 @@ fn unhandledExceptionFilter(info: *windows.EXCEPTION_POINTERS) callconv(.winapi)
 /// Whether this thread writes the dump. False when another one is at it, once
 /// that is done: returning from the filter ends the process, and an unfinished
 /// dump with it. A fault of the writer itself has nothing to wait for.
-fn claimDump(thread: windows.DWORD, comptime sleep: anytype) bool {
+fn claimDump(thread: windows.DWORD, comptime now: anytype, comptime sleep: anytype) bool {
     const owner = writer.cmpxchgStrong(0, thread, .seq_cst, .seq_cst) orelse return true;
-    var waited_ms: u32 = 0;
-    while (owner != thread and writer.load(.seq_cst) == owner and waited_ms < dump_wait_ms) : (waited_ms += 10) {
-        sleep(10);
+    if (owner == thread) return false;
+    const start = now();
+    while (writer.load(.seq_cst) == owner) {
+        const elapsed = now() -% start;
+        if (elapsed >= dump_wait_ms) break;
+        sleep(@intCast(@min(10, dump_wait_ms - elapsed)));
     }
     return false;
 }
@@ -162,18 +165,32 @@ fn callPreviousFilter(info: *windows.EXCEPTION_POINTERS) c_long {
 
 test "another faulting thread waits for the dump being written" {
     const Writing = struct {
+        var time: u64 = 0;
+        var last: windows.DWORD = 0;
+        fn now() u64 {
+            return time;
+        }
+        fn delayed(ms: windows.DWORD) void {
+            last = ms;
+            time += if (time == 0) @as(u64, dump_wait_ms - 3) else ms;
+        }
         fn finish(_: windows.DWORD) void {
             writer.store(0, .seq_cst);
         }
     };
 
     defer writer.store(0, .seq_cst);
-    try std.testing.expect(claimDump(1, Writing.finish));
+    try std.testing.expect(claimDump(1, Writing.now, Writing.finish));
     // A recursive fault cannot wait on itself. A different thread has to
     // wait, but must not start a second dump after the first one finishes.
-    try std.testing.expect(!claimDump(1, Writing.finish));
+    try std.testing.expect(!claimDump(1, Writing.now, Writing.finish));
     try std.testing.expectEqual(@as(windows.DWORD, 1), writer.load(.seq_cst));
-    try std.testing.expect(!claimDump(2, Writing.finish));
+    // A descheduled waiter wakes only three milliseconds before the limit.
+    Writing.time = 0;
+    try std.testing.expect(!claimDump(2, Writing.now, Writing.delayed));
+    try std.testing.expectEqual(@as(windows.DWORD, 3), Writing.last);
+    try std.testing.expectEqual(@as(u64, dump_wait_ms), Writing.time);
+    try std.testing.expect(!claimDump(2, Writing.now, Writing.finish));
     try std.testing.expectEqual(@as(windows.DWORD, 0), writer.load(.seq_cst));
 }
 

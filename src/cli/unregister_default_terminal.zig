@@ -56,7 +56,7 @@ pub fn run(alloc: std.mem.Allocator) !u8 {
     } else if (result.class_removed) {
         stdout.writeAll("Removed noctty's COM registration; no terminal selection needed restoration.\n") catch {};
     } else {
-        stdout.writeAll("noctty was already unregistered; no registry values changed.\n") catch {};
+        stdout.writeAll("No noctty COM classes were removed. The default terminal selection was unchanged.\n") catch {};
     }
     stdout.flush() catch {};
     return 0;

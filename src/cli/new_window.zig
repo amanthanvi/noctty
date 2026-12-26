@@ -463,21 +463,24 @@ test "automation-new-window cli maps layout usage errors to one and other failur
     const Hook = struct {
         var failure: ?anyerror = null;
 
-        fn perform(_: Allocator, _: apprt.ipc.Target, _: ?[][:0]const u8, timeout_ms: u64) anyerror!bool {
+        fn perform(_: Allocator, _: apprt.ipc.Target, forwarded: ?[][:0]const u8, timeout_ms: u64) anyerror!bool {
             try testing.expectEqual(@as(u64, 10_000), timeout_ms);
+            const ipc = @import("../apprt/win32/ipc_server.zig");
+            const layout = try ipc.scanLaunchLayoutIpcArgument(forwarded);
+            if (layout == .name) try @import("../apprt/win32_ipc.zig").validateLaunchLayoutName(layout.name);
             if (failure) |err| return err;
             return false;
         }
     };
 
-    for ([_]struct { ?anyerror, u8 }{
-        .{ null, 5 },
-        .{ error.IPCFailed, 5 },
-        .{ error.MixedLaunchLayoutArguments, 1 },
-        .{ error.InvalidAutomationAction, 1 },
+    for ([_]struct { ?anyerror, u8, []const u8 }{
+        .{ null, 5, "--working-directory=." },
+        .{ error.IPCFailed, 5, "--launch-layout=Project" },
+        .{ null, 1, "--launch-layout=Project --title=other" },
+        .{ null, 1, "--launch-layout=" },
     }) |case| {
         Hook.failure = case[0];
-        var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, "--working-directory=.");
+        var iter = try std.process.Args.IteratorGeneral(.{}).init(testing.allocator, case[2]);
         defer iter.deinit();
 
         var stderr_buf = std.Io.Writer.Allocating.init(testing.allocator);
