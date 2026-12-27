@@ -81,8 +81,14 @@ const scheme_url_branch =
     "(?:" ++ ipv6_url_pattern ++ "|" ++ scheme_url_chars ++ "+" ++ optional_bracketed_word_suffix ++ ")+" ++
     no_trailing_punctuation;
 
+// In foo/$VAR/bar, a match starting inside "foo" could also start one
+// character earlier. Only try the start of the word or the search offset
+// (\G), so we skip positions inside a run of word characters. Test the
+// required first character before the boundary to conserve the retry
+// budget on whitespace. The two assertions consume nothing, so an
+// atomic choice avoids retrying the same prefix if both succeed.
 const rooted_or_relative_path_prefix =
-    \\(?:\.\.\/|\.\/|(?<!\w)~\/|(?:[\w][\w\-.]*\/)*(?<!\w)\$[A-Za-z_]\w*\/|\.[\w][\w\-.]*\/|(?<![\w~\/])\/(?!\/))
+    \\(?:\.\.\/|\.\/|(?<!\w)~\/|(?:(?=[\w])(?>(?<![\w])|\G)[\w][\w\-.]*\/)*(?<!\w)\$[A-Za-z_]\w*\/|\.[\w][\w\-.]*\/|(?<![\w~\/])\/(?!\/))
 ;
 
 // Branch 2: Absolute paths and dot-relative paths (/, ./, ../).
@@ -103,13 +109,21 @@ const rooted_or_relative_path_branch =
     ")";
 
 // Branch 3: Bare relative paths such as src/config/url.zig.
+//
+// Reject impossible starts before looking ahead for a dot. An unbounded
+// lookbehind such as `(?<!\$\d*)` walks back to the start of the text.
+// A digit already fails the word check. Keep that check separate from
+// the dollar check. Oniguruma treats ² as a word character in \w but
+// not in [\w]. Match the spelling of the first path character in each
+// lookahead and in the check for a redundant start before $VAR above.
 const bare_relative_path_prefix =
-    \\(?<!\$\d*)(?<!\w)[\w][\w\-.]*\/
+    \\(?=[\w])(?<!\w)(?<!\$)
 ;
 
 const bare_relative_path_branch =
-    bare_dotted_path_lookahead ++
     bare_relative_path_prefix ++
+    bare_dotted_path_lookahead ++
+    "[\\w][\\w\\-.]*\\/" ++
     path_chars ++ "+" ++
     no_trailing_path_punctuation;
 
@@ -207,9 +221,10 @@ const windows_unc_path =
     win_unc_root ++ win_path_tail;
 
 // `dir\file.ext` needs a dot, like the bare POSIX branch, so that `a\b` in
-// prose is not a path.
+// prose is not a path. Check the first word character before scanning
+// for the dot, just as for bare POSIX paths.
 const win_relative_prefix =
-    \\(?<![\w.\\/])\.\.?\\|(?<![\w.~\\/:-])(?=[^\x00-\x20<>:"|?*;]*\.)\w[\w\-.]*\\
+    \\(?<![\w.\\/])\.\.?\\|(?=\w)(?<![\w.~\\/:-])(?=[^\x00-\x20<>:"|?*;]*\.)\w[\w\-.]*\\
 ;
 
 const windows_relative_path =
@@ -543,6 +558,11 @@ test "url regex" {
             .expect = "foo/$BAR/baz",
         },
         .{
+            // The preceding ² cannot start a directory segment.
+            .input = "$²foo/$VAR/bar",
+            .expect = "foo/$VAR/bar",
+        },
+        .{
             .input = ".foo/bar/$VAR",
             .expect = ".foo/bar/$VAR",
         },
@@ -665,6 +685,17 @@ test "url regex" {
         try testing.expectEqualStrings(case.expect, match);
     }
 
+    // A search can resume inside a word. The prefix before $VAR still
+    // belongs to the match, even with a word character before the offset.
+    {
+        const text = "xfoo/$VAR/bar";
+        var region: oni.Region = .{};
+        defer region.deinit();
+        const start = try re.searchAdvanced(text, 1, text.len, &region, .{});
+        try testing.expectEqual(@as(usize, 1), start);
+        try testing.expectEqualStrings("foo/$VAR/bar", text[start..@intCast(region.ends()[0])]);
+    }
+
     const no_match_cases = [_][]const u8{
         // bare relative paths without any dot should not match as file paths
         "input/output",
@@ -673,6 +704,8 @@ test "url regex" {
         "$10/bar",
         "$10/$20",
         "$10/bar.txt",
+        // The bare prefix must still reject a preceding word character.
+        "$²j1/a.b",
         // comma should not let dot detection look past it
         "foo/bar,baz.txt",
         // $VAR should not match mid-word
@@ -843,4 +876,33 @@ test "url regex Windows paths" {
             return err;
         };
     }
+}
+
+test "url regex finds a link after a directory listing within the retry budget" {
+    const testing = std.testing;
+    try oni.testing.ensureInit();
+    var re = try oni.Regex.init(regex, .{}, oni.Encoding.utf8, oni.Syntax.default, null);
+    defer re.deinit();
+
+    // Words with a dot further along.
+    const link = "https://example.com/docs/page";
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    while (buf.items.len < 12_000) try buf.appendSlice(
+        testing.allocator,
+        "-rw-r--r-- 1 user group 18234 Mar 14 09:26 report-2026.03.14.txt\n",
+    );
+    try buf.appendSlice(testing.allocator, link);
+    const text = buf.items;
+
+    // A retry cap makes the check independent of machine speed.
+    var match_param = try oni.MatchParam.init();
+    defer match_param.deinit();
+    try match_param.setRetryLimitInSearch(100 * text.len);
+
+    var region = try re.searchWithParam(text, .{}, &match_param);
+    defer region.deinit();
+    const start: usize = @intCast(region.starts()[0]);
+    const end: usize = @intCast(region.ends()[0]);
+    try testing.expectEqualStrings(link, text[start..end]);
 }
