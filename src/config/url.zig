@@ -83,10 +83,12 @@ const scheme_url_branch =
 
 // In foo/$VAR/bar, a match starting inside "foo" could also start one
 // character earlier. Only try the start of the word or the search offset
-// (\G), so a long word without a slash is scanned once. Later segments
-// always start after a slash. Keep the separate boundary check for $VAR.
+// (\G), so we skip positions inside a run of word characters. Test the
+// required first character before the boundary to conserve the retry
+// budget on whitespace. The two assertions consume nothing, so an
+// atomic choice avoids retrying the same prefix if both succeed.
 const rooted_or_relative_path_prefix =
-    \\(?:\.\.\/|\.\/|(?<!\w)~\/|(?:(?:(?<!\w)|\G)[\w][\w\-.]*\/)*(?<!\w)\$[A-Za-z_]\w*\/|\.[\w][\w\-.]*\/|(?<![\w~\/])\/(?!\/))
+    \\(?:\.\.\/|\.\/|(?<!\w)~\/|(?:(?=\w)(?>(?<!\w)|\G)[\w][\w\-.]*\/)*(?<!\w)\$[A-Za-z_]\w*\/|\.[\w][\w\-.]*\/|(?<![\w~\/])\/(?!\/))
 ;
 
 // Branch 2: Absolute paths and dot-relative paths (/, ./, ../).
@@ -110,9 +112,10 @@ const rooted_or_relative_path_branch =
 //
 // Reject impossible starts before looking ahead for a dot. An unbounded
 // lookbehind such as `(?<!\$\d*)` walks back to the start of the text.
-// `$12/a.b` needs no `\d*` because a preceding digit already fails `(?<!\w)`.
+// In `$12/a.b`, the same one-character check excludes both the dollar
+// and any preceding digit, since a digit is a word character.
 const bare_relative_path_prefix =
-    \\(?<!\$)(?<!\w)
+    \\(?=\w)(?<![\w$])
 ;
 
 const bare_relative_path_branch =
@@ -216,9 +219,10 @@ const windows_unc_path =
     win_unc_root ++ win_path_tail;
 
 // `dir\file.ext` needs a dot, like the bare POSIX branch, so that `a\b` in
-// prose is not a path.
+// prose is not a path. Check the first word character before scanning
+// for the dot, just as for bare POSIX paths.
 const win_relative_prefix =
-    \\(?<![\w.\\/])\.\.?\\|(?<![\w.~\\/:-])(?=[^\x00-\x20<>:"|?*;]*\.)\w[\w\-.]*\\
+    \\(?<![\w.\\/])\.\.?\\|(?=\w)(?<![\w.~\\/:-])(?=[^\x00-\x20<>:"|?*;]*\.)\w[\w\-.]*\\
 ;
 
 const windows_relative_path =
