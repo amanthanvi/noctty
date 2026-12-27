@@ -1,5 +1,7 @@
 const std = @import("std");
 const semantic_output = @import("../terminal/semantic_output.zig");
+const simd = @import("../simd/main.zig");
+const unicode = @import("../unicode/main.zig");
 
 /// Fixed-memory capture of semantic terminal output produced by one PTY read
 /// batch. This is owned and driven by StreamHandler while the terminal mutex is
@@ -32,6 +34,64 @@ pub const SemanticOutputCapture = struct {
         self.active = interested;
         self.omitted_after = false;
         self.reset_at = null;
+    }
+
+    /// Whether text printed now is still recorded.
+    pub inline fn recording(self: *const SemanticOutputCapture) bool {
+        return self.active and !self.omitted_after;
+    }
+
+    /// Which codepoints of a printed run the terminal commits as they came:
+    /// none, ASCII, or every one that has a width.
+    pub const Unchanged = enum { none, ascii, unicode };
+
+    /// The codepoints `stage` took from a run and their encoded length.
+    pub const Staged = struct { codepoints: usize = 0, bytes: usize = 0 };
+
+    /// Encode the start of a printed run behind the captured bytes. It is not
+    /// captured until `keep`, because printing it can still fail. This stops
+    /// at a codepoint that is not `unchanged` or may not fit, which the caller
+    /// prints and records on its own.
+    pub fn stage(self: *SemanticOutputCapture, cps: []const u32, unchanged: Unchanged) Staged {
+        var staged: Staged = .{};
+        if (unchanged == .none) return staged;
+        const room = self.bytes[self.len..];
+        while (true) {
+            const before = staged.codepoints;
+            const ascii = copyAscii(room[staged.bytes..], cps[staged.codepoints..]);
+            staged.codepoints += ascii;
+            staged.bytes += ascii;
+            if (unchanged == .ascii) return staged;
+            while (staged.codepoints < cps.len and room.len - staged.bytes >= 4) {
+                const cp: u21 = @intCast(cps[staged.codepoints]);
+                if (cp < 0x80 or unicode.table.get(cp).width == 0) break;
+                staged.bytes += std.unicode.utf8Encode(cp, room[staged.bytes..][0..4]) catch break;
+                staged.codepoints += 1;
+            }
+            if (staged.codepoints == before or staged.codepoints == cps.len) return staged;
+        }
+    }
+
+    /// Capture what `stage` encoded, once the terminal has printed it.
+    pub fn keep(self: *SemanticOutputCapture, staged: Staged) void {
+        self.len += staged.bytes;
+    }
+
+    /// Copy the ASCII prefix of `cps` that fits and return its length.
+    fn copyAscii(out: []u8, cps: []const u32) usize {
+        const len = @min(out.len, cps.len);
+        var i: usize = 0;
+        if (simd.lanes(u32)) |lanes| {
+            const V = @Vector(lanes, u32);
+            const end: V = @splat(0x80);
+            while (i + lanes <= len) : (i += lanes) {
+                const v: V = cps[i..][0..lanes].*;
+                if (@reduce(.Or, v >= end)) break;
+                out[i..][0..lanes].* = @as(@Vector(lanes, u8), @truncate(v));
+            }
+        }
+        while (i < len and cps[i] < 0x80) : (i += 1) out[i] = @intCast(cps[i]);
+        return i;
     }
 
     pub fn recordPrint(self: *SemanticOutputCapture, cp: u21) void {

@@ -94,7 +94,8 @@ Each item names an area file and the paths and symbols its entries cover.
   `CSI >4;0m`, `CSI ?5522l`; cmd's PROMPT: `buildCmdPrompt`,
   `cmd_prompt_prefix`).
 - [terminal-core.md](terminal-core.md): `src/terminal/` (VT
-  parser limits, `PageList` and its page serials (`page_serial_epoch`,
+  parser limits, `Terminal.printSliceFill` and REP after a failed wrap,
+  `PageList` and its page serials (`page_serial_epoch`,
   `nodeIsValid`, the source renewal in `PageList.split`; the cursor page a
   resize holds, `resize_cursor_page`, and `discardResizeCursorPage`),
   `PageList.Node`'s
@@ -521,7 +522,10 @@ Each item names an area file and the paths and symbols its entries cover.
   identity and refcounts, BSTR and VARIANT ownership, `events.zig`); terminal
   text (`win32_terminal_accessibility.zig`, TextPattern, ScrollIntoView, the
   echo queue, and the output transport that feeds it:
-  `TerminalOutputTransport` in `apprt/surface.zig`; the viewport a range's
+  `TerminalOutputTransport` in `apprt/surface.zig`, and the capture behind it:
+  `termio/semantic_output_capture.zig`, `StreamHandler.printSlice` and
+  `printSliceCaptured`;
+  the viewport a range's
   `GetBoundingRectangles` reads: `terminalAccessibilityViewport`'s try-lock in
   `src/apprt/win32.zig`, `handleViewportRefresh`, `providerViewport`), palette and tab-list
   UIA (a tab's name: `uiaName` and `Key.sameUiaName` in
