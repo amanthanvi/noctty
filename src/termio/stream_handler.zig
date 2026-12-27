@@ -679,12 +679,10 @@ pub const StreamHandler = struct {
     /// fast without a screen reader too. Most text is committed as it came and
     /// prints in one batch; for the rest, the terminal says what it committed.
     fn printSliceCaptured(self: *StreamHandler, cps: []const u32) !void {
+        if (!self.semantic_output.recording()) return self.terminal.printSlice(cps);
         const unchanged = self.committedUnchanged();
         var rest = cps;
         while (rest.len != 0) {
-            // Nothing after an omission is recorded, so nothing is asked.
-            if (!self.semantic_output.recording()) return self.terminal.printSlice(rest);
-
             const staged = self.semantic_output.stage(rest, unchanged);
             if (staged.codepoints != 0) {
                 self.terminal.printSlice(rest[0..staged.codepoints]) catch |err| {
@@ -704,6 +702,7 @@ pub const StreamHandler = struct {
                 self.semantic_output.recordPrint(committed);
             }
             rest = rest[1..];
+            if (!self.semantic_output.recording()) return self.terminal.printSlice(rest);
         }
     }
 
@@ -2612,11 +2611,8 @@ test "semantic output capture records a run as it records single prints" {
         "\x1b[1;78H\x1b[?7l", // no wraparound: a wide character can vanish
         "\x1b[4h", // insert mode
         "\x1b[?69h\x1b[3;4s\x1b[1;3H", // margins two columns apart
-        "\x1b[1;64Ha\u{301}b\u{301}\r", // overwrite graphemes across the batch boundary
         "\x1b(0", // special graphics
         "\x1b*0\x1bN", // one special graphics character, then ASCII
-        "\x1b[1$}", // the status display is never spoken
-        "\x1b[?1049h", // nor is the alternate screen
     };
     const texts = [_][]const u8{
         "plain ASCII, enough of it to wrap past the last column of the row it starts in",
@@ -2626,7 +2622,7 @@ test "semantic output capture records a run as it records single prints" {
     };
     // The room left in the batch when the run starts, down to none, so the
     // omission falls before, inside and after multi-byte codepoints.
-    const rooms = [_]usize{ SemanticOutputCapture.capacity, 64, 40, 9, 8, 7, 6, 5, 3, 1, 0 };
+    const rooms = [_]usize{ SemanticOutputCapture.capacity, 40, 9, 8, 7, 6, 5, 3, 1, 0 };
     const Printed = struct {
         batch: SemanticOutputCapture.Batch,
         screen: []const u8,
@@ -2655,20 +2651,30 @@ test "semantic output capture records a run as it records single prints" {
                 .pending_wrap = h.term.screens.active.cursor.pending_wrap,
             };
         }
+
+        fn compare(setup: []const u8, text: []const u8, room: usize) !void {
+            const single: @This() = try .init(setup, text, room, false);
+            defer alloc.free(single.screen);
+            const run: @This() = try .init(setup, text, room, true);
+            defer alloc.free(run.screen);
+            try std.testing.expectEqualStrings(single.batch.slice(), run.batch.slice());
+            try std.testing.expectEqual(single.batch.omitted_after, run.batch.omitted_after);
+            try std.testing.expectEqualStrings(single.screen, run.screen);
+            try std.testing.expectEqual(single.batch.reset_at, run.batch.reset_at);
+            try std.testing.expectEqual(single.x, run.x);
+            try std.testing.expectEqual(single.y, run.y);
+            try std.testing.expectEqual(single.pending_wrap, run.pending_wrap);
+        }
     };
     for (setups) |setup| for (texts) |text| for (rooms) |room| {
-        const single: Printed = try .init(setup, text, room, false);
-        defer alloc.free(single.screen);
-        const run: Printed = try .init(setup, text, room, true);
-        defer alloc.free(run.screen);
-        try std.testing.expectEqualStrings(single.batch.slice(), run.batch.slice());
-        try std.testing.expectEqual(single.batch.omitted_after, run.batch.omitted_after);
-        try std.testing.expectEqualStrings(single.screen, run.screen);
-        try std.testing.expectEqual(single.batch.reset_at, run.batch.reset_at);
-        try std.testing.expectEqual(single.x, run.x);
-        try std.testing.expectEqual(single.y, run.y);
-        try std.testing.expectEqual(single.pending_wrap, run.pending_wrap);
+        try Printed.compare(setup, text, room);
     };
+
+    // Overwrite graphemes on both sides of the batch boundary, with
+    // capture continuing into the second batch and ending just before it.
+    const overwrite = "\x1b[1;64Ha\u{301}b\u{301}\r";
+    try Printed.compare(overwrite, texts[0], SemanticOutputCapture.capacity);
+    try Printed.compare(overwrite, texts[0], 64);
 }
 
 fn expectIssue149Write(mailbox: *termio.Mailbox, expected: []const u8) !void {

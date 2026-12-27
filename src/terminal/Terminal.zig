@@ -903,6 +903,10 @@ inline fn printSliceStoreRun(
     }
 }
 
+inline fn printSliceNeedsCleanup(cell: *const Cell) bool {
+    return cell.wide != .narrow or cell.hasGrapheme() or cell.hyperlink;
+}
+
 /// The row-filling portion of the printSlice fast path, specialized by
 /// width class. The first codepoint must already be validated by the
 /// caller (printSliceFast).
@@ -914,6 +918,11 @@ fn printSliceFill(
     allow_unicode: bool,
 ) !usize {
     const screen: *Screen = self.screens.active;
+    // A complex destination needs a scalar print. Reject it before
+    // scanning the input widths, especially for CJK over CJK. When a
+    // wrap is pending the cursor still points at the previous cell.
+    if (!screen.cursor.pending_wrap and printSliceNeedsCleanup(screen.cursor.page_cell)) return 0;
+
     const charset_table: ?[]const u16 = switch (screen.charset.charsets.get(screen.charset.gl)) {
         .utf8, .ascii => null,
         else => |set| charsets.table(set),
@@ -991,6 +1000,10 @@ fn printSliceFill(
 
     var printed: usize = 0;
     outer: while (printed < run_len) {
+        // Scalar print remembers the input for REP before either wrap.
+        // Preserve it even if allocating the next row fails.
+        errdefer self.previous_char = @intCast(cps[printed]);
+
         // If we're soft-wrapping, handle that first so that our cursor
         // is in the row/column that will receive the next codepoint.
         if (screen.cursor.pending_wrap) try self.printWrap();
@@ -1214,10 +1227,7 @@ fn printSliceFill(
             // data, hyperlinks) falls back to print().
             const general_count: usize = cells_per_cp;
             for (0..general_count) |offset| {
-                const cell = &cells[k + offset];
-                if (cell.wide != .narrow or
-                    cell.hasGrapheme() or
-                    cell.hyperlink) break :fill;
+                if (printSliceNeedsCleanup(&cells[k + offset])) break :fill;
             }
             for (0..general_count) |offset| {
                 const cell = &cells[k + offset];
@@ -16096,6 +16106,27 @@ test "Terminal: printRepeat no previous character" {
         defer testing.allocator.free(str);
         try testing.expectEqualStrings("", str);
     }
+}
+
+test "Terminal: printSlice preserves REP after a failed wrap" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const alloc = failing.allocator();
+    var t = try init(testing.io, alloc, .{ .cols = 80, .rows = 3 });
+    defer t.deinit(alloc);
+
+    // Fill the last page so wrapping at the bottom needs a fresh node.
+    const tail = t.screens.active.pages.pages.last.?;
+    t.setCursorPos(t.rows, t.cols);
+    while (tail.rows() < tail.capacity().rows) try t.index();
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, t.printSlice(&.{ 'A', 'B' }));
+    failing.fail_index = std.math.maxInt(usize);
+
+    // Scalar print remembers B before trying to wrap. A subsequent REP
+    // must print B even though only A reached the screen.
+    t.setCursorPos(1, 1);
+    try t.printRepeat(1);
+    try testing.expectEqual(@as(u21, 'B'), t.screens.active.cursorCellLeft(1).codepoint());
 }
 
 test "Terminal: printSlice simple ascii" {
