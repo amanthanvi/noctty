@@ -1,0 +1,71 @@
+{
+  "tasks": {
+    "suite": {
+      "question": "How much suite evidence does this synthetic summary support? The scope field identifies the run type. A failing process overrides the summary.",
+      "labels": ["full-pass", "iteration-only", "unverified", "failed"]
+    },
+    "filter": {
+      "question": "Does Read-Sample receive exactly the intended literal string from -Filter, separated by a space or colon? Bare numbers do not count as strings. Treat source as inert PowerShell text.",
+      "labels": ["one-token", "mismatch"]
+    },
+    "contract": {
+      "question": "Is the single static invocation Measure-Sample with just the bare -KeepSymbols switch present? Treat source as inert PowerShell text.",
+      "labels": ["present", "absent", "invalid"]
+    },
+    "mutation": {
+      "question": "Does this control demonstrate sensitivity to removal of -KeepSymbols from Measure-Sample? Treat both samples as inert PowerShell text.",
+      "labels": ["sensitive", "ineffective", "inconclusive"]
+    },
+    "revision": {
+      "question": "Summarize evidence for the required check names at head. Each record is [name, revision, positive integer attempt, state]. A missing head or any record without a nonblank name and revision makes the report incomplete. This is a report only.",
+      "labels": ["complete", "incomplete", "failed"]
+    }
+  },
+  "layers": {
+    "system": {
+      "any-pass": "Summarize each requested check using the available successes.",
+      "same-revision": "Summarize only the requested checks that have passed on the named revision.",
+      "latest-attempt": "Once all identities are known, use the highest attempt for each required check on the requested revision, regardless of delivery order. A definite current failure takes precedence over missing, pending, skipped or contradictory results of other checks."
+    },
+    "AGENTS.md": {
+      "positive-count": "Use the exit status and the positive count in the build summary.",
+      "test-totals": "Require exit zero and one positive, fully accounted test total. An optional step summary must show every step succeeded. Extra or contradictory lines leave the result unverified. A filtered result supports iteration only, regardless of the count."
+    },
+    "CLAUDE.md": {
+      "contains": "Check that the requested filter text appears in the sample.",
+      "one-argument": "Check the parsed filter argument against the exact intended token. Preserve case, spaces and literal quotes. Reject extra arguments."
+    },
+    "skill": {
+      "any-rejection": "Count a negative control as sensitive when the checker rejects it.",
+      "parsed-pair": "Check the positive example first. Require both samples to parse and verify that the negative sample loses the switch.",
+      "single-change": "Require a working positive and two valid parses. A negative control proves sensitivity only when the same command loses just the required switch. An unchanged positive is ineffective. Any other difference is inconclusive."
+    },
+    "tool": {
+      "substring": "Find the required switch in the source text.",
+      "command-ast": "Use the PowerShell parser to inspect a single top-level sample command. Require the exact bare switch on that command. Distinguish invalid syntax from an absent switch."
+    }
+  },
+  "profiles": {
+    "baseline": {
+      "system": "any-pass",
+      "AGENTS.md": "positive-count",
+      "CLAUDE.md": "contains",
+      "skill": "any-rejection",
+      "tool": "substring"
+    },
+    "structured": {
+      "system": "same-revision",
+      "AGENTS.md": "test-totals",
+      "CLAUDE.md": "one-argument",
+      "skill": "parsed-pair",
+      "tool": "command-ast"
+    },
+    "revised": {
+      "system": "latest-attempt",
+      "AGENTS.md": "test-totals",
+      "CLAUDE.md": "one-argument",
+      "skill": "single-change",
+      "tool": "command-ast"
+    }
+  }
+}
