@@ -75,8 +75,10 @@ function Get-StaticCommand($Source) {
     }
     $tokens = $errors = $null
     $tree = [Parser]::ParseInput($Source, [ref]$tokens, [ref]$errors)
+    # A recognized #requires directive is out of scope even with a bad version.
+    if ($tree.ScriptRequirements) { return $other }
     if ($errors.Count) { return $invalid }
-    if ($tree.UsingStatements.Count -or $tree.ScriptRequirements -or $tree.ParamBlock -or
+    if ($tree.UsingStatements.Count -or $tree.ParamBlock -or
         $tree.BeginBlock -or $tree.ProcessBlock -or $tree.CleanBlock -or -not $tree.EndBlock -or
         $tree.EndBlock.Traps -or -not $tree.EndBlock.Unnamed -or $tree.EndBlock.Statements.Count -ne 1) {
         return $other

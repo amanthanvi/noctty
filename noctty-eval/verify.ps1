@@ -13,11 +13,16 @@ $reports = @{}
 foreach ($variant in $profiles.get_Keys()) {
     $json = & $runner -Variant $variant -AsJson
     $code = $LASTEXITCODE
-    $report = ConvertFrom-Json -InputObject $json -AsHashtable
-    if (-not $digest.Equals($report.casesSha256) -or -not 'offline-rules'.Equals($report.source) -or
+    $report = ConvertFrom-OfflineJson $json
+    # A preview may use edited cases, but every profile must see the same inputs.
+    if ($reports.Count -eq 0) { $runDigest = $report.casesSha256 }
+    if (-not $runDigest.Equals($report.casesSha256) -or -not 'offline-rules'.Equals($report.source) -or
+        -not $variant.Equals($report.variant) -or
         $report.total -ne $cases.Count -or $report.results.Count -ne $cases.Count -or
-        $report.correct -ne $profiles[$variant] -or
         $code -ne [int]($report.correct -lt $report.total)) {
+        throw "Inconsistent comparison report for $variant"
+    }
+    if (-not $Table -and (-not $digest.Equals($runDigest) -or $report.correct -ne $profiles[$variant])) {
         throw "Frozen comparison changed for $variant"
     }
     $reports[$variant] = $report.results
@@ -27,10 +32,14 @@ $rows = for ($i = 0; $i -lt $reports.revised.Count; $i++) {
     $a = $reports.baseline[$i]
     $b = $reports.structured[$i]
     $c = $reports.revised[$i]
-    if (-not $a.id.Equals($c.id) -or -not $b.id.Equals($c.id) -or
-        -not $a.expected.Equals($c.expected) -or -not $b.expected.Equals($c.expected) -or
-        ($a.correct -and -not $b.correct) -or -not $c.correct) {
-        throw 'Misaligned cases or a regression between profiles'
+    foreach ($result in $a, $b, $c) {
+        if (-not $cases[$i].id.Equals($result.id) -or -not $cases[$i].task.Equals($result.task) -or
+            -not $cases[$i].expect.Equals($result.expected)) {
+            throw "Misaligned comparison at row $($i + 1)"
+        }
+    }
+    if (-not $Table -and (($a.correct -and -not $b.correct) -or -not $c.correct)) {
+        throw "Regression between profiles for $($c.id)"
     }
     [pscustomobject][ordered]@{
         task = $c.task; id = $c.id; expected = $c.expected
@@ -96,6 +105,7 @@ Assert-OfflineVerdict contract @{ source="Measure-Sample -KeepSymbols`n" } absen
 Assert-OfflineVerdict contract @{ source=@('Measure-Sample','-KeepSymbols') } invalid
 Assert-OfflineVerdict contract @{ source='Measure-Sample -KeepSymbols # requires symbols (release)' } present
 Assert-OfflineVerdict contract @{ source='Measure-Sample -KeepSymbols #requires -Version 7' } absent
+Assert-OfflineVerdict contract @{ source='Measure-Sample -KeepSymbols #requires -Version invalid' } absent
 Assert-OfflineVerdict contract @{ source='Measure-Sample -KeepSymbols <#requires symbols#>' } present
 Assert-OfflineVerdict contract @{ source="Measure-Sample -KeepSymbols 'unfinished #requires" } invalid
 Assert-OfflineVerdict contract @{ source='Measure-Sample <# note #>; using namespace Example' } absent
