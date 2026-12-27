@@ -88,7 +88,7 @@ const scheme_url_branch =
 // budget on whitespace. The two assertions consume nothing, so an
 // atomic choice avoids retrying the same prefix if both succeed.
 const rooted_or_relative_path_prefix =
-    \\(?:\.\.\/|\.\/|(?<!\w)~\/|(?:(?=\w)(?>(?<!\w)|\G)[\w][\w\-.]*\/)*(?<!\w)\$[A-Za-z_]\w*\/|\.[\w][\w\-.]*\/|(?<![\w~\/])\/(?!\/))
+    \\(?:\.\.\/|\.\/|(?<!\w)~\/|(?:(?=[\w])(?>(?<![\w])|\G)[\w][\w\-.]*\/)*(?<!\w)\$[A-Za-z_]\w*\/|\.[\w][\w\-.]*\/|(?<![\w~\/])\/(?!\/))
 ;
 
 // Branch 2: Absolute paths and dot-relative paths (/, ./, ../).
@@ -112,10 +112,12 @@ const rooted_or_relative_path_branch =
 //
 // Reject impossible starts before looking ahead for a dot. An unbounded
 // lookbehind such as `(?<!\$\d*)` walks back to the start of the text.
-// In `$12/a.b`, the same one-character check excludes both the dollar
-// and any preceding digit, since a digit is a word character.
+// A digit already fails the word check. Keep that check separate from
+// the dollar check. Oniguruma treats ² as a word character in \w but
+// not in [\w]. Match the spelling of the first path character in each
+// lookahead and in the check for a redundant start before $VAR above.
 const bare_relative_path_prefix =
-    \\(?=\w)(?<![\w$])
+    \\(?=[\w])(?<!\w)(?<!\$)
 ;
 
 const bare_relative_path_branch =
@@ -556,6 +558,11 @@ test "url regex" {
             .expect = "foo/$BAR/baz",
         },
         .{
+            // The preceding ² cannot start a directory segment.
+            .input = "$²foo/$VAR/bar",
+            .expect = "foo/$VAR/bar",
+        },
+        .{
             .input = ".foo/bar/$VAR",
             .expect = ".foo/bar/$VAR",
         },
@@ -697,6 +704,8 @@ test "url regex" {
         "$10/bar",
         "$10/$20",
         "$10/bar.txt",
+        // The bare prefix must still reject a preceding word character.
+        "$²j1/a.b",
         // comma should not let dot detection look past it
         "foo/bar,baz.txt",
         // $VAR should not match mid-word
