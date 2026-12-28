@@ -197,28 +197,28 @@ pub const Catalog = struct {
         const selected = themes[0..selected_len];
         if (selected.len == 0) return 0;
         if (selected.len > self.item_storage.len - self.count) return error.StorageTooSmall;
-        for (selected, 0..) |theme, index| {
+        // Stage rows beyond count so each name is hashed once. Keep
+        // staged rows out of lookups until the whole prefix succeeds.
+        for (selected, self.count..) |theme, index| {
             const id = stableStringId(.theme, theme.name);
             if (self.containsId(id)) return error.DuplicateStableId;
             if (!theme.enabled and (theme.disabled_reason == null or theme.disabled_reason.?.len == 0)) {
                 return error.DisabledReasonMissing;
             }
-            for (selected[0..index]) |previous| {
-                if (stableStringId(.theme, previous.name).eql(id)) return error.DuplicateStableId;
+            for (self.item_storage[self.count..index]) |previous| {
+                if (previous.id.eql(id)) return error.DuplicateStableId;
             }
-        }
-        for (selected) |theme| {
-            self.item_storage[self.count] = .{
-                .id = stableStringId(.theme, theme.name),
+            self.item_storage[index] = .{
+                .id = id,
                 .title = theme.display_name orelse theme.name,
                 .subtitle = theme.description,
                 .keywords = "theme appearance colors",
                 .enabled = theme.enabled,
                 .disabled_reason = theme.disabled_reason,
             };
-            self.payload_storage[self.count] = .{ .theme = theme.name };
-            self.count += 1;
+            self.payload_storage[index] = .{ .theme = theme.name };
         }
+        self.count += selected.len;
         return selected.len;
     }
 
@@ -561,6 +561,34 @@ test "bounded theme append keeps deterministic prefix under storage pressure" {
 
     const gamma_results = catalog.rank("%gamma", .{}, &ranked_storage);
     try std.testing.expectEqual(@as(usize, 0), gamma_results.len);
+}
+
+test "failed theme batches preserve prior results and reject staged payloads" {
+    var items: [4]Item = undefined;
+    var payloads: [4]Payload = undefined;
+    var catalog = try Catalog.init(&items, &payloads);
+    try catalog.appendThemes(&.{.{ .name = "First" }});
+    var ranked: [1]Ranked = undefined;
+    const first = catalog.rank("%first", .{}, &ranked)[0];
+
+    const second: ThemeEntry = .{ .name = "Second" };
+    // Existing IDs win over a missing reason. For duplicates within
+    // this batch, the missing reason is reported first.
+    try std.testing.expectError(error.DuplicateStableId, catalog.appendThemes(&.{
+        second, .{ .name = "First", .enabled = false },
+    }));
+    try std.testing.expectError(error.DisabledReasonMissing, catalog.appendThemes(&.{
+        second, .{ .name = "Second", .enabled = false },
+    }));
+    try std.testing.expectError(error.DuplicateStableId, catalog.appendThemes(&.{ second, .{ .name = "Third" }, second }));
+    try std.testing.expectEqual(1, catalog.items().len);
+    try std.testing.expectEqualStrings("First", catalog.payloadFor(first).?.theme);
+    try std.testing.expect(catalog.payloadById(stableStringId(.theme, second.name)) == null);
+
+    const other: ThemeEntry = .{ .name = "Other" };
+    try std.testing.expectEqual(1, try catalog.appendThemesBounded(&.{ other, other }, 1));
+    try std.testing.expectEqualStrings("Other", catalog.items()[1].title);
+    try std.testing.expectEqualStrings("Other", catalog.payloadById(stableStringId(.theme, other.name)).?.theme);
 }
 
 test "named layout palette entries preserve launch identity" {
