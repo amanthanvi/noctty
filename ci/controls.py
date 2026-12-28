@@ -459,7 +459,7 @@ APPENDING = frozenset((1, 6, 7, 8, 9, 10, 11, 12, 14, 19, 20, 22, 34, 38, 85, 86
 #                                                   token-stream, evidence and
 #                                                   structure shapes, each appended
 OVERLAY_KINDS = {}
-QUICK_CONTROLS = frozenset((81, 82, 191, 192, 633, 634, 635, *range(880, 887), *range(889, 896)))
+QUICK_CONTROLS = frozenset((81, 82, 191, 192, 633, 634, 635, *range(880, 887), *range(889, 900)))
 
 
 def want(n):
@@ -4615,6 +4615,31 @@ if want(892): results.append(jobs_control("892-a-workflow-change-selects-both-se
     [".github/workflows/thread-gate-selftest.yml"], "full appending"))
 if want(893): results.append(jobs_control("893-a-nested-ci-input-selects-both-self-test-jobs",
     ["ci/inputs/example.tsv"], "full appending"))
+# What neither long job reads selects the quick controls alone, and never hides a file one of them does read.
+if want(896): results.append(jobs_control("896-the-live-residue-allowance-selects-neither-long-job",
+    ["ci/residue-allow.tsv", "ci/README.md", "src/Surface.zig"], "quick"))
+if want(897): results.append(jobs_control("897-test-yml-selects-neither-long-job",
+    [".github/workflows/test.yml"], "quick"))
+if want(898): results.append(jobs_control("898-an-unread-file-beside-a-tool-still-selects-both-jobs",
+    ["ci/residue-allow.tsv", "ci/zigtok.py"], "full appending"))
+
+
+def unread_control(tag):
+    """selftest_jobs.py's UNREAD names no file the self-test reads: none of INSTALL, the fixture or the live inputs."""
+    ns = {"__name__": "selftest_jobs"}
+    exec(open(os.path.join(here, "selftest_jobs.py"), encoding="utf-8").read(), ns)
+    read = sorted(p_ for p_ in ns["UNREAD"] if p_[3:] in INSTALL or p_[3:] == "role-runs.tsv"
+                  or p_.startswith("ci/fixture/") or ns["appending_only"](p_))
+    ok = bool(ns["UNREAD"]) and not read
+    with open(os.path.join(logdir, tag + ".txt"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"## UNREAD: {len(ns['UNREAD'])} files; read by a long job: {read}\n"
+                 f"CONTROL {'AS EXPECTED' if ok else 'UNEXPECTED'}\n")
+    line = f"{tag}: {len(ns['UNREAD'])} unread files, {len(read)} read; {'AS EXPECTED' if ok else 'UNEXPECTED'}"
+    print(line)
+    return ok, line
+
+
+if want(899): results.append(unread_control("899-no-file-a-long-job-reads-is-listed-as-unread"))
 
 results = [r.result() if hasattr(r, "result") else r for r in results]
 POOL.shutdown()

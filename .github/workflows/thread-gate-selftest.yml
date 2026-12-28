@@ -7,7 +7,6 @@ on:
   pull_request:
     paths:
       - "ci/**"
-      - ".github/workflows/test.yml"
       - ".github/workflows/thread-gate-selftest.yml"
 
 permissions:
