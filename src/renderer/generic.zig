@@ -3301,6 +3301,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
             } else null;
 
+            var font_cache: font.SharedGrid.FrameCache = .{ .grid = self.font_grid };
             for (
                 0..,
                 row_raws[0..row_len],
@@ -3325,6 +3326,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 dirty.* = false;
 
                 self.rebuildRow(
+                    &font_cache,
                     y,
                     row,
                     cells,
@@ -3511,6 +3513,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         fn rebuildRow(
             self: *Self,
+            font_cache: *font.SharedGrid.FrameCache,
             y: terminal.size.CellCountInt,
             row: terminal.page.Row,
             cells: *std.MultiArrayList(terminal.RenderState.Cell),
@@ -3573,6 +3576,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             };
             run_iter_opts.applyBreakConfig(self.config.font_shaping_break);
             var run_iter = self.font_shaper.runIterator(run_iter_opts);
+            run_iter.font_cache = font_cache;
             var shaper_run: ?font.shape.TextRun = try run_iter.next(self.alloc);
             var shaper_cells: ?[]const font.shape.Cell = null;
             var shaper_cells_i: usize = 0;
@@ -3868,6 +3872,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         shaper_cells_i += 1;
                     }) {
                         self.addGlyph(
+                            font_cache,
                             @intCast(x),
                             @intCast(y),
                             state.cols,
@@ -4006,6 +4011,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         // Add a glyph to the specified cell.
         fn addGlyph(
             self: *Self,
+            font_cache: *font.SharedGrid.FrameCache,
             x: terminal.size.CellCountInt,
             y: terminal.size.CellCountInt,
             cols: usize,
@@ -4019,7 +4025,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const cp = cell.codepoint();
 
             // Render
-            const render = try self.font_grid.renderGlyph(
+            const render = try font_cache.renderGlyph(
                 self.alloc,
                 shaper_run.font_index,
                 shaper_cell.glyph_index,
