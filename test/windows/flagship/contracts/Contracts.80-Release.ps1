@@ -64,6 +64,32 @@ $releaseWorkflowSha256 =
     '7a8baca1e8f6056678afe2f855fb1aa461251ebf24cd36f69f37af4d6937fe98'
 $readinessWorkflowSha256 =
     'bf1577cdad936c2b73ca7e20e20c07b4e184367dc6ec48afea87b78ee08019ba'
+# Compare the step and action pins here, before anything uses them. From then on each name holds
+# the current text's digest, so a stale pin is reported once and the mutations below still run.
+$releasePreflightActionSha256 = Resolve-ReviewedDigest $releasePreflightActionText $releasePreflightActionSha256 $releasePreflightAction
+$releasePreflightActionStepSha256 = Resolve-ReviewedDigest $releasePreflightStep $releasePreflightActionStepSha256 `
+    "$releasePreflightAction :: Validate release configuration"
+$releasePreflightScriptSha256 = Resolve-ReviewedDigest (Get-YamlLiteralRunScript -Content $releasePreflightStep -Source $releasePreflightAction) `
+    $releasePreflightScriptSha256 "$releasePreflightAction :: Validate release configuration :: run"
+$releaseTestRunGateStepSha256 = Resolve-ReviewedDigest $releaseTestRunGateStep $releaseTestRunGateStepSha256 `
+    "$releaseWorkflow :: Require successful Test workflow for release SHA"
+$releaseTestRunGateScriptSha256 = Resolve-ReviewedDigest (Get-YamlLiteralRunScript -Content $releaseTestRunGateStep -Source $releaseWorkflow) `
+    $releaseTestRunGateScriptSha256 "$releaseWorkflow :: Require successful Test workflow for release SHA :: run"
+$releasePreflightStepSha256 = Resolve-ReviewedDigest $releasePreflightInvocationStep $releasePreflightStepSha256 "$releaseWorkflow :: Release preflight"
+$readinessPreflightStepSha256 = Resolve-ReviewedDigest $readinessPreflightInvocationStep $readinessPreflightStepSha256 `
+    "$readinessWorkflow :: Validate release configuration"
+# Control: another text records one failure with both digests and the place its pin is written.
+$reviewedFailures = $script:ContractFailures
+try {
+    Initialize-ContractFailureCollection
+    $reviewedControl = Resolve-ReviewedDigest 'another text' $readinessWorkflowSha256 'the control'
+    $reviewedCount = @($script:ContractFailures).Count
+    $reviewedDetail = @($script:ContractFailures).Detail -join '|'
+}
+finally { $script:ContractFailures = $reviewedFailures }
+if ($reviewedCount -ne 1 -or $reviewedDetail -notlike "pinned $readinessWorkflowSha256*found  $reviewedControl*in Contracts.80-Release.ps1:*") {
+    throw "A stale pin is not reported with its values and its place: '$reviewedDetail'"
+}
 # Full-file pins deliberately make every workflow edit a semantic-review event,
 # including triggers, permissions, inherited job metadata, and unprotected steps.
 foreach ($workflow in @(
@@ -197,10 +223,7 @@ $protectedWorkflowSpecs = @(
     }
 )
 foreach ($spec in $protectedWorkflowSpecs) {
-    if ((Get-CanonicalTextSha256 -Text $spec.Content) -cne
-        $spec.ExpectedSha256) {
-        throw "Protected workflow changed: $($spec.Context)"
-    }
+    $spec.ExpectedSha256 = Resolve-ReviewedDigest $spec.Content $spec.ExpectedSha256 $spec.Context
     $canonicalWorkflow = ConvertTo-CanonicalText -Text $spec.Content
     foreach ($mutation in $spec.Mutations) {
         if (@([regex]::Matches(
@@ -236,12 +259,6 @@ foreach ($spec in $protectedWorkflowSpecs) {
             }
         }
     }
-}
-if ((Get-CanonicalTextSha256 -Text $releasePreflightActionText) -cne
-    $releasePreflightActionSha256 -or
-    (Get-CanonicalTextSha256 -Text $releasePreflightStep) -cne
-    $releasePreflightActionStepSha256) {
-    throw "Protected release preflight action changed: $releasePreflightAction"
 }
 $protectedStepEnvelopeSpecs = @(
     [pscustomobject]@{
@@ -344,11 +361,6 @@ $protectedStepEnvelopeSpecs = @(
     }
 )
 foreach ($spec in $protectedStepEnvelopeSpecs) {
-    if (-not (Test-YamlStepEnvelopeDigest `
-        -StepText $spec.StepText `
-        -ExpectedSha256 $spec.ExpectedSha256)) {
-        throw "Protected workflow step envelope changed: $($spec.Context)"
-    }
     $canonicalStep = ConvertTo-CanonicalText -Text $spec.StepText
     $nameLine = "      - name: $($spec.Name)"
     $mutations = @(
@@ -930,12 +942,13 @@ $protectedReleaseScriptSpecs = @(
             '$result = Invoke-WinGetCreateUpdate -InstallerUrlArgs $installerUrlArgs'
     }
 )
+# Probes below run some of these scripts, so a script that was not reviewed ends the fragment here.
+$unreviewedScripts = @($protectedReleaseScriptSpecs | Where-Object {
+    (Resolve-ReviewedDigest $_.Content $_.ExpectedSha256 $_.Context) -cne $_.ExpectedSha256
+})
+if ($unreviewedScripts.Count -ne 0) { return }
 foreach ($spec in $protectedReleaseScriptSpecs) {
     $canonicalScript = ConvertTo-CanonicalText -Text $spec.Content
-    if ((Get-CanonicalTextSha256 -Text $canonicalScript) -cne
-        $spec.ExpectedSha256) {
-        throw "Protected release script changed: $($spec.Context)"
-    }
     if (@([regex]::Matches(
         $canonicalScript,
         [regex]::Escape($spec.CriticalStatement)

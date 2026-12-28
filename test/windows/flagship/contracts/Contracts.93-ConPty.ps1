@@ -2,6 +2,8 @@
 $windowsPackageBuilder = Join-Path $repoRoot 'scripts\build-package-windows.ps1'
 $conptyRedistHelper = Join-Path $repoRoot 'scripts\conpty-redist.ps1'
 $conptyRedistPin = Join-Path $repoRoot 'dist\windows\conpty-redist.json'
+$releaseArtifactVerifier = Join-Path $repoRoot 'scripts\release-verify-artifacts.ps1'
+$releaseDefenderScanner = Join-Path $repoRoot 'scripts\release-scan-defender.ps1'
 $conptyRuntime = Join-Path $repoRoot 'src\pty.zig'
 $diagnosticBundle = Join-Path $repoRoot 'src\cli\diagnostic_bundle.zig'
 $conptyRedistHelperText = Get-Content -LiteralPath $conptyRedistHelper -Raw
@@ -440,8 +442,8 @@ if ($conptyRedistHelperErrors.Count -ne 0) {
 }
 $conptyRedistHelperSha256 =
     '365826625d6969feaa0f6a292825a8655057e191407e8ef72d1434805bac68b2'
-if ((Get-CanonicalTextSha256 -Text $conptyRedistHelperText) -cne $conptyRedistHelperSha256) {
-    throw 'ConPTY redistributable helper changed without a contract review.'
+if ((Resolve-ReviewedDigest $conptyRedistHelperText $conptyRedistHelperSha256 $conptyRedistHelper) -cne $conptyRedistHelperSha256) {
+    return
 }
 
 $conptyPin = Get-Content -LiteralPath $conptyRedistPin -Raw | ConvertFrom-Json

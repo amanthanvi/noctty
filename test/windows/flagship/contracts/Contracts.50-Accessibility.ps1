@@ -2588,7 +2588,8 @@ foreach ($pin in $focusProviderPins) {
     }
 }
 
-$timeoutFunctions = @($resolutionSourceAsts[0].Ast.FindAll({
+$timeoutLibAst = [System.Management.Automation.Language.Parser]::ParseInput($interactiveWin11LibText, [ref]$null, [ref]$null)
+$timeoutFunctions = @($timeoutLibAst.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
         $node.Name -eq 'Get-InteractiveWin11MessageTimeoutMs'
