@@ -18,22 +18,25 @@ and independent compiled jobs (`tests`, `bench`, `build`, `renderer-smoke`,
 `cross-arm64`, libghostty-vt, ConPTY probes, portable smoke), and
 `windows-arm64.yml` splits its tests from its package build. On a pull request
 a `changes` job lists the changed files, and a change that touches only files
-no compiled job reads (docs, the site, release and check scripts, harnesses
-the `checks` job runs) skips the compiled jobs with a job-level `if:`. A skipped
-job reports success, so no required check is left pending, and the gate jobs
+no compiled job reads (docs, the site, release and check scripts, `ci/`, Nix
+files, harnesses the `checks` job runs) skips the compiled jobs with a job-level
+`if:`. `docs/windows.md` runs only the unit tests that read it. A skipped job
+reports success, so no required check is left pending, and the gate jobs
 (`Windows Build And Tests`, `Native Windows ARM64 Tests`) fail when a needed job
-did not succeed or a job ran against its flag. The table of skippable files is
-an allowlist: a file it does not name runs everything. Push, schedule and manual
-runs always run everything.
+did not succeed or a job ran against its flag. The table is an allowlist: a file
+it does not name runs everything. Push, schedule and manual runs always run
+everything.
 
 The test checks fixed cases and the table against the repository: every rule
 must match a tracked file; every repository path a Zig source names in a string
-literal must run all compiled jobs (a Zig unit test reads
-`scripts/package-windows.ps1`, so that script is not "script-only"); and every
-file reachable from the scripts a compiled job runs, through dot-sourcing and
-`Join-Path`, must keep that job. The reachability scan reads quoted file names
-and repo paths, so a script that builds a path at run time is not followed; add
-such a file to the table by hand.
+literal must run the jobs that read it (a Zig unit test reads
+`scripts/package-windows.ps1`, so that script is not "script-only"); no compiled
+source may contain the bare name of a file the table keeps from the Zig jobs (a
+path can be joined from parts); and every file reachable from the
+scripts a compiled job runs, through dot-sourcing and `Join-Path`, must keep
+that job. The reachability scan reads quoted file names and repo paths, so a
+script that builds a path at run time is not followed; add such a file to the
+table by hand.
 
 ```powershell
 pwsh -NoProfile -File .\ci-scripts.ps1
