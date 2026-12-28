@@ -26,7 +26,6 @@ pub const win32_recovery = @import("apprt/win32_recovery.zig");
 pub const win32_settings_transaction = @import("apprt/win32_settings_transaction.zig");
 pub const win32_universal_palette = @import("apprt/win32_universal_palette.zig");
 pub const win32_tab_drop_zones = @import("apprt/win32_tab_drop_zones.zig");
-pub const win32_compositor = @import("apprt/win32_compositor.zig");
 pub const win32_shell_menu = @import("apprt/win32_shell_menu.zig");
 pub const browser = @import("apprt/browser.zig");
 pub const embedded = none;
@@ -78,7 +77,6 @@ test {
     _ = win32_settings_transaction;
     _ = win32_universal_palette;
     _ = win32_tab_drop_zones;
-    _ = win32_compositor;
     _ = win32_shell;
     _ = win32_shell_menu;
 }

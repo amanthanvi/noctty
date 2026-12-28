@@ -13294,7 +13294,6 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 v.applyDpiChangeToVisibleSurfaces();
                 v.dpi_change_pending = false;
                 v.syncVisibleSurfaceCoreSizesFromClientRects();
-                v.app.resizeShellCompositorWindow(hwnd);
                 v.invalidateTopChromeText();
             }
             return 0;
@@ -13525,7 +13524,6 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                 }
                 runUiActionOrLog("window resize layout failed", v.layout());
                 v.scheduleCaptionUiaSync();
-                v.app.resizeShellCompositorWindow(hwnd);
                 if (size_kind == c.SIZE_MAXIMIZED or
                     (size_kind == c.SIZE_RESTORED and !v.is_live_resize.load(.acquire)))
                 {
@@ -13732,7 +13730,6 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
             if (host) |v| {
                 v.taskbarButtonLost();
                 v.destroyChildControls();
-                v.app.detachShellCompositorWindow(hwnd);
                 v.power_notifications.deinit();
                 v.hwnd = null;
             }

@@ -65,8 +65,7 @@ function Invoke-AutomationCli {
     # kill the script on the first poll before the tolerant retry could run.
     # Under PowerShell 7.3+ the equivalent hazard is
     # `$PSNativeCommandUseErrorActionPreference`, which also keys off 'Stop'.
-    # Relaxing the preference around just this call defuses both, and matches
-    # `interactive-win11-pr-smoke.ps1`.
+    # Relaxing the preference around just this call defuses both.
     $originalErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'

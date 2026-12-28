@@ -1,6 +1,6 @@
 // Attach to another process's console and report its input mode and screen
-// buffer geometry, for hidden-win11-herdr-mouse.ps1 and the PSReadLine phase
-// of hidden-win11-console-key-records.ps1. Started with no console of its own
+// buffer geometry, for the PSReadLine phase of
+// hidden-win11-console-key-records.ps1. Started with no console of its own
 // (CREATE_NO_WINDOW); writes to the file in argv[2] one line
 //   inputMode,bufferWidth,bufferHeight,windowLeft,windowTop,windowRight,windowBottom,outputMode
 // followed, when argv[3] is "dump", by the text of every row in the window;

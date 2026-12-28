@@ -10,6 +10,10 @@ load-bearing external claim carries a URL. The dated feasibility
 increment appended below records the later local experiment. Uncertainty
 is marked inline.
 
+The spike's code (`src/conpty_host.zig`, `test/windows/conpty-host-spike.ps1`)
+was removed on 2026-12-25. `1f9dd7642` is the last commit with it, including
+its Zig 0.17.1 port.
+
 ## Executive summary (verdict first)
 
 **Verdict: feasible-with-broker.** ConPTY sessions die with the process

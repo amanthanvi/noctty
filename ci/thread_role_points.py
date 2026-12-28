@@ -817,8 +817,8 @@ def main(argv):
             seen.add(p)
             todo.extend(t for t, in_test, in_block in files[p].imports() if follow(in_test, in_block))
         reach[art] = seen
-    # files the test exe reaches only through imports in test code (`conpty_host.zig`, rooted for its own tests):
-    # there only what a test calls is compiled, so an entry there counts only when a test of its file names its spawner
+    # files the test exe reaches only through imports in test code (rooted for their own tests): there only what a
+    # test calls is compiled, so an entry there counts only when a test of its file names its spawner
     # (an `if (builtin.is_test)` import, such as win32.zig's of test_support.zig, is no such root: the whole file
     # is the test build's)
     test_rooted = reach["test"] - reach["outside-test-blocks"]

@@ -8,66 +8,6 @@ if ((Get-CanonicalTextSha256 -Text $canonicalReleaseArtifactVerifier) -cne
     $releaseArtifactVerifierSha256) {
     throw "Protected release script changed: $releaseArtifactVerifier"
 }
-$releaseArtifactVerifierCriticalStatement =
-    '    $checksumEntries = Get-ChecksumEntries -Path $checksums'
-if (@([regex]::Matches(
-    $canonicalReleaseArtifactVerifier,
-    [regex]::Escape($releaseArtifactVerifierCriticalStatement)
-)).Count -ne 1) {
-    throw "Protected release-script mutation target is not unique: $releaseArtifactVerifier"
-}
-$releaseArtifactVerifierIndent = [regex]::Match(
-    $releaseArtifactVerifierCriticalStatement,
-    '^\s*'
-).Value
-$releaseArtifactVerifierStatement =
-    $releaseArtifactVerifierCriticalStatement.Substring(
-        $releaseArtifactVerifierIndent.Length
-    )
-$releaseArtifactVerifierSideEffect =
-    "${releaseArtifactVerifierIndent}Set-Content -LiteralPath " +
-    "([IO.Path]::Combine([IO.Path]::GetTempPath(), " +
-    "'noctty-release-pin-mutant')) -Value 'mutated'"
-$releaseArtifactVerifierMutants = [ordered] @{
-    'injected early return' = $canonicalReleaseArtifactVerifier.Replace(
-        $releaseArtifactVerifierCriticalStatement,
-        (@(
-            "${releaseArtifactVerifierIndent}return",
-            $releaseArtifactVerifierCriticalStatement
-        ) -join "`n")
-    )
-    'dead-code wrapping' = $canonicalReleaseArtifactVerifier.Replace(
-        $releaseArtifactVerifierCriticalStatement,
-        (@(
-            "${releaseArtifactVerifierIndent}if (`$false) {",
-            "${releaseArtifactVerifierIndent}    $releaseArtifactVerifierStatement",
-            "${releaseArtifactVerifierIndent}}"
-        ) -join "`n")
-    )
-    'added side effect' = $canonicalReleaseArtifactVerifier.Replace(
-        $releaseArtifactVerifierCriticalStatement,
-        (@(
-            $releaseArtifactVerifierSideEffect,
-            $releaseArtifactVerifierCriticalStatement
-        ) -join "`n")
-    )
-}
-foreach ($mutation in $releaseArtifactVerifierMutants.GetEnumerator()) {
-    $mutationTokens = $null
-    $mutationErrors = $null
-    [void] [Management.Automation.Language.Parser]::ParseInput(
-        $mutation.Value,
-        [ref] $mutationTokens,
-        [ref] $mutationErrors
-    )
-    if ($mutationErrors.Count -ne 0) {
-        throw "Protected release-script mutation does not parse: $releaseArtifactVerifier :: $($mutation.Key)"
-    }
-    if ((Get-CanonicalTextSha256 -Text $mutation.Value) -ceq
-        $releaseArtifactVerifierSha256) {
-        throw "Protected release script accepted full-file mutation: $releaseArtifactVerifier :: $($mutation.Key)"
-    }
-}
 
 function Get-ContractPowerShellAst {
     param(

@@ -17,7 +17,6 @@ comptime {
 }
 
 pub fn build(b: *std.Build) !void {
-    const oracle = try @import("src/differential_oracle_build.zig").configure(b);
     const BuildConfig = @import("src/build/Config.zig");
     const SharedDeps = @import("src/build/SharedDeps.zig");
     const GhosttyExe = @import("src/build/GhosttyExe.zig");
@@ -144,38 +143,6 @@ pub fn build(b: *std.Build) !void {
         try GhosttyExe.init(b, &config, &deps)
     else
         null;
-
-    if (exe) |app| {
-        // The oracle is not the app exe: its terminal core takes the app's
-        // build options with the runtime thread-role layer off, in every mode
-        // (PLAN.md §2.7's build scope).
-        var app_oracle = oracle;
-        app_oracle.build_options = deps.options;
-        try @import("src/differential_oracle_build.zig").add(b, app.exe, app_oracle);
-    }
-
-    // Standalone feasibility spike. This artifact is intentionally absent
-    // from the normal build and every product packaging path.
-    if (config.emit_conpty_host) {
-        const conpty_host = b.addExecutable(.{
-            .name = "conpty-host",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/conpty_host.zig"),
-                .target = config.target,
-                .optimize = config.optimize,
-                .strip = config.strip,
-                .omit_frame_pointer = config.strip,
-                .unwind_tables = if (config.strip) .none else .sync,
-            }),
-            .use_llvm = true,
-        });
-        conpty_host.subsystem = .console;
-        conpty_host.root_module.linkSystemLibrary("advapi32", .{});
-        // It shares the app's deps, but never the runtime thread-role layer.
-        const conpty_host_deps = deps.withoutThreadRoles();
-        _ = try conpty_host_deps.add(conpty_host);
-        b.installArtifact(conpty_host);
-    }
 
     // The modules exported for Zig consumers of libghostty-vt, made once:
     // they are named modules of this package, and Zig 0.17 refuses a second

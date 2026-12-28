@@ -243,8 +243,6 @@ const userProfileKeysChanged = win32.userProfileKeysChanged;
 const warnPortableIgnoredLocalData = win32.warnPortableIgnoredLocalData;
 const win32_aumid = @import("../win32_aumid.zig");
 const win32_bell = @import("../win32_bell.zig");
-const win32_compositor = @import("../win32_compositor.zig");
-const win32_compositor_native = @import("../win32_compositor_native.zig");
 const win32_config_problems = @import("config_problems.zig");
 const win32_elevation = @import("../win32_elevation.zig");
 const win32_jump_list = @import("../win32_jump_list.zig");
@@ -1169,11 +1167,6 @@ pub const App = struct {
     recovery_ready_resolved: bool = false,
     recovery_ready_retry: RecoveryReadyRetry = .{},
     recovery_safe_mode_notice: RecoverySafeModeNotice = .{},
-    /// Top-level shell composition only. Terminal child HWNDs retain their
-    /// existing WGL/SwapBuffers ownership regardless of this backend state.
-    shell_compositor_driver: win32_compositor_native.NativeDriver = undefined,
-    shell_compositor: win32_compositor.Backend = undefined,
-    shell_compositor_initialized: bool = false,
     shell_runtime: win32_shell.runtime.Runtime = undefined,
     shell_runtime_initialized: bool = false,
     /// Release builds warn about a shell/native divergence at most once per
@@ -1449,17 +1442,6 @@ pub const App = struct {
             .endSession = &settingsEndSessionThunk,
         });
         self.link_hover_tracker = win32_link_preview.HoverTracker.init();
-        // The D3D11/DirectComposition/DirectWrite shell compositor is not
-        // started: the backend gets no driver and no capability probe, so it
-        // stays in its fallback state and the attach, resize and render
-        // helpers below are no-ops. Building its device graph here put a
-        // hardware D3D11 device on the UI thread before the first window,
-        // and kept about 80 driver threads and tens of MB alive, for
-        // explicit banner text only (PKG-33). The device-graph code stays
-        // until the D3D11 renderer decision settles whether it is reused.
-        self.shell_compositor_driver = win32_compositor_native.NativeDriver.init(core_app.alloc);
-        self.shell_compositor = win32_compositor.Backend.init(.{}, null);
-        self.shell_compositor_initialized = true;
         self.shell_runtime = win32_shell.runtime.Runtime.init(core_app.alloc);
         self.shell_runtime_initialized = true;
 
@@ -2123,10 +2105,6 @@ pub const App = struct {
         if (self.shell_runtime_initialized) {
             self.shell_runtime.deinit();
             self.shell_runtime_initialized = false;
-        }
-        if (self.shell_compositor_initialized) {
-            self.shell_compositor.deinit();
-            self.shell_compositor_initialized = false;
         }
         // After destroyAllWindows: every Host has released its cloak-hook
         // reference by now, so no further callback can reach a freed App.
@@ -7739,24 +7717,17 @@ pub const App = struct {
             _ = sys.DestroyWindow(hwnd);
         };
 
-        self.attachShellCompositorWindow(hwnd);
-
         try self.registry.addHost(self.core_app.alloc, host);
         host_registered = true;
         errdefer {
             // Keep the registered Host and its GWLP_USERDATA alive through
-            // WM_DESTROY so the normal compositor-detach path can find it.
-            if (sys.DestroyWindow(hwnd) == 0) {
-                // If teardown itself fails, WM_DESTROY did not provide the
-                // normal detach. Do it explicitly before host deinit.
-                self.detachShellCompositorWindow(hwnd);
-            }
+            // WM_DESTROY, whose handler reads them.
+            _ = sys.DestroyWindow(hwnd);
             self.removeHost(host);
         }
         if (self.jump_list) |*jump_list| jump_list.scheduleIfStartupPending();
-        // After the compositor attach: the hidden window's style is put back
-        // over what `CreateWindowEx` gave it, and a copy is moved to where
-        // it will show.
+        // The hidden window's style is put back over what `CreateWindowEx`
+        // gave it, and a copy is moved to where it will show.
         try window_state.advance(host, .created);
 
         host.power_notifications = win32_power.Notifications.init(hwnd);
@@ -7767,119 +7738,6 @@ pub const App = struct {
         // and core initialization succeed, so a below-floor GPU reaches the
         // startup dialog without first flashing a blank window.
         return host;
-    }
-
-    fn attachShellCompositorWindow(self: *App, hwnd: HWND) void {
-        if (!self.shell_compositor_initialized) return;
-        self.shell_compositor.attachWindow(@intFromPtr(hwnd)) catch |err| switch (err) {
-            // The normal state: no driver was started, so no host has a target.
-            error.FallbackOnly => return,
-            error.DeviceLost => {
-                self.shell_compositor.recover() catch |recover_err| {
-                    log.warn("shell compositor recovery after attach failed err={}", .{recover_err});
-                    return;
-                };
-                self.shell_compositor.attachWindow(@intFromPtr(hwnd)) catch |retry_err| {
-                    log.warn("shell compositor attach retry failed err={}", .{retry_err});
-                    return;
-                };
-            },
-            else => {
-                log.warn("shell compositor attach unavailable err={}", .{err});
-                return;
-            },
-        };
-        self.commitShellCompositor();
-    }
-
-    pub fn detachShellCompositorWindow(self: *App, hwnd: HWND) void {
-        if (!self.shell_compositor_initialized) return;
-        self.shell_compositor.detachWindow(@intFromPtr(hwnd)) catch |err| switch (err) {
-            error.DeviceLost => {
-                self.shell_compositor.recover() catch |recover_err| {
-                    log.warn("shell compositor recovery before detach failed err={}", .{recover_err});
-                    return;
-                };
-                self.shell_compositor.detachWindow(@intFromPtr(hwnd)) catch |retry_err| {
-                    log.warn("shell compositor detach retry failed err={}", .{retry_err});
-                    return;
-                };
-            },
-            error.FallbackOnly, error.InvalidState => return,
-            else => {
-                log.warn("shell compositor detach failed err={}", .{err});
-                return;
-            },
-        };
-        if (self.shell_compositor.status().state == .active) self.commitShellCompositor();
-    }
-
-    pub fn resizeShellCompositorWindow(self: *App, hwnd: HWND) void {
-        if (!self.shell_compositor_initialized or
-            self.shell_compositor.status().state != .active) return;
-        const changed = self.shell_compositor_driver.resizeWindow(@intFromPtr(hwnd)) catch |err| switch (err) {
-            error.DeviceLost => {
-                self.shell_compositor.markDeviceLost();
-                self.shell_compositor.recover() catch |recover_err| {
-                    log.warn("shell compositor resize recovery failed err={}", .{recover_err});
-                    return;
-                };
-                const retry_changed = self.shell_compositor_driver.resizeWindow(@intFromPtr(hwnd)) catch |retry_err| {
-                    if (retry_err == error.DeviceLost) self.shell_compositor.markDeviceLost();
-                    log.warn("shell compositor resize retry failed err={}", .{retry_err});
-                    return;
-                };
-                if (retry_changed) self.commitShellCompositor();
-                return;
-            },
-            else => {
-                log.warn("shell compositor resize unavailable err={}", .{err});
-                return;
-            },
-        };
-        if (changed) self.commitShellCompositor();
-    }
-
-    fn commitShellCompositor(self: *App) void {
-        self.shell_compositor.commit() catch |err| switch (err) {
-            error.DeviceLost => {
-                self.shell_compositor.markDeviceLost();
-                self.shell_compositor.recover() catch |recover_err| {
-                    log.warn("shell compositor commit recovery failed err={}", .{recover_err});
-                    return;
-                };
-                if (self.shell_compositor.status().state == .active) {
-                    self.shell_compositor.commit() catch |retry_err| {
-                        log.warn("shell compositor commit retry failed err={}", .{retry_err});
-                    };
-                }
-            },
-            else => log.warn("shell compositor commit unavailable err={}", .{err}),
-        };
-    }
-
-    test "App.init leaves the shell compositor stopped so banners fall back to GDI" {
-        if (builtin.os.tag != .windows) return error.SkipZigTest;
-
-        var core = try CoreApp.create(std.testing.allocator);
-        defer core.destroy();
-
-        var app: App = undefined;
-        try app.init(core, .{});
-        defer app.terminate();
-
-        // Starting the native driver builds a hardware D3D11 device on the UI
-        // thread and attaches a DirectComposition target to every host.
-        try std.testing.expect(app.shell_compositor_initialized);
-        try std.testing.expect(!app.shell_compositor_driver.isStarted());
-        try std.testing.expectEqual(win32_compositor.State.fallback, app.shell_compositor.status().state);
-
-        // A host that appears now gets no target. The banner child paints
-        // itself with GDI (`Host.paintBanner`).
-        const hwnd: HWND = @ptrFromInt(0x1000);
-        app.attachShellCompositorWindow(hwnd);
-        try std.testing.expect(!app.shell_compositor.status().compositionActive());
-        try std.testing.expectEqual(@as(u32, 0), app.shell_compositor.status().active_target_count);
     }
 
     pub fn automationDefaultSurface(self: *App) ?*Surface {
@@ -9567,7 +9425,7 @@ pub const App = struct {
     fn discardUnusedHost(self: *App, host: *Host) void {
         host.shell_id = null;
         if (host.hwnd) |hwnd| {
-            if (sys.DestroyWindow(hwnd) == 0) self.detachShellCompositorWindow(hwnd);
+            _ = sys.DestroyWindow(hwnd);
         }
         self.removeHost(host);
     }
@@ -10129,7 +9987,7 @@ pub const App = struct {
             defer suppression.restore();
             const loaded = loaded: {
                 // Keep application build options out of the standalone WGL
-                // module (also imported by native compositor tests).
+                // module.
                 if (build_config.renderer_test_tools) {
                     const test_tools = struct {
                         extern "kernel32" fn GetEnvironmentVariableW(name: [*:0]const u16, buffer: [*]u16, size: u32) callconv(.winapi) u32;

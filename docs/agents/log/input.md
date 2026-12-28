@@ -3,6 +3,7 @@
 Dates descend; entries that share a date are not always newest first. A newer-dated entry, or an item under "Corrected in other files", overrides an older one on the same subject; when same-date entries disagree, the code decides. [README.md](README.md) indexes the area files and says how to add an entry.
 
 Corrected in other files:
+- 2026-10-15 "Default Latin letter bindings" (PKG-51): its "CI also builds `src/apprt/win32_compositor_native.zig` on its own", which kept `win32_clipboard_html.zig` from importing outside `src/apprt`, no longer holds; see the 2026-12-25 entry in test-harnesses.md on the raw `zig test` step.
 - 2026-11-08 CHAIN-CLOSE-UAF, "tab moves only reorder": `move_tab_to_new_window` moves its tab to another window, queued for the pump's next turn, so the pane stays in a live tab for the rest of the chain: review round 16 of the 2026-11-08 TEAROFF-01 entry in tabs-panes.md.
 - 2026-10-11 Win32 input mode, trap 11: a posted key, not only a posted click, is read with the user's live modifiers, so on a machine in use a posted F6 can arrive as Shift+F6 and match no binding; a harness binds each key it posts under every Shift, Ctrl and Alt chord: trap (4) of the 2026-11-18 SOAK-01 entry in test-harnesses.md.
 - 2026-10-11 Win32 input mode, trap 11: `GetAsyncKeyState` reads 0 from a desktop that is not the active one (its documentation), so the modifiers it advises sampling must be sampled from the user's desktop, not from a driver on the private desktop: item (8) of the 2026-11-08 tab tear-off harness entry in test-harnesses.md (round 5).

@@ -760,7 +760,7 @@ function Get-WorkloadSha256([string] $Name, [long] $ScrollbackLimitBytes, [int] 
 }
 
 # The settled value of a series of samples: done when the last $script:SettleSamples (10, 500 ms apart: about 4.5 s)
-# have private bytes within 0.5% and working set within 1% of their mean. Pure, so the contract can run it.
+# have private bytes within 0.5% and working set within 1% of their mean. Pure.
 function Test-Settled([object[]] $Samples) {
     if ($Samples.Count -lt $script:SettleSamples) { return $false }
     $last = @($Samples | Select-Object -Last $script:SettleSamples)

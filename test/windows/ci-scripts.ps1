@@ -36,14 +36,19 @@ if ($LASTEXITCODE -ne 0 -or $tracked.Count -eq 0) { throw 'git ls-files failed.'
 $trackedSet = [System.Collections.Generic.HashSet[string]]::new([string[]] $tracked, [System.StringComparer]::Ordinal)
 
 # --- Fixed cases ------------------------------------------------------------
-$allFlags = 'arm64_build,arm64_tests,bench,build,conpty_probes,cross_arm64,lib_vt,portable_smoke,renderer_smoke,tests'
+$allFlags = 'arm64_build,arm64_tests,bench,build,conpty_probes,cross_arm64,gui,lib_vt,portable_smoke,renderer_smoke,tests'
 $cases = @(
     @{ Name = 'docs only'; Paths = @('docs/status.md', 'AGENTS.md', 'docs/agents/log/conpty.md', 'CONTRIBUTING.md', 'plans/x.md'); Expect = '' }
     @{ Name = 'site only'; Paths = @('site/index.html', 'site/tests/a.test.mjs'); Expect = '' }
     @{ Name = 'release script only'; Paths = @('scripts/release-publish-github.ps1', 'scripts/verify-published-release.ps1'); Expect = '' }
     @{ Name = 'check script only'; Paths = @('scripts/check-site-copy.ps1'); Expect = '' }
-    @{ Name = 'a harness only'; Paths = @('test/windows/interactive-win11-undo.ps1', 'test/windows/flagship/contracts/Contracts.90-Workflows.ps1'); Expect = '' }
-    @{ Name = 'the shell integration test only'; Paths = @('test/windows/powershell-shell-integration.ps1'); Expect = '' }
+    @{ Name = 'a harness only'; Paths = @('test/windows/interactive-win11-undo.ps1', 'test/windows/flagship/contracts/Contracts.90-Workflows.ps1'); Expect = 'gui' }
+    @{ Name = 'a flagship contract only'; Paths = @('test/windows/flagship/contracts/Contracts.90-Workflows.ps1'); Expect = '' }
+    @{ Name = 'the shell integration test only'; Paths = @('test/windows/powershell-shell-integration.ps1'); Expect = 'gui' }
+    @{ Name = 'a native GUI fixture'; Paths = @('test/windows/fixtures/hidden-input.cs'); Expect = 'gui' }
+    @{ Name = 'the GUI suite scenario'; Paths = @('test/windows/flagship/scenarios/gui-hidden.json'); Expect = 'gui' }
+    @{ Name = 'the interactive window library'; Paths = @('scripts/interactive-win11-window-lib.ps1'); Expect = 'gui' }
+    @{ Name = 'the ignore rules the GUI build checks'; Paths = @('.gitignore'); Expect = 'gui' }
     @{ Name = 'a Zig source'; Paths = @('src/apprt/win32.zig'); Expect = $allFlags }
     @{ Name = 'a shell integration script is source'; Paths = @('src/shell-integration/powershell/integration.ps1'); Expect = $allFlags }
     @{ Name = 'a script the Zig tests read'; Paths = @('scripts/package-windows.ps1'); Expect = $allFlags }
@@ -57,7 +62,7 @@ $cases = @(
     @{ Name = 'the gate'; Paths = @('scripts/ci-gate.ps1'); Expect = $allFlags }
     @{ Name = 'the renderer harness'; Paths = @('test/windows/renderer/Invoke-RendererParity.ps1'); Expect = 'arm64_build,renderer_smoke' }
     @{ Name = 'the README'; Paths = @('README.md'); Expect = 'arm64_build,portable_smoke' }
-    @{ Name = 'the portable smoke harness'; Paths = @('test/windows/package-portable-cli.ps1', 'test/windows/cli-shell-command.ps1'); Expect = 'arm64_build,portable_smoke' }
+    @{ Name = 'the portable smoke harness'; Paths = @('test/windows/package-portable-cli.ps1', 'test/windows/cli-shell-command.ps1'); Expect = 'arm64_build,gui,portable_smoke' }
     @{ Name = 'a packaging-only script'; Paths = @('scripts/symbols-verification.ps1'); Expect = 'arm64_build,portable_smoke' }
     @{ Name = 'docs plus a Zig source'; Paths = @('docs/status.md', 'src/config/Config.zig'); Expect = $allFlags }
     @{ Name = 'the docs a unit test reads'; Paths = @('docs/windows.md'); Expect = $allFlags }
@@ -79,15 +84,15 @@ try {
     $env:GITHUB_OUTPUT = $outputFile
     & (Join-Path $repoRoot 'scripts\ci-changed-paths.ps1') -Paths @('docs/status.md') 6>$null | Out-Null
     $lines = @(Get-Content -LiteralPath $outputFile)
-    Assert-True ($lines -contains 'tests=false' -and $lines -contains 'arm64_build=false' -and $lines.Count -eq 10) 'A docs-only list must switch every compiled job off.'
+    Assert-True ($lines -contains 'tests=false' -and $lines -contains 'arm64_build=false' -and $lines -contains 'gui=false' -and $lines.Count -eq 11) 'A docs-only list must switch every compiled job off.'
     Remove-Item -LiteralPath $outputFile
     & (Join-Path $repoRoot 'scripts\ci-changed-paths.ps1') -EventName push 6>$null | Out-Null
     $lines = @(Get-Content -LiteralPath $outputFile)
-    Assert-True (($lines | Where-Object { $_ -like '*=true' }).Count -eq 10) 'A push must run every job.'
+    Assert-True (($lines | Where-Object { $_ -like '*=true' }).Count -eq 11) 'A push must run every job.'
     Remove-Item -LiteralPath $outputFile
     & (Join-Path $repoRoot 'scripts\ci-changed-paths.ps1') -EventName pull_request -BaseSha 'not-a-sha' -HeadSha 'not-a-sha' 3>$null 6>$null | Out-Null
     $lines = @(Get-Content -LiteralPath $outputFile)
-    Assert-True (($lines | Where-Object { $_ -like '*=true' }).Count -eq 10) 'An unreadable diff must run every job.'
+    Assert-True (($lines | Where-Object { $_ -like '*=true' }).Count -eq 11) 'An unreadable diff must run every job.'
 }
 finally {
     $env:GITHUB_OUTPUT = $null
@@ -107,7 +112,7 @@ if ($revisions.Count -eq 2) {
         Assert-True (@($warnings).Count -eq 0) "The real diff path must not fail open: $(@($warnings) -join '; ')"
         $summary = [System.IO.File]::ReadAllText($summaryFile)
         Assert-True ($summary -match '### Changed paths' -and $summary -match 'Compiled jobs: zig=') 'The job summary must be written.'
-        Assert-True ((@(Get-Content -LiteralPath $outputFile)).Count -eq 10) 'The real diff path must write all ten flags.'
+        Assert-True ((@(Get-Content -LiteralPath $outputFile)).Count -eq 11) 'The real diff path must write all eleven flags.'
         Assert-True ([System.IO.File]::ReadAllBytes($outputFile)[0] -ne 0xEF) 'GITHUB_OUTPUT must not start with a byte-order mark.'
     }
     finally {
@@ -170,56 +175,7 @@ Assert-True ($zigNamedFiles -gt 0) 'The Zig literal scan found nothing; the patt
 # --- Guard: files the compiled jobs run ------------------------------------
 # Follows every repository file a compiled job's scripts name, through
 # dot-sourcing and Join-Path, and requires each to keep the jobs that run it.
-function Get-ScriptReferences {
-    param([string] $RelativePath)
-
-    $full = Join-Path $repoRoot $RelativePath
-    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return @() }
-    $text = [System.IO.File]::ReadAllText($full)
-    $dir = ''
-    $slash = $RelativePath.LastIndexOf('/')
-    if ($slash -ge 0) { $dir = $RelativePath.Substring(0, $slash + 1) }
-    $found = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    $names = [System.Collections.Generic.List[string]]::new()
-    foreach ($m in [regex]::Matches($text, '[''"]([\w.\\/-]+\.(?:ps1|cmd|c|json|psd1|glsl))[''"]')) { $names.Add($m.Groups[1].Value) }
-    foreach ($m in [regex]::Matches($text, '(?<![\w.-])((?:scripts|test|dist|src)[/\\][\w./\\-]+\.(?:ps1|cmd|c|json|zig))')) { $names.Add($m.Groups[1].Value) }
-    foreach ($name in $names) {
-        $relative = $name.Replace('\', '/')
-        if ($relative.StartsWith('./')) { $relative = $relative.Substring(2) }
-        foreach ($candidate in @("$dir$relative", $relative)) {
-            if ($trackedSet.Contains($candidate)) { [void] $found.Add($candidate); break }
-        }
-    }
-    return @($found)
-}
-
-function Get-ScriptClosure {
-    param([string[]] $Roots)
-
-    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    $queue = [System.Collections.Generic.Queue[string]]::new()
-    foreach ($root in $Roots) { if ($trackedSet.Contains($root) -and $seen.Add($root)) { $queue.Enqueue($root) } }
-    while ($queue.Count -gt 0) {
-        $current = $queue.Dequeue()
-        if ($current -like '*.zig') { continue }   # the Zig side is the literal scan above
-        foreach ($next in (Get-ScriptReferences $current)) {
-            if ($seen.Add($next)) { $queue.Enqueue($next) }
-        }
-    }
-    return @($seen)
-}
-
-function Get-JobRoots {
-    param([string] $WorkflowPath, [string] $JobId)
-
-    $text = [System.IO.File]::ReadAllText((Join-Path $repoRoot $WorkflowPath))
-    $match = [regex]::Match($text, '(?ms)^  ' + [regex]::Escape($JobId) + ':\s*(?:#.*)?\r?\n.*?(?=^  \S[^\r\n]*:\s*(?:#.*)?$|\z)')
-    if (-not $match.Success) { throw "Workflow job not found: $JobId in $WorkflowPath" }
-    # A comment naming a script does not run it.
-    $code = ($match.Value -split '\r?\n' | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
-    $roots = foreach ($m in [regex]::Matches($code, '(?<![\w.-])(?:\./)?((?:scripts|test)/[\w./-]+\.(?:ps1|cmd))')) { $m.Groups[1].Value }
-    return @($roots | Select-Object -Unique)
-}
+. (Join-Path $repoRoot 'test\windows\ci-script-references.ps1')
 
 # job -> the classes that may run it (a class that needs less would skip it).
 $compiledJobs = @(
@@ -244,6 +200,38 @@ foreach ($job in $compiledJobs) {
     }
 }
 Assert-True ($closureFiles -gt 10) 'The script closure found almost nothing; the extraction is broken.'
+
+# The hidden-desktop GUI suite: every file its job can reach must set `gui`.
+function Get-GuiSelectionGaps {
+    param([string[]] $Roots)
+    return @(Get-ScriptClosure -Roots $Roots | Where-Object { -not (Get-CiJobSelection -ChangedPaths @($_)).gui })
+}
+# A mixed-case reference outside the GUI pattern must still reach both scans.
+$csFixture = 'test/windows/flagship/fixtures/HiddenInput.cs'
+$addedFixture = $scriptPaths.Add($csFixture)
+try {
+    $references = @(Get-ScriptReferences 'test/windows/gui-hidden-runner.ps1' 'Add-Type -Path (Join-Path $PSScriptRoot ''flagship\Fixtures\HiddenInput.CS'')')
+    Assert-True ($references -ccontains $csFixture) 'The shared scan lost the tracked spelling of a literal C# helper.'
+    Assert-True (-not (Get-CiJobSelection -ChangedPaths $references).gui) 'The control must exercise a path outside the GUI pattern.'
+    $scripts = @(Get-ScriptReferences 'test/windows/gui-hidden-runner.ps1' '".\FLAGSHIP\contracts\contracthelpers.PS1"')
+    Assert-True ($scripts -ccontains 'test/windows/flagship/contracts/ContractHelpers.ps1') 'The scan missed a mixed-case PowerShell dependency.'
+} finally { if ($addedFixture) { [void]$scriptPaths.Remove($csFixture) } }
+$guiRoots = @(Get-JobRoots -WorkflowPath '.github/workflows/gui-hidden.yml' -JobId 'suite')
+$guiFiles = @(Get-ScriptClosure -Roots $guiRoots)
+foreach ($roleFile in 'ci/role_compare3.py', 'ci/role-runs.tsv', 'ci/lock-inventory-threads.tsv', 'ci/role_supervisor.py') {
+    Assert-True ($guiFiles -ccontains $roleFile) "The GUI suite scan missed $roleFile."
+}
+$guiPlan = Get-Content -LiteralPath (Join-Path $repoRoot 'test\windows\gui-hidden-plan.json') -Raw | ConvertFrom-Json
+foreach ($leaf in $guiPlan.leaves) {
+    Assert-True ($guiFiles -ccontains $leaf.script) "The script closure of the GUI suite misses its leaf '$($leaf.script)'; the extraction is broken."
+}
+foreach ($file in (Get-GuiSelectionGaps -Roots $guiRoots)) {
+    Assert-True $false "The GUI suite runs or reads '$file', which `$script:CiGuiPattern in scripts/ci-changed-paths.ps1 does not select; a PR changing only that file would skip the suite."
+}
+# The control: interactive-win11-job.ps1 matches the pattern and runs a harness
+# under flagship/, which does not.
+$guiControlGaps = @(Get-GuiSelectionGaps -Roots @('test/windows/interactive-win11-job.ps1'))
+Assert-True ($guiControlGaps -ccontains 'test/windows/flagship/Invoke-InteractiveWin11.ps1' -and $guiControlGaps -cnotcontains 'test/windows/interactive-win11-job.ps1') 'The GUI reachability check must report a file outside the pattern that a selected script runs.'
 
 # --- The gate ---------------------------------------------------------------
 function New-Needs {

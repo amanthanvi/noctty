@@ -46,10 +46,10 @@ entry when the rule here is not enough.
   `scripts/interactive-win11-realinput.ps1` (`InteractiveWin11RealInput`),
   which window-lib loads only outside hosted mode and which throws if loaded
   there; a hosted leaf ends by checking that its type was never loaded.
-  Outside the suite's closure, `bench-windows.ps1`, `bench-frame-pacing.ps1`,
-  `gui-hosted-probe.ps1` and `interactive-win11-hints.ps1` keep their own
-  declarations, as do the leaf-local types until later offload PRs move
-  them. Screen capture stays behind `Save-StatefulScreenCapture`
+  Outside the suite's closure, `bench-windows.ps1`, `bench-frame-pacing.ps1`
+  and `interactive-win11-hints.ps1` keep their own declarations, as do the
+  leaf-local types until later offload PRs move them. Screen capture stays
+  behind `Save-StatefulScreenCapture`
   (test-harnesses.md: 2026-10-25 EVIDENCE-SCREENSHOT-PRIVACY-01). A
   hidden-desktop suite run, local or hosted, starts only a fresh portable
   copy, without `noctty.ico`, of the receipt-bound measurement build, with

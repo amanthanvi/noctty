@@ -16,18 +16,11 @@ configures and builds nothing), and searches every file under the local cache fo
 bytes. It prints the names of the files that hold it, never their contents, and exits 1 when any does.
 
 By default it configures the default build (which the app jobs build) and lib-vt
-(`-Demit-lib-vt=true`). CI runs it in the windows-lib-vt job, which builds lib-vt and the
-differential oracle (council H4). Not covered (council F9): the oracle's option set (`oracle
--Dvt-api=v140 -Dsimd=true -Doptimize=ReleaseFast -Dcpu=baseline -Dcustom-shaders=true`, the job's
-oracle step). The oracle's argument guard (`test/differential-oracle/build_args.py`) refuses any
-option outside its allowlist, so a configure-only `--print-configuration-path` run of that set fails
-before it writes anything (measured at 1B.5). Nor can a scan after the job's real oracle step stand
-in: the oracle's configure poisons its cache entry, and 0.17.1's Maker keeps that configuration file
-in `.zig-cache\tmp` only until a successful exit deletes it (the council's reading of `Maker.zig`, not
-measured). `--print-configuration-path` exits before that delete, which is why this script's own
-configures leave a file to scan. A configure only reaches the build-script code its options select,
-so the oracle's configure-time code (`src/differential_oracle_build.zig`, which Contracts.21 reads)
-is checked by source only.
+(`-Demit-lib-vt=true`). CI runs it in the windows-lib-vt job. 0.17.1's Maker deletes a poisoned
+configuration file after a successful build (read in `Maker.zig`, not measured), but
+`--print-configuration-path` exits before that, so these configures leave a file to scan. A
+configure only reaches the build-script code its options select; Contracts.21 checks the rest by
+source.
 
 Run it on a checkout whose local cache holds no configuration from a run without the sentinel (CI's
 fresh checkout), or give -CacheDir a fresh directory: a configure the cache already holds is not run

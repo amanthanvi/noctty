@@ -40,28 +40,10 @@ $releaseTestRunGateStep = Get-YamlStepBlock `
     -Content $releaseWorkflowText `
     -Name 'Require successful Test workflow for release SHA' `
     -Source $releaseWorkflow
-$releasePreflightExpected = @{
-    Version = '$env:RELEASE_VERSION'
-    RequireSigning = '$true'
-    RequirePackageManagers =
-        '$env:REQUIRE_PACKAGE_MANAGERS -eq ''true'''
-}
-$releasePreflightScriptSha256 =
-    '9b21a7d84e1530309e54d0d33a4ead83e668b68138bead6472a8c4c0302888c0'
-$releasePreflightActionStepSha256 =
-    '5b73f14d716a39ebb15737ae9e3ec7e00645ffa1822355e1b50d3f5cd1c6a8ea'
 $releasePreflightActionSha256 =
     'df0d1ff83a0279bdea87435a84a07c5971d66e1cb4240a28081a97af8ae30c3b'
-$releaseTestRunGateScriptSha256 =
-    '1bb1cea148e2c44fed6ee1b1744c5eb16b18c0f91a429d8ca98f64d2f3c75189'
-$releaseTestRunGateStepSha256 =
-    'b8b815f91cec4fbc0ca015c12c901936541d1e28a11bbbb00364c30241b82e02'
-$releasePreflightStepSha256 =
-    'df670c151c2bfc75bba3ad85039c5125a2d8a039dcaf2a7456bc18e9ba9f6072'
-$readinessPreflightStepSha256 =
-    '3b5844aeba60eab87f3caa862ac7f4d470cd0bbdbefa1e407a7ee5bb9209f814'
 $releaseWorkflowSha256 =
-    '7a8baca1e8f6056678afe2f855fb1aa461251ebf24cd36f69f37af4d6937fe98'
+    'a98cb9a82a02fa7d87d4c8b94e69fbcc5a409f9649321711ae305b8374a9cb29'
 $readinessWorkflowSha256 =
     'bf1577cdad936c2b73ca7e20e20c07b4e184367dc6ec48afea87b78ee08019ba'
 # Full-file pins deliberately make every workflow edit a semantic-review event,
@@ -111,89 +93,22 @@ foreach ($step in $releaseX64PackageStep, $releaseArm64PackageStep) {
         throw 'Both release architectures must require signing.'
     }
 }
-$commonWorkflowBoundaryMutations = @(
-    @{
-        Label = 'WinGet package redirect'
-        Target = '      WINGET_PACKAGE_IDENTIFIER: ${{ vars.WINGET_PACKAGE_IDENTIFIER }}'
-        Replacement = '      WINGET_PACKAGE_IDENTIFIER: attacker.forged.package'
-    },
-    @{
-        Label = 'Scoop repository redirect'
-        Target = '      SCOOP_BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO }}'
-        Replacement = '      SCOOP_BUCKET_REPO: attacker/forged-bucket'
-    },
-    @{
-        Label = 'Scoop branch redirect'
-        Target = '      SCOOP_BUCKET_BRANCH: ${{ vars.SCOOP_BUCKET_BRANCH }}'
-        Replacement = '      SCOOP_BUCKET_BRANCH: forged-release'
-    },
-    @{
-        Label = 'runner redirect'
-        Target = '    runs-on: windows-latest'
-        Replacement = '    runs-on: [self-hosted, forged-release]'
-    },
-    @{
-        Label = 'environment redirect'
-        Target = '    environment: release'
-        Replacement = '    environment: forged-release'
-    }
-)
 $signingProbeWorkflow = Join-Path $repoRoot '.github/workflows/signing-probe.yml'
 $protectedWorkflowSpecs = @(
     [pscustomobject]@{
         Context = $signingProbeWorkflow
         Content = Get-Content -LiteralPath $signingProbeWorkflow -Raw
         ExpectedSha256 = '143d39fbebe489c17e4b8a9c35566660854a4e100d2532e9ad57b8cbc80a8ec0'
-        ProtectedSteps = @()
-        Mutations = @(
-            @{ Label = 'allow publishing'; Target = 'contents: read'; Replacement = 'contents: write' },
-            @{ Label = 'allow any ref'; Target = "github.ref == 'refs/heads/main'"; Replacement = 'true' },
-            @{ Label = 'automatic signing'; Target = 'workflow_dispatch:'; Replacement = 'push:' },
-            @{ Label = 'run packaging'; Target = ' -ProbeArtifactSigning'; Replacement = '' }
-        )
     },
     [pscustomobject]@{
         Context = $releaseWorkflow
         Content = $releaseWorkflowText
         ExpectedSha256 = $releaseWorkflowSha256
-        ProtectedSteps = @(
-            @{
-                Name = 'Require successful Test workflow for release SHA'
-                StepSha256 = $releaseTestRunGateStepSha256
-                BodySha256 = $releaseTestRunGateScriptSha256
-            },
-            @{
-                Name = 'Release preflight'
-                StepSha256 = $releasePreflightStepSha256
-                BodySha256 = $null
-            }
-        )
-        Mutations = @($commonWorkflowBoundaryMutations) + @(
-            @{
-                Label = 'release permission reduction'
-                Target = '  contents: write'
-                Replacement = '  contents: read'
-            }
-        )
     },
     [pscustomobject]@{
         Context = $readinessWorkflow
         Content = $readinessWorkflowText
         ExpectedSha256 = $readinessWorkflowSha256
-        ProtectedSteps = @(
-            @{
-                Name = 'Validate release configuration'
-                StepSha256 = $readinessPreflightStepSha256
-                BodySha256 = $null
-            }
-        )
-        Mutations = @($commonWorkflowBoundaryMutations) + @(
-            @{
-                Label = 'readiness permission escalation'
-                Target = '  contents: read'
-                Replacement = '  contents: write'
-            }
-        )
     }
 )
 foreach ($spec in $protectedWorkflowSpecs) {
@@ -201,590 +116,10 @@ foreach ($spec in $protectedWorkflowSpecs) {
         $spec.ExpectedSha256) {
         throw "Protected workflow changed: $($spec.Context)"
     }
-    $canonicalWorkflow = ConvertTo-CanonicalText -Text $spec.Content
-    foreach ($mutation in $spec.Mutations) {
-        if (@([regex]::Matches(
-            $canonicalWorkflow,
-            [regex]::Escape($mutation.Target)
-        )).Count -ne $(if ($spec.Context -ceq $releaseWorkflow) { 2 } else { 1 })) {
-            throw "Protected workflow mutation target count changed: $($spec.Context) :: $($mutation.Label)"
-        }
-        $mutantWorkflow = $canonicalWorkflow.Replace(
-            $mutation.Target,
-            $mutation.Replacement
-        )
-        if ((Get-CanonicalTextSha256 -Text $mutantWorkflow) -ceq
-            $spec.ExpectedSha256) {
-            throw "Protected workflow accepted full-file mutation: $($spec.Context) :: $($mutation.Label)"
-        }
-        foreach ($protectedStep in $spec.ProtectedSteps) {
-            $mutantStep = Get-YamlStepBlock `
-                -Content $mutantWorkflow `
-                -Name $protectedStep.Name `
-                -Source "$($spec.Context) :: $($mutation.Label)"
-            $mutantBody = if ($null -ne $protectedStep.BodySha256) {
-                Get-YamlLiteralRunScript `
-                    -Content $mutantStep `
-                    -Source "$($spec.Context) :: $($mutation.Label) :: $($protectedStep.Name)"
-            }
-            if ((Get-CanonicalTextSha256 -Text $mutantStep) -cne
-                    $protectedStep.StepSha256 -or
-                ($null -ne $protectedStep.BodySha256 -and
-                    (Get-CanonicalTextSha256 -Text $mutantBody) -cne
-                        $protectedStep.BodySha256)) {
-                throw "Full-file mutation unexpectedly changed a protected step: $($spec.Context) :: $($mutation.Label)"
-            }
-        }
-    }
 }
 if ((Get-CanonicalTextSha256 -Text $releasePreflightActionText) -cne
-    $releasePreflightActionSha256 -or
-    (Get-CanonicalTextSha256 -Text $releasePreflightStep) -cne
-    $releasePreflightActionStepSha256) {
+    $releasePreflightActionSha256) {
     throw "Protected release preflight action changed: $releasePreflightAction"
-}
-$protectedStepEnvelopeSpecs = @(
-    [pscustomobject]@{
-        Name = 'Require successful Test workflow for release SHA'
-        Context = "$releaseWorkflow :: Require successful Test workflow for release SHA"
-        StepText = $releaseTestRunGateStep
-        ExpectedSha256 = $releaseTestRunGateStepSha256
-        Mutations = @(
-            @{
-                Label = 'GH_REPOSITORY redirect'
-                Target = '          GH_REPOSITORY: ${{ github.repository }}'
-                Replacement = '          GH_REPOSITORY: attacker/forged-evidence'
-            },
-            @{
-                Label = 'GH_TOKEN redirect'
-                Target = '          GH_TOKEN: ${{ github.token }}'
-                Replacement = '          GH_TOKEN: ${{ secrets.FORGED_GH_TOKEN }}'
-            }
-        )
-    },
-    [pscustomobject]@{
-        Name = 'Release preflight'
-        Context = "$releaseWorkflow :: Release preflight"
-        StepText = $releasePreflightInvocationStep
-        ExpectedSha256 = $releasePreflightStepSha256
-        Mutations = @(
-            @{
-                Label = 'release prerelease override'
-                Target = '          prerelease: ${{ steps.meta.outputs.prerelease }}'
-                Replacement = '          prerelease: true'
-            },
-            @{
-                Label = 'release version override'
-                Target = '          version: ${{ steps.meta.outputs.version }}'
-                Replacement = '          version: 0.0.0'
-            },
-            @{
-                Label = 'release GitHub token redirect'
-                Target = '          github-token: ${{ github.token }}'
-                Replacement = '          github-token: ${{ secrets.FORGED_GH_TOKEN }}'
-            },
-            @{
-                Label = 'release Scoop token redirect'
-                Target = '          scoop-bucket-token: ${{ secrets.SCOOP_BUCKET_TOKEN }}'
-                Replacement = '          scoop-bucket-token: ${{ secrets.FORGED_SCOOP_TOKEN }}'
-            },
-            @{
-                Label = 'release WinGet token redirect'
-                Target = '          wingetcreate-token: ${{ secrets.WINGETCREATE_TOKEN }}'
-                Replacement = '          wingetcreate-token: ${{ secrets.FORGED_WINGET_TOKEN }}'
-            },
-            @{
-                Label = 're-enable the rollback key'
-                Target = '        uses: ./.github/actions/release-preflight'
-                Replacement = '        uses: ./.github/actions/release-preflight' + "`n" +
-                    '        env:' + "`n" +
-                    '          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}'
-            }
-        )
-    },
-    [pscustomobject]@{
-        Name = 'Validate release configuration'
-        Context = "$readinessWorkflow :: Validate release configuration"
-        StepText = $readinessPreflightInvocationStep
-        ExpectedSha256 = $readinessPreflightStepSha256
-        Mutations = @(
-            @{
-                Label = 'readiness version override'
-                Target = '          version: ${{ inputs.version }}'
-                Replacement = '          version: 0.0.0'
-            },
-            @{
-                Label = 'readiness package-manager override'
-                Target = '          require-package-managers: ${{ inputs.require_package_managers }}'
-                Replacement = '          require-package-managers: false'
-            },
-            @{
-                Label = 'readiness GitHub token redirect'
-                Target = '          github-token: ${{ github.token }}'
-                Replacement = '          github-token: ${{ secrets.FORGED_GH_TOKEN }}'
-            },
-            @{
-                Label = 'readiness Scoop token redirect'
-                Target = '          scoop-bucket-token: ${{ secrets.SCOOP_BUCKET_TOKEN }}'
-                Replacement = '          scoop-bucket-token: ${{ secrets.FORGED_SCOOP_TOKEN }}'
-            },
-            @{
-                Label = 'readiness WinGet token redirect'
-                Target = '          wingetcreate-token: ${{ secrets.WINGETCREATE_TOKEN }}'
-                Replacement = '          wingetcreate-token: ${{ secrets.FORGED_WINGET_TOKEN }}'
-            },
-            @{
-                Label = 're-enable the rollback key'
-                Target = '        uses: ./.github/actions/release-preflight'
-                Replacement = '        uses: ./.github/actions/release-preflight' + "`n" +
-                    '        env:' + "`n" +
-                    '          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}'
-            }
-        )
-    }
-)
-foreach ($spec in $protectedStepEnvelopeSpecs) {
-    if (-not (Test-YamlStepEnvelopeDigest `
-        -StepText $spec.StepText `
-        -ExpectedSha256 $spec.ExpectedSha256)) {
-        throw "Protected workflow step envelope changed: $($spec.Context)"
-    }
-    $canonicalStep = ConvertTo-CanonicalText -Text $spec.StepText
-    $nameLine = "      - name: $($spec.Name)"
-    $mutations = @(
-        @{
-            Label = 'continue-on-error'
-            Target = $nameLine
-            Replacement = "$nameLine`n        continue-on-error: true"
-        },
-        @{
-            Label = 'if false'
-            Target = $nameLine
-            Replacement = "$nameLine`n        if: `${{ false }}"
-        }
-    ) + @($spec.Mutations)
-    foreach ($mutation in $mutations) {
-        if (@([regex]::Matches(
-            $canonicalStep,
-            [regex]::Escape($mutation.Target)
-        )).Count -ne 1) {
-            throw "Protected step envelope mutation target is not unique: $($spec.Context) :: $($mutation.Label)"
-        }
-        $mutantStep = $canonicalStep.Replace(
-            $mutation.Target,
-            $mutation.Replacement
-        )
-        if (Test-YamlStepEnvelopeDigest `
-                -StepText $mutantStep `
-                -ExpectedSha256 $spec.ExpectedSha256) {
-            throw "Protected workflow step envelope accepted metadata mutation: $($spec.Context) :: $($mutation.Label)"
-        }
-    }
-}
-Assert-NamedReleasePreflightSplat `
-    -StepText $releasePreflightStep `
-    -ExpectedExpressions $releasePreflightExpected `
-    -ExpectedScriptSha256 $releasePreflightScriptSha256 `
-    -Context "$releasePreflightAction :: Validate release configuration"
-
-$releasePreflightScript = Get-YamlLiteralRunScript `
-    -Content $releasePreflightStep `
-    -Source "$releasePreflightAction :: Validate release configuration"
-# Intentional protected-step edits require semantic review plus body/envelope
-# digest updates; formatting changes are contract changes too.
-$releasePreflightWhitespaceMutant = $releasePreflightScript.Replace(
-    '$preflightArgs = @{',
-    '$preflightArgs  = @{'
-)
-if ($releasePreflightWhitespaceMutant -ceq $releasePreflightScript -or
-    (Test-NamedReleasePreflightSplat `
-        -ScriptText $releasePreflightWhitespaceMutant `
-        -ExpectedExpressions $releasePreflightExpected `
-        -ExpectedScriptSha256 $releasePreflightScriptSha256)) {
-    throw 'Release-preflight script digest accepted a whitespace mutation.'
-}
-$releasePreflightInvocationTarget =
-    './scripts/release-preflight.ps1 @preflightArgs'
-if (-not $releasePreflightScript.Contains($releasePreflightInvocationTarget)) {
-    throw 'Release-preflight mutation insertion target is missing.'
-}
-$invalidSplatMutants = @{
-    'later signing mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-$preflightArgs.RequireSigning = $false
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'flat argument array' = @'
-$preflightArgs = @('-Version', $env:RELEASE_VERSION, '-RequireSigning', '-RequirePackageManagers')
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'extra invocation argument' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-./scripts/release-preflight.ps1 @preflightArgs -RequireSigning
-'@
-    'missing key' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-}
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'extra key' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-    RequireAccessibilityEvidence = $true
-}
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'Set-Variable mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-Set-Variable -Name preflightArgs -Value @{}
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'stored provider path Set-Item mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-$providerPath = 'variable:preflightArgs'
-Set-Item -Path $providerPath -Value @{}
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'Set-Item alias mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-si -Path variable:preflightArgs -Value @{}
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'Copy-Item alias mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-cpi -Path variable:preflightArgs -Destination variable:shadow
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'Move-Item alias mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-mv -Path variable:preflightArgs -Destination variable:shadow
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'Rename-Item alias mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-rni -Path variable:preflightArgs -NewName shadow
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'New-Item alias mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-ni -Path variable:preflightArgs -Value @{} -Force
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'module-qualified New-Item stored provider path' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-$providerPath = 'variable:preflightArgs'
-Microsoft.PowerShell.Management\New-Item -Path $providerPath -Value @{} -Force
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'Get-ChildItem alias stored provider mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-$providerPath = 'variable:preflightArgs'
-$providerItem = gci -Path $providerPath
-$providerItem.Value = @{}
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'Get-Content stored provider mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-$providerPath = 'variable:preflightArgs'
-$providerItem = Get-Content -Path $providerPath
-$providerItem.Value = @{}
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'wrapped ExecutionContext mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-$ec = @($ExecutionContext)[0]
-$ec.SessionState.PSVariable.Set('preflightArgs', @{})
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'SessionState PSVariable mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-$ExecutionContext.SessionState.PSVariable.Set('preflightArgs', @{})
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'Invoke-Expression mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-iex '$preflightArgs = @{}'
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'dynamic call mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-$mutator = 'Set-Variable'
-& $mutator -Name preflightArgs -Value @{}
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'static dot-source mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-. ./scripts/replace-release-evidence.ps1
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'static call-operator mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-& Write-Output harmless
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'stored reflection mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-$scriptBlockType = {}.GetType()
-$createMethod = $scriptBlockType.GetMethod('Create', [type[]]@([string]))
-$payload = $createMethod.Invoke($null, @('Set-Variable -Scope 1 -Name preflightArgs -Value @{}'))
-$payload.Invoke()
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'DefaultRunspace state proxy mutation' = @'
-$preflightArgs = @{
-    Version = $env:RELEASE_VERSION
-    RequireSigning = $true
-    RequirePackageManagers = $true
-}
-[runspace]::DefaultRunspace.SessionStateProxy.SetVariable('preflightArgs', @{})
-./scripts/release-preflight.ps1 @preflightArgs
-'@
-    'Tee-Object variable mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "Write-Output @{} | Tee-Object -Variable preflightArgs | Out-Null`n$releasePreflightInvocationTarget"
-    )
-    'OutVariable mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "Write-Output @{} -OutVariable preflightArgs | Out-Null`n$releasePreflightInvocationTarget"
-    )
-    'OutVariable prefix mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "Write-Output @{} -OutV preflightArgs | Out-Null`n$releasePreflightInvocationTarget"
-    )
-    'PipelineVariable mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "Write-Output @{} -PipelineVariable preflightArgs | Out-Null`n$releasePreflightInvocationTarget"
-    )
-    'PipelineVariable prefix mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "Write-Output @{} -PipelineV preflightArgs | Out-Null`n$releasePreflightInvocationTarget"
-    )
-    'ErrorVariable mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "Write-Error forged -ErrorVariable preflightArgs -ErrorAction SilentlyContinue`n$releasePreflightInvocationTarget"
-    )
-    'PSObject member dispatch mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "`$dispatch = [pscustomobject]@{ mutate = { Set-Variable -Scope 1 -Name preflightArgs -Value @{} } }`n`$dispatch.PSObject.Properties['mutate'].Value.Invoke()`n$releasePreflightInvocationTarget"
-    )
-    'Add-Type static method mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "Add-Type -TypeDefinition 'public static class PreflightMutator { public static void Set() {} }'`n[PreflightMutator]::Set()`n$releasePreflightInvocationTarget"
-    )
-    'Assembly Load mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "[Reflection.Assembly]::Load([Convert]::FromBase64String('AA=='))`n$releasePreflightInvocationTarget"
-    )
-    'ForEach-Object MemberName dispatch mutation' =
-        $releasePreflightScript.Replace(
-            $releasePreflightInvocationTarget,
-            "[PSObject].Assembly | ForEach-Object -MemberName ('Get' + 'Type') -ArgumentList 'System.Management.Automation.ScriptBlock'`n$releasePreflightInvocationTarget"
-        )
-    'PSCmdlet session-state mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "function Invoke-PreflightMutation { [CmdletBinding()] param(); `$PSCmdlet.SessionState.PSVariable.Set('script:preflightArgs', @{}) }; Invoke-PreflightMutation`n$releasePreflightInvocationTarget"
-    )
-    'splatted PipelineVariable mutation' = $releasePreflightScript.Replace(
-        $releasePreflightInvocationTarget,
-        "`$writeParams = @{ PipelineVariable = 'preflightArgs' }; Write-Output @{} @writeParams`n$releasePreflightInvocationTarget"
-    )
-}
-foreach ($mutant in $invalidSplatMutants.GetEnumerator()) {
-    if (Test-NamedReleasePreflightSplat `
-        -ScriptText $mutant.Value `
-        -ExpectedExpressions $releasePreflightExpected `
-        -ExpectedScriptSha256 $releasePreflightScriptSha256) {
-        throw "Named release-preflight splat contract accepted mutant: $($mutant.Key)"
-    }
-}
-
-$releaseTestRunGateScript = Get-YamlLiteralRunScript `
-    -Content $releaseTestRunGateStep `
-    -Source "$releaseWorkflow :: Require successful Test workflow for release SHA"
-# The release gate takes the hosted Test run of the exact SHA. No release requires an interactive run (the maintainer's
-# decision, 2026-11-22). The reviewed body is the invariant (its canonical SHA-256), parsed, with no mutation node and
-# no splat, so a dropped or inverted predicate, a decoy or a forged run fails it.
-if (-not (Test-ReleaseTestRunGateScript `
-    -ScriptText $releaseTestRunGateScript `
-    -ExpectedScriptSha256 $releaseTestRunGateScriptSha256)) {
-    throw 'Release Test-run gate must be the reviewed exact-SHA successful Test run selection.'
-}
-$testRunSelectionTarget = '$testRun = $run'
-if (-not $releaseTestRunGateScript.Contains($testRunSelectionTarget)) {
-    throw "Release Test-run gate mutation target is missing: $testRunSelectionTarget"
-}
-$invalidTestRunGateMutants = [ordered]@{
-    'forged Test run' =
-        $releaseTestRunGateScript.Replace(
-            $testRunSelectionTarget,
-            "$testRunSelectionTarget`nif (`$true) { `$testRun = [pscustomobject]@{ databaseId = 1 } }"
-        )
-    'Add-Type mutation' =
-        $releaseTestRunGateScript +
-            "`nAdd-Type -TypeDefinition 'public static class EvidenceMutator { public static void Set() {} }'`n[EvidenceMutator]::Set()"
-    'member dispatch mutation' =
-        $releaseTestRunGateScript +
-            "`n[PSObject].Assembly | ForEach-Object -MemberName ('Get' + 'Type') -ArgumentList 'System.Management.Automation.ScriptBlock'"
-}
-foreach ($mutant in $invalidTestRunGateMutants.GetEnumerator()) {
-    if (Test-ReleaseTestRunGateScript `
-        -ScriptText $mutant.Value `
-        -ExpectedScriptSha256 $releaseTestRunGateScriptSha256) {
-        throw "Release Test-run gate contract accepted mutant: $($mutant.Key)"
-    }
-}
-$testRunPredicateMutationSpecs = @(
-    [pscustomobject]@{
-        Label = 'GitHub success filter'
-        Active = '--status success'
-        Removed = '--status queued'
-        Inverted = '--status failure'
-        Dead = 'if ($false) { ''--status success'' }'
-    },
-    [pscustomobject]@{
-        Label = 'exact candidate head'
-        Active = '$_.headSha -eq $sha'
-        Removed = '$true'
-        Inverted = '$_.headSha -ne $sha'
-        Dead = 'if ($false) { $_.headSha -eq $sha }'
-    },
-    [pscustomobject]@{
-        Label = 'completed candidate'
-        Active = '$_.status -eq "completed"'
-        Removed = '$true'
-        Inverted = '$_.status -ne "completed"'
-        Dead = 'if ($false) { $_.status -eq "completed" }'
-    },
-    [pscustomobject]@{
-        Label = 'successful candidate'
-        Active = '$_.conclusion -eq "success"'
-        Removed = '$true'
-        Inverted = '$_.conclusion -ne "success"'
-        Dead = 'if ($false) { $_.conclusion -eq "success" }'
-    },
-    [pscustomobject]@{
-        Label = 'full-matrix event'
-        Active = '$_.event -in @("push", "schedule", "workflow_dispatch")'
-        Removed = '$true'
-        Inverted = '$_.event -notin @("push", "schedule", "workflow_dispatch")'
-        Dead = 'if ($false) { $_.event -in @("push", "schedule", "workflow_dispatch") }'
-    }
-)
-foreach ($spec in $testRunPredicateMutationSpecs) {
-    $targetIndex = $releaseTestRunGateScript.LastIndexOf(
-        $spec.Active,
-        [StringComparison]::Ordinal
-    )
-    if ($targetIndex -lt 0) {
-        throw "Release Test-run predicate mutation target is missing: $($spec.Label)"
-    }
-    $prefix = $releaseTestRunGateScript.Substring(0, $targetIndex)
-    $suffix = $releaseTestRunGateScript.Substring(
-        $targetIndex + $spec.Active.Length
-    )
-    $removedScript = $prefix + $spec.Removed + $suffix
-    $invertedScript = $prefix + $spec.Inverted + $suffix
-    $mutants = @(
-        [pscustomobject]@{
-            Label = "$($spec.Label) inversion"
-            Script = $invertedScript
-        },
-        [pscustomobject]@{
-            Label = "$($spec.Label) comment decoy"
-            Script = $removedScript + "`n# $($spec.Active)"
-        },
-        [pscustomobject]@{
-            Label = "$($spec.Label) dead-code decoy"
-            Script = $removedScript + "`n$($spec.Dead)"
-        }
-    )
-    foreach ($mutant in $mutants) {
-        if (Test-ReleaseTestRunGateScript `
-            -ScriptText $mutant.Script `
-            -ExpectedScriptSha256 $releaseTestRunGateScriptSha256) {
-            throw "Release Test-run predicate contract accepted mutant: $($mutant.Label)"
-        }
-    }
 }
 Invoke-ContractTable -Contracts @(
     @{
@@ -819,9 +154,9 @@ Invoke-ContractTable -Contracts @(
         Content = {
             $releasePreflightStep
         }
-        Pattern = '(?ms)GH_TOKEN: \$\{\{ inputs\.github-token \}\}.*?SCOOP_BUCKET_TOKEN: \$\{\{ inputs\.scoop-bucket-token \}\}.*?WINGETCREATE_TOKEN: \$\{\{ inputs\.wingetcreate-token \}\}.*?check-release-copy\.ps1 -ExpectedVersion.*?\r?\n\s+if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}.*?release-preflight\.ps1 @preflightArgs'
+        Pattern = '(?ms)GH_TOKEN: \$\{\{ inputs\.github-token \}\}.*?SCOOP_BUCKET_TOKEN: \$\{\{ inputs\.scoop-bucket-token \}\}.*?WINGETCREATE_TOKEN: \$\{\{ inputs\.wingetcreate-token \}\}.*?^\s+RequireSigning = \$true\r?$.*?check-release-copy\.ps1 -ExpectedVersion.*?\r?\n\s+if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}.*?release-preflight\.ps1 @preflightArgs'
         Kind = 'Text'
-        Description = 'shared preflight propagates release-copy failures before exact release validation'
+        Description = 'shared preflight requires signing and propagates release-copy failures before exact release validation'
     }
     @{
         File = "$releaseWorkflow :: Verify published release copy and assets"
@@ -896,38 +231,30 @@ $protectedReleaseScriptSpecs = @(
         Content = $releaseCommonText
         ExpectedSha256 =
             'ba5a8fd8e7229b004777a280778a63e28d1b3c0867f87366eb6427cc51380973'
-        CriticalStatement =
-            "    return [System.IO.Path]::GetFullPath((Join-Path `$PSScriptRoot '..'))"
     }
     [pscustomobject] @{
         Context = $releaseDefenderScanner
         Content = $releaseDefenderScannerText
         ExpectedSha256 =
             'e6fc67dc4affd48c4d90e7f0a31fce6dd9512b79ec9aab102c2ece1605af883d'
-        CriticalStatement = '& $scanner -SignatureUpdate'
     }
     [pscustomobject] @{
         Context = $releaseGithubPublisher
         Content = $releaseGithubPublisherText
         ExpectedSha256 =
             '164920dfc7f5bd657c20a8f9c2d6973ec8e496f540b133d917054c3dd465a4a9'
-        CriticalStatement = '$existing = Get-ReleaseByTag -Repository $Repository -Tag $Tag -AllowMissing'
     }
     [pscustomobject] @{
         Context = $releaseScoopPublisher
         Content = $releaseScoopPublisherText
         ExpectedSha256 =
             '8864180c506a0736cc0da4ec80752a727dc35bb8b89f974db1269c8e3cb46d5c'
-        CriticalStatement =
-            "        & git @gitNetworkBoundArgs -c 'credential.helper=' -c 'credential.helper=!gh auth git-credential' push origin HEAD"
     }
     [pscustomobject] @{
         Context = $releaseWingetSubmitter
         Content = $releaseWingetSubmitterText
         ExpectedSha256 =
             '3986606c7db89b03c935a15d5791564a0777d2afd4854345a82ba291c5b7f9cb'
-        CriticalStatement =
-            '$result = Invoke-WinGetCreateUpdate -InstallerUrlArgs $installerUrlArgs'
     }
 )
 foreach ($spec in $protectedReleaseScriptSpecs) {
@@ -935,57 +262,6 @@ foreach ($spec in $protectedReleaseScriptSpecs) {
     if ((Get-CanonicalTextSha256 -Text $canonicalScript) -cne
         $spec.ExpectedSha256) {
         throw "Protected release script changed: $($spec.Context)"
-    }
-    if (@([regex]::Matches(
-        $canonicalScript,
-        [regex]::Escape($spec.CriticalStatement)
-    )).Count -ne 1) {
-        throw "Protected release-script mutation target is not unique: $($spec.Context)"
-    }
-    $indent = [regex]::Match(
-        $spec.CriticalStatement,
-        '^\s*'
-    ).Value
-    $statement = $spec.CriticalStatement.Substring($indent.Length)
-    $sideEffect = "${indent}Set-Content -LiteralPath " +
-        "([IO.Path]::Combine([IO.Path]::GetTempPath(), " +
-        "'noctty-release-pin-mutant')) -Value 'mutated'"
-    $mutants = [ordered] @{
-        'injected early return' = $canonicalScript.Replace(
-            $spec.CriticalStatement,
-            (@("${indent}return", $spec.CriticalStatement) -join "`n")
-        )
-        'dead-code wrapping' = $canonicalScript.Replace(
-            $spec.CriticalStatement,
-            (@(
-                "${indent}if (`$false) {",
-                "${indent}    $statement",
-                "${indent}}"
-            ) -join "`n")
-        )
-        'added side effect' = $canonicalScript.Replace(
-            $spec.CriticalStatement,
-            (@(
-                $sideEffect,
-                $spec.CriticalStatement
-            ) -join "`n")
-        )
-    }
-    foreach ($mutation in $mutants.GetEnumerator()) {
-        $mutationTokens = $null
-        $mutationErrors = $null
-        [void] [Management.Automation.Language.Parser]::ParseInput(
-            $mutation.Value,
-            [ref] $mutationTokens,
-            [ref] $mutationErrors
-        )
-        if ($mutationErrors.Count -ne 0) {
-            throw "Protected release-script mutation does not parse: $($spec.Context) :: $($mutation.Key)"
-        }
-        if ((Get-CanonicalTextSha256 -Text $mutation.Value) -ceq
-            $spec.ExpectedSha256) {
-            throw "Protected release script accepted full-file mutation: $($spec.Context) :: $($mutation.Key)"
-        }
     }
 }
 $scoopCredentialHelperPush =

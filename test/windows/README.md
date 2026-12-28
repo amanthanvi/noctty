@@ -103,15 +103,6 @@ capture, and command output.
 pwsh -NoProfile -File .\interactive-win11-shell-command-live.ps1 -ResetState -CliAction +help
 ```
 
-## interactive-win11-pr-smoke.ps1
-
-Serial PR smoke entry point for startup, input, tabs, resize, undo,
-accessibility, palette-theme, and session-restore harnesses.
-
-```powershell
-pwsh -NoProfile -File .\interactive-win11-pr-smoke.ps1 -ResetState
-```
-
 ## interactive-win11-stateful-lib.ps1
 
 Dot-sourced helpers for stateful window discovery, Win32 messaging, pixel
@@ -474,30 +465,9 @@ through the cleanup, and must exit 3 with the guards compared and the failure
 recorded. `-Sabotage acl` gives Everyone a rule on the Run directory once it is
 made, and must exit 2 with nothing compiled or launched.
 
-`flagship/contracts/Contracts.98-ConptyReplyPath.ps1` holds the harness to its
-safety and measurement properties in two ways:
-
-- **Checks and mutations.** It checks each launch's desktop and job, the
-  isolation flags and guards, the bindings' bytes, the step plan, the
-  predictions, the verdicts and the exit policy. It then applies 149 mutations
-  (the council's from rounds 1 to 6, the review bots', and its own). Each must
-  be refused by the whole-file pin and by the pin of every pinned region or
-  function it changes. All but the 39 marked `PinOnly` must also be refused
-  with the pins skipped (`-SkipPins`), so each of those mutations is shown to
-  be refused by a content check too; that does not show every content check
-  is exercised. The 39 are edits only a pin can see, and they must get nothing
-  from the content checks, so the mark stays true. A mutation with `Check`
-  must be refused by that content check itself.
-- **A closed set of pins.** The whole harness and the whole reader are pinned
-  by SHA-256 with LF line ends. Any edit to either fails the contract until its
-  pin there is updated in the same change, so a reviewer sees it. The regions
-  between `# pin-begin:` and `# pin-end:` comments in the harness (the reader
-  list, the whole outer phase, case 7, the driver's results) and the functions
-  the contract lists are pinned as well, only so that a failure names the
-  block that changed. Not pinned, since other harnesses share them:
-  `console-attach-info.c` (case 7's prompt reader),
-  `scripts\windows-harness-history.ps1` (its guard decides exit 3's history
-  branch) and `scripts\dev-windows.cmd` (the helper compile, exit 2).
+`flagship/contracts/Contracts.98-ConptyReplyPath.ps1` checks the harness's safety
+limits: each launch's desktop and job, the isolation flags and guards, no real
+input or clipboard, and the ssh readers' opt-in and hardening.
 
 ## interactive-win11-ime-candidate.ps1
 
@@ -553,29 +523,6 @@ Run with:
 powershell.exe -ExecutionPolicy Bypass -File .\interactive-win11-palette-theme.ps1 -ResetState
 ```
 
-## interactive-win11-issue149-colors.ps1
-
-Validates issue #149 through the real default config discovery path and the
-retained WGL presentation path. It first verifies foreground, background, and
-palette index 1 through the public `+show-config --changes-only=false` API. It
-then uses `PrintWindow` client-framebuffer readback rather than desktop
-screenshots, and verifies default colors, bundled `Cobalt2`, explicit overrides
-after the theme, live config reload, new-tab and new-split inheritance. The
-configured payload paints independent bands for the default foreground and
-palette index 1. `-MinimumDpi 144` makes a high-DPI run mandatory when that
-desktop is available. Its config sets `unfocused-split-opacity = 1`: the
-new-split phase reads both panes for the exact colors, and the pane that loses
-focus to the new split would otherwise be dimmed.
-
-Run with:
-
-```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\interactive-win11-issue149-colors.ps1 -ResetState -MinimumDpi 144
-```
-
-The harness is intentionally red-capable: supplying a wrong literal such as
-`-ExpectedThemeBackground 010203` must fail on the Cobalt2 framebuffer phase.
-
 ## interactive-win11-session-restore.ps1
 
 Validates a three-tab session save/restart restore with the second tab selected,
@@ -626,8 +573,7 @@ if the child is not older than its parent, and visits each process once:
 Windows reuses process numbers, so a stale `ParentProcessId` can point at a
 newer process, even one below it, and a walk without those rules found a cycle
 in another harness and never returned. `flagship/contracts/Contracts.96-HiddenHarnesses.ps1`
-drives the walk, and the same rule in `hidden-win11-default-shell.ps1`'s
-`Find-Shell`, with a recycled-number process table.
+drives the walk with a recycled-number process table.
 
 ## hidden-win11-list-profiles.ps1
 
@@ -726,9 +672,8 @@ desktop evidence separate. The Server 2022 run is not a Windows 10 desktop pass.
 
 Shared by the hidden-desktop harnesses that run on a developer machine
 (`hidden-win11-docked-search.ps1`, `-single-tab-close`, `-dpi-geometry`,
-`-quick-terminal-identity`, `-session-restore`, `-default-shell`,
-`-restore-quarantine`, `-app-delivery`, `-restart-manager`, `-list-profiles` and
-`-pkg23-ctrl-click`, the soak,
+`-quick-terminal-identity`, `-session-restore`, `-restart-manager`,
+`-list-profiles` and `-pkg23-ctrl-click`, the soak,
 `interactive-win11-soak.ps1`, for its desktop, job and driver launch, and `hidden-win11-working-set.ps1`
 for its desktop and guards); each dot-sources it and still runs on
 its own. It holds the private desktop, the owned kill-on-close job, the two
@@ -820,10 +765,8 @@ CRLF-terminated line (partial), a line that is not a whole streamed URL with its
 number twice (torn, which also catches a splice of two rows), a record or open
 for no click, a number lower than the one before, and a row 0 that never moved.
 Its 25 controls run before every launch, and `-ControlOnly` runs only them;
-`flagship/contracts/Contracts.98-Pkg23CtrlClick.ps1` runs that, refuses checker
-mutations that would pass a missing or partial record, pins the harness's
-isolation and both sets, and runs the seam check on this checkout's opener and on
-mutations of it. Results are in `pkg23-results.json` (per set its counts,
+`flagship/contracts/Contracts.98-Pkg23CtrlClick.ps1` checks the harness's isolation
+and that it checks the trace seam before it launches. Results are in `pkg23-results.json` (per set its counts,
 dry-click proof and checks; no path, coordinate, command line or environment
 value) and `pkg23-guards.json`, which holds the guards' own values on every run,
 metadata only: the clipboard sequence number and each PowerShell history
@@ -887,107 +830,32 @@ whatever `config-reload` says (`showHostBanner` finds no surface). Each saving
 process keeps its own terminal window open through its save, and the leaf
 checks that window right before each save.
 
-Three layers keep those launches quiet.
-
-- **Run-time checks, in the leaf.** Right after each saving launch, before its
-  probe opens, `Assert-AccessibilitySaveLaunchQuiet` reads that process's own
-  command line (only that process, by its id; it never prints or logs it),
-  reads it with `Get-AccessibilitySaveLaunchVerdict` (last value wins, an empty
-  value resets a setting to its default, `--config-file`, a quote and any
-  character outside printable ASCII after the program name are refused), and
-  stops the leaf unless desktop notifications, the clipboard-copy notice and
-  config-reload notifications are all off. Before the first launch, before
-  each save and before the verifier starts, `Assert-AccessibilitySaveSandboxQuiet`
-  finds no default config file but noctty's own `config.ghostty` in the
-  directory the saving environment's `XDG_CONFIG_HOME` names, and no
-  `config-file` key in it, its lines read as noctty's `LineIterator` reads them
-  (any other byte, such as the template's path in its comments, does not
-  matter); before each save it also stops the leaf if the saving process's
-  terminal window has closed, and before each launch if the build's own
-  folder holds a portable marker (`noctty.portable`, `portable.txt` or
-  `config.ghostty`, `portable_marker_names` in `src/os/xdg.zig`), which would
-  make noctty read its config there whatever the environment says. Each save
-  is the statement right after its last check: the probe's close prompt
-  button is found first (`Get-AccessibilitySettingsCloseActionInvoke`) and
-  pressed after the check. The launcher refuses an environment that names one
-  variable twice in two cases. Both compare ordinally, as noctty compares bytes:
-  PowerShell's `-eq` family ignores some characters (a soft hyphen; under
-  PowerShell 7, ASCII controls), so `-ceq` read `fa`U+00AD`lse` as `false`,
-  where noctty keeps the default on (the Zig test "a command line's
-  notification flags are read byte for byte" in `src/config/Config.zig` is the
-  reference).
-- **Pins.** The leaf's regions between `# pin-begin: <name>` and `# pin-end:
-  <name>` lines (`save-functions`, `save-sandbox`, `save-flow` and
-  `failure-path`, the main catch through the final throw) are pinned in
-  `flagship/contracts/Contracts.90-Workflows.ps1` by SHA-256 with LF line ends.
-  An edit inside one fails that contract until its pin there is updated in the
-  same change; the failure names the region and its new hash. Each region must
-  hold the statements it guards.
-- **Static grammar.** The same contract checks those two launches against a
-  grammar, which names what changed. It refuses every form it does not list.
-
-What none of the three sees: an edit outside every region that acts on its
-own before the last check runs (an unpinned helper the flow calls first, such
-as `Wait-AccessibilityCondition`, pressing Save itself, or an asynchronous
-event handler registered elsewhere), or after a save's `Invoke()` returns,
-while noctty is still saving and reloading (UI Automation's `Invoke` does not
-wait for the click, and the wait after it is unpinned); a function whose name
-itself carries the module qualifier (`function
-Microsoft.PowerShell.Management\Start-Process`, which PowerShell then runs for
-that qualified call); and a name built at run time that replaces a checker. An
-include such a helper writes before the last check is still refused at run
-time.
-
-The contract runs the leaf's reading on synthetic command lines under
-PowerShell 7 and Windows PowerShell 5.1, the run-time check against a stand-in
-process lookup and the sandbox check on scratch directories. Its controls run
-the grammar on the leaf less what the saves never touch (the other functions
-and checks are cut; the pinned regions are kept byte for byte).
-
-The grammar: the flags are one literal array of single-quoted strings, assigned
-exactly once as `$name = @('...', '...')` or `$name = '...', '...'`. Each
-launch's `-ArgumentList` is a variable assigned once as `$name = @( ... )`,
-each element one of `Get-InteractiveWin11ContainmentArguments` with no argument
-(defined once, in `scripts/interactive-win11-lib.ps1` and in no other job
-script, as `return @( ... )` of single-quoted strings), a single-quoted string,
-`"--class=$name"` with `$name = "<letters, digits, hyphens>$([Guid]::NewGuid().ToString('N'))"`,
-or the flags variable. Each process a save runs in is assigned once, from its
-launch, and each probe once, from that process. Every one of those variables is
-written only by that one plain assignment and named nowhere else: no scoped
-spelling, other assignment, index, member, `[ref]`, loop or parameter of that
-name, no `-OutVariable`, `-PipelineVariable` or `Set-Variable` naming it, and no
-other job script naming it. The three arrays are read only where the grammar
-puts them, and `$settingsProbeEnvironment` only by the two launches and the
-four sandbox checks, so no alias, method call or parameter reaches them. The
-leaf's five save functions are each defined once, under no scope prefix, and in
-no other job script. The leaf uses no variable or alias cmdlet,
-`Invoke-Expression`, common variable parameter, `$ExecutionContext` or
-background pipeline, and its code outside comments is printable ASCII. No job
-script uses a variable or alias cmdlet (by any module-qualified name too),
-`Import-Alias`, `Invoke-Expression`, a `function:`, `variable:` or `alias:`
-drive, a `data` section, `[scriptblock]::Create`, `SessionState`,
-`SessionStateProxy`, `$PSCmdlet`, `$PSDefaultParameterValues`, a function named
-like a cmdlet the regions call (by its bare name), or `&`/`.` on a name built
-by an expression.
-The regions call `Start-Process` and `Join-Path` by their module, and nothing
-but the cmdlets the contract lists and functions the job scripts define. No
-`finally` block of the leaf, nor any function one calls, can end it before its
-final throw. None holds an `exit`; a static `Exit` on any type, however the
-type is written (`[Environment]::Exit(...)`, `([Environment])::Exit(...)`,
-`$e::Exit(...)`), or a `$Host.SetShouldExit(...)`, called or not, the member's
-name quoted or not; or a `break` or `continue` outside a loop of its own script
-block. The flow statements inside the finally blocks are pinned one by one.
-The check does not see a member named at run time (`[Environment]::$name(0)`)
-or `ForEach-Object SetShouldExit`, which names the method as a command
-argument.
-Every statement of the save flow (the flags, class names and arrays, both
-launches and their run-time checks, the probes, both saves and the four
-sandbox checks) is a direct statement of the one block that holds the
-launches, in order, each save the statement right after its last check, with
-`-EnvironmentVariables $settingsProbeEnvironment` on
-both launches. The arguments those forms give are printable ASCII with no
-space, quote or backtick and no `--config-file`, and leave every notification
-setting off.
+Run-time checks in the leaf keep those launches quiet. Right after each saving
+launch, before its probe opens, `Assert-AccessibilitySaveLaunchQuiet` reads
+that process's own command line (only that process, by its id; it never prints
+or logs it), reads it with `Get-AccessibilitySaveLaunchVerdict` (last value
+wins, an empty value resets a setting to its default, `--config-file`, a quote
+and any character outside printable ASCII after the program name are refused),
+and stops the leaf unless desktop notifications, the clipboard-copy notice and
+config-reload notifications are all off. Before the first launch, before each
+save and before the verifier starts, `Assert-AccessibilitySaveSandboxQuiet`
+finds no default config file but noctty's own `config.ghostty` in the directory
+the saving environment's `XDG_CONFIG_HOME` names, and no `config-file` key in
+it, its lines read as noctty's `LineIterator` reads them (any other byte, such
+as the template's path in its comments, does not matter); before each save it
+also stops the leaf if the saving process's terminal window has closed, and
+before each launch if the build's own folder holds a portable marker
+(`noctty.portable`, `portable.txt` or `config.ghostty`, `portable_marker_names`
+in `src/os/xdg.zig`), which would make noctty read its config there whatever
+the environment says. Each save is the statement right after its last check:
+the probe's close prompt button is found first
+(`Get-AccessibilitySettingsCloseActionInvoke`) and pressed after the check. The
+launcher refuses an environment that names one variable twice in two cases.
+Both compare ordinally, as noctty compares bytes: PowerShell's `-eq` family
+ignores some characters (a soft hyphen; under PowerShell 7, ASCII controls), so
+`-ceq` read `fa`U+00AD`lse` as `false`, where noctty keeps the default on (the
+Zig test "a command line's notification flags are read byte for byte" in
+`src/config/Config.zig` is the reference).
 
 The job's steps all run with `NOCTTY_INTERACTIVE_MEASURE_AUMID=1`, so every
 launch uses the composite's measurement build and none rewrites the product
@@ -1188,278 +1056,7 @@ probe that starts more than 5 s after its due time, or ends more than 5 s plus
 the 5 s response bound after it, fails `LATE-SAMPLE`; one that starts before it
 fails `EARLY-SAMPLE`; times that do not increase are `MALFORMED`. The driver
 never waits on the copy without a bound. `ci/test_soak_judge.py` holds the judge's controls
-and runs in the checks job; Contracts.98 pins the harness.
-
-## gui-hosted-probe.ps1
-
-A record-only diagnostic: it measures, and nothing gates on it. It shows where
-noctty's processes and windows land, and what a GitHub-hosted runner's own
-interactive desktop allows a GUI test. It runs from
-`.github/workflows/gui-probe.yml`, which only `workflow_dispatch` starts, on
-two builds of the same source, both prepared before the run. Q0 runs the
-measurement build (`Invoke-InteractiveWin11MeasureBuild`). On a hosted runner,
-P3 to P5 run a `-Drenderer-test-tools=true` build (`-TestToolsBin`) on both
-desktops: one build and one fixture.
-
-Every copy uses #727's launch policy:
-
-- a portable copy without `noctty.ico`, with its own `LOCALAPPDATA` and
-  `APPDATA`;
-- every shell `direct:<System32>\cmd.exe /D`;
-- the clipboard read and write denied, and `copy-on-select = false`;
-- `renderer = d3d11-warp` and a seeded background (#1f6f8b).
-
-These settings, the shell among them, go in the copy's portable
-`config.ghostty`. The command line carries only the launch helper's isolation:
-a shell passed there would travel as one argument with a space in it, which a
-caller that splits arguments can cut before `/D`. Each run records the policy
-as named fields. It also reads its shell's real command line by PID, and
-records, never the text, that the shell is System32's `cmd.exe` with `/D`
-ahead of any payload. Staging copies the build the way #727's soak does,
-and refuses the run unless both the app (`noctty.exe`) and the CLI
-(`noctty.com`) match the build: the measurement receipt's `ExeSHA256` and
-`CliSHA256`, or the test-tools prefix's own files.
-Nothing in a run builds or runs `dev-windows.cmd` or `cmd /c`.
-
-**The launcher's gate.** `Get-ProbeLaunchRefusal` runs before every noctty
-start, in measurement mode (`NOCTTY_INTERACTIVE_MEASURE_AUMID=1`, which the
-probe sets for itself and its drivers). It allows only a portable copy (`noctty.portable` beside it, no
-`noctty.ico`, the profile folders under `-Work`) of two builds:
-
-- the receipt-bound measurement build;
-- on a hosted runner only, the test-tools build.
-
-A stock build shares the product AUMID and can rewrite the installed app's
-per-user registration (app-lifecycle.md 2026-10-16), so locally only the
-measurement build starts. The gate's control runs first and starts nothing.
-It must refuse each of these for its own reason:
-
-- a copy without the marker;
-- a copy with the icon;
-- another binary;
-- the test-tools build off a hosted runner;
-- an unredirected `LOCALAPPDATA`;
-- measurement mode unset;
-- a missing or mismatched `noctty.com` beside the app.
-
-**Q0**, run locally and hosted, in three arms (design §9: "the CLI, either
-ConPTY host"):
-
-- the copy with its bundled ConPTY host (`OpenConsole.exe`);
-- the same with the in-box host (`NOCTTY_CONPTY=inbox`, `conhost.exe`);
-- the copy's CLI as PR 1's leaves run it: `noctty.com +version`, and
-  `+list-windows --class=<fresh class> --format=json --timeout=1000`. The
-  single-instance pipe is named only from `--class`, so the CLI arm reaches
-  no other noctty, and it runs locally too. Its tree is sampled at every poll
-  until the tree is done, and so are its windows: the same two-desktop
-  inventory, with its sentinel and Default > 0 control, over the tree's
-  processes. The walk keeps only the census's windows, so after it the job's
-  members are read again: a member outside the census (it joined during the
-  poll) that owns a window the walk dropped, on any desktop but the private
-  one, is recorded as a job window there (`late-joiner`), and the arm cannot
-  pass. A late joiner with no such window is only counted
-  (`lateJoinersAfterWalk`); the GUI arms do the same. The probe starts
-  `noctty.com` with
-  `CREATE_NO_WINDOW`, so this arm does not test whether a console window
-  would reach Default. Each invocation runs in a job of the driver's own,
-  watched on a completion port, and each process that joins it (the forwarded
-  `noctty.exe`, its console host) is read when the job reports it. The reader
-  opens first: while a message waits it opens that process at once, and it
-  reads one opened process only when none waits, on a thread above normal
-  priority (test-harnesses.md 2026-11-20 PROBE-JOB-WATCH-OPEN-FIRST-01). That
-  read is best effort. Windows does not guarantee `JOB_OBJECT_MSG_NEW_PROCESS`,
-  a child can exit before it is opened (counted as `unopenedJoins`), and a PID
-  is recorded only when the process opened is a member of the job created no
-  later than the message was taken (else it is `unpinned` and left unread). A
-  fault on the reader ends the reading, not the driver (`watchFaulted`). These
-  counts are recorded only; what gates is `notSeenInJob`. A process that exits between
-  polls but was read at its report keeps its startup desktop, which is then
-  its only evidence: its row is `sampledAlive: false`, as its threads were
-  never read. The arm is inconclusive unless:
-  - every process the job counted was read (`notSeenInJob` 0);
-  - every startup desktop was read;
-  - each tree drained in time and the poll after the drain ran
-    (`treeDoneInTime`);
-  - each watched job closed (no `watchJobCloseFailed`).
-
-Each arm:
-
-- A driver created by name on a private desktop (`Invoke-LocalHiddenDriver`)
-  starts the copy.
-- It records the desktop of every process in the job, plus every descendant
-  of the launched root whose link was verified on pinned handles. Each
-  candidate is opened first, and its parent is read from the process itself,
-  its creation time from the same handle, with every ancestor's handle held.
-  A descendant outside the job is `leftJob`: it is judged like the rest and
-  stopped by its exact PID and creation time. A link that cannot be verified
-  is counted, never stopped.
-- The bundled arm must see the copy's own `OpenConsole.exe`; a fall back to
-  System32's `conhost.exe` fails it. The in-box arm must see `conhost.exe`.
-- It reads each process's startup desktop (PEB `DesktopInfo`, taken as an
-  offset into the parameter block until the child's loader normalizes it) and
-  its threads' desktops while holding read-only handles to Default and the
-  private desktop. A startup desktop that could not be read is recorded as
-  `none`, the same as an empty name (PowerShell binds a null to `[string]` as
-  an empty string); every gate treats `none` and `unreadable` alike, as
-  unresolved. `GetThreadDesktop` names another process's thread desktop
-  only while the caller holds a handle to that desktop (test-harnesses.md
-  2026-11-20 PROBE-THREAD-DESKTOP-01).
-- It records every top-level window found on the private desktop and on
-  Default. Both inventories must be complete:
-  - every `FALSE` from `EnumDesktopWindows` counts as unavailable;
-  - a hidden sentinel window of the driver must appear on the private
-    desktop;
-  - Default must show at least one window.
-- It then stops each process by exact PID, and counts what still runs: the
-  same PID and creation time, not exited. A held handle keeps an exited
-  process's creation time readable, so creation alone is no proof of life.
-- Its claim is "every process and window alive at the sample". It holds only
-  when the sample has the app, the ConPTY host (the copy's own
-  `OpenConsole.exe`, or `conhost`) and the shell, and every desktop read in
-  it resolved. A thread with no USER desktop is kept apart from an unreadable
-  one, and an unreadable one leaves Q0 inconclusive. The growth of the job's
-  `TotalProcesses` since the copy started is recorded beside the sample, so a
-  descendant that joined and exited before it (cmd's `chcp`) is counted. It is
-  outside the claim and does not fail Q0.
-- An incomplete census also leaves Q0 inconclusive:
-  - a descendant candidate the walk could not verify, unless it is gone, its
-    PID now names another process, or it predates the ancestor it names
-    (`unresolvedDescendantLinks` must be 0). Unresolved is not the only way
-    the walk can miss a live process: when an intermediate's PID is reused by
-    a newer child of the same ancestor, the intermediate's live child reads
-    as older. The arm's job still holds such a grandchild, since it permits no
-    breakaway (test-harnesses.md 2026-11-20 PROBE-JOB-BREAKAWAY-01), so the
-    GUI census counts it and the CLI watch reads it or leaves the arm
-    inconclusive. The walk is a cross-check;
-  - a running child of a gone or reused candidate that is not in the arm's
-    job (the walk does not pass through such a PID; it counts as unresolved);
-  - more live processes in the job, by its active count right after the
-    sample, than in-job rows (a GUI arm);
-  - a member of the job's process list read at that same moment that is not
-    a census row with the same PID and creation time, so an exit and a join
-    cannot balance out (a GUI arm; the list is recorded as
-    `jobMembersAtBoundary`, and a record without it is inconclusive). The
-    list is read inside a bracket: the job's accounting before and after it
-    must show the same total (nothing joined; the total only grows, and the
-    job permits no breakaway) and the same active count, equal to the list's
-    length (nothing left). An unstable bracket is retried up to 5 times and
-    recorded (`boundaryBracket`); a stable one proves no member exited inside
-    it, so every member must match by PID and creation time.
-- Each walk also checks, on a handle held open, whether the owner of a
-  window off the private desktop that is outside the census belongs to the
-  arm's job (the CLI's watched job, or the GUI driver's own). A member's
-  window counts as a job window there, so the arm cannot pass. An owner that
-  cannot be opened is counted (`windowOwnersUnreadable`, beside
-  `windowOwnersTotal`, the owners checked). An owner that exits
-  between the walk and its open, taking its windows with it, is outside this
-  check.
-- Positive control: a child started without a desktop name reports the private
-  desktop.
-- Negative control: a thread moved to a second desktop with `SetThreadDesktop`
-  starts a child that reports Default. While the child waits, Q0's own reader
-  must name Default for both its startup desktop and its thread desktops.
-  Desktop names compare case-insensitively, and a startup desktop the reader
-  names neither way is recorded by its leaf.
-- The enumeration classifier's own control runs in the bundled arm's driver:
-  a fresh empty desktop, walked through the handle that created it, comes
-  back with the empty walk's own signature (FALSE with no error), a walk
-  through a handle that
-  is not a desktop (an event of the driver's) comes back unavailable with a
-  Win32 error, and the desktop holding the sentinel lists it. Anything else
-  leaves Q0 inconclusive. A desktop handle without some access right is no
-  such failure: on the Windows builds measured, `EnumDesktopWindows` walked
-  every narrowed desktop handle tried, though Microsoft documents
-  `DESKTOP_READOBJECTS` as required (test-harnesses.md 2026-11-20
-  PROBE-ENUM-ACCESS-01).
-- The CLI arm polls until its root has exited and its watched job holds no
-  live process, then once more for what joined after the last snapshot.
-- Q0 passes only when all three arms and every control pass. Its claim is
-  "every process and window alive at a sample".
-
-**D3**, run hosted only (`GITHUB_ACTIONS` and `RUNNER_ENVIRONMENT` checked).
-On the runner's own Default desktop, each item has a control:
-
-- **P1:** `SendInput` text reaches the script's own window, once that
-  window's EDIT has the focus and it is in no menu loop. The foreground is
-  unlocked by a zero-motion mouse input, not an Alt tap, which opens the menu
-  loop and swallows the next key. Control: another window in front takes the
-  input, and the probe's text is unchanged. Then the noctty arm: the
-  measurement copy, foreground, is typed `echo <nonce>>"<file>"` and Enter,
-  and the file must hold the nonce. Control: the same with a probe window in
-  front, whose EDIT takes the line while no file appears. P1 passes only with
-  both arms, and every stimulus counts only when `SendInput` inserted every
-  event.
-- **P2:** a #FF00FF window is read back one pixel at a time. Controls: the
-  window covered, and the window minimised.
-- **P3:** the fixture's shell prints a seed of known size: 20 lines of 64
-  characters, 1320 bytes (`/K type <seed file>`).
-  - In every arm, the backend is shown by the existing
-    `initialized driver=WARP` line, the `renderer_windows` scope's one line
-    (the WARP notice), and no logged backend switch.
-  - On Default, a fresh render-trace snapshot (`NOCTTY_RENDER_TRACE_LIVE`,
-    WM_APP + 8) shows a swap whose `last_swap_process_output_bytes` is at
-    least the seed's bytes.
-  - Control: the same run with the seed withheld stays below that.
-  - Control: on a private desktop, a fresh `WM_PRINTCLIENT` readback of the
-    pane (the test tools' `renderer.capture`) is the seeded frame, and a
-    snapshot taken after it counts no swap.
-  - Control: a private withheld-seed readback misses the seed text's pixel
-    floor.
-  - A failed readback, a missing snapshot, or a snapshot that lacks a counter
-    is "inconclusive". The withheld readback counts only as the fixture's own
-    background with a measured ink fraction below the floor.
-- **P4:** `ITaskbarList3::HrInit`'s HRESULT on both desktops.
-- **P5:** the toast setting and history count for the build's identities.
-  The after-exit samples are taken only after a normal exit: `WM_CLOSE`
-  posted, the process ended inside the wait, and exit code 0.
-
-P4 reads the copy's own record. `NOCTTY_GUI_PROBE_TRACE=1`
-(`src/os/gui_probe_trace.zig`) turns it on, and it needs `GHOSTTY_LOG=stderr`.
-
-```powershell
-pwsh -NoProfile -File test/windows/gui-hosted-probe.ps1 -Bin <measurement prefix>\bin `
-    -MeasureRepo <repo> -Work <new dir> -Out <record.json> -Part Q0
-```
-
-`-Part` takes `Q0`, `Local` or `All`. `All` needs
-`-TestToolsBin <test-tools prefix>\bin`; with `Local` it only feeds the gate's
-control, which must refuse it. `-Work` must lie outside
-`-MeasureRepo`, or in a folder git ignores there: copies staged in the
-checkout would dirty it, and the driver's admission refuses a dirty one. The
-probe checks this before it creates anything.
-
-- `-Part Local` runs the gate's control, Q0, and the private-desktop facts of
-  P4 and P5 on the measurement build. Given `-TestToolsBin`, it only feeds the
-  gate's control, which must refuse it.
-- `-Part All` refuses to start off a hosted runner, and needs
-  `-TestToolsBin`.
-- Locally, the run also:
-  - keeps the real state's guard (`scripts/interactive-win11-state-guard.ps1`),
-    and records it as `stateGuard.state`: `held`, `unobservable` (a passing
-    guard with a clipboard sequence of 0 before and after, which is no
-    observation) or `tripped`, with the guard's own `clipboardObservable`;
-  - reads only the measurement identity's toast facts;
-  - gives each noctty child a `TEMP` and `TMP` under its run directory;
-  - deletes the copies it made under `-Work` once the record is written
-    (`-KeepCopies` keeps them);
-  - exits 3 after a tripped guard and 2 after a failed stage. The record
-    names the guard (`guardTripped`) and its state (`guardTrippedState`,
-    `tripped` or `unreadable`).
-- On a hosted runner the probe is record-only and exits 0.
-- A clipboard sequence sample of 0 cannot be read. Locally it stops the run,
-  as a tripped guard does. On a hosted runner it is recorded
-  (`guardUnreadable`) and gates no verdict: the guard protects the user's
-  clipboard, and the runner's clipboard is not theirs.
-- The record holds only values and HRESULTs. `Write-ProbeRecord` writes any
-  other string, and any other type, as `rejected-value`, and leaves out an
-  entry under any other key. No screen image, path, window title or command
-  line enters it, nor any environment value but the hosted runner's image
-  name and version, each kept only in its known shape (else `unknown`). The record is still written: it
-  counts the replacements (`rejectedValues`) and lists where they were
-  (`rejectedAt`, a left-out key as `#key<n>`, which no allowed key can
-  match). A driver record with any replacement
-  leaves the verdicts that read it inconclusive.
-- Readbacks stay in `-Work`, and only their counts reach the record.
+and runs in the checks job; Contracts.98-Soak checks the harness's isolation.
 
 ## hidden-win11-working-set.ps1
 
@@ -1605,8 +1202,8 @@ history through `scripts/windows-harness-history.ps1`, and the real
 guard's own clipboard samples and verdict, with no second reading. A clipboard
 sequence of 0 before and after is recorded as unobservable
 (`ClipboardObservable` false in `guards.json`, and the console says so), never
-as held, and does not fail the run. Contracts.98-WorkingSet pins the
-harness, its workload and its run-time checks.
+as held, and does not fail the run. Contracts.98-WorkingSet checks the
+harness's isolation.
 
 ## gui-hidden-runner.ps1 (the hidden-desktop GUI suite)
 
@@ -1616,9 +1213,12 @@ private desktop of its own, against a fresh portable copy of the receipt-bound
 measurement build, through `.github/workflows/gui-hidden.yml`, and locally.
 In the workflow, the `gui-hidden-gate` job runs on every pull request and
 push; the suite itself runs on every push, scheduled and manual run, and on a
-pull request when the selection (`scripts/ci-gui-selection.ps1`) sets
-`gui=true`: its change needs the suite, or the selection cannot decide. A
-docs-only pull request skips the suite and the gate still passes.
+pull request when `scripts/ci-changed-paths.ps1` sets `gui=true`: the change
+touches a path the Zig graph reads or one `$script:CiGuiPattern` names, or the
+diff cannot be read. A docs-only pull request skips the suite and the gate
+still passes. `ci-scripts.ps1` follows what the suite's job runs and fails when
+it reaches a file the pattern misses, so a leaf keeps its helpers beside it in
+`test/windows/`.
 
 ```text
 pwsh -NoProfile -File test/windows/gui-hidden-runner.ps1 -MeasureRepo <repo> -Work <new dir> -Out <new or empty dir> [-Leaves smoke,undo]
@@ -1811,8 +1411,8 @@ startup fingerprint (exists, SHA-256, last write) before and after. Each leaf
 records the renderer its copy's config names, and from its noctty logs the
 backends that started and the attempts before each. A start is
 `renderer/Windows.zig`'s `renderer started backend=<opengl|d3d11|d3d11-warp>`,
-in a scope of its own (`renderer_start`, so the `renderer_windows` lines #738's
-hosted probe counts are unchanged), logged once a candidate has fully started;
+in a scope of its own (`renderer_start`; `renderer_windows` holds only notices
+and warnings), logged once a candidate has fully started;
 a failed candidate's `startup failed` warning is an attempt (a `warning(...)`
 line: logFn writes the level as `std.log.Level.asText` spells it, and the
 contract takes each prefix from `process_shared.zig`'s `logPrefix` test), and
@@ -1852,84 +1452,13 @@ result when `-Out` could be opened, the runner's own initialization included),
 self-test, or a suite step that died or did not parse first), the workflow's
 last step runs `test/windows/gui-hidden-publish-error.ps1`, a script of its
 own that loads nothing of the runner (the runner also runs it when its own
-initialization fails). A failed `changes` job (a runner that does not parse
-fails the walk) keeps the suite job from starting, so `changes` runs the same
-publisher and uploads the same artifact itself. It leaves a complete result alone: one that parses,
+initialization fails). It leaves a complete result alone: one that parses,
 matches the result schema, names this scenario, and has a matching
 `result.json.sha256`. Anything else, a truncated `result.json` included, it
 keeps as `result.incomplete.json` and replaces with an `error` result.
 
-The script walk's edge definition (design §4.3) covers the ways it lists to run
-a script, not every way PowerShell has. A name with a path separator is a path
-lookup in every form (`&`, `.`, a bare word, `Get-Command`), whatever its leaf,
-unless it is `Microsoft.PowerShell.*\Verb-Noun` and the walker's own session
-finds that module exporting that command. With no extension, a lookup resolves
-only when its `.ps1` is the one sibling with `.ps1` or a PATHEXT extension
-(matched case-insensitively), whatever `-CommandType` would pick; a native or
-batch sibling, or none, leaves it unresolved. A relative one is unresolved.
-
-cmd and batch files are refused: any invocation of `cmd` or of a `.cmd` or
-`.bat` file is unresolved, in every form (`&`, `.`, a bare path, `Start-Process`,
-a pipeline, a batch file's arguments), and fails the walk (see the two
-outcomes below). Every review round from 5 to 8 found a new silent hole in
-reading cmd's language or a batch file's forwarding (`%*`, a helper named by a
-plain word, a switch glued to `/C`), and no GUI member runs a resolvable cmd or
-batch line;
-only the anchored legacy-only lines (`$script:CiScriptClosureLegacyEdges`) are
-exempt. The PowerShell readers stay for `&`, `.` and bare launches, where
-PowerShell quotes each scalar argument: there the value after a valued option
-(`-ExecutionPolicy`) is read, and a variable or computed value passes only as
-one known string, since an array expands into several arguments; a literal
-passes, and `-File`'s value is read as a path. `Start-Process` of `pwsh` or
-`powershell` is refused (unresolved): it joins its arguments without quoting
-and PowerShell tokenizes them again, so no element rule is sound, and no GUI
-member starts PowerShell that way.
-
-Fixture results and real selection are separate. The walker tests'
-synthetic fixtures in `gui-hidden-scripts.ps1` only assert whether a walk
-fails; they set no selector output (its small-tree checks run the real
-selector on a synthetic tree, and see it fall back). In real selection, the
-selector walks the GUI closure (the plan's leaves and what they reach, over
-the head and the prior trees) and classifies the changed paths against it:
-a docs-only change still skips the suite, and a change to a member selects
-it. When a real GUI member gains an unresolved edge, an unlisted cmd call
-say, that walk fails: the selector falls back (`gui=true`, "selection
-unavailable"), but the `changes` job's next step, `gui-hidden-scripts.ps1`,
-walks the real closure and fails, so the suite job never starts, `changes`
-uploads a `gui-selection` error result, and `gui-hidden-gate` fails. Expect
-a selection error then, not suite results; fix it by removing the edge or,
-for a legacy-only line, listing it with its guard in
-`$script:CiScriptClosureLegacyEdges`.
-
-Known gaps, which no GUI member uses with a script target today:
-`[Diagnostics.Process]::Start` and `Invoke-Item` of a script or batch file, a
-runspace's `CreatePipeline` or `Pipeline.Commands`, `.ScriptBlock.Invoke()` of
-a `Get-Command` result, an alias made through `New-Item` on the `alias:` drive
-with a path the walker cannot read, a repo folder added to `$env:PATH`, which
-makes a bare name run a `.ps1` there (the walk reads a bare name as a command
-on PATH), the arguments of a tracked executable other than a shell, which are
-not read (the repository tracks no executable), a command run outside cmd
-and PowerShell by another launcher such as `conhost.exe`, a variable launch
-target (`& $p`) that a dot-sourced helper rewrites after the leaf set it (the
-walk reads `$p` from the leaf's own assignments), a `*ExePath` or
-`*CliPath` helper named for ComSpec (`Get-ComSpecCliPath`), read as the
-program it names although it may return cmd, and a `Start-Process` FilePath
-given `-WorkingDirectory` that is a variable or a value the walker reads as a
-named program (a `Join-Path` or `Get-Command` leaf, such as session-restore's
-`$cli`, `noctty.com` beside the exe): it is not checked against that
-directory, while a bare literal name is unresolved unless it is a listed
-system program. A script a
-leaf passes to noctty for its terminal to run (`-e pwsh -File <script>`) is
-beyond it too: neither the closure nor the leaf's receipt sees that script, so
-a leaf must not run a repo script that way. The launch contract's scan for
-direct process starts on a hosted path (Contracts.99-GuiHiddenLaunch) does not
-count an instance `Process.Start()` whose `StartInfo` a leaf fills in itself;
-no hosted file starts a process that way.
-
-`gui-hidden-scripts.ps1` holds the path-selection and script-walk fixtures,
-and Contracts.99-GuiHiddenLaunch.ps1 and Contracts.99-GuiHiddenSelection.ps1
-pin the rest. `flagship/measurements/gui-measurements.json` records the
-measurement outcomes later lanes depend on (Q0 and #738's P1-P5).
+Contracts.99-GuiHiddenLaunch.ps1 and Contracts.99-GuiHiddenSelection.ps1 pin the
+launcher, the runner's verdicts, the workflow and the plan.
 
 ## bench-frame-pacing.ps1
 
@@ -1940,9 +1469,8 @@ portable copy of `-MeasureRepo`'s receipt-bound measurement build
 `APPDATA`, `TEMP` and `TMP`), admitted as `hidden-win11-working-set.ps1`
 admits it. The admission, the no-follow receipt read, the copy check, the run
 placement, the stray-config check and the argv comparison are that harness's
-functions, copied byte for byte; Contracts.99-FramePacing fails if either copy
-changes alone, and holds the bench's statistics and payload generator and the
-native members #739 hardened the same way. The copy's shell is its config's
+functions, copied byte for byte; change both copies together, and the bench's
+statistics and payload generator the same way. The copy's shell is its config's
 `command = direct:<System32>\cmd.exe /D`. Nothing on its command line sets
 one: the final command line and the copy's own, read back by PID, must each
 split into exactly the expected list, `--config-default-files=false` and
@@ -2274,10 +1802,8 @@ and nothing clears it, so a later read that returns the expected tick
 (`GetLastInputInfo` is not incremental) never undoes an earlier mismatch; a
 poll that reads a mismatch stops the step at once and never reads again.
 Every PowerShell read of the tick goes through one function
-(`Read-FramePacingInputTick`), which latches a mismatch before it returns,
-and the contract fails on any other read in the plain forms it scans for; a
-computed method name, reflection whose name is built up or a concatenated
-native `EntryPoint` gets past that scan. Each run's own `run.json` keeps its
+(`Read-FramePacingInputTick`), which latches a mismatch before it returns.
+Each run's own `run.json` keeps its
 evidence for debugging. `guards.json` takes the shared guard's own clipboard
 samples and verdict, with no second reading. A clipboard sequence of 0 before
 and after is no observation (the clipboard could not be read): `guards.json`
@@ -2468,15 +1994,9 @@ the scratch hosted branch for future native ARM64 runs, with its `windows-2025`
 and `windows-11-arm` runner labels. Add `-HostedMesa` only for the pinned
 1.3.125 to 1.3.137 case.
 
-Run `direct-update-contract.ps1` for static refusal controls and the harness's
-actual verdict functions against synthetic files and receipts. Parse-valid
-here-string, disabled-guard, forged-stub, clipboard, confirmation,
-executable-identity and sidecar mutants must fail; the flagship gate includes it.
-The hosted definition, historical/Mesa/desktop guards and Default positive are
-pinned by executable AST shape. Clipboard-helper admission masks C# strings and
-comments, refuses conditional compilation and requires exact native call counts;
-extra unguarded calls and inert copies fail. The parent's positive counters must
-also equal the helper's own before/after pair.
+The flagship gate runs `direct-update-contract.ps1`, which checks the harness's
+refusals and that every clipboard call sits behind its private-station or
+hosted-runner check.
 Public artifacts should contain only the named JSON receipts, never the raw child logs,
 copied profiles or binaries. The hosted workflow used to gather W10 evidence is
 scratch-only and is not part of this change.
