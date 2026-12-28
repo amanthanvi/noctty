@@ -213,6 +213,13 @@
         "src/apprt/win32/text.zig",
         "src/apprt/win32/confirm_text.zig",
         "src/apprt/win32/overlay_view.zig",
+        "src/apprt/win32_link_preview.zig",
+        "src/Surface.zig",
+        "ci/lock-inventory-threads.tsv",
+        "ci/lock-inventory-threads.callers.tsv",
+        "src/App.zig",
+        "src/apprt/surface.zig",
+        "src/termio/Thread.zig",
         "build.zig.zon"
       ]
     },

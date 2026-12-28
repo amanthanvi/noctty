@@ -381,6 +381,9 @@ pub const Message = union(enum) {
     /// running program (CSI 8 t).
     resize_window: terminal.StreamAction.ResizeWindow,
 
+    /// Termio finished scrolling or reflowing the viewport.
+    viewport_changed: void,
+
     /// Set the mouse shape.
     set_mouse_shape: terminal.MouseShape,
 

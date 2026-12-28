@@ -1062,14 +1062,9 @@ pub const App = struct {
     /// Whether the current core-app tick already spent its one synchronous
     /// renderer paint. See `rendererTickRepaintMode`.
     renderer_sync_paint_spent: bool = false,
-    /// Hyperlink hover-dwell tracker, meant to be reset via `dismiss()`
-    /// whenever focus leaves a surface or a click arrives.
-    ///
-    /// Not driven yet: initialized here and in a test, but nothing calls
-    /// `onMouseMove`, `tick` or `dismiss` outside its own tests, and the
-    /// core's `mouse_over_link` action is a no-op in `performAction`. There is
-    /// no link-preview tooltip on Windows (docs/status.md, "Link previews");
-    /// wiring one is the work this field waits for.
+    /// Unused hover-dwell tracker. The preview macOS shows, and Windows now
+    /// shows, is immediate: `Host.setLinkPreview` from `mouse_over_link`.
+    /// Nothing calls `onMouseMove`, `tick` or `dismiss`.
     link_hover_tracker: win32_link_preview.HoverTracker = undefined,
     /// Windows Action Center toast notifier. `null` when WinRT init
     /// fails (e.g. corporate lockdown, missing combase.dll), in which
@@ -1900,6 +1895,31 @@ pub const App = struct {
         dispatched,
     };
 
+    // Search edits and other native controls bypass the terminal key path.
+    // Observe modifier transitions before dispatch can move or close a pane.
+    pub fn refreshHoveredLink(self: *App, hwnd: ?HWND, message: UINT, vk: WPARAM) void {
+        switch (message) {
+            c.WM_KEYDOWN, c.WM_KEYUP, c.WM_SYSKEYDOWN, c.WM_SYSKEYUP => {},
+            else => return,
+        }
+        switch (vk) {
+            c.VK_SHIFT, c.VK_CONTROL, c.VK_MENU, c.VK_LWIN, c.VK_RWIN, c.VK_LSHIFT...c.VK_RMENU => {},
+            else => return,
+        }
+        if (hwnd == null) return;
+        // A different top-level window can own keyboard focus. Sample
+        // the modifiers once, only if a hovered pane needs them.
+        var mods: ?input.Mods = null;
+        for (self.registry.hosts.items) |host| {
+            const pane = host.link_hover_surface orelse continue;
+            // Even the recipient can consume the key before its normal
+            // modifier update (a binding or keyboard action mode).
+            if (!pane.core_initialized) continue;
+            if (mods == null) mods = @import("input.zig").currentMods();
+            pane.core_surface.refreshLinkModifiers(mods.?, .key);
+        }
+    }
+
     /// What the loop does with a message once its thread timers had theirs:
     /// global hotkeys, the keys of a split divider drag, a tab drag's Esc
     /// and a tab's held release, the Settings window's dialog manager, and
@@ -1907,6 +1927,7 @@ pub const App = struct {
     /// `DispatchMessageW`. Everything before translation sees the message
     /// with its window (`msg.hwnd`), as an IME's key lookup needs.
     pub fn routeLoopMessage(self: *App, msg: *MSG) LoopRoute {
+        self.refreshHoveredLink(msg.hwnd, msg.message, msg.wParam);
         if (msg.message == c.WM_HOTKEY) {
             _ = self.takeGlobalHotkey(@intCast(msg.wParam));
             return .taken;
@@ -5274,7 +5295,7 @@ pub const App = struct {
                 return true;
             },
 
-            .present_terminal, .color_change, .mouse_over_link => {
+            .present_terminal, .color_change => {
                 if (action == .present_terminal) {
                     if (self.registry.findSurfaceForTarget(target)) |surface| {
                         surface.present();
@@ -5282,6 +5303,13 @@ pub const App = struct {
                     }
                     return false;
                 }
+                return true;
+            },
+
+            .mouse_over_link => {
+                const surface = self.registry.findSurfaceForTarget(target) orelse return false;
+                const host = surface.host orelse return false;
+                host.setLinkPreview(surface, value.url);
                 return true;
             },
 

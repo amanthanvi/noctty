@@ -2054,9 +2054,8 @@ that has a control in Settings (font size, opacity, the clipboard policies and
 the rest) has an **Edit on _page_** action: F2, or clicking it, goes to that
 control on its own page, focused, so the edit is the control's own, previews
 or waits for Save as it does there, and Save patches only that key's line. A
-key with no control says it is changed in the config file; background blur and
-link previews, whose controls Windows does not support, have no Edit and say
-why. Shift+F10 or a
+key with no control says it is changed in the config file; background blur,
+whose control Windows does not support, has no Edit and says why. Shift+F10 or a
 right-click offers the row's actions. The value shown is the one in effect: a field you
 have changed on another page but not saved yet, even one whose change you can
 already see in the open windows, keeps its saved value here and is marked as
