@@ -20,7 +20,7 @@ $results = [Collections.Generic.List[object]]::new()
 $activeCase = $null
 $passed = $false
 try {
-$global:NocttyReleaseFixtureB = [pscustomobject]@{ RealGit=$null; Candidate=$null; Inputs=$null; Calls=$null; Case=$null; ReleaseRun=$null; TestRun=$null; Release=$null; Jobs=$null; ManifestText=$null; BuildCreated=$false; ReadFailures=0; Reads=@{}; HttpStatus=0 }
+$global:NocttyReleaseFixtureB = [pscustomobject]@{ RealGit=$null; Candidate=$null; Inputs=$null; Calls=$null; Delays=$null; Case=$null; ReleaseRun=$null; TestRun=$null; Release=$null; Jobs=$null; ManifestText=$null; BuildCreated=$false; ReadFailures=0; Reads=@{}; HttpStatus=0 }
 $WorkDirectory = $bulk
 [void][IO.Directory]::CreateDirectory($WorkDirectory)
 if (-not $AssetDirectory) { $AssetDirectory = [IO.Path]::Combine($bulk, 'assets') }
@@ -127,6 +127,7 @@ $global:NocttyReleaseFixtureB.Inputs = @{
     CandidateDirectory = $candidate
 }
 $global:NocttyReleaseFixtureB.Calls = [Collections.Generic.List[string]]::new()
+$global:NocttyReleaseFixtureB.Delays = [Collections.Generic.List[double]]::new()
 $global:NocttyReleaseFixtureB.Case = ''
 function Test-PromoteFixtureCopy {
     param([string] $Version, [bool] $Remote)
@@ -138,6 +139,27 @@ function Test-PromoteFixtureVerification {
     if ($CandidateDirectory -cne $global:NocttyReleaseFixtureB.Candidate -or $ManifestSha256 -cne $global:NocttyReleaseFixtureB.Inputs.ManifestSha256) { throw 'Wrong verifier candidate inputs.' }
     $global:NocttyReleaseFixtureB.Calls.Add('verify')
     if ($global:NocttyReleaseFixtureB.Case -eq 'verification') { throw 'PublishedVerificationFailed' }
+}
+# Record each retry delay instead of waiting it out. These cases answer late or
+# never, so they must wait 1 s and then 2 s. No other case may wait.
+$retryCases = @(
+    'promote-flip-lag', 'promote-latest-lag', 'promote-refused', 'promote-latest-exhausted', 'build-retry',
+    'build-exhausted', 'build-edit-refused', 'build-read-retry', 'build-read-exhausted', 'build-publish-flags',
+    'build-create-delay', 'build-create-refused', 'build-create-id-lag', 'build-create-id-exhausted',
+    'build-preflight-id-empty', 'build-preflight-id-empty-lag', 'build-tag-lag', 'build-tag-exhausted',
+    'build-tag-503', 'build-tag-empty', 'build-latest-empty', 'build-stable-latest-lag',
+    'build-stable-latest-exhausted', 'build-stable-latest-404', 'build-stable-latest-503', 'build-publish-lag'
+)
+function Start-Sleep {
+    # Bind like the real cmdlet: refuse other parameters and keep fractions.
+    [CmdletBinding()] param([Parameter(Mandatory)] [double] $Seconds)
+    $global:NocttyReleaseFixtureB.Delays.Add($Seconds)
+}
+function Assert-FixtureDelays {
+    param([string] $Case)
+    $expected = if ($Case -cin $retryCases) { '1,2' } else { '' }
+    $actual = $global:NocttyReleaseFixtureB.Delays -join ','
+    if ($actual -cne $expected) { throw "Fixture $Case waited '$actual' s between attempts, expected '$expected'." }
 }
 function git {
     if ($global:NocttyReleaseFixtureB.Case -eq 'ancestry' -and $args -contains 'merge-base') { $global:LASTEXITCODE = 1; return }
@@ -428,6 +450,7 @@ try {
         $activeCase = $case
         $global:NocttyReleaseFixtureB.Case = $case
         $global:NocttyReleaseFixtureB.Calls.Clear()
+        $global:NocttyReleaseFixtureB.Delays.Clear()
         $global:NocttyReleaseFixtureB.Reads=@{}
         $global:NocttyReleaseFixtureB.Release = ($record.release | ConvertTo-Json -Depth 8 | ConvertFrom-Json)
         $global:NocttyReleaseFixtureB.Release | Add-Member -NotePropertyName id -NotePropertyValue 136 -Force
@@ -506,6 +529,7 @@ try {
                 if ($log -notmatch 'PublishedReleaseResume') { throw 'Recovery path was not named.' }
             }
         }
+        Assert-FixtureDelays $case
         $results.Add([ordered]@{ case = $case; result = 'pass'; expectedError = $cases[$case]; calls = @($global:NocttyReleaseFixtureB.Calls) })
         Write-Host "Fixture B $case`: PASS"
     }
@@ -518,6 +542,7 @@ try {
         $activeCase = $case
         $global:NocttyReleaseFixtureB.Case = $case
         $global:NocttyReleaseFixtureB.Calls.Clear()
+        $global:NocttyReleaseFixtureB.Delays.Clear()
         $global:NocttyReleaseFixtureB.Reads=@{}
         $global:NocttyReleaseFixtureB.Release.draft = $case -eq 'build-draft'
         $global:NocttyReleaseFixtureB.BuildCreated = $false
@@ -590,11 +615,12 @@ try {
         }
         if (@($global:NocttyReleaseFixtureB.Calls | Where-Object { $_ -eq 'create' }).Count -gt 1) { throw 'Create must not be reissued during read reconciliation.' }
         if ($global:NocttyReleaseFixtureB.Calls.Contains('tag-release-read')) { throw 'Build used the published-only tag endpoint.' }
+        Assert-FixtureDelays $case
         $results.Add([ordered]@{ case = $case; result = 'pass'; calls = @($global:NocttyReleaseFixtureB.Calls) })
         Write-Host "Fixture B $case`: PASS"
     }
 } finally {
-    Remove-Item Function:\gh,Function:\Invoke-FixtureGh,Function:\Get-FixtureReadCount,Function:\git
+    Remove-Item Function:\gh,Function:\Invoke-FixtureGh,Function:\Get-FixtureReadCount,Function:\git,Function:\Start-Sleep,Function:\Assert-FixtureDelays
     $global:NocttyReleaseFixtureB = $previousFixtureContext
     $global:LASTEXITCODE = 0
 }
