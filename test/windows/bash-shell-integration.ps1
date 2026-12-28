@@ -122,6 +122,23 @@ try {
     $statuses = Get-ExitStatuses $out
     Assert-True (($statuses -join ',') -eq '1,7,0') "OSC 133;D reported '$($statuses -join ',')', expected '1,7,0' (output: $(Show-Output $out))"
 
+    # Earlier bash versions send PS0 to /dev/tty, unavailable over a pipe.
+    # Call the same hook explicitly so both paths exercise history and titles.
+    $setup = 'cmd=outer; ch=$''\xc3\xa9''; echo bash_"v"${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}; [[ ${#ch} == 1 ]] && echo utf8_"ok"'
+    $line = ': ''$(echo literal)   text''; __ghostty_preexec_hook'
+    $scope = '[[ $cmd == outer && $HISTTIMEFORMAT == "%s " && $LC_ALL == C.UTF-8 && ${#ch} == 1 ]] && echo scope_"ok"'
+    $out = Invoke-Bash -Stdin "$setup`n$line`n$scope`nexit`n" -ExtraEnv @{
+        HISTTIMEFORMAT = '%s '
+        LC_ALL = 'C.UTF-8'
+    }
+    $version = [regex]::Match($out, 'bash_v(\d+\.\d+)').Groups[1].Value
+    Assert-True ($version.Length -gt 0) 'Could not identify the Bash version running the history hook.'
+    Write-Output "Checking the history hook on Bash $version"
+    Assert-True ($out.Contains('utf8_ok')) 'The fixture must start with a working UTF-8 locale.'
+    $esc = [char]27
+    Assert-True ($out.Contains("$esc]2;$line`a$esc]133;C;`a")) 'The command title lost the literal text or gained a timestamp.'
+    Assert-True ($out.Contains('scope_ok')) 'Reading command history changed shell variables or character width.'
+
     # An existing scalar PROMPT_COMMAND runs before our hook and must not
     # replace the status ($? is 0 after the assignment alone).
     $out = Invoke-Bash -Stdin $commands -ExtraEnv @{ PROMPT_COMMAND = 'GHOSTTY_TEST_RUNS=1; true' }
@@ -220,7 +237,7 @@ try {
     $real = Join-Path $script:TempDir 'real'
     New-Item -ItemType Directory -Force -Path (Join-Path $real 'inner') | Out-Null
     $junction = Join-Path $script:TempDir 'jn'
-    & cmd.exe /c mklink /J "$junction" "$real" | Out-Null
+    New-Item -ItemType Junction -Path $junction -Target $real | Out-Null
     Assert-True (Test-Path -LiteralPath $junction) 'Could not create the junction for the PWD case.'
     $start = Join-Path $junction 'inner'
     $probe = "echo PWDNOW:`$PWD OLD:`${OLDPWD-unset}`nexit`n"
