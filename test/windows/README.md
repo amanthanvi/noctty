@@ -24,7 +24,9 @@ job reports success, so no required check is left pending, and the gate jobs
 (`Windows Build And Tests`, `Native Windows ARM64 Tests`) fail when a needed job
 did not succeed or a job ran against its flag. The table of skippable files is
 an allowlist: a file it does not name runs everything. Push, schedule and manual
-runs always run everything.
+runs always run everything. When merges to `main` arrive close together, the
+newest waiting push run replaces the one before it, so not every merge gets a
+run of its own; a `release: prepare` merge always does.
 
 The test checks fixed cases and the table against the repository: every rule
 must match a tracked file; every repository path a Zig source names in a string

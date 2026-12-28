@@ -130,6 +130,41 @@ function Test-ThreadGateWorkflowSplit {
     return $true
 }
 
+# Pushes to main share one group in the two required workflows (gui-hidden.yml's is held to test.yml's by
+# Contracts.99), a running one is never cancelled, and a release preparation merge, a nightly and a manual run keep a
+# group of their own: release.yml needs a full Test run of main's exact head, so none of them may be replaced.
+function Test-MainPushConcurrency {
+    param([Parameter(Mandatory)] [string] $Text)
+
+    # Quoted: the colon and space in 'release: prepare' would end a plain YAML scalar and break the whole workflow.
+    $group = '  group: "${{ github.workflow }}-${{ github.ref_name != ''main'' && github.ref || github.event_name == ''push'' && !contains(github.event.head_commit.message, ''release: prepare'') && ''main-push'' || github.run_id }}"'
+    $cancel = '  cancel-in-progress: ${{ github.ref_name != ''main'' }}'
+    $block = [regex]::Matches($Text, '(?m)^concurrency:\r?\n(?<group>.+?)\r?\n(?<cancel>.+?)\r?\n')
+    return $block.Count -eq 1 -and $block[0].Groups['group'].Value -ceq $group -and $block[0].Groups['cancel'].Value -ceq $cancel
+}
+$concurrencyMutations = 0
+foreach ($concurrent in @(
+        @{ Workflow = $testWorkflow; Text = $testWorkflowText }
+        @{ Workflow = $windowsArmWorkflow; Text = $windowsArmWorkflowText }
+    )) {
+    if (-not (Test-MainPushConcurrency -Text $concurrent.Text)) {
+        throw "$($concurrent.Workflow): pushes to main must share one group that never cancels a running run, apart from release preparations, nightlies and manual runs."
+    }
+    foreach ($mutation in @(
+            $concurrent.Text.Replace('  cancel-in-progress: ${{ github.ref_name != ''main'' }}', '  cancel-in-progress: true')
+            $concurrent.Text.Replace('github.event_name == ''push'' && ', '')
+            $concurrent.Text.Replace('!contains(github.event.head_commit.message, ''release: prepare'') && ', '')
+            $concurrent.Text.Replace('github.ref_name != ''main'' && github.ref || ', '')
+            $concurrent.Text.Replace('github.run_id }}"', 'github.run_id }}').Replace('  group: "', '  group: ')
+        )) {
+        if ($mutation -ceq $concurrent.Text -or (Test-MainPushConcurrency -Text $mutation)) {
+            throw "$($concurrent.Workflow): the main push concurrency contract accepted a mutation."
+        }
+        $concurrencyMutations++
+    }
+}
+Write-Host "Main push concurrency: $concurrencyMutations/$concurrencyMutations mutations rejected"
+
 $selftestWorkflowText = Get-Content -LiteralPath (Join-Path $repoRoot '.github\workflows\thread-gate-selftest.yml') -Raw
 if (-not (Test-ThreadGateWorkflowSplit $testWorkflowText $selftestWorkflowText)) {
     throw 'Test must gate its fast self-test and keep both long jobs in the independent workflow with their pinned actions.'
