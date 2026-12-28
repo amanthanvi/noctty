@@ -13,7 +13,7 @@ them runs). The ran list records execution instead.
 scripts/compare-test-ran-list.ps1 checks a later list against it.
 
 The record. The fork's test runner (src/test_runner.zig, which build.zig gives
-ghostty-test and both lib-vt test executables) takes `--results=<path>` and
+ghostty-test and the lib-vt test executable) takes `--results=<path>` and
 then writes what it ran to that new file, as it decided it: a header with
 `builtin.zig_version_string`, the optimize mode and the shard, one line per
 test in run order with its index, its result (OK, SKIP or FAIL), whether it
@@ -41,10 +41,10 @@ Three ways to take a list:
   `zig version` and the summary's mode), and runs the executable from the
   checkout. This is how a gate list is taken.
 * Declared executables (-TestExe): for executables the script did not build,
-  such as the lib-vt test executables (no build step installs them;
-  `zig build test-lib-vt -Demit-lib-vt=true` leaves them under
-  `.zig-cache\o\<hash>\`). -Revision and -BuildOptions are required and
-  recorded as declared; the compiler and mode come from the record.
+  such as the lib-vt one (`zig build test-lib-vt-build -Demit-lib-vt=true
+  -Demit-test-exe=true` installs `ghostty-vt-c-test.exe` in `zig-out\bin`).
+  -Revision and -BuildOptions are required and recorded as declared; the
+  compiler and mode come from the record.
 * Imported runs (-TestLog with -TestResults): a run that already happened
   through `--results`, as its stderr log, its record and its exit code
   (-TestLogExitCode), with the run's own environment record (-TestLogFacts, a

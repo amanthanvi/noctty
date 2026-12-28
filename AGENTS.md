@@ -52,10 +52,9 @@ documents below; read the section your task needs, not the whole document.
   fork; `build.zig` requires `-Demit-test-exe=true` or `-Dtest-filter`.
 - **Iterate:** `-Dtest-filter=<token>` runs the tests whose qualified name
   contains the token. Pass one token and quote it, because `zig build` reads
-  the rest as step names. It is not evidence: the passed count includes about
-  90 unnamed `test { ... }` blocks that no filter excludes, so a token that
-  matches nothing still reports about 90 passes. A filtered build compiles
-  the whole tree (about a minute).
+  the rest as step names. A token that matches no named test fails the run. A
+  filtered run is not evidence, and its count includes about 90 unnamed
+  `test { ... }` blocks. It compiles the whole tree (about a minute).
 - **Format:** `zig fmt .` for Zig, `prettier -w .` for everything else.
 - Run `zig build*` through `scripts/dev-windows.cmd` (or an equivalent VS-dev
   and Zig 0.17.1 shell): the ambient shell can miss the native toolchain and
