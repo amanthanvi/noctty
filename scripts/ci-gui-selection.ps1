@@ -21,6 +21,8 @@ from the merge base, which can describe a member neither tip has.
 
 Push, schedule and manual runs need the suite. So do an empty diff, blank lines only, an unreadable diff and any
 failure to compute the list: deciding is an optimisation, and failing to decide runs the suite.
+
+A draft pull request (PR_DRAFT is `true`) runs no suite; marking it ready starts a run that decides as above.
 #>
 [CmdletBinding()]
 param(
@@ -234,7 +236,12 @@ $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $gui = $true
 $reason = "event '$EventName' runs the suite"
 try {
-    if ($script:CiGuiArguments.PathsGiven) {
+    if ($EventName -ceq 'pull_request' -and $env:PR_DRAFT -ceq 'true') {
+        $gui = $false
+        $reason = 'a draft pull request waits until it is ready'
+        if ($env:GITHUB_STEP_SUMMARY) { Add-CiFileLine -Path $env:GITHUB_STEP_SUMMARY -Line @('### Hidden-desktop GUI suite', '', "gui=false ($reason).", '') }
+    }
+    elseif ($script:CiGuiArguments.PathsGiven) {
         $priorRefs = $(if (-not [string]::IsNullOrWhiteSpace($BaseSha) -and -not [string]::IsNullOrWhiteSpace($HeadSha)) { Get-CiGuiPriorRefs -RepoRoot $repoRoot -Base $BaseSha -Head $HeadSha } else { @($BaseSha) })
         $list = Get-CiGuiList -RepoRoot $repoRoot -BaseRef $priorRefs
         $gui = Get-CiGuiSelection -ChangedPaths $Paths -GuiList $list

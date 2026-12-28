@@ -1074,12 +1074,15 @@ try {
         @{ Name = 'schedule'; Arguments = @('-EventName', 'schedule'); Expect = 'gui=true' }
         @{ Name = 'workflow_dispatch'; Arguments = @('-EventName', 'workflow_dispatch'); Expect = 'gui=true' }
         @{ Name = 'an unreadable diff'; Arguments = @('-EventName', 'pull_request', '-BaseSha', 'not-a-sha', '-HeadSha', 'not-a-sha'); Expect = 'gui=true' }
+        @{ Name = 'an unreadable diff of a draft'; Draft = 'true'; Arguments = @('-EventName', 'pull_request', '-BaseSha', 'not-a-sha', '-HeadSha', 'not-a-sha'); Expect = 'gui=false' }
+        @{ Name = 'a push with a stray draft value'; Draft = 'true'; Arguments = @('-EventName', 'push'); Expect = 'gui=true' }
         @{ Name = 'a docs-only list'; Arguments = @('-Paths', 'docs/status.md'); Expect = 'gui=false' }
         @{ Name = 'a suite leaf'; Arguments = @('-Paths', 'test/windows/interactive-win11-smoke.ps1'); Expect = 'gui=true' }
     )
     foreach ($run in $runs) {
         if (Test-Path -LiteralPath $outputFile) { Remove-Item -LiteralPath $outputFile }
         $arguments = $run.Arguments
+        $env:PR_DRAFT = $run.Draft
         & pwsh -NoProfile -NonInteractive -File $selection @arguments 3>$null 6>$null | Out-Null
         $code = $LASTEXITCODE
         $lines = @(if (Test-Path -LiteralPath $outputFile) { Get-Content -LiteralPath $outputFile })

@@ -4,7 +4,12 @@ on:
   push:
     branches:
       - main
-  pull_request: {}
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
   workflow_dispatch: {}
 
 permissions:
@@ -44,6 +49,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: ./scripts/ci-changed-paths.ps1 -EventName $env:EVENT_NAME -BaseSha $env:BASE_SHA -HeadSha $env:HEAD_SHA
 
   arm64-tests:
@@ -232,7 +238,8 @@ jobs:
           }
 
   native-arm64:
-    name: Native Windows ARM64 Tests
+    name: ${{ github.event.pull_request.draft && 'Native Windows ARM64 Tests (draft)' || 'Native Windows ARM64 Tests' }}
+    # As in test.yml: a draft skips the jobs and leaves the required check unreported.
     needs: [changes, arm64-tests, arm64-build]
     # always(), not !cancelled(): under !cancelled() a cancelled run skips the
     # gate, and a skipped required check (the `main: CI gates` ruleset)
