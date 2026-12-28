@@ -127,6 +127,70 @@ pub fn For(comptime Tree: type) type {
             };
         }
 
+        pub fn origin(d: Divider) i32 {
+            return if (d.layout == .horizontal) d.split.left else d.split.top;
+        }
+
+        /// A parallel divider can be aligned only across a perpendicular
+        /// split. Overlapping spans include ancestors, moving descendants,
+        /// and parallel siblings separated by a pane that cannot collapse.
+        pub const Magnet = struct {
+            held: ?i32 = null,
+
+            /// Keep the current target until the pointer leaves the wider
+            /// release band. Alt clears the lock for fine positioning.
+            pub fn target(
+                self: *Magnet,
+                tree: *const Tree,
+                spatial: Spatial,
+                content: Rect,
+                dragged: Divider,
+                raw: i32,
+                dpi: u32,
+                bypass: bool,
+            ) ?i32 {
+                const previous = self.held;
+                self.held = null;
+                if (bypass) return null;
+                const slots = spatial.slots;
+                if (slots.len != tree.nodes.len or dragged.handle.idx() >= slots.len) return null;
+                const horizontal = dragged.layout == .horizontal;
+                const slot = slots[dragged.handle.idx()];
+                const start = if (horizontal) slot.y else slot.x;
+                const end = start + (if (horizontal) slot.height else slot.width);
+                const span = if (horizontal) content.height() else content.width();
+                const extent = if (horizontal) content.width() else content.height();
+                const offset = if (horizontal) content.left else content.top;
+                const enter = win32_chrome_state.scaled(6, dpi);
+                const leave = win32_chrome_state.scaled(10, dpi);
+                var best: u32 = @intCast(enter + 1);
+                for (tree.nodes, slots) |node, candidate| {
+                    if (node != .split or node.split.layout != dragged.layout) continue;
+                    // Compare normalized spans before rounding. Rounding the
+                    // origin and length separately can make neighbors overlap.
+                    const first = if (horizontal) candidate.y else candidate.x;
+                    const length = if (horizontal) candidate.height else candidate.width;
+                    if (first < end and start < first + length) continue;
+                    if (win32_layout.roundedSlotPixel(length, span) <= 0) continue;
+
+                    // As in dividerAt, the second child's origin is the
+                    // target pixel. No grab rectangle is needed here.
+                    const second = slots[node.split.right.idx()];
+                    const position = offset + win32_layout.roundedSlotPixel(if (horizontal) second.x else second.y, extent);
+                    const dist = @abs(position - raw);
+                    if (previous == position and dist <= leave) {
+                        self.held = previous;
+                        return previous;
+                    }
+                    if (dist < best) {
+                        best = dist;
+                        self.held = position;
+                    }
+                }
+                return self.held;
+            }
+        };
+
         /// The innermost divider whose grab zone holds `point`. None while
         /// a pane is zoomed: the zoomed pane covers the content and no
         /// divider is shown.
@@ -1077,4 +1141,98 @@ test "pane divider: a pane already below the minimum keeps its size" {
     const tight = Dividers.divider(&even, even_spatial, narrow, .root, 3).?;
     try testing.expectEqual(@as(f16, 0.5), Dividers.dragRatio(&even, even_spatial, narrow, tight, 0, 40).?);
     try testing.expectEqual(@as(f16, 0.5), Dividers.dragRatio(&even, even_spatial, narrow, tight, 60, 40).?);
+}
+
+test "pane divider magnet uses screen pixels, hysteresis, Alt and DPI" {
+    var views = [_]TestView{ .{ .label = "A" }, .{ .label = "B" }, .{ .label = "C" }, .{ .label = "D" } };
+    var tree = try buildTree(&views, &.{
+        .{ .at = .root, .direction = .down, .ratio = 0.5 },
+        .{ .at = @fromBackingInt(2), .direction = .right, .ratio = 0.5 },
+        .{ .at = @fromBackingInt(1), .direction = .right, .ratio = 0.25 },
+    });
+    defer tree.deinit();
+    var spatial = try tree.spatial(testing.allocator);
+    defer spatial.deinit(testing.allocator);
+    const area: Rect = .{ .left = 100, .top = 0, .right = 900, .bottom = 600 };
+    const line = Dividers.divider(&tree, spatial, area, parentOf(&tree, handleOfView(&tree, "B")), 0).?;
+    var magnet: Dividers.Magnet = .{};
+    for ([_]i32{ 493, 494, 510, 511 }, [_]?i32{ null, 500, 500, null }) |raw, expected| {
+        try testing.expectEqual(expected, magnet.target(&tree, spatial, area, line, raw, 96, false));
+    }
+    try testing.expectEqual(@as(?i32, 500), magnet.target(&tree, spatial, area, line, 511, 192, false));
+    try testing.expectEqual(@as(?i32, null), magnet.target(&tree, spatial, area, line, 500, 96, true));
+    // Outside the entry band but inside the old lock's release band.
+    try testing.expectEqual(@as(?i32, null), magnet.target(&tree, spatial, area, line, 508, 96, false));
+    // A divider never snaps to its own overlapping span.
+    try testing.expectEqual(@as(?i32, null), magnet.target(&tree, spatial, area, line, line.position, 96, false));
+}
+
+test "pane divider magnet aligns nested splits with different origins" {
+    // [A | C] above [B | (D | E)]. D and E share a narrower parent.
+    var views = [_]TestView{ .{ .label = "A" }, .{ .label = "B" }, .{ .label = "C" }, .{ .label = "D" }, .{ .label = "E" } };
+    var tree = try buildTree(&views, &.{.{ .at = .root, .direction = .down, .ratio = 0.5 }});
+    defer tree.deinit();
+    for ([_][]const u8{ "A", "B", "D" }, [_]f16{ 0.625, 0.25, 0.75 }, views[2..]) |label, ratio, *view| {
+        var extra = try TestTree.init(testing.allocator, view);
+        defer extra.deinit();
+        const next = try tree.split(testing.allocator, handleOfView(&tree, label), .right, ratio, &extra);
+        tree.deinit();
+        tree = next;
+    }
+    const area: Rect = .{ .left = 100, .top = 30, .right = 900, .bottom = 630 };
+    var spatial = try tree.spatial(testing.allocator);
+    defer spatial.deinit(testing.allocator);
+    const handle = parentOf(&tree, handleOfView(&tree, "E"));
+    const found = Dividers.divider(&tree, spatial, area, handle, 0).?;
+    var magnet: Dividers.Magnet = .{};
+    const pixel = magnet.target(&tree, spatial, area, found, 605, 96, false).?;
+    try testing.expectEqual(@as(i32, 600), pixel);
+    const bounds = Dividers.ratioBounds(&tree, spatial, area, found, 40).?;
+    const want = @as(f32, @floatFromInt(pixel - Dividers.origin(found))) / @as(f32, @floatFromInt(bounds.extent));
+    const actual = try Dividers.stepRatio(testing.allocator, &tree, area, found, want, bounds, 0.75, 40);
+    try testing.expectEqual(@as(f16, 0.5), actual);
+}
+
+test "pane divider magnet accepts adjacent rows despite one pixel of rounding overlap" {
+    // A / ((B | D) / (C | E)). B and C share a boundary at half height.
+    var views = [_]TestView{ .{ .label = "A" }, .{ .label = "B" }, .{ .label = "C" }, .{ .label = "D" }, .{ .label = "E" } };
+    var tree = try buildTree(&views, &.{
+        .{ .at = .root, .direction = .down, .ratio = 0.25 },
+        .{ .at = @fromBackingInt(1), .direction = .down, .ratio = 1.0 / 3.0 },
+        .{ .at = @fromBackingInt(4), .direction = .right, .ratio = 0.5 },
+        .{ .at = @fromBackingInt(3), .direction = .right, .ratio = 0.75 },
+    });
+    defer tree.deinit();
+    var spatial = try tree.spatial(testing.allocator);
+    defer spatial.deinit(testing.allocator);
+    const area: Rect = .{ .left = 0, .top = 0, .right = 800, .bottom = 602 };
+    const middle = Dividers.divider(&tree, spatial, area, parentOf(&tree, handleOfView(&tree, "B")), 0).?;
+    const lower = Dividers.divider(&tree, spatial, area, parentOf(&tree, handleOfView(&tree, "C")), 0).?;
+    try testing.expectEqual(lower.split.top + 1, middle.split.bottom);
+    var magnet: Dividers.Magnet = .{};
+    try testing.expectEqual(@as(?i32, 400), magnet.target(&tree, spatial, area, lower, 405, 96, false));
+    try testing.expectEqual(@as(?i32, 600), magnet.target(&tree, spatial, area, middle, 595, 96, false));
+}
+
+test "pane divider magnet skips collapsed and subpixel spans on both axes" {
+    for ([_]bool{ true, false }) |rows| {
+        var views = [_]TestView{ .{ .label = "A" }, .{ .label = "B" }, .{ .label = "C" }, .{ .label = "D" } };
+        const direction: TestTree.Split.Direction = if (rows) .right else .down;
+        var tree = try buildTree(&views, &.{
+            .{ .at = .root, .direction = if (rows) .down else .right, .ratio = 0.5 },
+            .{ .at = @fromBackingInt(2), .direction = direction, .ratio = 0.5 },
+            .{ .at = @fromBackingInt(1), .direction = direction, .ratio = 0.75 },
+        });
+        defer tree.deinit();
+        const pixel: i32 = if (rows) 400 else 300;
+        var magnet: Dividers.Magnet = .{};
+        for ([_]f16{ 0.5, 0.0005, 0 }) |ratio| {
+            tree.resizeInPlace(.root, ratio);
+            var spatial = try tree.spatial(testing.allocator);
+            defer spatial.deinit(testing.allocator);
+            const dragged = Dividers.divider(&tree, spatial, content_800x600, parentOf(&tree, handleOfView(&tree, "B")), 0).?;
+            const expected: ?i32 = if (ratio == 0.5) pixel else null;
+            try testing.expectEqual(expected, magnet.target(&tree, spatial, content_800x600, dragged, pixel, 96, false));
+        }
+    }
 }
