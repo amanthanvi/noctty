@@ -5,6 +5,7 @@ param()
 
 # Tests for the CI helper scripts: scripts/ci-changed-paths.ps1 (the path filter
 # that lets a docs-only or script-only pull request skip the compiled CI jobs),
+# scripts/ci-run-scope.ps1 (which nightlies an earlier run already covered),
 # scripts/ci-gate.ps1 (the gate that keeps a skip from standing in for a
 # failure), and the parsers of the nightly report jobs, scripts/ci-test-timing.ps1
 # and scripts/ci-bench-trend.ps1. Besides fixed cases, the filter guards read the
@@ -122,6 +123,78 @@ if ($revisions.Count -eq 2) {
 $stepTail = "& '$(Join-Path $repoRoot 'scripts\ci-changed-paths.ps1')' -EventName pull_request -BaseSha not-a-sha -HeadSha not-a-sha 3>`$null 6>`$null | Out-Null; if (Test-Path -LiteralPath variable:\LASTEXITCODE) { exit `$LASTEXITCODE }"
 & pwsh -NoProfile -Command $stepTail
 Assert-True ($LASTEXITCODE -eq 0) "A handled git failure must not fail the changes step (exit code $LASTEXITCODE)."
+
+# --- Run scope: a nightly on a commit whose last nightly passed ------------
+. (Join-Path $repoRoot 'scripts\ci-run-scope.ps1') -LibraryOnly
+$scopeSha = 'a' * 40
+$scopeTuesday = [datetimeoffset]'2026-12-22T06:17:00Z'
+$scopeCalls = [System.Collections.Generic.List[string]]::new()
+function Get-ScopeText {
+    param([string] $EventName = 'schedule', [string] $Sha = $scopeSha, [datetimeoffset] $Now = $scopeTuesday, [object[]] $Runs, [scriptblock] $Api, [string] $Attempt = '1')
+    $listing = [pscustomobject]@{ workflow_runs = $Runs }
+    $calls = $scopeCalls
+    if (-not $Api) { $Api = { param($Path) $calls.Add($Path); $listing }.GetNewClosure() }
+    return (Get-CiRunScope -EventName $EventName -Repository 'owner/repo' -Sha $Sha -RunId '9' -RunAttempt $Attempt -Now $Now -Api $Api).Scope
+}
+function New-ScopeRun {
+    param([string] $Id, [string] $Conclusion, [string] $RunEvent = 'schedule', [string] $Sha = $scopeSha)
+    return [pscustomobject]@{ id = $Id; event = $RunEvent; head_sha = $Sha; conclusion = $Conclusion }
+}
+$scopePassed = New-ScopeRun '8' 'success'
+foreach ($case in @(
+        @{ Name = 'the last nightly on the commit passed'; Arguments = @{ Runs = @($scopePassed) }; Expect = 'checks' }
+        @{ Name = 'no nightly on the commit yet'; Arguments = @{ Runs = @() }; Expect = 'full' }
+        @{ Name = 'the last nightly failed after one that passed'; Arguments = @{ Runs = @((New-ScopeRun '8' 'failure'), (New-ScopeRun '7' 'success')) }; Expect = 'full' }
+        @{ Name = 'the last nightly was cancelled'; Arguments = @{ Runs = @((New-ScopeRun '8' 'cancelled'), (New-ScopeRun '7' 'success')) }; Expect = 'full' }
+        @{ Name = 'only this run is listed'; Arguments = @{ Runs = @((New-ScopeRun '9' 'success')) }; Expect = 'full' }
+        @{ Name = 'only a push run passed'; Arguments = @{ Runs = @((New-ScopeRun '8' 'success' 'push')) }; Expect = 'full' }
+        @{ Name = 'a nightly on another commit passed'; Arguments = @{ Runs = @((New-ScopeRun '8' 'success' 'schedule' ('b' * 40))) }; Expect = 'full' }
+        @{ Name = 'the Monday nightly'; Arguments = @{ Runs = @($scopePassed); Now = [datetimeoffset]'2026-12-21T06:17:00Z' }; Expect = 'full' }
+        @{ Name = 'a re-run after an earlier nightly passed'; Arguments = @{ Runs = @($scopePassed); Attempt = '2' }; Expect = 'full' }
+        @{ Name = 'no attempt number'; Arguments = @{ Runs = @($scopePassed); Attempt = '' }; Expect = 'full' }
+        @{ Name = 'an answer without runs'; Arguments = @{ Api = { param($Path) $null } }; Expect = 'full' }
+        @{ Name = 'no commit'; Arguments = @{ Sha = ''; Runs = @($scopePassed) }; Expect = 'full' }
+        @{ Name = 'a push'; Arguments = @{ EventName = 'push'; Runs = @($scopePassed) }; Expect = 'full' }
+        @{ Name = 'a manual run'; Arguments = @{ EventName = 'workflow_dispatch'; Runs = @($scopePassed) }; Expect = 'full' }
+        @{ Name = 'a pull request'; Arguments = @{ EventName = 'pull_request'; Runs = @($scopePassed) }; Expect = 'full' }
+    )) {
+    $arguments = $case.Arguments
+    $found = Get-ScopeText @arguments
+    Assert-True ($found -ceq $case.Expect) "Run scope case '$($case.Name)': expected $($case.Expect), found $found."
+}
+Assert-True ($scopeCalls.Count -gt 0 -and $scopeCalls[0] -clike "repos/owner/repo/actions/workflows/test.yml/runs?*event=schedule*status=completed*head_sha=$scopeSha*") 'The lookup must ask for finished nightlies on the commit.'
+# The scope reaches the flags through the environment, for a nightly alone.
+$outputFile = Join-Path ([System.IO.Path]::GetTempPath()) ("noctty-ci-scope-$([guid]::NewGuid().ToString('N')).txt")
+try {
+    $env:GITHUB_OUTPUT = $outputFile
+    foreach ($case in @(
+            @{ Event = 'schedule'; Scope = 'checks'; On = 0 }
+            @{ Event = 'schedule'; Scope = 'full'; On = 10 }
+            @{ Event = 'schedule'; Scope = ''; On = 10 }
+            @{ Event = 'push'; Scope = 'checks'; On = 10 }
+            @{ Event = 'workflow_dispatch'; Scope = 'checks'; On = 10 }
+        )) {
+        $env:CI_RUN_SCOPE = $case.Scope
+        & (Join-Path $repoRoot 'scripts\ci-changed-paths.ps1') -EventName $case.Event 6>$null | Out-Null
+        $on = @(Get-Content -LiteralPath $outputFile | Where-Object { $_ -clike '*=true' }).Count
+        Assert-True ($on -eq $case.On) "A '$($case.Event)' run with the scope '$($case.Scope)' must switch on $($case.On) flags, found $on."
+        Remove-Item -LiteralPath $outputFile
+    }
+    # A lookup that fails must leave the run full and the step green. `gh` is a stand-in that records its call, and the
+    # day and the attempt are fixed, so the test cannot pass without reaching the lookup.
+    $envFile = "$outputFile.env"
+    $callFile = "$outputFile.call"
+    $stepTail = "function gh { [System.IO.File]::AppendAllText('$callFile', `$args -join ' '); `$global:LASTEXITCODE = 1 }; `$env:GITHUB_ENV = '$envFile'; & '$(Join-Path $repoRoot 'scripts\ci-run-scope.ps1')' -EventName schedule -Repository owner/repo -Sha $scopeSha -RunId 1 -RunAttempt 1 -Now '2026-12-22T06:17:00Z' 3>`$null 6>`$null | Out-Null; if (Test-Path -LiteralPath variable:\LASTEXITCODE) { exit `$LASTEXITCODE }"
+    & pwsh -NoProfile -Command $stepTail 2>$null
+    Assert-True ($LASTEXITCODE -eq 0) "A failed lookup must not fail the changes step (exit code $LASTEXITCODE)."
+    Assert-True ((Test-Path -LiteralPath $callFile) -and [System.IO.File]::ReadAllText($callFile) -clike "api repos/owner/repo/actions/workflows/test.yml/runs?*head_sha=$scopeSha*") 'The failed lookup must have been tried.'
+    Assert-True ([System.IO.File]::ReadAllText($envFile) -ceq "CI_RUN_SCOPE=full`n") 'A failed lookup must leave the run full.'
+}
+finally {
+    $env:GITHUB_OUTPUT = $null
+    $env:CI_RUN_SCOPE = $null
+    Remove-Item -LiteralPath $outputFile, "$outputFile.env", "$outputFile.call" -ErrorAction Ignore
+}
 
 # --- The table itself -------------------------------------------------------
 # A rule that matches no tracked file is clutter that hides a rename: the file

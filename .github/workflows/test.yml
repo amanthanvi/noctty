@@ -31,12 +31,18 @@ concurrency:
 # success, so no required check can be left pending by the filter. The gate job
 # `windows` keeps the check name the single serial job had, fails when a needed
 # job did not succeed, and fails when a job ran or was skipped against its flag.
-# Push, schedule and manual runs run everything.
+# Push, schedule and manual runs run everything, except a nightly on a commit
+# whose last nightly passed: that one runs `checks` and the benchmark trend
+# (scripts/ci-run-scope.ps1). The Monday nightly is always full.
 jobs:
   changes:
     name: Changed paths
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # The run scope step looks up earlier nightlies.
+      actions: read
     outputs:
       tests: ${{ steps.filter.outputs.tests }}
       bench: ${{ steps.filter.outputs.bench }}
@@ -53,6 +59,12 @@ jobs:
           # The diff needs the merge base.
           fetch-depth: 0
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Decide whether an earlier run already covered this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/ci-run-scope.ps1
 
       - name: Decide which jobs the change needs
         id: filter
