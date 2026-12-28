@@ -750,7 +750,7 @@ $cases = @(
     @(206, 422, 'ComboBox', 'OSC 52 clipboard read requests', 'clipboard-read'),
     @(206, 423, 'ComboBox', 'OSC 52 clipboard write requests', 'clipboard-write'),
     @(206, 424, 'ComboBox', 'Clickable URL opening', 'link-url'),
-    @(206, 425, 'ComboBox', 'Link preview popups (not supported on Windows)', 'link-previews'),
+    @(206, 425, 'ComboBox', 'Link preview popups', 'link-previews'),
     @(206, 417, 'CheckBox', 'Terminal notifications', 'desktop-notifications'),
     @(206, 418, 'CheckBox', 'Clipboard-copy notification', 'app-notifications'),
     @(206, 419, 'CheckBox', 'Config-reload notification', 'app-notifications'),
@@ -1155,7 +1155,7 @@ try {
             $record.probe = $observed
             Assert-Contract $observed.pass 'UIA pattern/operation/name contract failed.'
             Assert-Contract (-not $observed.offscreen) 'Visible exercised field incorrectly reports UIA IsOffscreen=true.'
-            $disabled = $case[1] -in 410, 425
+            $disabled = $case[1] -eq 410
             Assert-Contract ([bool]$observed.enabled -eq (-not $disabled)) 'Unexpected enabled state.'
             Assert-Contract ((Get-FileHash -LiteralPath $config).Hash -eq $beforeHash) 'UIA operation wrote config before Save.'
             if ($disabled) {

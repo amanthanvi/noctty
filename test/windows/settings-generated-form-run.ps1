@@ -378,7 +378,7 @@ $cases = @(
     @(206, 422, 'ComboBox', 'OSC 52 clipboard read requests', 'OSC 52 clipboard read requests', 'save'),
     @(206, 423, 'ComboBox', 'OSC 52 clipboard write requests', 'OSC 52 clipboard write requests', 'save'),
     @(206, 424, 'ComboBox', 'Clickable URL opening', 'Clickable URL opening', 'save'),
-    @(206, 425, 'ComboBox', 'Link preview popups (not supported on Windows)', 'Link preview popups (not supported on Windows)', 'save'),
+    @(206, 425, 'ComboBox', 'Link preview popups', 'Link preview popups', 'save'),
     @(206, 417, 'CheckBox', 'Terminal notifications', 'Notifications', 'save'),
     @(206, 418, 'CheckBox', 'Clipboard-copy notification', $null, 'save'),
     @(206, 419, 'CheckBox', 'Config-reload notification', $null, 'save'),
@@ -519,7 +519,7 @@ try {
                     $cueChecks++
                     if ($case[1] -eq 401) { $absentCueChecks++ }
                 }
-                $disabled = $case[1] -in 410, 425
+                $disabled = $case[1] -eq 410
                 Assert-Contract ([Set91.Native]::IsWindowEnabled($hwnd) -eq (-not $disabled)) "Wrong native enablement: $($case[1])"
                 [void][Set91.Native]::Send($viewport, 0x115, 6, 0)
                 if ([Set91.Native]::FullyClipped($hwnd, $viewport)) {

@@ -313,7 +313,9 @@ Each item names an area file and the paths and symbols its entries cover.
   `Host.commitConfirmBanners` in `win32/host.zig`,
   `invokeConfirmAccept`/`Cancel` lifetime; what each prompt says and its
   preview pane's text: `win32/confirm_text.zig`, `Words`, `preview`), the
-  profile overlay, host banners and the update notice, what the overlay
+  profile overlay, host banners, the link preview (`Host.setLinkPreview`,
+  `Host.flushLinkPreview` and `Host.clearLinkHover` in `win32/host.zig`),
+  the update notice, what the overlay
   says and shows in each mode (`win32/overlay_view.zig`: `compose`, its
   hint lane against chrome paint's feedback lane, `shape`, `nextFocus`,
   `bannerLine`; the palette's hint line, `command-palette-hint`, and the

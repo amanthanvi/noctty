@@ -18563,24 +18563,23 @@ test "CHROME unsupported settings are disabled and UIA names explain why" {
             const settings = &fixture.settings;
             dialog_test.makeAllSections(settings);
 
-            for ([_]HWND{ settings.fields.chk_bg_blur.?, settings.fields.combo_link_previews.? }) |control| {
-                try std.testing.expect(sys.IsWindowEnabled(control) == 0);
-                const provider = settings.control_uia_providers[settings.controlIndex(control).?].?;
-                var name = com.VARIANT.empty();
-                try std.testing.expectEqual(com.S_OK, provider.base.vtbl.GetPropertyValue(&provider.base, constants.UIA_NamePropertyId, &name));
-                defer _ = com.VariantClear(&name);
-                try std.testing.expectEqual(@as(u16, com.VT_BSTR), name.vt);
-                const bstr = name.value.bstr.?;
-                var utf8: [256]u8 = undefined;
-                const len = try std.unicode.utf16LeToUtf8(&utf8, bstr[0..com.SysStringLen(bstr)]);
-                try std.testing.expect(std.mem.indexOf(u8, utf8[0..len], "not supported on Windows") != null);
-            }
+            const control = settings.fields.chk_bg_blur.?;
+            try std.testing.expect(sys.IsWindowEnabled(control) == 0);
+            const provider = settings.control_uia_providers[settings.controlIndex(control).?].?;
+            var name = com.VARIANT.empty();
+            try std.testing.expectEqual(com.S_OK, provider.base.vtbl.GetPropertyValue(&provider.base, constants.UIA_NamePropertyId, &name));
+            defer _ = com.VariantClear(&name);
+            try std.testing.expectEqual(@as(u16, com.VT_BSTR), name.vt);
+            const bstr = name.value.bstr.?;
+            var utf8: [256]u8 = undefined;
+            const len = try std.unicode.utf16LeToUtf8(&utf8, bstr[0..com.SysStringLen(bstr)]);
+            try std.testing.expect(std.mem.indexOf(u8, utf8[0..len], "not supported on Windows") != null);
         }
     }.body);
 }
 
-test "CHROME unsupported link previews retain their config value and palette focus stays on the section" {
-    try std.testing.expect(std.mem.indexOf(u8, paletteDescriptor(.link_previews).item.subtitle, "not supported on Windows") != null);
+test "link previews open on their dropdown and keep the draft value" {
+    try std.testing.expectEqualStrings("Setting", paletteDescriptor(.link_previews).item.subtitle);
     try dialog_test.onHiddenDesktop(struct {
         fn body() !void {
             const fixture = try dialog_test.Fixture.start();
@@ -18592,8 +18591,9 @@ test "CHROME unsupported link previews retain their config value and palette foc
             settings.pending.?.@"link-previews" = .osc8;
             try settings.openField(.link_previews);
             try std.testing.expectEqual(@as(LRESULT, 1), sys.SendMessageW(settings.fields.combo_link_previews.?, CB_GETCURSEL, 0, 0));
+            try std.testing.expect(sys.IsWindowEnabled(settings.fields.combo_link_previews.?) != 0);
             try std.testing.expectEqual(Section.privacy, settings.active_section);
-            try std.testing.expectEqual(settings.sectionButton(.privacy).?, sys.GetFocus().?);
+            try std.testing.expectEqual(settings.fields.combo_link_previews.?, sys.GetFocus().?);
             try std.testing.expectEqual(@as(@FieldType(Config, "link-previews"), .osc8), settings.pending.?.@"link-previews");
         }
     }.body);
@@ -18940,9 +18940,9 @@ test "settings a row's context menu offers its reset, with the default and the s
             try std.testing.expect(settings.pending.?.command == null);
 
             // A row Windows does not support offers none.
-            settings.setActiveSection(.privacy);
+            settings.setActiveSection(.appearance);
             const offered = calls;
-            _ = sys.SendMessageW(viewport, WM_CONTEXTMENU, @intFromPtr(settings.fields.combo_link_previews.?), keyboard);
+            _ = sys.SendMessageW(viewport, WM_CONTEXTMENU, @intFromPtr(settings.fields.chk_bg_blur.?), keyboard);
             try std.testing.expectEqual(offered, calls);
         }
     }.body);
