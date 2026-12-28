@@ -37,7 +37,8 @@ SCOPES: fork (the fork head); 1a (the merged 1A trees: fork rows plus `merged` r
 the merged trees); 1b (the merged 1B trees: fork, `merged` and `merged-1b` rows); upstream (the stone, v1.4.0: counts
 only; no fingerprints are approved there, so none is compared).
 
-SITES come from lock_inventory17.py's <inv-prefix>-sites.tsv (kinds renderer-state, demand, relock, handoff-internal):
+Use the same revision label for the inventory and for sites, approve, chains or check.
+SITES come from lock_inventory20.py's <inv-prefix>-sites.tsv (kinds renderer-state, demand, relock, handoff-internal):
 ONE recogniser. Production sites are checked against the scope's rows; test-code sites against `test` rows (M-f). A site no parsed function owns is attributed to "(container)" and is unreviewed.
 The site count must equal the inventory's acquisitions + relocks + handoff-internal for the revision.
 
@@ -90,23 +91,28 @@ a function whose quoted name decodes to no plain identifier, r26; at test-code a
 a name that decodes to a Zig keyword or primitive, such as `@"defer"` or `@"type"`, is no plain identifier, r28),
 UNREADABLE-IDENTIFIER (an `@"` with no closing quote on its line, r28) and QUOTED-TOKEN-COLLISION (source that
 already holds the tools' token prefix, r28): the gate reads nothing of the tree then and fails; and the inventory's
-UNREADABLE-RECEIVER (a lock call on an expression the tools cannot name, r28), reported from its summary,
+UNREADABLE-RECEIVER (a lock call on an expression the tools cannot name, r28) or UNREADABLE-SOURCE (an incomplete
+inventory), reported from its summary,
 and with --arm-renderer-demand
 RENDERER-PLAIN-LOCK.
 """
 import collections
 import functools
+import gc
 import hashlib
-import importlib.util
 import os
 import re
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True   # r32: loading zigtok.py writes no __pycache__ beside the installed tools
-_zspec = importlib.util.spec_from_file_location("zigtok", os.path.join(os.path.dirname(os.path.abspath(__file__)), "zigtok.py"))
-zigtok = importlib.util.module_from_spec(_zspec)
-_zspec.loader.exec_module(zigtok)   # r32: the one shared Zig token stream (zigtok.py), installed beside this tool
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zigtok
+from inventory_summary import read_summary
+from zig_sources import read_sources
+
+if __name__ == "__main__":
+    # Millions of acyclic tokens make frequent cycle scans expensive.
+    gc.set_threshold(100_000)
 
 for _stream in (sys.stdout, sys.stderr):   # r23: the report in UTF-8 whatever the console's code page
     _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -130,25 +136,7 @@ LOOKUP = {"fork": ("fork", "all"), "1a": ("merged", "fork", "all"), "1b": ("merg
 ENFORCED = ("fork", "1a", "1b")
 
 
-def git(*a):
-    return subprocess.run(["git", "-C", repo, *a], capture_output=True).stdout.decode("utf-8", "replace")
-
-
-files = [f for f in git("ls-tree", "-r", "--name-only", rev, "--", "src").splitlines()
-         if f.endswith(".zig") and not SKIP.search(f)]
-if overlay:
-    for root, _, names in os.walk(overlay):
-        for n in names:
-            rel = os.path.relpath(os.path.join(root, n), overlay).replace("\\", "/")
-            if rel.endswith(".zig") and rel not in files:
-                files.append(rel)
-texts = {}
-for f in files:
-    op = os.path.join(overlay, f) if overlay else None
-    if op and os.path.exists(op):
-        texts[f] = open(op, encoding="utf-8").read()
-    else:
-        texts[f] = git("show", f"{rev}:{f}")
+texts = read_sources(repo, rev, overlay, SKIP, match_tracked=True)
 
 
 PLAIN_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -349,7 +337,6 @@ if _unreadable:   # r28 (round 27's lead note): explicitly, in every mode, and b
     print(f"RESULT FAIL ({len(_unreadable)} failures) " + " ".join(f"{k}={v}" for k, v in sorted(_k.items())))
     sys.exit(1)
 lines_of = {f: t.splitlines() for f, t in texts.items()}
-clean_of = {f: [sc(x) for x in ls] for f, ls in lines_of.items()}   # false-edge texts and reviewed evidence read these
 # r35 (round 34's Opus L3 and the lead's direction): every structure from the code tokens. Each function's body is
 # the runs of tokens between its body's braces that no nested function holds (r34: the lines it owned, its first
 # line left out, so a one-line function had none and a line two spans shared went to one); the file's container
@@ -548,7 +535,7 @@ def caller_detail(f, name):
                 continue
             ls = ref_lines(f, name, g, bodies[(g, cn)])
             if ls:
-                out[f"{g}:{cn}"] = [(i + 1, norm(clean_of[g][i])) for i in ls]
+                out[f"{g}:{cn}"] = [(i + 1, norm(sc(lines_of[g][i]))) for i in ls]
         _detail_cache[ck] = out
     return _detail_cache[ck]
 
@@ -615,7 +602,7 @@ def row_for(rows, f, name, scope):
 @functools.lru_cache(maxsize=None)
 def body_text(path, fn):
     """r35: each body run's cleaned lines (the lines its tokens stand on), joined: the text reviewed evidence reads."""
-    return tuple("\n".join(clean_of[path][i] for i in run_lines(path, a, b)) for a, b, _ in body_runs(path, fn))
+    return tuple("\n".join(sc(lines_of[path][i]) for i in run_lines(path, a, b)) for a, b, _ in body_runs(path, fn))
 
 
 def body_runs(path, fn):
@@ -631,7 +618,7 @@ def token_line(path, fn, token):
     rx = token_rx(token)
     for a, b, _ in body_runs(path, fn):
         for i in run_lines(path, a, b):
-            if rx.search(clean_of[path][i]):
+            if rx.search(sc(lines_of[path][i])):
                 return i + 1
     return None
 
@@ -640,7 +627,7 @@ def regex_line(path, fn, rx):
     rx = re.compile(rx)
     for a, b, _ in body_runs(path, fn):
         for i in run_lines(path, a, b):
-            if rx.search(clean_of[path][i]):
+            if rx.search(sc(lines_of[path][i])):
                 return i + 1
     return None
 
@@ -871,14 +858,6 @@ def trimmed_payload(chain):
     return c[len("test:"):].strip() if c.startswith("test:") else None
 
 
-def inv_summary(prefix):
-    for l in open(prefix + "-summary.tsv", encoding="utf-8"):
-        u = l.rstrip("\n").split("\t")
-        if u[0] == rev:
-            return dict(acquisitions=int(u[1]), relocks=int(u[2]), internal=int(u[3]))
-    return None
-
-
 SPAWN_APIS = r"CreateThread|_beginthreadex|CreateThreadpoolWork|CreateThreadpoolTimer|CreateThreadpoolWait|" \
              r"TrySubmitThreadpoolCallback|QueueUserWorkItem|CreateTimerQueueTimer|RegisterWaitForSingleObject"
 
@@ -897,6 +876,10 @@ def thread_entries():
     io_arg = re.compile(r"(?<![\w.])(?:\w+\.)*io(?:\(\))?$|^io$")
     out = set()
     for (f, fn), spans in bodies.items():
+        # The index includes every word in the file. Avoid tokenizing an
+        # evicted file again if none can be a thread creation call.
+        if tokens[f].isdisjoint(ENTRY_WORDS):
+            continue
         for a, b, _ in spans:
             toks = file_toks(f)   # r35: the body's runs of the file's tokens, read with the file's tokens around them
             if not any(toks[q].text in ENTRY_WORDS for q in range(a, b + 1)):
@@ -956,6 +939,13 @@ def load_entries(path):
     return out
 
 
+# A completed inventory with no sites still has a row for this revision.
+if mode in ("sites", "approve", "chains"):
+    prefix = args[2] if mode == "sites" else args[4]
+    summary, _ = read_summary(prefix)
+    if rev not in summary:
+        sys.exit("No inventory result for this revision")
+
 if mode == "sites":
     for s in inv_sites(args[2]):
         print("\t".join(map(str, s)))
@@ -1009,7 +999,7 @@ if mode == "edges":
             print(f"{r['file']}:{n}\t[{r['threads']}]\t{len(cs)} callers")
             for c, ln in cs.items():
                 g = c.split(":", 1)[0]
-                print(f"    {c}\t{ln}: {clean_of[g][ln - 1].strip()[:120]}")
+                print(f"    {c}\t{ln}: {sc(lines_of[g][ln - 1]).strip()[:120]}")
     print(f"# {sum(len(v) for v in false_edges.values())} false-edge lines over {len(false_edges)} edges")
     sys.exit(0)
 
@@ -1092,10 +1082,11 @@ if mode == "approve":
 # ---------------------------------------------------------------- check
 allow_path, inv_prefix, entries_path = args[4], args[5], args[6]
 ANCHORS = load_anchors(args[7])   # r29 (round 28's Opus M2)
-_inv_fail = [l_[2:].rstrip("\n") for l_ in open(inv_prefix + "-summary.tsv", encoding="utf-8")
-             if l_.startswith(("# UNREADABLE-", "# QUOTED-TOKEN-COLLISION", "# TOOL-ERROR"))] \
-    if os.path.exists(inv_prefix + "-summary.tsv") else []
-if _inv_fail:   # r28 (round 27's lead note): the inventory could not read a spelling, so it gave no result to check
+summary, _inv_fail = read_summary(inv_prefix)
+summ = summary.get(rev)
+if summ is None and not _inv_fail:
+    _inv_fail = [f"SITE-COUNT-MISMATCH no inventory summary for {rev}"]
+if _inv_fail:
     for _x in _inv_fail:
         print("FAIL " + _x)
     _k = collections.Counter(_x.split(" ", 1)[0] for _x in _inv_fail)
@@ -1120,12 +1111,9 @@ if enforced:
             if not anchor_proof_ok(node, proof):
                 failures.append(f"ANCHOR-MOVED {th} {node[0]}:{node[1]}: {proof} not found")
 site_list = inv_sites(inv_prefix)
-summ = inv_summary(inv_prefix)
-if summ is None:
-    failures.append(f"SITE-COUNT-MISMATCH no inventory summary for {rev}")
-elif len(site_list) != summ["acquisitions"] + summ["relocks"] + summ["internal"]:
+if len(site_list) != summ["acquisitions"] + summ["relocks"] + summ["handoff_internal"]:
     failures.append(f"SITE-COUNT-MISMATCH gate {len(site_list)} != acquisitions {summ['acquisitions']} + relocks "
-                    f"{summ['relocks']} + handoff-internal {summ['internal']}")
+                    f"{summ['relocks']} + handoff-internal {summ['handoff_internal']}")
 reported_hops = set()   # a failing hop is reported once per row, not once per function the row covers
 inline_of = inv_inline(inv_prefix)
 inline_rows = collections.defaultdict(lambda: ([], []))   # row key -> (flags of its functions, its annotations)

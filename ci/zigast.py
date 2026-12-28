@@ -24,6 +24,7 @@ tool uses it:
   with a version in it, is refused (the caller's BAD-SETUP), as are a NUL and invalid UTF-8.
 Usage: python -I -B zigast.py <dump file> (checks every file of a dump: prints one line per
 problem file and a summary)."""
+from contextlib import closing, contextmanager
 import importlib.util
 import os
 import subprocess
@@ -158,19 +159,21 @@ class Dump(dict):
 DIALECT_OF = {"legacy": "0.15.2", "current": "0.17.1"}
 
 
-def read_dump(path):
-    """The dump's files (a Dump)."""
+def _records(path):
+    """Yield the header, then one FileAst per F record in dump order."""
     out, cur, mode = Dump(), None, None
     with open(path, encoding="utf-8", newline="") as fh:
         head = fh.readline().rstrip().split(" ")
         if " ".join(head[:2]) != FORMAT or len(head) != 4 or head[2] not in DIALECT_OF:
             raise ValueError(f"not an {FORMAT} file: {path}")
         out.dialect, out.compiler = DIALECT_OF[head[2]], head[3]
+        yield out
         for line in fh:
             line = line.rstrip("\n")
             if line.startswith("F "):
+                if cur is not None:   # incomplete record, as at EOF
+                    yield cur
                 cur = FileAst(line[2:])
-                out[cur.path] = cur
                 mode = None
             elif line == "R":
                 cur.unreadable = True
@@ -194,10 +197,11 @@ def read_dump(path):
                         cur.children.setdefault(nd.parent, []).append(nd.i)
                 for k in cur.children:
                     cur.children[k].sort(key=lambda i: cur.nodes[i].first)
+                yield cur
                 cur, mode = None, None
             elif mode == "K":
                 tag, s, e = line.split(" ")
-                cur.tokens.append((tag, int(s), int(e)))
+                cur.tokens.append((sys.intern(tag), int(s), int(e)))
             elif mode == "N":
                 p = line.split(" ")
                 x = {}
@@ -208,14 +212,39 @@ def read_dump(path):
                         x.setdefault("p", []).append((int(a_), int(b_)))
                     else:
                         x[k_] = int(v_)
-                if int(p[0]) in cur.nodes:   # r40 (round 39's Opus L2): a node listed twice
-                    cur.twice.append(int(p[0]))
-                cur.nodes[int(p[0])] = Node(int(p[0]), p[1], int(p[2]), int(p[3]), int(p[4]), int(p[5]), p[6], x)
-    return out
+                i = int(p[0])
+                if i in cur.nodes:   # r40 (round 39's Opus L2): a node listed twice
+                    cur.twice.append(i)
+                cur.nodes[i] = Node(i, sys.intern(p[1]), int(p[2]), int(p[3]), int(p[4]), int(p[5]),
+                                    sys.intern(p[6]), x)
+        if cur is not None:
+            yield cur
 
 
-def run_astdump(exe, paths, status_only, work):
-    """Runs astdump on `paths` (each in `status_only`, a set, gets its parse result alone) and reads its dump."""
+def read_dump(path):
+    """The dump's files (a Dump)."""
+    with closing(_records(path)) as records:
+        out = next(records)
+        out.update((f.path, f) for f in records)
+        return out
+
+
+@contextmanager
+def ordered_dump(path, paths):
+    """Read one AST at a time when astdump wrote the requested files in order.
+    For missing, duplicate or reordered records preserve read_dump's path lookups."""
+    with open(path, encoding="utf-8", newline="") as fh:
+        names = [s[2:].rstrip("\n") for s in fh if s.startswith("F ")]
+    if names == paths and len(set(paths)) == len(paths):
+        with closing(_records(path)) as records:
+            yield next(records), records
+    else:
+        dump = read_dump(path)
+        yield dump, map(dump.get, paths)
+
+
+def write_dump(exe, paths, status_only, work):
+    """Write the dump of `paths` (each in `status_only` gets its parse result alone) and return its path."""
     os.makedirs(work, exist_ok=True)
     lst, out = os.path.join(work, "astdump-list.txt"), os.path.join(work, "astdump-out.txt")
     open(lst, "w", encoding="utf-8", newline="\n").write("".join(("?" if p in status_only else "") + p + "\n"
@@ -224,7 +253,12 @@ def run_astdump(exe, paths, status_only, work):
     r = subprocess.run(cmd + [out, lst], capture_output=True)
     if r.returncode != 0:
         raise RuntimeError(f"astdump exit {r.returncode}")
-    return read_dump(out)
+    return out
+
+
+def run_astdump(exe, paths, status_only, work):
+    """Read the complete dump for callers that need random access."""
+    return read_dump(write_dump(exe, paths, status_only, work))
 
 
 def tiling_problems(fa):

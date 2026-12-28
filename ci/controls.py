@@ -286,10 +286,10 @@ def read_fixture(d):
     return meta["rev"], meta["scope"]
 
 
+# Install these tools with the run spec, reviewed table and frozen fixture set (ci/fixture/).
 INSTALL = ("controls.py", "role_compare3.py", "role_supervisor.py", "lock_inventory20.py", "thread_gate15.py",
            "soak_judge4.py", "residue_gate17.py", "zigtok.py", "bindcheck41.py", "zigast.py", "astdump.zig",
-           "selftest_jobs.py", "ciyaml.py")   # r23 (AL1) to r35: what 1A.5 installs in ci/, with the run spec, the reviewed table and
-#                                the frozen fixture set (ci/fixture/, r28)
+           "selftest_jobs.py", "ciyaml.py", "zig_sources.py", "inventory_summary.py")
 SOAK_OK = [(m, "720", "134070000000000720", "yes") for m in range(1, 9)]
 SOAK_CLASS = "noctty-interactive-zig017-0123456789ab-soak-fast"   # r25: the launch helper's shape (Muse L2)
 SOAK_GONE = [(m, "-", "-", "-") for m in range(6, 9)]
@@ -416,6 +416,11 @@ else:   # the full self-test, pinned to its frozen fixture
                 os.path.join(logdir, "table-approved.callers.tsv"))
     allow, entries = os.path.join(FIX, "lock-inventory-allow.txt"), os.path.join(FIX, "thread-entries.tsv")
     anchors = os.path.join(FIX, "thread-anchors.tsv")   # r29 (round 28's Opus M2): the fixture's own anchors
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, here)
+from inventory_summary import read_summary
+
 gate = os.path.join(here, "thread_gate15.py")
 inv = os.path.join(here, "lock_inventory20.py")
 bindcheck = os.path.join(here, "bindcheck41.py")   # r32 (round 31's Opus L5): the independent binding check
@@ -506,13 +511,8 @@ def run(cmd):
 
 
 def summary_of(prefix):
-    for l in open(prefix + "-summary.tsv", encoding="utf-8"):
-        u = l.rstrip("\n").split("\t")
-        if u[0] == rev:
-            keys = ["acquisitions", "relocks", "handoff_internal", "live", "never", "multi", "unclassified",
-                    "carriers", "unreviewed", "inline_flagged", "test_sites", "same_name"]
-            return dict(zip(keys, map(int, u[1:])))
-    return None
+    summary, _ = read_summary(prefix)
+    return summary.get(rev)
 
 
 def control(tag, ov, inv_exit, inv_delta, gate_exit, gate_kinds, tbl=None, tamper=None, gate_extra=(), pre=None,

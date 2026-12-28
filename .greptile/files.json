@@ -495,6 +495,10 @@
         "src/sync/state_mutex.zig",
         "src/termio/stream_handler.zig",
         "ci/lock-inventory-threads.tsv",
+        "ci/zig_sources.py",
+        "ci/inventory_summary.py",
+        "ci/lock_inventory20.py",
+        "ci/thread_gate15.py",
         "ci/thread_role_points.py",
         "ci/test_thread_role_points.py",
         "src/termio/Thread.zig",
@@ -507,6 +511,10 @@
         "scripts/ci-script-closure.ps1",
         "ci/role_compare3.py",
         "ci/controls.py",
+        "ci/bindcheck41.py",
+        "ci/zigast.py",
+        "ci/residue_gate17.py",
+        "ci/thread_gate_smoke.py",
         "src/os/xdg.zig"
       ]
     },

@@ -1,8 +1,8 @@
 r"""Controls for ci/thread_role_points.py, acceptance test 9's checker (python -I ci/test_thread_role_points.py).
 
 Each control writes a small tree (src/main.zig, src/main_ghostty.zig, src/sync/thread_role.zig, a worker file) and a
-registry into a fresh temporary directory, runs the checker on it (`-`, the working tree) and asserts its verdict and
-the failure it names. The first control is the clean tree every other one breaks once.
+registry into a fresh temporary directory, runs the checker on it and asserts its verdict and the failure it names.
+The first control is the clean tree every other one breaks once.
 """
 import os
 import subprocess
@@ -65,7 +65,7 @@ def tree(**over):
     return files
 
 
-def run(files, registry=REGISTRY):
+def run(files, registry=REGISTRY, *, revision=False, overlay=None):
     with tempfile.TemporaryDirectory(prefix="trp-") as d:
         for rel, text in files.items():
             p = os.path.join(d, *rel.split("/"))
@@ -75,15 +75,35 @@ def run(files, registry=REGISTRY):
         reg = os.path.join(d, "entries.tsv")
         with open(reg, "w", encoding="utf-8", newline="\n") as f:
             f.write(registry)
-        r = subprocess.run([sys.executable, "-I", TOOL, d, "-", reg, "--verbose"], capture_output=True)
+        rev, extra = "-", []
+        # A hook can export GIT_DIR or GIT_INDEX_FILE. Never let the
+        # fixture's git add write to its caller's repository or index.
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        if revision:
+            def git(*args):
+                return subprocess.run(["git", "-C", d, *args], env=env, check=True, capture_output=True).stdout
+
+            git("init", "-q")
+            git("add", "-f", "src")
+            rev = git("write-tree").decode().strip()
+            # Reading from disk in place of the requested tree must fail the control.
+            os.unlink(os.path.join(d, "src", "main.zig"))
+        if overlay is not None:
+            base = os.path.join(d, "overlay")
+            os.makedirs(os.path.join(base, "src"))
+            name, text = overlay
+            with open(os.path.join(base, "src", name), "w", encoding="utf-8") as f:
+                f.write(text)
+            extra = ["--overlay", base]
+        r = subprocess.run([sys.executable, "-I", TOOL, d, rev, reg, "--verbose", *extra], env=env, capture_output=True)
         return r.returncode, r.stdout.decode("utf-8")
 
 
 failures = []
 
 
-def control(name, files, want_exit, *want, registry=REGISTRY, absent=()):
-    code, out = run(files, registry)
+def control(name, files, want_exit, *want, registry=REGISTRY, absent=(), revision=False, overlay=None):
+    code, out = run(files, registry, revision=revision, overlay=overlay)
     missing = [w for w in want if w not in out]
     present = [a for a in absent if a in out]
     if code != want_exit or missing or present:
@@ -92,6 +112,13 @@ def control(name, files, want_exit, *want, registry=REGISTRY, absent=()):
         print(f"ok  {name}")
 
 
+control("the requested Git tree passes with a missing working file", tree(), 0, "RESULT PASS", revision=True)
+wrong_role = WORKER.replace('.{ .worker = "probe" }', '.{ .worker = "other" }')
+control("an overlay supersedes a Git blob", tree(), 1, "FAIL ENTRY-WRONG-ROLE app src/worker.zig",
+        revision=True, overlay=("worker.zig", wrong_role))
+# An unbound receiver fails even if the overlay is read as a second, unreachable file.
+control("the role checker requires an exact .zig suffix even on Windows", tree(), 0, "RESULT PASS",
+        revision=True, overlay=("worker.ZIG", WORKER.replace("thread_role.enter(", "unbound.enter(")))
 control("a clean tree passes", tree(), 0,
         "ENTRY-OK app src/worker.zig start -> workerMain: src/worker.zig:8 workerMain enters worker:probe",
         "REPORTED app src/os/flatpak.zig spawn -> threadMain (worker:flatpak): flatpak: Linux only; not counted",

@@ -17,6 +17,7 @@ list wherever it starts); from r34 the structure readers, functions_of_tokens() 
 blocks), containers_of_tokens() (struct, union, enum and opaque bodies, and their names) and container_members() (a
 container's fields and typed declarations at its own level), depth counted over `(`, `[` and `{` alike."""
 import re
+import sys
 
 KEYWORDS = frozenset((
     "addrspace", "align", "allowzero", "and", "anyframe", "anytype", "asm", "break", "callconv", "catch", "comptime",
@@ -49,7 +50,17 @@ def _literal_end(s, j, quote):
     return k + 1 if k < n and s[k] == quote else k
 
 
-OPERATORS_017 = [o for o in OPERATORS if o != "**"]   # 0.17.1 has no `**` operator: two `*` tokens
+def _by_first(operators):
+    # Keep the longest match first, including when several operators
+    # share a prefix. Most punctuation has no multi-character spelling.
+    groups = {}
+    for op in operators:
+        groups.setdefault(op[0], []).append(op)
+    return groups
+
+
+OPS_015 = _by_first(OPERATORS)
+OPS_017 = _by_first(o for o in OPERATORS if o != "**")   # 0.17.1 lexes two `*` tokens
 
 
 def _line_end(s, i):
@@ -68,7 +79,7 @@ def tokenize(s, dialect="0.15.2"):
     """Every token of a source text, comments included (kinds: comment, doc_comment, container_doc_comment, string,
     char, mlstring, identifier (a quoted `@"..."` one too), keyword, builtin, number, op). `dialect` "0.17.1" lexes
     `**` as two `*`, as that compiler does; no construct the tools read depends on it."""
-    ops = OPERATORS_017 if dialect.startswith("0.17") else OPERATORS
+    ops = OPS_017 if dialect.startswith("0.17") else OPS_015
     out, i, n, line = [], 0, len(s), 0
     while i < n:
         ch = s[i]
@@ -118,7 +129,9 @@ def tokenize(s, dialect="0.15.2"):
             continue
         if ch.isalpha() or ch == "_":
             m = WORD.match(s, i)
-            w = m.group(0)
+            # The thread checks keep millions of tokens alive together.
+            # Share repeated names and keywords, leaving literals alone.
+            w = sys.intern(m.group(0))
             out.append(Token("keyword" if w in KEYWORDS else "identifier", w, i, line))
             i = m.end()
             continue
@@ -138,7 +151,7 @@ def tokenize(s, dialect="0.15.2"):
             out.append(Token("number", s[i:j], i, line))
             i = j
             continue
-        for op in ops:
+        for op in ops.get(ch, ()):
             if s.startswith(op, i):
                 out.append(Token("op", op, i, line))
                 i += len(op)

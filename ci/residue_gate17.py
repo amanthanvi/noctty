@@ -1486,6 +1486,7 @@ if os.path.lexists(os.path.join(root, ".git")):
             _bad_setup(f"a tracked path's object is no blob git cat-file gives ({' '.join(_h)[:60]})")
         _objs[_h[0]] = _cat[_nl + 1:_nl + 1 + int(_h[2])]
         _k = _nl + 1 + int(_h[2]) + 1
+    del _cat   # the individual blob slices above now own the data
     if set(_ids) - set(_objs):
         _bad_setup(f"the commit's blobs cannot be read ({len(set(_ids) - set(_objs))} objects missing)")
     BLOB = {p_: _objs[o_] for p_, (m_, o_) in INDEX.items() if o_ in _objs and m_ in ("100644", "100755", "120000")}
@@ -2071,17 +2072,9 @@ for _j, (_r, _f, _d) in enumerate(zig_files):   # r44: a tracked file whose chec
         _bp = os.path.abspath(os.path.join(WORK, "blobs", f"{_j}.zig"))
         open(_bp, "wb").write(_d)
         zig_files[_j] = (_r, _bp, _d)
-paths = [f for _, f, _ in zig_files]
-light = {f for _, f, data in zig_files if not any(s in data for s in NEEDS_AST)}
-dump = zigast.run_astdump(ASTDUMP, paths, light, WORK) if READ_ZIG else None
-# r40 (round 39's Opus L1): the astdump must come from the compiler the tree pins (build.zig.zon's
-# minimum_zig_version, the major and minor), or the gate would read the tree with another compiler's grammar
-if READ_ZIG and zigast.compiler_series(dump.compiler) != PIN:
-    print("BAD-SETUP: the astdump was built with Zig " + (dump.compiler or "(unknown)") + ", but the tree pins "
-          + ".".join(map(str, PIN)) + ": the gate reads a tree only through its pinned compiler's parse")
-    sys.exit(2)
-for rel, full, data in zig_files:
-    fa = dump.get(full)
+
+
+def _check_zig(rel, data, fa, dialect):
     if fa is None or not fa.parsed:
         if fa is not None and fa.first_error:
             tg, off = fa.first_error
@@ -2090,23 +2083,23 @@ for rel, full, data in zig_files:
                             f"gate cannot read it")
         else:
             failures.append(f"UNPARSEABLE {rel}: the pinned compiler's parser could not read the file")
-        continue
+        return
     if not fa.full:
-        continue   # nothing in it the gate reads
+        return   # nothing in it the gate reads
     til = zigast.tiling_problems(fa)
     if til:
         failures.append(f"AST-TILING {rel}: the parse's nodes do not tile ({til[0]}), so the gate does not read it")
-        continue
+        return
     rol = zigast.role_problems(fa)   # r40 (round 39's Opus L2)
     if rol:
         failures.append(f"AST-ROLES {rel}: the parse's roles do not match the role table ({rol[0]}), so the gate does "
                         f"not read it")
-        continue
-    tok = zigast.token_problems(fa, data, dump.dialect)
+        return
+    tok = zigast.token_problems(fa, data, dialect)
     if tok:
         failures.append(f"AST-TOKENS {rel}: zigtok's tokens differ from the compiler's ({tok[0]}), so the gate does "
                         f"not read it")
-        continue
+        return
     res_ = OriginResolver(fa, data)
     for ln_, nm in version_uses(res_):   # r36 (round 35's Opus M2)
         if nm == "zig_version":
@@ -2156,6 +2149,24 @@ for rel, full, data in zig_files:
         if o.cat == "udestr":
             failures.append(f"UNRESOLVED-DESTRUCTURING {rel}:{ln_ + 1}: a feature test on a destructuring "
                             f"element the gate cannot match to its value, which is not positively local")
+
+
+if READ_ZIG:
+    paths = [f for _, f, _ in zig_files]
+    light = {f for _, f, data in zig_files if not any(s in data for s in NEEDS_AST)}
+    dump_path = zigast.write_dump(ASTDUMP, paths, light, WORK)
+    with zigast.ordered_dump(dump_path, paths) as (header, files):
+        # r40: check the compiler's major and minor before using any parse.
+        if zigast.compiler_series(header.compiler) != PIN:
+            # As in read_dump, decoding errors precede the pin diagnostic.
+            for _ in files:
+                pass
+            _bad_setup("the astdump was built with Zig " + (header.compiler or "(unknown)") + ", but the tree pins "
+                       + ".".join(map(str, PIN)))
+        for (rel, full, data), fa in zip(zig_files, files, strict=True):
+            if fa is not None and fa.path != full:
+                _bad_setup("astdump file order changed during reading")
+            _check_zig(rel, data, fa, header.dialect)
 if _tmp is not None:
     _tmp.cleanup()
 for rel, n in sorted(counts.items()):
