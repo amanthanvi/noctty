@@ -76,10 +76,13 @@ error publisher checks, and receipts/: one JSON object per leaf run now and run.
 the hosted image's name and version, the two AutoRun booleans, the guards), of allowlisted values: booleans, numbers
 and short strings without a path separator, quote or bracket (Write-GuiHiddenRecord, from gui-hosted-probe.ps1's record
 writer, #738). No path, command line, window title or environment value enters either; a failed leaf's receipt carries
-its failure kinds and its log's line counts, never a line. The console gets leaf ids and failure kinds; everything else (logs, the
-runner's errors, the guard's receipts, copies) stays under -Work. A run of some leaves (-Leaves) is for diagnosis: its
-result is `skip` when they pass, never `pass`. Exit codes: 0 pass, 1 a leaf failed, 2 a validation, staging, generation
-or runner failure (with a result when -Out could be opened), 3 a tripped state guard.
+its failure kinds, its log's line counts and any fixed reason the leaf named, never another line. The console gets
+leaf ids and failure kinds; everything else (logs, the runner's errors, the guard's receipts, copies) stays under -Work.
+A leaf that failed only because a noctty.com and the noctty.exe it forwarded both exited before their command lines
+were read runs once more (never the role-dump leaf), and its receipt holds both runs (Invoke-GuiHiddenLeafAttempts).
+A run of some leaves (-Leaves) is for diagnosis: its result is `skip` when they pass, never `pass`. Exit codes: 0 pass,
+1 a leaf failed, 2 a validation, staging, generation or runner failure (with a result when -Out could be opened),
+3 a tripped state guard.
 #>
 [CmdletBinding()]
 param(
@@ -930,8 +933,10 @@ function Write-GuiHiddenRoleManifest($Rows, [hashtable] $Launcher, [int] $LeafPi
 # even a noctty whose image was read and whose command line was not, though a launcher record still accounts for that
 # noctty itself (CodeRabbit and Sourcery on #752). The one exception: an accounted noctty.com so exited still vouches
 # for the exact child noctty.exe it forwarded when that child's own arguments were read and kept the argument rule,
-# since noctty.com forwards its command line verbatim (`exitedForwarder`, council no-seat N7). A cmd whose command line was not read still fails the leaf whether
-# or not it had exited, since its /D is what the shell rule proves.
+# since noctty.com forwards its command line verbatim (`exitedForwarder`, council no-seat N7). When both had exited
+# unread, nothing says what the child was given: it stays unaccounted and fails the verdict, and `onlyUnreadPairs` says
+# that this was its only failure (Invoke-GuiHiddenLeafAttempts then runs the leaf once more). A cmd whose command line
+# was not read still fails the leaf whether or not it had exited, since its /D is what the shell rule proves.
 function Get-GuiHiddenProcessVerdict($Rows, [hashtable] $Launcher, [int] $TotalProcesses, [int] $ExpectedShells, [string] $Token, [int] $LeafPid) {
     # A joiner counts as read only with its image too: one whose image could not be read (opened and pinned, but
     # neither QueryFullProcessImageName nor class 27, NtImagePathOf, read it) could be a cmd or a noctty, so it is
@@ -961,11 +966,11 @@ function Get-GuiHiddenProcessVerdict($Rows, [hashtable] $Launcher, [int] $TotalP
         return $cli
     }
     $accounted = @{}
-    $argumentRefused = 0; $argvUnread = 0; $argvExited = 0; $outsideCopy = 0
+    $argumentRefused = 0; $argvUnread = 0; $argvExited = 0; $outsideCopy = 0; $unreadPairs = 0
     foreach ($row in @($nocttyRows | Sort-Object Creation)) {
         if (-not $row.InCopy) { $outsideCopy++ }
-        $argvKept = $false
-        if ($null -eq $row.Argv -or $row.Argv.Count -lt 1) { if ($row.ExitedBeforeRead -eq $true) { $argvExited++ } else { $argvUnread++ } }
+        $argvKept = $false; $argvGone = $false
+        if ($null -eq $row.Argv -or $row.Argv.Count -lt 1) { if ($row.ExitedBeforeRead -eq $true) { $argvExited++; $argvGone = $true } else { $argvUnread++ } }
         elseif (Get-InteractiveWin11HostedArgumentRefusal -Arguments @($row.Argv | Select-Object -Skip 1) -Token $Token) { $argumentRefused++ }
         else { $argvKept = $true }
         $recorded = $Launcher.ContainsKey($row.Pid) -and $Launcher[$row.Pid] -eq $row.Creation
@@ -979,9 +984,11 @@ function Get-GuiHiddenProcessVerdict($Rows, [hashtable] $Launcher, [int] $TotalP
         if ($null -ne $parent -and $row.Image -ieq 'noctty.exe') {
             $forwarded = $parent.Image -ieq 'noctty.com' -and $accounted.ContainsKey($parent.Pid)
         }
-        elseif ($row.Image -ieq 'noctty.exe' -and $argvKept) {
+        elseif ($row.Image -ieq 'noctty.exe' -and ($argvKept -or $argvGone)) {
             $cli = & $exitedForwarder $row
-            $forwarded = $null -ne $cli -and $accounted.ContainsKey($cli.Pid)
+            $fromKnownCli = $null -ne $cli -and $accounted.ContainsKey($cli.Pid)
+            $forwarded = $fromKnownCli -and $argvKept
+            if ($fromKnownCli -and $argvGone -and -not $recorded) { $unreadPairs++ }
         }
         if ($row.InCopy -and ($recorded -or $viaShell -or $forwarded)) { $accounted[$row.Pid] = $true }
     }
@@ -1026,8 +1033,11 @@ function Get-GuiHiddenProcessVerdict($Rows, [hashtable] $Launcher, [int] $TotalP
         launcherNotSeen = $launcherNotSeen
         launcherExitedUnread = $launcherExited
     }
-    $verdict.passed = $TotalProcesses -eq $Rows.Count -and ($read + $exitedUnread.Count) -eq $Rows.Count -and $cmdPassing -eq $cmds.Count -and
-        $cmds.Count -ge $ExpectedShells -and $unaccounted -eq 0 -and $outsideCopy -eq 0 -and $argvUnread -eq 0 -and $argumentRefused -eq 0 -and $launcherNotSeen -eq 0
+    $otherRulesHeld = $TotalProcesses -eq $Rows.Count -and ($read + $exitedUnread.Count) -eq $Rows.Count -and $cmdPassing -eq $cmds.Count -and
+        $cmds.Count -ge $ExpectedShells -and $outsideCopy -eq 0 -and $argvUnread -eq 0 -and $argumentRefused -eq 0 -and $launcherNotSeen -eq 0
+    $verdict.passed = $otherRulesHeld -and $unaccounted -eq 0
+    # Every unaccounted noctty is the noctty.exe of such a pair, and every other rule held.
+    $verdict.onlyUnreadPairs = $otherRulesHeld -and $unaccounted -gt 0 -and $unaccounted -eq $unreadPairs
     return $verdict
 }
 
@@ -1099,17 +1109,23 @@ function Get-GuiHiddenConfigPolicy([string] $Path) {
     return $policy
 }
 
-# A failed leaf's own log, for the uploaded receipt: counts only, never a line. A character filter cannot tell a
+# The reasons a leaf may name for its failure, each on a line of its own: `gui-hidden reason: <name>`.
+$script:GuiHiddenLeafReasons = @('close-not-answered', 'still-running-after-close')
+
+# A failed leaf's own log, for the uploaded receipt: counts, never a line. A character filter cannot tell a
 # window title or an environment value from a diagnostic (CodeRabbit on #740), so the lines stay under -Work and the
-# receipt says how many there were and whether the leaf ended in a PowerShell exception. Nothing reaches the console
-# (Sol L8 on #740).
+# receipt says how many there were, whether the leaf ended in a PowerShell exception, and which of the fixed reasons
+# above it named: the text published is this script's own, and a whole line has to match it. Only those reasons reach
+# the console (Sol L8 on #740).
 function Get-GuiHiddenLogDigest([string] $Path) {
-    $digest = [ordered]@{ lines = 0; exceptionLines = 0; unavailable = $false }
+    $digest = [ordered]@{ lines = 0; exceptionLines = 0; reasons = @(); unavailable = $false }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $digest }
     # Best-effort (CodeRabbit on #740): a log another process holds must not cost the failed leaf its receipt.
     try { $lines = @([IO.File]::ReadAllLines($Path)) } catch { $digest.unavailable = $true; return $digest }
     $digest.lines = $lines.Count
     $digest.exceptionLines = @($lines | Where-Object { $_ -match 'Exception:' }).Count
+    # IndexOf compares ordinally; -ccontains would skip a control character in the line (PWSH-CEQ-ICU in tooling.md).
+    $digest.reasons = @($script:GuiHiddenLeafReasons | Where-Object { [Array]::IndexOf($lines, "gui-hidden reason: $_") -ge 0 })
     return $digest
 }
 
@@ -1119,6 +1135,7 @@ function Get-GuiHiddenFailureKinds($Record) {
     if ($Record.error) { $kinds.Add("runner-$($Record.stage)") }
     if ($Record.timedOut) { $kinds.Add('timeout') }
     if ($null -ne $Record.exitCode -and $Record.exitCode -ne 0) { $kinds.Add("exit-$($Record.exitCode)") }
+    foreach ($reason in $Record.failureLog.reasons) { $kinds.Add($reason) }
     if ($Record.processes -and -not $Record.processes.passed) { $kinds.Add('processes') }
     if ($Record.defaultWindows -gt 0 -or $Record.defaultWalkFailed) { $kinds.Add('default-desktop') }
     if ($Record.receipt -and -not $Record.receipt.valid) { $kinds.Add('receipt-invalid') }
@@ -1262,9 +1279,11 @@ function Invoke-GuiHiddenLeaf($Leaf, [string] $Bin, [System.Collections.IDiction
         $record.rendererObserved = @($rendererStartups.observed)
         $record.rendererStartups = @($rendererStartups.startups)
         $logTexts = $null
-        $record.passed = -not $timedOut -and $exitCode -eq 0 -and $record.processes.passed -and $defaultWindows -eq 0 -and -not $defaultWalkFailed -and
+        $othersHeld = -not $timedOut -and $exitCode -eq 0 -and $defaultWindows -eq 0 -and -not $defaultWalkFailed -and
             $record.receipt.valid -and $record.receipt.realInputLoaded -eq $false -and $record.appUnchanged -and $record.cliUnchanged -and
             $record.conptyUnchanged -and $record.reparsePoints -eq 0 -and $policy.held -and -not $record.watchFaulted -and $record.watchStopped
+        $record.passed = $othersHeld -and $record.processes.passed
+        $record.inconclusive = $othersHeld -and $record.processes.onlyUnreadPairs
         $record.stage = 'done'
     }
     catch {
@@ -1278,7 +1297,7 @@ function Invoke-GuiHiddenLeaf($Leaf, [string] $Bin, [System.Collections.IDiction
         foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, ($saved[$name] ?? $nullString)) }
         if ($null -ne $watch) { $watch.Dispose() }
         if ($job -ne [IntPtr]::Zero) {
-            try { [void][GuiHiddenRunnerNative]::StopRunJob($job) } catch { $record.passed = $false; $record.jobCleanupFailed = $true }
+            try { [void][GuiHiddenRunnerNative]::StopRunJob($job) } catch { $record.passed = $false; $record.inconclusive = $false; $record.jobCleanupFailed = $true }
             [void][GuiHiddenRunnerNative]::CloseHandle($job)
         }
         if ($pi) { [void][GuiHiddenRunnerNative]::CloseHandle($pi.thread); [void][GuiHiddenRunnerNative]::CloseHandle($pi.process) }
@@ -1292,6 +1311,35 @@ function Invoke-GuiHiddenLeaf($Leaf, [string] $Bin, [System.Collections.IDiction
     }
     if ($record.passed -and (Test-Path -LiteralPath $copy)) { Remove-Item -LiteralPath $copy -Recurse -Force }
     return $record
+}
+
+# Runs one leaf, and once more when it was `inconclusive`: its only failure was a noctty.com and the noctty.exe it
+# forwarded that had both exited before either command line was read (`onlyUnreadPairs`; hosted runs 51118687051 and
+# 51656716653, both in shell-command), which shows no stray noctty and does not rule one out. The second run is judged
+# alone and must hold every rule; its receipt keeps the first whole (`firstAttempt`). Any other failure, alone or
+# beside that one, stands. Never for a role-dump leaf, whose dump the workflow reads from the first run's directory.
+function Invoke-GuiHiddenLeafAttempts($Leaf, [string] $Bin, [System.Collections.IDictionary] $Build, [string] $RunRoot, [string] $RoleControl) {
+    $first = Invoke-GuiHiddenLeaf -Leaf $Leaf -Bin $Bin -Build $Build -RunRoot $RunRoot -RoleControl $RoleControl
+    if (-not $first.inconclusive -or $Leaf.roleDump) { return $first }
+    # A notice, so a race that grows common shows on the run's page although the job passes.
+    Write-Host "::notice title=gui-hidden ran $($Leaf.id) twice::A noctty.com and its noctty.exe both exited before either command line was read. The second run decides."
+    $second = Invoke-GuiHiddenLeaf -Leaf $Leaf -Bin $Bin -Build $Build -RunRoot "$RunRoot-2" -RoleControl $RoleControl
+    $second.firstAttempt = $first
+    return $second
+}
+
+# What the runs showed, for result.json: both runs of a leaf that ran twice, so a fallback only its first run took is not
+# lost, and how many leaves did.
+function Get-GuiHiddenRunSummary($LeafRecords) {
+    $runs = @($LeafRecords | ForEach-Object { $_; if ($_.firstAttempt) { $_.firstAttempt } })
+    return [ordered]@{
+        leavesRunTwice = $runs.Count - $LeafRecords.Count
+        # Read back from each copy's config (Get-GuiHiddenConfigPolicy's `renderer`): `unset` is the default, OpenGL.
+        rendererConfigured = (@($runs | ForEach-Object { if ($_.launchPolicy -and $_.launchPolicy.renderer -and $_.launchPolicy.renderer -cne 'unset') { [string]$_.launchPolicy.renderer } elseif ($_.launchPolicy) { 'opengl' } } | Where-Object { $_ } | Sort-Object -Unique) -join '+')
+        rendererObserved = (@($runs | ForEach-Object { @($_.rendererObserved) } | Where-Object { $_ } | Sort-Object -Unique) -join '+')
+        rendererStartups = (@($runs | ForEach-Object { @($_.rendererStartups) } | Where-Object { $_ } | Sort-Object -Unique) -join '; ')
+        rendererFallbackLeaves = @($runs | Where-Object { $_.rendererFallbackLogs -gt 0 } | ForEach-Object { $_.leaf } | Sort-Object -Unique).Count
+    }
 }
 
 # ---- main
@@ -1593,7 +1641,7 @@ if ($exit -eq 0) {
             [void](New-Item -ItemType Directory -Path $runRoot)
             foreach ($leaf in $selected) {
                 Write-Host "gui-hidden: $($leaf.id)"
-                $leafRecord = Invoke-GuiHiddenLeaf -Leaf $leaf -Bin $bin -Build $binding -RunRoot $runRoot -RoleControl $RoleControl
+                $leafRecord = Invoke-GuiHiddenLeafAttempts -Leaf $leaf -Bin $bin -Build $binding -RunRoot $runRoot -RoleControl $RoleControl
                 $leafRecords.Add($leafRecord)
                 # The record writer applies its rejections (and the failed verdict they mean) before it writes, so the
                 # receipt and the result carry one verdict (CodeRabbit on #740).
@@ -1620,8 +1668,10 @@ if ($exit -eq 0) {
             if (-not $runRecord.generationUnchanged -and $exit -ne 1) { $exit = 2; $failureKind = 'generation' }
             if (-not $KeepFailedCopies) {
                 foreach ($leaf in $selected) {
-                    $copy = Join-Path $runRoot "$($leaf.id)\copy"
-                    if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Recurse -Force }
+                    foreach ($root in @($runRoot, "$runRoot-2")) {
+                        $copy = Join-Path $root "$($leaf.id)\copy"
+                        if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Recurse -Force }
+                    }
                 }
             }
         }
@@ -1691,11 +1741,12 @@ if ($outReady) {
     $commit = $runRecord.implementationSha
     $runId = $(if ($env:GITHUB_RUN_ID -match '\A[0-9]+\z') { $env:GITHUB_RUN_ID } else { $null })
     $runAttempt = $(if ($env:GITHUB_RUN_ATTEMPT -match '\A[0-9]+\z') { [int]$env:GITHUB_RUN_ATTEMPT } else { $null })
-    $fallbackLeaves = @($leafRecords | Where-Object { $_.rendererFallbackLogs -gt 0 }).Count
+    $runSummary = Get-GuiHiddenRunSummary $leafRecords
     $measurements = [ordered]@{
         'suite.leavesPlanned' = $runRecord.leavesPlanned
         'suite.leavesSelected' = $runRecord.leavesSelected
         'suite.subset' = $subset
+        'suite.leavesRunTwice' = $runSummary.leavesRunTwice
         'build.measureHead' = $runRecord.measureHead
         'harness.dirty' = $runRecord.implementationDirty
         'guards.clipboardBefore' = $runRecord.clipboardSequenceBefore
@@ -1738,11 +1789,10 @@ if ($outReady) {
         environment = [ordered]@{
             os = 'Windows'; architecture = 'x86_64'; hosted = [bool](Test-GuiHiddenHosted); desktop = 'private'
             imageOs = $runRecord.imageOs; imageVersion = $runRecord.imageVersion
-            # Read back from each copy's config (Get-GuiHiddenConfigPolicy's `renderer`): `unset` is the default, OpenGL.
-            rendererConfigured = (@($leafRecords | ForEach-Object { if ($_.launchPolicy -and $_.launchPolicy.renderer -and $_.launchPolicy.renderer -cne 'unset') { [string]$_.launchPolicy.renderer } elseif ($_.launchPolicy) { 'opengl' } } | Where-Object { $_ } | Sort-Object -Unique) -join '+')
-            rendererObserved = (@($leafRecords | ForEach-Object { @($_.rendererObserved) } | Where-Object { $_ } | Sort-Object -Unique) -join '+')
-            rendererStartups = (@($leafRecords | ForEach-Object { @($_.rendererStartups) } | Where-Object { $_ } | Sort-Object -Unique) -join '; ')
-            rendererFallbackLeaves = $fallbackLeaves
+            rendererConfigured = $runSummary.rendererConfigured
+            rendererObserved = $runSummary.rendererObserved
+            rendererStartups = $runSummary.rendererStartups
+            rendererFallbackLeaves = $runSummary.rendererFallbackLeaves
         }
         measurements = $measurements
         assertions = @(
