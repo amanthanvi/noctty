@@ -174,13 +174,17 @@ the repo root:
 powershell -ExecutionPolicy Bypass -File scripts/fetch-zig-deps.ps1
 ```
 
-The repo also ships `scripts/dev-windows.ps1` and
-`scripts/dev-windows.cmd` to open a Windows-native shell with the
-expected Visual Studio and Zig cache environment already configured.
-They find Visual Studio 2026 or 2022 with the C++ tools through `vswhere`,
-or failing that at the default install paths (where a folder counts only
-if its MSVC toolset has libraries for the requested architecture), and fail
-with exit code 1 when they find none.
+`scripts/dev-windows.cmd` opens a Command Prompt with the Visual Studio and
+Zig environment set up, or runs the command you give it in one.
+`scripts/dev-windows.ps1` only checks that setup and exits: the PowerShell
+you run it from does not get `cl` or that Zig on its `PATH`. Run it with
+`powershell -File`, because a direct call also leaves that PowerShell with a
+`ZIG_LOCAL_CACHE_DIR` that points into this checkout, unless one was set.
+Both use the Zig in `ZIG_HOME` when it is set. They find Visual Studio 2026
+or 2022 with the C++ tools through `vswhere`, or failing that at the default
+install paths (where a folder counts only if its MSVC toolset has libraries
+for the requested architecture), and fail with exit code 1 when they find
+none.
 `.github/workflows/dev-shell.yml` runs both on hosted images.
 
 ## Manual validation
@@ -270,8 +274,13 @@ written to the working directory.
 
 ## Formatting
 
-- Zig: `zig fmt .`
-- Other docs/resources: `prettier -w .`
+- Zig: `zig fmt <files you changed>`, with Zig 0.17.1. CI checks `build.zig`,
+  `src` and `pkg` with `scripts/check-zig-format.ps1` (run it through
+  `scripts/dev-windows.cmd`). `zig fmt .` also
+  rewrites the generated `src/build/uucode_tables.zig` and the packages
+  unpacked under `zig-pkg/`.
+- Other files are not checked. Match the text around your edit; `prettier -w .`
+  would rewrite about 90 tracked files.
 
 ## Scope guard
 
