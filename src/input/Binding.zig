@@ -692,6 +692,10 @@ pub const Action = union(enum) {
     /// (`previous` and `next`).
     goto_split: SplitFocusDirection,
 
+    /// Swap places with the split selected by goto_split (left, right, up or down).
+    /// Focus stays with the moving terminal. Split sizes do not change.
+    swap_split: SplitSpatialDirection,
+
     /// Focus on either the previous window or the next one ('previous', 'next')
     goto_window: GotoWindow,
 
@@ -1177,7 +1181,8 @@ pub const Action = union(enum) {
         }
     };
 
-    pub const SplitResizeDirection = enum {
+    pub const SplitResizeDirection = SplitSpatialDirection;
+    pub const SplitSpatialDirection = enum {
         up,
         down,
         left,
@@ -1543,6 +1548,7 @@ pub const Action = union(enum) {
             .toggle_tab_overview,
             .new_split,
             .goto_split,
+            .swap_split,
             .goto_window,
             .goto_attention,
             .cycle_focus_region,
@@ -3617,6 +3623,16 @@ test "parse: action with enum with default" {
         const binding = try parseSingle("a=new_split");
         try testing.expect(binding.action == .new_split);
         try testing.expectEqual(Action.SplitDirection.auto, binding.action.new_split);
+    }
+}
+
+test "parse: swap_split accepts only spatial directions" {
+    inline for (.{ "left", "right", "up", "down" }) |name| {
+        const binding = try parseSingle("ctrl+alt+shift+" ++ name ++ "=swap_split:" ++ name);
+        try std.testing.expectEqualStrings(name, @tagName(binding.action.swap_split));
+    }
+    for ([_][]const u8{ "a=swap_split", "a=swap_split:next", "a=swap_split:auto" }) |bad| {
+        try std.testing.expectError(Error.InvalidFormat, parseSingle(bad));
     }
 }
 

@@ -39,6 +39,7 @@ pub fn apply(state: *model.ShellState, intent: Intent) ReduceError!Reduction {
         .discard_detached_tab => |id| try discardDetachedTab(state, id),
         .move_tab_to_window => |move| try moveTabToWindow(state, &reduction, move.tab, move.window, move.index),
         .reorder_tab => |reorder| try reorderTab(state, &reduction, reorder.tab, reorder.index),
+        .swap_panes => |swap| try swapPanes(state, &reduction, swap.first, swap.second),
         .split_pane => |split| try splitPane(state, &reduction, split.pane, split.direction, split.ratio),
         .transfer_subtree => |transfer| try transferSubtree(state, &reduction, transfer.source_root, transfer.target_pane, transfer.direction, transfer.ratio),
         .set_transfer_applied => |transfer| try setTransferApplied(state, &reduction, transfer.source_root, transfer.applied),
@@ -115,6 +116,15 @@ fn createTab(state: *model.ShellState, out: *Reduction, window_id: model.WindowI
     out.effects.appendAssumeCapacity(.{ .create_surface = pane_id });
     out.effects.appendAssumeCapacity(.{ .focus_surface = pane_id });
     out.effects.appendAssumeCapacity(.persist_session);
+}
+
+fn swapPanes(state: *model.ShellState, out: *Reduction, first: model.PaneId, second: model.PaneId) !void {
+    const pane = state.pane(first) orelse return error.StaleId;
+    const a = findPaneNode(state, pane.tab, first) orelse return error.StaleId;
+    const b = findPaneNode(state, pane.tab, second) orelse return error.StaleId;
+    if (a == b) return;
+    try out.effects.append(state.allocator, .persist_session);
+    std.mem.swap(model.PaneId, &a.value.pane, &b.value.pane);
 }
 
 fn splitPane(state: *model.ShellState, out: *Reduction, pane_id: model.PaneId, direction: model.Direction, ratio: f32) !void {
