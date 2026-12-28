@@ -164,6 +164,18 @@ fn formatCliActionFailureMessage(
         }
     }
 
+    // What `args.parse` returns for an option it cannot take. Deeper code
+    // returns the last two as well, so this suggests and does not assert.
+    switch (err) {
+        error.InvalidField, error.InvalidValue, error.ValueRequired => return std.fmt.bufPrint(
+            buf,
+            "noctty +{0s} failed: {1s}\n" ++
+                "If an option is the problem: options are written as --name=value, and `noctty +{0s} --help` lists the ones this command takes.\n",
+            .{ @tagName(action), @errorName(err) },
+        ) catch "noctty CLI action failed.\n",
+        else => {},
+    }
+
     return std.fmt.bufPrint(
         buf,
         "noctty +{s} failed: {s}\n",
@@ -329,6 +341,27 @@ test "cli invalid handle errors stay generic" {
         try std.testing.expect(std.mem.indexOf(u8, message, "InvalidHandle") != null);
         try std.testing.expect(std.mem.indexOf(u8, message, "interactive terminal") == null);
     }
+}
+
+test "cli option failures say how options are written and where the help is" {
+    inline for (@typeInfo(cli.ghostty.Action).@"enum".field_names) |name| {
+        for ([_]anyerror{ error.InvalidField, error.InvalidValue, error.ValueRequired }) |err| {
+            var buffer: [512]u8 = undefined;
+            const message = formatCliActionFailureMessage(&buffer, @field(cli.ghostty.Action, name), err);
+            try std.testing.expect(std.mem.startsWith(u8, message, "noctty +" ++ name ++ " failed: "));
+            try std.testing.expect(std.mem.indexOf(u8, message, @errorName(err)) != null);
+            try std.testing.expect(std.mem.indexOf(u8, message, "If an option is the problem") != null);
+            try std.testing.expect(std.mem.indexOf(u8, message, "--name=value") != null);
+            try std.testing.expect(std.mem.indexOf(u8, message, "`noctty +" ++ name ++ " --help`") != null);
+        }
+    }
+
+    // Any other error keeps its one line.
+    var buffer: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "noctty +show-config failed: AccessDenied\n",
+        formatCliActionFailureMessage(&buffer, .@"show-config", error.AccessDenied),
+    );
 }
 
 test "cli generic failures still mention action and error name" {
