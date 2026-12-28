@@ -411,6 +411,8 @@ pub fn build(b: *std.Build) !void {
         // otherwise release binary.
         var bench_config = config;
         bench_config.optimize = .fast;
+        // The app's own deps install the table generators.
+        bench_config.emit_unicode_table_gen = false;
         // Never with the runtime thread-role layer, whatever the mode.
         const bench_deps = (try SharedDeps.init(b, &bench_config)).withoutThreadRoles();
         inline for (benches) |bench| {

@@ -61,7 +61,13 @@ uucode_mod: *std.Build.Module,
 pub const LazyPathList = std.ArrayList(std.Build.LazyPath);
 
 pub fn init(b: *std.Build, cfg: *const Config) !SharedDeps {
-    const uucode_tables = b.path("src/build/uucode_tables.zig");
+    const uucode_tables = blk: {
+        const uucode = b.dependency("uucode", .{
+            .build_config_path = b.path("src/build/uucode_config.zig"),
+        });
+
+        break :blk uucode.namedLazyPath("tables.zig");
+    };
 
     // Instantiate the singleton uucode module that both ghostty and vaxis
     // import. See the doc comment on `uucode_mod`.
