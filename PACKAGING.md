@@ -632,9 +632,10 @@ libghostty-vt 1.0 DLL, which has a stable C ABI. To use the library:
 
 - take upstream's official libghostty-vt, with its Windows x64 DLL, from
   [lib.ghostty.org](https://lib.ghostty.org); or
-- build it from this tree: `zig build -Demit-lib-vt`, or the CMake wrapper
-  (`CMakeLists.txt`, `dist/cmake/`). CI still builds and tests it (the
-  `windows-lib-vt` job). Packaging no longer builds it.
+- build it from this tree: `zig build -Demit-lib-vt -Doptimize=ReleaseFast`
+  (a plain `zig build -Demit-lib-vt` makes a much slower Debug library), or the
+  CMake wrapper (`CMakeLists.txt`, `dist/cmake/`). CI still builds and tests it
+  (the `windows-lib-vt` job). Packaging no longer builds it.
 
 Setup no longer installs `ghostty-vt.dll`, and it deletes the copy an
 earlier Setup installed (`[InstallDelete]` in `dist/windows/noctty.iss`).
