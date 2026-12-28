@@ -9,19 +9,17 @@ explicit ruling. The rulings are final; some implementation targets remain stage
 - Judging frame: [PRODUCT.md](../PRODUCT.md) (as amended by this
   effort: performance budgets, launch topology, session tiers, narrow
   SSH scope).
-- Sources: [map](wayfinder/competitive-analysis/map.md) ·
-  [synthesis](wayfinder/competitive-analysis/research/synthesis.md)
-  (candidate IDs C01–C37 and full evidence citations) ·
-  [decision session ruling record](wayfinder/competitive-analysis/tickets/D01-decision-session.md)
-  · twelve reports in
-  [research/](wayfinder/competitive-analysis/research/): wintty,
-  Windows Terminal, WezTerm, Warp, Alacritty, Tabby, ConEmu/Cmder,
-  Rio, upstream Ghostty, long-tail sweep, Wave Terminal,
-  ghostty-windows forks, plus the durable-session spike.
+- Sources: the [finished analysis at commit `1f9dd7642`](https://github.com/amanthanvi/noctty/tree/1f9dd76422c72a2a70a8dfd199d6a8e29c80a3cc/plans/wayfinder/competitive-analysis).
+  Its `research/` folder has the synthesis (candidate IDs C01–C37 and
+  full evidence citations) and twelve reports: wintty, Windows
+  Terminal, WezTerm, Warp, Alacritty, Tabby, ConEmu/Cmder, Rio,
+  upstream Ghostty, long-tail sweep, Wave Terminal and ghostty-windows
+  forks. `tickets/D01-decision-session.md` records the rulings. An
+  "Evidence" note below names a report and its section.
 - Cost classes: S ≲ days · M ≲ weeks · L ≈ month+ · XL ≈ quarter+.
 - Tracker: each work item is a GitHub issue on this fork
   ([#120–#146](https://github.com/amanthanvi/noctty/issues?q=label%3Aroadmap),
-  labels `roadmap` + `wave-1/2/3`), linked from its heading below. The wayfinder map's own process tickets remain closed local-markdown records of the completed analysis; GitHub issues are the sole tracker for this roadmap's implementation work.
+  labels `roadmap` + `wave-1/2/3`), linked from its heading below. GitHub issues are the sole tracker for this roadmap's implementation work.
 
 ## Strategy rulings (binding context)
 
@@ -349,7 +347,7 @@ cadence is also a trust signal (frozen forks decay publicly).
 **Shape:** merge upstream main incrementally now (kitty key-release,
 UTF-8/VT fixes, renderer work); document the drift/merge policy in
 docs. Evidence: synthesis C33; up §10.2, forks §10, wintty §1.
-**Published 2026-08-22:** [merge policy](../docs/upstream-merge-policy.md) and [dated drift report](upstream-drift-2026-08.md).
+**Published 2026-08-22:** [merge policy](../docs/upstream-merge-policy.md) and a dated drift report (`git show v1.4.102:plans/upstream-drift-2026-08.md`).
 
 ## Wave 3 — Depth
 

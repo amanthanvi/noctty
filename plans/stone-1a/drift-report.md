@@ -1,6 +1,8 @@
 # 1A drift report: stepping stone → `main`
 
 - **Report date:** 2026-11-25
+- **Ledgers:** the `plans/stone-1a/*.tsv` ledgers named below are at tag `v1.4.102`, except
+  [`drift-decisions.tsv`](drift-decisions.tsv).
 
 ## Identity
 
