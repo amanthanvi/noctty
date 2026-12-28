@@ -145,17 +145,37 @@ $zigLabelOnly = @{
 }
 $zigFiles = @($tracked | Where-Object { $_ -like '*.zig' -and ($_ -like 'src/*' -or $_ -like 'pkg/*' -or $_ -eq 'build.zig') })
 $zigNamedFiles = 0
+# git grep finds the lines that hold one of the folders below before a slash or an escaped backslash, which every
+# match needs; reading all 900,000 lines here took about 15 s. The checks still read those lines from the file.
+$zigFolders = 'scripts|docs|site|plans|images|example|dist|include|vendor|test|\.github'
+$zigFileSet = [System.Collections.Generic.HashSet[string]]::new([string[]] $zigFiles, [System.StringComparer]::Ordinal)
+$zigCandidates = [ordered]@{}
 foreach ($zigFile in $zigFiles) {
-    $lineNumber = 0
-    foreach ($line in [System.IO.File]::ReadLines((Join-Path $repoRoot $zigFile))) {
-        $lineNumber++
+    # git grep passes over a tracked file that is missing from the checkout.
+    if (-not [System.IO.File]::Exists((Join-Path $repoRoot $zigFile))) { throw "$zigFile is tracked but not in the checkout." }
+}
+$zigGrep = @(& git -C $repoRoot grep --no-color --full-name --text -n -E "($zigFolders)(/|\\\\)" -- ':(icase)*.zig')
+# 0 is a match and 1 is none. A git that crashes exits with a negative number.
+if ($LASTEXITCODE -notin 0, 1) { throw "git grep failed (exit code $LASTEXITCODE)." }
+foreach ($row in $zigGrep) {
+    if ($row -notmatch '^([^:]+):([0-9]+):') { throw 'git grep printed a line without a path and a line number.' }
+    if (-not $zigFileSet.Contains($Matches[1])) { continue }
+    if (-not $zigCandidates.Contains($Matches[1])) { $zigCandidates[$Matches[1]] = [System.Collections.Generic.List[int]]::new() }
+    $zigCandidates[$Matches[1]].Add([int] $Matches[2])
+}
+foreach ($zigFile in $zigCandidates.Keys) {
+    # Split as git counts lines, at a line feed only.
+    $zigLines = [System.IO.File]::ReadAllText((Join-Path $repoRoot $zigFile)).Split("`n")
+    foreach ($lineNumber in $zigCandidates[$zigFile]) {
+        $line = $zigLines[$lineNumber - 1].TrimEnd("`r")
+        if ($line.Contains("`r")) { throw "${zigFile}:${lineNumber} has a carriage return inside the line, which this scan does not read." }
         $trimmed = $line.TrimStart()
         if ($trimmed.StartsWith('//')) { continue }
         foreach ($literal in [regex]::Matches($line, '"(?:[^"\\]|\\.)*"')) {
             $text = $literal.Value.Replace('\\', '/')
             # A path in a literal starts the literal or follows ./ or ../; one that
             # follows another separator (C:/site/index.html) is some other tree.
-            foreach ($candidate in [regex]::Matches($text, '(?<![\w:/.-])(?:\.{1,2}/)*((?:scripts|docs|site|plans|images|example|dist|include|vendor|test|\.github)/[\w./-]+)')) {
+            foreach ($candidate in [regex]::Matches($text, '(?<![\w:/.-])(?:\.{1,2}/)*((?:' + $zigFolders + ')/[\w./-]+)')) {
                 $name = $candidate.Groups[1].Value
                 if (-not $trackedSet.Contains($name)) { continue }
                 if ($zigLabelOnly.ContainsKey($zigFile) -and $name -in $zigLabelOnly[$zigFile]) { continue }
@@ -1059,18 +1079,37 @@ try {
         @{ Name = 'compiler change, undeclared'; Args = @('-Baseline', $ranBase, '-Candidate', $ranZig17, '-ApprovedSkips', $ranSkips); Exit = 1 }
         @{ Name = 'compiler change, declared'; Args = @('-Baseline', $ranBase, '-Candidate', $ranZig17, '-ApprovedSkips', $ranSkips, '-CompilerCrossing', '0.15.2=0.17.1'); Exit = 0 }
     )
-    foreach ($case in $ranCases) {
-        $output = & pwsh -NoProfile -NonInteractive -File $ranCompare @($case.Args) 2>&1
-        Assert-True ($LASTEXITCODE -eq $case.Exit) "Ran list compare, $($case.Name): expected exit $($case.Exit), got $LASTEXITCODE ($($output -join ' | '))."
+    # Runs `pwsh -File` once per argument list, four at a time, and returns each run's exit code and output in the
+    # order of the lists. Only for runs that share no file one of them writes.
+    function Invoke-RanChildren {
+        param([object[]] $ArgumentLists)
+        $calls = for ($i = 0; $i -lt $ArgumentLists.Count; $i++) { [pscustomobject]@{ Index = $i; Arguments = $ArgumentLists[$i] } }
+        $runs = @($calls | ForEach-Object -ThrottleLimit 4 -Parallel {
+                $arguments = $_.Arguments
+                $output = @(& pwsh -NoProfile -NonInteractive -File @arguments 2>&1)
+                [pscustomobject]@{ Index = $_.Index; ExitCode = $LASTEXITCODE; Output = $output }
+            } | Sort-Object Index)
+        if ((@($runs.Index) -join ',') -cne (@($calls.Index) -join ',')) { throw 'A child run returned no result.' }
+        return $runs
+    }
+    $ranRuns = @(Invoke-RanChildren -ArgumentLists @($ranCases | ForEach-Object { , @(@($ranCompare) + $_.Args) }))
+    for ($ranN = 0; $ranN -lt $ranCases.Count; $ranN++) {
+        $case = $ranCases[$ranN]
+        $run = $ranRuns[$ranN]
+        Assert-True ($run.ExitCode -eq $case.Exit) "Ran list compare, $($case.Name): expected exit $($case.Exit), got $($run.ExitCode) ($($run.Output -join ' | '))."
     }
 
     # The capture's own command line on native fixture runs, imported: each
     # run's stderr, its record and its exit code.
     $ranExits = @{}
     foreach ($l in [System.IO.File]::ReadAllLines((Join-Path $ranFixtures 'exit-codes.tsv'))) { if ($l -match "^([\w.-]+)`t(-?\d+)$") { $ranExits[$Matches[1]] = $Matches[2] } }
-    function Invoke-RanImport {
+    function Get-RanImportArguments {
         param([string] $Fixture, [string] $Out, [string] $Exit = $ranExits[$Fixture], [string] $Stderr = (Join-Path $ranFixtures "$Fixture.stderr.txt"), [string] $Results = (Join-Path $ranFixtures "$Fixture.results.txt"), [string[]] $More = @())
-        return & pwsh -NoProfile -NonInteractive -File $ranCapture -TestLog $Stderr -TestResults $Results -TestLogExitCode $Exit -Suite fixture -Revision r1 -BuildOptions none -OutFile $Out @More 2>&1
+        return @($ranCapture, '-TestLog', $Stderr, '-TestResults', $Results, '-TestLogExitCode', $Exit, '-Suite', 'fixture', '-Revision', 'r1', '-BuildOptions', 'none', '-OutFile', $Out) + $More
+    }
+    function Invoke-RanImport {
+        $arguments = Get-RanImportArguments @args
+        return & pwsh -NoProfile -NonInteractive -File @arguments 2>&1
     }
     $ranPanicLog = Join-Path $ranTemp 'panic.stderr.txt'
     [System.IO.File]::WriteAllLines($ranPanicLog, @(Read-RanFixture 'names') + @('thread 4 panic: reached after the end line'))
@@ -1093,15 +1132,21 @@ try {
         @{ Name = 'names'; Results = (New-RanRecord 'no-test' @('noctty test results v1', 'zig 0.15.2', 'mode Debug', 'shard 1/1', 'end tests=0 ok=0 skip=0 fail=0 leaked=0 errors-logged=0')); ExitCode = '0'; Exit = 1; Wrote = $false; Note = ' from a record that holds no test' }
     )
     $ranN = 0
-    foreach ($case in $ranCaptureCases) {
-        $ranN++
-        $out = Join-Path $ranTemp "capture-$ranN-$($case.Name).tsv"
-        $more = @{ Fixture = $case.Name; Out = $out }
-        if ($case.ExitCode) { $more.Exit = $case.ExitCode }
-        if ($case.Stderr) { $more.Stderr = $case.Stderr }
-        if ($case.Results) { $more.Results = $case.Results }
-        $output = Invoke-RanImport @more
-        Assert-True ($LASTEXITCODE -eq $case.Exit -and (Test-Path -LiteralPath $out) -eq $case.Wrote) "Ran list capture of native fixture $($case.Name)$($case.Note): expected exit $($case.Exit) and a list $($case.Wrote), got $LASTEXITCODE and $(Test-Path -LiteralPath $out) ($($output -join ' | '))."
+    $ranImports = @(foreach ($case in $ranCaptureCases) {
+            $ranN++
+            $case.Out = Join-Path $ranTemp "capture-$ranN-$($case.Name).tsv"
+            $more = @{ Fixture = $case.Name; Out = $case.Out }
+            if ($case.ExitCode) { $more.Exit = $case.ExitCode }
+            if ($case.Stderr) { $more.Stderr = $case.Stderr }
+            if ($case.Results) { $more.Results = $case.Results }
+            , @(Get-RanImportArguments @more)
+        })
+    $ranRuns = @(Invoke-RanChildren -ArgumentLists $ranImports)
+    for ($ranN = 0; $ranN -lt $ranCaptureCases.Count; $ranN++) {
+        $case = $ranCaptureCases[$ranN]
+        $run = $ranRuns[$ranN]
+        $ranWrote = Test-Path -LiteralPath $case.Out
+        Assert-True ($run.ExitCode -eq $case.Exit -and $ranWrote -eq $case.Wrote) "Ran list capture of native fixture $($case.Name)$($case.Note): expected exit $($case.Exit) and a list $($case.Wrote), got $($run.ExitCode) and $ranWrote ($($run.Output -join ' | '))."
     }
     $ranPrinted = Join-Path $ranTemp 'capture-1-printed.tsv'
     $ranPrintedText = [System.IO.File]::ReadAllText($ranPrinted)
