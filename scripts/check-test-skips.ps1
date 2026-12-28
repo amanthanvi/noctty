@@ -16,7 +16,8 @@ This reads the per-test output of the test executable (`ghostty-test.exe`, run d
     disagree with the tests parsed), so a crash cannot pass as a budget.
 An allowlisted test that runs is fine: the list is an upper bound, because a developer's machine has
 more fonts than a runner. Lower the numbers when a skip goes away; raise them only with a reason in
-the commit, since that is the decision this check exists to force.
+the commit, since that is the decision this check exists to force. When the total is over, it also
+names the skips to look at first.
 
   pwsh scripts/check-test-skips.ps1 -TestLog ghostty-test.log -Runner windows-2025
 #>
@@ -121,5 +122,16 @@ if ($skipped.Count -lt [int]$limits.maxTotalSkipped) {
     Write-Host "Skipped $($skipped.Count) against a budget of $($limits.maxTotalSkipped); lower maxTotalSkipped if this holds on the runner."
 }
 foreach ($problem in $problems) { [Console]::Error.WriteLine("SKIP BUDGET: $problem") }
+if ($skipped.Count -gt [int]$limits.maxTotalSkipped) {
+    # An approval that requires nothing ('-') holds on every machine, so that skip is not this runner's own.
+    $approvals = Join-Path $PSScriptRoot '..\test\windows\ran-list-approved-skips.tsv'
+    $known = $allowed + @(foreach ($row in Get-Content -LiteralPath $approvals) {
+            $suite, $name, $requires, $null = $row -split "`t"
+            if ($suite -ceq 'ghostty-test' -and $requires -ceq '-') { $name }
+        })
+    $candidates = @($skipped | Where-Object { $known -cnotcontains $_.Name })
+    [Console]::Error.WriteLine("SKIP BUDGET: Look first at these $($candidates.Count), which neither the allowlist nor an every-machine approval in ran-list-approved-skips.tsv covers. If none is new, check those two lists for a recent addition or a stale entry.")
+    foreach ($test in $candidates) { [Console]::Error.WriteLine("SKIP BUDGET:   $($test.Name)") }
+}
 if ($problems.Count -gt 0) { exit 1 }
 Write-Host "Skip budget for '$Runner': PASS"
