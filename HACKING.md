@@ -56,6 +56,10 @@ identical run. A plain `zig build` picks a new seed and reruns the tests. A
 cached result repeats the earlier run's outcome without running anything, so
 rerun without `--seed` or `--watch` when you need the count.
 
+For a quick check of edits to the Windows app, see the optional
+[watch mode and its restart rules](docs/agents/build-and-test.md#watching-app-edits).
+Run the full suite and build before relying on the result.
+
 ### Running a source build day to day
 
 `zig build` installs into `zig-out\bin\` (`noctty.exe`, `noctty.com`,

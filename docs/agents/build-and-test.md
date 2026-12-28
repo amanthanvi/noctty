@@ -57,6 +57,31 @@ in [log/](log/README.md).
   `scripts/dev-windows.cmd` and raw `zig test`; 2026-05-01 direct
   `zig test src/apprt.zig`.)
 
+## Watching app edits
+
+In the Windows dev shell, run `zig build check-app --watch --summary new`
+to check edits to the app with the compiler kept alive. Wait for a new
+`Build Summary` after each save. On one Windows PC the first check took
+65 seconds. Ordinary changes to the host and terminal then took under a
+second. Regenerating help took several seconds. Running the step without
+`--watch` pays the startup cost on each invocation.
+
+**Stop with Ctrl+C and restart** after changing the build files, options,
+or anything that changes the generated help. This includes fields and doc
+comments in `Config.zig`, keybinding actions in `Binding.zig` and CLI actions
+or their help text. The compiler can keep the old generated file and give
+a stale result. Editing `build.zig` can stop updates without ending the
+process. Restart if no new summary appears.
+
+Allow about 2.5 GiB of memory while editing and more at startup. Run one
+watcher per checkout. A second can wait silently, and ending just the
+parent process can leave the compiler running.
+
+This step checks code reachable from the Windows app with the selected
+build options. It does not link the app, check unused functions or test
+blocks, or cover the launcher and libghostty-vt. Use the regular build
+and test commands above for validation.
+
 ## libghostty-vt
 
 - Build: `zig build -Demit-lib-vt`

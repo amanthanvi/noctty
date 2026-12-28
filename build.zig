@@ -154,6 +154,21 @@ pub fn build(b: *std.Build) !void {
         try @import("src/differential_oracle_build.zig").add(b, app.exe, app_oracle);
     }
 
+    // The app's compile errors without a build: no step uses this binary, so
+    // Zig generates no code. With --watch the compiler stays alive and checks
+    // again only what an edit changed. Not named "check", because ZLS runs a
+    // step with that name in every editor.
+    if (exe) |app| {
+        const check = b.addExecutable(.{
+            .name = "noctty",
+            .root_module = app.exe.root_module,
+            .use_llvm = true,
+        });
+        check.incremental = true;
+        b.step("check-app", "Report the app's compile errors without building it (with --watch, after every save)")
+            .dependOn(&check.step);
+    }
+
     // Standalone feasibility spike. This artifact is intentionally absent
     // from the normal build and every product packaging path.
     if (config.emit_conpty_host) {
