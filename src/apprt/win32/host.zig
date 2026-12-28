@@ -562,8 +562,14 @@ pub const PaneDividerDrag = struct {
     /// puts the split at `start_ratio` plus the pointer's distance from here
     /// over the split's extent, so the divider keeps its offset from the
     /// pointer, and a pointer back at the press gives `start_ratio` exactly,
-    /// which a round trip through the rounded pixel position would not.
-    press_along: i32,
+    /// which a round trip through the rounded pixel position would not. Null
+    /// once the drag re-anchored: that pointer stands for no start then.
+    press_along: ?i32,
+    /// The pointer's coordinate at the last step. A release there takes no
+    /// further one, which would read Alt again and move what is on screen.
+    last_along: i32,
+    /// While it holds another divider, that one's pixel decides instead.
+    magnet: PaneDividers.Magnet = .{},
     /// The pointer's distance from the divider's position at the press,
     /// along the axis: where a re-anchor puts the divider.
     grab_offset: i32,
@@ -12141,9 +12147,10 @@ pub const Host = struct {
             },
             c.WM_LBUTTONUP => {
                 if (self.pane_divider_drag == null and !self.pane_divider_button_held) return false;
-                if (self.pane_divider_drag != null) {
+                if (self.pane_divider_drag) |drag| {
                     const content = self.paneDividerContent();
-                    if (content) |area| self.dragPaneDivider(area, paneDividerClientPoint(lParam));
+                    const point = paneDividerClientPoint(lParam);
+                    if (content) |area| if (paneDividerAlong(drag.layout, point) != drag.last_along) self.dragPaneDivider(area, point);
                     self.finishPaneDividerDrag(content);
                 }
                 // Before the capture goes: `ReleaseCapture` sends
@@ -12211,6 +12218,8 @@ pub const Host = struct {
             .layout = found.layout,
             .start_ratio = start_ratio,
             .press_along = along,
+            .last_along = along,
+            .magnet = .{ .held = found.position, .start = found.position },
             .press_sequence = self.app.next_undo_sequence,
             .generation = tab.tree.generation,
             .grab_offset = along - found.position,
@@ -12289,8 +12298,11 @@ pub const Host = struct {
             return;
         }
         const along = paneDividerAlong(drag.layout, point);
+        drag.last_along = along;
         const same_content = paneDividerSameRect(content, drag.anchor_content);
-        const ratio = if (same_content and along == drag.press_along and drag.anchor_along == drag.press_along) drag.start_ratio else ratio: {
+        const at_press = same_content and along == drag.press_along;
+        if (at_press) drag.magnet.held = along - drag.grab_offset;
+        const ratio = if (at_press) drag.start_ratio else ratio: {
             // 0.15's `stackFallback(2048, ...)`: 0.17's BufferFirstAllocator.
             var fallback_buf: [2048]u8 = undefined;
             var fallback: std.heap.BufferFirstAllocator = .init(&fallback_buf, self.app.core_app.alloc);
@@ -12306,13 +12318,17 @@ pub const Host = struct {
             }
             const span: f32 = @floatFromInt(extent);
             if (!same_content) {
-                const split_start = switch (drag.layout) {
-                    .horizontal => found.split.left,
-                    .vertical => found.split.top,
-                };
+                const split_start = PaneDividers.origin(found);
                 drag.anchor_ratio = @as(f32, @floatFromInt(along - drag.grab_offset - split_start)) / span;
                 drag.anchor_along = along;
                 drag.anchor_content = content;
+                drag.press_along = null;
+                drag.magnet.start = null;
+            }
+            const raw = along - drag.grab_offset;
+            const bypass = keyPressed(c.VK_MENU);
+            if (drag.magnet.target(&tab.tree, spatial, area, found, drag.bounds, raw, self.current_dpi, bypass)) |pixel| {
+                break :ratio PaneDividers.snapRatio(alloc, &tab.tree, area, found, pixel, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return;
             }
             const want = drag.anchor_ratio + @as(f32, @floatFromInt(along - drag.anchor_along)) / span;
             break :ratio PaneDividers.stepRatio(alloc, &tab.tree, area, found, want, drag.bounds, drag.start_ratio, pane_divider.minPane(self.current_dpi)) catch return;
