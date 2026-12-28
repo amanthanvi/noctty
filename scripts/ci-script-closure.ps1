@@ -646,7 +646,10 @@ function Get-CiScriptNodes {
     param([Parameter(Mandatory)] [hashtable] $Context, [Parameter(Mandatory)] [string] $Type)
     if (-not $Context.Nodes.ContainsKey($Type)) {
         $class = [type]"System.Management.Automation.Language.$Type"
-        $Context.Nodes[$Type] = @($Context.Ast.FindAll({ param($n) $class.IsInstanceOfType($n) }.GetNewClosure(), $true))
+        # FindAll calls the predicate once per AST node. Bind the same type
+        # check directly so the walk need not enter PowerShell for every node.
+        $matchesType = [type].GetMethod('IsInstanceOfType').CreateDelegate([Func[System.Management.Automation.Language.Ast, bool]], $class)
+        $Context.Nodes[$Type] = @($Context.Ast.FindAll($matchesType, $true))
     }
     return , $Context.Nodes[$Type]
 }
@@ -1422,7 +1425,7 @@ function Get-CiScriptFileEdges {
     # object's AddScript ([PowerShell]::Create().AddScript(<text>)); and the command a PowerShell object's AddCommand
     # runs. Both are matched by method name on any object, since the walker cannot type a variable that holds one; the
     # PSCommand and pipeline Commands objects' methods of those names run code the same way.
-    foreach ($call in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true))) {
+    foreach ($call in (Get-CiScriptNodes $context InvokeMemberExpressionAst)) {
         if ($call.Member -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
         $method = $call.Member.Value
         $first = $(if (@($call.Arguments).Count -ge 1) { @($call.Arguments)[0] })

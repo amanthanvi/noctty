@@ -139,7 +139,7 @@ jobs:
 
       - name: Build the thread-role symboliser
         shell: pwsh
-        run: ./scripts/dev-windows.cmd zig build -Demit-exe=false -Demit-test-exe=true --summary all
+        run: ./scripts/dev-windows.cmd zig test src/role_symboliser.zig --test-filter role_symboliser --test-no-exec -fllvm "-femit-bin=$env:RUNNER_TEMP/role-symboliser.exe"
 
       - name: Composite thread-role pairs and controls
         shell: pwsh
@@ -149,7 +149,7 @@ jobs:
           $env:NOCTTY_THREAD_ROLE_IMAGES = Split-Path -Parent $measure.Exe
           # The source prefix must include the separator before src.
           $env:NOCTTY_THREAD_ROLE_SOURCE_ROOT = $measure.Source + '\'
-          $symboliser = Join-Path $env:GITHUB_WORKSPACE 'zig-out/bin/ghostty-test.exe'
+          $symboliser = Join-Path $env:RUNNER_TEMP 'role-symboliser.exe'
           $cases = [ordered]@{
             Composite = 'gui-hidden-work'
             NoKey = 'gui-hidden-role-no-key'

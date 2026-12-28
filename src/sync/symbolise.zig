@@ -5,12 +5,12 @@
 //! `SymGetLineFromAddrW64` against the image's PDB, after checking that the
 //! dump, the image and the PDB DbgHelp loaded carry one GUID and age.
 //!
-//! It is a test tool, kept out of the product build: only the test exe
-//! reaches it, through an isolated parent's in-process compare
-//! (`isolated.zig`) and through the test exe's symbolise mode
-//! (`runFromEnvironment`), which writes the dumps `tools\role_compare3.py`
-//! reads for the Debug suite, test 13 and 1A.6's composite. DbgHelp is
-//! loaded from System32 when a session first opens, never imported.
+//! This test tool stays out of the product build. The full test binary
+//! uses it for an isolated parent's in-process compare (`isolated.zig`)
+//! and for its symbolise mode (`runFromEnvironment`). The hidden GUI job
+//! builds just the latter via `src/role_symboliser.zig` for the composite
+//! and its controls. DbgHelp is loaded from System32 when a session first
+//! opens, never imported.
 //!
 //! What DbgHelp names, measured on Zig 0.15.2 Debug against `std.debug` on
 //! the same addresses (a scratch probe with the wrapper's inline-method
@@ -670,7 +670,8 @@ fn write(
 /// the image of its header's exe name in `images_env`'s directory, writes
 /// it under its own name to `out_env`'s directory, prints a line per dump
 /// and a summary to stderr (never a path), and exits 0 only when every pair
-/// of every dump was named. `isolated.runChildIfRequested` calls it.
+/// of every dump was named. Both `isolated.runChildIfRequested` and the
+/// standalone GUI job's test root call it.
 pub fn runFromEnvironment() noreturn {
     const code = runDirectories(std.heap.page_allocator) catch |err| code: {
         std.debug.print("symbolise: failed: {s}\n", .{@errorName(err)});
