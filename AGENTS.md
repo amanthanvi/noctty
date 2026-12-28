@@ -39,17 +39,18 @@ documents below; read the section your task needs, not the whole document.
 
 - **Build:** `zig build`. It also stages the pinned `conpty.dll` and
   `OpenConsole.exe` beside the exe.
-- **Test (Zig):** `zig build test -Demit-test-exe=true --summary all --test-timeout 120s` is the
-  full suite and the only invocation that is evidence on its own: read the
-  `N/M tests passed` line (`Build Summary: N/N steps succeeded` counts build
-  steps, not tests). `--test-timeout 120s` has Zig 0.17.1's build runner
-  report a test still running after two minutes as timed out instead of
-  waiting on it. CI passes a timeout on every `zig build test` step: 240 s
-  on its full-suite runs, where three Debug tests take 45-60 s on Zig 0.17.1
-  (test-harnesses.md: 2026-11-27 ZIG017-DEBUG-TEST-TIME-01).
-  `-Dtest-shards=4` runs it as four processes with the same
-  count in about a third of the time. Bare `zig build test` errors in this
-  fork; `build.zig` requires `-Demit-test-exe=true` or `-Dtest-filter`.
+- **Test (Zig):** `zig build test -Demit-test-exe=true -Dtest-shards=4 --summary all --test-timeout 240s`
+  is the full suite, with CI's shards and timeout, and the only invocation
+  that is evidence on its own: read the `N/M tests passed` line
+  (`Build Summary: N/N steps succeeded` counts build steps, not tests). Keep
+  `-Dtest-shards=4`: four processes run the same tests with the same total
+  count in about a third of the time, and one process uses one core. Leave it
+  out only with `--fuzz`, or to find out whether a failure comes from tests
+  running side by side. `--test-timeout 240s` reports a test still running
+  after four minutes as timed out; three Debug tests take 45-60 s alone
+  (test-harnesses.md: 2026-11-27 ZIG017-DEBUG-TEST-TIME-01). Bare
+  `zig build test` errors in this fork; `build.zig` requires
+  `-Demit-test-exe=true` or `-Dtest-filter`.
 - **Iterate:** `-Dtest-filter=<token>` runs the tests whose qualified name
   contains the token. Pass one token and quote it, because `zig build` reads
   the rest as step names. It is not evidence: the passed count includes about
