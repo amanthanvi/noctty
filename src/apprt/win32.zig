@@ -12231,6 +12231,7 @@ pub fn hostButtonProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
                     v.syncBannerExpiry();
                 }
                 if (v.searchControlSurface(hwnd)) |surface| {
+                    v.app.core_app.focusSurface(surface.core());
                     v.app.activateSurfaceNoFocus(surface);
                 }
                 if (v.chromeUiaProviderForHwnd(hwnd)) |provider| {
@@ -31264,6 +31265,471 @@ test "win32 ordered tab reorder keeps active identity" {
     try std.testing.expectEqual(@as(usize, 1), movedIndexAfterReorder(2, 0, 3));
     try std.testing.expectEqual(@as(usize, 2), movedIndexAfterReorder(1, 3, 0));
     try std.testing.expectEqual(@as(usize, 0), movedIndexAfterReorder(0, 1, 3));
+}
+
+test "win32 swap_split moves a live pane across a nested split without moving its dividers" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var core_app: CoreApp = undefined;
+    var app: App = undefined;
+    var host: Host = undefined;
+    var surface_a: Surface = undefined;
+    var surface_b: Surface = undefined;
+    var surface_c: Surface = undefined;
+    var session: TestSession = .{};
+    try session.init(.{
+        .core_app = &core_app,
+        .app = &app,
+        .hosts = &.{.{ .storage = &host, .register = true }},
+        .surfaces = &.{
+            .{ .storage = &surface_a, .host = &host, .register = true },
+            .{ .storage = &surface_b, .host = &host, .register = true },
+            .{ .storage = &surface_c, .host = &host, .register = true },
+        },
+        .shell_runtime_initialized = true,
+    });
+    defer session.deinit();
+
+    const Step = ShellProjectionSteps;
+    var window = try Step.openWindow(&app, &host, &.{&surface_a});
+    defer window.deinit();
+    const tab = &host.tabs.items[0];
+    const target: apprt.Target = .{ .surface = surface_a.core() };
+    try pushUndoAndRedoBranch(&surface_a.undo_stack, std.testing.allocator, 80);
+    try std.testing.expect(!try app.performAction(target, .swap_split, .left));
+    try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.undoDepth());
+    try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.redoDepth());
+
+    try Step.split(&app, tab, &surface_a, .right, &surface_b);
+    try Step.split(&app, tab, &surface_b, .down, &surface_c);
+    Step.focus(&app, &surface_a);
+    tab.tree.resizeInPlace(.root, 0.375);
+    const left = tab.findHandle(&surface_a).?;
+    const top = tab.findHandle(&surface_b).?;
+    const bottom = tab.findHandle(&surface_c).?;
+    const sequence = try paneDividerTestRecordNow(&host, &app, &surface_a, &surface_b);
+    try host.structural_redo_entries.append(std.testing.allocator, .{
+        .kind = .split_create,
+        .timestamp_ms = sys.GetTickCount64(),
+        .sequence_id = app.nextUndoSequence(),
+        .payload = .{ .split_create = .{ .source_surface = &surface_b, .created_surface = &surface_c, .detached = false } },
+    });
+    {
+        const parent = try createTestHostWindow();
+        defer _ = sys.DestroyWindow(parent);
+        host.hwnd = parent;
+        defer host.hwnd = null;
+        var failing = std.testing.FailingAllocator.init(core_app.alloc, .{ .fail_index = 0 });
+        host.test_layout_alloc = failing.allocator();
+        defer host.test_layout_alloc = null;
+        try std.testing.expectError(error.OutOfMemory, app.performAction(target, .swap_split, .right));
+        try std.testing.expect(failing.has_induced_failure);
+        try Step.expectEqual(&app, &host, &surface_a);
+        try std.testing.expectEqual(left, tab.findHandle(&surface_a).?);
+        try std.testing.expectEqual(sequence, host.structural_undo_entries.items[0].sequence_id);
+        try std.testing.expectEqual(@as(usize, 1), host.structural_redo_entries.items.len);
+        try std.testing.expect(host.history_floor <= sequence);
+        try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.undoDepth());
+        try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.redoDepth());
+        host.test_layout_alloc = null;
+
+        host.tab_buttons_dirty = false;
+        surface_a.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer surface_a.hwnd = null;
+        surface_b.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer surface_b.hwnd = null;
+        surface_c.hwnd = try createTestChromeChild(parent, prompt_label_class);
+        defer surface_c.hwnd = null;
+        try host.layout();
+        const old_left = surface_a.placement.rect;
+        const old_top = surface_b.placement.rect;
+        try std.testing.expect(old_left.right <= old_top.left);
+        try std.testing.expect(try app.performAction(target, .swap_split, .right));
+        try std.testing.expect(surface_a.window_visible and surface_b.window_visible);
+        try std.testing.expectEqual(old_left, surface_b.placement.rect);
+        try std.testing.expectEqual(old_top, surface_a.placement.rect);
+    }
+    try std.testing.expectEqual(@as(usize, 0), host.structural_undo_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), host.structural_redo_entries.items.len);
+    try std.testing.expect(host.history_floor > sequence);
+    try Step.expectEqual(&app, &host, &surface_a);
+    try std.testing.expectEqual(top, tab.findHandle(&surface_a).?);
+    try std.testing.expectEqual(left, tab.findHandle(&surface_b).?);
+    try std.testing.expectEqual(bottom, tab.findHandle(&surface_c).?);
+    try std.testing.expectEqual(@as(f16, 0.375), tab.tree.nodes[0].split.ratio);
+    // As a resize: a terminal's own undo (`clear_screen`, `reset`) does not
+    // depend on where its pane is, and only its redo goes.
+    try std.testing.expectEqual(@as(usize, 1), surface_a.undo_stack.undoDepth());
+    try std.testing.expectEqual(@as(usize, 0), surface_a.undo_stack.redoDepth());
+
+    try std.testing.expect(try app.performAction(target, .swap_split, .down));
+    try Step.expectEqual(&app, &host, &surface_a);
+    try std.testing.expectEqual(bottom, tab.findHandle(&surface_a).?);
+    try std.testing.expectEqual(top, tab.findHandle(&surface_c).?);
+    // At the bottom edge, goto_split:down wraps back to the top.
+    try std.testing.expect(try app.performAction(target, .swap_split, .down));
+    try std.testing.expectEqual(top, tab.findHandle(&surface_a).?);
+    try std.testing.expect(try app.performAction(target, .swap_split, .up));
+    try std.testing.expectEqual(bottom, tab.findHandle(&surface_a).?);
+    try Step.closePane(&app, tab, &surface_a);
+    try Step.expectEqual(&app, &host, &surface_c);
+}
+
+/// A tab split A | B in a registered window, for the `swap_split` tests.
+const SwapSplitTestTab = struct {
+    core_app: CoreApp = undefined,
+    app: App = undefined,
+    host: Host = undefined,
+    a: Surface = undefined,
+    b: Surface = undefined,
+    /// In no tab until a test puts it in one.
+    other: Surface = undefined,
+    session: TestSession = .{},
+    window: win32_shell.runtime.Prepared = undefined,
+
+    fn init(self: *SwapSplitTestTab) !void {
+        self.* = .{};
+        try self.session.init(.{
+            .core_app = &self.core_app,
+            .app = &self.app,
+            .hosts = &.{.{ .storage = &self.host, .register = true, .next_tab_id = 3 }},
+            .surfaces = &.{
+                .{ .storage = &self.a, .host = &self.host, .register = true },
+                .{ .storage = &self.b, .host = &self.host, .register = true },
+                .{ .storage = &self.other, .host = &self.host, .register = true },
+            },
+            .shell_runtime_initialized = true,
+        });
+        errdefer self.session.deinit();
+        self.window = try ShellProjectionSteps.openWindow(&self.app, &self.host, &.{&self.a});
+        errdefer self.window.deinit();
+        try ShellProjectionSteps.split(&self.app, self.tab(), &self.a, .right, &self.b);
+        ShellProjectionSteps.focus(&self.app, &self.a);
+    }
+
+    fn deinit(self: *SwapSplitTestTab) void {
+        self.window.deinit();
+        self.session.deinit();
+    }
+
+    fn tab(self: *SwapSplitTestTab) *Tab {
+        return &self.host.tabs.items[0];
+    }
+
+    fn expectOrder(self: *SwapSplitTestTab, left: *Surface, right: *Surface) !void {
+        const root = self.tab().tree.nodes[0].split;
+        try std.testing.expectEqual(root.left, self.tab().findHandle(left).?);
+        try std.testing.expectEqual(root.right, self.tab().findHandle(right).?);
+        try self.app.validateShellNativeMapping();
+    }
+};
+
+test "win32 an all: swap_split swaps the focused pane once" {
+    try testAppWideSwapSplit(.all);
+}
+
+test "win32 a global: swap_split from its hotkey swaps the focused pane once" {
+    try testAppWideSwapSplit(.hotkey);
+}
+
+test "win32 a global: swap_split from a key press at the app swaps the focused pane once" {
+    try testAppWideSwapSplit(.app_key);
+}
+
+test "win32 a global: swap_split follows focus into another pane's search edit or button" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        fn body() !void {
+            try testAppWideSwapSplit(.search_edit);
+            try testAppWideSwapSplit(.search_button);
+        }
+    }.body);
+}
+
+/// A `swap_split:right` binding with an `all:` or `global:` prefix, run the
+/// way `route` runs one, in a tab split A | B. Once per pane, B, on the left
+/// after A's swap, would swap right with A and put the tab back as it was,
+/// with the undo history, and the sessions it kept, gone.
+fn testAppWideSwapSplit(route: enum { all, hotkey, app_key, search_edit, search_button }) !void {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var w: SwapSplitTestTab = undefined;
+    try w.init();
+    defer w.deinit();
+    for ([_]*Surface{ &w.a, &w.b }, [_]u64{ 0x1111, 0x2222 }) |surface, id| {
+        surface.core_surface.app = &w.core_app;
+        surface.core_surface.rt_app = &w.app;
+        surface.core_surface.rt_surface = surface;
+        surface.core_surface.id = id;
+    }
+    try w.core_app.surfaces.appendSlice(w.core_app.alloc, &.{ &w.a, &w.b });
+    // Before `session.deinit`, whose core App teardown would deinit them.
+    defer w.core_app.surfaces.clearRetainingCapacity();
+    defer w.core_app.focused_surface = null;
+    w.core_app.focused = false;
+
+    const key: input.KeyEvent = .{ .action = .press, .key = .f9, .mods = .{ .ctrl = true, .shift = true } };
+    const bindings = &w.app.config.keybind.set;
+    try bindings.parseAndPut(w.app.config._arena.?.allocator(), switch (route) {
+        .all => "all:ctrl+shift+f9=swap_split:right",
+        else => "global:ctrl+shift+f9=swap_split:right",
+    });
+    const entry = bindings.getEvent(key).?;
+    // A single action's slice points into the generic leaf, so it needs a
+    // place of its own, as in `handleGlobalHotkey`.
+    const leaf = entry.value_ptr.leaf.generic();
+    try std.testing.expect(if (route == .all) leaf.flags.all else leaf.flags.global);
+    try w.app.global_hotkeys.append(w.core_app.alloc, .{
+        .id = 1,
+        .trigger = entry.key_ptr.*,
+        .spec = .{ .modifiers = 0, .vk = 0 },
+        .binding = entry.value_ptr,
+    });
+    defer w.app.global_hotkeys.deinit(w.core_app.alloc);
+
+    if (route == .search_edit or route == .search_button) {
+        // A | B | C. Focus A's terminal, then B's search bar.
+        try ShellProjectionSteps.split(&w.app, w.tab(), &w.b, .right, &w.other);
+        const window = try Host.BannerTestWindow.init(&w.host);
+        defer window.deinit(&w.host);
+        _ = sys.ShowWindow(window.parent, c.SW_SHOWNOACTIVATE);
+        for ([_]*Surface{ &w.a, &w.b, &w.other }) |pane|
+            pane.hwnd = try createTestChromeChild(window.parent, prompt_label_class);
+        defer w.b.destroySearchBarControls();
+        _ = try w.b.docked_search.apply(.{ .open = "" }, 0);
+        try w.host.layout();
+        ShellProjectionSteps.focus(&w.app, &w.a);
+        w.core_app.focusSurface(w.a.core());
+        const control = if (route == .search_edit) w.b.search_bar_edit_hwnd.? else w.b.search_bar_close_hwnd.?;
+        _ = sys.SetFocus(control);
+        try std.testing.expectEqual(control, sys.GetFocus().?);
+        try ShellProjectionSteps.expectEqual(&w.app, &w.host, &w.b);
+        const right = w.tab().findHandle(&w.other).?;
+        try std.testing.expect(w.app.takeGlobalHotkey(1));
+        try std.testing.expectEqual(right, w.tab().findHandle(&w.b).?);
+        return;
+    }
+
+    // With no focused pane there is nothing to swap; with one, one swap.
+    for ([_]?*CoreSurface{ null, w.a.core() }) |focused| {
+        w.core_app.focused_surface = focused;
+        switch (route) {
+            // What `Surface.dispatchLeaf` runs a prefixed binding through.
+            .all => w.core_app.performAllOwnedChain(&w.app, leaf.actionsSlice()),
+            // `WM_HOTKEY`.
+            .hotkey => try std.testing.expect(w.app.takeGlobalHotkey(1)),
+            .search_edit, .search_button => unreachable,
+            // A key press while the app does not have the keyboard.
+            .app_key => try std.testing.expect(w.core_app.keyEvent(&w.app, key)),
+        }
+        if (focused == null)
+            try w.expectOrder(&w.a, &w.b)
+        else
+            try w.expectOrder(&w.b, &w.a);
+        try std.testing.expectEqual(@as(?*Surface, &w.a), w.tab().focusedSurface());
+    }
+}
+
+test "win32 swap_split in a tab behind the front one changes nothing" {
+    try testSwapSplitRefused(.behind);
+}
+
+test "win32 swap_split in a zoomed tab changes nothing" {
+    try testSwapSplitRefused(.zoomed);
+}
+
+test "win32 swap_split on a pane outside any live tab changes nothing" {
+    try testSwapSplitRefused(.detached);
+}
+
+fn testSwapSplitRefused(why: enum { behind, zoomed, detached }) !void {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var w: SwapSplitTestTab = undefined;
+    try w.init();
+    defer w.deinit();
+    switch (why) {
+        .behind => try ShellProjectionSteps.newTab(&w.app, &w.host, 2, &w.other, null),
+        .zoomed => w.tab().tree.zoom(w.tab().focused),
+        .detached => {},
+    }
+    _ = try paneDividerTestRecordNow(&w.host, &w.app, &w.a, &w.b);
+    const generation = w.tab().tree.generation;
+    const floor = w.host.history_floor;
+    const pane = if (why == .detached) &w.other else &w.a;
+    try std.testing.expect(!try w.app.performAction(.{ .surface = pane.core() }, .swap_split, .right));
+    try w.expectOrder(&w.a, &w.b);
+    try std.testing.expectEqual(generation, w.tab().tree.generation);
+    try std.testing.expectEqual(floor, w.host.history_floor);
+    try std.testing.expectEqual(@as(usize, 1), w.host.structural_undo_entries.items.len);
+}
+
+test "win32 swap_split recomputes slots when a label change switches tabs or splits a pane" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try runOnHiddenDesktop(struct {
+        const Change = enum { switch_tab, split };
+        var pending: ?Change = null;
+        var previous: ?*const anyopaque = null;
+
+        fn splitPane(host: *Host, tab: *Tab) !void {
+            _ = try host.app.createWindowSurface(&host.app.config, default_title, .{
+                .host_id = host.id,
+                .tab_id = tab.id,
+                .clone_state_from = tab.focusedSurface().?,
+                .split_direction = .right,
+            });
+        }
+
+        fn proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRESULT {
+            thread_role.assertWindowProc();
+            if (msg == 0x000C) { // WM_SETTEXT
+                if (pending) |change| {
+                    pending = null;
+                    const host = getHost(hwnd).?;
+                    switch (change) {
+                        .switch_tab => _ = host.activateTabIndex(1),
+                        .split => splitPane(host, &host.tabs.items[0]) catch unreachable,
+                    }
+                    // History written during layout is newer than the swap.
+                    var it = host.activeTab().?.tree.iterator();
+                    _ = paneDividerTestRecordNow(host, host.app, it.next().?.view, it.next().?.view) catch unreachable;
+                }
+            }
+            return sys.CallWindowProcW(previous, hwnd, msg, wp, lp);
+        }
+
+        fn body() !void {
+            var fixture: WindowStartTestApp = .{};
+            try fixture.init();
+            defer fixture.deinit();
+            const app = &fixture.app;
+            try app.createWindow(default_title);
+            const host = fixture.newest().host.?;
+            try splitPane(host, &host.tabs.items[0]);
+            _ = try app.createWindowSurface(&app.config, default_title, .{ .host_id = host.id });
+            try splitPane(host, &host.tabs.items[1]);
+            try splitPane(host, &host.tabs.items[1]);
+            const front = &host.tabs.items[0];
+            host.subclassButton(front.button_hwnd.?, &proc, &previous);
+
+            // Either callback leaves three panes to place with a plan made for two.
+            for ([_]Change{ .switch_tab, .split }) |change| {
+                try std.testing.expect(host.activateTabIndex(0));
+                const pane = front.focusedSurface().?;
+                try appendOwnedString(std.testing.allocator, &pane.title, @tagName(change));
+                host.tab_buttons_dirty = true;
+                pending = change;
+                try std.testing.expect(try app.performAction(.{ .surface = pane.core() }, .swap_split, .right));
+                try std.testing.expectEqual(@as(usize, if (change == .switch_tab) 1 else 0), host.active_tab);
+                try std.testing.expectEqual(change == .split, pane.window_visible);
+                const active = host.activeTab().?;
+                try std.testing.expectEqual(@as(usize, 3), active.leafCount());
+                var it = active.tree.iterator();
+                while (it.next()) |entry| try std.testing.expect(entry.view.window_visible);
+                try std.testing.expectEqual(@as(usize, 1), host.structural_undo_entries.items.len);
+            }
+        }
+    }.body);
+}
+
+test "win32 undo history a swap_split could not dispose never replays" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var w: SwapSplitTestTab = undefined;
+    try w.init();
+    defer w.deinit();
+    // A closed tab, whose sessions its history entry keeps, that the model
+    // refuses to discard.
+    try ShellProjectionSteps.newTab(&w.app, &w.host, 2, &w.other, null);
+    ShellProjectionSteps.focus(&w.app, &w.a);
+    try std.testing.expect(w.host.closeTabInPlace(1));
+    const closed = &w.host.structural_undo_entries.items[0].payload.close_tab.tab.?;
+    const shell_id = closed.shell_id;
+    closed.shell_id = null;
+
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.a.core() }, .swap_split, .right));
+    try w.expectOrder(&w.b, &w.a);
+    try std.testing.expectEqual(@as(usize, 1), w.host.structural_undo_entries.items.len);
+    // Undo says so, and brings nothing back.
+    try std.testing.expect((try w.host.applyLatestStructuralUndo()) != null);
+    try std.testing.expectEqual(@as(usize, 1), w.host.tabs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), w.host.structural_undo_entries.items.len);
+
+    // Once the disposal can finish, an undo disposes the entry instead of
+    // replaying it.
+    w.host.structural_undo_entries.items[0].payload.close_tab.tab.?.shell_id = shell_id;
+    try std.testing.expect((try w.host.applyLatestStructuralUndo()) == null);
+    try std.testing.expectEqual(@as(usize, 1), w.host.tabs.items.len);
+    try std.testing.expect(!w.host.hasStructuralHistory());
+    try w.expectOrder(&w.b, &w.a);
+}
+
+test "win32 swap_split moves the tab's status to the pane now first in its tree" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var w: SwapSplitTestTab = undefined;
+    try w.init();
+    defer w.deinit();
+    defer w.a.program_status.deinit(std.testing.allocator);
+    defer w.b.program_status.deinit(std.testing.allocator);
+    // Both panes block: a tie, which the first leaf of the tree wins.
+    try sendProgramStatusForTest(&w.app, &w.a, "7501;state=blocked:app=claude");
+    try sendProgramStatusForTest(&w.app, &w.b, "7501;state=blocked:app=codex");
+    const before = tabStatusHeadline(w.tab()).?.surface;
+    const other = if (before == &w.a) &w.b else &w.a;
+    try std.testing.expectEqual(tabStatusKey(tabStatusHeadline(w.tab()).?), w.tab().status_key);
+
+    try std.testing.expect(try w.app.performAction(.{ .surface = w.a.core() }, .swap_split, .right));
+    try std.testing.expectEqual(other, tabStatusHeadline(w.tab()).?.surface);
+    try std.testing.expectEqual(tabStatusKey(tabStatusHeadline(w.tab()).?), w.tab().status_key);
+}
+
+test "win32 a layout stops at the first pane whose control fails, and only a swap's goes on" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var w: SwapSplitTestTab = undefined;
+    try w.init();
+    defer w.deinit();
+    const parent = try createTestHostWindow();
+    defer _ = sys.DestroyWindow(parent);
+    w.host.hwnd = parent;
+    defer w.host.hwnd = null;
+    w.host.tab_buttons_dirty = false;
+    w.a.hwnd = try createTestChromeChild(parent, prompt_label_class);
+    defer w.a.hwnd = null;
+    w.b.hwnd = try createTestChromeChild(parent, prompt_label_class);
+    defer w.b.hwnd = null;
+    try w.host.layout();
+    const small_a = w.a.placement.rect;
+    const small_b = w.b.placement.rect;
+
+    // The window grows, and the scrollbar of B, the tree's first leaf, fails:
+    // the error reaches the caller before A is placed, as it did before
+    // `swap_split` existed.
+    try std.testing.expect(sys.SetWindowPos(parent, null, 0, 0, 640, 480, c.SWP_NOZORDER | c.SWP_NOACTIVATE) != 0);
+    Surface.test_scrollbar_refresh_fails = &w.b;
+    defer Surface.test_scrollbar_refresh_fails = null;
+    try std.testing.expectError(error.TestScrollbarRefreshFailed, w.host.layout());
+    try std.testing.expect(!std.meta.eql(small_b, w.b.placement.rect));
+    try std.testing.expectEqual(small_a, w.a.placement.rect);
+
+    // Once it works again the same layout places both.
+    Surface.test_scrollbar_refresh_fails = null;
+    try w.host.layout();
+    const big_a = w.a.placement.rect;
+    const big_b = w.b.placement.rect;
+    try std.testing.expect(!std.meta.eql(small_a, big_a));
+
+    // A swap has committed by the time its panes move, so it places both
+    // whichever one fails, and leaves neither hidden.
+    for ([_]*Surface{ &w.a, &w.b }, 0..) |fails, swaps| {
+        Surface.test_scrollbar_refresh_fails = fails;
+        try std.testing.expect(try w.app.performAction(.{ .surface = w.a.core() }, .swap_split, .right));
+        const swapped = swaps % 2 == 0;
+        try std.testing.expectEqual(if (swapped) big_b else big_a, w.a.placement.rect);
+        try std.testing.expectEqual(if (swapped) big_a else big_b, w.b.placement.rect);
+        try std.testing.expect(w.a.window_visible and w.b.window_visible);
+    }
 }
 
 test "win32 goto_split out of a zoomed pane unzooms, or moves the zoom" {

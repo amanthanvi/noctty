@@ -401,6 +401,7 @@ fn searchEditProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) callcon
     if (host) |v| {
         if (v.searchControlSurface(hwnd)) |surface| switch (msg) {
             c.WM_SETFOCUS => {
+                v.app.core_app.focusSurface(surface.core());
                 v.app.activateSurfaceNoFocus(surface);
                 surface.invalidateSearchBarChildPaint();
             },

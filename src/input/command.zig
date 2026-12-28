@@ -563,6 +563,29 @@ fn actionCommands(action: Action.Key) []const Command {
             },
         },
 
+        .swap_split => comptime &.{
+            .{
+                .action = .{ .swap_split = .left },
+                .title = i18n.N_("Swap Split: Left"),
+                .description = i18n.N_("Swap places with the split to the left and keep focus on this terminal."),
+            },
+            .{
+                .action = .{ .swap_split = .right },
+                .title = i18n.N_("Swap Split: Right"),
+                .description = i18n.N_("Swap places with the split to the right and keep focus on this terminal."),
+            },
+            .{
+                .action = .{ .swap_split = .up },
+                .title = i18n.N_("Swap Split: Up"),
+                .description = i18n.N_("Swap places with the split above and keep focus on this terminal."),
+            },
+            .{
+                .action = .{ .swap_split = .down },
+                .title = i18n.N_("Swap Split: Down"),
+                .description = i18n.N_("Swap places with the split below and keep focus on this terminal."),
+            },
+        },
+
         .jump_to_prompt => comptime &.{
             .{
                 .action = .{ .jump_to_prompt = -1 },
