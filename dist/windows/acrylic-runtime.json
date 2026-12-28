@@ -1,0 +1,16 @@
+{
+  "package": "Microsoft.Internal.Windows.Terminal.ThemeHelpers",
+  "version": "0.8.250811004",
+  "url": "https://pkgs.dev.azure.com/shine-oss/7d07a4e8-65aa-48e9-90cf-7de6554e00a4/_packaging/6a7d42dc-65dc-4cc2-8b76-76fa4aae706a@b80e447c-9291-4a15-88ab-e57f5a879127/nuget/v3/flat2/microsoft.internal.windows.terminal.themehelpers/0.8.250811004/microsoft.internal.windows.terminal.themehelpers.0.8.250811004.nupkg",
+  "sha256": "c70c34c5ed0b937a23285402396c3f23523496dca59ede2aaddc2914f6ea339d",
+  "files": {
+    "x64": {
+      "entry": "runtimes/win10-x64/native/TerminalThemeHelpers.dll",
+      "sha256": "929ddfb7696bbe75234b2bf2ae1997b05502cc45b263ce53a5d27e7bf23abd77"
+    },
+    "arm64": {
+      "entry": "runtimes/win10-arm64/native/TerminalThemeHelpers.dll",
+      "sha256": "4efe10a36c9437db5468aeb19836efaa693f54cdaa7619221fa79d29f3ba25be"
+    }
+  }
+}

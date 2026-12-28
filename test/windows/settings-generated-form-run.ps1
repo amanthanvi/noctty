@@ -23,6 +23,8 @@
     Labeled rows require immediate native STATIC predecessor; other checkboxes
     label themselves through their existing caption. Existing labels/names/IDs
     and section order are deliberately independent of product descriptors.
+.PARAMETER XamlAcrylic
+    Use for a stage built with -Dxaml-acrylic=true. Background blur then requires a new window.
 .EXAMPLE
     ./settings-generated-form-run.ps1 -CompileOnly
 .EXAMPLE
@@ -37,10 +39,17 @@ param(
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string] $ExpectedExeSha256,
     [string] $OutputDirectory,
     [switch] $CompileOnly,
+    [switch] $XamlAcrylic,
+    [Parameter(DontShow)][switch] $Run,
+    [Parameter(DontShow)][ValidateRange(0,0)][int] $ColdOpenCount = 0,
+    [Parameter(DontShow)][ValidateRange(0,0)][int] $ReloadCount = 0,
+    [Parameter(DontShow)][ValidateSet('d3d11')][string] $Renderer = 'd3d11',
     [Parameter(DontShow)][string] $WorkerDesktop
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+Import-Module (Join-Path $PSScriptRoot 'settings-open-readiness.psm1') -Force
+$RequireTrace = $RequireComboTrace = $RawPostedF9 = $false
 # The reused #455 guard controller starts and checks this history guard under this runner's name.
 . (Join-Path $PSScriptRoot '..\..\scripts\windows-harness-history.ps1')
 $client = Join-Path $PSScriptRoot 'settings-generated-form.ps1'
@@ -305,6 +314,8 @@ $tokens = $null; $errors = $null
 $runnerAst = [Management.Automation.Language.Parser]::ParseFile($existingRunner, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw 'The #455 runner does not parse.' }
 foreach ($name in @('Write-Json', 'Assert-Contract', 'Wait-For', 'Ctl', 'Click', 'Get-GuardSnapshot',
+        'Get-WorkerProgressState', 'Get-TraceSummary', 'Save-Attempt', 'Add-Stage', 'Save-Diagnostics',
+        'Save-CommandReceipt', 'Open-SettingsCommand',
         'Assert-ClipboardGuard', 'Start-Fixture', 'Stop-Fixture')) {
     $definitions = @($runnerAst.FindAll({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
@@ -317,8 +328,9 @@ $controllers = @($runnerAst.EndBlock.Statements | Where-Object {
     $_.Clauses[0].Item1.Extent.Text -ceq '-not $WorkerDesktop'
 })
 Assert-Contract ($controllers.Count -eq 1) 'Expected exactly one #455 guard controller.'
+$blurPolicy = if ($XamlAcrylic) { 'new window' } else { 'save' }
 if ($CompileOnly) {
-    'SETFORM + reused #455 client/launcher/guards: compile-only PASS; runtime NOT RUN'
+    "SETFORM + reused #455 client/launcher/guards: compile-only PASS; blur policy: $blurPolicy; runtime NOT RUN"
     return
 }
 Assert-Contract ([bool]$PortableExe -and [bool]$ExpectedExeSha256 -and [bool]$OutputDirectory) `
@@ -332,6 +344,10 @@ if (-not $WorkerDesktop) {
     $controller = $controllers[0].Extent.Text
     Assert-Contract ($controller.Contains('$PSCommandPath')) 'The #455 self-launch seam moved.'
     $controller = $controller.Replace('$PSCommandPath', '$SetFormRunner')
+    if ($XamlAcrylic) {
+        Assert-Contract ($controller.Contains("'-WorkerDesktop',")) 'Worker argument list changed.'
+        $controller = $controller.Replace("'-WorkerDesktop',", "'-XamlAcrylic', '-WorkerDesktop',")
+    }
     & ([scriptblock]::Create($controller)) | Out-Null
     $summary = Get-Content -LiteralPath (Join-Path $OutputDirectory 'summary.json') -Raw | ConvertFrom-Json
     Assert-Contract $summary.pass 'SETFORM worker or real-profile guard failed; inspect retained artifacts.'
@@ -345,10 +361,13 @@ Assert-Contract ((Get-FileHash -LiteralPath $PortableExe).Hash -eq $ExpectedExeS
 Assert-Contract ($env:LOCALAPPDATA -eq (Join-Path $OutputDirectory 'local')) 'Worker LOCALAPPDATA mismatch.'
 Assert-Contract ($env:APPDATA -eq (Join-Path $OutputDirectory 'roam')) 'Worker APPDATA mismatch.'
 $fixture = Split-Path -Parent $PortableExe
+$startupPath = Join-Path $fixture 'startup-attempts.json'
+$paletteTitle = 'SETFORMSettingsOnly' + [guid]::NewGuid().ToString('N')
+$attempts = [Collections.Generic.List[object]]::new()
+$attemptClock = [Diagnostics.Stopwatch]::StartNew()
+$script:clipboardBase = (Get-Content -LiteralPath (Join-Path $OutputDirectory 'guard-before.json') -Raw | ConvertFrom-Json).clipboard
 $config = Join-Path $fixture 'config.ghostty'
-$clip = [Set91.Native]::GetClipboardSequenceNumber()
-$batchInput = [Set91.Native]::ReadInput()
-$clipObserved = $clip
+Assert-ClipboardGuard
 $process = $null; $settings = [IntPtr]::Zero; $hostWindow = [IntPtr]::Zero
 $cleanupFailed = $false
 $clippedChecks = 0; $visibleChecks = 0; $cueChecks = 0; $absentCueChecks = 0
@@ -367,7 +386,7 @@ $cases = @(
     @(201, 415, 'Edit', 'Window padding X', 'Window padding X (left/right or single value)', 'new terminal'),
     @(201, 416, 'Edit', 'Window padding Y', 'Window padding Y (top/bottom or single value)', 'new terminal'),
     @(201, 411, 'ComboBox', 'Window padding balance', 'Window padding balance', 'new terminal'),
-    @(201, 410, 'CheckBox', 'Background blur (not supported on Windows)', $null, 'save'),
+    @(201, 410, 'CheckBox', 'Background blur', $null, $blurPolicy),
     @(202, 401, 'Edit', 'Scrollback limit', 'Scrollback limit (bytes; 0 = off; new terminals only)', 'new terminal'),
     @(202, 403, 'ComboBox', 'Close confirmation', 'Close confirmation', 'save'),
     @(202, 404, 'ComboBox', 'Copy on select', 'Copy on select', 'save'),
@@ -430,7 +449,8 @@ try {
         'confirm-close-surface = false', 'auto-update = off', 'auto-update-channel = tip',
         'desktop-notifications = false', 'app-notifications = no-clipboard-copy,no-config-reload',
         'copy-on-select = false', 'clipboard-read = deny', 'clipboard-write = deny',
-        'windows-job-object-kill-on-close = true', 'keybind = f9=open_config') -join "`n"
+        'windows-job-object-kill-on-close = true', 'keybind = f9=open_config',
+        'command-palette-entry =', "command-palette-entry = title:$paletteTitle,action:open_config") -join "`n"
     [IO.File]::WriteAllText($config, $seed + "`n", [Text.UTF8Encoding]::new($false))
     $configHash = (Get-FileHash -LiteralPath $config).Hash
     Start-Fixture
@@ -519,7 +539,7 @@ try {
                     $cueChecks++
                     if ($case[1] -eq 401) { $absentCueChecks++ }
                 }
-                $disabled = $case[1] -in 410, 425
+                $disabled = $case[1] -eq 425
                 Assert-Contract ([Set91.Native]::IsWindowEnabled($hwnd) -eq (-not $disabled)) "Wrong native enablement: $($case[1])"
                 [void][Set91.Native]::Send($viewport, 0x115, 6, 0)
                 if ([Set91.Native]::FullyClipped($hwnd, $viewport)) {

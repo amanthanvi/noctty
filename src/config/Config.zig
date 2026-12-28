@@ -1091,7 +1091,7 @@ palette: Palette = .{},
 /// is translucent. At 0 the window chrome's own background between and
 /// around the panes keeps 1/255 of its color: effectively, not exactly,
 /// transparent. High Contrast shows every window opaque, and
-/// `background-blur` has no effect (see below).
+/// Acrylic blur is available on Windows 11 build 22621 and later (see below).
 @"background-opacity": f64 = 1.0,
 
 /// Applies background opacity to cells with an explicit background color
@@ -1115,23 +1115,23 @@ palette: Palette = .{},
 /// Available since: 1.2.0
 @"background-opacity-cells": bool = false,
 
-/// Whether to blur the background when `background-opacity` is less than 1.
+/// Blur the desktop behind a translucent terminal on Windows 11 build 22621
+/// or later. Set background-opacity below 1 to see the effect. Windows sets
+/// the blur radius: true and any positive integer request the same Acrylic
+/// material. False and zero turn it off. High Contrast disables blur.
 ///
-/// Valid values are:
-///
-///   * a nonnegative integer specifying the *blur intensity*
-///   * `false`, equivalent to a blur intensity of 0
-///   * `true`, equivalent to the default blur intensity of 20, which is
-///     reasonable for a good looking blur. Higher blur intensities may
-///     cause strange rendering and performance issues.
-///
-/// In the Windows-only fork this setting is accepted but has no effect on
-/// any Windows build, and enabling it logs a warning. noctty asks DWM for no
-/// backdrop material such as Mica or Acrylic, so the background
-/// `background-opacity` makes translucent shows what is behind the window
-/// unblurred (and a window with a Direct3D 11 pane fades as a whole), and
-/// blur intensities are ignored along with the rest of the setting.
+/// Windows controls the appearance of inactive windows. Builds with
+/// -Dxaml-acrylic=true can keep the material active without focus on
+/// compatible OpenGL drivers. Open a new window to use that path.
 @"background-blur": BackgroundBlur = .false,
+
+/// Additional tint from the configured background color, from 0 to 1.
+/// Only the optional XAML Acrylic brush uses this setting.
+@"background-blur-tint-opacity": f32 = 0,
+
+/// Luminosity layer opacity for the optional XAML Acrylic brush, from 0 to 1.
+/// This does not change the blur radius.
+@"background-blur-luminosity-opacity": f32 = 0,
 
 /// The opacity level (opposite of transparency) of an unfocused split.
 /// Unfocused splits by default are slightly faded out to make it easier to see
@@ -6025,6 +6025,9 @@ pub fn finalize(self: *Config) !void {
     // Clamp our mouse scroll multiplier
     self.@"mouse-scroll-multiplier".precision = @min(10_000.0, @max(0.01, self.@"mouse-scroll-multiplier".precision));
     self.@"mouse-scroll-multiplier".discrete = @min(10_000.0, @max(0.01, self.@"mouse-scroll-multiplier".discrete));
+
+    self.@"background-blur-tint-opacity" = std.math.clamp(self.@"background-blur-tint-opacity", 0, 1);
+    self.@"background-blur-luminosity-opacity" = std.math.clamp(self.@"background-blur-luminosity-opacity", 0, 1);
 
     // Clamp our split opacity
     self.@"unfocused-split-opacity" = @min(1.0, @max(0.15, self.@"unfocused-split-opacity"));
@@ -12901,9 +12904,7 @@ pub const BackgroundBlur = union(enum) {
         };
     }
 
-    /// Windows has no blur mechanism at all (see the `background-blur` docs),
-    /// so this only answers whether the user asked for blur; any positive
-    /// radius means the same thing as `true`.
+    /// Windows chooses Acrylic intensity; every positive radius enables it.
     pub fn win32BlurRequested(self: BackgroundBlur) bool {
         return self.enabled();
     }
@@ -13743,6 +13744,29 @@ test "a config shared with upstream 1.4 on macOS or Linux loads its platform key
     try testing.expect(cfg._diagnostics.empty());
     try testing.expectEqual(DragHandle.never, cfg.@"drag-handle");
     try testing.expect(!cfg.@"scrollback-compression");
+}
+
+test "Acrylic config loads material parameters and clamps them" {
+    const alloc = std.testing.allocator;
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    var reader: std.Io.Reader = .fixed(
+        "background-opacity = 0.65\nbackground-blur = true\n" ++
+            "background-blur-tint-opacity = 0.3\nbackground-blur-luminosity-opacity = 0.7\n",
+    );
+    try cfg.loadReader(alloc, &reader, "C:\\noctty-test\\config.ghostty");
+    try std.testing.expect(cfg._diagnostics.empty());
+    try std.testing.expect(cfg.@"background-blur".enabled());
+    try std.testing.expectEqual(@as(f64, 0.65), cfg.@"background-opacity");
+    try std.testing.expectEqual(@as(f32, 0.3), cfg.@"background-blur-tint-opacity");
+    var copy = try cfg.clone(alloc);
+    defer copy.deinit();
+    try std.testing.expectEqual(@as(f32, 0.7), copy.@"background-blur-luminosity-opacity");
+    copy.@"background-blur-tint-opacity" = -1;
+    copy.@"background-blur-luminosity-opacity" = 2;
+    try copy.finalize();
+    try std.testing.expectEqual(@as(f32, 0), copy.@"background-blur-tint-opacity");
+    try std.testing.expectEqual(@as(f32, 1), copy.@"background-blur-luminosity-opacity");
 }
 
 test "default quit-after-last-window-closed is enabled in the Windows fork" {

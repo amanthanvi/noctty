@@ -82,6 +82,8 @@ gate function named in the source is missing from this page.
 | `tabsFlushWithTop` (`win32/host.zig`)                                      | Build 22000, ordinary host and visible strip: maximized app-owned top edge or fullscreen tabs extend upward; Windows 10 and quick terminals retain the inset | W10-03, W10-06 to W10-10 |
 | `undecoratedKeepsFrame` (`win32/window_state.zig`)                         | Build 22000 and not the quick terminal: `window-decoration = none` keeps the frame                                                                           | W10-06 to W10-10         |
 | `supportsDwmSystemBackdropAttribute` (`win32.zig`)                         | Build 22621 (`OS_BUILD_WIN11_22H2`) for `DWMWA_SYSTEMBACKDROP_TYPE`                                                                                          | W10-12                   |
+| `createHost` (`win32/app.zig`)                                             | Build 22621 is required before native Acrylic preflight; older builds keep the ordinary host                                                                 | W10-12                   |
+| `init`, `performAction` (`win32/app.zig`)                                  | Below build 22621, requesting `background-blur` warns at startup and when reload changes the setting from disabled to enabled                                | W10-12                   |
 | `OS_BUILD_WIN10_22H2` (`win32/consts.zig`)                                 | 19045, used only by tests that stand in for this machine                                                                                                     | W10-01                   |
 | DWM attributes 20 and 19, 34 to 36 (`win32_theme.zig`)                     | Dark caption tries 20, then 19; border, caption and text colour need build 22000                                                                             | W10-11, W10-12           |
 | Titlebar icon font chain (`createTitlebarIconFont`, `win32/host.zig`)      | Segoe Fluent Icons, then Segoe MDL2 Assets, by glyph table; else `win32_icons`                                                                               | W10-16                   |
@@ -204,15 +206,9 @@ page dated 2026-03-09); Windows 10 acceptance of 20 or 19 is observed behaviour,
 record which of the two worked. Then `window-theme = light` and `system`: the
 caption follows the setting live. Also check the settings window's caption.
 
-**W10-12 Caption colours, border and backdrop are ignored.** Gate:
-`supportsDwmSystemBackdropAttribute` and the Windows 11 attributes
-`DWMWA_CAPTION_COLOR`, `DWMWA_TEXT_COLOR` and `DWMWA_BORDER_COLOR`, which Microsoft
-lists from build 22000 (backdrop type from 22621). Set `window-theme = ghostty` and
-`window-titlebar-background = #204060`. Expected: the stock caption does not take
-the colour, nothing is logged as an error, and the separate tab row keeps the
-theme's own colours. `background-opacity = 0.8` makes the terminal background
-translucent and leaves the tab row and text solid (blur-behind, independent of the
-build); `background-blur = true` changes nothing, as on Windows 11.
+**W10-12 Caption colours, border and backdrop are ignored.** Gates: `supportsDwmSystemBackdropAttribute`, `createHost`, `init` and `performAction`. The Windows 11 attributes `DWMWA_CAPTION_COLOR`, `DWMWA_TEXT_COLOR` and `DWMWA_BORDER_COLOR` need build 22000, and backdrop type and native Acrylic need build 22621. Set `window-theme = ghostty` and `window-titlebar-background = #204060`. Expected: the stock caption does not take the colour, nothing is logged as an error, and the separate tab row keeps the theme's own colours. `background-opacity = 0.8` makes the terminal background translucent and leaves the tab row and text solid with OpenGL blur-behind. D3D11 retains whole-window opacity.
+
+Start with `background-blur = true`. Expected: the ordinary host opens without native Acrylic, and the log warns `background-blur requires Windows 11 build 22621 or later; background-opacity remains available`. Background opacity still works. Reload once with `background-blur = false`, then with `true`: enabling it logs the warning again. Reload with `true` unchanged: no additional unsupported-blur warning. Windows 11 build 22621 or later can honour the setting, so its expected result differs.
 
 **W10-13 Active tab (Core).** Open three tabs. Expected: the active tab takes
 the terminal's background and runs on into the terminal below it, with no border,

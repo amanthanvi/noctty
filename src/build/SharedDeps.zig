@@ -249,6 +249,8 @@ pub fn add(
         .root_source_file = b.path("dist/windows/conpty-redist.json"),
     });
 
+    if (self.config.xaml_acrylic or step.kind == .@"test") try addAcrylicImport(b, step.root_module);
+
     // C imports for locale constants and functions
     try translate_c.addImportToModule(b, "locale-c", step.root_module, .{
         .source = .{ .file = b.path("src/os/locale.c") },
@@ -871,6 +873,32 @@ pub fn addSimd(
             .flags = flags.items,
         });
     }
+}
+
+/// SDK COM declarations shared by the app and standalone Acrylic tests.
+pub fn addAcrylicImport(b: *std.Build, module: *std.Build.Module) !void {
+    const target = module.resolved_target.?;
+    if (target.result.os.tag != .windows) return;
+    // Aro cannot parse the MSVC SDK's DECLSPEC_NOINITALL. Translate the
+    // equivalent MinGW declarations, but compile them for the real target:
+    // letting the generated module keep the GNU target would mix CRTs.
+    var translation_query = std.Target.Query.fromTarget(&target.result);
+    translation_query.abi = .gnu;
+    const translated = try translate_c.init(b, .{
+        .source = .{ .includes = .{ .generated_name = "win32-acrylic-c.h", .files = &.{
+            .{ .path = "windows.h" },
+            .{ .path = "commctrl.h" },
+            .{ .path = "uxtheme.h" },
+            .{ .path = "dwmapi.h" },
+            .{ .path = "d3d11.h" },
+            .{ .path = "dxgi1_3.h" },
+        } } },
+        .target = b.resolveTargetQuery(translation_query),
+        .optimize = module.optimize.?,
+        .extra_args = &.{ "-DWIN32_LEAN_AND_MEAN=1", "-DCINTERFACE=1", "-DNO_STRICT=1" },
+    });
+    translated.mod.resolved_target = target;
+    module.addImport("win32-acrylic-c", translated.mod);
 }
 
 // For dynamic linking, we prefer dynamic linking and to search by

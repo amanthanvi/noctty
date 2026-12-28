@@ -20,6 +20,7 @@ app_runtime: ApprtRuntime = .win32,
 renderer: RendererBackend = .opengl,
 /// Include the beta runtime D3D11 backend alongside OpenGL.
 d3d11: bool = false,
+xaml_acrylic: bool = false,
 renderer_test_tools: bool = false,
 font_backend: FontBackend = .freetype,
 
@@ -209,6 +210,7 @@ pub fn init(b: *std.Build, appVersion: []const u8, libVersion: []const u8) !Conf
     if (config.d3d11 and (config.app_runtime != .win32 or config.renderer != .opengl))
         return error.Direct3D11RequiresWin32OpenGL;
     config.renderer_test_tools = b.option(bool, "renderer-test-tools", "Enable isolated GPU readback and fault injection tests.") orelse false;
+    config.xaml_acrylic = b.option(bool, "xaml-acrylic", "Enable XAML Acrylic and stage Microsoft's pinned TerminalThemeHelpers.dll for local builds.") orelse false;
 
     //---------------------------------------------------------------
     // Feature Flags
@@ -534,6 +536,7 @@ pub fn addOptions(self: *const Config, step: *std.Build.Step.Options) !void {
     step.addOption(bool, "release_symbols", self.release_symbols);
     step.addOption(bool, "thread_roles", self.thread_roles);
     step.addOption(bool, "d3d11", self.d3d11);
+    step.addOption(bool, "xaml_acrylic", self.xaml_acrylic);
     step.addOption(bool, "renderer_test_tools", self.renderer_test_tools);
     step.addOption(std.lang.Optimize, "test_optimize", self.test_optimize);
     step.addOption(ApprtRuntime, "app_runtime", self.app_runtime);
@@ -671,6 +674,7 @@ pub fn fromOptions() Config {
         .i18n = options.i18n,
         .custom_shaders = options.custom_shaders,
         .d3d11 = options.d3d11,
+        .xaml_acrylic = options.xaml_acrylic,
         .renderer_test_tools = options.renderer_test_tools,
     };
 }
