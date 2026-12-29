@@ -19,11 +19,11 @@ fn customShadersStatus(comptime enabled: bool) []const u8 {
     return if (enabled) "enabled" else "disabled";
 }
 
-/// The ConPTY line: the bundled DLL's path, or why the in-box conhost is in
-/// use, since that path answers terminal queries differently.
+/// The ConPTY line: `bundled`, or why the in-box conhost is in use, since that
+/// one answers terminal queries differently. The bug template asks for this
+/// output, so the DLL's path, which can hold the account name, stays out.
 fn writeConPty(writer: *std.Io.Writer, info: pty.ConPtyInfo) !void {
     try writer.print("{s}{t}", .{ conpty_label, info.source });
-    if (info.dll_path) |path| try writer.print(" ({s})", .{path});
     if (info.fallback) |reason| try writer.print(" ({s})", .{pty.describeConPtyFallback(reason)});
     try writer.writeByte('\n');
 }
@@ -117,13 +117,13 @@ test "version output labels are Windows-facing" {
     try std.testing.expectEqual(platform_label.len, architecture_label.len);
 }
 
-test "version ConPTY line names the bundled DLL or the fallback reason" {
+test "version ConPTY line says bundled without the path, or the fallback reason" {
     var buf: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    try writeConPty(&writer, .{ .source = .bundled, .dll_path = "C:\\noctty\\conpty.dll" });
+    try writeConPty(&writer, .{ .source = .bundled, .dll_path = "C:\\Users\\example-user\\noctty\\conpty.dll" });
     try writeConPty(&writer, .{ .source = .inbox, .dll_path = null, .fallback = error.NotFound });
     try std.testing.expectEqualStrings(
-        conpty_label ++ "bundled (C:\\noctty\\conpty.dll)\n" ++
+        conpty_label ++ "bundled\n" ++
             conpty_label ++ "inbox (conpty.dll is not next to noctty.exe)\n",
         writer.buffered(),
     );

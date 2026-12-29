@@ -259,7 +259,7 @@ script whose box remains and the fonts that Windows 10 lacks.
 start each test instance with `--single-instance=false` so an existing instance
 cannot consume the launch with a different environment or ConPTY source.
 (a) Run `.\noctty.com +version`. Expected: `ConPTY :
-bundled (<path>)`. Open `cmd`, run `cls` and `dir`, then start a full-screen
+bundled`. Open `cmd`, run `cls` and `dir`, then start a full-screen
 program (for example `more` on a long file). (b) Set `NOCTTY_CONPTY=inbox` in the
 environment and run `.\noctty.com +version` and a new instance. Expected: `+version` reads
 `ConPTY : inbox (NOCTTY_CONPTY=inbox is set)`, `err.txt` holds the warning
